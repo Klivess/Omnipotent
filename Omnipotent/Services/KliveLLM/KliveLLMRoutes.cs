@@ -1104,6 +1104,7 @@ namespace Omnipotent.Services.KliveLLM
             {
                 KliveLLM.LLMProvider.OpenAI => KliveLLM.OpenAIReasoningEffort(model, "off", hasTools: false),
                 KliveLLM.LLMProvider.AIRouter => KliveLLM.AIRouterReasoningEffort(model, "off"),
+                KliveLLM.LLMProvider.Anthropic => "low",
                 _ => null,
             };
             payload.BuildMessagesFromList(new List<HFWrapper.HFMessage> { new() { role = "user", content = "Reply with one word: ok" } });

@@ -148,6 +148,7 @@ namespace Omnipotent.Services.KliveLLM
             KliveLLM.LLMProvider.Local => LlmRouterIds.Local,
             KliveLLM.LLMProvider.OpenRouter => LlmRouterIds.OpenRouter,
             KliveLLM.LLMProvider.CustomOpenAI => LlmRouterIds.Custom,
+            KliveLLM.LLMProvider.Anthropic => LlmRouterIds.Custom,
             KliveLLM.LLMProvider.AIRouter => LlmRouterIds.AIRouter,
             KliveLLM.LLMProvider.OpenAI => LlmRouterIds.OpenAI,
             _ => LlmRouterIds.HuggingFace,

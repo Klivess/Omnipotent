@@ -215,6 +215,8 @@ namespace Omnipotent.Services.KliveLLM
             CustomOpenAI,
             AIRouter,
             OpenAI,
+            /// <summary>Anthropic's own Messages API (a router on api.anthropic.com); see KliveLLM.Anthropic.cs.</summary>
+            Anthropic,
         }
 
         /// <summary>
@@ -1864,6 +1866,8 @@ namespace Omnipotent.Services.KliveLLM
                     content = content, // "" not null — strict providers reject null content
                     tool_calls = toolCalls,
                     GemmaTextualToolTurn = normalized.Adapted,
+                    // Anthropic's own blocks, replayed as they came (thinking signatures included).
+                    AnthropicBlocks = normalized.Adapted ? null : msg?.AnthropicBlocks,
                 });
                 session.lastPromptTokens = response.usage?.prompt_tokens ?? 0;
                 session.lastCompletionTokens = response.usage?.completion_tokens ?? 0;
@@ -2475,6 +2479,18 @@ namespace Omnipotent.Services.KliveLLM
             string stable = markerIdx >= 0 ? text.Substring(0, markerIdx) : text;
             string volatileTail = markerIdx >= 0 ? text.Substring(markerIdx + CacheBreakpointMarker.Length) : string.Empty;
 
+            if (remoteProvider.Provider == LLMProvider.Anthropic)
+            {
+                // Anthropic's Messages API: a breakpoint on the stable system part (tools render before
+                // system, so they are cached with it) plus top-level automatic caching for the growing
+                // conversation, which KliveLLM.Anthropic.cs turns into the request's cache_control.
+                payload.cache_control = EphemeralCacheControl;
+                var anthropicParts = new List<object> { new HFWrapper.HFTextPart { text = stable, cache_control = EphemeralCacheControl } };
+                if (!string.IsNullOrEmpty(volatileTail)) anthropicParts.Add(new HFWrapper.HFTextPart { text = volatileTail });
+                system.content = anthropicParts;
+                return;
+            }
+
             if (remoteProvider.Provider != LLMProvider.OpenRouter)
             {
                 // No native caching switch here — just guarantee the marker can never reach the model.
@@ -2755,6 +2771,13 @@ namespace Omnipotent.Services.KliveLLM
                     hasTools: payload.tools is { Count: > 0 });
                 return;
             }
+            if (remoteProvider.Provider == LLMProvider.Anthropic)
+            {
+                // Read by KliveLLM.Anthropic.cs as the request's effort (off/low → low). Thinking itself is
+                // chosen per model there.
+                payload.reasoning_effort = ResolveThinkingLevel(thinkingOverride, remoteProvider.ThinkingCeiling);
+                return;
+            }
             if (remoteProvider.Provider == LLMProvider.AIRouter)
             {
                 // A lane with its own reasoning ceiling has opted in, whatever the caller said.
@@ -2847,6 +2870,8 @@ namespace Omnipotent.Services.KliveLLM
             string? cachePrefixHint = null,
             AIRouterWorkClass? workClass = null)
         {
+            if (remoteProvider.Provider == LLMProvider.Anthropic)
+                return await SendAnthropicPayloadAsync(remoteProvider, payload, cancellationToken, onToken, onToolCallComplete);
             if (onToken == null)
                 return await SendPayloadWithRetryAsync(remoteProvider, payload, cancellationToken,
                     cachePrefixHint, workClass);
@@ -3224,6 +3249,10 @@ namespace Omnipotent.Services.KliveLLM
             AIRouterWorkClass? workClass = null,
             AIRouterSlotIntent firstAttemptIntent = AIRouterSlotIntent.Turn)
         {
+            // The router test, the talk warm-up and the buffered path all land here: an Anthropic router
+            // speaks the Messages API, not this OpenAI-shaped exchange.
+            if (remoteProvider.Provider == LLMProvider.Anthropic)
+                return await SendAnthropicPayloadAsync(remoteProvider, payload, cancellationToken);
             // Serialize once; HttpRequestMessage/StringContent can only be sent once, so build a
             // fresh request per attempt from this cached body.
             ApplyOpenAIWireRules(ref payload, remoteProvider);

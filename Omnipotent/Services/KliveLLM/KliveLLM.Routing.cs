@@ -248,7 +248,11 @@ public partial class KliveLLM
                     if (string.IsNullOrWhiteSpace(key)) throw new InvalidOperationException($"{router.Name} has no key yet: add it on the KliveLLM page.");
                     string endpoint = ResolveChatCompletionsEndpoint(router.BaseUrl);
                     if (string.IsNullOrWhiteSpace(endpoint)) throw new InvalidOperationException($"{router.Name} has no base URL.");
-                    config = new RemoteLLMProviderConfiguration(LLMProvider.CustomOpenAI, router.Name, endpoint, key, router.DefaultModel ?? "");
+                    // A router on api.anthropic.com goes to Anthropic's own Messages API, not its OpenAI-compatibility
+                    // endpoint (no prompt caching there: every call was billed in full). The endpoint string is kept,
+                    // so the router probe still reads {base}/v1/models.
+                    var provider = IsAnthropicEndpoint(endpoint) ? LLMProvider.Anthropic : LLMProvider.CustomOpenAI;
+                    config = new RemoteLLMProviderConfiguration(provider, router.Name, endpoint, key, router.DefaultModel ?? "");
                     break;
                 }
         }

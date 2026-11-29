@@ -44,6 +44,13 @@ namespace Omnipotent.Services.KliveLLM
             // assistant turn. JsonIgnore guarantees the marker itself never leaks onto the wire.
             [JsonIgnore]
             internal bool GemmaTextualToolTurn { get; set; }
+
+            // An assistant turn Anthropic's Messages API returned, as its own content blocks (text, thinking
+            // with its signature, tool_use) in JSON. Sent back verbatim on the next request, which a model
+            // with preserved thinking requires and which keeps the cached prefix byte-identical. In-process
+            // only: JsonIgnore keeps it off the wire and out of saved sessions.
+            [JsonIgnore]
+            internal string? AnthropicBlocks { get; set; }
         }
 
         /// <summary>Text element of a content-parts array (OpenAI/OpenRouter vision format).</summary>
@@ -405,6 +412,7 @@ namespace Omnipotent.Services.KliveLLM
                         tool_calls = m.tool_calls,
                         tool_call_id = m.tool_call_id,
                         name = m.name,
+                        AnthropicBlocks = m.AnthropicBlocks,
                     });
                 }
                 messages = list.ToArray();
