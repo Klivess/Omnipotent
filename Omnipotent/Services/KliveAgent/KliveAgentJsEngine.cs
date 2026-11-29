@@ -2,6 +2,7 @@ using Acornima;
 using Acornima.Ast;
 using Jint;
 using Jint.Constraints;
+using Jint.Native;
 using Jint.Runtime;
 using Newtonsoft.Json;
 using Omnipotent.Services.KliveAgent.Models;
@@ -117,6 +118,10 @@ public sealed class KliveAgentJsSession
             options.Constraints.PromiseTimeout = TimeSpan.FromMinutes(30);
             options.Constraints.MaxRecursionDepth = 2_000;
             options.AllowClr(ClrAssemblies);
+            // JSON.stringify asks every object for "toJSON"; on a .NET object that lookup threw (with
+            // ThrowOnUnresolvedMember) before JSON.stringify could do anything, so a script that printed a
+            // .NET list died. A .NET object simply has no toJSON.
+            options.SetMemberAccessor((_, _, member) => member == "toJSON" ? JsValue.Undefined : null);
         });
         engine.SetValue("G", globals);
         engine.SetValue("__host", new KliveAgentJsHost(globals));
@@ -167,6 +172,11 @@ public sealed class KliveAgentJsSession
             var Svc = (name) => { const s = G.GetService(name); if (s === null || s === undefined) throw new Error(__host.NoService(name)); return s; };
             var Dyn = (x) => x, Raw = (x) => x, Aw = (x) => x;
             var sleep = (ms) => G.Delay(ms);
+            var __stringify = JSON.stringify;
+            JSON.stringify = function (value, replacer, space) {
+              if (value !== null && typeof value === 'object' && __host.IsClr(value)) return __host.ToJson(value);
+              return __stringify(value, replacer, space);
+            };
             """);
         return sb.ToString();
     }
@@ -190,8 +200,10 @@ public sealed class KliveAgentJsSession
             return result;
         }
 
+        var queued = Stopwatch.StartNew();
         try { await gate.WaitAsync(stop).ConfigureAwait(false); }
         catch (OperationCanceledException) { return Finish("stopped", "The run was stopped before the script started."); }
+        if (queued.ElapsedMilliseconds >= 50) result.QueueMs = queued.ElapsedMilliseconds;
         try
         {
             globals.TakeOutput();
@@ -212,7 +224,11 @@ public sealed class KliveAgentJsSession
                 ran = true;
                 var newNames = prepared.Names.Where(names.Add).ToList();
                 if (!value.IsUndefined() && !value.IsNull())
+                {
+                    var formatting = Stopwatch.StartNew();
                     globals.Log("Result: " + KliveAgentJsHost.Format(value.ToObject()));
+                    result.FormatMs = formatting.ElapsedMilliseconds;
+                }
                 if (newNames.Count > 0)
                     result.SessionNote = $"Kept for your next scripts: {string.Join(", ", newNames.Take(24))}";
                 return Finish(null);
@@ -234,7 +250,10 @@ public sealed class KliveAgentJsSession
             {
                 result.RunMs = run.ElapsedMilliseconds;
                 ran = true;
-                return Finish("runtime", KliveAgentJsScript.DescribeError(ex, code));
+                var describing = Stopwatch.StartNew();
+                string error = KliveAgentJsScript.DescribeError(ex, code);
+                result.FormatMs = describing.ElapsedMilliseconds;
+                return Finish("runtime", error);
             }
             finally
             {
@@ -387,18 +406,46 @@ internal static class KliveAgentJsScript
 
     private static readonly ConcurrentDictionary<string, List<string>> MembersByTypeName = new(StringComparer.Ordinal);
 
-    private static List<string> MembersOf(string typeName) => MembersByTypeName.GetOrAdd(typeName, name =>
+    /// <summary>Omnipotent's own types by name, read once. Never every loaded assembly: on 29 Nov 2026 that scan
+    /// ("List`1" never matched "List", so it walked every type in the process) held one error for 147 s.</summary>
+    private static readonly Lazy<ILookup<string, Type>> OwnTypesByName = new(() =>
     {
-        string shortName = name.Split('.', '+').Last().Split('`')[0];
-        var type = typeof(KliveAgent).Assembly.GetTypes().FirstOrDefault(t => t.Name == shortName)
-                   ?? AppDomain.CurrentDomain.GetAssemblies().Where(a => !a.IsDynamic)
-                       .SelectMany(a => { try { return a.GetTypes(); } catch { return Type.EmptyTypes; } })
-                       .FirstOrDefault(t => t.Name == shortName);
+        Type[] types;
+        try { types = typeof(KliveAgent).Assembly.GetTypes(); }
+        catch (ReflectionTypeLoadException partial) { types = partial.Types.Where(t => t != null).ToArray()!; }
+        return types.ToLookup(t => t.Name, StringComparer.Ordinal);
+    });
+
+    internal static List<string> MembersOf(string typeName) => MembersByTypeName.GetOrAdd(typeName, name =>
+    {
+        var type = ResolveType(name);
         if (type == null) return new List<string>();
         return type.GetMembers(BindingFlags.Public | BindingFlags.Instance | BindingFlags.Static)
             .Where(m => m is PropertyInfo or FieldInfo || m is MethodInfo { IsSpecialName: false })
             .Select(m => m.Name).Distinct().ToList();
     });
+
+    /// <summary>A type from the name Jint prints: a full name ("System.Collections.Generic.List`1") is looked up
+    /// directly in each loaded assembly; a bare one ("Trader") only among Omnipotent's own types.</summary>
+    internal static Type? ResolveType(string name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return null;
+        if (name.Contains('.'))
+        {
+            foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())
+            {
+                if (assembly.IsDynamic) continue;
+                try
+                {
+                    if (assembly.GetType(name, throwOnError: false) is { } found) return found;
+                }
+                catch { /* a broken assembly: skip it */ }
+            }
+        }
+        string shortName = name.Split('.', '+').Last();
+        return OwnTypesByName.Value[shortName].FirstOrDefault()
+               ?? OwnTypesByName.Value[shortName.Split('`')[0]].FirstOrDefault(t => !t.IsGenericTypeDefinition);
+    }
 }
 
 /// <summary>What JavaScript reaches as <c>__host</c>: printing, and the messages helpers throw.</summary>
@@ -415,6 +462,23 @@ public sealed class KliveAgentJsHost
         if (values == null || values.Length == 0) { globals.Log(""); return; }
         globals.Log(string.Join(" ", values.Select(Format)));
     }
+
+    /// <summary>True for a .NET object reaching JavaScript (a JS object arrives here as ExpandoObject, an array
+    /// as object[]).</summary>
+    public bool IsClr(object? value) => value is not (null or ExpandoObject or object?[] or string or bool or double);
+
+    /// <summary>JSON.stringify for a .NET object or list: a list as a JSON array of its items (plain values as
+    /// they are, objects described in a line, as Log does), anything else as one described line.</summary>
+    public string ToJson(object? value) => value switch
+    {
+        null => "null",
+        string s => JsonConvert.SerializeObject(s),
+        ExpandoObject or object?[] => Format(value),
+        System.Collections.IEnumerable list => JsonConvert.SerializeObject(
+            list.Cast<object?>().Take(200).Select(v => v is null or string or bool or double or int or long or decimal ? v : KliveAgentDynamic.Describe(v, maxItems: 20)).ToList(),
+            Formatting.None),
+        _ => JsonConvert.SerializeObject(KliveAgentDynamic.Describe(value, maxItems: 20)),
+    };
 
     public string NoService(string name)
     {

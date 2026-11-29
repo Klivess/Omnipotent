@@ -39,6 +39,69 @@ namespace Omnipotent.Services.KliveAgent
         private KliveAgentComputer? computer;
         /// <summary>KliveAgent's computer: its own isolated desktop by default, or the host desktop.</summary>
         public KliveAgentComputer Computer => computer ??= new KliveAgentComputer(this);
+
+        private V2.KliveAgentV2Runtime? v2Runtime;
+        private V2.KliveAgentV2Engine? v2Engine;
+
+        /// <summary>What v2 runs share: the catalog of routes, services and types, the route caller, the Roslyn host.</summary>
+        internal V2.KliveAgentV2Runtime V2 => LazyInitializer.EnsureInitialized(ref v2Runtime, () => new V2.KliveAgentV2Runtime(this))!;
+
+        /// <summary>The v2 run loop (see Services/KliveAgent/V2).</summary>
+        internal V2.KliveAgentV2Engine V2Engine => LazyInitializer.EnsureInitialized(ref v2Engine, () => new V2.KliveAgentV2Engine(this))!;
+
+        /// <summary>Whether a turn runs on the v2 engine: the conversation's own choice, else the KliveAgent_Engine
+        /// setting ("v1" until the goal suite passes). A spoken conversation stays on v1.</summary>
+        internal async Task<bool> UsesV2EngineAsync(string conversationId)
+        {
+            if (Talk.GetListener(conversationId) != null) return false;
+            if (conversations.TryGetValue(conversationId, out var conversation) && NormalizeEngine(conversation.Engine) is { } own)
+                return own == "v2";
+            string engine = await GetStringOmniSetting("KliveAgent_Engine", "v1", false, false) ?? "v1";
+            return string.Equals(engine.Trim(), "v2", StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal static string? NormalizeEngine(string? engine) =>
+            (engine ?? "").Trim().ToLowerInvariant() switch { "v1" => "v1", "v2" => "v2", _ => null };
+
+        /// <summary>Sets the engine a conversation's turns run on ("v1", "v2", or null/"default" to follow the setting).</summary>
+        internal async Task<bool> SetConversationEngineAsync(string conversationId, string? engine)
+        {
+            if (!IsSafeIdentifier(conversationId)) return false;
+            try { await EnsureConversationLoadedAsync(conversationId); } catch (IOException) { }
+            if (!conversations.TryGetValue(conversationId, out var conversation)) return false;
+            lock (ConversationSync(conversationId)) conversation.Engine = NormalizeEngine(engine);
+            await PersistConversationAsync(conversation);
+            return true;
+        }
+
+        /// <summary>The engine a chat message asked for: pins the conversation to it (creating the entry for a new
+        /// chat, whose first message then runs on it). "default" clears the pin; null changes nothing.</summary>
+        internal async Task PinConversationEngineAsync(string conversationId, string? engine)
+        {
+            if (engine == null || !IsSafeIdentifier(conversationId)) return;
+            try { await EnsureConversationLoadedAsync(conversationId); } catch (IOException) { }
+            var conversation = conversations.GetOrAdd(conversationId, id => new AgentConversation { ConversationId = id, SourceChannel = AgentSourceChannel.API });
+            lock (ConversationSync(conversationId)) conversation.Engine = NormalizeEngine(engine);
+        }
+
+        /// <summary>A new, empty conversation pinned to an engine (the goal suite runs each goal in its own).</summary>
+        internal string CreateConversation(string? engine, AgentSourceChannel channel = AgentSourceChannel.API)
+        {
+            string id = Guid.NewGuid().ToString("N");
+            conversations[id] = new AgentConversation { ConversationId = id, SourceChannel = channel, Engine = NormalizeEngine(engine) };
+            return id;
+        }
+
+        /// <summary>A finished run's status. v1 runs: Success. v2 runs carry an outcome, and only "failed" is a
+        /// failed run: a goal that ended partial, blocked or waiting for Klives's OK finished honestly, and
+        /// showing it red would hide the question it asks (the outcome says how the goal went).</summary>
+        internal static AgentTaskStatus RunStatusFor(AgentChatResponse response) =>
+            response.Outcome switch
+            {
+                null => response.Success ? AgentTaskStatus.Completed : AgentTaskStatus.Failed,
+                "failed" => AgentTaskStatus.Failed,
+                _ => AgentTaskStatus.Completed,
+            };
         private KliveAgentSecretGuard? secretGuard;
         /// <summary>Keeps literal secrets out of what a run stores and serves. See KliveAgentSecretGuard.</summary>
         public KliveAgentSecretGuard SecretGuard =>
@@ -407,6 +470,16 @@ namespace Omnipotent.Services.KliveAgent
                 _ = Task.Run(() => WarmCodebaseAsync(serviceToken, generation), serviceToken);
                 // The page's cache statistics read from memory after this; only new lines are parsed later.
                 PromptCache.Warm();
+                // v2's catalog and script host, off the request path, when v2 is the engine.
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        string engine = await GetStringOmniSetting("KliveAgent_Engine", "v1", false, false) ?? "v1";
+                        if (string.Equals(engine.Trim(), "v2", StringComparison.OrdinalIgnoreCase)) V2.WarmInBackground();
+                    }
+                    catch { /* the first v2 run warms it */ }
+                }, serviceToken);
 
                 // Background watchdog: cancels hung (zero-progress) runs and evicts stale pending entries.
                 _ = RunPendingRunWatchdogAsync(serviceToken);
@@ -621,15 +694,21 @@ namespace Omnipotent.Services.KliveAgent
             // Process through the brain. Everything it reports for the record (script results, activity
             // lines) passes the secret guard first, so neither the run nor the conversation holds a
             // literal key; the brain keeps its own real results for the model.
-            var response = SecretGuard.MaskResponse(await brain.ProcessMessageAsync(message, conversation, senderName,
-                SecretGuard.Wrap(onProgress), cancellationToken, runControl, onSteeringApplied, messageAttachments, background))!;
+            // Which engine runs this turn: KliveAgent_Engine "v1" (default until the goal suite passes) or "v2".
+            // A spoken conversation stays on v1, whose talk path keeps state v2 doesn't have yet.
+            bool useV2 = await UsesV2EngineAsync(conversation.ConversationId);
+            var response = SecretGuard.MaskResponse(await (useV2
+                ? V2Engine.ProcessMessageAsync(message, conversation, senderName,
+                    SecretGuard.Wrap(onProgress), cancellationToken, runControl, onSteeringApplied, messageAttachments, background)
+                : brain.ProcessMessageAsync(message, conversation, senderName,
+                    SecretGuard.Wrap(onProgress), cancellationToken, runControl, onSteeringApplied, messageAttachments, background)))!;
 
             if (expectedServiceGeneration.HasValue
                 && expectedServiceGeneration.Value != Volatile.Read(ref serviceGeneration))
                 throw new OperationCanceledException(
                     "KliveAgent restarted before this run could commit its terminal state.");
             await CompleteConversationTurnAsync(conversation, requestId, response,
-                !cancellationToken.IsCancellationRequested ? (response.Success ? "completed" : "failed")
+                !cancellationToken.IsCancellationRequested ? (RunStatusFor(response) == AgentTaskStatus.Completed ? "completed" : "failed")
                 : runControl?.StopReason == AgentChatRunControl.StopReasonShutdown ? "interrupted" : "cancelled");
 
             // CompleteConversationTurnAsync already awaited the durable conversation write.
@@ -658,138 +737,6 @@ namespace Omnipotent.Services.KliveAgent
             return false;
         }
 
-        private async Task<AgentChatResponse> QueueIncomingApiMessageLegacyAsync(
-            string message,
-            string conversationId = null,
-            string senderName = null)
-        {
-            if (!TryGetApiAvailability(out _, out var availabilityMessage))
-            {
-                return new AgentChatResponse
-                {
-                    Success = false,
-                    Response = availabilityMessage,
-                    ErrorMessage = availabilityMessage
-                };
-            }
-
-            var enabled = await GetBoolOmniSetting("KliveAgent_Enabled", defaultValue: true);
-            if (!enabled)
-            {
-                return new AgentChatResponse
-                {
-                    Success = false,
-                    Response = "KliveAgent is currently disabled.",
-                    ErrorMessage = "KliveAgent is disabled via OmniSettings."
-                };
-            }
-
-            if (string.IsNullOrEmpty(conversationId))
-            {
-                conversationId = Guid.NewGuid().ToString("N");
-            }
-
-            var pendingResponse = new AgentPendingChatResponse
-            {
-                ConversationId = conversationId,
-                // Carry the user's prompt so a page that reloads mid-run can re-render the turn before
-                // it has been persisted to the conversation file.
-                UserMessage = message,
-                // No canned placeholder — the bubble fills with the agent's real prose + code as it
-                // streams in (or its final answer for a no-script reply).
-                Response = string.Empty,
-                CancellationSource = new CancellationTokenSource()
-            };
-
-            pendingApiResponses[pendingResponse.RequestId] = pendingResponse;
-            var runToken = pendingResponse.CancellationSource.Token;
-
-            _ = Task.Run(async () =>
-            {
-                try
-                {
-                    // Stream the agent's prose + the scripts it runs into the pending response so the
-                    // poller shows it talking while it works, with code appearing as it executes. Every
-                    // update also bumps LastProgressAt — the heartbeat the stall watchdog watches.
-                    var response = await HandleIncomingMessage(message, AgentSourceChannel.API, conversationId, senderName,
-                        onProgress: update =>
-                        {
-                            if (update.Text != null) pendingResponse.Response = update.Text;
-                            // COPY-ON-WRITE the live lists: the poll route serializes this object from another
-                            // thread, and Newtonsoft throws "Collection was modified" (→ HTTP 500 on the poll)
-                            // if it enumerates a List while we mutate it. Always hand the reader a fresh,
-                            // immutable snapshot instead of mutating/sharing the run's live list.
-                            if (update.Scripts != null) pendingResponse.ScriptsExecuted = new List<AgentScriptResult>(update.Scripts);
-                            pendingResponse.Iteration = update.Iteration;
-                            pendingResponse.Phase = update.Phase;
-                            pendingResponse.StatusNote = update.StatusNote;
-                            pendingResponse.PromptTokens = update.PromptTokens;
-                            pendingResponse.CompletionTokens = update.CompletionTokens;
-                            if (update.NewActivity != null)
-                                pendingResponse.Activity = new List<AgentActivityEvent>(pendingResponse.Activity) { update.NewActivity };
-                            // Computer-use: stream the latest annotated frame (video) + any approval card.
-                            if (update.Frame != null) pendingResponse.LatestFrame = Convert.ToBase64String(update.Frame);
-                            if (update.Approval != null)
-                                pendingResponse.PendingApproval = update.Approval.Status == "pending" ? update.Approval : null;
-                            pendingResponse.LastProgressAt = DateTime.UtcNow;
-                        },
-                        cancellationToken: runToken);
-                    pendingResponse.FinalResponse = response;
-                    pendingResponse.Phase = "final";
-                    pendingResponse.Status = runToken.IsCancellationRequested
-                        ? AgentTaskStatus.Cancelled
-                        : response.Success ? AgentTaskStatus.Completed : AgentTaskStatus.Failed;
-                    pendingResponse.ErrorMessage = response.Success ? null : response.ErrorMessage;
-
-                    if (conversations.TryGetValue(conversationId, out var conversation))
-                    {
-                        await PersistConversationAsync(conversation);
-                    }
-                }
-                catch (OperationCanceledException)
-                {
-                    pendingResponse.Status = AgentTaskStatus.Cancelled;
-                    pendingResponse.ErrorMessage = "Run was stopped.";
-                    pendingResponse.FinalResponse = new AgentChatResponse
-                    {
-                        Success = false,
-                        ConversationId = conversationId,
-                        Response = string.IsNullOrWhiteSpace(pendingResponse.Response)
-                            ? "_(Run stopped before completion.)_"
-                            : pendingResponse.Response,
-                        ErrorMessage = "Run was stopped."
-                    };
-                }
-                catch (Exception ex)
-                {
-                    pendingResponse.Status = AgentTaskStatus.Failed;
-                    pendingResponse.ErrorMessage = ex.Message;
-                    pendingResponse.FinalResponse = new AgentChatResponse
-                    {
-                        Success = false,
-                        ConversationId = conversationId,
-                        Response = "KliveAgent failed while completing the request.",
-                        ErrorMessage = ex.ToString()
-                    };
-                }
-                finally
-                {
-                    pendingResponse.CompletedAt = DateTime.UtcNow;
-                    pendingResponse.LastProgressAt = DateTime.UtcNow;
-                    try { pendingResponse.CancellationSource?.Dispose(); } catch { }
-                }
-            });
-
-            return new AgentChatResponse
-            {
-                Success = true,
-                ConversationId = conversationId,
-                Response = pendingResponse.Response,
-                IsPending = true,
-                PendingRequestId = pendingResponse.RequestId
-            };
-        }
-
         public async Task<AgentChatResponse> QueueIncomingApiMessageAsync(
             string message,
             string conversationId = null,
@@ -798,7 +745,8 @@ namespace Omnipotent.Services.KliveAgent
             IReadOnlyList<AgentAttachment>? messageAttachments = null,
             AgentPendingChatResponse? resumedFrom = null,
             bool background = false,
-            bool allowAutoResume = true)
+            bool allowAutoResume = true,
+            AgentSourceChannel sourceChannel = AgentSourceChannel.API)
         {
             if (!TryGetApiAvailability(out _, out var availabilityMessage))
                 return new AgentChatResponse { Success = false, Response = availabilityMessage, ErrorMessage = availabilityMessage };
@@ -955,7 +903,7 @@ namespace Omnipotent.Services.KliveAgent
                 var conversation = conversations.GetOrAdd(conversationId, _ => new AgentConversation
                 {
                     ConversationId = conversationId,
-                    SourceChannel = AgentSourceChannel.API
+                    SourceChannel = sourceChannel
                 });
                 string acceptedMessageId = null;
                 try
@@ -997,7 +945,7 @@ namespace Omnipotent.Services.KliveAgent
                     {
                         var response = await HandleIncomingMessage(
                             message,
-                            AgentSourceChannel.API,
+                            sourceChannel,
                             conversationId,
                             senderName,
                             onProgress: update =>
@@ -1052,8 +1000,9 @@ namespace Omnipotent.Services.KliveAgent
                         {
                             pending.FinalResponse = response;
                             pending.Phase = "final";
+                            pending.Outcome = response.Outcome;
                             pending.Status = !runToken.IsCancellationRequested
-                                ? response.Success ? AgentTaskStatus.Completed : AgentTaskStatus.Failed
+                                ? RunStatusFor(response)
                                 : MarkStopped(pending);
                             pending.ErrorMessage = response.Success ? null : response.ErrorMessage;
                             TouchRunLocked(pending);
@@ -1207,11 +1156,21 @@ namespace Omnipotent.Services.KliveAgent
         /// continuing as well would do the work twice.
         /// </summary>
         public async Task<AgentChatResponse> RunDurableAsync(string message, string conversationId, string senderName,
-            bool background = true, CancellationToken cancellationToken = default)
+            bool background = true, CancellationToken cancellationToken = default,
+            AgentSourceChannel sourceChannel = AgentSourceChannel.API, bool allowAutoResume = false)
         {
             var receipt = await QueueIncomingApiMessageAsync(message, conversationId, senderName,
-                background: background, allowAutoResume: false);
+                background: background, allowAutoResume: allowAutoResume, sourceChannel: sourceChannel);
             if (!receipt.IsPending || string.IsNullOrEmpty(receipt.PendingRequestId)) return receipt;
+            // A message sent while a run is already working in the conversation steers that run, whose own
+            // caller gets its answer. Waiting here too would send the same answer twice (two Discord DMs).
+            if (receipt.WasSteering)
+                return new AgentChatResponse
+                {
+                    Success = true, ConversationId = receipt.ConversationId, PendingRequestId = receipt.PendingRequestId,
+                    WasSteering = true, AcceptedMessageId = receipt.AcceptedMessageId,
+                    Response = "_(Added to the run that's already working; its answer follows.)_",
+                };
 
             string requestId = receipt.PendingRequestId;
             while (true)
@@ -1566,8 +1525,12 @@ namespace Omnipotent.Services.KliveAgent
                 return "Nice try. KliveAgent only takes orders from Klives.";
             }
 
+            // Through the run queue like the website, not straight into HandleIncomingMessage: a DM run gets a
+            // run record, Stop, the stall watchdog and the live view, and survives a restart (it resumes,
+            // and Klives gets the result by DM like any unwatched run).
             var conversationId = $"discord-{channelId}";
-            var response = await HandleIncomingMessage(message, AgentSourceChannel.Discord, conversationId, "Klives");
+            var response = await RunDurableAsync(message, conversationId, "Klives", background: false,
+                sourceChannel: AgentSourceChannel.Discord, allowAutoResume: true);
             return response.Response;
         }
 
@@ -1699,7 +1662,8 @@ namespace Omnipotent.Services.KliveAgent
                             ? new List<AgentScriptResult>(response.ScriptsExecuted)
                             : null,
                         Timestamp = DateTime.UtcNow,
-                        DeliveryStatus = deliveryStatus
+                        DeliveryStatus = deliveryStatus,
+                        Outcome = response?.Outcome,
                     });
                 }
                 else
@@ -1712,6 +1676,7 @@ namespace Omnipotent.Services.KliveAgent
                         ? new List<AgentScriptResult>(response.ScriptsExecuted)
                         : agentMessage.ScriptResults;
                     agentMessage.DeliveryStatus = deliveryStatus;
+                    agentMessage.Outcome = response?.Outcome ?? agentMessage.Outcome;
                 }
                 conversation.LastUpdated = DateTime.UtcNow;
             }
@@ -1753,6 +1718,7 @@ namespace Omnipotent.Services.KliveAgent
                     ConversationId = source.ConversationId,
                     ClientMessageId = source.ClientMessageId,
                     Status = source.Status,
+                    Outcome = source.Outcome,
                     UserMessage = source.UserMessage,
                     Attachments = source.Attachments?.ToList() ?? new(),
                     SenderName = source.SenderName,
@@ -2733,12 +2699,19 @@ namespace Omnipotent.Services.KliveAgent
         {
             string prompt = (run.UserMessage ?? "").Trim().ReplaceLineEndings(" ");
             if (prompt.Length > 140) prompt = prompt[..140].TrimEnd() + "…";
-            string head = run.Status switch
+            // A v2 run's outcome says how the goal went; its status only says the run itself ended.
+            string head = (run.Status == AgentTaskStatus.Completed ? run.Outcome : null) switch
             {
-                AgentTaskStatus.Completed => "✅ **KliveAgent finished** your request",
-                AgentTaskStatus.Interrupted => "⚠️ **KliveAgent was interrupted** working on",
-                AgentTaskStatus.Cancelled => "⚠️ **KliveAgent stopped** working on",
-                _ => "⚠️ **KliveAgent couldn't finish**",
+                "needs_you" => "❓ **KliveAgent needs your OK** to go on with",
+                "partial" => "⚠️ **KliveAgent got partway** through",
+                "blocked" => "⛔ **KliveAgent is blocked** on",
+                _ => run.Status switch
+                {
+                    AgentTaskStatus.Completed => "✅ **KliveAgent finished** your request",
+                    AgentTaskStatus.Interrupted => "⚠️ **KliveAgent was interrupted** working on",
+                    AgentTaskStatus.Cancelled => "⚠️ **KliveAgent stopped** working on",
+                    _ => "⚠️ **KliveAgent couldn't finish**",
+                },
             };
             // Deliberately never the reply itself: it may carry credentials Klives asked for, and
             // those belong on the authenticated dashboard, not in a Discord message.
@@ -2989,7 +2962,8 @@ namespace Omnipotent.Services.KliveAgent
                         .ToList(),
                     RecentRuns = GetPendingApiResponses(conversationId)
                         .Take(20)
-                        .ToList()
+                        .ToList(),
+                    Engine = conversation.Engine,
                 };
             }
         }
@@ -3013,7 +2987,8 @@ namespace Omnipotent.Services.KliveAgent
                 ? null
                 : new List<AgentScriptResult>(message.ScriptResults),
             SenderName = message.SenderName,
-            DeliveryStatus = message.DeliveryStatus
+            DeliveryStatus = message.DeliveryStatus,
+            Outcome = message.Outcome,
         };
 
         public List<AgentCapabilityDefinition> GetCapabilities(string? category = null)

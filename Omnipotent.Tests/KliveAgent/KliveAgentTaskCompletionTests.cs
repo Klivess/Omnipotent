@@ -166,7 +166,35 @@ public sealed class KliveAgentTaskCompletionTests
         Assert.Contains("EVERY part", task);
 
         string question = KliveAgentBrain.BuildStepGuidance(outputBroken: false, cleanProgress: true, taskMode: false);
-        Assert.Contains("final text-only answer NOW", question);
+        Assert.Contains("take the next step with a tool now", question);
+    }
+
+    [Fact]
+    public void StepGuidance_NeverTellsTheModelToStopLooking()
+    {
+        // 29 Nov 2026: "give the final text-only answer NOW … do NOT run more lookups" after one clean step
+        // ended the voice-channel chat and half of the Alpha Lab batches ("Stopping here as you asked").
+        foreach (bool broken in new[] { false, true })
+            foreach (bool clean in new[] { false, true })
+                foreach (bool task in new[] { false, true })
+                {
+                    string guidance = KliveAgentBrain.BuildStepGuidance(broken, clean, task);
+                    Assert.DoesNotContain("answer NOW", guidance);
+                    Assert.DoesNotContain("do NOT run more lookups", guidance);
+                    Assert.DoesNotContain("STOP", guidance);
+                }
+    }
+
+    [Fact]
+    public void AnyToolOrScript_MakesTheRunATask_AndBackgroundRunsStartAsOne()
+    {
+        Assert.True(KliveAgentBrain.StartsAsTask(background: true));
+        Assert.False(KliveAgentBrain.StartsAsTask(background: false));
+        Assert.True(KliveAgentBrain.StepMakesTask(new (bool, string?)[] { (true, "execute_js") }));
+        Assert.True(KliveAgentBrain.StepMakesTask(new (bool, string?)[] { (false, "omnitrader_research") }));
+        Assert.True(KliveAgentBrain.StepMakesTask(new (bool, string?)[] { (false, "run_powershell") }));
+        Assert.False(KliveAgentBrain.StepMakesTask(new (bool, string?)[] { (false, null) }));
+        Assert.False(KliveAgentBrain.StepMakesTask(Array.Empty<(bool, string?)>()));
     }
 
     [Theory]
@@ -178,8 +206,34 @@ public sealed class KliveAgentTaskCompletionTests
     [InlineData("Done — here are the keys. Let me know if you want me to set up a second app.", false)]
     [InlineData("Everything is set up. If you want, I'll also enable 2FA next.", false)]
     [InlineData("", false)]
-    public void UnfinishedTaskReply_IsTheOneThatAnnouncesItsNextStep(string reply, bool unfinished) =>
+    // The 29 Nov voice-channel chat, turn by turn.
+    [InlineData("I haven't joined yet. I have the details I need: channel 1463678795113300000 sits in the Hypixel server. Should I join with that browser account now?", true)]
+    [InlineData("I haven't joined the channel yet. I'll check that next and join channel 1463678795113300000 if the bot supports it.", true)]
+    [InlineData("I haven't joined channel 1463678795113300000 yet, and I can't confirm the bot can join voice. The next step is to check the bot's Discord client.", true)]
+    // Other audited endings.
+    [InlineData("The C: drive is 249.4 GB with about 23 GB free. I could only account for about 37 GB, so I can't yet say what's filling it. Want me to try the elevated scan?", true)]
+    [InlineData("I've listed the 21 services, but I haven't updated anything yet. Which one do you want?", true)]
+    [InlineData("No dedicated PowerShell tool, and I haven't verified that scripts can launch processes. Want me to test that?", true)]
+    [InlineData("OmniTrader has 14 deployments in its database: 10 are running and 4 are stopped.", false)]
+    // Asking first is right before deleting data or paying.
+    [InlineData("I found 4.8 GB of temp files I haven't cleared yet. Want me to delete them?", false)]
+    [InlineData("The tickets aren't booked yet: the checkout needs card details. Should I pay with the saved card?", false)]
+    public void UnfinishedTaskReply_AnnouncesOffersOrDefersTheWork(string reply, bool unfinished) =>
         Assert.Equal(unfinished, KliveAgentBrain.LooksLikeUnfinishedTaskReply(reply));
+
+    [Theory]
+    [InlineData("I don't know yet, boss. I haven't checked the Alpha Lab logs, so I can't say why it's offline.", true)]
+    [InlineData("Ha, I haven't got feelings, but thanks for asking.", false)]
+    [InlineData("Hey Klives. What's up?", false)]
+    public void UnfinishedTaskReply_InAChatRun_NeedsTheWorkItSkipped(string reply, bool unfinished) =>
+        Assert.Equal(unfinished, KliveAgentBrain.LooksLikeUnfinishedTaskReply(reply, taskMode: false));
+
+    [Fact]
+    public void UnfinishedReplyGuidance_SaysTheRequestIsTheApproval()
+    {
+        Assert.Contains("request is your approval", KliveAgentBrain.UnfinishedReplyGuidance);
+        Assert.Contains("deleting data, spending money, or messaging someone he didn't name", KliveAgentBrain.UnfinishedReplyGuidance);
+    }
 
     [Theory]
     [InlineData("computer_navigate", true)]

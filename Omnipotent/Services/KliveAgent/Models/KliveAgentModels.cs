@@ -239,6 +239,11 @@ namespace Omnipotent.Services.KliveAgent.Models
         /// user message, which is persisted before the agent starts so a reload never loses it.</summary>
         [JsonProperty("deliveryStatus")]
         public string? DeliveryStatus { get; set; }
+
+        /// <summary>On an agent message from a v2 run: how the goal ended (done, partial, blocked, failed,
+        /// needs_you, stopped). Kept here so a conversation opened later still shows it after the run record is gone.</summary>
+        [JsonProperty("outcome", NullValueHandling = NullValueHandling.Ignore)]
+        public string? Outcome { get; set; }
     }
 
     public class AgentConversation
@@ -257,6 +262,11 @@ namespace Omnipotent.Services.KliveAgent.Models
 
         [JsonProperty("sourceChannel")]
         public AgentSourceChannel SourceChannel { get; set; }
+
+        /// <summary>The engine this conversation's turns run on: "v1", "v2", or null for the KliveAgent_Engine
+        /// setting. Lets Klives try v2 in one chat (and the goal suite run each engine) without switching all of them.</summary>
+        [JsonProperty("engine", NullValueHandling = NullValueHandling.Ignore)]
+        public string? Engine { get; set; }
     }
 
     public class AgentScriptResult
@@ -288,6 +298,16 @@ namespace Omnipotent.Services.KliveAgent.Models
         /// <summary>How long the compiled script ran. Null when nothing ran.</summary>
         [JsonProperty("runMs", NullValueHandling = NullValueHandling.Ignore)]
         public long? RunMs { get; set; }
+
+        /// <summary>How long the script waited for its session (an earlier script still holding it). Null when
+        /// it did not wait, or on records from before 2026-11-29.</summary>
+        [JsonProperty("queueMs", NullValueHandling = NullValueHandling.Ignore)]
+        public long? QueueMs { get; set; }
+
+        /// <summary>How long describing the result or the error took after the run. Null on records from before
+        /// 2026-11-29. On 29 Nov one error took 147 s here while the script itself ran 325 ms.</summary>
+        [JsonProperty("formatMs", NullValueHandling = NullValueHandling.Ignore)]
+        public long? FormatMs { get; set; }
 
         /// <summary>True for the first script a session compiled (the one that used to be slow).</summary>
         [JsonProperty("coldStart", DefaultValueHandling = DefaultValueHandling.Ignore)]
@@ -743,6 +763,11 @@ namespace Omnipotent.Services.KliveAgent.Models
 
         [JsonProperty("attachmentIds")]
         public List<string> AttachmentIds { get; set; } = new();
+
+        /// <summary>The page's per-chat engine switch: "v1", "v2" or "default". Pins the conversation (a new one
+        /// included) before the message runs; absent leaves the conversation's choice as it is.</summary>
+        [JsonProperty("engine")]
+        public string? Engine { get; set; }
     }
 
     public class AgentAttachment
@@ -768,6 +793,11 @@ namespace Omnipotent.Services.KliveAgent.Models
 
         [JsonProperty("scriptsExecuted")]
         public List<AgentScriptResult> ScriptsExecuted { get; set; } = new();
+
+        /// <summary>How a v2 run ended: done | partial | blocked | failed | needs_you | stopped. Null from the v1
+        /// engine, where a reply was the end whatever it said. <see cref="Success"/> is true only for done.</summary>
+        [JsonProperty("outcome", NullValueHandling = NullValueHandling.Ignore)]
+        public string? Outcome { get; set; }
 
         [JsonProperty("success")]
         public bool Success { get; set; }
@@ -879,6 +909,11 @@ namespace Omnipotent.Services.KliveAgent.Models
 
         [JsonProperty("status")]
         public AgentTaskStatus Status { get; set; } = AgentTaskStatus.Running;
+
+        /// <summary>How a v2 run ended: done, partial, blocked, failed, needs_you or stopped (null while it runs,
+        /// and on v1 runs). Status says whether the run itself finished; this says whether the goal did.</summary>
+        [JsonProperty("outcome", NullValueHandling = NullValueHandling.Ignore)]
+        public string? Outcome { get; set; }
 
         /// <summary>The user's original message for this turn. Carried here so a page that reloads
         /// mid-run can render the prompt+streaming-answer pair before the turn is persisted to the
@@ -1160,6 +1195,10 @@ namespace Omnipotent.Services.KliveAgent.Models
 
         [JsonProperty("recentRuns")]
         public List<AgentPendingChatResponse> RecentRuns { get; set; } = new();
+
+        /// <summary>The conversation's own engine choice ("v1" / "v2"), null when it follows the setting.</summary>
+        [JsonProperty("engine", NullValueHandling = NullValueHandling.Ignore)]
+        public string? Engine { get; set; }
     }
 
     public class AgentLongTermJobRequest

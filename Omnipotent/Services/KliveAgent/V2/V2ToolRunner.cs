@@ -1,0 +1,359 @@
+using System.Collections;
+using System.Diagnostics;
+using System.Reflection;
+using System.Text;
+using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
+using Omnipotent.Services.KliveAgent.Models;
+
+namespace Omnipotent.Services.KliveAgent.V2;
+
+/// <summary>What one tool call produced. A held action is not run: the engine asks Klives.</summary>
+internal sealed record ToolOutcome(bool Success, string Text, long ElapsedMs, AgentScriptResult? Script = null, string? HeldReason = null,
+    byte[]? Frame = null, string? WallKey = null);
+
+/// <summary>
+/// Runs v2's tools. Each returns its whole output (the engine stores it and shows a view). Actions pass the
+/// policy first: a route, a script or a shell command that deletes, spends or messages without the request
+/// asking for it comes back held, and is not run.
+/// </summary>
+internal sealed class V2ToolRunner
+{
+    private readonly KliveAgent agent;
+    private readonly KliveAgentV2Runtime runtime;
+    private readonly ScriptGlobals globals;
+    private readonly KliveAgentScriptEngine.ScriptExecutionSession? scripts;
+    private readonly AgentResultStore results;
+    private readonly Func<string> goal;
+    private readonly string conversationId;
+    private readonly CancellationToken cancellationToken;
+
+    public V2ToolRunner(KliveAgent agent, KliveAgentV2Runtime runtime, ScriptGlobals globals, KliveAgentScriptEngine.ScriptExecutionSession? scripts,
+        AgentResultStore results, Func<string> goal, string conversationId, CancellationToken cancellationToken)
+    {
+        this.agent = agent;
+        this.runtime = runtime;
+        this.globals = globals;
+        this.scripts = scripts;
+        this.results = results;
+        this.goal = goal;
+        this.conversationId = conversationId;
+        this.cancellationToken = cancellationToken;
+    }
+
+    private static JObject Args(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return new JObject();
+        try { return JToken.Parse(json) as JObject ?? new JObject(); }
+        catch (JsonException) { return new JObject(); }
+    }
+
+    private static string? S(JObject a, string name) => a[name]?.Type == JTokenType.String ? (string?)a[name] : a[name]?.ToString(Formatting.None);
+    private static int I(JObject a, string name, int fallback) => a[name]?.Type is JTokenType.Integer or JTokenType.Float ? (int)a[name]! : int.TryParse(S(a, name), out int v) ? v : fallback;
+    private static bool B(JObject a, string name) => a[name]?.Type == JTokenType.Boolean ? (bool)a[name]! : string.Equals(S(a, name), "true", StringComparison.OrdinalIgnoreCase);
+
+    public async Task<ToolOutcome> RunAsync(string tool, string? argumentsJson)
+    {
+        var a = Args(argumentsJson);
+        var timer = Stopwatch.StartNew();
+        try
+        {
+            return tool switch
+            {
+                V2Tools.Find => await FindAsync(a, timer),
+                V2Tools.Describe => await DescribeAsync(a, timer),
+                V2Tools.CallRoute => await CallRouteAsync(a, timer),
+                V2Tools.ServiceOp => await ServiceOpAsync(a, timer),
+                V2Tools.RunCSharp => await RunCSharpAsync(a, timer),
+                V2Tools.Inspect => await InspectAsync(a, timer),
+                V2Tools.ReadResult => new ToolOutcome(true, results.Read(S(a, "id") ?? "", S(a, "select"), S(a, "where"), I(a, "page", 1), I(a, "pageSize", 50)), timer.ElapsedMilliseconds),
+                V2Tools.Shell => await ShellAsync(a, timer),
+                V2Tools.Computer => await ComputerAsync(a, timer),
+                V2Tools.Web => await NativeAsync(S(a, "action") == "fetch" ? "web_fetch" : "web_search", a, timer),
+                V2Tools.Memory => await MemoryAsync(a, timer),
+                V2Tools.AgentTool => await AgentToolAsync(a, timer),
+                _ => new ToolOutcome(false, $"There is no tool called \"{tool}\". The tools are: {string.Join(", ", V2Tools.Definitions.Select(t => t.function.name))}.", 0),
+            };
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            return new ToolOutcome(false, $"{tool} failed: {ex.GetType().Name}: {ex.Message}", timer.ElapsedMilliseconds);
+        }
+    }
+
+    private async Task<ToolOutcome> FindAsync(JObject a, Stopwatch timer)
+    {
+        string query = S(a, "query") ?? "";
+        var catalog = await runtime.GetCatalogAsync(cancellationToken);
+        var hits = catalog.Find(query, S(a, "kinds"));
+        var sb = new StringBuilder();
+        foreach (var hit in hits) sb.AppendLine($"{hit.Id}  —  {hit.Summary}");
+        string memories = await SafeNative("recall_memories", new JObject { ["query"] = query, ["maxResults"] = 5 });
+        if (!string.IsNullOrWhiteSpace(memories) && !memories.Contains("No memories", StringComparison.OrdinalIgnoreCase))
+            sb.AppendLine().AppendLine("From memory:").AppendLine(memories.Trim());
+        if (sb.Length == 0) sb.Append($"Nothing matches \"{query}\". Try other words, or describe a service (describe id:\"service:<Name>\").");
+        return new ToolOutcome(true, sb.ToString().TrimEnd(), timer.ElapsedMilliseconds);
+    }
+
+    private async Task<string> SafeNative(string tool, JObject args)
+    {
+        try { return await KliveAgentBrain.DispatchNativeToolAsync(globals, tool, args.ToString(Formatting.None)); }
+        catch (Exception ex) { return $"{tool} failed: {ex.Message}"; }
+    }
+
+    private async Task<ToolOutcome> DescribeAsync(JObject a, Stopwatch timer)
+    {
+        string id = S(a, "id") ?? "";
+        if (id.Equals("computer", StringComparison.OrdinalIgnoreCase) || id.StartsWith("computer_", StringComparison.OrdinalIgnoreCase))
+        {
+            var tools = KliveAgentComputer.BuildContainerToolDefinitions(visionEnabled: true);
+            if (id.StartsWith("computer_", StringComparison.OrdinalIgnoreCase) && tools.FirstOrDefault(t => t.function.name == id) is { } one)
+                return new ToolOutcome(true, $"{one.function.name}: {one.function.description}\nArguments: {JsonConvert.SerializeObject(one.function.parameters)}", timer.ElapsedMilliseconds);
+            var sb = new StringBuilder("Your desktop's tools (call computer tool:\"<name>\" args:{…}; describe id:\"computer_<name>\" for one tool's arguments). "
+                + "computer_browser_action and computer_cdp drive the browser by its page structure, which is more reliable than clicking pixels.\n");
+            foreach (var tool in tools)
+            {
+                string description = tool.function.description ?? "";
+                int stop = description.IndexOf(". ", StringComparison.Ordinal);
+                sb.AppendLine($"{tool.function.name} — {(stop > 0 ? description[..(stop + 1)] : description)}");
+            }
+            return new ToolOutcome(true, sb.ToString().TrimEnd(), timer.ElapsedMilliseconds);
+        }
+        var catalog = await runtime.GetCatalogAsync(cancellationToken);
+        return new ToolOutcome(true, catalog.Describe(id, I(a, "page", 1)), timer.ElapsedMilliseconds);
+    }
+
+    private async Task<ToolOutcome> CallRouteAsync(JObject a, Stopwatch timer)
+    {
+        string method = (S(a, "method") ?? "GET").Trim().ToUpperInvariant();
+        string path = S(a, "path") ?? "";
+        var catalog = await runtime.GetCatalogAsync(cancellationToken);
+        var route = catalog.Route(method, path);
+        if (route == null)
+        {
+            var near = catalog.NearRoutes(path);
+            return new ToolOutcome(false, $"There is no route {method} {OmniCatalog.NormalizePath(path)}."
+                + (near.Count > 0 ? " Closest real routes: " + string.Join(", ", near) + "." : " find will list routes by what they do."), timer.ElapsedMilliseconds);
+        }
+        var decision = ActionPolicy.ForRoute(route, goal());
+        if (decision.Verdict == PolicyVerdict.Refuse) return new ToolOutcome(false, $"Not called: {decision.Reason}.", timer.ElapsedMilliseconds);
+        if (decision.Verdict == PolicyVerdict.Hold) return new ToolOutcome(false, $"Held for Klives: {decision.Reason}.", timer.ElapsedMilliseconds, HeldReason: decision.Reason);
+
+        var response = await runtime.Routes.CallAsync(method, path.StartsWith('/') ? path : "/" + path, a["query"] as JObject, a["body"], TimeSpan.FromMinutes(5), cancellationToken);
+        string text = $"HTTP {response.Status}\n{response.Text}";
+        string? wall = response.Ok ? null : $"{route.Id}#{response.Status}";
+        return new ToolOutcome(response.Ok, text, timer.ElapsedMilliseconds, WallKey: wall);
+    }
+
+    /// <summary>A typed operation, by service key or by the v1 tool name a brief uses ("omnitrader_research op=paper_get").
+    /// The policy decides on ops that change state; one it allows runs without the bridge asking Klives again.</summary>
+    private async Task<ToolOutcome> ServiceOpAsync(JObject a, Stopwatch timer)
+    {
+        string service = (S(a, "service") ?? "").Trim();
+        string op = (S(a, "op") ?? "").Trim();
+        var args = a["args"] as JObject ?? new JObject();
+        var registry = ServiceTools.OmniToolRegistry.Shared;
+        bool isTool = registry.IsServiceTool(service);
+        var operation = isTool ? registry.FindOnTool(service, op) : registry.FindOnService(service, op);
+        if (operation != null)
+        {
+            var decision = ActionPolicy.ForOperation(operation.ToolName, operation.Op, operation.Mutating, operation.Destructive, goal());
+            if (decision.Verdict == PolicyVerdict.Refuse) return new ToolOutcome(false, $"Not run: {decision.Reason}.", timer.ElapsedMilliseconds);
+            if (decision.Verdict == PolicyVerdict.Hold) return new ToolOutcome(false, $"Held for Klives: {decision.Reason}.", timer.ElapsedMilliseconds, HeldReason: decision.Reason);
+        }
+        using (KliveAgentServiceTools.PreApprove())
+        {
+            if (isTool)
+            {
+                var payload = (JObject)args.DeepClone();
+                payload["op"] = op;
+                return await NativeAsync(service, payload, timer);
+            }
+            return await NativeAsync("omniservice", new JObject { ["op"] = "call", ["service"] = service, ["method"] = op, ["args"] = args }, timer);
+        }
+    }
+
+    private async Task<ToolOutcome> RunCSharpAsync(JObject a, Stopwatch timer)
+    {
+        string code = S(a, "code") ?? "";
+        if (scripts == null) return new ToolOutcome(false, "The C# script host is not available on this server.", 0);
+        var decision = ActionPolicy.ForScript(code, goal());
+        if (decision.Verdict == PolicyVerdict.Refuse) return new ToolOutcome(false, $"Not run: {decision.Reason}.", timer.ElapsedMilliseconds);
+        if (decision.Verdict == PolicyVerdict.Hold) return new ToolOutcome(false, $"Held for Klives: {decision.Reason}.", timer.ElapsedMilliseconds, HeldReason: decision.Reason);
+
+        globals.PolicyGoal = goal();
+        if (B(a, "compileOnly"))
+        {
+            var (_, repairs, errors) = KliveAgentScriptEngine.ScriptExecutionSession.CompileOnly(null, code, autoRepair: true);
+            string report = errors.Count == 0 ? "Compiles." + (repairs.Count > 0 ? " (with fixes: " + string.Join("; ", repairs) + ")" : "")
+                : "Does not compile:\n" + string.Join("\n", errors);
+            return new ToolOutcome(errors.Count == 0, report, timer.ElapsedMilliseconds);
+        }
+        int seconds = Math.Clamp(I(a, "timeoutSeconds", 60), 1, 900);
+        var result = await scripts.ExecuteAsync(code, TimeSpan.FromSeconds(seconds));
+        string text = result.Success
+            ? (string.IsNullOrWhiteSpace(result.Output) ? "(ran; printed nothing — Log(x) prints)" : result.Output)
+            : (result.ErrorMessage ?? "failed") + (string.IsNullOrWhiteSpace(result.Output) ? "" : "\nOutput before the error:\n" + result.Output);
+        if (result.SessionNote is { Length: > 0 } note) text += "\n" + note;
+        return new ToolOutcome(result.Success, text, timer.ElapsedMilliseconds, result);
+    }
+
+    private async Task<ToolOutcome> InspectAsync(JObject a, Stopwatch timer)
+    {
+        string target = S(a, "target") ?? "";
+        object? value;
+        if (target.StartsWith("service:", StringComparison.OrdinalIgnoreCase))
+        {
+            var catalog = await runtime.GetCatalogAsync(cancellationToken);
+            var entry = catalog.Service(target);
+            value = entry == null ? null : agent.GetActiveServices().FirstOrDefault(s => s.GetType() == entry.Type);
+            if (value == null) return new ToolOutcome(false, $"No running service \"{target[8..]}\".", timer.ElapsedMilliseconds);
+        }
+        else
+        {
+            var stored = results.Get(target);
+            if (stored == null) return new ToolOutcome(false, "inspect takes service:<Name> or the id of an earlier result.", timer.ElapsedMilliseconds);
+            value = stored.Json ?? (object)stored.Text;
+        }
+        string path = S(a, "path") ?? "";
+        foreach (string segment in path.Split('.', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (value == null) break;
+            value = ReadMember(value, segment);
+        }
+        return new ToolOutcome(true, DescribeValue(value, I(a, "page", 1)), timer.ElapsedMilliseconds);
+    }
+
+    private static object? ReadMember(object value, string member)
+    {
+        if (value is JToken token) return token[member];
+        if (value is IDictionary dictionary && dictionary.Contains(member)) return dictionary[member];
+        const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.IgnoreCase;
+        for (var type = value.GetType(); type != null; type = type.BaseType)
+        {
+            if (type.GetProperty(member, flags) is { GetMethod: not null } property && property.GetIndexParameters().Length == 0) return property.GetValue(value);
+            if (type.GetField(member, flags) is { } field) return field.GetValue(value);
+        }
+        throw new MissingMemberException($"{value.GetType().Name} has no member \"{member}\". inspect it without path to see its members.");
+    }
+
+    /// <summary>A value's members and their current values (never calling methods), or a collection's items, paged.</summary>
+    internal static string DescribeValue(object? value, int page = 1)
+    {
+        if (value == null) return "null";
+        if (value is string s) return s.Length <= 4000 ? s : s[..4000] + $"…({s.Length - 4000:N0} more chars)";
+        if (value is JToken json) return json.ToString(Formatting.Indented) is { } t && t.Length > 8000 ? t[..8000] + "…" : json.ToString(Formatting.Indented);
+        var type = value.GetType();
+        if (type.IsPrimitive || value is decimal or DateTime or DateTimeOffset or TimeSpan or Guid || type.IsEnum) return $"{value} ({type.Name})";
+
+        const int pageSize = 40;
+        page = Math.Max(1, page);
+        var lines = new List<string> { $"{type.FullName}" };
+        if (value is IEnumerable enumerable)
+        {
+            var items = new List<object?>();
+            int count = 0;
+            foreach (var item in enumerable)
+            {
+                if (count >= (page - 1) * pageSize && items.Count < pageSize) items.Add(item);
+                count++;
+                if (count > 100_000) break;
+            }
+            lines[0] += $" — {count:N0} items" + (count > pageSize ? $", page {page} of {(count + pageSize - 1) / pageSize}" : "");
+            int index = (page - 1) * pageSize;
+            foreach (var item in items) lines.Add($"  [{index++}] {OneLine(item)}");
+            return string.Join("\n", lines);
+        }
+
+        const BindingFlags flags = BindingFlags.Public | BindingFlags.Instance;
+        foreach (var property in type.GetProperties(flags).Where(p => p.GetIndexParameters().Length == 0).OrderBy(p => p.Name))
+        {
+            string shown;
+            try { shown = OneLine(property.GetValue(value)); }
+            catch (Exception ex) { shown = $"(threw {ex.GetType().Name})"; }
+            lines.Add($"  {OmniCatalog.TypeName(property.PropertyType)} {property.Name} = {shown}");
+        }
+        foreach (var field in type.GetFields(flags).OrderBy(f => f.Name))
+            lines.Add($"  {OmniCatalog.TypeName(field.FieldType)} {field.Name} = {OneLine(field.GetValue(value))}");
+        var methods = type.GetMethods(flags).Where(m => !m.IsSpecialName && m.DeclaringType != typeof(object)).Select(m => m.Name).Distinct().OrderBy(n => n).ToList();
+        if (methods.Count > 0) lines.Add("  methods: " + string.Join(", ", methods.Take(80)) + (methods.Count > 80 ? $" (+{methods.Count - 80}; describe the type for signatures)" : ""));
+        return string.Join("\n", lines.Skip((page - 1) * 120).Take(120));
+    }
+
+    private static string OneLine(object? value)
+    {
+        if (value == null) return "null";
+        if (value is string s) return "\"" + (s.Length > 160 ? s[..160] + "…" : s) + "\"";
+        if (value is ICollection collection) return $"{OmniCatalog.TypeName(value.GetType())} ({collection.Count} items)";
+        string text;
+        try { text = value.ToString() ?? ""; }
+        catch { text = value.GetType().Name; }
+        text = text.Replace('\n', ' ');
+        return text.Length > 160 ? text[..160] + "…" : text;
+    }
+
+    private async Task<ToolOutcome> ShellAsync(JObject a, Stopwatch timer)
+    {
+        string command = S(a, "command") ?? "";
+        var decision = ActionPolicy.ForShell(command, goal());
+        if (decision.Verdict == PolicyVerdict.Refuse) return new ToolOutcome(false, $"Not run: {decision.Reason}.", timer.ElapsedMilliseconds);
+        if (decision.Verdict == PolicyVerdict.Hold) return new ToolOutcome(false, $"Held for Klives: {decision.Reason}.", timer.ElapsedMilliseconds, HeldReason: decision.Reason);
+        int seconds = Math.Clamp(I(a, "timeoutSeconds", 120), 1, 900);
+        if (string.Equals(S(a, "target"), "desktop", StringComparison.OrdinalIgnoreCase))
+            return await ComputerCallAsync("computer_terminal", new JObject { ["command"] = command, ["timeoutSeconds"] = seconds }, timer);
+        string text = await KliveAgentBrain.DispatchNativeToolAsync(globals, "run_powershell",
+            new JObject { ["command"] = command, ["timeoutSeconds"] = seconds }.ToString(Formatting.None));
+        bool failed = text.StartsWith("[ERROR", StringComparison.Ordinal) || text.Contains("exit code", StringComparison.OrdinalIgnoreCase) && !text.Contains("exit code 0", StringComparison.OrdinalIgnoreCase);
+        return new ToolOutcome(!failed, text, timer.ElapsedMilliseconds);
+    }
+
+    private Task<ToolOutcome> ComputerAsync(JObject a, Stopwatch timer)
+    {
+        string tool = S(a, "tool") ?? "";
+        if (!tool.StartsWith("computer_", StringComparison.Ordinal) && tool != "request_human") tool = "computer_" + tool;
+        return ComputerCallAsync(tool, a["args"] as JObject ?? new JObject(), timer);
+    }
+
+    private async Task<ToolOutcome> ComputerCallAsync(string tool, JObject args, Stopwatch timer)
+    {
+        var settings = await KliveAgentRunSettings.LoadAsync(agent);
+        var target = settings.ComputerUseEnabled ? agent.Computer.ResolveTarget(settings.ComputerTarget) : KliveAgentComputerTarget.None;
+        if (target == KliveAgentComputerTarget.None) return new ToolOutcome(false, "No computer is available (computer use is switched off or no desktop could start).", timer.ElapsedMilliseconds);
+        var result = await agent.Computer.ExecuteAsync(target, tool, args.ToString(Formatting.None), conversationId, cancellationToken, _ => { });
+        return new ToolOutcome(result.Success, result.Text ?? result.ErrorMessage ?? "", timer.ElapsedMilliseconds, Frame: result.AnnotatedJpeg);
+    }
+
+    private async Task<ToolOutcome> NativeAsync(string tool, JObject args, Stopwatch timer)
+    {
+        string text = await KliveAgentBrain.DispatchNativeToolAsync(globals, tool, args.ToString(Formatting.None));
+        bool ok = !(text.StartsWith("[ERROR", StringComparison.Ordinal) || text.Contains(" failed:", StringComparison.Ordinal) && text.Length < 400);
+        return new ToolOutcome(ok, text, timer.ElapsedMilliseconds);
+    }
+
+    private Task<ToolOutcome> MemoryAsync(JObject a, Stopwatch timer)
+    {
+        string action = (S(a, "action") ?? "recall").ToLowerInvariant();
+        string text = S(a, "text") ?? "";
+        var about = (S(a, "about") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        return action switch
+        {
+            "remember" => NativeAsync("save_memory", new JObject { ["content"] = text, ["tags"] = new JArray(about.Select(t => "about:" + t.ToLowerInvariant()).Append("v2").ToArray()), ["importance"] = 3 }, timer),
+            "forget" => NativeAsync("delete_memory", new JObject { ["id"] = S(a, "id") ?? text }, timer),
+            _ => NativeAsync("recall_memories", new JObject { ["query"] = text + " " + string.Join(" ", about), ["maxResults"] = 10 }, timer),
+        };
+    }
+
+    private Task<ToolOutcome> AgentToolAsync(JObject a, Stopwatch timer)
+    {
+        string name = S(a, "name") ?? "";
+        if (!V2Tools.AgentToolNames.Contains(name))
+            return Task.FromResult(new ToolOutcome(false, $"agent_tool has no helper \"{name}\". Helpers: {string.Join(", ", V2Tools.AgentToolNames)}.", 0));
+        var args = a["args"] as JObject ?? new JObject();
+        if (name == "notify_klives" || name.StartsWith("schedule", StringComparison.Ordinal)) return NativeAsync(name, args, timer);
+        return NativeAsync(name, args, timer);
+    }
+}

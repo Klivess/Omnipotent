@@ -235,11 +235,29 @@ public sealed class KliveAgentServiceTools
 
     // -- Approval --
 
+    private static readonly AsyncLocal<bool> preApproved = new();
+
+    /// <summary>Around a service call a v2 run's policy already allowed (Klives, 29 Nov 2026: his request is the
+    /// approval; ask only before deleting, spending or messaging someone he didn't name), so the bridge doesn't
+    /// ask him again for an op he asked for. Flows only into the calls awaited inside the scope.</summary>
+    internal static IDisposable PreApprove()
+    {
+        bool was = preApproved.Value;
+        preApproved.Value = true;
+        return new Restore(was);
+    }
+
+    private sealed class Restore(bool was) : IDisposable
+    {
+        public void Dispose() => preApproved.Value = was;
+    }
+
     /// <summary>Blocks an irreversible operation on Klives, reusing the exact approval path the
     /// computer-use tools use (website + Discord). Nothing new is built here on purpose: one approval
     /// channel means one place for Klives to look.</summary>
     private async Task<bool> RequestApprovalAsync(OmniOperation operation, string summary, CancellationToken ct)
     {
+        if (preApproved.Value) return true;
         var host = agent.GetActiveServices().OfType<HostControlManager>().FirstOrDefault(s => s.IsServiceActive());
         if (host == null)
         {

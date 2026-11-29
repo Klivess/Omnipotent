@@ -962,7 +962,7 @@ namespace Omnipotent.Services.KliveAgent
         /// ScriptGlobals so stats/side-effects match the script path). Returns a human-readable result string
         /// for the tool result. `grep` reuses the same code-search engine the scripts use, just without Roslyn.
         /// </summary>
-        private static async Task<string> DispatchNativeToolAsync(ScriptGlobals globals, string toolName, string? argsJson)
+        internal static async Task<string> DispatchNativeToolAsync(ScriptGlobals globals, string toolName, string? argsJson)
         {
             // Service Surface (omniservice / omni_api / any generated per-service tool). Handled first:
             // these are the only tools whose names are not known at compile time, and the bridge owns
@@ -1362,28 +1362,42 @@ namespace Omnipotent.Services.KliveAgent
             static string Trim(string text, int max) => text.Length <= max ? text : text[..max] + "…";
         }
 
-        /// <summary>Tools that act on the outside world. Using one turns the run into a multi-step task.</summary>
+        /// <summary>Tools that act on the outside world (desktop, mail, accounts, notifications).</summary>
         internal static bool IsTaskTool(string toolName) =>
             toolName.StartsWith("computer_", StringComparison.Ordinal)
             || toolName.StartsWith("klivemail_", StringComparison.Ordinal)
             || toolName is "account_register" or "account_update" or "request_human" or "notify_klives" or "task_ledger";
 
         /// <summary>
-        /// What the model is told after a step. A question-answering turn should stop the moment it has
-        /// its answer; a TASK should not — "those calls succeeded, answer now" after the first successful
-        /// click on a signup page is how a twenty-step job ends at step two with a progress report.
+        /// Whether a run is a task from its first step. A background run (Alpha Lab, the scheduler) is always
+        /// one: its brief is a list of steps, and nobody is there to say "keep going".
+        /// </summary>
+        internal static bool StartsAsTask(bool background) => background;
+
+        /// <summary>
+        /// Whether this step's actions turn the run into a task. Any tool or script does: a lookup that
+        /// needs a tool is work Klives asked for, and "those calls succeeded, answer now" after one
+        /// successful read is how "find the guild id" ended with "I can look it up if you want".
+        /// </summary>
+        internal static bool StepMakesTask(IEnumerable<(bool isScript, string? toolName)> actions) =>
+            actions.Any(a => a.isScript || a.toolName != null);
+
+        /// <summary>
+        /// What the model is told after a step. It never tells the model to stop: a run that is told
+        /// "answer now" after one successful read ends with a promise instead of the work (Alpha Lab's
+        /// "Stopping here as you asked", the 29 Nov voice channel).
         /// </summary>
         internal static string BuildStepGuidance(bool outputBroken, bool cleanProgress, bool taskMode)
         {
             if (outputBroken)
-                return "[Output error] Your recent replies weren't valid actions (empty, or malformed tool/XML envelopes that ran nothing). STOP and reply with a final text-only answer that honestly reports what you tried, what worked, and what blocked you.";
+                return "[Output error] Your recent replies weren't valid actions (empty, or malformed tool/XML envelopes that ran nothing). Call a tool properly, or reply with the answer: what you did, what worked, and what is still blocking you.";
             if (taskMode)
                 return cleanProgress
                     ? "Those steps succeeded. Verify the new state if it matters, then continue with the NEXT step of the task. Give your final answer only when EVERY part of Klives' request is done and verified (or something genuinely cannot be done) — never stop to report partial progress."
-                    : "Read the result above and adjust — a failed step means change the approach (re-inspect the page, use a different control, wait for the page, dismiss an overlay), not repeat it. Keep going until every part of the request is done; finalize only if something is genuinely impossible after trying alternatives.";
+                    : "Read the result above and adjust — a failed step means change the approach (re-inspect, use a different route, tool or member, wait, dismiss an overlay), not repeat it. Keep going until every part of the request is done; finalize only if something is genuinely impossible after trying alternatives.";
             return cleanProgress
-                ? "Those calls succeeded. If they answer the user's question, give the final text-only answer NOW (no scripts/tools) — do NOT run more lookups 'to be safe'. Continue only if a SPECIFIC, named piece of the answer is still genuinely missing."
-                : "If you have what you need, give the final answer now (no scripts). Otherwise run your next script — prefer ONE composite block over several tiny ones.";
+                ? "Those calls succeeded. If you now have everything Klives asked for, reply with it. If any part is still missing or not done, take the next step with a tool now: a reply that only says what you will do, or offers to do it, ends the run without doing it."
+                : "Read the result above and adjust: a failed call means change the approach, not repeat it. Keep going until you have what Klives asked for, then reply with it.";
         }
 
         /// <summary>
@@ -2125,8 +2139,9 @@ namespace Omnipotent.Services.KliveAgent
                 // Per-run budget state (see maxRunTokens/maxRunMinutes above).
                 bool budgetWarned = false;
                 bool budgetForceFinal = false;
-                // Set once the run acts on the world (desktop, mail, accounts); see BuildStepGuidance.
-                bool taskMode = false;
+                // A task from the start when it runs in the background, otherwise from its first tool call;
+                // see StepMakesTask and BuildStepGuidance.
+                bool taskMode = StartsAsTask(background);
                 int unfinishedTaskNudges = 0;
                 // Hand-back guard: a run that ends to ask Klives to clear a CAPTCHA loses its live desktop
                 // session; request_human keeps it. Off once a takeover has timed out or been declined.
@@ -2852,11 +2867,13 @@ namespace Omnipotent.Services.KliveAgent
                             continue;
                         }
 
-                        // A task whose "final" reply just announces the next step would end right here
-                        // with that step never taken. Keep the words as visible progress and send the
-                        // model back to work (bounded, so a model that insists still gets to finish).
-                        if (taskMode && !stuckForceFinal && !budgetForceFinal && unfinishedTaskNudges < 2
-                            && LooksLikeUnfinishedTaskReply(finalText))
+                        // A reply that announces the next step, offers to take it, or says the work isn't
+                        // done would end right here with that step never taken. Keep the words as visible
+                        // progress and send the model back to work (bounded, so a model that insists still
+                        // gets to finish). Runs on every run: a chat reply that says "I haven't checked yet,
+                        // want me to?" is exactly the case.
+                        if (!stuckForceFinal && !budgetForceFinal && unfinishedTaskNudges < 2
+                            && LooksLikeUnfinishedTaskReply(finalText, taskMode))
                         {
                             unfinishedTaskNudges++;
                             lock (progressGate)
@@ -2870,8 +2887,7 @@ namespace Omnipotent.Services.KliveAgent
                                 Kind = "think",
                                 Text = finalText.Length > 200 ? finalText.Substring(0, 200) + "…" : finalText
                             });
-                            SendModelPrompt("[Not finished] Your reply announces what you will do next, but this run ENDS the moment you reply without a tool call — that next step would never happen. "
-                                + "Do it now with your tools, and keep going until everything Klives asked for is done. Reply in text only when it is all done (or something is genuinely impossible).");
+                            SendModelPrompt(UnfinishedReplyGuidance);
                             continue;
                         }
 
@@ -3241,10 +3257,10 @@ namespace Omnipotent.Services.KliveAgent
                     if (errorCountThisIter > 0) consecutiveErrorIters++;
                     else consecutiveErrorIters = 0;
 
-                    // A run becomes a TASK the moment it acts on the world (desktop, mail, accounts):
-                    // from then on, success means "every part of the request is done", not "this lookup
-                    // answered a question", and the guidance below has to say so.
-                    if (!taskMode && segments.Any(s => s.ToolName != null && IsTaskTool(s.ToolName)))
+                    // A run becomes a TASK the moment it uses any tool or script: from then on, success
+                    // means "every part of the request is done", not "this lookup answered a question",
+                    // and the guidance below has to say so.
+                    if (!taskMode && StepMakesTask(segments.Select(s => (s.IsScript, s.ToolName))))
                         taskMode = true;
 
                     // Soft nudge once the work has gone deep — informational, not a stop.
@@ -3937,8 +3953,44 @@ namespace Omnipotent.Services.KliveAgent
             return "Runtime";
         }
 
+        /// <summary>
+        /// What the model is told when its reply announces, offers or defers work instead of doing it.
+        /// Klives's rule (29 Nov 2026): his request is the approval; ask only before deleting data,
+        /// spending money, or messaging someone he didn't name.
+        /// </summary>
+        internal const string UnfinishedReplyGuidance =
+            "[Not finished] Your reply says what you will do, offers to do it, or says it isn't done yet, but this run ENDS the moment you reply without a tool call, so that step would never happen. "
+            + "Klives's request is your approval: do it now with your tools, and keep going until everything he asked for is done. "
+            + "Ask him first only before deleting data, spending money, or messaging someone he didn't name. "
+            + "Reply in text only when it is all done, or when it is genuinely impossible after trying the alternatives (then say what you tried). "
+            + "If his message asked for nothing to be looked up or done, repeat your reply as it was.";
+
         private static readonly Regex OfferOrQuestion = new(
-            @"\b(if you|would you like|want me to|should i|shall i|let me know|do you want)\b",
+            @"\b(?:if you(?:'d|’d)? (?:want|like|prefer)|if you want|would you like|want me to|should i|shall i|let me know|do you want"
+            + @"|tell me (?:which|what|whether|if)|which (?:one|route|option|of these) (?:do|would) you|give me (?:the|an?|one|any)\b)",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        /// <summary>A reply that says the work hasn't been done: "I haven't joined yet", "I can't say yet".</summary>
+        private static readonly Regex NotDoneYet = new(
+            @"\b(?:i haven(?:'|’)t|i have not|i(?:'|’)ve not|i can(?:'|’)t (?:yet|confirm|say|tell)\b|i still (?:don(?:'|’)t|haven(?:'|’)t|can(?:'|’)t)"
+            + @"|i (?:don(?:'|’)t|do not) (?:have|know) (?:that |it |the \w+ )?yet|not (?:done|finished|joined|sent|checked|confirmed|verified) yet"
+            + @"|couldn(?:'|’)t (?:yet|find|get|confirm|account|verify)|no (?:answer|number|result|breakdown) yet)",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        /// <summary>Words of work, so "I haven't checked" counts in a chat run and "I haven't got feelings" doesn't.</summary>
+        private static readonly Regex WorkWord = new(
+            @"\b(?:check(?:ed|ing)?|look(?:ed|ing)? (?:at|into|up|for)|search(?:ed|ing)?|find|found|confirm(?:ed|ing)?|verif(?:y|ied|ying)"
+            + @"|pull(?:ed|ing)?|quer(?:y|ied|ying)|run|ran|running|open(?:ed|ing)?|read|join(?:ed|ing)?|send|sent|sending|creat(?:e|ed|ing)"
+            + @"|fix(?:ed|ing)?|scan(?:ned|ning)?|fetch(?:ed|ing)?|test(?:ed|ing)?|tried|try|trying)\b",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        /// <summary>
+        /// Asking first is right for these (Klives's rule): deleting data, spending money or trading, a human
+        /// check, or a code only he can give. Messaging someone he didn't name is judged by the model.
+        /// </summary>
+        private static readonly Regex PermittedAsk = new(
+            @"\b(?:delet\w*|remov\w*|wip(?:e|ing)\w*|purg\w*|eras\w*|pay(?:ment|ing)?\b|purchas\w*|buy\w*|spend\w*|charg(?:e|ed|ing)\b|card details|refund\w*|trad(?:e|ing)\b"
+            + @"|captcha|human check|not a robot|verification code|2fa|one[- ]time code|otp|sms code)",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
         private static readonly Regex ForwardCommitment = new(
@@ -3950,18 +4002,27 @@ namespace Omnipotent.Services.KliveAgent
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
         /// <summary>
-        /// A text-only reply that ends by announcing the next step ("Account created — next I'll register
-        /// the app") is not a final answer: the run ends the moment the model replies without tools, so
-        /// the next step would silently never happen. Offers and questions ("if you want, I'll…",
-        /// "let me know…") are left alone — those are legitimate endings.
+        /// A text-only reply that is not a final answer, because the run ends the moment the model replies
+        /// without tools and the work it talks about would never happen:
+        /// <list type="bullet">
+        /// <item>it announces the next step ("Account created — next I'll register the app");</item>
+        /// <item>it offers to do what it hasn't done ("I haven't joined yet. Should I join…?");</item>
+        /// <item>it says the work isn't done ("I can't say yet what's filling it") in a run that already
+        /// used tools, or that names the work it skipped ("I haven't checked the logs").</item>
+        /// </list>
+        /// An offer of something extra after the job is done ("Done — let me know if you want a second
+        /// app") is a legitimate ending, and so is asking before a delete, a payment or a human check.
         /// </summary>
-        internal static bool LooksLikeUnfinishedTaskReply(string text)
+        internal static bool LooksLikeUnfinishedTaskReply(string text, bool taskMode = true)
         {
             if (string.IsNullOrWhiteSpace(text)) return false;
-            string tail = text.Trim();
-            if (tail.Length > 280) tail = tail[^280..];
-            if (OfferOrQuestion.IsMatch(tail)) return false;
-            return ForwardCommitment.IsMatch(tail);
+            string all = text.Trim();
+            string tail = all.Length > 280 ? all[^280..] : all;
+            if (PermittedAsk.IsMatch(tail)) return false;
+            bool notDone = NotDoneYet.IsMatch(all);
+            if (ForwardCommitment.IsMatch(tail)) return !OfferOrQuestion.IsMatch(tail) || notDone;
+            if (OfferOrQuestion.IsMatch(tail)) return notDone;
+            return notDone && (taskMode || WorkWord.IsMatch(all));
         }
 
         private static readonly Regex HumanCheckMention = new(

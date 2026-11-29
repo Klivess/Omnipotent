@@ -77,6 +77,40 @@ public sealed class KliveAgentJsEngineTests
     }
 
     [Fact]
+    public async Task JsonStringify_OfADotNetList_ReturnsJson_InsteadOfThrowing()
+    {
+        // 29 Nov 2026: JSON.stringify(GetObjectMembers(svc)) threw "Cannot access property 'toJSON' on type
+        // 'System.Collections.Generic.List`1", and describing that error took 147 s.
+        var session = NewSession(out _);
+        session.SetGlobal("names", new List<string> { "Client", "Guilds" });
+        var r = await session.ExecuteAsync("const s = JSON.stringify(names); Log(s); Log(JSON.stringify({ a: 1 }))");
+        Assert.True(r.Success, r.ErrorMessage);
+        Assert.Contains("[\"Client\",\"Guilds\"]", r.Output);
+        Assert.Contains("{\"a\":1}", r.Output);
+    }
+
+    [Fact]
+    public async Task AWrongMemberOnAFrameworkGeneric_IsDescribedQuickly_AndTimed()
+    {
+        var session = NewSession(out _);
+        session.SetGlobal("names", new List<string> { "a" });
+        var r = await session.ExecuteAsync("Log(names.Cuont)");
+        Assert.False(r.Success);
+        Assert.Contains("Count", r.ErrorMessage);
+        Assert.NotNull(r.FormatMs);
+        Assert.True(r.FormatMs < 5_000, $"describing the error took {r.FormatMs} ms");
+    }
+
+    [Fact]
+    public void ResolveType_FindsFullGenericNames_AndOwnTypesByShortName()
+    {
+        Assert.Equal(typeof(List<>), KliveAgentJsScript.ResolveType("System.Collections.Generic.List`1"));
+        Assert.Equal(typeof(ScriptGlobals), KliveAgentJsScript.ResolveType("ScriptGlobals"));
+        Assert.Null(KliveAgentJsScript.ResolveType("NoSuchTypeAnywhere"));
+        Assert.Contains("Count", KliveAgentJsScript.MembersOf("System.Collections.Generic.List`1"));
+    }
+
+    [Fact]
     public async Task ASyntaxError_NamesItsLine_AndCSharpIsRecognised()
     {
         var session = NewSession(out _);

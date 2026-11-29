@@ -33,6 +33,7 @@ namespace Omnipotent.Services.KliveAgent
             await RegisterNotificationRoutes();
             await RegisterMemoryRoutes();
             await RegisterStatsRoutes();
+            await RegisterV2Routes();
             await RegisterIndexRoutes();
             await RegisterServiceToolRoutes();
             // In the background: it waits for KliveAPI itself, which must never hold up the HTTP routes.
@@ -178,6 +179,7 @@ namespace Omnipotent.Services.KliveAgent
                     }
 
                     string conversationId = body.ConversationId ?? Guid.NewGuid().ToString("N");
+                    await service.PinConversationEngineAsync(conversationId, body.Engine);
                     var attachments = service.Attachments.Resolve(conversationId, body.AttachmentIds);
                     var response = await service.QueueIncomingApiMessageAsync(
                         string.IsNullOrWhiteSpace(body.Message) ? "Please inspect the attached files." : body.Message,
@@ -980,6 +982,100 @@ namespace Omnipotent.Services.KliveAgent
                         code: HttpStatusCode.InternalServerError);
                 }
             }, HttpMethod.Get, KliveAgentPerms.HistoryRead);
+        }
+
+        // ── v2: goal metrics, the engine per conversation, the goal suite ──
+
+        private async Task RegisterV2Routes()
+        {
+            // What the switch from v1 is judged on: done rate, pushes, wall time, steps, cache rate, tool
+            // failures, verifier refusals, asks. Klives's own goals by default; ?suite=<id> or all for suite runs.
+            await CreateDurableRoute("/kliveagent/stats/goals", async req =>
+            {
+                KliveAPI.Caching.CacheDeps.MarkUncacheable("live goal statistics");
+                int days = int.TryParse(req.userParameters["days"], NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed) ? Math.Clamp(parsed, 1, 365) : 30;
+                string? suite = req.userParameters["suite"];
+                var records = service.V2.Goals.Since(DateTime.UtcNow.AddDays(-days));
+                records = string.IsNullOrWhiteSpace(suite) ? records.Where(r => r.Suite == null).ToList()
+                    : suite == "all" ? records : records.Where(r => r.Suite == suite).ToList();
+                await req.ReturnResponse(JsonConvert.SerializeObject(V2.V2GoalJournal.BuildStats(records, days)));
+            }, HttpMethod.Get, KliveAgentPerms.StatusView);
+
+            // Which engine one conversation runs on: v1, v2, or default (the KliveAgent_Engine setting).
+            await CreateDurableRoute("/kliveagent/conversations/engine", async req =>
+            {
+                Newtonsoft.Json.Linq.JObject body;
+                try { body = Newtonsoft.Json.Linq.JObject.Parse(string.IsNullOrWhiteSpace(req.userMessageContent) ? "{}" : req.userMessageContent); }
+                catch (JsonException) { body = new Newtonsoft.Json.Linq.JObject(); }
+                string? conversationId = (string?)body["conversationId"];
+                string engine = ((string?)body["engine"] ?? "default").Trim().ToLowerInvariant();
+                if (string.IsNullOrWhiteSpace(conversationId) || engine is not ("v1" or "v2" or "default"))
+                {
+                    await req.ReturnResponse(JsonConvert.SerializeObject(new { error = "conversationId and engine (v1, v2 or default) are required." }),
+                        code: HttpStatusCode.BadRequest);
+                    return;
+                }
+                bool set = await service.SetConversationEngineAsync(conversationId, engine);
+                await req.ReturnResponse(set
+                        ? JsonConvert.SerializeObject(new { conversationId, engine = KliveAgent.NormalizeEngine(engine) ?? "default" })
+                        : JsonConvert.SerializeObject(new { error = "Conversation not found." }),
+                    code: set ? HttpStatusCode.OK : HttpStatusCode.NotFound);
+            }, HttpMethod.Post, KliveAgentPerms.ChatUse);
+
+            // The goal suite: body { engine: "v2" | "v1", goals?: ["text" | { text, expect }] }. Without goals it
+            // runs the read-only goals from the 29 Nov audit. Returns at once; GET /kliveagent/evals follows it.
+            await CreateDurableRoute("/kliveagent/evals/run", async req =>
+            {
+                Newtonsoft.Json.Linq.JObject body;
+                try { body = Newtonsoft.Json.Linq.JObject.Parse(string.IsNullOrWhiteSpace(req.userMessageContent) ? "{}" : req.userMessageContent); }
+                catch (JsonException) { body = new Newtonsoft.Json.Linq.JObject(); }
+                string engine = KliveAgent.NormalizeEngine((string?)body["engine"]) ?? "v2";
+                var goals = new List<V2.V2EvalGoal>();
+                if (body["goals"] is Newtonsoft.Json.Linq.JArray list)
+                    foreach (var item in list.Take(50))
+                    {
+                        if (item.Type == Newtonsoft.Json.Linq.JTokenType.String && item.ToString().Trim() is { Length: > 0 } text) goals.Add(new V2.V2EvalGoal(text));
+                        else if (item is Newtonsoft.Json.Linq.JObject goal && ((string?)goal["text"])?.Trim() is { Length: > 0 } goalText)
+                            goals.Add(new V2.V2EvalGoal(goalText, (string?)goal["expect"]));
+                    }
+                var run = service.V2.Evals.Start(engine, goals);
+                await req.ReturnResponse(JsonConvert.SerializeObject(run.Summary()), code: HttpStatusCode.Accepted);
+            }, HttpMethod.Post, KliveAgentPerms.CapabilitiesExecute);
+
+            // Tags every memory that has none yet with what it is about (one small model call per 15 memories).
+            // POST starts the pass (once at a time); GET says how far it is.
+            await CreateDurableRoute("/kliveagent/memories/tag", async req =>
+            {
+                bool started = service.V2.Tagger.Start();
+                await req.ReturnResponse(JsonConvert.SerializeObject(new { started, status = service.V2.Tagger.Status() }),
+                    code: started ? HttpStatusCode.Accepted : HttpStatusCode.OK);
+            }, HttpMethod.Post, KliveAgentPerms.MemoriesManage);
+
+            await CreateDurableRoute("/kliveagent/memories/tag", async req =>
+            {
+                KliveAPI.Caching.CacheDeps.MarkUncacheable("live memory tagging progress");
+                await req.ReturnResponse(JsonConvert.SerializeObject(service.V2.Tagger.Status()));
+            }, HttpMethod.Get, KliveAgentPerms.MemoriesRead);
+
+            await CreateDurableRoute("/kliveagent/evals/stop", async req =>
+            {
+                await req.ReturnResponse(JsonConvert.SerializeObject(new { stopping = service.V2.Evals.Stop() }));
+            }, HttpMethod.Post, KliveAgentPerms.CapabilitiesExecute);
+
+            // ?id=<suite> for one suite in full (every goal's reply), else the newest suites' summaries.
+            await CreateDurableRoute("/kliveagent/evals", async req =>
+            {
+                KliveAPI.Caching.CacheDeps.MarkUncacheable("live goal-suite results");
+                string? id = req.userParameters["id"];
+                if (!string.IsNullOrWhiteSpace(id))
+                {
+                    var run = service.V2.Evals.Get(id);
+                    await req.ReturnResponse(run == null ? JsonConvert.SerializeObject(new { error = "No such suite." }) : JsonConvert.SerializeObject(new { summary = run.Summary(), run }),
+                        code: run == null ? HttpStatusCode.NotFound : HttpStatusCode.OK);
+                    return;
+                }
+                await req.ReturnResponse(JsonConvert.SerializeObject(service.V2.Evals.Recent().Select(r => r.Summary())));
+            }, HttpMethod.Get, KliveAgentPerms.StatusView);
         }
 
         private async Task RegisterStatsRoutes()

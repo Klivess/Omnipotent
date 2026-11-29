@@ -182,6 +182,34 @@ namespace Omnipotent.Services.KliveAgent
             }
         }
 
+        /// <summary>Adds tags to one memory (unique, case-insensitively) and saves it; its content is untouched.
+        /// False when no memory has that id. Used by KliveAgent v2's tagging pass (about:name tags).</summary>
+        public async Task<bool> AddTagsAsync(string id, IEnumerable<string> tags)
+        {
+            if (!cacheLoaded) await LoadCacheAsync();
+            AgentMemoryEntry? entry;
+            bool changed = false;
+            await cacheLock.WaitAsync();
+            try
+            {
+                entry = cachedMemories.FirstOrDefault(m => m.Id == id);
+                if (entry == null) return false;
+                entry.Tags ??= new List<string>();
+                foreach (var tag in tags.Select(t => t?.Trim()).Where(t => !string.IsNullOrEmpty(t)))
+                    if (!entry.Tags.Any(existing => string.Equals(existing, tag, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        entry.Tags.Add(tag!);
+                        changed = true;
+                    }
+            }
+            finally { cacheLock.Release(); }
+
+            if (changed)
+                await service.GetDataHandler().SerialiseObjectToFile(
+                    Path.Combine(OmniPaths.GetPath(OmniPaths.GlobalPaths.KliveAgentMemoriesDirectory), $"{entry.Id}.json"), entry);
+            return true;
+        }
+
         public async Task<List<AgentMemoryEntry>> GetAllMemoriesAsync()
         {
             if (!cacheLoaded) await LoadCacheAsync();

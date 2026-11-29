@@ -49,6 +49,57 @@ namespace Omnipotent.Services.KliveAgent
         /// state (the Service Surface bridge) without threading it through every call.</summary>
         internal KliveAgent AgentService => agentService;
 
+        // ── Typed helpers (KliveAgent v2, 29 Nov 2026) ──
+        // v1 scripts reached services through GetService(name) → object and reflection (CallObjectMethod,
+        // Dyn), and 41 % of them failed: guessed member names, binder errors, casts. With the real type the
+        // compiler names the real members, and an extension method like DSharpPlus.VoiceNext's ConnectAsync
+        // is simply callable.
+
+        /// <summary>The running service of type <typeparamref name="T"/>: <c>Service&lt;KliveBotDiscord&gt;().Client</c>.</summary>
+        public T Service<T>() where T : class =>
+            agentService?.GetActiveServices().OfType<T>().FirstOrDefault()
+            ?? throw new InvalidOperationException($"No running service of type {typeof(T).Name}. ListServices() names the running ones.");
+
+        /// <summary>This run's cancellation: pass it to anything that waits, so Stop really stops.</summary>
+        public CancellationToken Ct => CancellationToken;
+
+        /// <summary>A field or property by name, public or not, up the type hierarchy: <c>Private(client, "_voiceStates")</c>.</summary>
+        public object? Private(object target, string member)
+        {
+            ArgumentNullException.ThrowIfNull(target);
+            const BindingFlags all = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static;
+            for (var type = target.GetType(); type != null; type = type.BaseType)
+            {
+                if (type.GetField(member, all) is { } field) return field.GetValue(field.IsStatic ? null : target);
+                if (type.GetProperty(member, all) is { GetMethod: not null } property) return property.GetValue(target);
+            }
+            throw new MissingMemberException($"{target.GetType().Name} has no field or property \"{member}\".");
+        }
+
+        /// <summary>What the current request asked for, which the action policy reads (set by the v2 engine).</summary>
+        internal string? PolicyGoal { get; set; }
+
+        /// <summary>
+        /// Calls an Omnipotent route as Klives: <c>var r = await Route("GET", "/api/omnitrader/deployments");</c>
+        /// then <c>r.Json</c>, <c>r.Text</c>, <c>r.Status</c>. Only registered routes; deleting data, moving money and
+        /// messaging someone not named in the request are refused here as they are for call_route.
+        /// </summary>
+        public async Task<V2.RouteResponse> Route(string method, string path, object? query = null, object? body = null)
+        {
+            var runtime = agentService?.V2 ?? throw new InvalidOperationException("KliveAgent is still starting.");
+            var catalog = await runtime.GetCatalogAsync(CancellationToken);
+            string verb = (method ?? "GET").Trim().ToUpperInvariant();
+            var route = catalog.Route(verb, path)
+                        ?? throw new InvalidOperationException($"No route {verb} {path}. Closest: {string.Join(", ", catalog.NearRoutes(path))}.");
+            var decision = V2.ActionPolicy.ForRoute(route, PolicyGoal ?? string.Empty);
+            if (decision.Verdict != V2.PolicyVerdict.Allow)
+                throw new InvalidOperationException($"{route.Id} was not called: {decision.Reason}. Use the call_route tool, which can ask Klives.");
+            return await runtime.Routes.CallAsync(verb, path.StartsWith('/') ? path : "/" + path,
+                query == null ? null : query as Newtonsoft.Json.Linq.JObject ?? Newtonsoft.Json.Linq.JObject.FromObject(query),
+                body == null ? null : body as Newtonsoft.Json.Linq.JToken ?? Newtonsoft.Json.Linq.JToken.FromObject(body),
+                TimeSpan.FromMinutes(5), CancellationToken);
+        }
+
         // ── Symbol Discovery ──
 
         /// <summary>
