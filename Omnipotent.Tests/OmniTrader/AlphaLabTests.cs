@@ -526,6 +526,11 @@ namespace Omnipotent.Tests.OmniTrader
             Assert.Contains("paperIds=", analyse);
             Assert.Contains(idea.Id, synthesis);
             Assert.Contains("[signal]", synthesis);
+            // The report comes after the work: "End with a short report" alone read as leave to stop after
+            // reading the papers (half the batches from 19 Nov 2026).
+            Assert.EndsWith(AlphaLab.BatchFinishLine, analyse.TrimEnd());
+            Assert.Contains("Only when every paper has its ideas recorded and its verdict set", analyse);
+            Assert.Contains(AlphaLab.SynthesisFinishLine, synthesis);
 
             var registry2 = OmniToolRegistry.Build(typeof(Omnipotent.Services.OmniTrader.OmniTrader).Assembly, _ => { });
             var svc = registry2.GetService("omnitrader")!;

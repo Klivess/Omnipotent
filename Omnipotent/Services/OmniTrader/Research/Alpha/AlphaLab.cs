@@ -378,6 +378,20 @@ namespace Omnipotent.Services.OmniTrader.Research.Alpha
             "op=reference has the C# API with worked examples; op=template_get id=script-keltner (or script-zscore, script-xsmom) returns a complete working script to start from. " +
             "Expose the paper's parameters as [Param(\"Label\", Min = …, Max = …)] properties (the walk-forward sweeps them), guard warm-up with double.IsNaN, and Plot() the signal so the backtest shows it.";
 
+        /// <summary>
+        /// The last line of a research brief. "End with a short report" on its own read as leave to stop
+        /// after the reads: from 19 Nov 2026 half the batches ended "I've read the three papers but
+        /// haven't recorded anything yet". The report comes only after the work.
+        /// </summary>
+        internal const string BatchFinishLine =
+            "Do every step for every paper in this one run: reading a paper is step 1, not the work. Only when every paper has its ideas recorded and its verdict set, "
+            + "and every testable one is submitted, finish with a short report: per paper, the verdict, the ideas recorded, and the candidate ids you submitted.";
+
+        /// <summary>The last line of a synthesis brief: the report comes after the strategies are submitted.</summary>
+        internal const string SynthesisFinishLine =
+            "Do the whole run now: build, validate, sanity-check and submit every strategy asked for (a zero-trade backtest means fix the implementation and test again). "
+            + "Only when each one is submitted, finish with a short report: each strategy, the ideas and papers it combines, why, and the candidate id.";
+
         /// <summary>The instruction KliveAgent receives for a batch of papers. It names the tools and the rules that keep the research honest.</summary>
         internal string Brief(IReadOnlyList<ResearchPaper> batch, int libraryPapers = 0)
         {
@@ -406,7 +420,7 @@ namespace Omnipotent.Services.OmniTrader.Research.Alpha
                 sb.AppendLine($"  Abstract: {Trim(p.Abstract, 1400)}");
             }
             sb.AppendLine();
-            sb.AppendLine("End with a short report: per paper, the verdict, the ideas recorded, and the candidate ids you submitted.");
+            sb.AppendLine(BatchFinishLine);
             return sb.ToString();
         }
 
@@ -485,7 +499,7 @@ namespace Omnipotent.Services.OmniTrader.Research.Alpha
                     sb.AppendLine($"- {c.Id} · {c.StrategyName} · papers {string.Join(" + ", c.SourcePaperIds())}" + (c.IdeaIds.Count > 0 ? $" · ideas {string.Join(", ", c.IdeaIds)}" : "") + (c.Score.HasValue ? $" · score {c.Score:F0}" : $" · {c.Status}"));
             }
             sb.AppendLine();
-            sb.AppendLine("End with a short report: each strategy, the ideas and papers it combines, why, and the candidate id.");
+            sb.AppendLine(SynthesisFinishLine);
             return sb.ToString();
         }
 
