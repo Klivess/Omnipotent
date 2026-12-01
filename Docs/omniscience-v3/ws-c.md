@@ -344,6 +344,24 @@ who is an adult and whose analysis is on.
   at the weighted centre of the five people they resemble most. There is no randomness. Each night starts from the
   previous night's positions and is then turned, mirrored, scaled and shifted onto them (Procrustes), so the map changes
   only as much as the people did. Stored in the layout's own scale, served fitted to a unit circle.
+- **What the map carries besides positions** (migration 5, all optional fields so an older page still reads it): each
+  person's neighbourhood, the five people most like them by the whole vector (the plane bends distances; these do not),
+  what sets them apart (trait z-scores of half a deviation or more, by position in `traitKeys`), their main servers,
+  platforms, tier, last seen, 30/90-day messages and 90-day mood (from `projection_people`), their tie with Klives
+  (`ins_pairs`), whether they bridge two circles, and where they were the night before. The circles come named
+  ("Ada, Bo and 12 others", and "mostly in" the server at least half of them write in), as they now do on
+  `insights/communities`, which also reads back the modularity the build found instead of 0.
+- **Neighbourhoods** (`ins_hoods`): regions of the laid-out plane where people crowd together, found nightly by k-means on
+  the positions for every k from 3 to 12 (2 to 4 under 30 people, none under 8) from the same farthest-first seeds, keeping
+  the k the simplified silhouette likes best; ids carry over by Jaccard (`StableIds`). Captioned by the traits whose
+  average across their people is furthest from everyone's ("up at night · long messages").
+- **History** (`ins_people_track`): everyone's position each night, kept `insights.map.history_days` (90); the migration
+  seeds it with the map as it was. `GET insights/map/history?days=30` serves the nights in today's frame (each night was
+  turned onto the one before, so they line up).
+- **On demand**: `GET insights/map/ties?per=3` (each person's strongest ties among the people on the map, by closeness,
+  kept when among the strongest of either side: one read of `ins_pairs`) and `GET insights/map/resemblance?personId=`
+  (everyone's cosine to one person, overall and by the four parts; refused for analysis-off). `GET people/cards?ids=`
+  returns directory rows (at most 50) so a page holding only ids can put two people side by side.
 - Limits: t-SNE is exact, so time and memory grow with the square of the people it lays out (2,000 people: two 16 MB
   tables, a few seconds on half the cores). A trait that hardly varies between people still counts as much as one that
   does, once standardised. "Personality" here is the mix of readings of someone's messages, nothing more.

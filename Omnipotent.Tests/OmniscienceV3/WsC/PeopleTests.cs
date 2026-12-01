@@ -284,5 +284,158 @@ namespace Omnipotent.Tests.OmniscienceV3.WsC
             await h.MarkMinorAsync("p-lark5");
             Assert.Equal(map.Points.Count, h.Insights.PeopleMap().Points.Count);
         }
+
+        [Fact]
+        public void Regions_FindThePlantedCrowds_AndAreTheSameEveryTime()
+        {
+            var rng = new Random(5);
+            var centres = new[] { (X: -3.0, Y: 0.0), (X: 3.0, Y: 0.5), (X: 0.0, Y: 4.0) };
+            var points = new List<(double X, double Y)>();
+            var truth = new List<int>();
+            for (int g = 0; g < 3; g++)
+                for (int i = 0; i < 25; i++)
+                {
+                    points.Add((centres[g].X + rng.NextDouble() - 0.5, centres[g].Y + rng.NextDouble() - 0.5));
+                    truth.Add(g);
+                }
+            var (of, found) = Layout2D.Regions(points, 2, 8);
+            Assert.Equal(3, found.Length);
+            // Each region is one planted crowd, whole, and its centre is that crowd's.
+            for (int g = 0; g < 3; g++)
+            {
+                int region = Assert.Single(Enumerable.Range(0, points.Count).Where(i => truth[i] == g).Select(i => of[i]).Distinct());
+                Assert.True(Math.Abs(found[region].X - centres[g].X) < 0.3 && Math.Abs(found[region].Y - centres[g].Y) < 0.3);
+            }
+            Assert.Equal(of, Layout2D.Regions(points, 2, 8).Of);
+            // A region too small to stand gives its points to the nearest one.
+            var (lone, loneCentres) = Layout2D.Regions(points.Take(25).Append((40.0, 40.0)).ToList(), 2, 2, minSize: 3);
+            Assert.Single(loneCentres);
+            Assert.All(lone, r => Assert.Equal(0, r));
+            Assert.Empty(Layout2D.Regions(new List<(double X, double Y)>(), 2, 4).Of);
+        }
+
+        [Fact]
+        public void Circles_AreNamedByTheirBestConnectedMembers()
+        {
+            Assert.Equal("Ada, Bo and 12 others", InsightsModule.CircleLabel(new[] { "Ada", null, "Bo", "Cy" }, 14));
+            Assert.Equal("Ada and 1 other", InsightsModule.CircleLabel(new[] { "Ada" }, 2));
+            Assert.Equal("Ada and Bo", InsightsModule.CircleLabel(new[] { "Ada", "Bo" }, 2));
+            Assert.Equal("7 people", InsightsModule.CircleLabel(new string?[] { null, " " }, 7));
+        }
+
+        [Fact]
+        public async Task TheMap_NamesItsNeighbourhoods_KnowsLookAlikesTiesAndCircles_AndRemembersEachNight()
+        {
+            await using var h = await SignalsHarness.StartAsync(insights: true);
+            var people = await SeedAsync(h, each: 15);
+            var kindOf = people.ToDictionary(p => p.Person, p => p.Kind.Name);
+            // Someone who wrote, but too little to be placed: the map counts them as missing.
+            await h.AddPersonAsync("discord:403", "p-few", "Few");
+            await h.Runtime.Stores.Intel.WriteAsync((c, tx) => c.Exec(tx, """
+                INSERT INTO rollup_person_day(person_id, day, zone, zone_known, msgs, authored, deleted, edited, replies, forwarded, non_authored, with_attachments, with_links, chars, words,
+                    dm_msgs, group_msgs, server_msgs, day_only, reactions_given, mentions_made, hours, labels, conversations, guilds, labelset, source_seq, computed_at_ms)
+                VALUES('p-few','2025-05-20','UTC',0,10,10,0,0,0,0,0,0,0,400,80,0,0,10,0,0,0,'[10,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]','{}','{}','{}',1,1,$n)
+                """, ("$n", h.Clock.NowMs)));
+            await RebuildAsync(h);
+
+            var map = h.Insights!.PeopleMap();
+            Assert.Equal(45, map.Points.Count);
+            Assert.Equal((1, 50, 90), (map.Unplaced, map.MinMessages, map.HistoryDays));
+            Assert.Null(map.PrevDay);
+
+            // Three neighbourhoods, one per kind, each captioned by what its people lean to together.
+            Assert.Equal(3, map.Hoods!.Count);
+            Assert.Equal(45, map.Hoods.Sum(x => x.Size));
+            foreach (var hood in map.Hoods)
+                Assert.Single(map.Points.Where(p => p.Hood == hood.HoodId).Select(p => kindOf[p.PersonId]).Distinct());
+            MapHoodDto HoodOf(PeopleMapDto m, string kind) => m.Hoods!.Single(x => x.HoodId == m.Points.First(p => kindOf[p.PersonId] == kind).Hood);
+            var owls = HoodOf(map, "owl");
+            Assert.Contains(owls.Traits, t => t is "long messages" or "up at night" or "many replies");
+            Assert.Equal(string.Join(" · ", owls.Traits.Take(2)), owls.Label);
+            Assert.Contains(HoodOf(map, "lark").Traits, t => t is "short messages" or "mornings" or "many links");
+
+            // Each person's five look-alikes are of their own kind; everyone here was laid out with the rest.
+            Assert.All(map.Points, p =>
+            {
+                Assert.Equal(5, p.Near!.Count);
+                Assert.All(p.Near, i => Assert.Equal(kindOf[p.PersonId], kindOf[map.Points[i].PersonId]));
+                Assert.True(p.LaidOut);
+                Assert.Equal(p.TraitIndex!.Count, p.TraitZ!.Count);
+            });
+            // What sets someone apart, by the trait's position; their server, by name.
+            var owl1 = map.Points.Single(p => p.PersonId == "p-owl1");
+            int words = map.TraitKeys!.ToList().FindIndex(k => k.Trait == "words_per_message");
+            Assert.Equal(("style", "long messages", "short messages"), (map.TraitKeys[words].Group, map.TraitKeys[words].High, map.TraitKeys[words].Low));
+            Assert.True(owl1.TraitZ![owl1.TraitIndex!.ToList().IndexOf(words)] > 1);
+            Assert.Contains(map.TraitKeys, k => k.Trait == "night_share" && k.Group == "rhythm");
+            Assert.Contains(map.TraitKeys, k => k.Trait == "tone:sentiment:negative" && k.High == "often negative (sentiment)");
+            Assert.Equal("Server 1", map.Places![owl1.Places!.Single()].Name);
+            // No relationships yet: nobody is in a circle, and nobody is tied to Klives.
+            Assert.Empty(map.Circles!);
+            Assert.Null(owl1.CommunityId);
+            Assert.Null(owl1.Closeness);
+
+            // Likeness to one person, part by part: the other owls first.
+            var like = h.Insights.MapResemblance("p-owl1");
+            Assert.Equal(("p-owl1", "Owl 1", 44), (like.PersonId, like.Name, like.People.Count));
+            Assert.All(like.People.Take(14), x => Assert.StartsWith("p-owl", x.PersonId));
+            Assert.True(like.People[0].Overall > like.People.Single(x => x.PersonId == "p-lark1").Overall + 0.2);
+            Assert.All(like.People, x => Assert.True(x.Rhythm is >= -1.0001 and <= 1.0001 && x.Style is >= -1.0001 and <= 1.0001));
+            Assert.Throws<KeyNotFoundException>(() => h.Insights.MapResemblance("p-nobody"));
+
+            // Ties among the people on the map: each one's strongest, kept when it is among the strongest of either side.
+            await h.Runtime.Stores.Intel.WriteAsync((c, tx) =>
+            {
+                foreach (var (a, b, closeness) in new[] { ("p-owl1", "p-owl2", 0.5), ("p-owl1", "p-owl3", 0.4), ("p-owl2", "p-owl3", 0.45), ("p-gone", "p-owl1", 0.9) })
+                    c.Exec(tx, """
+                        INSERT INTO ins_pairs(pair_id, a, b, interactions, recent, closeness, previous_closeness, reciprocity, tension, trend, first_week, last_week, updated_at_ms, change_seq)
+                        VALUES($id,$a,$b,40,10,$c,$c,0.5,0,'steady','2025-01-06','2025-05-26',$n,1)
+                        """, ("$id", a + "|" + b), ("$a", a), ("$b", b), ("$c", closeness), ("$n", h.Clock.NowMs));
+            });
+            Assert.Equal(new[] { ("p-owl1", "p-owl2"), ("p-owl2", "p-owl3") }, h.Insights.MapTies(per: 1).Ties.Select(t => (t.A, t.B)));
+            Assert.Equal(3, h.Insights.MapTies(per: 3).Ties.Count);
+
+            // A circle: named by its best-connected members, and by the server most of its members on the map write in.
+            await h.Runtime.Stores.Intel.WriteAsync((c, tx) =>
+            {
+                c.Exec(tx, "INSERT INTO ins_communities(community_id, size, weight, top_json, created_at_ms, updated_at_ms) VALUES('c1', 6, 30, $t, $n, $n)",
+                    ("$t", """[{"personId":"p-owl1","strength":9},{"personId":"p-owl2","strength":7},{"personId":"p-lark1","strength":1}]"""), ("$n", h.Clock.NowMs));
+                foreach (string p in new[] { "p-owl1", "p-owl2", "p-owl3", "p-owl4", "p-lark1" })
+                    c.Exec(tx, "INSERT INTO ins_members(person_id, community_id, strength, outside_share, bridge_to, updated_at_ms) VALUES($p,'c1',5,$s,$b,$n)",
+                        ("$p", p), ("$s", p == "p-lark1" ? 0.4 : 0.0), ("$b", p == "p-lark1" ? "c2" : null), ("$n", h.Clock.NowMs));
+            });
+            map = h.Insights.PeopleMap();
+            var circle = Assert.Single(map.Circles!);
+            Assert.Equal(("c1", "Owl 1, Owl 2 and 4 others", "Server 1", "discord:g1", 6, 5), (circle.CommunityId, circle.Label, circle.Place, circle.PlaceId, circle.Size, circle.OnMap));
+            var lark1 = map.Points.Single(p => p.PersonId == "p-lark1");
+            Assert.Equal(("c1", "c2", 0.4), (lark1.CommunityId, lark1.BridgeTo, lark1.OutsideShare));
+            var listed = Assert.Single(h.Insights.Communities().Communities);
+            Assert.Equal((circle.Label, circle.Place, circle.PlaceId), (listed.Label, listed.Place, listed.PlaceId));
+
+            // The next night: the same neighbourhoods by id, and where everyone was the night before.
+            var hoodIds = map.Hoods!.Select(x => x.HoodId).OrderBy(x => x, StringComparer.Ordinal).ToList();
+            h.Clock.Advance(TimeSpan.FromDays(1));
+            await RebuildAsync(h);
+            var next = h.Insights.PeopleMap();
+            Assert.Equal(hoodIds, next.Hoods!.Select(x => x.HoodId).OrderBy(x => x, StringComparer.Ordinal));
+            Assert.NotNull(next.PrevDay);
+            Assert.All(next.Points, p => Assert.True(p.PrevX.HasValue && p.PrevY.HasValue));
+            var history = h.Insights.MapHistory(30);
+            Assert.Equal(2, history.Days.Count);
+            Assert.Equal(next.PrevDay, history.Days[0]);
+            Assert.Equal(45, history.People.Count);
+            var owlNow = next.Points.Single(p => p.PersonId == "p-owl1");
+            var owlTrack = history.People.Single(t => t.PersonId == "p-owl1");
+            Assert.Equal(owlNow.PrevX!.Value, owlTrack.X[0]!.Value, 3);
+            Assert.Equal(owlNow.X, owlTrack.X[1]!.Value, 3);
+            Assert.Equal(owlNow.Y, owlTrack.Y[1]!.Value, 3);
+
+            // Only so many nights are kept.
+            await h.Settings.SetAsync("insights.map.history_days", 7, "test");
+            h.Clock.Advance(TimeSpan.FromDays(10));
+            await RebuildAsync(h);
+            Assert.Single(h.Insights.MapHistory(30).Days);
+            Assert.Equal(0, h.Intel("SELECT COUNT(*) FROM ins_people_track WHERE day < (SELECT MAX(day) FROM ins_people_track)"));
+        }
     }
 }

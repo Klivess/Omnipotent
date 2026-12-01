@@ -71,6 +71,7 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Insights
                 new SettingDescriptor("insights.space.max_spaces", SettingTypes.Int, "150", "How many of the busiest servers and group chats get a page each night.", 1, 5000),
                 new SettingDescriptor("insights.people.min_messages", SettingTypes.Int, "50", "Someone needs at least this many messages in a year to be compared with others and put on the map.", 10, 100000),
                 new SettingDescriptor("insights.map.max_people", SettingTypes.Int, "2000", "How many of the most active people the map lays out itself; the rest are placed near who they resemble.", 50, 4000),
+                new SettingDescriptor("insights.map.history_days", SettingTypes.Int, "90", "How many days of the map's past nights are kept, for showing who moved.", 7, 730),
                 new SettingDescriptor("insights.space.faction_min_edge", SettingTypes.Int, "2", "Two members need at least this many replies or mentions between them in the window to count as connected.", 1, 1000),
             },
             Datasets = new[]
@@ -174,6 +175,7 @@ INSERT INTO ins_state(name, value) VALUES('community_seq', 0);
             WellbeingMigration,
             SpacesMigration,
             PeopleMigration,
+            MapMigration,
         };
 
         internal ModuleContext Ctx => Context;
@@ -221,6 +223,7 @@ INSERT INTO ins_state(name, value) VALUES('community_seq', 0);
                 n += c.Exec(tx, "DELETE FROM ins_members WHERE person_id=$p", ("$p", person));
                 n += c.Exec(tx, "DELETE FROM ins_wellbeing WHERE person_id=$p", ("$p", person));
                 n += c.Exec(tx, "DELETE FROM ins_people WHERE person_id=$p", ("$p", person));
+                n += c.Exec(tx, "DELETE FROM ins_people_track WHERE person_id=$p", ("$p", person));
                 // A community page that names them keeps standing, without them (its counts are corrected by the next rebuild).
                 foreach (var (kind, id, body, factions) in c.Query(tx, "SELECT scope_kind, scope_id, body_json, factions_json FROM ins_spaces WHERE body_json LIKE $l OR factions_json LIKE $l",
                              r => (r.GetString(0), r.GetString(1), r.GetString(2), r.GetString(3)), ("$l", "%" + JsonSerializer.Serialize(person) + "%")))

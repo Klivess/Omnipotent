@@ -32,8 +32,10 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Insights
     [Api.ApiContract]
     public sealed record CommunityMemberDto(string PersonId, string? Name, double Strength);
 
+    /// <summary><c>label</c>: the circle's name, from its best-connected members ("Ada, Bo and 12 others"); <c>place</c> and
+    /// <c>placeId</c>: the server most of them write in, when at least half of them do.</summary>
     [Api.ApiContract]
-    public sealed record CommunityDto(string CommunityId, int Size, double Weight, IReadOnlyList<CommunityMemberDto> Top);
+    public sealed record CommunityDto(string CommunityId, int Size, double Weight, IReadOnlyList<CommunityMemberDto> Top, string? Label = null, string? Place = null, string? PlaceId = null);
 
     /// <summary>Someone with a quarter or more of their interactions in another community than their own.</summary>
     [Api.ApiContract]
@@ -276,6 +278,9 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Insights
                 }
 
                 c.Exec(tx, "DELETE FROM ins_members");
+                // Kept for the live read (which has no modularity of its own), in ten-thousandths.
+                c.Exec(tx, "INSERT INTO ins_state(name, value) VALUES('community_modularity_e4', $v) ON CONFLICT(name) DO UPDATE SET value=excluded.value",
+                    ("$v", (long)Math.Round(modularity * 10_000)));
                 var keepIds = new HashSet<string>(idOf.OfType<string>(), StringComparer.Ordinal);
                 foreach (string old in c.Query(tx, "SELECT community_id FROM ins_communities", r => r.GetString(0)).Where(o => !keepIds.Contains(o)))
                     c.Exec(tx, "DELETE FROM ins_communities WHERE community_id=$c", ("$c", old));
@@ -355,6 +360,7 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Insights
             List<(string Id, int Size, double Weight, string Top, long Updated)> rows;
             List<(string Person, string Community, string? Bridge, double Share)> bridges;
             long people;
+            Dictionary<string, string> places;
             using (var c = Context.Stores.Intel.OpenRead())
             {
                 rows = c.Query(null, "SELECT community_id, size, weight, top_json, updated_at_ms FROM ins_communities ORDER BY size DESC, community_id",
@@ -362,13 +368,22 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Insights
                 bridges = c.Query(null, "SELECT person_id, community_id, bridge_to, outside_share FROM ins_members WHERE bridge_to IS NOT NULL ORDER BY outside_share DESC, person_id LIMIT 200",
                     r => (r.GetString(0), r.GetString(1), r.GetStringOrNull(2), r.GetDouble(3)));
                 people = c.Scalar<long>(null, "SELECT COUNT(*) FROM ins_members");
+                modularity ??= c.Scalar<long?>(null, "SELECT value FROM ins_state WHERE name='community_modularity_e4'") / 10_000.0;
+                places = CirclePlaces(c);
             }
             var tops = rows.ToDictionary(r => r.Id, r => JsonSerializer.Deserialize<List<JsonElement>>(r.Top, KernelJson.Options) ?? new List<JsonElement>(), StringComparer.Ordinal);
             var visible = tops.Values.SelectMany(t => t.Select(x => x.GetProperty("personId").GetString()!)).Concat(bridges.Select(b => b.Person)).Where(p => !Restricted(p, now)).ToHashSet(StringComparer.Ordinal);
             var names = Names(visible);
+            var guildNames = GuildNames(places.Values);
+            CommunityDto Community((string Id, int Size, double Weight, string Top, long Updated) r)
+            {
+                var top = tops[r.Id].Select(t => (Id: t.GetProperty("personId").GetString()!, Strength: t.GetProperty("strength").GetDouble())).Where(t => visible.Contains(t.Id))
+                    .Select(t => new CommunityMemberDto(t.Id, names.GetValueOrDefault(t.Id), t.Strength)).ToList();
+                string? place = places.GetValueOrDefault(r.Id);
+                return new CommunityDto(r.Id, r.Size, r.Weight, top, CircleLabel(top.Select(t => t.Name).ToList(), r.Size), place == null ? null : guildNames.GetValueOrDefault(place), place);
+            }
             return new CommunitiesDto(
-                rows.Select(r => new CommunityDto(r.Id, r.Size, r.Weight, tops[r.Id].Select(t => (Id: t.GetProperty("personId").GetString()!, Strength: t.GetProperty("strength").GetDouble()))
-                    .Where(t => visible.Contains(t.Id)).Select(t => new CommunityMemberDto(t.Id, names.GetValueOrDefault(t.Id), t.Strength)).ToList())).ToList(),
+                rows.Select(Community).ToList(),
                 bridges.Where(b => visible.Contains(b.Person)).Select(b => new BridgeDto(b.Person, names.GetValueOrDefault(b.Person), b.Community, b.Bridge!, b.Share)).ToList(),
                 (int)people, Math.Round(modularity ?? 0, 4), rows.Count == 0 ? 0 : rows.Max(r => r.Updated),
                 "Communities are found only in the interactions Omniscience has seen over the last half year; people who talk where it cannot see are not connected here.");

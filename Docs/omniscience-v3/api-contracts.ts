@@ -422,6 +422,9 @@ export interface CommunityDto {
   size: number;
   weight: number;
   top: CommunityMemberDto[];
+  label?: string | null;
+  place?: string | null;
+  placeId?: string | null;
 }
 
 export interface CommunityMemberDto {
@@ -1581,6 +1584,43 @@ export interface LookupPageDto {
   truncated: boolean;
 }
 
+export interface MapCircleDto {
+  communityId: string;
+  label: string;
+  place?: string | null;
+  placeId?: string | null;
+  size: number;
+  onMap: number;
+}
+
+export interface MapHistoryDto {
+  days: string[];
+  people: MapTrackDto[];
+}
+
+export interface MapHoodDto {
+  hoodId: string;
+  label: string;
+  traits: string[];
+  size: number;
+  x: number;
+  y: number;
+}
+
+export interface MapLikenessDto {
+  personId: string;
+  overall: number;
+  content: number;
+  tone: number;
+  style: number;
+  rhythm: number;
+}
+
+export interface MapPlaceDto {
+  guildId: string;
+  name?: string | null;
+}
+
 export interface MapPointDto {
   personId: string;
   name?: string | null;
@@ -1588,6 +1628,60 @@ export interface MapPointDto {
   y: number;
   communityId?: string | null;
   messages: number;
+  hood?: string | null;
+  near?: number[] | null;
+  traitIndex?: number[] | null;
+  traitZ?: number[] | null;
+  places?: number[] | null;
+  platforms?: string[] | null;
+  tier?: string | null;
+  pinned?: boolean | null;
+  isSelf?: boolean | null;
+  lastSeenMs?: number | null;
+  msgs30?: number | null;
+  msgs90?: number | null;
+  mood?: number | null;
+  closeness?: number | null;
+  trend?: string | null;
+  bridgeTo?: string | null;
+  outsideShare?: number | null;
+  prevX?: number | null;
+  prevY?: number | null;
+  laidOut?: boolean | null;
+}
+
+export interface MapResemblanceDto {
+  personId: string;
+  name?: string | null;
+  people: MapLikenessDto[];
+}
+
+export interface MapTieDto {
+  a: string;
+  b: string;
+  interactions: number;
+  recent: number;
+  closeness: number;
+  trend: string;
+  tension: number;
+}
+
+export interface MapTiesDto {
+  ties: MapTieDto[];
+  asOfMs?: number | null;
+}
+
+export interface MapTrackDto {
+  personId: string;
+  x: number[];
+  y: number[];
+}
+
+export interface MapTraitKeyDto {
+  trait: string;
+  group: string;
+  high: string;
+  low: string;
 }
 
 export interface MeasureDescriptor {
@@ -1923,6 +2017,14 @@ export interface PeopleMapDto {
   points: MapPointDto[];
   asOfMs?: number | null;
   people: number;
+  circles?: MapCircleDto[] | null;
+  hoods?: MapHoodDto[] | null;
+  traitKeys?: MapTraitKeyDto[] | null;
+  places?: MapPlaceDto[] | null;
+  unplaced?: number | null;
+  minMessages?: number | null;
+  historyDays?: number | null;
+  prevDay?: string | null;
 }
 
 export interface PersonActivityDto {
@@ -1993,6 +2095,10 @@ export interface PersonCardDto {
   msgs90: number;
   topGuild?: string | null;
   sentiment90?: Record<string, number> | null;
+}
+
+export interface PersonCardsDto {
+  cards: PersonCardDto[];
 }
 
 export interface PersonExportRequest {

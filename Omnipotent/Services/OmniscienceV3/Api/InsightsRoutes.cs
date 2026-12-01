@@ -83,6 +83,17 @@ namespace Omnipotent.Services.OmniscienceV3.Api
 
             await Get("insights/map", OmnisciencePerms.PersonsRead, req => ApiResponses.OkAsync(req, Insights.PeopleMap(ApiQuery.Of(req).Int("limit", 5000, 1, 20000))), ct).ConfigureAwait(false);
 
+            // What the map draws on demand: who talks to whom, likeness to one person, and the past nights.
+            await Get("insights/map/ties", OmnisciencePerms.PersonsRead, req => ApiResponses.OkAsync(req, Insights.MapTies(ApiQuery.Of(req).Int("per", 3, 1, 12))), ct).ConfigureAwait(false);
+
+            await Get("insights/map/resemblance", OmnisciencePerms.PersonsRead, req =>
+            {
+                var q = ApiQuery.Of(req);
+                return ApiResponses.OkAsync(req, Guard(() => Insights.MapResemblance(q.Required("personId", 200))));
+            }, ct).ConfigureAwait(false);
+
+            await Get("insights/map/history", OmnisciencePerms.PersonsRead, req => ApiResponses.OkAsync(req, Insights.MapHistory(ApiQuery.Of(req).Int("days", 30, 1, 730))), ct).ConfigureAwait(false);
+
             await Get("insights/wellbeing", OmnisciencePerms.PersonsRead, req =>
             {
                 var q = ApiQuery.Of(req);

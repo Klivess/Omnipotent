@@ -270,5 +270,131 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Insights
                 return (best.Scale * (best.Cos * ax - best.Sin * ay) + tx, best.Scale * (best.Sin * ax + best.Cos * ay) + ty);
             };
         }
+
+        private static double D2((double X, double Y) a, (double X, double Y) b) => (a.X - b.X) * (a.X - b.X) + (a.Y - b.Y) * (a.Y - b.Y);
+
+        private static int Closest((double X, double Y) p, IReadOnlyList<(double X, double Y)> centres)
+        {
+            int best = 0;
+            double bestD = double.MaxValue;
+            for (int c = 0; c < centres.Count; c++)
+            {
+                double d = D2(p, centres[c]);
+                if (d < bestD) { bestD = d; best = c; }
+            }
+            return best;
+        }
+
+        /// <summary>
+        /// The regions of the plane where points crowd together (the map's neighbourhoods). k-means for every k from
+        /// <paramref name="minK"/> to <paramref name="maxK"/>, each started from the same farthest-first seeds (the point
+        /// nearest the middle, then each time the point farthest from every seed so far), keeping the k whose regions are
+        /// best apart by the simplified silhouette: how much nearer each point is to its own centre than to the next one.
+        /// A region left with fewer than <paramref name="minSize"/> points gives them to the nearest other region.
+        /// No randomness: the same points give the same regions. <c>Of[i]</c> is the region of point i.
+        /// </summary>
+        public static (int[] Of, (double X, double Y)[] Centres) Regions(IReadOnlyList<(double X, double Y)> points, int minK, int maxK, int minSize = 3)
+        {
+            int n = points.Count;
+            if (n == 0 || maxK < 1) return (Array.Empty<int>(), Array.Empty<(double X, double Y)>());
+            double mx = points.Average(p => p.X), my = points.Average(p => p.Y);
+            int first = 0;
+            for (int i = 1; i < n; i++)
+                if (D2(points[i], (mx, my)) < D2(points[first], (mx, my))) first = i;
+            var seeds = new List<int> { first };
+            var nearest = points.Select(p => D2(p, points[first])).ToArray();
+            while (seeds.Count < Math.Min(maxK, n))
+            {
+                int far = 0;
+                for (int i = 1; i < n; i++)
+                    if (nearest[i] > nearest[far]) far = i;
+                if (nearest[far] <= 1e-18) break;
+                seeds.Add(far);
+                for (int i = 0; i < n; i++) nearest[i] = Math.Min(nearest[i], D2(points[i], points[far]));
+            }
+            int top = seeds.Count;
+            int bottom = Math.Clamp(minK, 1, top);
+
+            (int[] Of, (double X, double Y)[] Centres) Fit(int k)
+            {
+                var centres = seeds.Take(k).Select(i => points[i]).ToArray();
+                var of = new int[n];
+                for (int i = 0; i < n; i++) of[i] = Closest(points[i], centres);
+                for (int iter = 0; iter < 100; iter++)
+                {
+                    var sx = new double[k];
+                    var sy = new double[k];
+                    var count = new int[k];
+                    for (int i = 0; i < n; i++)
+                    {
+                        sx[of[i]] += points[i].X;
+                        sy[of[i]] += points[i].Y;
+                        count[of[i]]++;
+                    }
+                    for (int c = 0; c < k; c++)
+                        if (count[c] > 0) centres[c] = (sx[c] / count[c], sy[c] / count[c]);
+                    bool changed = false;
+                    for (int i = 0; i < n; i++)
+                    {
+                        int c = Closest(points[i], centres);
+                        if (c == of[i]) continue;
+                        of[i] = c;
+                        changed = true;
+                    }
+                    if (!changed) break;
+                }
+                return (of, centres);
+            }
+
+            double Score(int[] of, (double X, double Y)[] centres)
+            {
+                if (centres.Length < 2) return 0;
+                double total = 0;
+                for (int i = 0; i < n; i++)
+                {
+                    double own = Math.Sqrt(D2(points[i], centres[of[i]])), next = double.MaxValue;
+                    for (int c = 0; c < centres.Length; c++)
+                        if (c != of[i]) next = Math.Min(next, Math.Sqrt(D2(points[i], centres[c])));
+                    double most = Math.Max(own, next);
+                    total += most < 1e-18 ? 0 : (next - own) / most;
+                }
+                return total / n;
+            }
+
+            (int[] Of, (double X, double Y)[] Centres)? best = null;
+            double bestScore = double.MinValue;
+            for (int k = bottom; k <= top; k++)
+            {
+                var fit = Fit(k);
+                double score = Score(fit.Of, fit.Centres);
+                if (best != null && score <= bestScore + 1e-9) continue;
+                best = fit;
+                bestScore = score;
+            }
+            var (finalOf, finalCentres) = best!.Value;
+
+            // Too-small regions give their points away; the regions left are numbered by size, then by position.
+            var sizes = new int[finalCentres.Length];
+            foreach (int c in finalOf) sizes[c]++;
+            var kept = Enumerable.Range(0, finalCentres.Length).Where(c => sizes[c] >= Math.Max(1, minSize)).ToList();
+            if (kept.Count == 0) kept = Enumerable.Range(0, finalCentres.Length).Where(c => sizes[c] > 0).ToList();
+            var keptCentres = kept.Select(c => finalCentres[c]).ToList();
+            var regroup = new int[n];
+            for (int i = 0; i < n; i++)
+                regroup[i] = kept.Contains(finalOf[i]) ? kept.IndexOf(finalOf[i]) : Closest(points[i], keptCentres);
+            var counts = new int[kept.Count];
+            var cx = new double[kept.Count];
+            var cy = new double[kept.Count];
+            for (int i = 0; i < n; i++)
+            {
+                counts[regroup[i]]++;
+                cx[regroup[i]] += points[i].X;
+                cy[regroup[i]] += points[i].Y;
+            }
+            var order = Enumerable.Range(0, kept.Count).OrderByDescending(c => counts[c]).ThenBy(c => cx[c] / counts[c]).ThenBy(c => cy[c] / counts[c]).ToList();
+            var rank = new int[kept.Count];
+            for (int r = 0; r < order.Count; r++) rank[order[r]] = r;
+            return (regroup.Select(c => rank[c]).ToArray(), order.Select(c => (cx[c] / counts[c], cy[c] / counts[c])).ToArray());
+        }
     }
 }

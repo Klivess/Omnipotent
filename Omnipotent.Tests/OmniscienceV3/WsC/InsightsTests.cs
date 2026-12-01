@@ -192,6 +192,9 @@ namespace Omnipotent.Tests.OmniscienceV3.WsC
             // Communities: Klives's circle and the second group; Ben bridges them. Ids survive a rebuild.
             var communities = h.Insights!.Communities();
             Assert.True(communities.Communities.Count >= 2);
+            // The live read has the modularity the build found (it used to say 0), and every circle has a name.
+            Assert.True(communities.Modularity > 0.1, $"modularity {communities.Modularity}");
+            Assert.All(communities.Communities, c => Assert.False(string.IsNullOrWhiteSpace(c.Label)));
             var first = communities.Communities.Single(c => c.Top.Any(t => t.PersonId == K));
             var second = communities.Communities.Single(c => c.Top.Any(t => t.PersonId == "p-x0"));
             Assert.Contains(first.Top, t => t.PersonId == Ben);

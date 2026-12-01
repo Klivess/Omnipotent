@@ -48,6 +48,11 @@ namespace Omnipotent.Services.OmniscienceV3.Api
     [ApiContract]
     public sealed record PersonNamesDto(IReadOnlyDictionary<string, string> Names);
 
+    /// <summary>Directory rows for the people asked for, in the order asked (someone unknown is left out): what a page needs to
+    /// put two people side by side when it holds only who they are.</summary>
+    [ApiContract]
+    public sealed record PersonCardsDto(IReadOnlyList<ProjectionModule.PersonCardDto> Cards);
+
     /// <summary>
     /// WS-C routes under <c>/omniscience/v3/</c> (classification, directory, signals, Explore exports). Page views are read models
     /// (<c>GET rm?model=…</c>); these routes are the lists and commands around them. Every list is keyset-paged.
@@ -87,6 +92,20 @@ namespace Omnipotent.Services.OmniscienceV3.Api
                 var ids = ApiQuery.Of(req).List("ids", 200);
                 if (ids.Count == 0) throw ApiException.BadRequest("'ids' is required (comma-separated, at most 200).");
                 return ApiResponses.OkAsync(req, new PersonNamesDto(NamesOf(host.Require().Stores, ids)));
+            }, ct).ConfigureAwait(false);
+
+            await Get("people/cards", OmnisciencePerms.PersonsRead, req =>
+            {
+                var ids = ApiQuery.Of(req).List("ids", 50);
+                if (ids.Count == 0) throw ApiException.BadRequest("'ids' is required (comma-separated, at most 50).");
+                var rt = host.Require();
+                var wanted = ids.Distinct(StringComparer.Ordinal).ToList();
+                Dictionary<string, string> cards;
+                using (var c = rt.Stores.Intel.OpenRead())
+                    cards = c.QueryIn(null, "SELECT person_id, card_json FROM projection_people WHERE person_id IN ({keys})", wanted, r => (r.GetString(0), r.GetString(1)))
+                        .ToDictionary(x => x.Item1, x => x.Item2, StringComparer.Ordinal);
+                return ApiResponses.OkAsync(req, new PersonCardsDto(wanted.Where(cards.ContainsKey)
+                    .Select(id => JsonSerializer.Deserialize<ProjectionModule.PersonCardDto>(cards[id], Kernel.Jobs.KernelJson.Options)!).ToList()));
             }, ct).ConfigureAwait(false);
 
             await Get("classify/tasks", OmnisciencePerms.OverviewView, req => ApiResponses.OkAsync(req, new TaskCatalogDto(ClassificationTasks.All
