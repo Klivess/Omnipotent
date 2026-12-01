@@ -55,6 +55,45 @@ namespace Omnipotent.Services.OmniscienceV3.Llm
 
         public bool CircuitOpen => clock.NowMs < Interlocked.Read(ref circuitOpenUntilMs);
 
+        private sealed record Hold(string? Reason, long SinceMs, long? CheckedMs);
+        private volatile Hold hold = new(null, 0, null);
+
+        /// <summary>How long a job whose model call KliveLLM refused by policy waits before it is tried again.</summary>
+        internal static TimeSpan HeldRetry { get; set; } = TimeSpan.FromMinutes(5);
+
+        /// <summary>
+        /// Why KliveLLM refuses background model calls right now (paused from the KliveLLM page, over budget, not allowed to
+        /// spend), or null. While it is set the background lane takes no job (<see cref="LlmBackgroundGate"/>), and a job
+        /// whose call was refused goes back to wait without the attempt being counted. Until 1 Dec 2026 a pause failed every
+        /// call as an ordinary error, each job was retried until it was dead, and 25,937 background jobs died during one
+        /// pause; nothing of it would have resumed when the pause was lifted.
+        /// </summary>
+        public string? HeldReason => hold.Reason;
+
+        /// <summary>Since when background calls have been refused (0 when they are not).</summary>
+        public long HeldSinceMs => hold.Reason == null ? 0 : hold.SinceMs;
+
+        /// <summary>Asks KliveLLM again whether background calls are refused, when the last answer is older than
+        /// <paramref name="maxAge"/>. A failure to ask leaves the answer as it was.</summary>
+        public async Task<string?> RefreshHoldAsync(TimeSpan maxAge, CancellationToken ct)
+        {
+            var seen = hold;
+            long now = clock.NowMs;
+            if (seen.CheckedMs is long at && now >= at && now - at < (long)maxAge.TotalMilliseconds) return seen.Reason;
+            string? reason;
+            try { reason = await client.RefusalAsync(AIRouterWorkClass.Background, ct).ConfigureAwait(false); }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception) { return seen.Reason; }
+            NoteHold(reason, now);
+            return reason;
+        }
+
+        private void NoteHold(string? reason, long now)
+        {
+            var seen = hold;
+            hold = new Hold(reason, reason == null ? 0 : seen.Reason == null ? now : seen.SinceMs, now);
+        }
+
         public Task<ModelContextInfo> ContextAsync(string? model, CancellationToken ct) => client.GetContextAsync(model, ct);
 
         /// <summary>Ends a provider-side session a caller kept (<see cref="LlmRequest.KeepSession"/>) without a <see cref="CacheShapedSession"/>.</summary>
@@ -133,6 +172,12 @@ namespace Omnipotent.Services.OmniscienceV3.Llm
                 if (HoldsItsWholePrompt(request)) Estimator.Calibrate(PromptText(request), result.PromptTokens);
                 return result;
             }
+
+            // Refused by KliveLLM's own policy before anything was sent: background work waits for it to be lifted.
+            // Interactive calls fail as they did: someone is waiting for them and is told why.
+            if (result.ErrorKind is LlmErrorKind.Other && request.WorkClass != AIRouterWorkClass.Interactive && result.PromptTokens == 0
+                && await RefreshHoldAsync(TimeSpan.Zero, ct).ConfigureAwait(false) is { } held)
+                throw new JobFailureException(ErrorClass.Transient, $"Waiting: KliveLLM refuses background model calls ({held}).") { DeferFor = HeldRetry };
 
             switch (result.ErrorKind)
             {
@@ -406,15 +451,23 @@ namespace Omnipotent.Services.OmniscienceV3.Llm
 
         public bool ShouldPause()
         {
-            if (llm.CircuitOpen) return true;
+            if (llm.CircuitOpen || llm.HeldReason != null) return true;
             var (eff, n) = llm.ResentEfficiency(TimeSpan.FromHours(1), AIRouterWorkClass.Background.ToString());
             return n >= minSamples && eff < efficiencyFloor;
         }
 
+        /// <summary>How old KliveLLM's answer to "are background calls refused?" may be before a lease asks again.</summary>
+        internal static TimeSpan HoldCheckEvery { get; set; } = TimeSpan.FromMinutes(1);
+
         public async Task WaitAsync(Lane lane, CancellationToken ct)
         {
             if (lane != Lane.LlmBackground) return;
-            while (ShouldPause()) await Task.Delay(pause, ct).ConfigureAwait(false);
+            await llm.RefreshHoldAsync(HoldCheckEvery, ct).ConfigureAwait(false);
+            while (ShouldPause())
+            {
+                await Task.Delay(pause, ct).ConfigureAwait(false);
+                await llm.RefreshHoldAsync(HoldCheckEvery, ct).ConfigureAwait(false);
+            }
         }
     }
 }

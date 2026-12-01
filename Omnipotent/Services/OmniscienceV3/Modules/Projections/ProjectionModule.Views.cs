@@ -45,7 +45,7 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Projections
             IReadOnlyList<NameSpanDto> Names, IReadOnlyList<IdentitySummaryDto> Identities, PersonActivityDto Activity, IReadOnlyList<DayCountDto> Series, int[]? Hours, int[]? Weekdays,
             ZoneReadingDto? Zone, IReadOnlyList<ZoneReadingDto>? ZoneHistory, LabelMixDto Labels, IReadOnlyList<RankedCountDto> Languages, IReadOnlyList<RankedCountDto> Conversations,
             IReadOnlyList<RankedCountDto> Guilds, IReadOnlyList<PartnerSummaryDto> Partners, IReadOnlyList<DossierFactDto> Facts, DossierCoverageDto Coverage, string Today, long NewestEvidenceMs,
-            bool StaleEvidence, bool AnalysisOff = false);
+            bool StaleEvidence, bool AnalysisOff = false, long? CountedSinceMs = null, string? CountsPhase = null);
         [Api.ApiContract]
         public sealed record PersonCardDto(string PersonId, string DisplayName, bool IsSelf, string Tier, bool Pinned, string AgeBand, IReadOnlyList<string> Platforms,
             long? FirstSeenMs, long? LastSeenMs, long Msgs, long Msgs30, long Msgs90, string? TopGuild, Dictionary<string, double>? Sentiment90);
@@ -356,7 +356,7 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Projections
         [Api.ApiContract]
         public sealed record OverviewDto(CorpusTotalsDto Totals, IReadOnlyList<OverviewDayDto> Series, Dictionary<string, Dictionary<string, double>> Labels30, IReadOnlyList<RankedCountDto> TopPeople30,
             IReadOnlyList<RankedCountDto> TopGuilds30, IReadOnlyList<RankedCountDto> TopConversations30, IReadOnlyList<SourceStatusDto> Sources, Dictionary<string, long> Platforms,
-            long? FirstMs, long? LastMs, int? Labelset, string Today, long CorpusSeq);
+            long? FirstMs, long? LastMs, int? Labelset, string Today, long CorpusSeq, long? CountedSinceMs = null, string? CountsPhase = null);
 
         internal async Task ProjectOverviewAsync(CancellationToken ct)
         {

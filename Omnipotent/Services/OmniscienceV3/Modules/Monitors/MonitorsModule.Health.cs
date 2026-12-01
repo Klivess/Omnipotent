@@ -87,6 +87,17 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Monitors
                 issues.Add(new Issue("llm_errors", "llm_errors", null, new { calls, failed, byOutcome = outcomes.Where(o => o.Outcome != "ok").OrderByDescending(o => o.N).ToDictionary(o => o.Outcome, o => o.N) },
                     NoticeSeverity.Attention));
             if (Context.Llm?.CircuitOpen == true) issues.Add(new Issue("llm_circuit", "llm_circuit", null, new { reason = "The model refused Omniscience's credentials; background model work is paused." }, NoticeSeverity.Urgent));
+            // Model calls refused by KliveLLM's own policy (paused from the KliveLLM page, over budget, not allowed to spend):
+            // background work waits for it to be lifted, and says so here, instead of failing job after job.
+            if (Context.Llm?.HeldReason is { } held)
+                issues.Add(new Issue("llm_held", "llm_held", null, new { reason = held, sinceMs = Context.Llm.HeldSinceMs }, NoticeSeverity.Info));
+
+            // The counts every page shows are still being made from a backlog: how far back they are complete.
+            Modules.Rollups.RollupModule.RollupCoverageDto? coverage;
+            using (var c = Context.Stores.Intel.OpenRead()) coverage = Modules.Rollups.RollupModule.Coverage(c);
+            if (coverage != null)
+                issues.Add(new Issue("counts_catching_up", "counts_catching_up", null,
+                    new { phase = coverage.Phase, countedSinceMs = coverage.CountedSinceMs, backlogChanges = coverage.BacklogChanges, startedAtMs = coverage.StartedAtMs }, NoticeSeverity.Info));
             if (Context.Llm != null)
             {
                 // Of what background work sent a second time, how much the provider served from cache: the part prompt

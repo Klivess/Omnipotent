@@ -43,6 +43,13 @@ namespace Omnipotent.Services.OmniscienceV3.Kernel.Jobs
         public JobFailureException(ErrorClass errorClass, string message, Exception? inner = null) : base(message, inner) => Class = errorClass;
 
         public ErrorClass Class { get; }
+
+        /// <summary>
+        /// Set when the job could not run for a reason outside it that will pass (model calls paused in KliveLLM): the
+        /// job goes back to the queue for this long without the attempt being counted, so a pause never uses up a job's
+        /// attempts and leaves it dead. Callers outside a worker see an ordinary transient failure.
+        /// </summary>
+        public TimeSpan? DeferFor { get; init; }
     }
 
     /// <summary>A request to run one unit of module work.</summary>

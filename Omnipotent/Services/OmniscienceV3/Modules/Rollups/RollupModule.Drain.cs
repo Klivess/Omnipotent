@@ -33,9 +33,80 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Rollups
         internal static int MarkAhead { get; set; } = 10;
 
         /// <summary>
+        /// A backlog longer than this many changes is not worked change by change: it becomes a sweep (see
+        /// <see cref="SweepState"/>), and the drain carries on with new changes from the head of the log at once. On the
+        /// server the v2 migration left 6.27 million changes, worked in the order v2 had stored them: on 1 Dec 2026 the
+        /// drain was at change 918,961 of 6,434,306 after two weeks, ~60 days of work were left, and every message that had
+        /// arrived since waited behind all of it, so every person's page said they had last written on 31 May.
+        /// </summary>
+        internal static long SweepAbove { get; set; } = 200_000;
+
+        /// <summary>Messages a step of the sweep reads (newest first).</summary>
+        internal static int SweepPage { get; set; } = 2_000;
+
+        /// <summary>How often a drain that is building looks for new changes again, so a message that arrives while it works
+        /// is counted within this long, not after the drain's whole budget.</summary>
+        internal static TimeSpan LiveEvery { get; set; } = TimeSpan.FromSeconds(30);
+
+        internal const string SweepKey = "sweep";
+
+        /// <summary>
+        /// Working a long backlog newest first. Every cell is rebuilt from the corpus as it is now, so the order changes are
+        /// worked in does not change what a cell holds: only which cells are right first. The sweep therefore:
+        /// <list type="number">
+        /// <item>sets the drain's cursor to the head of the log, so new changes are counted as they come;</item>
+        /// <item>walks the messages by time, newest first, and marks the cells of every message whose insert is in the
+        /// backlog (<see cref="From"/>, <see cref="Until"/>], with the days of whoever reacted to it: the days since
+        /// <see cref="AtMs"/> are then complete (phase <c>messages</c>);</item>
+        /// <item>then works the backlog's other changes kind by kind: people merged, split, forgotten or let back in,
+        /// identities moved, and the edits, deletions, reactions and attachments of messages older than the backlog
+        /// (phase <c>changes</c>).</item>
+        /// </list>
+        /// Cells are built newest day first, and a month's activity slots are held while the sweep is still inside that
+        /// month (they would otherwise be rebuilt once for each of its days).
+        /// </summary>
+        internal sealed record SweepState(long From, long Until, long AtMs, long AtRow, string Phase, int KindIndex, long ChangesAt, long StartedAtMs, long Messages)
+        {
+            /// <summary>The UTC month whose slots are held: the one the sweep is in.</summary>
+            public string? HeldMonth => Phase == SweepPhases.Messages && AtMs != long.MaxValue ? Month(DateOnly.FromDateTime(Instant.ToUtcDateTime(AtMs))) : null;
+        }
+
+        internal static class SweepPhases
+        {
+            public const string Messages = "messages";
+            public const string Changes = "changes";
+        }
+
+        /// <summary>The backlog's changes the message pass does not cover, worked in this order after it.</summary>
+        private static readonly string[] SweepKinds =
+        {
+            ChangeKinds.PersonMerge, ChangeKinds.PersonUnmerge, ChangeKinds.PersonErase, ChangeKinds.PersonReanalyse, ChangeKinds.IdentityUpsert,
+            ChangeKinds.MessageVersion, ChangeKinds.MessageDelete, ChangeKinds.ReactionChange, ChangeKinds.AttachmentAdd,
+        };
+
+        /// <summary>
+        /// How far the counts are complete while a sweep works a backlog, for the pages: in phase <c>messages</c>, every
+        /// message sent at or after <see cref="CountedSinceMs"/> is counted (null: the sweep has only just begun) and older
+        /// days may be short; in phase <c>changes</c> every message is counted and only older edits and merges are left.
+        /// Null when there is no backlog.
+        /// </summary>
+        public sealed record RollupCoverageDto(string Phase, long? CountedSinceMs, long BacklogChanges, long StartedAtMs);
+
+        public static RollupCoverageDto? Coverage(SqliteConnection intel)
+        {
+            bool has = intel.Scalar<long>(null, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='rollup_state'") > 0;
+            string? json = has ? intel.Scalar<string>(null, "SELECT value_json FROM rollup_state WHERE key=$k", ("$k", SweepKey)) : null;
+            if (json == null) return null;
+            var s = JsonSerializer.Deserialize<SweepState>(json, KernelJson.Options);
+            return s == null ? null : new RollupCoverageDto(s.Phase, s.Phase == SweepPhases.Messages && s.AtMs != long.MaxValue ? s.AtMs : null, s.Until - s.From, s.StartedAtMs);
+        }
+
+        /// <summary>
         /// Turns corpus changes (and label changes from classification) into dirty cells, then rebuilds dirty cells, until
         /// both are drained or the time budget is used. When classification has an active label set, rollups trail its drain
-        /// cursor so a cell is not built twice (once without labels, once with).
+        /// cursor so a cell is not built twice (once without labels, once with). New changes always come first: they are
+        /// marked however many cells wait (when they are few), cells are built newest day first, and a long backlog is
+        /// worked as a sweep in the time that is left (<see cref="SweepState"/>).
         /// </summary>
         /// <summary>People whose analysis is switched off (N20), as of the start of the running job: no cell is built for them,
         /// and no cell of anybody else counts or names them.</summary>
@@ -57,56 +128,179 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Rollups
             LoadPolicy();
             var sw = Stopwatch.StartNew();
             long cursor = Cursor("changes");
-            long maxSeq;
-            using (var cr = Context.Stores.Corpus.OpenRead()) maxSeq = ChangeLog.MaxSeq(cr);
-            long upper = maxSeq;
-            if (ActiveLabelset() != null)
+            long upper = Upper();
+            var sweep = State<SweepState>(SweepKey);
+            if (sweep == null && upper - cursor > SweepAbove)
             {
-                using var c = Context.Stores.Intel.OpenRead();
-                long classify = c.Scalar<long?>(null, "SELECT seq FROM classify_cursors WHERE name='drain'") ?? 0;
-                upper = Math.Min(maxSeq, classify);
+                sweep = new SweepState(cursor, upper, long.MaxValue, long.MaxValue, SweepPhases.Messages, 0, cursor, Context.Clock.NowMs, 0);
+                await SetStateAsync(SweepKey, sweep, ct).ConfigureAwait(false);
+                await SetCursorAsync("changes", upper, ct).ConfigureAwait(false);
+                cursor = upper;
             }
-            int marked = 0, built = 0;
+            int marked = 0, built = 0, messagePages = 0, changePages = 0;
+            bool finished = false;
+            var lookedAt = TimeSpan.Zero;
             // A drain takes one step at least (a batch of changes marked, a cell built) however little time it has: one
             // that found its time already gone would otherwise end without having moved, and so would the next.
-            for (int step = 0; cursor < upper && (step == 0 || sw.Elapsed < Budget); step++)
+            for (int step = 0; step == 0 || sw.Elapsed < Budget; step++)
             {
                 ct.ThrowIfCancellationRequested();
-                // Far behind, several batches of changes are marked before anything is built: the same day of a busy
-                // conversation, of a server and of the whole archive is touched by batch after batch, and building it after
-                // each one rebuilt it from all of that day's messages every time. With cells already waiting (a job before
-                // this one ran out of time) nothing more is marked until they are built.
-                int batches = Waiting() >= MarkWhileBelow ? 0 : upper - cursor > (long)ChangeBatch * MarkAhead ? MarkAhead : 1;
-                for (int b = 0; b < batches && cursor < upper && (b == 0 || sw.Elapsed < Budget); b++)
+                if (step > 0 && sw.Elapsed - lookedAt >= LiveEvery)
                 {
-                    if (b > 0 && Waiting() >= MarkWhileBelow) break;
-                    List<ChangeRecord> changes;
-                    using (var cr = Context.Stores.Corpus.OpenRead())
-                        changes = cr.Query(null, """
-                            SELECT seq, at_ms, kind, entity_id, person_id, conversation_id, source_kind FROM change_log
-                            WHERE seq > $s AND seq <= $u AND kind IN ('message.insert','message.version','message.delete','reaction.change','attachment.add',
-                                                                       'person.merge','person.unmerge','person.erase','person.reanalyse','identity.upsert')
-                            ORDER BY seq LIMIT $l
-                            """, r => new ChangeRecord(r.GetInt64(0), r.GetInt64(1), r.GetString(2), r.GetString(3), r.GetStringOrNull(4), r.GetStringOrNull(5), r.GetString(6)),
-                            ("$s", cursor), ("$u", upper), ("$l", ChangeBatch));
-                    long to = changes.Count < ChangeBatch ? upper : changes[^1].Seq;
-                    marked += await MarkFromChangesAsync(changes, to, ct).ConfigureAwait(false);
-                    await SetCursorAsync("changes", to, ct).ConfigureAwait(false);
-                    cursor = to;
-                    await job.ReportProgressAsync(new { cursor, upper, marked, built }).ConfigureAwait(false);
+                    upper = Upper();
+                    lookedAt = sw.Elapsed;
                 }
-                built += await BuildDirtyAsync(job, ct, Budget - sw.Elapsed).ConfigureAwait(false);
+                bool moved = false;
+                string? held = sweep?.HeldMonth;
+                if (cursor < upper)
+                {
+                    // Far behind, several batches of changes are marked before anything is built: the same day of a busy
+                    // conversation, of a server and of the whole archive is touched by batch after batch, and building it
+                    // after each one rebuilt it from all of that day's messages every time. With cells already waiting (a
+                    // job before this one ran out of time) nothing more is marked until they are built, unless what is new
+                    // fits in one batch: new messages are never kept waiting behind the backlog's cells.
+                    bool few = upper - cursor <= ChangeBatch;
+                    int batches = few ? 1 : Waiting(held) >= MarkWhileBelow ? 0 : upper - cursor > (long)ChangeBatch * MarkAhead ? MarkAhead : 1;
+                    for (int b = 0; b < batches && cursor < upper && (b == 0 || sw.Elapsed < Budget); b++)
+                    {
+                        if (b > 0 && Waiting(held) >= MarkWhileBelow) break;
+                        List<ChangeRecord> changes;
+                        using (var cr = Context.Stores.Corpus.OpenRead())
+                            changes = cr.Query(null, """
+                                SELECT seq, at_ms, kind, entity_id, person_id, conversation_id, source_kind FROM change_log
+                                WHERE seq > $s AND seq <= $u AND kind IN ('message.insert','message.version','message.delete','reaction.change','attachment.add',
+                                                                           'person.merge','person.unmerge','person.erase','person.reanalyse','identity.upsert')
+                                ORDER BY seq LIMIT $l
+                                """, r => new ChangeRecord(r.GetInt64(0), r.GetInt64(1), r.GetString(2), r.GetString(3), r.GetStringOrNull(4), r.GetStringOrNull(5), r.GetString(6)),
+                                ("$s", cursor), ("$u", upper), ("$l", ChangeBatch));
+                        long to = changes.Count < ChangeBatch ? upper : changes[^1].Seq;
+                        marked += await MarkFromChangesAsync(changes, to, ct).ConfigureAwait(false);
+                        await SetCursorAsync("changes", to, ct).ConfigureAwait(false);
+                        cursor = to;
+                        moved = true;
+                        await job.ReportProgressAsync(new { cursor, upper, marked, built, sweep = Progress(sweep) }).ConfigureAwait(false);
+                    }
+                }
+                // Built a slice at a time, so new changes are looked for again while a long backlog is worked.
+                var slice = Budget - sw.Elapsed;
+                if (slice > LiveEvery) slice = LiveEvery;
+                int n = await BuildDirtyAsync(job, ct, slice, held).ConfigureAwait(false);
+                built += n;
+                moved |= n > 0;
+                if (sweep != null && (step == 0 || sw.Elapsed < Budget) && Waiting(held) < MarkWhileBelow)
+                {
+                    if (sweep.Phase == SweepPhases.Messages) messagePages++; else changePages++;
+                    (sweep, int m) = await SweepStepAsync(sweep, ct).ConfigureAwait(false);
+                    finished |= sweep == null;
+                    marked += m;
+                    moved = true;
+                    await job.ReportProgressAsync(new { cursor, upper, marked, built, sweep = Progress(sweep) }).ConfigureAwait(false);
+                }
+                if (!moved) break;
             }
             // Label changes after the fact (teacher signals, gold corrections, relabelled successors).
             marked += await MarkFromLabelOutboxAsync(ct).ConfigureAwait(false);
-            built += await BuildDirtyAsync(job, ct, Budget - sw.Elapsed).ConfigureAwait(false);
-            await job.ReportProgressAsync(new { cursor, upper, marked, built }).ConfigureAwait(false);
+            built += await BuildDirtyAsync(job, ct, Budget - sw.Elapsed, sweep?.HeldMonth).ConfigureAwait(false);
+            await job.ReportProgressAsync(new { cursor, upper, marked, built, sweep = Progress(sweep) }).ConfigureAwait(false);
             if (built > 0) await KickProjectionsAsync(ct).ConfigureAwait(false);
             // The outbox is a queue with several consumers (projections, the Explore mirror): rows live a week; a consumer
             // that falls further behind rebuilds from the cells.
             await Context.Stores.Intel.WriteAsync((c, tx) => c.Exec(tx, "DELETE FROM rollup_changes WHERE at_ms < $cut",
                 ("$cut", Context.Clock.NowMs - 7 * 86_400_000L)), ct).ConfigureAwait(false);
-            return JsonSerializer.Serialize(new { cursor, upper, marked, built });
+            // What this drain did of a sweep (pages of messages, pages of other changes, whether it ended here), and where the
+            // sweep stands now.
+            var swept = messagePages + changePages > 0 ? new { messagePages, changePages, finished } : null;
+            return JsonSerializer.Serialize(new { cursor, upper, marked, built, sweep = Progress(sweep), swept });
+        }
+
+        /// <summary>The newest change the drain may work: the head of the log, or classification's drain cursor while it has
+        /// an active label set.</summary>
+        private long Upper()
+        {
+            long maxSeq;
+            using (var cr = Context.Stores.Corpus.OpenRead()) maxSeq = ChangeLog.MaxSeq(cr);
+            if (ActiveLabelset() == null) return maxSeq;
+            using var c = Context.Stores.Intel.OpenRead();
+            long classify = c.Scalar<long?>(null, "SELECT seq FROM classify_cursors WHERE name='drain'") ?? 0;
+            return Math.Min(maxSeq, classify);
+        }
+
+        private static object? Progress(SweepState? s) => s == null ? null : new
+        {
+            phase = s.Phase,
+            countedSinceMs = s.Phase == SweepPhases.Messages && s.AtMs != long.MaxValue ? s.AtMs : (long?)null,
+            from = s.From,
+            until = s.Until,
+            messages = s.Messages,
+            kind = s.Phase == SweepPhases.Changes ? SweepKinds[Math.Min(s.KindIndex, SweepKinds.Length - 1)] : null,
+            changesAt = s.Phase == SweepPhases.Changes ? s.ChangesAt : (long?)null,
+        };
+
+        /// <summary>
+        /// One step of a sweep: a page of messages, newest first, or a page of one kind of the backlog's other changes.
+        /// Returns the new state (null once the sweep is done) and the cells it marked.
+        /// </summary>
+        private async Task<(SweepState? Sweep, int Marked)> SweepStepAsync(SweepState s, CancellationToken ct)
+        {
+            var tz = Context.Settings.KlivesZone;
+            if (s.Phase == SweepPhases.Messages)
+            {
+                List<(long Row, MessageFacts Facts, long Seq)> page;
+                var cells = new HashSet<(string Kind, string Key, string Day)>();
+                using (var corpus = Context.Stores.Corpus.OpenRead())
+                {
+                    // Keyset on (sent_at_ms, rowid): the time index ends in the rowid, so this is a walk down the index.
+                    page = corpus.Query(null, """
+                        SELECT m.rowid, m.message_id, m.author_identity_id, COALESCE(pc.canonical_id, i.person_id), m.conversation_id, m.guild_id, m.sent_at_ms,
+                               m.time_quality, m.ingest_seq
+                        FROM messages m INDEXED BY ix_messages_time LEFT JOIN identities i ON i.identity_id=m.author_identity_id
+                        LEFT JOIN person_canonical pc ON pc.person_id=i.person_id
+                        WHERE (m.sent_at_ms, m.rowid) < ($t, $r)
+                        ORDER BY m.sent_at_ms DESC, m.rowid DESC LIMIT $n
+                        """, r => (r.GetInt64(0), new MessageFacts(r.GetString(1), r.GetString(2), r.GetStringOrNull(3), r.GetString(4), r.GetStringOrNull(5), r.GetInt64(6), r.GetInt32(7)),
+                            r.GetInt64(8)), ("$t", s.AtMs), ("$r", s.AtRow), ("$n", SweepPage));
+                    var mine = page.Where(p => p.Seq > s.From && p.Seq <= s.Until).Select(p => p.Facts).ToList();
+                    foreach (var m in mine) AddMessageCells(cells, m, tz);
+                    MarkReactors(corpus, cells, mine.Select(m => m.MessageId).ToList());
+                    s = page.Count < SweepPage
+                        ? s with { Phase = SweepPhases.Changes, KindIndex = 0, ChangesAt = s.From, Messages = s.Messages + mine.Count }
+                        : s with { AtMs = page[^1].Facts.SentAtMs, AtRow = page[^1].Row, Messages = s.Messages + mine.Count };
+                }
+                int marked = await AddDirtyAsync(cells, s.Until, ct).ConfigureAwait(false);
+                await SetStateAsync(SweepKey, s, ct).ConfigureAwait(false);
+                return (s, marked);
+            }
+
+            string kind = SweepKinds[s.KindIndex];
+            List<ChangeRecord> changes;
+            using (var cr = Context.Stores.Corpus.OpenRead())
+            {
+                changes = cr.Query(null, """
+                    SELECT seq, at_ms, kind, entity_id, person_id, conversation_id, source_kind FROM change_log INDEXED BY ix_change_log_kind_seq
+                    WHERE kind=$k AND seq > $s AND seq <= $u ORDER BY seq LIMIT $l
+                    """, r => new ChangeRecord(r.GetInt64(0), r.GetInt64(1), r.GetString(2), r.GetString(3), r.GetStringOrNull(4), r.GetStringOrNull(5), r.GetString(6)),
+                    ("$k", kind), ("$s", s.ChangesAt), ("$u", s.Until), ("$l", ChangeBatch));
+            }
+            long to = changes.Count < ChangeBatch ? s.Until : changes[^1].Seq;
+            var work = changes;
+            if (changes.Count > 0 && kind is ChangeKinds.MessageVersion or ChangeKinds.MessageDelete or ChangeKinds.ReactionChange or ChangeKinds.AttachmentAdd)
+            {
+                // A message whose insert is in the backlog was counted by the message pass, as it is now: only the changes
+                // to messages older than the backlog are left to mark.
+                static string MessageOf(ChangeRecord c) => c.Kind == ChangeKinds.AttachmentAdd ? c.EntityId.Split('#')[0] : c.EntityId;
+                Dictionary<string, long> seqs;
+                using (var cr = Context.Stores.Corpus.OpenRead())
+                    seqs = cr.QueryIn(null, "SELECT message_id, ingest_seq FROM messages WHERE message_id IN ({keys})", changes.Select(MessageOf).Distinct().ToList(),
+                        r => (r.GetString(0), r.GetInt64(1))).ToDictionary(x => x.Item1, x => x.Item2, StringComparer.Ordinal);
+                work = changes.Where(c => seqs.TryGetValue(MessageOf(c), out long q) && (q <= s.From || q > s.Until)).ToList();
+            }
+            int n = await MarkFromChangesAsync(work, to, ct).ConfigureAwait(false);
+            SweepState? next = changes.Count == ChangeBatch ? s with { ChangesAt = to }
+                : s.KindIndex + 1 < SweepKinds.Length ? s with { KindIndex = s.KindIndex + 1, ChangesAt = s.From }
+                : null;
+            if (next == null) await Context.Stores.Intel.WriteAsync((c, tx) => c.Exec(tx, "DELETE FROM rollup_state WHERE key=$k", ("$k", SweepKey)), ct).ConfigureAwait(false);
+            else await SetStateAsync(SweepKey, next, ct).ConfigureAwait(false);
+            return (next, n);
         }
 
         /// <summary>
@@ -150,17 +344,8 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Rollups
 
                 // A reaction change names the message: every reactor's day of that message is rebuilt (who changed is not recorded).
                 // Reactions that arrive with their message (backfill, imports) are covered by the message's own change.
-                var reacted = changes.Where(c => c.Kind == ChangeKinds.ReactionChange).Select(c => c.EntityId)
-                    .Concat(changes.Where(c => c.Kind is ChangeKinds.MessageInsert or ChangeKinds.MessageVersion).Select(c => c.EntityId)).Distinct().ToList();
-                foreach (var (identity, person, at) in corpus.QueryIn(null, """
-                             SELECT r.identity_id, COALESCE(pc.canonical_id, i.person_id), COALESCE(r.removed_at_ms, r.added_at_ms) FROM reactions r
-                             LEFT JOIN identities i ON i.identity_id=r.identity_id LEFT JOIN person_canonical pc ON pc.person_id=i.person_id
-                             WHERE r.message_id IN ({keys})
-                             """, reacted, r => (r.GetString(0), r.GetStringOrNull(1), r.GetInt64OrNull(2))))
-                {
-                    if (person == null || at == null) continue;
-                    cells.Add((Cells.PersonDay, person, Day(LocalDayOf(person, at.Value))));
-                }
+                MarkReactors(corpus, cells, changes.Where(c => c.Kind == ChangeKinds.ReactionChange).Select(c => c.EntityId)
+                    .Concat(changes.Where(c => c.Kind is ChangeKinds.MessageInsert or ChangeKinds.MessageVersion).Select(c => c.EntityId)).Distinct().ToList());
 
                 foreach (var c in changes.Where(c => c.Kind is ChangeKinds.PersonMerge or ChangeKinds.PersonUnmerge or ChangeKinds.PersonErase))
                 {
@@ -191,6 +376,21 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Rollups
                 }
             }
             return await AddDirtyAsync(cells, seq, ct).ConfigureAwait(false);
+        }
+
+        /// <summary>Marks the day of everyone who reacted to (or took a reaction back from) these messages.</summary>
+        private void MarkReactors(SqliteConnection corpus, HashSet<(string, string, string)> cells, IReadOnlyCollection<string> messageIds)
+        {
+            if (messageIds.Count == 0) return;
+            foreach (var (_, person, at) in corpus.QueryIn(null, """
+                         SELECT r.identity_id, COALESCE(pc.canonical_id, i.person_id), COALESCE(r.removed_at_ms, r.added_at_ms) FROM reactions r
+                         LEFT JOIN identities i ON i.identity_id=r.identity_id LEFT JOIN person_canonical pc ON pc.person_id=i.person_id
+                         WHERE r.message_id IN ({keys})
+                         """, messageIds, r => (r.GetString(0), r.GetStringOrNull(1), r.GetInt64OrNull(2))))
+            {
+                if (person == null || at == null) continue;
+                cells.Add((Cells.PersonDay, person, Day(LocalDayOf(person, at.Value))));
+            }
         }
 
         private void AddMessageCells(HashSet<(string, string, string)> cells, MessageFacts m, TimeZoneInfo klivesZone)
@@ -276,14 +476,18 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Rollups
 
         // ── building ─────────────────────────────────────────────────────────────
 
-        /// <summary>How many cells wait to be rebuilt.</summary>
-        private long Waiting()
+        /// <summary>How many cells wait to be rebuilt (not counting the slots a sweep holds back: <paramref name="heldMonth"/>).</summary>
+        private long Waiting(string? heldMonth = null)
         {
             using var c = Context.Stores.Intel.OpenRead();
-            return c.Scalar<long>(null, "SELECT COUNT(*) FROM rollup_dirty");
+            return c.Scalar<long>(null, "SELECT COUNT(*) FROM rollup_dirty WHERE $h IS NULL OR NOT (kind='slots' AND day=$h)", ("$h", heldMonth));
         }
 
-        private async Task<int> BuildDirtyAsync(JobContext job, CancellationToken ct, TimeSpan budget)
+        /// <summary>
+        /// Builds waiting cells, newest day first (a person's whole history first of all), until none is left or the budget
+        /// is used; at least one. Slots of <paramref name="heldMonth"/> wait: a sweep is still inside that month.
+        /// </summary>
+        private async Task<int> BuildDirtyAsync(JobContext job, CancellationToken ct, TimeSpan budget, string? heldMonth = null)
         {
             var sw = Stopwatch.StartNew();
             int built = 0;
@@ -291,9 +495,14 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Rollups
             {
                 ct.ThrowIfCancellationRequested();
                 List<(string Kind, string Key, string Day, long Seq)> batch;
+                // Newest day first: what a page shows first (the last 30 and 90 days) is right first, and the cells of one day
+                // are built together while its messages are still in the file cache. A month's slots ("yyyy-MM") sort after
+                // that month's days.
                 using (var c = Context.Stores.Intel.OpenRead())
-                    batch = c.Query(null, "SELECT kind, key, day, since_seq FROM rollup_dirty ORDER BY CASE kind WHEN 'person-all' THEN 0 ELSE 1 END, kind, key, day LIMIT $l",
-                        r => (r.GetString(0), r.GetString(1), r.GetString(2), r.GetInt64(3)), ("$l", CellBatch));
+                    batch = c.Query(null, """
+                        SELECT kind, key, day, since_seq FROM rollup_dirty WHERE $h IS NULL OR NOT (kind='slots' AND day=$h)
+                        ORDER BY CASE kind WHEN 'person-all' THEN 0 ELSE 1 END, day DESC, kind, key LIMIT $l
+                        """, r => (r.GetString(0), r.GetString(1), r.GetString(2), r.GetInt64(3)), ("$h", heldMonth), ("$l", CellBatch));
                 if (batch.Count == 0) break;
                 foreach (var cell in batch)
                 {

@@ -69,9 +69,36 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Projections
 
         private readonly DossierServingFilter dossierFilter = new();
 
-        public bool Handles(string modelId) => dossierFilter.Handles(modelId);
+        public bool Handles(string modelId) => dossierFilter.Handles(modelId) || modelId == Overview;
 
-        public string Filter(ReadModelRow row, IPolicyOracle policy, long nowMs) => dossierFilter.Filter(row, policy, nowMs);
+        /// <summary>
+        /// MinorGuard for a dossier, and for a dossier or the overview how far the counts are complete while the rollups work
+        /// through a backlog (<c>countedSinceMs</c>, <c>countsPhase</c>). Said when served, not when built: a page built
+        /// before the backlog was worked must not go on saying it is incomplete, nor one built during it after it is done.
+        /// </summary>
+        public string Filter(ReadModelRow row, IPolicyOracle policy, long nowMs)
+        {
+            string body = dossierFilter.Handles(row.ModelId) ? dossierFilter.Filter(row, policy, nowMs) : row.BodyJson;
+            var coverage = CurrentCoverage(nowMs);
+            if (coverage == null) return body;
+            var node = JsonNode.Parse(body)!.AsObject();
+            node["countedSinceMs"] = coverage.CountedSinceMs;
+            node["countsPhase"] = coverage.Phase;
+            return node.ToJsonString();
+        }
+
+        private sealed record CoverageSeen(long AtMs, RollupModule.RollupCoverageDto? Coverage);
+        private volatile CoverageSeen? coverageSeen;
+
+        /// <summary>The rollups' coverage, read at most every few seconds (a page asks for several dossiers at once).</summary>
+        private RollupModule.RollupCoverageDto? CurrentCoverage(long nowMs)
+        {
+            if (coverageSeen is { } seen && nowMs - seen.AtMs is >= 0 and < 5_000) return seen.Coverage;
+            RollupModule.RollupCoverageDto? coverage;
+            using (var c = Context.Stores.Intel.OpenRead()) coverage = RollupModule.Coverage(c);
+            coverageSeen = new CoverageSeen(nowMs, coverage);
+            return coverage;
+        }
 
         public override IReadOnlyList<Migration> IntelMigrations { get; } = new[]
         {

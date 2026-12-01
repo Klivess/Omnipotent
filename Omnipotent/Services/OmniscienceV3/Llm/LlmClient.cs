@@ -8,6 +8,13 @@ namespace Omnipotent.Services.OmniscienceV3.Llm
         Task<LlmResult> QueryAsync(LlmRequest request, CancellationToken ct);
         Task<ModelContextInfo> GetContextAsync(string? model, CancellationToken ct);
         void EndSession(string sessionKey);
+
+        /// <summary>
+        /// Why KliveLLM would refuse calls of this work class before sending them (paused from the KliveLLM page, over
+        /// budget, not allowed to spend), or null when it would send them. Not an answer about the provider: only about
+        /// KliveLLM's own policy, which lasts until Klives changes it.
+        /// </summary>
+        Task<string?> RefusalAsync(AIRouterWorkClass workClass, CancellationToken ct) => Task.FromResult<string?>(null);
     }
 
     /// <summary>Adapter over the live KliveLLM service (resolved lazily: it may start after Omniscience).</summary>
@@ -33,12 +40,11 @@ namespace Omnipotent.Services.OmniscienceV3.Llm
         /// budgets and logs by lane: what someone is waiting for is "interactive", everything the engine does on
         /// its own is "background".
         /// </summary>
-        public static LlmRequest Named(LlmRequest request) => request.Caller != null ? request : request with
-        {
-            Caller = request.WorkClass == AIRouterWorkClass.Interactive
-                ? LlmConsumerCatalog.Callers.OmniscienceV3Interactive
-                : LlmConsumerCatalog.Callers.OmniscienceV3Background,
-        };
+        public static LlmRequest Named(LlmRequest request) => request.Caller != null ? request : request with { Caller = CallerFor(request.WorkClass) };
+
+        private static LlmCaller CallerFor(AIRouterWorkClass workClass) => workClass == AIRouterWorkClass.Interactive
+            ? LlmConsumerCatalog.Callers.OmniscienceV3Interactive
+            : LlmConsumerCatalog.Callers.OmniscienceV3Background;
 
         /// <summary>
         /// The limits of the model v3's own lane is routed to, which is what a prompt has to be packed for. Asked
@@ -48,6 +54,13 @@ namespace Omnipotent.Services.OmniscienceV3.Llm
         /// </summary>
         public async Task<ModelContextInfo> GetContextAsync(string? model, CancellationToken ct) =>
             await (await Llm().ConfigureAwait(false)).GetActiveModelContextAsync(model, ct, LlmConsumerCatalog.Callers.OmniscienceV3Background).ConfigureAwait(false);
+
+        public async Task<string?> RefusalAsync(AIRouterWorkClass workClass, CancellationToken ct)
+        {
+            var llm = await Llm().ConfigureAwait(false);
+            var (ok, reason) = await llm.CheckRouteAsync(CallerFor(workClass)).ConfigureAwait(false);
+            return ok ? null : reason ?? "KliveLLM refuses these calls.";
+        }
 
         /// <summary>Ends a kept session. A session can only exist once a query resolved the service.</summary>
         public void EndSession(string sessionKey) => resolved?.EndGatewaySession(sessionKey);

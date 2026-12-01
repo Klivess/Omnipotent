@@ -451,6 +451,11 @@ namespace Omnipotent.Services.OmniscienceV3.Kernel.Jobs
                 // Lease lost or cancelled in the UI: the queue already holds the authoritative state.
                 log($"[OmniscienceV3] job {job.JobId} ({job.ModuleId}/{job.Kind}) stopped: lease lost or cancelled.", null);
             }
+            catch (JobFailureException jf) when (jf.DeferFor is { } wait)
+            {
+                try { await queue.DeferAsync(job.JobId, owner, wait, jf.Message).ConfigureAwait(false); }
+                catch (Exception ex) { log($"[OmniscienceV3] could not put job {job.JobId} back to wait; it waits for its lease to run out.", ex); }
+            }
             catch (JobFailureException jf)
             {
                 await SafeFail(job, owner, jf.Class, jf.Message).ConfigureAwait(false);

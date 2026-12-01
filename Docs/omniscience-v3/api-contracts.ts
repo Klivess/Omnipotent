@@ -691,6 +691,8 @@ export interface DossierDto {
   newestEvidenceMs: number;
   staleEvidence: boolean;
   analysisOff: boolean;
+  countedSinceMs?: number | null;
+  countsPhase?: string | null;
 }
 
 export interface DossierFactDto {
@@ -1941,6 +1943,8 @@ export interface OverviewDto {
   labelset?: number | null;
   today: string;
   corpusSeq: number;
+  countedSinceMs?: number | null;
+  countsPhase?: string | null;
 }
 
 export interface PackedLabelDto {

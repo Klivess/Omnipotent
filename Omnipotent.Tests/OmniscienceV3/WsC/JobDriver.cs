@@ -63,6 +63,12 @@ namespace Omnipotent.Tests.OmniscienceV3.WsC
                 await rt.Host.Jobs.CompleteAsync(job.JobId, "test-driver", result);
                 Ran.Add((job.ModuleId, job.Kind, "succeeded", result, null));
             }
+            catch (JobFailureException jf) when (jf.DeferFor is { } wait)
+            {
+                // As the lane workers do: back to the queue without the attempt counted.
+                await rt.Host.Jobs.DeferAsync(job.JobId, "test-driver", wait, jf.Message);
+                Ran.Add((job.ModuleId, job.Kind, "deferred", null, jf.Message));
+            }
             catch (Exception ex)
             {
                 var cls = ex is JobFailureException jf ? jf.Class : ErrorClass.Transient;
