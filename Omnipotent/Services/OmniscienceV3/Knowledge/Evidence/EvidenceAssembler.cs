@@ -38,6 +38,19 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Evidence
         /// <summary>The segments the slice was rendered from (re-packed smaller when the model overflows or truncates).</summary>
         public IReadOnlyList<Segment> Segments { get; init; } = Array.Empty<Segment>();
 
+        /// <summary>
+        /// The references a claim read from this slice may cite; null for every message in it. A part of a job's shared
+        /// context (<see cref="EvidenceContext.View"/>) holds the whole context, so that a correction, a plan or the time of a
+        /// statement can point anywhere in it, but a claim stands on the messages of its own part only.
+        /// </summary>
+        public IReadOnlySet<string>? Citable { get; init; }
+
+        public bool CanCite(SliceMessage message) => Citable == null || Citable.Contains(message.Ref);
+
+        /// <summary>The number of a reference as rendered ("m:12" is 12).</summary>
+        public static int RefNumber(string reference) =>
+            int.TryParse(NormalizeRef(reference).AsSpan(2), NumberStyles.Integer, CultureInfo.InvariantCulture, out int n) ? n : 0;
+
         public SliceMessage? ByRef(string reference)
         {
             byRef ??= Messages.ToDictionary(m => m.Ref, StringComparer.OrdinalIgnoreCase);
@@ -58,6 +71,33 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Evidence
             if (r.StartsWith("m:", StringComparison.Ordinal)) r = r[2..];
             else if (r.StartsWith('m')) r = r[1..];
             return int.TryParse(r.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int n) ? "m:" + n.ToString(CultureInfo.InvariantCulture) : "";
+        }
+    }
+
+    /// <summary>Segments that are read together (a slice, or a part of a shared context), and their estimated size.</summary>
+    public sealed record SegmentGroup(IReadOnlyList<Segment> Segments, int EstimatedTokens);
+
+    /// <summary>One part of a shared context: what one reading writes claims for. It holds the references m:<paramref name="FirstRef"/>
+    /// to m:<paramref name="LastRef"/>, and its anchors are the anchors among them. <paramref name="Group"/> is the index of the
+    /// group it was rendered from.</summary>
+    public sealed record ContextPart(int Number, int Group, int FirstRef, int LastRef, IReadOnlyList<string> AnchorIds, int EstimatedTokens);
+
+    /// <summary>
+    /// A job's evidence as one context: the segments of all its parts rendered once, in order, with one roster and one run
+    /// of references, each part under a header of its own. Every question of the job is asked over this one text, so the
+    /// provider prefills it once and serves it from its prefix cache to every question after the first, and every reading
+    /// sees everything the job holds, not only the part it writes claims for.
+    /// </summary>
+    public sealed record EvidenceContext(EvidenceSlice Whole, IReadOnlyList<ContextPart> Parts)
+    {
+        /// <summary>The slice the messages m:<paramref name="firstRef"/> to m:<paramref name="lastRef"/> are read as: the whole
+        /// context to read them by, those messages to cite, and the anchors among them to cover.</summary>
+        public EvidenceSlice View(int index, int firstRef, int lastRef)
+        {
+            var citable = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int n = firstRef; n <= lastRef; n++) citable.Add("m:" + n.ToString(CultureInfo.InvariantCulture));
+            var anchors = Whole.AnchorIds.Where(id => Whole.ById(id) is { } m && citable.Contains(m.Ref)).ToList();
+            return Whole with { Index = index, AnchorIds = anchors, Citable = citable };
         }
     }
 
@@ -296,19 +336,26 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Evidence
         /// passes the model's real window minus output, margin, system prompt and profile). A segment bigger than the budget
         /// is split by messages.
         /// </summary>
-        public IReadOnlyList<EvidenceSlice> Pack(string subjectPersonId, IReadOnlyList<Segment> segments, int tokenBudget, TokenEstimator estimator)
+        public IReadOnlyList<EvidenceSlice> Pack(string subjectPersonId, IReadOnlyList<Segment> segments, int tokenBudget, TokenEstimator estimator) =>
+            Group(subjectPersonId, segments, tokenBudget, estimator).Select((g, i) => Render(subjectPersonId, i, g.Segments, estimator)).ToList();
+
+        /// <summary>
+        /// Groups segments, oldest first, into groups of at most <paramref name="tokenBudget"/> estimated tokens (a segment
+        /// bigger than the budget is split by messages), without rendering them: one group is a slice of its own
+        /// (<see cref="Pack"/>) or a part of a shared context (<see cref="RenderContext"/>).
+        /// </summary>
+        public IReadOnlyList<SegmentGroup> Group(string subjectPersonId, IReadOnlyList<Segment> segments, int tokenBudget, TokenEstimator estimator)
         {
-            var slices = new List<EvidenceSlice>();
+            var groups = new List<SegmentGroup>();
             var pending = new List<Segment>();
             int pendingTokens = 0;
             foreach (var segment in segments)
             {
-                foreach (var part in SplitToFit(subjectPersonId, segment, tokenBudget, estimator))
+                foreach (var (part, cost) in SplitToFit(subjectPersonId, segment, tokenBudget, estimator))
                 {
-                    int cost = EstimateSegment(subjectPersonId, part, estimator);
                     if (pending.Count > 0 && pendingTokens + cost > tokenBudget)
                     {
-                        slices.Add(Render(subjectPersonId, slices.Count, pending, estimator));
+                        groups.Add(new SegmentGroup(pending, pendingTokens));
                         pending = new List<Segment>();
                         pendingTokens = 0;
                     }
@@ -316,15 +363,18 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Evidence
                     pendingTokens += cost;
                 }
             }
-            if (pending.Count > 0) slices.Add(Render(subjectPersonId, slices.Count, pending, estimator));
-            return slices;
+            if (pending.Count > 0) groups.Add(new SegmentGroup(pending, pendingTokens));
+            return groups;
         }
 
-        private IEnumerable<Segment> SplitToFit(string subject, Segment segment, int tokenBudget, TokenEstimator estimator)
+        /// <summary>A segment, or the pieces of it that fit the budget, each with its estimated size (estimated once: an
+        /// estimate is a render of its own).</summary>
+        private IEnumerable<(Segment Segment, int Tokens)> SplitToFit(string subject, Segment segment, int tokenBudget, TokenEstimator estimator)
         {
-            if (EstimateSegment(subject, segment, estimator) <= tokenBudget || segment.Messages.Count <= 1)
+            int cost = EstimateSegment(subject, segment, estimator);
+            if (cost <= tokenBudget || segment.Messages.Count <= 1)
             {
-                yield return segment;
+                yield return (segment, cost);
                 yield break;
             }
             int half = segment.Messages.Count / 2;
@@ -343,7 +393,45 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Evidence
             estimator.Estimate(Render(subject, 0, new[] { segment }, estimator).EvidenceText);
 
         /// <summary>Renders segments as one slice with references m:1..N, the roster and the verification map.</summary>
-        public EvidenceSlice Render(string subjectPersonId, int index, IReadOnlyList<Segment> segments, TokenEstimator estimator)
+        public EvidenceSlice Render(string subjectPersonId, int index, IReadOnlyList<Segment> segments, TokenEstimator estimator) =>
+            RenderCore(subjectPersonId, index, segments, estimator, null).Slice;
+
+        /// <summary>
+        /// Renders a job's groups as one context (<see cref="EvidenceContext"/>): one roster, references m:1..N over all of
+        /// them, and before each group's first segment a header naming it as a part and the references it holds. A group
+        /// whose every message was already shown in an earlier one (two groups can share a stretch of a conversation) is no
+        /// part of its own: its anchors are read with the part that shows them.
+        /// </summary>
+        public EvidenceContext RenderContext(string subjectPersonId, IReadOnlyList<SegmentGroup> groups, TokenEstimator estimator)
+        {
+            var segments = new List<Segment>();
+            var groupOf = new List<int>();
+            for (int g = 0; g < groups.Count; g++)
+                foreach (var segment in groups[g].Segments)
+                {
+                    segments.Add(segment);
+                    groupOf.Add(g);
+                }
+            var (whole, ranges) = RenderCore(subjectPersonId, 0, segments, estimator, groupOf);
+            var parts = new List<ContextPart>();
+            foreach (var (group, first, last) in ranges)
+            {
+                var anchors = whole.AnchorIds.Where(id => whole.ById(id) is { } m && EvidenceSlice.RefNumber(m.Ref) is int n && n >= first && n <= last).ToList();
+                parts.Add(new ContextPart(parts.Count + 1, group, first, last, anchors, groups[group].EstimatedTokens));
+            }
+            return new EvidenceContext(whole, parts);
+        }
+
+        /// <summary>The line that opens a part of a shared context.</summary>
+        internal static string PartHeader(int number, int parts, int firstRef, int lastRef) =>
+            "═══ PART " + number.ToString(CultureInfo.InvariantCulture) + " of " + parts.ToString(CultureInfo.InvariantCulture)
+            + " · m:" + firstRef.ToString(CultureInfo.InvariantCulture) + " to m:" + lastRef.ToString(CultureInfo.InvariantCulture) + " ═══";
+
+        /// <param name="groupOf">For a shared context: the group (part) of each segment, in order. Null for a slice of its own.</param>
+        /// <returns>The slice, and for a shared context each part that holds a message of its own: its group and the numbers
+        /// of its first and last reference.</returns>
+        private (EvidenceSlice Slice, IReadOnlyList<(int Group, int First, int Last)> Parts) RenderCore(string subjectPersonId, int index, IReadOnlyList<Segment> segments,
+            TokenEstimator estimator, IReadOnlyList<int>? groupOf)
         {
             var roster = new Roster();
             var allMessages = segments.SelectMany(s => s.Messages).ToList();
@@ -384,6 +472,24 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Evidence
                 return PersonOf(identity) is { } p && roster.Contains(p) ? roster.HandleFor(p) : null;
             }
 
+            // References first, in the order the messages are shown (a message shared by two segments is shown once, where it
+            // first comes): a reply then names its parent wherever in the text the parent is, and a part knows its first and
+            // last reference before its header is written.
+            var refOf = new Dictionary<string, int>(StringComparer.Ordinal);
+            var bounds = new SortedDictionary<int, (int First, int Last)>();
+            int n = 0;
+            for (int s = 0; s < segments.Count; s++)
+                foreach (var m in segments[s].Messages)
+                {
+                    if (refOf.ContainsKey(m.MessageId)) continue;
+                    refOf[m.MessageId] = ++n;
+                    if (groupOf == null) continue;
+                    int g = groupOf[s];
+                    bounds[g] = bounds.TryGetValue(g, out var b) ? (b.First, n) : (n, n);
+                }
+            var partNumber = new Dictionary<int, int>();
+            foreach (int g in bounds.Keys) partNumber[g] = partNumber.Count + 1;
+
             // Parents quoted inline when they fall outside the excerpt (F194).
             var inSlice = messageIds.ToHashSet(StringComparer.Ordinal);
             var outsideParents = kit.Corpus.Messages(allMessages.Where(m => m.ReplyToMessageId != null && !inSlice.Contains(m.ReplyToMessageId)).Select(m => m.ReplyToMessageId!).Distinct(StringComparer.Ordinal).ToList())
@@ -393,18 +499,19 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Evidence
 
             var sb = new StringBuilder();
             var sliceMessages = new List<SliceMessage>();
-            var refOf = new Dictionary<string, string>(StringComparer.Ordinal);
+            var shown = new HashSet<string>(StringComparer.Ordinal);
             var translated = kit.Translations?.Cached(segments.SelectMany(s => s.Messages).Select(m => m.MessageId).Distinct(StringComparer.Ordinal).ToList())
                              ?? new Dictionary<string, Kernel.Modules.Translation>();
-            int n = 0;
-            foreach (var segment in segments)
+            for (int s = 0; s < segments.Count; s++)
             {
+                var segment = segments[s];
+                if (groupOf != null && (s == 0 || groupOf[s - 1] != groupOf[s]) && bounds.TryGetValue(groupOf[s], out var range))
+                    sb.Append(PartHeader(partNumber[groupOf[s]], partNumber.Count, range.First, range.Last)).Append("\n\n");
                 sb.Append(SegmentHeader(segment, roster)).Append('\n');
                 foreach (var m in segment.Messages)
                 {
-                    if (refOf.ContainsKey(m.MessageId)) continue; // a message shared by two segments is shown once
-                    string reference = "m:" + (++n).ToString(CultureInfo.InvariantCulture);
-                    refOf[m.MessageId] = reference;
+                    if (!shown.Add(m.MessageId)) continue; // a message shared by two segments is shown once
+                    string reference = "m:" + refOf[m.MessageId].ToString(CultureInfo.InvariantCulture);
                     string handle = m.AuthorPersonId != null ? roster.HandleFor(m.AuthorPersonId) : "unknown";
                     var zone = m.AuthorPersonId != null ? kit.Zones.ZoneAt(m.AuthorPersonId, m.SentAtMs) : null;
                     string content = EvidenceRenderer.Content(m.Content, uid => HandleForPlatformUser(m.Platform, uid), options.MaxMessageChars);
@@ -427,7 +534,7 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Evidence
                             .Append(EvidenceRenderer.Truncate(EvidenceRenderer.Sanitize(tr.Text).Replace('\n', ' '), 400));
                     if (m.ReplyToMessageId != null)
                     {
-                        if (refOf.TryGetValue(m.ReplyToMessageId, out var parentRef)) line.Append("\n    ↪ in reply to ").Append(parentRef);
+                        if (refOf.TryGetValue(m.ReplyToMessageId, out int parentRef)) line.Append("\n    ↪ in reply to m:").Append(parentRef.ToString(CultureInfo.InvariantCulture));
                         else if (outsideParents.TryGetValue(m.ReplyToMessageId, out var parent))
                         {
                             string ph = parent.AuthorPersonId != null && roster.Contains(parent.AuthorPersonId) ? roster.HandleFor(parent.AuthorPersonId) : "someone";
@@ -464,10 +571,11 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Evidence
             string evidence = EvidenceRenderer.FenceOpen + "\n" + sb.ToString().TrimEnd() + "\n" + EvidenceRenderer.FenceClose;
             string rosterText = roster.Render();
             var anchors = segments.SelectMany(s => s.AnchorIds).Distinct(StringComparer.Ordinal).ToList();
-            return new EvidenceSlice(index, evidence, rosterText, sliceMessages, anchors, from, to, estimator.Estimate(evidence) + estimator.Estimate(rosterText), roster)
+            var slice = new EvidenceSlice(index, evidence, rosterText, sliceMessages, anchors, from, to, estimator.Estimate(evidence) + estimator.Estimate(rosterText), roster)
             {
                 Segments = segments,
             };
+            return (slice, bounds.Select(kv => (kv.Key, kv.Value.First, kv.Value.Last)).ToList());
         }
 
         private string SegmentHeader(Segment segment, Roster roster)

@@ -61,6 +61,25 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Deduction
             values = new ValueResolver(kit);
         }
 
+        /// <summary>The claims consolidation reasons over: a correction supersedes the statement it corrects (same attribute).</summary>
+        private static List<VerifiedClaim> Live(IReadOnlyList<VerifiedClaim> all)
+        {
+            var corrected = all.Where(c => c.CorrectsMessageId != null).Select(c => (c.CorrectsMessageId!, c.Attribute)).ToHashSet();
+            return all.Where(c => c.CorrectsMessageId != null || !c.Evidence.All(e => corrected.Contains((e.MessageId, c.Attribute)))).ToList();
+        }
+
+        /// <summary>
+        /// Settles the wordings a later consolidation of this person would ask about, over the reading context that is open
+        /// (<paramref name="asker"/>), and nothing else. A reading finds claims about other people too, and their consolidation
+        /// runs after the reading has ended: asked then, each question would be a call of its own with nothing in the
+        /// provider's cache, where asked now it is one more question over a context the provider holds.
+        /// </summary>
+        public async Task PrepareValuesAsync(string personId, long? jobId, ValueResolver.Asker asker, CancellationToken ct)
+        {
+            var all = claims.LoadVerified(kit.Corpus.PersonIdsOf(kit.Corpus.Canonical(personId))).ToList();
+            await values.CanonicalizeAsync(Live(all), jobId, ct, asker).ConfigureAwait(false);
+        }
+
         private sealed record Episode(string Attribute, string ValueText, string ValueNorm, string Polarity, string? ObjectPersonId, List<VerifiedClaim> Claims)
         {
             public TimeInterval? ValidFrom { get; set; }
@@ -73,7 +92,9 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Deduction
             public long Last => Claims.Max(c => c.Evidence.Max(e => e.SentAtMs));
         }
 
-        public async Task<ConsolidationResult> ConsolidateAsync(string personId, long? jobId, long sourceSeq, CancellationToken ct)
+        /// <param name="asker">Asks the value-grouping questions over the reading context that is open, when there is one: they are
+        /// then served from its cache (<see cref="ValueResolver.ContextVersion"/>).</param>
+        public async Task<ConsolidationResult> ConsolidateAsync(string personId, long? jobId, long sourceSeq, CancellationToken ct, ValueResolver.Asker? asker = null)
         {
             string canonical = kit.Corpus.Canonical(personId);
             var ids = kit.Corpus.PersonIdsOf(canonical);
@@ -84,11 +105,9 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Deduction
                 .Select(g => g with { NaturalKey = GoldLabelStore.Recanonicalize(g.NaturalKey, kit.Corpus.Canonical) })
                 .GroupBy(g => g.NaturalKey, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.OrderBy(x => x.DecidedAtMs).Last(), StringComparer.Ordinal);
 
-            // Corrections supersede the statement they correct (same attribute).
-            var corrected = all.Where(c => c.CorrectsMessageId != null).Select(c => (c.CorrectsMessageId!, c.Attribute)).ToHashSet();
-            var live = all.Where(c => c.CorrectsMessageId != null || !c.Evidence.All(e => corrected.Contains((e.MessageId, c.Attribute)))).ToList();
+            var live = Live(all);
             // Different wordings of one value become one canonical value before any reasoning about change or contradiction.
-            live = await values.CanonicalizeAsync(live, jobId, ct).ConfigureAwait(false);
+            live = await values.CanonicalizeAsync(live, jobId, ct, asker).ConfigureAwait(false);
 
             var drafts = new List<AssertionDraft>();
             var blocked = new List<string>();

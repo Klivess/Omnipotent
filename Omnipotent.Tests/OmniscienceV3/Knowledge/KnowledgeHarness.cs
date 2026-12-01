@@ -126,14 +126,30 @@ namespace Omnipotent.Tests.OmniscienceV3.Knowledge
 
         public int CountPurpose(string purpose) => Calls.Count(c => c.Purpose == purpose);
 
-        /// <summary>The evidence lines of a deduction prompt: ref → (speaker handle, text).</summary>
+        /// <summary>
+        /// The evidence lines of a deduction prompt: ref → (speaker handle, text). A reading of one part of a job's context
+        /// is told to cite only that part's messages ("Cite only messages m:a to m:b"), and a model that does as it is told
+        /// writes claims about those alone: only they are returned then.
+        /// </summary>
         public static Dictionary<string, (string Handle, string Text)> EvidenceLines(string prompt)
         {
             var map = new Dictionary<string, (string, string)>(StringComparer.Ordinal);
-            foreach (Match m in Regex.Matches(prompt, @"^\[(m:\d+) · [^\]]*\] (p[0-9a-f]+)(?: \([^)]*\))?: (.*)$", RegexOptions.Multiline))
-                map[m.Groups[1].Value] = (m.Groups[2].Value, m.Groups[3].Value.Trim());
+            var focus = Regex.Matches(prompt, @"Cite only messages m:(\d+) to m:(\d+)");
+            int first = focus.Count == 0 ? int.MinValue : int.Parse(focus[^1].Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture);
+            int last = focus.Count == 0 ? int.MaxValue : int.Parse(focus[^1].Groups[2].Value, System.Globalization.CultureInfo.InvariantCulture);
+            foreach (Match m in Regex.Matches(prompt, @"^\[m:(\d+) · [^\]]*\] (p[0-9a-f]+)(?: \([^)]*\))?: (.*)$", RegexOptions.Multiline))
+            {
+                int n = int.Parse(m.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture);
+                if (n >= first && n <= last) map["m:" + m.Groups[1].Value] = (m.Groups[2].Value, m.Groups[3].Value.Trim());
+            }
             return map;
         }
+
+        /// <summary>The references a reading's question names ("Cite only messages m:a to m:b"); null for a question that names none.</summary>
+        public static (int First, int Last)? Focus(string question) =>
+            Regex.Matches(question, @"Cite only messages m:(\d+) to m:(\d+)") is { Count: > 0 } found
+                ? (int.Parse(found[^1].Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture), int.Parse(found[^1].Groups[2].Value, System.Globalization.CultureInfo.InvariantCulture))
+                : null;
 
         /// <summary>Roster lines of a deduction prompt: display name → handle.</summary>
         public static Dictionary<string, string> Roster(string prompt)

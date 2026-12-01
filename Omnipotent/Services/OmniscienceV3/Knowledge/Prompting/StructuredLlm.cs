@@ -37,12 +37,14 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Prompting
 
         /// <param name="followUp">True for a question about the answers so far (it is appended to the conversation); false,
         /// the default, for a question that stands on its own over the prefix.</param>
+        /// <param name="purpose">What the question is, when it is not what the session is for; null: the session's purpose.</param>
+        /// <param name="promptVersion">The version of the question's prompt; null: the session's.</param>
         public static async Task<StructuredAnswer<T>> AskAsync<T>(CacheShapedSession session, string question, LlmOutputSchema schema, int? maxOutputTokens,
-            ModelSamplingParameters? sampling, Func<T, string?> validate, CancellationToken ct, bool followUp = false) where T : class
+            ModelSamplingParameters? sampling, Func<T, string?> validate, CancellationToken ct, bool followUp = false, string? purpose = null, string? promptVersion = null) where T : class
         {
             Task<LlmResult> Send(string text) => followUp
-                ? session.FollowUpAsync(text, schema, maxOutputTokens, sampling, ct)
-                : session.AskAsync(text, schema, maxOutputTokens, sampling, ct);
+                ? session.FollowUpAsync(text, schema, maxOutputTokens, sampling, ct, purpose, promptVersion)
+                : session.AskAsync(text, schema, maxOutputTokens, sampling, ct, purpose, promptVersion);
             var first = await Send(question).ConfigureAwait(false);
             var (value, outcome, problem) = Interpret(first, validate);
             if (outcome is not (StructuredOutcome.Invalid)) return new StructuredAnswer<T>(value, outcome, first, problem, 1);

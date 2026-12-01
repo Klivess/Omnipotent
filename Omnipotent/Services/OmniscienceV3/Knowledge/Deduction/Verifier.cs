@@ -40,7 +40,9 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Deduction
             string? other = attribute == Attributes.Other ? raw.AttributeOther?.Trim().ToLowerInvariant() : null;
             if (other != null) other = Named(other, slice);
 
-            // Evidence: every reference must exist in this slice and every quote must be found in that message version.
+            // Evidence: every reference must exist in this slice, be one this reading may cite (a part of a shared context cites
+            // its own messages; the rest is context, read for claims in its own part), and every quote must be found in that
+            // message version.
             if (raw.Evidence == null || raw.Evidence.Count == 0) return Reject(RejectReasons.NoEvidence, null);
             var evidence = new List<ClaimEvidence>();
             var attachmentEvidence = new HashSet<string>(StringComparer.Ordinal);
@@ -48,7 +50,7 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Deduction
             foreach (var e in raw.Evidence)
             {
                 var msg = slice.ByRef(e.Ref ?? "");
-                if (msg == null) { firstProblem ??= RejectReasons.RefOutsideSlice + ":" + e.Ref; continue; }
+                if (msg == null || !slice.CanCite(msg)) { firstProblem ??= RejectReasons.RefOutsideSlice + ":" + e.Ref; continue; }
                 bool inText = TextMatch.QuoteFound(e.Quote, msg.Text);
                 bool inAttachment = !inText && msg.AttachmentText != null && TextMatch.QuoteFound(e.Quote, msg.AttachmentText);
                 if (!inText && !inAttachment) { firstProblem ??= RejectReasons.QuoteNotFound + ":" + e.Ref; continue; }

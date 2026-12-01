@@ -17,22 +17,38 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Deduction
     {
         public int MaxOutputTokens { get; init; } = 16_000;
         /// <summary>
-        /// Evidence tokens in one slice, at most. Claims come out about as long as the evidence goes in (measured on the
-        /// server: 0.4 to 2.6 output tokens per evidence token), so what bounds a slice is the output ceiling, not the
-        /// model's window. Slices that filled the window (150,000 tokens) were cut off at the ceiling every time.
+        /// Evidence tokens one reading writes claims for, at most (a slice: one part of the job's context). Claims come out
+        /// about as long as the evidence they are read from (measured on the server: 0.4 to 2.6 output tokens per evidence
+        /// token), so what bounds a slice is the output ceiling, not the model's window: slices that filled the window
+        /// (150,000 tokens) were cut off at the ceiling every time. Every reading sees the whole context
+        /// (<see cref="ContextTokens"/>); this is only what it writes claims about.
         /// </summary>
         public int SliceTokens { get; init; } = 5_000;
+        /// <summary>
+        /// Evidence tokens in a job's context, at most: the slices the job reads, all of them in one text that every question
+        /// of the job is asked over. Zero, the default, for as much as the model's window holds once the answer has its room.
+        /// </summary>
+        public int ContextTokens { get; init; }
         /// <summary>Read every slice a second time and adjudicate the difference. Off: one reading, then the verifier and the
         /// critic. Each reading is a model call of minutes on the background queue, and the second doubles them.</summary>
         public bool SecondReading { get; init; }
         /// <summary>How hard the model thinks on these calls ("off", "low", "medium", "high").</summary>
         public string ReasoningEffort { get; init; } = "low";
-        public int MaxSlicesPerJob { get; init; } = 4;
+        /// <summary>Most slices one job reads. They all go into its one context, so this bounds the context too (with the
+        /// window and <see cref="ContextTokens"/>).</summary>
+        public int MaxSlicesPerJob { get; init; } = 50;
         public double CriticThreshold { get; init; } = 0.4;
         public EducationSystem DefaultEducationSystem { get; init; } = EducationSystem.EnglandWales;
         public double Temperature { get; init; } = 0.6;
         public AssemblyOptions Assembly { get; init; } = new();
     }
+
+    /// <summary>
+    /// Called after every slice whose claims were committed. <paramref name="values"/> asks a value-grouping question over the
+    /// reading's context while it is open (one more question of its session, served from the provider's cache); it is not
+    /// to be kept past the call. <paramref name="last"/>: the last slice of the context, the last chance to ask over it.
+    /// </summary>
+    public delegate Task SliceDone(ExtractionRunStats stats, ValueResolver.Asker? values, bool last);
 
     /// <summary>What one extraction job did (persisted in <c>kn_extraction_runs</c>; the Quality Lab and the Modules page read it).</summary>
     public sealed class ExtractionRunStats
@@ -59,13 +75,17 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Deduction
 
     /// <summary>
     /// One extraction job for one tracked person (plan "Extraction"; replaces v2's ExtractionJob, F020–F025, F176–F205).
-    /// Uncovered evidence (per message version, on the ingest sequence) is assembled into whole-conversation slices that
-    /// fill the model's real window; each slice is read once, or twice by independent sampled passes that share one cached
-    /// prefix (the second pass is the same bytes on the same session, served from AIRouter's prefix cache), the claims
-    /// only one reading found are adjudicated over that same prefix, everything left is verified deterministically and
-    /// then judged by the critic, MinorGuard redacts restricted values before anything is written, and the slice's claims,
-    /// age evidence and coverage commit in one transaction. Overflow or truncation splits the slice; a refusal is recorded
-    /// as a refusal, never as "no facts".
+    /// Uncovered evidence (per message version, on the ingest sequence) is assembled into whole-conversation slices sized
+    /// to what one reading can write claims for, and as many slices as the model's window holds go into one context: one
+    /// text, every slice a part of it under a header of its own, that every question of the job is asked over. Each part
+    /// is read in turn with all the others there to read it by (once, or twice by independent sampled passes); the claims
+    /// only one reading found are adjudicated, everything left is verified deterministically and judged by the critic,
+    /// MinorGuard redacts restricted values before anything is written, and the part's claims, age evidence and coverage
+    /// commit in one transaction. The provider prefills the context for the job's first question and serves it from its
+    /// prefix cache to every question after it: the other parts' readings, the critics, the adjudicators and the value
+    /// groupings of consolidation. A reading cut off at the output ceiling is asked again in halves over the same context;
+    /// a context the provider finds larger than its window is read again smaller; a refusal is recorded as a refusal,
+    /// never as "no facts".
     /// </summary>
     public sealed class ExtractionPipeline
     {
@@ -90,9 +110,11 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Deduction
 
         public EvidenceAssembler Assembler => assembler;
 
-        /// <summary>How many anchors a job wants waiting in the person's queue before it plans its slices: several jobs' worth,
-        /// so most jobs find the queue full and look at no history at all.</summary>
-        internal static int QueueTarget { get; set; } = 600;
+        /// <summary>How many anchors a job wants waiting in the person's queue before it plans its slices: enough to fill a
+        /// context as large as the model's window (a few thousand messages of a private chat), so that the window, not the
+        /// queue, decides how much a job reads. Looking for them is bounded by <see cref="TopUpBudget"/>, and the sweep keeps
+        /// the queues topped up outside the model lane.</summary>
+        internal static int QueueTarget { get; set; } = 4_000;
 
         /// <summary>How long a job may spend looking through more of the person's history before it reads what it has. What is
         /// left is looked through by the next job (or by the sweep, which keeps the queues topped up outside the model lane).</summary>
@@ -115,12 +137,12 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Deduction
         /// <summary>What one reading runs under: cancellation, the job its model calls are audited against (none for a tactic
         /// run), and the class AIRouter schedules them in (background for the continuous pipeline; interactive when Klives asked
         /// and is waiting).</summary>
-        private sealed record SliceRun(CancellationToken Ct, long? JobId, AIRouterWorkClass WorkClass, Func<ExtractionRunStats, Task>? AfterSlice = null);
+        private sealed record SliceRun(CancellationToken Ct, long? JobId, AIRouterWorkClass WorkClass, SliceDone? AfterSlice = null);
 
         /// <param name="afterSlice">Called after every slice whose claims were committed, so the caller can turn them into
         /// facts while the job is still reading. A job reads for hours and can fail on a later slice; claims that waited
         /// for the job to return never became facts at all.</param>
-        public async Task<ExtractionRunStats> RunAsync(string personId, JobContext job, Func<ExtractionRunStats, Task>? afterSlice = null)
+        public async Task<ExtractionRunStats> RunAsync(string personId, JobContext job, SliceDone? afterSlice = null)
         {
             var ct = job.Cancellation;
             string canonical = kit.Corpus.Canonical(personId);
@@ -184,7 +206,9 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Deduction
         /// adjudication, deterministic verification, the critic, MinorGuard before anything is written, and one commit per slice.
         /// A resumed run keeps its run id (<paramref name="runKey"/>), and coverage keeps it from reading anything twice.
         /// </summary>
-        public async Task<ExtractionRunStats> RunSelectedAsync(string personId, IReadOnlyCollection<string> messageIds, string runKey, CancellationToken ct, Func<object, Task> progress)
+        /// <param name="afterSlice">As for <see cref="RunAsync"/>.</param>
+        public async Task<ExtractionRunStats> RunSelectedAsync(string personId, IReadOnlyCollection<string> messageIds, string runKey, CancellationToken ct, Func<object, Task> progress,
+            SliceDone? afterSlice = null)
         {
             string canonical = kit.Corpus.Canonical(personId);
             var stats = new ExtractionRunStats { RunId = NaturalKeys.Id("xr", canonical + "|selection|" + runKey, 20), PersonId = canonical };
@@ -195,13 +219,19 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Deduction
             var anchors = assembler.AnchorsAmong(messageIds, identities, asOf);
             var uncovered = assembler.Uncovered(canonical, anchors, ExtractionPrompt.Version);
             stats.AlreadyRead = anchors.Count - uncovered.Count;
-            await ReadAsync(canonical, asOf, uncovered, stats, new SliceRun(ct, null, AIRouterWorkClass.Interactive), progress, null).ConfigureAwait(false);
+            await ReadAsync(canonical, asOf, uncovered, stats, new SliceRun(ct, null, AIRouterWorkClass.Interactive, afterSlice), progress, null).ConfigureAwait(false);
             await RecordRunAsync(stats, null, started, kit.Context.Clock.NowMs, ct).ConfigureAwait(false);
             return stats;
         }
 
-        /// <summary>Reads uncovered anchors: plans them oldest first, packs whole-conversation slices into the model's window
-        /// and processes at most <see cref="ExtractionOptions.MaxSlicesPerJob"/> of them (the rest stay pending).</summary>
+        /// <summary>How many tokens of the window are kept for the longest question of a job (a critic listing a slice's facts).</summary>
+        private const int QuestionReserve = 4_000;
+
+        /// <summary>
+        /// Reads uncovered anchors: plans them oldest first into slices sized to what one reading can write claims for, puts
+        /// as many slices as the model's window holds into one context (<see cref="EvidenceContext"/>), and reads every slice
+        /// over it. What does not fit stays pending for the next job.
+        /// </summary>
         /// <param name="queue">The person's queue when the anchors came from it: an anchor that cannot be read any more (its
         /// message is gone, or its author's analysis is switched off) is taken out, or it would head the queue for ever.</param>
         private async Task ReadAsync(string canonical, long asOf, IReadOnlyList<EvidenceAnchor> uncovered, ExtractionRunStats stats, SliceRun run, Func<object, Task> progress,
@@ -214,57 +244,127 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Deduction
                 return;
             }
             var planned = uncovered.Take(options.Assembly.MaxAnchorsPerJob).ToList();
+            nextIndex = 0;
 
             var info = await Llm.ContextAsync(null, ct).ConfigureAwait(false);
             maxOutput = Math.Min(options.MaxOutputTokens, Math.Max(1_024, info.MaxOutputTokens));
             var estimator = Llm.Estimator;
             string profile = ProfileText(canonical, asOf);
-            int overhead = estimator.Estimate(ExtractionPrompt.System) + estimator.Estimate(profile) + estimator.Estimate(ExtractionPrompt.ExtractSchema.Schema.ToString())
-                           + estimator.Estimate(ExtractionPrompt.ExtractQuestion) + 2_000; // roster and headers
-            // The window bounds what can be sent; the output ceiling bounds what can come back, and it is the tighter one.
-            int window = Math.Max(2_000, (int)((ContextPacker.Budget(info, maxOutput) - overhead) * 0.95));
-            int budget = Math.Min(window, Math.Max(1_000, Math.Min(options.SliceTokens, maxOutput / 2)));
-            // Only as much is prepared as this job will read. A job reads a few slices (MaxSlicesPerJob), each a few thousand
-            // tokens, so a few hundred messages; preparing a slice means reading the conversation around every anchor in it
-            // and rendering it. All of the planned anchors used to be prepared first, up to 4,000 of them (a limit from when
-            // a slice filled the model's whole window), of which the job then read the first hundred or so and threw the
-            // rest away, on every job. The anchors are now taken a page at a time, oldest first, until there are enough
-            // slices for this job and one more (to know that something is left).
-            var slices = new List<EvidenceSlice>();
-            int prepared = 0;
-            while (prepared < planned.Count && slices.Count <= options.MaxSlicesPerJob)
+            // What every question carries besides the evidence: the rules, the tool, what is known about the subject, and room
+            // for the longest question.
+            int overhead = estimator.Estimate(ExtractionPrompt.System) + estimator.Estimate(profile) + QuestionReserve
+                           + estimator.Estimate(string.Concat(ExtractionPrompt.Schemas(options.SecondReading).Select(s => s.Schema.ToString(Newtonsoft.Json.Formatting.None))));
+            // The context: as much evidence as the window holds once the answer has its room, unless a smaller one is asked for.
+            int contextBudget = Math.Max(2_000, ContextPacker.Budget(info, maxOutput) - overhead);
+            if (options.ContextTokens > 0) contextBudget = Math.Min(contextBudget, Math.Max(2_000, options.ContextTokens));
+            // A slice: what one reading writes claims for. Claims run about as long as the evidence they are read from, so the
+            // output ceiling bounds it, not the window.
+            int sliceBudget = Math.Min(contextBudget, Math.Max(1_000, Math.Min(options.SliceTokens, maxOutput / 2)));
+            long byteBudget = ContextPacker.ByteBudget(info);
+
+            // The roster and the part headers grow with the context and are only known once it is rendered: the plan leaves them a share.
+            var (groups, more) = await PlanAsync(canonical, planned, sliceBudget, (int)(contextBudget * 0.92), estimator, progress, queue, ct).ConfigureAwait(false);
+            long sourceSeq = kit.Corpus.MaxSeq();
+            for (int attempt = 0; groups.Count > 0; attempt++)
+            {
+                ct.ThrowIfCancellationRequested();
+                var context = assembler.RenderContext(canonical, groups, estimator);
+                while (groups.Count > 1 && (context.Whole.EstimatedTokens > contextBudget || Encoding.UTF8.GetByteCount(context.Whole.EvidenceText) > byteBudget))
+                {
+                    groups = groups.Take(groups.Count * 4 / 5).ToList();
+                    more = true;
+                    context = assembler.RenderContext(canonical, groups, estimator);
+                }
+                ContextTokens = context.Whole.EstimatedTokens;
+                int unread = await ReadContextAsync(canonical, context, profile, stats, run, sourceSeq, attempt, progress).ConfigureAwait(false);
+                if (unread < 0) break;
+                // The provider counted more than its window holds (the estimate fell short; the refusal has taught the registry
+                // the real window). What was read stays read, and the rest is read over a smaller context, twice at most.
+                more = true;
+                if (attempt >= 2) break;
+                var rest = context.Parts.Skip(unread).Select(p => groups[p.Group]).ToList();
+                if (rest.Count == 1) rest = assembler.Group(canonical, rest[0].Segments, Math.Max(500, rest[0].EstimatedTokens / 2), estimator).ToList();
+                groups = rest.Take(Math.Max(1, rest.Count * 2 / 3)).ToList();
+            }
+            if (more || uncovered.Count > planned.Count) stats.Pending = true;
+        }
+
+        /// <summary>
+        /// Prepares the slices of a job's context: the anchors a page at a time, oldest first, each page's conversation
+        /// segments grouped into slices of at most <paramref name="sliceBudget"/> tokens, until the slices fill
+        /// <paramref name="contextBudget"/> or <see cref="ExtractionOptions.MaxSlicesPerJob"/>. Only what the job will read is
+        /// prepared: preparing a slice means reading the conversation around every anchor in it and rendering it.
+        /// </summary>
+        /// <returns>The slices, and whether planned anchors were left for a later job.</returns>
+        private async Task<(List<SegmentGroup> Groups, bool More)> PlanAsync(string canonical, IReadOnlyList<EvidenceAnchor> planned, int sliceBudget, int contextBudget,
+            TokenEstimator estimator, Func<object, Task> progress, EvidenceQueue? queue, CancellationToken ct)
+        {
+            var groups = new List<SegmentGroup>();
+            int prepared = 0, tokens = 0;
+            bool full = false;
+            while (!full && prepared < planned.Count && groups.Count < options.MaxSlicesPerJob)
             {
                 ct.ThrowIfCancellationRequested();
                 var page = planned.Skip(prepared).Take(PlanPage).ToList();
                 prepared += page.Count;
-                var packed = assembler.Pack(canonical, assembler.Segments(page), budget, estimator);
+                var grouped = assembler.Group(canonical, assembler.Segments(page), sliceBudget, estimator);
                 if (queue != null)
                 {
-                    var readable = packed.SelectMany(s => s.AnchorIds).ToHashSet(StringComparer.Ordinal);
+                    var readable = grouped.SelectMany(g => g.Segments).SelectMany(s => s.AnchorIds).ToHashSet(StringComparer.Ordinal);
                     var gone = page.Where(a => !readable.Contains(a.MessageId)).Select(a => a.MessageId).ToList();
                     if (gone.Count > 0) await queue.DropAsync(canonical, gone, ct).ConfigureAwait(false);
                 }
-                foreach (var slice in packed) slices.Add(slice with { Index = slices.Count });
-                await progress(new { person = canonical, stage = "preparing", anchors = prepared, of = planned.Count, slices = slices.Count }).ConfigureAwait(false);
+                foreach (var g in grouped)
+                {
+                    if (groups.Count >= options.MaxSlicesPerJob || (groups.Count > 0 && tokens + g.EstimatedTokens > contextBudget))
+                    {
+                        full = true;
+                        break;
+                    }
+                    groups.Add(g);
+                    tokens += g.EstimatedTokens;
+                }
+                await progress(new { person = canonical, stage = "preparing", anchors = prepared, of = planned.Count, slices = groups.Count, contextTokens = tokens }).ConfigureAwait(false);
             }
             PreparedAnchors = prepared;
-            long sourceSeq = kit.Corpus.MaxSeq();
-            int done = 0;
-            foreach (var slice in slices)
-            {
-                ct.ThrowIfCancellationRequested();
-                if (done >= options.MaxSlicesPerJob)
-                {
-                    stats.Pending = true;
-                    break;
-                }
-                await ProcessSliceAsync(canonical, slice, profile, budget, estimator, stats, run, sourceSeq, 0).ConfigureAwait(false);
-                done++;
-                await progress(new { person = canonical, slice = done, slices = slices.Count, claims = stats.ClaimsVerified, rejected = stats.ClaimsRejected }).ConfigureAwait(false);
-                if (run.AfterSlice != null) await run.AfterSlice(stats).ConfigureAwait(false);
-            }
-            if (prepared < planned.Count || uncovered.Count > planned.Count) stats.Pending = true;
+            return (groups, full || prepared < planned.Count);
         }
+
+        /// <summary>
+        /// Reads every slice of a context in turn, all of them questions of one session: the provider prefills the context
+        /// for the first and serves it from its prefix cache to every one after it, the readings of the other slices, the
+        /// critics, the adjudicators and the caller's value groupings alike.
+        /// </summary>
+        /// <returns>The index of the first slice left unread because the provider found the context larger than its
+        /// window; -1 when every slice was read.</returns>
+        private async Task<int> ReadContextAsync(string subject, EvidenceContext context, string profile, ExtractionRunStats stats, SliceRun run, long sourceSeq, int attempt,
+            Func<object, Task> progress)
+        {
+            var whole = context.Whole;
+            string subjectHandle = whole.Roster.HandleFor(subject);
+            var extra = whole.Roster.Entries.Where(e => e.Role != RosterRole.Subject && e.Tracked).Select(e => e.Handle).ToList();
+            string prefix = ExtractionPrompt.Prefix(whole, subjectHandle, profile, extra, context.Parts.Count);
+            string sessionKey = "omniscience-bg-deduction-" + NaturalKeys.Sha256Hex(subject + "|" + stats.RunId + "|" + attempt.ToString(CultureInfo.InvariantCulture))[..16];
+            using var s = Llm.OpenSession(KnowledgeSchema.DeductionModule, "deduction.extract", sessionKey, ExtractionPrompt.System, prefix, run.WorkClass,
+                ExtractionPrompt.Version, run.JobId, options.ReasoningEffort, ExtractionPrompt.Schemas(options.SecondReading));
+            // Consolidation's value groupings, asked over this context while it is open: one more question each.
+            ValueResolver.Asker values = (question, ct) => StructuredLlm.AskAsync<ValueGroupsAnswer>(s, question, ValueResolver.Schema, ValueResolver.MaxOutput, ValueResolver.Sampling,
+                ValueResolver.Validate, ct, purpose: ValueResolver.Purpose, promptVersion: ValueResolver.ContextVersion);
+            for (int i = 0; i < context.Parts.Count; i++)
+            {
+                run.Ct.ThrowIfCancellationRequested();
+                var part = context.Parts[i];
+                var focus = new ExtractionPrompt.Focus(part.Number, context.Parts.Count, part.FirstRef, part.LastRef);
+                if (!await ReadPartAsync(subject, context, s, focus, stats, run, sourceSeq, 0).ConfigureAwait(false)) return i;
+                await progress(new { person = subject, slice = i + 1, slices = context.Parts.Count, contextTokens = whole.EstimatedTokens, claims = stats.ClaimsVerified, rejected = stats.ClaimsRejected })
+                    .ConfigureAwait(false);
+                if (run.AfterSlice != null) await run.AfterSlice(stats, values, i == context.Parts.Count - 1).ConfigureAwait(false);
+            }
+            return -1;
+        }
+
+        /// <summary>How many tokens the last context held (estimated).</summary>
+        internal int ContextTokens { get; private set; }
 
         /// <summary>How many anchors are prepared at a time while a job's slices are put together.</summary>
         internal static int PlanPage { get; set; } = 200;
@@ -272,48 +372,46 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Deduction
         /// <summary>How many anchors the last run prepared slices for (what its planning cost).</summary>
         internal int PreparedAnchors { get; private set; }
 
-        private async Task ProcessSliceAsync(string subject, EvidenceSlice slice, string profile, int budget, TokenEstimator estimator, ExtractionRunStats stats,
+        /// <summary>The index of the next slice read in this run (it is part of the ids of the claims read from it).</summary>
+        private int nextIndex;
+
+        /// <summary>
+        /// One reading of the messages <paramref name="focus"/> names, over the whole context: its claims (and a second
+        /// reading and the adjudicator when they are on), the deterministic verifier, the critic, MinorGuard, and one commit of
+        /// the claims with the coverage of the anchors among those messages. False when the provider refused the context as
+        /// larger than its window.
+        /// </summary>
+        private async Task<bool> ReadPartAsync(string subject, EvidenceContext context, CacheShapedSession s, ExtractionPrompt.Focus focus, ExtractionRunStats stats,
             SliceRun run, long sourceSeq, int depth)
         {
             var ct = run.Ct;
-            string subjectHandle = slice.Roster.HandleFor(subject);
-            var extra = slice.Roster.Entries.Where(e => e.Role != RosterRole.Subject && e.Tracked).Select(e => e.Handle).ToList();
-            string prefix = ExtractionPrompt.Prefix(slice, subjectHandle, profile, extra);
-            string sessionKey = "omniscience-bg-deduction-" + NaturalKeys.Sha256Hex(subject + "|" + slice.Index.ToString(CultureInfo.InvariantCulture) + "|" + stats.RunId)[..16];
+            var slice = context.View(nextIndex++, focus.FirstRef, focus.LastRef);
+            // Nothing among these messages waits to be read (they are the conversation around anchors shown in another part).
+            if (slice.AnchorIds.Count == 0) return true;
 
-            // One session for everything asked about this slice. Every question (the reading, a second reading, the
-            // adjudicator, the critic) is a question of its own over the same prefix and says everything it is about, so
-            // each goes out as the prefix plus itself: the provider prefills the evidence once, for the first reading,
-            // and serves it from cache for the rest, and no reading's answer is ever sent back. They all carry the same
-            // schemas, because the tool definitions sit ahead of the evidence in what the provider reads.
-            using var s = Llm.OpenSession(KnowledgeSchema.DeductionModule, "deduction.extract", sessionKey, ExtractionPrompt.System, prefix, run.WorkClass,
-                ExtractionPrompt.Version, run.JobId, options.ReasoningEffort, ExtractionPrompt.Schemas(options.SecondReading));
-            var a = await StructuredLlm.AskAsync<ExtractionAnswer>(s, ExtractionPrompt.ExtractQuestion, ExtractionPrompt.ExtractSchema, MaxOutput(), Sampling(1), ExtractionPrompt.Validate, ct).ConfigureAwait(false);
+            var a = await StructuredLlm.AskAsync<ExtractionAnswer>(s, ExtractionPrompt.ExtractQuestion(focus), ExtractionPrompt.ExtractSchema, MaxOutput(), Sampling(1), ExtractionPrompt.Validate, ct).ConfigureAwait(false);
             stats.LlmCalls += a.Calls;
-            if (a.Outcome is StructuredOutcome.Overflow or StructuredOutcome.Truncated)
-            {
-                await SplitAsync(subject, slice, profile, budget, estimator, stats, run, sourceSeq, depth).ConfigureAwait(false);
-                return;
-            }
+            if (a.Outcome == StructuredOutcome.Overflow) return false;
+            if (a.Outcome == StructuredOutcome.Truncated) return await SplitAsync(subject, context, s, focus, slice, stats, run, sourceSeq, depth).ConfigureAwait(false);
             if (a.Outcome == StructuredOutcome.Refused)
             {
                 stats.Refusals++;
                 await CommitAsync(slice, subject, "refused", new List<VerifiedClaim>(), new List<RejectedClaim>(), new List<AgeEvidenceRow>(), stats, sourceSeq, ct).ConfigureAwait(false);
-                return;
+                return true;
             }
             if (a.Outcome is StructuredOutcome.Failed or StructuredOutcome.Invalid && a.Value == null)
                 throw new JobFailureException(ErrorClass.Transient, $"Extraction pass A failed ({a.Outcome}): {a.Problem}");
             stats.Model ??= a.Result?.Model;
 
-            // Pass B (the same bytes as pass A, another seed: served from the prefix cache), then adjudication and the critic
-            // (each the prefix and its own question; the session sees to it that a long critic after a long adjudication is
+            // Pass B (the same question as pass A, another seed: served from the prefix cache), then adjudication and the critic
+            // (each the context and its own question; the session sees to it that a long critic after a long adjudication is
             // not measured against it by AIRouter's scheduler).
             List<(RawClaim Claim, string Agreement)> agreed;
             var verified = new List<VerifiedClaim>();
             var rejected = new List<RejectedClaim>();
             {
                 var b = options.SecondReading
-                    ? await StructuredLlm.AskAsync<ExtractionAnswer>(s, ExtractionPrompt.ExtractQuestion, ExtractionPrompt.ExtractSchema, MaxOutput(), Sampling(2), ExtractionPrompt.Validate, ct).ConfigureAwait(false)
+                    ? await StructuredLlm.AskAsync<ExtractionAnswer>(s, ExtractionPrompt.ExtractQuestion(focus), ExtractionPrompt.ExtractSchema, MaxOutput(), Sampling(2), ExtractionPrompt.Validate, ct).ConfigureAwait(false)
                     : new StructuredAnswer<ExtractionAnswer>(null, StructuredOutcome.Ok, null, null, 0);
                 stats.LlmCalls += b.Calls;
                 var aClaims = a.Value?.Claims ?? new List<RawClaim>();
@@ -329,7 +427,7 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Deduction
                     agreed = both.Select(c => (c, Agreement.Both)).ToList();
                     if (disputed.Count > 0)
                     {
-                        var adjudication = await StructuredLlm.AskAsync<AdjudicationAnswer>(s, ExtractionPrompt.AdjudicateQuestion(disputed), ExtractionPrompt.AdjudicateSchema,
+                        var adjudication = await StructuredLlm.AskAsync<AdjudicationAnswer>(s, ExtractionPrompt.AdjudicateQuestion(focus, disputed), ExtractionPrompt.AdjudicateSchema,
                             MaxOutput(), Sampling(3), x => x.Decisions == null ? "No decisions." : null, ct).ConfigureAwait(false);
                         stats.LlmCalls += adjudication.Calls;
                         var decisions = adjudication.Value?.Decisions.Where(d => d.Id != null).GroupBy(d => d.Id!).ToDictionary(g => g.Key, g => g.Last()) ?? new();
@@ -354,7 +452,7 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Deduction
                 if (toJudge.Count > 0)
                 {
                     var items = toJudge.Select((v, i) => ("f" + (i + 1).ToString(CultureInfo.InvariantCulture), Describe(v, slice), (IReadOnlyList<string>)v.Evidence.Select(e => e.Ref).ToList())).ToList();
-                    var critic = await StructuredLlm.AskAsync<CriticAnswer>(s, ExtractionPrompt.CriticQuestion(items), ExtractionPrompt.CriticSchema, Math.Min(MaxOutput(), 4_000),
+                    var critic = await StructuredLlm.AskAsync<CriticAnswer>(s, ExtractionPrompt.CriticQuestion(focus, items), ExtractionPrompt.CriticSchema, Math.Min(MaxOutput(), 4_000),
                         Sampling(4), x => x.Verdicts == null ? "No verdicts." : null, ct).ConfigureAwait(false);
                     stats.LlmCalls += critic.Calls;
                     var verdicts = critic.Value?.Verdicts.Where(v => v.Id != null).GroupBy(v => v.Id!).ToDictionary(g => g.Key, g => g.Last()) ?? new();
@@ -399,6 +497,7 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Deduction
             await CommitAsync(slice, subject, "ok", kept, rejected, ages, stats, sourceSeq, ct).ConfigureAwait(false);
             if (ages.Count > 0 && kit.Context.Policy is EvidencePolicyOracle oracle)
                 foreach (var p in ages.Select(x => x.PersonId).Distinct(StringComparer.Ordinal)) oracle.Invalidate(p);
+            return true;
         }
 
         private AgeBand BandWith(string personId, IReadOnlyList<AgeEvidenceRow> fresh)
@@ -410,18 +509,25 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Deduction
             return AgeBands.Stricter(band, AgeBands.Evaluate(existing.Concat(fresh).ToList(), now));
         }
 
-        private async Task SplitAsync(string subject, EvidenceSlice slice, string profile, int budget, TokenEstimator estimator, ExtractionRunStats stats, SliceRun run,
-            long sourceSeq, int depth)
+        /// <summary>
+        /// A reading cut off at the output ceiling: its messages are read again in two halves, each one more question over the
+        /// same context (nothing is prefilled again). Until 29 Nov 2026 a slice was its own prefix, and each half was rendered
+        /// and prefilled anew.
+        /// </summary>
+        private async Task<bool> SplitAsync(string subject, EvidenceContext context, CacheShapedSession s, ExtractionPrompt.Focus focus, EvidenceSlice slice, ExtractionRunStats stats,
+            SliceRun run, long sourceSeq, int depth)
         {
             stats.Splits++;
-            if (depth >= MaxSplitDepth || (slice.Segments.Count <= 1 && slice.Segments.Sum(s => s.Messages.Count) <= 1))
+            if (depth >= MaxSplitDepth || focus.LastRef <= focus.FirstRef)
             {
                 // Cannot shrink further: record it honestly and move on (the Quality Lab shows these as "too large").
                 await CommitAsync(slice, subject, "too_large", new List<VerifiedClaim>(), new List<RejectedClaim>(), new List<AgeEvidenceRow>(), stats, sourceSeq, run.Ct).ConfigureAwait(false);
-                return;
+                return true;
             }
-            foreach (var part in assembler.Pack(subject, slice.Segments, Math.Max(1_000, budget / 2), estimator))
-                await ProcessSliceAsync(subject, part with { Index = slice.Index * 10 + part.Index + 1 }, profile, budget / 2, estimator, stats, run, sourceSeq, depth + 1).ConfigureAwait(false);
+            int middle = focus.FirstRef + (focus.LastRef - focus.FirstRef + 1) / 2 - 1;
+            foreach (var half in new[] { focus with { LastRef = middle, WholePart = false }, focus with { FirstRef = middle + 1, WholePart = false } })
+                if (!await ReadPartAsync(subject, context, s, half, stats, run, sourceSeq, depth + 1).ConfigureAwait(false)) return false;
+            return true;
         }
 
         private async Task CommitAsync(EvidenceSlice slice, string subject, string outcome, List<VerifiedClaim> verified, List<RejectedClaim> rejected,

@@ -4,6 +4,7 @@ using System.Text.RegularExpressions;
 using Omnipotent.Services.KliveLLM;
 using Omnipotent.Services.OmniscienceV3.Kernel.Jobs;
 using Omnipotent.Services.OmniscienceV3.Knowledge.Deduction;
+using Omnipotent.Services.OmniscienceV3.Knowledge.Evidence;
 using Omnipotent.Services.OmniscienceV3.Knowledge.Prompting;
 using Omnipotent.Services.OmniscienceV3.Knowledge.Store;
 using Omnipotent.Services.OmniscienceV3.Llm;
@@ -82,13 +83,20 @@ namespace Omnipotent.Tests.OmniscienceV3.Knowledge
         private static List<LlmRequest> ExtractAsks(KnowledgeHarness h) =>
             h.Llm.Requests.Where(r => r.Purpose == "deduction.extract" && !IsCritic(r.Turns[^1].Content)).ToList();
 
+        /// <summary>What a question carries ahead of the question itself: the job's context, which ends with the evidence.</summary>
+        private static string Opening(LlmRequest request)
+        {
+            string text = request.Turns[^1].Content;
+            return text[..(text.IndexOf(EvidenceRenderer.FenceClose, StringComparison.Ordinal) + EvidenceRenderer.FenceClose.Length)];
+        }
+
         private static int Facts(KnowledgeHarness h) => h.Kit.Assertions.Query(new AssertionQuery
         {
             SubjectIds = new[] { "dee" }, AtMs = h.Clock.NowMs, Statuses = new[] { AssertionStatus.Accepted, AssertionStatus.Confirmed }, Limit = 500,
         }).Count(v => v.Record.Attribute == "city");
 
         [Fact]
-        public async Task ASlice_IsSizedToWhatCanComeBack_NotToTheModelsWindow()
+        public async Task AJobReadsAsMuchAsTheWindowHolds_ASliceAtATime_OverOneContext()
         {
             await using var h = await KnowledgeHarness.StartAsync(Now);
             Wire(h);
@@ -98,49 +106,74 @@ namespace Omnipotent.Tests.OmniscienceV3.Knowledge
             Assert.True(failures.Count == 0, string.Join("\n", failures));
 
             var asks = ExtractAsks(h);
-            // 900 messages are some 30,000 tokens. Filling the 260,000-token window they were one call, whose answer could
-            // not fit under the output ceiling; now a job reads them a slice at a time (four slices, then it yields).
-            Assert.Equal(4, asks.Count);
+            // 900 messages are some 35,000 tokens, which the 260,000-token window holds: one job reads them all, as one
+            // context that every question of the job carries. Until 29 Nov 2026 a job read four slices of its own, each a
+            // prefix prefilled for its reading.
+            string context = Opening(asks[0]);
+            Assert.Equal(900, FakeLlm.EvidenceLines(context).Count);
+            Assert.All(asks, a => Assert.Equal(context, Opening(a)));
+            Assert.All(asks, a => Assert.Equal(asks[0].SessionKey, a.SessionKey));
+            // What one reading writes claims for is still a slice sized to what can come back: filling the window, a reading's
+            // answer could not fit under the output ceiling. The slices go through the context in order, each named by its
+            // first and last reference, and together they are all of it.
+            Assert.True(asks.Count >= 4, $"{asks.Count} readings");
+            var ranges = asks.Select(a => FakeLlm.Focus(a.Turns[^1].Content) ?? throw new InvalidOperationException("a reading that names no slice")).ToList();
+            Assert.Equal(1, ranges[0].First);
+            for (int i = 1; i < ranges.Count; i++) Assert.Equal(ranges[i - 1].Last + 1, ranges[i].First);
+            Assert.Equal(900, ranges[^1].Last);
             var estimator = new TokenEstimator();
-            Assert.All(asks, a => Assert.InRange(estimator.Estimate(a.Turns[^1].Content), 1_000, 9_000));
+            var lines = FakeLlm.EvidenceLines(context);
+            Assert.All(ranges, r => Assert.InRange(lines.Where(l => EvidenceSlice.RefNumber(l.Key) >= r.First && EvidenceSlice.RefNumber(l.Key) <= r.Last).Sum(l => estimator.Estimate(l.Value.Text)), 500, 6_000));
+            for (int i = 0; i < asks.Count; i++)
+                Assert.Contains(string.Create(CultureInfo.InvariantCulture, $"═══ PART {i + 1} of {asks.Count} · m:{ranges[i].First} to m:{ranges[i].Last} ═══"), context);
 
             // Every call says how hard to think, and its ceiling leaves room for that on top of the answer.
             Assert.All(asks, a => Assert.Equal("low", a.ReasoningEffort));
             Assert.All(asks, a => Assert.Equal(16_000 + 1_500, a.MaxOutputTokens));
 
-            // One reading by default. The critic is a question of its own on the reading's session: it carries the evidence
-            // (which the provider serves from its cache: the same bytes as the reading, up to the question) and nothing of
-            // the reading's answer, which its question already lists fact by fact.
-            var critic = h.Llm.Calls.Where(c => c.Purpose == "deduction.extract" && IsCritic(c.Question)).ToList();
-            Assert.NotEmpty(critic);
-            Assert.All(critic, c => { Assert.Equal(1, c.TurnInSession); Assert.Contains("EVIDENCE (", c.Question); Assert.DoesNotContain("\"claims\"", c.Prompt); });
-            var requests = h.Llm.Requests.Where(r => r.Purpose == "deduction.extract").ToList();
-            foreach (var review in requests.Where(r => IsCritic(r.Turns[^1].Content)))
+            // The critic and consolidation's value groupings are questions of their own on the same session: the same context,
+            // byte for byte, up to where the questions begin, and the same tool ahead of it, whichever schema each answers with.
+            var requests = h.Llm.Requests.Where(r => r.SessionKey == asks[0].SessionKey).ToList();
+            var critics = requests.Where(r => IsCritic(r.Turns[^1].Content)).ToList();
+            var values = requests.Where(r => r.Purpose == "deduction.values").ToList();
+            Assert.NotEmpty(critics);
+            Assert.NotEmpty(values);
+            Assert.Equal(0, h.Llm.Requests.Count(r => r.Purpose == "deduction.values" && r.SessionKey != asks[0].SessionKey));
+            foreach (var r in requests)
             {
-                var reading = asks.Single(a => a.SessionKey == review.SessionKey);
-                // The same opening, byte for byte, up to where the two questions begin.
-                string opening = reading.Turns[^1].Content[..^ExtractionPrompt.ExtractQuestion.Length];
-                Assert.StartsWith(opening, review.Turns[^1].Content);
-                // And the same tool definitions ahead of it, whichever of them each must answer with.
-                Assert.Same(reading.SchemaFamily, review.SchemaFamily);
-                Assert.Equal(new[] { "emit_claims", "emit_verdicts" }, review.SchemaFamily!.Select(s => s.Name).ToArray());
-                Assert.Equal(("emit_claims", "emit_verdicts"), (reading.OutputSchema!.Name, review.OutputSchema!.Name));
-                Assert.True(reading.Rewind && review.Rewind && review.KeepSession);
+                Assert.Equal(context, Opening(r));
+                Assert.Same(asks[0].SchemaFamily, r.SchemaFamily);
+                Assert.True(r.Rewind && r.KeepSession);
+                Assert.Equal("low", r.ReasoningEffort);
             }
-            // What stays the same for every slice of the job comes first: the subject and what is known about them, then
-            // the slice's own roster and evidence.
-            Assert.All(asks, a =>
-            {
-                string text = a.Turns[^1].Content;
-                Assert.StartsWith("SUBJECT: ", text);
-                Assert.True(text.IndexOf("KNOWN SO FAR ABOUT THE SUBJECT", StringComparison.Ordinal) < text.IndexOf("ROSTER (", StringComparison.Ordinal));
-                Assert.True(text.IndexOf("ROSTER (", StringComparison.Ordinal) < text.IndexOf("EVIDENCE (", StringComparison.Ordinal));
-            });
+            Assert.Equal(new[] { "emit_claims", "emit_verdicts", "emit_groups" }, asks[0].SchemaFamily!.Select(s => s.Name).ToArray());
+            Assert.All(critics, c => Assert.Equal("emit_verdicts", c.OutputSchema!.Name));
+            Assert.All(values, v => Assert.Equal("emit_groups", v.OutputSchema!.Name));
+            // A critic carries the context and its own question, and nothing of the reading's answer.
+            Assert.All(h.Llm.Calls.Where(c => IsCritic(c.Question)), c => { Assert.Equal(1, c.TurnInSession); Assert.DoesNotContain("\"claims\"", c.Prompt); });
 
-            // More is left to read, and the person is marked for the next job.
+            // What stays the same for the whole job comes first: the subject and what is known about them, then the roster
+            // and the evidence.
+            Assert.StartsWith("SUBJECT: ", context);
+            Assert.True(context.IndexOf("KNOWN SO FAR ABOUT THE SUBJECT", StringComparison.Ordinal) < context.IndexOf("ROSTER (", StringComparison.Ordinal));
+            Assert.True(context.IndexOf("ROSTER (", StringComparison.Ordinal) < context.IndexOf("EVIDENCE (", StringComparison.Ordinal));
+
+            // Everything was read, and nothing is left for another job.
             using var intel = h.Stores.Intel.OpenRead();
-            Assert.Equal(1L, intel.Scalar<long>(null, "SELECT pending FROM kn_person_state WHERE person_id='dee'"));
-            Assert.Contains("\"pending\":true", intel.Scalar<string>(null, "SELECT rejections_json FROM kn_extraction_runs WHERE person_id='dee' AND outcome='ok'"));
+            Assert.Equal(0L, intel.Scalar<long>(null, "SELECT pending FROM kn_person_state WHERE person_id='dee'"));
+            Assert.Equal(0L, intel.Scalar<long>(null, "SELECT COUNT(*) FROM kn_evidence_queue WHERE person_id='dee'"));
+            Assert.Equal(Statements(900), Claims(h));
+            Assert.True(Facts(h) >= 1);
+        }
+
+        /// <summary>How many "I live in" statements of hers the seed wrote.</summary>
+        private static long Statements(int messages) => Enumerable.Range(0, messages).Count(i => i % 40 == 5 && i % 3 != 0);
+
+        /// <summary>The verified claims of where she lives: one per statement when every message was read exactly once.</summary>
+        private static long Claims(KnowledgeHarness h)
+        {
+            using var intel = h.Stores.Intel.OpenRead();
+            return intel.Scalar<long>(null, "SELECT COUNT(*) FROM kn_claims WHERE person_id='dee' AND verdict='verified' AND attribute='city'");
         }
 
         [Fact]
@@ -172,17 +205,18 @@ namespace Omnipotent.Tests.OmniscienceV3.Knowledge
             Assert.Equal(("failed", 2), (run.Outcome, run.Slices));
             Assert.NotNull(run.Finished);
 
-            // The retry reads on from where it stopped: nothing is read twice.
+            // The retry reads on from where it stopped: nothing is read twice, and nothing is left out.
             h.Llm.Intercept = null;
             int before = ExtractAsks(h).Count;
             h.Clock.Advance(TimeSpan.FromMinutes(20));
             Assert.Empty(await TurnAsync(h));
-            Assert.Equal(4, ExtractAsks(h).Count - before);
+            Assert.NotEmpty(ExtractAsks(h).Skip(before));
+            Assert.Equal(Statements(900), Claims(h));
             Assert.Equal(1L, intel.Scalar<long>(null, "SELECT COUNT(*) FROM kn_extraction_runs WHERE person_id='dee' AND outcome='failed'"));
         }
 
         [Fact]
-        public async Task AnAnswerCutOffBeforeItBegan_SplitsTheSlice_AndTheJobGoesOn()
+        public async Task AnAnswerCutOffBeforeItBegan_IsAskedAgainInHalves_OverTheSameContext()
         {
             await using var h = await KnowledgeHarness.StartAsync(Now);
             Wire(h);
@@ -201,17 +235,20 @@ namespace Omnipotent.Tests.OmniscienceV3.Knowledge
 
             Assert.True(failures.Count == 0, string.Join("\n", failures));
             var asks = ExtractAsks(h);
-            // Not asked again at the same size (it would be cut off again): the two halves are read instead.
+            // Not asked again at the same size (it would be cut off again): its two halves are, each one more question over the
+            // same context, so nothing is prefilled again. Until 29 Nov 2026 each half was rendered and prefilled anew.
             Assert.DoesNotContain(asks, a => a.Turns[^1].Content.Contains("could not be used", StringComparison.Ordinal));
             Assert.True(asks.Count >= 3);
-            Assert.True(asks[1].Turns[^1].Content.Length < asks[0].Turns[^1].Content.Length);
-            // The session that was cut off was ended, so nothing was appended to a turn with no answer.
-            Assert.Contains(asks[0].SessionKey, h.Llm.Ended);
+            var (cut, first, second) = (FakeLlm.Focus(asks[0].Turns[^1].Content)!.Value, FakeLlm.Focus(asks[1].Turns[^1].Content)!.Value, FakeLlm.Focus(asks[2].Turns[^1].Content)!.Value);
+            Assert.Equal((cut.First, cut.Last), (first.First, second.Last));
+            Assert.Equal(first.Last + 1, second.First);
+            Assert.Contains("of PART 1", asks[1].Turns[^1].Content);
+            Assert.All(asks.Take(3), a => { Assert.Equal(asks[0].SessionKey, a.SessionKey); Assert.Equal(Opening(asks[0]), Opening(a)); });
             using var intel = h.Stores.Intel.OpenRead();
             Assert.Contains("\"splits\":1", intel.Scalar<string>(null, "SELECT rejections_json FROM kn_extraction_runs WHERE person_id='dee'"));
+            Assert.Equal(Statements(300), Claims(h));
             Assert.True(Facts(h) >= 1);
         }
-
         // ── the gateway's side of it ─────────────────────────────────────────────
 
         private sealed class ScriptedLlm : ILlmClient

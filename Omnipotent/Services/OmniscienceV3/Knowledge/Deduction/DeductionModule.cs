@@ -58,6 +58,7 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Deduction
         public const string SecondReadingSetting = Id + ".second_reading";
         public const string ReasoningSetting = Id + ".reasoning_effort";
         public const string SlicesPerJobSetting = Id + ".max_slices_per_job";
+        public const string ContextTokensSetting = Id + ".context_tokens";
         public const string CriticThresholdSetting = Id + ".critic_threshold";
         public const string AcceptThresholdSetting = Id + ".accept_threshold";
         public const string EducationSetting = Id + ".default_education_system";
@@ -101,10 +102,11 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Deduction
             {
                 new SettingDescriptor(TiersSetting, SettingTypes.Json, "[\"tracked\"]", "Tiers whose people are extracted continuously (tracked, watch)."),
                 new SettingDescriptor(MaxOutputSetting, SettingTypes.Int, "16000", "Output tokens one extraction pass may use for its claims (the model's own limit applies when it is lower).", 1_000, 64_000),
-                new SettingDescriptor(SliceTokensSetting, SettingTypes.Int, "5000", "Evidence tokens read per model call. Claims come out about as long as the evidence goes in, so this must stay well under the output tokens; a slice that is cut off is split in two and read again.", 500, 60_000),
+                new SettingDescriptor(SliceTokensSetting, SettingTypes.Int, "5000", "Evidence tokens one reading writes claims for (a slice). Every reading sees the job's whole context; claims come out about as long as the evidence they are read from, so this must stay well under the output tokens. A reading that is cut off is asked again in halves over the same context.", 500, 60_000),
+                new SettingDescriptor(ContextTokensSetting, SettingTypes.Int, "0", "Evidence tokens in one job's context: its slices, all in one text that every question of the job is asked over (served from the provider's cache after the first). 0 for as much as the model's window holds.", 0, 1_000_000),
                 new SettingDescriptor(SecondReadingSetting, SettingTypes.Bool, "false", "Read every slice twice and adjudicate what only one reading found. More careful, and twice the model calls: with it off a slice is read once, then checked by the verifier and the critic."),
                 new SettingDescriptor(ReasoningSetting, SettingTypes.String, "\"low\"", "How hard the model thinks while extracting (off, low, medium, high). Thinking is billed against the output tokens."),
-                new SettingDescriptor(SlicesPerJobSetting, SettingTypes.Int, "4", "Slices one job processes before yielding to other people (fair rotation).", 1, 50),
+                new SettingDescriptor(SlicesPerJobSetting, SettingTypes.Int, "50", "Most slices one job reads before yielding to other people. They all go into the job's one context, so a lower number is also a smaller context.", 1, 50),
                 new SettingDescriptor(CriticThresholdSetting, SettingTypes.Number, "0.4", "Claims at or above this probability go through the critic.", 0, 1),
                 new SettingDescriptor(AcceptThresholdSetting, SettingTypes.Number, "0.55", "Calibrated probability at which a fact is shown as accepted.", 0, 1),
                 new SettingDescriptor(EducationSetting, SettingTypes.String, "\"england_wales\"", "School system assumed for school-year statements when the evidence does not say (england_wales, northern_ireland, scotland, united_states, unknown)."),
@@ -301,7 +303,8 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Deduction
             SliceTokens = Math.Clamp(Context.Settings.Get(SliceTokensSetting, 5_000), 500, 60_000),
             SecondReading = Context.Settings.Get(SecondReadingSetting, false),
             ReasoningEffort = Context.Settings.Get(ReasoningSetting, "low") is "off" or "low" or "medium" or "high" ? Context.Settings.Get(ReasoningSetting, "low") : "low",
-            MaxSlicesPerJob = Context.Settings.Get(SlicesPerJobSetting, 4),
+            MaxSlicesPerJob = Math.Clamp(Context.Settings.Get(SlicesPerJobSetting, 50), 1, 50),
+            ContextTokens = Math.Max(0, Context.Settings.Get(ContextTokensSetting, 0)),
             CriticThreshold = Context.Settings.Get(CriticThresholdSetting, 0.4),
             DefaultEducationSystem = AgeEvidenceBuilder.ParseSystem(Context.Settings.Get(EducationSetting, "england_wales")) ?? EducationSystem.Unknown,
         };
@@ -323,17 +326,26 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Deduction
             // not one fact.
             int consolidated = 0;
             var queued = new HashSet<string>(StringComparer.Ordinal);
-            async Task FactsAsync(ExtractionRunStats s)
+            // The value groupings consolidation asks for go over the reading's context while it is open (served from the
+            // provider's cache), not as calls of their own.
+            async Task FactsAsync(ExtractionRunStats s, ValueResolver.Asker? values, bool last)
             {
-                if (s.Slices == consolidated && s.TouchedSubjects.All(queued.Contains)) return;
-                consolidated = s.Slices;
-                await ConsolidateAndProjectAsync(person, job, kit.Corpus.MaxSeq()).ConfigureAwait(false);
-                foreach (var other in s.TouchedSubjects.Where(o => o != person && queued.Add(o)))
-                    await Context.Jobs.EnqueueAsync(Job(ConsolidateKind, "person", other, 120), job.Cancellation).ConfigureAwait(false);
+                if (s.Slices != consolidated || !s.TouchedSubjects.All(queued.Contains))
+                {
+                    consolidated = s.Slices;
+                    await ConsolidateAndProjectAsync(person, job.Job.JobId, kit.Corpus.MaxSeq(), job.Cancellation, values: values).ConfigureAwait(false);
+                    foreach (var other in s.TouchedSubjects.Where(o => o != person && queued.Add(o)))
+                        await Context.Jobs.EnqueueAsync(Job(ConsolidateKind, "person", other, 120), job.Cancellation).ConfigureAwait(false);
+                }
+                // The other people the reading found claims about are consolidated after it, by jobs of their own: the wordings
+                // those will ask about are settled now, over this context, while the provider still holds it.
+                if (last && values != null)
+                    foreach (var other in s.TouchedSubjects.Where(o => o != person))
+                        await NewConsolidator().PrepareValuesAsync(other, job.Job.JobId, values, job.Cancellation).ConfigureAwait(false);
             }
             var stats = await pipeline.RunAsync(person, job, FactsAsync).ConfigureAwait(false);
             await SetStateAsync(person, tracked: true, pending: stats.Pending, extracted: true, error: null, ct: job.Cancellation).ConfigureAwait(false);
-            await FactsAsync(stats).ConfigureAwait(false);
+            await FactsAsync(stats, null, false).ConfigureAwait(false);
             // What the job routed on its way in was evidence about other people too: each gets a reading of their own.
             foreach (var other in pipeline.RoutedTo.Where(o => o != person && !kit.Corpus.AnalysisOff.Person(o)))
                 await Context.Jobs.EnqueueAsync(Job(ExtractKind, "person", other, ExtractPriority), job.Cancellation).ConfigureAwait(false);
@@ -378,10 +390,22 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Deduction
             foreach (var person in subjects)
                 outcomes.Add(await context.StageAsync("extract:" + person, async ct =>
                 {
-                    var stats = await pipeline.RunSelectedAsync(person, chosen, context.RunId, ct, context.ReportAsync).ConfigureAwait(false);
+                    // Consolidated once the last slice is read, while its context is still open: the value groupings it asks
+                    // for are then questions over that context, served from the provider's cache.
+                    bool consolidated = false;
+                    async Task AfterSliceAsync(ExtractionRunStats s, ValueResolver.Asker? values, bool last)
+                    {
+                        if (!last) return;
+                        await ConsolidateAndProjectAsync(person, null, kit.Corpus.MaxSeq(), ct, values: values).ConfigureAwait(false);
+                        consolidated = true;
+                        if (values != null)
+                            foreach (var other in s.TouchedSubjects.Where(o => o != person))
+                                await NewConsolidator().PrepareValuesAsync(other, null, values, ct).ConfigureAwait(false);
+                    }
+                    var stats = await pipeline.RunSelectedAsync(person, chosen, context.RunId, ct, context.ReportAsync, AfterSliceAsync).ConfigureAwait(false);
                     if (stats.Slices > 0 || stats.TouchedSubjects.Count > 0)
                     {
-                        await ConsolidateAndProjectAsync(person, null, kit.Corpus.MaxSeq(), ct).ConfigureAwait(false);
+                        if (!consolidated) await ConsolidateAndProjectAsync(person, null, kit.Corpus.MaxSeq(), ct).ConfigureAwait(false);
                         foreach (var other in stats.TouchedSubjects.Where(s => s != person))
                             await Context.Jobs.EnqueueAsync(Job(ConsolidateKind, "person", other, 120), ct).ConfigureAwait(false);
                     }
@@ -514,9 +538,11 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Deduction
 
         /// <param name="jobId">The job the work is audited against; none for a tactic run (X17).</param>
         /// <param name="projectAlways">Queue the timeline and plans projections even when the consolidation changed nothing.</param>
-        internal async Task<ConsolidationResult> ConsolidateAndProjectAsync(string person, long? jobId, long seq, CancellationToken ct, bool projectAlways = false)
+        /// <param name="values">Asks the value groupings over a reading's open context; null asks them on their own.</param>
+        internal async Task<ConsolidationResult> ConsolidateAndProjectAsync(string person, long? jobId, long seq, CancellationToken ct, bool projectAlways = false,
+            ValueResolver.Asker? values = null)
         {
-            var result = await NewConsolidator().ConsolidateAsync(person, jobId, seq, ct).ConfigureAwait(false);
+            var result = await NewConsolidator().ConsolidateAsync(person, jobId, seq, ct, values).ConfigureAwait(false);
             var verified = claims.LoadVerified(kit.Corpus.PersonIdsOf(person));
             await new AliasEngine(kit, review).RebuildAsync(person, verified, seq, ct).ConfigureAwait(false);
             await new EntityResolver(kit).RebuildAsync(person, verified, seq, ct).ConfigureAwait(false);

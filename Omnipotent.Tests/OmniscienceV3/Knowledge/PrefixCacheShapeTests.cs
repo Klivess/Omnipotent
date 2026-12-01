@@ -76,6 +76,19 @@ namespace Omnipotent.Tests.OmniscienceV3.Knowledge
             : call.Question.Contains("could not be used", StringComparison.Ordinal) ? "deduction.extract (asked again)"
             : "deduction.extract (reading)";
 
+        /// <summary>How long the opening all of a session's questions share is: everything up to where they begin to differ.</summary>
+        private static int SharedOpening(IReadOnlyList<PrefixCacheReplay.Sent> session)
+        {
+            int n = session[0].Question.Length;
+            foreach (var call in session.Skip(1))
+            {
+                int i = 0, max = Math.Min(n, call.Question.Length);
+                while (i < max && session[0].Question[i] == call.Question[i]) i++;
+                n = i;
+            }
+            return n;
+        }
+
         [Fact]
         public async Task WhatAnExtractionRunSends_AndHowMuchOfItACacheHolds()
         {
@@ -83,7 +96,7 @@ namespace Omnipotent.Tests.OmniscienceV3.Knowledge
             Wire(h);
             await SeedAsync(h, 900);
 
-            // Job after job until everything is read (a job reads four slices, then yields).
+            // Job after job until everything is read (900 messages fit one context: one job reads them all).
             for (int round = 0; round < 12; round++)
             {
                 int before = h.Llm.Requests.Count(r => r.Purpose == "deduction.extract");
@@ -107,39 +120,50 @@ namespace Omnipotent.Tests.OmniscienceV3.Knowledge
             // shortens the cache lifetime AIRouter's scheduler plans every service around).
             Assert.DoesNotContain(later, c => c.CountsAsLostPrefix);
             long resent = later.Sum(c => (long)c.ReusableTokens), served = later.Sum(c => (long)Math.Min(c.CachedTokens, c.ReusableTokens));
-            Assert.True(served >= 0.97 * resent, $"{served:N0} of {resent:N0} re-sent tokens were served from cache");
+            Assert.True(served >= 0.99 * resent, $"{served:N0} of {resent:N0} re-sent tokens were served from cache");
 
-            // The critic costs its own question and nothing else: the evidence comes out of the cache, and the reading's
-            // answer is not sent back at all.
-            var critics = replay.Calls.Where(c => Kind(c) == "deduction.extract (critic)").ToList();
-            var readings = replay.Calls.Where(c => Kind(c) == "deduction.extract (reading)").ToList();
+            // One context per job, and every question of the job is asked over it: the readings of every slice, the critics,
+            // and consolidation's value groupings. Until 29 Nov 2026 each slice was a prefix of its own and each reading
+            // prefilled its slice: readings ran at about a tenth cached, the value groupings were calls of their own.
+            var deduction = replay.Calls.Where(c => c.Purpose.StartsWith("deduction.", StringComparison.Ordinal) && c.Purpose is not ("deduction.detective" or "deduction.hypothesis")).ToList();
+            var sessions = deduction.GroupBy(c => c.SessionKey).Select(g => g.ToList()).ToList();
+            Assert.All(deduction.Where(c => c.Purpose == "deduction.values"), v => Assert.Contains(sessions, s => s.Count > 1 && s.Contains(v) && s.Any(c => Kind(c) == "deduction.extract (reading)")));
+            var readings = deduction.Where(c => Kind(c) == "deduction.extract (reading)").ToList();
+            var critics = deduction.Where(c => Kind(c) == "deduction.extract (critic)").ToList();
             Assert.Equal(readings.Count, critics.Count);
-            Assert.True(PrefixCacheReplay.Share(critics) >= 0.85, $"critic calls were {PrefixCacheReplay.Share(critics):P1} cached");
-            foreach (var critic in critics)
+            Assert.True(readings.Count >= 4, $"{readings.Count} readings");
+            foreach (var session in sessions)
             {
-                var reading = readings.Single(r => r.SessionKey == critic.SessionKey);
-                // Both are the slice's prefix and a question: what the critic adds is the difference between the two questions.
-                int ownQuestion = critic.Question.Length - (reading.Question.Length - ExtractionPrompt.ExtractQuestion.Length);
-                Assert.True(critic.PromptTokens - critic.CachedTokens <= ownQuestion / 4 + 40,
-                    $"a critic call prefilled {critic.PromptTokens - critic.CachedTokens:N0} tokens for a question of {ownQuestion / 4:N0}");
+                // The first question of a context prefills it. Every question after it prefills its own question and nothing
+                // else: the rules, the tool, the subject and all of the evidence come out of the cache.
+                int opening = SharedOpening(session);
+                foreach (var call in session.Skip(1))
+                {
+                    int own = (call.Question.Length - opening) / 4;
+                    Assert.True(call.PromptTokens - call.CachedTokens <= own + 60,
+                        $"{Kind(call)} prefilled {call.PromptTokens - call.CachedTokens:N0} tokens for a question of {own:N0}");
+                }
             }
+            // Per call, then: every question after a context's first is served at least 95% from cache, the readings and value
+            // groupings (a line each) 99% and more. What no cache can serve is the first sight of the evidence, once per job.
+            Assert.All(sessions.SelectMany(s => s.Skip(1)), c => Assert.True(c.CachedTokens >= 0.95 * c.PromptTokens, $"{Kind(c)}: {c.CachedTokens:N0} of {c.PromptTokens:N0} cached"));
+            Assert.All(sessions.SelectMany(s => s.Skip(1)).Where(c => Kind(c) is "deduction.extract (reading)" or "deduction.values"),
+                c => Assert.True(c.CachedTokens >= 0.99 * c.PromptTokens, $"{Kind(c)}: {c.CachedTokens:N0} of {c.PromptTokens:N0} cached"));
+            Assert.True(PrefixCacheReplay.Share(deduction) >= 0.9, $"deduction calls were {PrefixCacheReplay.Share(deduction):P1} cached");
 
-            // A reading has to prefill its slice once: what it gets from the cache is the head it shares with every other
-            // reading (the rules and the tool definitions) and, within a job, what is known about the subject. This is why
-            // the plain hit rate of extraction cannot be 100% and is not what the lane is judged on.
-            Assert.All(readings.Skip(1), r => Assert.True(r.CachedTokens >= 1_500, "a reading shared less than the rules and tools with the one before it"));
-            Assert.True(PrefixCacheReplay.Share(replay.Calls) >= 0.60, $"all calls were {PrefixCacheReplay.Share(replay.Calls):P1} cached");
-
-            // The same run as it went out from 20 to 22 Nov 2026: each schema a tool of its own, all of them sent with
-            // every question, the question's own one forced. A provider that shows a forced call its one tool (AIRouter
-            // does) then reads a different tool block for the critic than for the reading before it, and the evidence
-            // behind it is prefilled again. Live that read 18% of re-sent tokens served, about 1,400 of a critic's 5,000.
+            // The same run with the tools as they went out from 20 to 22 Nov 2026: each schema a tool of its own, all of them
+            // sent with every question, the question's own one forced. A provider that shows a forced call its one tool
+            // (AIRouter does) reads a different tool block for a critic than for the reading before it, and the evidence
+            // behind it is prefilled again (live, with a prefix per slice, 18% of re-sent tokens were served). Over one context
+            // per job a critic still finds the critic before it, but the first critic and the first value grouping of a
+            // context each prefill it again, and the scheduler counts them as lost: one tool for the whole family is still
+            // what makes every question after the first begin with the same bytes.
             var separate = PrefixCacheReplay.Of(h.Llm.Journal, PrefixCacheReplay.SeparateTools);
-            output.WriteLine("as sent from 20 to 22 Nov 2026 (a tool per schema, the call's own one forced):");
+            output.WriteLine("with the tools as sent from 20 to 22 Nov 2026 (a tool per schema, the call's own one forced):");
             output.WriteLine(separate.Table(Kind));
             var separateLater = separate.Calls.Where(c => c.Continuation).ToList();
             long separateResent = separateLater.Sum(c => (long)c.ReusableTokens), separateServed = separateLater.Sum(c => (long)Math.Min(c.CachedTokens, c.ReusableTokens));
-            Assert.True(separateServed < 0.6 * separateResent, $"the old layout already served {separateServed:N0} of {separateResent:N0} re-sent tokens: the replay no longer shows what the provider did");
+            Assert.True(separateServed < served, $"the old tool layout served {separateServed:N0} of {separateResent:N0} re-sent tokens, the current one {served:N0} of {resent:N0}");
             Assert.Contains(separateLater, c => c.CountsAsLostPrefix);
         }
     }

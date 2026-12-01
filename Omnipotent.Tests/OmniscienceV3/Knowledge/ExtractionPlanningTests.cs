@@ -36,6 +36,9 @@ namespace Omnipotent.Tests.OmniscienceV3.Knowledge
         {
             await using var h = await KnowledgeHarness.StartAsync(Now);
             h.Llm.On("deduction.extract", _ => """{"claims":[]}""");
+            // A window that holds a few slices of evidence, and a queue that holds a few jobs' worth: what a job reads is
+            // bounded by the window, what it looks at by the queue.
+            h.Llm.ContextWindow = 60_000;
             var corpus = new CorpusBuilder(h.Stores);
             await corpus.PersonAsync("me", "Klives", self: true);
             await corpus.PersonAsync("dee", "Dee Marsh", tier: "tracked");
@@ -50,50 +53,90 @@ namespace Omnipotent.Tests.OmniscienceV3.Knowledge
                 string id = await corpus.MessageAsync(mine ? "me" : "dee", "discord:c-dee", at, $"{filler} ({i})");
                 if (!mine) hers.Add((id, at));
             }
-            var pipeline = new ExtractionPipeline(h.Kit, new ClaimStore(h.Stores, h.Clock), new ExtractionOptions());
-            var reports = new List<JsonElement>();
-
-            var stats = await pipeline.RunAsync("dee", await JobAsync(h, reports));
-
-            // Four slices read, more left for the next job, as before.
-            Assert.Equal(4, stats.Slices);
-            Assert.True(stats.Pending);
-            // 1,600 of her messages wait to be read. The job looked at the oldest few hundred of them to find what to read
-            // (two pages of her history), not at all of them, and prepared slices for fewer still.
-            Assert.InRange(pipeline.LookedAt, stats.Messages, 2 * EvidenceQueue.PageSize);
-            Assert.True(pipeline.LookedAt < hers.Count / 2, $"looked at {pipeline.LookedAt} of {hers.Count}");
-            Assert.InRange(pipeline.PreparedAnchors, stats.Messages, ExtractionPipeline.QueueTarget);
-
-            // What it read is the oldest of what was unread: nothing was skipped by looking at less.
-            HashSet<string> covered;
-            using (var intel = h.Stores.Intel.OpenRead())
-                covered = intel.Query(null, "SELECT message_id FROM kn_coverage WHERE person_id='dee'", r => r.GetString(0)).ToHashSet(StringComparer.Ordinal);
-            Assert.Equal(stats.Messages, covered.Count);
-            long newestRead = hers.Where(m => covered.Contains(m.Id)).Max(m => m.At), oldestUnread = hers.Where(m => !covered.Contains(m.Id)).Min(m => m.At);
-            Assert.True(newestRead < oldestUnread);
-
-            // It says where it is from the start: finding the evidence (a report per page), the plan, the preparing, then each slice.
-            string[] stages = reports.Where(r => r.TryGetProperty("stage", out _)).Select(r => r.GetProperty("stage").GetString()!).ToArray();
-            Assert.Equal("evidence", stages[0]);
-            Assert.Equal(new[] { "evidence", "planning", "preparing" }, stages.Distinct().ToArray());
-            int firstSlice = reports.FindIndex(r => r.TryGetProperty("slice", out _));
-            Assert.True(firstSlice >= 4, "the job reported four times or more before its first slice was read");
-            // What waits in her queue is what was planned from: several jobs' worth, not her whole history.
-            int waiting = reports.First(r => r.TryGetProperty("unread", out _)).GetProperty("unread").GetInt32();
-            Assert.InRange(waiting, stats.Messages, 2 * EvidenceQueue.PageSize);
-
-            // The next job carries on from there, and what the first one read has left the queue.
-            var next = await pipeline.RunAsync("dee", await JobAsync(h, new List<JsonElement>()));
-            Assert.Equal(stats.Messages, next.AlreadyRead);
-            Assert.Equal(4, next.Slices);
-            Assert.InRange(pipeline.LookedAt, 0, EvidenceQueue.PageSize); // one more page at most: most of what it needs was waiting
-            using (var intel = h.Stores.Intel.OpenRead())
+            int queueTarget = ExtractionPipeline.QueueTarget;
+            ExtractionPipeline.QueueTarget = 600;
+            try
             {
-                var readNow = intel.Query(null, "SELECT message_id FROM kn_coverage WHERE person_id='dee'", r => r.GetString(0)).ToHashSet(StringComparer.Ordinal);
-                Assert.Equal(stats.Messages + next.Messages, readNow.Count);
-                Assert.Equal(0L, intel.Scalar<long>(null, "SELECT COUNT(*) FROM kn_evidence_queue q JOIN kn_coverage c ON c.person_id=q.person_id AND c.message_id=q.message_id WHERE q.person_id='dee'"));
-                Assert.True(hers.Where(m => readNow.Contains(m.Id)).Max(m => m.At) < hers.Where(m => !readNow.Contains(m.Id)).Min(m => m.At));
+                var pipeline = new ExtractionPipeline(h.Kit, new ClaimStore(h.Stores, h.Clock), new ExtractionOptions());
+                var reports = new List<JsonElement>();
+
+                var stats = await pipeline.RunAsync("dee", await JobAsync(h, reports));
+
+                // As many slices as the window holds, read over one context, and more left for the next job.
+                Assert.InRange(stats.Slices, 2, 12);
+                Assert.True(stats.Pending);
+                Assert.InRange(pipeline.ContextTokens, 10_000, 60_000);
+                // 1,600 of her messages wait to be read. The job looked at the oldest few hundred of them to find what to read
+                // (two pages of her history), not at all of them, and prepared slices for what it read and a page at most besides.
+                Assert.InRange(pipeline.LookedAt, stats.Messages, 2 * EvidenceQueue.PageSize);
+                Assert.True(pipeline.LookedAt < hers.Count / 2, $"looked at {pipeline.LookedAt} of {hers.Count}");
+                Assert.InRange(pipeline.PreparedAnchors, stats.Messages, stats.Messages + ExtractionPipeline.PlanPage);
+
+                // What it read is the oldest of what was unread: nothing was skipped by looking at less.
+                HashSet<string> covered;
+                using (var intel = h.Stores.Intel.OpenRead())
+                    covered = intel.Query(null, "SELECT message_id FROM kn_coverage WHERE person_id='dee'", r => r.GetString(0)).ToHashSet(StringComparer.Ordinal);
+                Assert.Equal(stats.Messages, covered.Count);
+                long newestRead = hers.Where(m => covered.Contains(m.Id)).Max(m => m.At), oldestUnread = hers.Where(m => !covered.Contains(m.Id)).Min(m => m.At);
+                Assert.True(newestRead < oldestUnread);
+
+                // It says where it is from the start: finding the evidence (a report per page), the plan, the preparing, then each slice.
+                string[] stages = reports.Where(r => r.TryGetProperty("stage", out _)).Select(r => r.GetProperty("stage").GetString()!).ToArray();
+                Assert.Equal("evidence", stages[0]);
+                Assert.Equal(new[] { "evidence", "planning", "preparing" }, stages.Distinct().ToArray());
+                int firstSlice = reports.FindIndex(r => r.TryGetProperty("slice", out _));
+                Assert.True(firstSlice >= 4, "the job reported four times or more before its first slice was read");
+                // What waits in her queue is what was planned from: a few jobs' worth, not her whole history.
+                int waiting = reports.First(r => r.TryGetProperty("unread", out _)).GetProperty("unread").GetInt32();
+                Assert.InRange(waiting, stats.Messages, 2 * EvidenceQueue.PageSize);
+
+                // The next job carries on from there, and what the first one read has left the queue.
+                var next = await pipeline.RunAsync("dee", await JobAsync(h, new List<JsonElement>()));
+                Assert.Equal(stats.Messages, next.AlreadyRead);
+                Assert.InRange(next.Slices, 2, 12);
+                Assert.InRange(pipeline.LookedAt, 0, 2 * EvidenceQueue.PageSize); // what it reads was mostly waiting: never her whole history
+                using (var intel = h.Stores.Intel.OpenRead())
+                {
+                    var readNow = intel.Query(null, "SELECT message_id FROM kn_coverage WHERE person_id='dee'", r => r.GetString(0)).ToHashSet(StringComparer.Ordinal);
+                    Assert.Equal(stats.Messages + next.Messages, readNow.Count);
+                    Assert.Equal(0L, intel.Scalar<long>(null, "SELECT COUNT(*) FROM kn_evidence_queue q JOIN kn_coverage c ON c.person_id=q.person_id AND c.message_id=q.message_id WHERE q.person_id='dee'"));
+                    Assert.True(hers.Where(m => readNow.Contains(m.Id)).Max(m => m.At) < hers.Where(m => !readNow.Contains(m.Id)).Min(m => m.At));
+                }
             }
+            finally
+            {
+                ExtractionPipeline.QueueTarget = queueTarget;
+            }
+        }
+
+        /// <summary>
+        /// With the window it is given, a job reads as much as the window holds: here all of her history, in one job.
+        /// </summary>
+        [Fact]
+        public async Task AJobReadsAsMuchAsTheWindowHolds()
+        {
+            await using var h = await KnowledgeHarness.StartAsync(Now);
+            h.Llm.On("deduction.extract", _ => """{"claims":[]}""");
+            var corpus = new CorpusBuilder(h.Stores);
+            await corpus.PersonAsync("me", "Klives", self: true);
+            await corpus.PersonAsync("dee", "Dee Marsh", tier: "tracked");
+            await corpus.ConversationAsync("discord:c-dee", "dm", "me", "dee");
+            const string filler = "the weather has been all over the place again this week and nobody on the street can agree what to wear in the morning";
+            for (int i = 0; i < 2_400; i++)
+                await corpus.MessageAsync(i % 3 == 0 ? "me" : "dee", "discord:c-dee", Now - 400L * 86_400_000 + i * 20 * Minute, $"{filler} ({i})");
+            var pipeline = new ExtractionPipeline(h.Kit, new ClaimStore(h.Stores, h.Clock), new ExtractionOptions());
+
+            var stats = await pipeline.RunAsync("dee", await JobAsync(h, new List<JsonElement>()));
+
+            // 2,400 messages are some 100,000 tokens, which a 260,000-token window holds: one job, one context, every slice of it read.
+            Assert.False(stats.Pending);
+            Assert.Equal(1_600, stats.Messages);
+            Assert.InRange(pipeline.ContextTokens, 60_000, 200_000);
+            Assert.True(stats.Slices >= 15, $"{stats.Slices} slices");
+            var questions = h.Llm.Requests.Where(r => r.Purpose == "deduction.extract").Select(r => r.Turns[^1].Content).ToList();
+            Assert.Equal(stats.Slices, questions.Count);
+            string opening = questions[0][..questions[0].LastIndexOf("\n\n", StringComparison.Ordinal)];
+            Assert.All(questions, q => Assert.StartsWith(opening + "\n\n", q));
         }
 
         /// <summary>

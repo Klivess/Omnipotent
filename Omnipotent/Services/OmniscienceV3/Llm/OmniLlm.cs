@@ -300,18 +300,24 @@ namespace Omnipotent.Services.OmniscienceV3.Llm
         /// A question of its own over the prefix: it must say everything it is about, because the model sees the prefix
         /// and this question only, not what was asked or answered before.
         /// </summary>
-        public Task<LlmResult> AskAsync(string question, LlmOutputSchema? schema, int? maxOutputTokens, ModelSamplingParameters? sampling, CancellationToken ct) =>
-            SendAsync(question, schema, maxOutputTokens, sampling, followUp: false, ct);
+        /// <param name="purpose">What this question is, when it is not what the session is for (a value-grouping question asked
+        /// over a reading's evidence is logged as "deduction.values"); null: the session's purpose.</param>
+        /// <param name="promptVersion">The version of this question's prompt; null: the session's.</param>
+        public Task<LlmResult> AskAsync(string question, LlmOutputSchema? schema, int? maxOutputTokens, ModelSamplingParameters? sampling, CancellationToken ct,
+            string? purpose = null, string? promptVersion = null) =>
+            SendAsync(question, schema, maxOutputTokens, sampling, followUp: false, ct, purpose, promptVersion);
 
         /// <summary>
         /// A question about the answers so far (a step of a research loop, "now argue the opposite"): the model sees the
         /// prefix, every question and answer since the last <see cref="AskAsync"/>, and this. When the session holds
         /// nothing to follow up on (nothing was asked yet, or the last question failed) it is asked over the prefix alone.
         /// </summary>
-        public Task<LlmResult> FollowUpAsync(string question, LlmOutputSchema? schema, int? maxOutputTokens, ModelSamplingParameters? sampling, CancellationToken ct) =>
-            SendAsync(question, schema, maxOutputTokens, sampling, followUp: true, ct);
+        public Task<LlmResult> FollowUpAsync(string question, LlmOutputSchema? schema, int? maxOutputTokens, ModelSamplingParameters? sampling, CancellationToken ct,
+            string? purpose = null, string? promptVersion = null) =>
+            SendAsync(question, schema, maxOutputTokens, sampling, followUp: true, ct, purpose, promptVersion);
 
-        private async Task<LlmResult> SendAsync(string question, LlmOutputSchema? schema, int? maxOutputTokens, ModelSamplingParameters? sampling, bool followUp, CancellationToken ct)
+        private async Task<LlmResult> SendAsync(string question, LlmOutputSchema? schema, int? maxOutputTokens, ModelSamplingParameters? sampling, bool followUp, CancellationToken ct,
+            string? questionPurpose, string? questionPromptVersion)
         {
             ObjectDisposedException.ThrowIf(disposed, this);
             // Only a follow-up to an answered question travels alone. Everything else carries the prefix and takes the
@@ -334,13 +340,13 @@ namespace Omnipotent.Services.OmniscienceV3.Llm
             var result = await owner.CallAsync(new LlmCall
             {
                 ModuleId = moduleId,
-                Purpose = purpose,
-                PromptVersion = promptVersion,
+                Purpose = questionPurpose ?? purpose,
+                PromptVersion = questionPromptVersion ?? promptVersion,
                 JobId = jobId,
                 PriorPromptTokens = priorPromptTokens,
                 Request = new LlmRequest
                 {
-                    Purpose = purpose,
+                    Purpose = questionPurpose ?? purpose,
                     SessionKey = sessionKey,
                     SystemPrompt = systemPrompt,
                     Turns = new[] { new LlmTurn("user", alone ? question : stablePrefix + "\n\n" + question) },
