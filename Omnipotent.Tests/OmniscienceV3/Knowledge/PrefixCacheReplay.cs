@@ -41,10 +41,15 @@ namespace Omnipotent.Tests.OmniscienceV3.Knowledge
 
         public List<Sent> Calls { get; } = new();
 
+        /// <summary>See <see cref="Of"/>.</summary>
+        public int? Capacity { get; init; }
+
+        /// <param name="capacity">How many of the most recent requests the cache still holds (null: all of them, nothing
+        /// expires). A crude stand-in for a provider whose cache is shared with other tenants: what was sent long before is gone.</param>
         public static PrefixCacheReplay Of(IEnumerable<FakeLlm.JournalEntry> journal,
-            Func<LlmRequest, (IReadOnlyList<LlmOutputSchema> Sent, string? Forced, string? Member)>? toolLayout = null)
+            Func<LlmRequest, (IReadOnlyList<LlmOutputSchema> Sent, string? Forced, string? Member)>? toolLayout = null, int? capacity = null)
         {
-            var replay = toolLayout == null ? new PrefixCacheReplay() : new PrefixCacheReplay { ToolLayout = toolLayout };
+            var replay = toolLayout == null ? new PrefixCacheReplay { Capacity = capacity } : new PrefixCacheReplay { ToolLayout = toolLayout, Capacity = capacity };
             foreach (var entry in journal)
             {
                 if (entry.Request == null) replay.sessions.Remove(entry.SessionKey);
@@ -80,6 +85,7 @@ namespace Omnipotent.Tests.OmniscienceV3.Knowledge
             int cached = 0;
             foreach (string earlier in seen) cached = Math.Max(cached, CommonPrefix(earlier, image));
             seen.Add(image);
+            if (Capacity is int held && seen.Count > held) seen.RemoveAt(0);
 
             int prompt = image.Length / 4;
             session.Turns++;

@@ -71,9 +71,23 @@ namespace Omnipotent.Tests.OmniscienceV3.Replica
         public Task<ModelContextInfo> GetContextAsync(string? model, CancellationToken ct) =>
             Task.FromResult(new ModelContextInfo("AIRouter", "Synthetic-Model", ContextWindow, 8_192, "test", null, 0, null));
 
-        public void EndSession(string sessionKey) => Ended.Enqueue(sessionKey);
+        /// <summary>Every question and every session end, in order, for <see cref="Knowledge.PrefixCacheReplay"/>.</summary>
+        public readonly ConcurrentQueue<Knowledge.FakeLlm.JournalEntry> Journal = new();
 
-        public Task<LlmResult> QueryAsync(LlmRequest request, CancellationToken ct)
+        public void EndSession(string sessionKey)
+        {
+            Ended.Enqueue(sessionKey);
+            Journal.Enqueue(new Knowledge.FakeLlm.JournalEntry(sessionKey, null, null, true));
+        }
+
+        public async Task<LlmResult> QueryAsync(LlmRequest request, CancellationToken ct)
+        {
+            var result = await AnswerAsync(request, ct).ConfigureAwait(false);
+            Journal.Enqueue(new Knowledge.FakeLlm.JournalEntry(request.SessionKey, request, result.StructuredJson ?? result.Text, result.Success));
+            return result;
+        }
+
+        private Task<LlmResult> AnswerAsync(LlmRequest request, CancellationToken ct)
         {
             Requests.Enqueue(request);
             int n = Interlocked.Increment(ref seq);

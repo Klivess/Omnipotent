@@ -15,19 +15,24 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
     /// Fidelity evaluation with auto-tuning (plan "Evaluation", F321–F324). Each held-out reply is regenerated exactly the
     /// way chat would (same composer, candidates and judge) by a replica that has never seen it: held-out pairs and their
     /// shadows are invisible to every prompt-visible source of the version, and each reply is composed as of the start of
-    /// its calendar quarter, so nothing from its own period or later is in the prompt (temporal holdout). Replies of one
-    /// quarter share that prefix, so a bucket costs one cold prefill and every other call is served from cache. A
+    /// its calendar quarter, so nothing from its own period or later is in the prompt (temporal holdout). A
     /// discrimination judge then sees the real and the replica reply (order by stable hash) and picks the real one:
     /// 50% means indistinguishable. Auto-tune picks temperature on the tuning split; only the separate test split is
-    /// reported, with a Wilson interval. Every item is stored as it finishes, so a restarted evaluation resumes.
+    /// reported, with a Wilson interval. Every item is stored as it finishes, so a restarted evaluation resumes; it reuses
+    /// only items made with the current prompt version, so no comparison mixes two prompt layouts.
+    ///
+    /// What the provider's prefix cache can serve (1 Dec 2026). Until then this comment said that the replies of a quarter
+    /// share one prefix, which they did not: the core was built per addressee and context, the replies of a quarter were
+    /// walked by time, so consecutive replies had different cores, and the 28 Nov run sent 41.6M prompt tokens at 36.8%
+    /// cached. Now: a quarter's replies share the first layer of their core (<see cref="ReplicaComposer"/>), and are walked
+    /// by context and addressee within it, so consecutive replies share the whole core more often than not; each reply is
+    /// run under every tuning config back to back (they send the same prompt); and the judge and the discriminator ask over
+    /// that same prompt with no tool ahead of it. A new reply prefills what follows the part of its core it shares with the
+    /// reply before it; every other call of the reply is served from cache but its own last lines.
     /// </summary>
     public sealed class ReplicaEvaluator
     {
         private sealed record DiscriminateAnswer(string? Real, double? Confidence);
-
-        private static readonly LlmOutputSchema DiscriminateSchema = ReplicaLlm.Schema("which_is_real", "Which reply the person really wrote.", """
-            {"type":"object","required":["real"],"properties":{"real":{"type":"string","enum":["A","B"]},"confidence":{"type":"number","minimum":0,"maximum":1}}}
-            """);
 
         public const int MinPriorPairs = 60;
 
@@ -58,20 +63,20 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
             int done = 0, total = (tuning ? tune.Count * configs.Count : 0) + test.Count;
             var tuneResults = new List<ReplicaTuneResultDto>();
             var chosen = baseConfig;
+            var run = new RunState();
             if (tuning)
             {
-                var scored = new List<(GenerationConfig Config, IReadOnlyList<EvalItem> Items)>();
-                foreach (var config in configs)
-                {
-                    var items = await EvaluateSetAsync(snapshot, tune, config, PairSplits.Tune, job, () => done++, total, ct).ConfigureAwait(false);
-                    scored.Add((config, items));
-                }
+                // Pair by pair, every config of a pair back to back: the configs differ in temperature only, so they send
+                // the same prompt, which the provider then still holds. (Until 1 Dec 2026 one config at a time: each tuning
+                // reply's prompt came back an hour later, long gone from the cache.)
+                var items = await EvaluateSetAsync(snapshot, tune, configs.DistinctBy(c => c.Key).ToList(), PairSplits.Tune, run, job, () => done++, total, ct).ConfigureAwait(false);
+                var scored = configs.Select(c => (Config: c, Items: items[c.Key])).ToList();
                 chosen = scored.OrderBy(x => Accuracy(x.Items) ?? 1).ThenByDescending(x => Mean(x.Items, i => i.EmbeddingSimilarity) ?? 0)
                     .ThenBy(x => Mean(x.Items, i => i.StyleDistance) ?? 1).ThenBy(x => x.Config.Key, StringComparer.Ordinal).First().Config;
                 tuneResults = scored.Select(x => new ReplicaTuneResultDto(x.Config.Key, x.Config.Temperature, x.Config.Retrieved, x.Config.BurstSampling, x.Items.Count(i => i.Outcome == "ok"),
                     Accuracy(x.Items), Mean(x.Items, i => i.EmbeddingSimilarity), Mean(x.Items, i => i.StyleDistance), x.Config.Key == chosen.Key)).ToList();
             }
-            var testItems = await EvaluateSetAsync(snapshot, test, chosen, PairSplits.Test, job, () => done++, total, ct).ConfigureAwait(false);
+            var testItems = (await EvaluateSetAsync(snapshot, test, new[] { chosen }, PairSplits.Test, run, job, () => done++, total, ct).ConfigureAwait(false))[chosen.Key];
             var metrics = Aggregate(testItems, chosen, tuneResults, s.Clock.NowMs);
             await s.Versions.UpdateFieldsAsync(v.VersionId, metricsJson: RJson.Write(metrics), configJson: RJson.Write(chosen), ct: ct).ConfigureAwait(false);
             string detail = metrics.DiscriminationAccuracy is double acc
@@ -86,39 +91,73 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
             return serving == null ? null : RJson.Read<GenerationConfig>(s.Versions.Version(serving)?.ConfigJson);
         }
 
-        private async Task<IReadOnlyList<EvalItem>> EvaluateSetAsync(ReplicaSnapshot snapshot, IReadOnlyList<ReplicaPair> pairs, GenerationConfig config, string split,
-            JobContext job, Action tick, int total, CancellationToken ct)
+        /// <summary>What one evaluation run keeps from reply to reply.</summary>
+        private sealed class RunState
         {
-            var existing = Existing(snapshot.VersionId, config.Key);
-            var results = new List<EvalItem>();
+            /// <summary>The repack factor every prompt of the run is composed at. Once one reply's prompt had to shrink to
+            /// fit, the rest are composed at that size too: the budget is part of a core's identity, and a run that went back
+            /// to the full window for the next reply would send each cutoff's shared layer at two sizes, neither cached.</summary>
+            public double Shrink = 1.0;
+        }
+
+        /// <summary>
+        /// The order a set is evaluated in: by cutoff (quarter), then by context and addressee, then by time. Replies of one
+        /// cutoff share the first layer of their core, and replies of one context and addressee the whole core.
+        /// </summary>
+        internal static IReadOnlyList<(ReplicaPair Pair, long AsOfMs)> Order(IEnumerable<ReplicaPair> pairs) =>
+            pairs.GroupBy(p => QuarterStart(p.ReplyAtMs)).OrderBy(q => q.Key)
+                .SelectMany(q => q.GroupBy(p => (p.ContextKind, Partner: p.PartnerPersonId ?? ""))
+                    .OrderBy(g => g.Min(p => p.ReplyAtMs)).ThenBy(g => g.Key.ContextKind, StringComparer.Ordinal).ThenBy(g => g.Key.Partner, StringComparer.Ordinal)
+                    .SelectMany(g => g.OrderBy(p => p.ReplyAtMs).ThenBy(p => p.PairId, StringComparer.Ordinal))
+                    .Select(p => (p, q.Key - 1)))
+                .ToList();
+
+        /// <summary>Evaluates every pair of a set under every config given, a pair's configs back to back; the items per config.</summary>
+        private async Task<Dictionary<string, List<EvalItem>>> EvaluateSetAsync(ReplicaSnapshot snapshot, IReadOnlyList<ReplicaPair> pairs, IReadOnlyList<GenerationConfig> configs,
+            string split, RunState run, JobContext job, Action tick, int total, CancellationToken ct)
+        {
+            var existing = configs.ToDictionary(c => c.Key, c => Existing(snapshot.VersionId, c.Key), StringComparer.Ordinal);
+            var results = configs.ToDictionary(c => c.Key, _ => new List<EvalItem>(), StringComparer.Ordinal);
             var model = await s.ModelAsync(ct).ConfigureAwait(false);
-            // One bucket (quarter) at a time: its replies share the cached prefix.
-            foreach (var bucket in pairs.GroupBy(p => QuarterStart(p.ReplyAtMs)).OrderBy(g => g.Key))
+            int finished = 0;
+            foreach (var (pair, asOfMs) in Order(pairs))
             {
-                foreach (var pair in bucket.OrderBy(p => p.ReplyAtMs))
+                // The calls of one reply share a provider-side session, across its configs and up to its discriminator.
+                var sessions = new HashSet<string>(StringComparer.Ordinal);
+                try
                 {
-                    ct.ThrowIfCancellationRequested();
-                    if (existing.TryGetValue(pair.PairId, out var prior) && prior.Outcome is "ok" or "skipped") { results.Add(prior); tick(); continue; }
-                    var item = await EvaluateAsync(snapshot, pair, config, split, bucket.Key - 1, model, job, ct).ConfigureAwait(false);
-                    await SaveAsync(snapshot, pair, item, ct).ConfigureAwait(false);
-                    results.Add(item);
-                    tick();
-                    await job.ReportProgressAsync(new { stage = Stages.Eval, split, config = config.Key, done = results.Count, of = pairs.Count, total }).ConfigureAwait(false);
+                    foreach (var config in configs)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        if (existing[config.Key].TryGetValue(pair.PairId, out var prior) && prior.Outcome is "ok" or "skipped") { results[config.Key].Add(prior); tick(); continue; }
+                        var (item, session) = await EvaluateAsync(snapshot, pair, config, split, asOfMs, model, run, "eval|" + job.Job.JobId + "|" + pair.PairId, job, ct).ConfigureAwait(false);
+                        if (session != null) sessions.Add(session);
+                        await SaveAsync(snapshot, pair, item, ct).ConfigureAwait(false);
+                        results[config.Key].Add(item);
+                        tick();
+                        await job.ReportProgressAsync(new { stage = Stages.Eval, split, config = config.Key, done = finished, of = pairs.Count, total }).ConfigureAwait(false);
+                    }
                 }
+                finally
+                {
+                    foreach (var session in sessions) s.Llm!.EndSession(session);
+                }
+                finished++;
             }
             return results;
         }
 
-        /// <summary>Regenerates one held-out reply as of <paramref name="asOfMs"/> and asks the discrimination judge.</summary>
-        internal async Task<EvalItem> EvaluateAsync(ReplicaSnapshot snapshot, ReplicaPair pair, GenerationConfig config, string split, long asOfMs, ModelContextInfo model,
-            JobContext? job, CancellationToken ct)
+        /// <summary>Regenerates one held-out reply as of <paramref name="asOfMs"/> and asks the discrimination judge. Returns
+        /// the provider-side session its calls were made on, still open (the caller ends it), or null when none was.</summary>
+        private async Task<(EvalItem Item, string? Session)> EvaluateAsync(ReplicaSnapshot snapshot, ReplicaPair pair, GenerationConfig config, string split, long asOfMs,
+            ModelContextInfo model, RunState run, string sessionScope, JobContext? job, CancellationToken ct)
         {
             EvalItem Skip(string why) => new(pair.PairId, config.Key, split, pair.ContextKind, pair.ReplyAtMs, asOfMs, null, "skipped", null, null, null, null, null, null, null, why);
             int prior = snapshot.VisibleAsOf(asOfMs).Count();
-            if (prior < MinPriorPairs) return Skip($"only {prior} earlier exchanges before {ReplicaComposer.Day(asOfMs)}");
+            if (prior < MinPriorPairs) return (Skip($"only {prior} earlier exchanges before {ReplicaComposer.Day(asOfMs)}"), null);
 
             var ctx = await ContextAsync(snapshot, pair, asOfMs, ct).ConfigureAwait(false);
-            if (ctx.Latest.Count == 0) return Skip("its stimulus is no longer readable");
+            if (ctx.Latest.Count == 0) return (Skip("its stimulus is no longer readable"), null);
             var request = new ComposeRequest
             {
                 Snapshot = snapshot,
@@ -136,6 +175,7 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
                 Name = ctx.Name,
                 ReservedOutputTokens = s.Settings.ReservedOutputTokens,
                 CurrentVector = ctx.CurrentVector,
+                Shrink = run.Shrink,
             };
             var prompt = s.Composer.Compose(request);
             var gen = await s.Generator!.GenerateAsync(new GenerateRequest
@@ -150,21 +190,37 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
                 Interactive = false,
                 JobId = job?.Job.JobId,
                 Purpose = "replica.eval.compose",
+                SessionScope = sessionScope,
             }, ct).ConfigureAwait(false);
+            if (gen.Prompt is { } fitted && fitted.Shrink < run.Shrink) run.Shrink = fitted.Shrink;
             if (!gen.Ok)
-                return new EvalItem(pair.PairId, config.Key, split, pair.ContextKind, pair.ReplyAtMs, asOfMs, null, "failed", null, null, null, null, null, null, gen.Model, gen.Problem);
+                return (new EvalItem(pair.PairId, config.Key, split, pair.ContextKind, pair.ReplyAtMs, asOfMs, null, "failed", null, null, null, null, null, null, gen.Model, gen.Problem), gen.SessionKey);
 
             var real = pair.ReplyLines.Select(TextFeatures.ForPrompt).ToList();
             var generated = gen.Lines;
             bool realIsA = TextFeatures.Unit("discriminate|" + pair.PairId + "|" + config.Key) < 0.5;
-            var (correct, confidence) = await DiscriminateAsync(prompt, real, generated, realIsA, snapshot, pair, config, job, ct).ConfigureAwait(false);
-            double? similarity = await SimilarityAsync(string.Join("\n", real), string.Join("\n", generated), ct).ConfigureAwait(false);
+            // Over the prompt the candidates ended on (the one that fit, after an overflow), on their session.
+            (bool? Correct, double? Confidence) verdict;
+            double? similarity;
+            try
+            {
+                verdict = await DiscriminateAsync(gen.Prompt ?? prompt, gen.SessionKey!, real, generated, realIsA, job, ct).ConfigureAwait(false);
+                similarity = await SimilarityAsync(string.Join("\n", real), string.Join("\n", generated), ct).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Nothing is returned to the caller that would end it: a run stopped here would leave the session, and the
+                // whole prompt it holds, open.
+                s.Llm!.EndSession(gen.SessionKey!);
+                throw;
+            }
+            var (correct, confidence) = verdict;
             double style = StyleFingerprint.Distance(real, generated);
             double realLen = Math.Max(1, string.Join(" ", real).Length);
             double lengthError = Math.Abs(string.Join(" ", generated).Length - realLen) / realLen;
             double burstError = Math.Abs(generated.Count - real.Count);
-            return new EvalItem(pair.PairId, config.Key, split, pair.ContextKind, pair.ReplyAtMs, asOfMs, string.Join("\n", generated), correct == null ? "unjudged" : "ok",
-                correct, confidence, similarity, style, lengthError, burstError, gen.Model, null);
+            return (new EvalItem(pair.PairId, config.Key, split, pair.ContextKind, pair.ReplyAtMs, asOfMs, string.Join("\n", generated), correct == null ? "unjudged" : "ok",
+                correct, confidence, similarity, style, lengthError, burstError, gen.Model, null), gen.SessionKey);
         }
 
         internal sealed record EvalContext(IReadOnlyList<ChatTurn> History, IReadOnlyList<string> Latest, string Name, string AddresseeName,
@@ -201,25 +257,34 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
             return new EvalContext(history, latest, name, addressee, facts, vector, messages);
         }
 
-        private async Task<(bool? Correct, double? Confidence)> DiscriminateAsync(ComposedPrompt prompt, IReadOnlyList<string> real, IReadOnlyList<string> generated, bool realIsA,
-            ReplicaSnapshot snapshot, ReplicaPair pair, GenerationConfig config, JobContext? job, CancellationToken ct)
+        /// <summary>
+        /// Asks which reply is real over the prompt the replica composed them on, byte for byte up to this task, on the same
+        /// session, with no tool: the answer is a line of JSON in plain text (see ReplicaLlm.TextJsonAsync). With a schema,
+        /// which goes out as a forced tool ahead of the conversation, these calls shared nothing with the compose calls
+        /// before them (24 to 29 Nov 2026: 195,214 prompt tokens, 0 cached, after three composes of the same prompt).
+        /// </summary>
+        private async Task<(bool? Correct, double? Confidence)> DiscriminateAsync(ComposedPrompt prompt, string sessionKey, IReadOnlyList<string> real, IReadOnlyList<string> generated,
+            bool realIsA, JobContext? job, CancellationToken ct)
         {
             var a = realIsA ? real : generated;
             var b = realIsA ? generated : real;
             string task = "\n\n[Evaluation task, not a chat message: one of the two replies below is what " + prompt.Name + " really wrote at this moment, the other is an imitation. "
-                + "Using " + prompt.Name + "'s real messages above as the reference, which one did " + prompt.Name + " really write?]\nReply A:\n" + string.Join("\n", a) + "\nReply B:\n" + string.Join("\n", b) + "\n";
+                + "Using " + prompt.Name + "'s real messages above as the reference, which one did " + prompt.Name + " really write?]\nReply A:\n" + string.Join("\n", a) + "\nReply B:\n" + string.Join("\n", b) + "\n"
+                + "[Answer with this JSON object only, on one line: {\"real\":\"A\" or \"B\",\"confidence\":a number from 0 to 1}]\n";
             var request = new LlmRequest
             {
                 Purpose = "replica.discriminate",
-                SessionKey = ReplicaLlm.SessionKey(false, "compose", snapshot.VersionId + "|" + prompt.CoreKey),
+                SessionKey = sessionKey,
+                KeepSession = true,
+                Rewind = true,
                 SystemPrompt = prompt.System,
                 Turns = prompt.WithTail(task),
                 MaxOutputTokens = 120,
+                ReasoningEffort = ReplicaGenerator.Effort,
                 Sampling = new ModelSamplingParameters(Temperature: 0),
                 WorkClass = AIRouterWorkClass.Background,
-                OutputSchema = DiscriminateSchema,
             };
-            var outcome = await s.Llm!.StructuredAsync<DiscriminateAnswer>("replica.discriminate", ReplicaPrompts.Discriminate, request,
+            var outcome = await s.Llm!.TextJsonAsync<DiscriminateAnswer>("replica.discriminate", ReplicaPrompts.Discriminate, request,
                 x => x.Real?.Trim().ToUpperInvariant() is "A" or "B" ? null : "real must be A or B", job?.Job.JobId, ct).ConfigureAwait(false);
             if (!outcome.Ok) return (null, null);
             bool pickedA = outcome.Value!.Real!.Trim().ToUpperInvariant() == "A";
@@ -244,10 +309,10 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
             return c.Query(null, """
                 SELECT pair_id, config_key, split, context_kind, occurred_ms, as_of_ms, generated_text, outcome, judge_correct, judge_confidence, embedding_sim, style_distance,
                        length_error, burst_error, model, detail_json
-                FROM replica_eval_items WHERE version_id=$v AND config_key=$k
+                FROM replica_eval_items WHERE version_id=$v AND config_key=$k AND prompt_version=$pv
                 """, r => new EvalItem(r.GetString(0), r.GetString(1), r.GetString(2), r.GetString(3), r.GetInt64(4), r.GetInt64(5), r.GetStringOrNull(6), r.GetString(7),
                     r.IsDBNull(8) ? null : r.GetInt32(8) == 1, r.GetDoubleOrNull(9), r.GetDoubleOrNull(10), r.GetDoubleOrNull(11), r.GetDoubleOrNull(12), r.GetDoubleOrNull(13),
-                    r.GetStringOrNull(14), r.GetStringOrNull(15)), ("$v", versionId), ("$k", configKey))
+                    r.GetStringOrNull(14), r.GetStringOrNull(15)), ("$v", versionId), ("$k", configKey), ("$pv", ReplicaPrompts.Compose))
                 .ToDictionary(i => i.PairId, StringComparer.Ordinal);
         }
 

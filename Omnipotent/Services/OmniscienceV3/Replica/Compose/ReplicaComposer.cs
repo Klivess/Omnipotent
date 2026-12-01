@@ -66,6 +66,11 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
         public required ComposeCoverage Coverage { get; init; }
         public required int MaxOutputTokens { get; init; }
         public required string Name { get; init; }
+        /// <summary>The repack factor this prompt was composed at (1 = the full window).</summary>
+        public double Shrink { get; init; } = 1.0;
+        /// <summary>A hash of everything this prompt sends (system prompt and turns, tail included): two prompts with the
+        /// same key are the same bytes.</summary>
+        public string PromptKey { get; init; } = "";
 
         /// <summary>The full text the model sees (for leakage audits and tests).</summary>
         public string FullText(string? tail = null) => System + "\n" + string.Join("\n", WithTail(tail ?? Tail).Select(t => t.Content));
@@ -86,13 +91,30 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
     /// nearness to the cutoff (F276, F298, F307) — packed to the model's real window. The live chat follows as native turns
     /// (F299) and the turn-specific material (similar moments, the reflex class of the incoming message, the replica's
     /// "now") goes last, so the large prefix is byte-identical across turns and candidates ("prefill once, ask many").
+    ///
+    /// The core is in two layers (1 Dec 2026). The first is the same bytes for every addressee and context of one version,
+    /// cutoff, name, budget and set of facts: the persona sheet without relationship notes, the facts, the habits measured
+    /// over every context, and most of the exemplars, chosen by typicality and recency alone. The second is this chat's:
+    /// relationship notes about the addressee, the habits in this context where they differ, how the person talks to the
+    /// addressee, and more exemplars, chosen with the addressee and context boosts from what the first layer does not
+    /// hold. Before, the whole core was built per addressee and context, so two chats (or two evaluated replies) with
+    /// different addressees shared nothing past the system prompt. The total budget and the style a prompt is judged and
+    /// sampled against (<see cref="ComposedPrompt.Style"/>, the chat's context) are as they were.
     /// </summary>
     public sealed class ReplicaComposer
     {
         private readonly TokenEstimator estimator;
         private readonly ConcurrentDictionary<string, (string Core, IReadOnlyList<string> Pairs, StyleFingerprint Style, ComposeCoverage Coverage)> cores = new(StringComparer.Ordinal);
+        private readonly ConcurrentDictionary<string, SharedLayer> shared = new(StringComparer.Ordinal);
+
+        /// <summary>The first layer of a core: the same text for every addressee and context of one cutoff.</summary>
+        private sealed record SharedLayer(string Text, IReadOnlyList<string> Pairs, IReadOnlyDictionary<string, int> PerConversation, int Cap, int PersonaItems,
+            IReadOnlySet<string> HabitLines);
 
         public ReplicaComposer(TokenEstimator estimator) => this.estimator = estimator;
+
+        public const string AddresseeLayerMark = "\n\n=== This chat: ";
+        public const string EndOfArchive = "=== End of archived material ===";
 
         public const double CoreShare = 0.74;
         public const double HistoryShare = 0.12;
@@ -118,11 +140,11 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
         {
             var s = r.Snapshot;
             int budget = PromptBudget(r.Model, r.ReservedOutputTokens, r.Shrink);
-            string coreKey = TextFeatures.Hash(string.Join("|", s.VersionId, r.CoreAsOfMs.ToString(CultureInfo.InvariantCulture), r.ContextKind, r.AddresseePersonId ?? "-",
-                r.AddresseeName, r.Name, budget.ToString(CultureInfo.InvariantCulture), r.Exclude == null ? "-" : TextFeatures.Hash(string.Join(",", r.Exclude.OrderBy(x => x, StringComparer.Ordinal))),
-                TextFeatures.Hash(string.Join(";", r.Facts.Select(f => f.Attribute + "=" + f.Value)))), 24);
-            var core = cores.GetOrAdd(coreKey, _ => BuildCore(r, budget));
+            string sharedKey = SharedKey(r, budget);
+            string coreKey = TextFeatures.Hash(string.Join("|", sharedKey, r.ContextKind, r.AddresseePersonId ?? "-", r.AddresseeName), 24);
+            var core = cores.GetOrAdd(coreKey, _ => BuildCore(r, budget, sharedKey));
             if (cores.Count > 64) foreach (var key in cores.Keys.Take(cores.Count - 48).ToList()) cores.TryRemove(key, out _);
+            if (shared.Count > 24) foreach (var key in shared.Keys.Take(shared.Count - 16).ToList()) shared.TryRemove(key, out _);
 
             string system = SystemPrompt(r.Name);
             int coreTokens = estimator.Estimate(system) + estimator.Estimate(core.Core);
@@ -211,6 +233,8 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
             int maxOutput = MaxOutput(core.Style);
             return new ComposedPrompt
             {
+                Shrink = r.Shrink,
+                PromptKey = TextFeatures.Hash(system + "\u0001" + string.Join("\u0001", turns.Select(t => t.Role + "\u0002" + t.Content)), 24),
                 System = system,
                 Core = core.Core,
                 CoreKey = coreKey,
@@ -240,18 +264,133 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
             ? $"(Write {name}'s next {k} message{(k == 1 ? "" : "s")}, one per line.)"
             : $"(Write {name}'s next message or messages, one per line.)";
 
-        private (string Core, IReadOnlyList<string> Pairs, StyleFingerprint Style, ComposeCoverage Coverage) BuildCore(ComposeRequest r, int budget)
+        /// <summary>
+        /// The identity of a core's first layer: everything it depends on, and nothing about the addressee or the context.
+        /// The budget is part of it (a repacked prompt is another prompt).
+        /// </summary>
+        private static string SharedKey(ComposeRequest r, int budget) =>
+            TextFeatures.Hash(string.Join("|", r.Snapshot.VersionId, r.CoreAsOfMs.ToString(CultureInfo.InvariantCulture), r.Name, budget.ToString(CultureInfo.InvariantCulture),
+                r.Exclude == null ? "-" : TextFeatures.Hash(string.Join(",", r.Exclude.OrderBy(x => x, StringComparer.Ordinal))),
+                TextFeatures.Hash(string.Join(";", r.Facts.Select(f => f.Attribute + "=" + f.Value)))), 24);
+
+        /// <summary>
+        /// Of a core's budget (system prompt included), the share its first layer may fill. The second layer (how the person
+        /// is with this addressee and in this context, and the exchanges that show it) gets the rest: about 15% of the core,
+        /// 25,000 tokens of a 262,144-token window, which holds several hundred exchanges with one person. It is what a
+        /// change of addressee or context sends again, so it is kept small; the first layer is what every reply of a cutoff
+        /// shares, so it carries the bulk of the exemplars.
+        /// </summary>
+        public const double SharedCoreShare = 0.85;
+
+        private (string Core, IReadOnlyList<string> Pairs, StyleFingerprint Style, ComposeCoverage Coverage) BuildCore(ComposeRequest r, int budget, string sharedKey)
         {
             var s = r.Snapshot;
             string name = r.Name;
             var visible = s.VisibleAsOf(r.CoreAsOfMs).Where(p => r.Exclude == null || !r.Exclude.Contains(p.PairId)).ToList();
-            var style = Trailing(visible, r, s);
+            // The style the prompt is judged and sampled against is the chat's own (in its context when there is enough of
+            // it), as it was before the core had layers; the first layer renders the person's habits over every context.
+            var style = Trailing(visible, r, s, r.ContextKind);
             int coreBudget = (int)(budget * CoreShare);
+            var first = shared.GetOrAdd(sharedKey, _ => BuildShared(r, budget, visible));
+            var personaAvailable = s.Persona.Where(p => p.VisibleFromMs <= r.CoreAsOfMs).ToList();
+
+            // ── second layer: this chat (addressee and context) ──
+            var sb = new StringBuilder(first.Text);
+            sb.Append(AddresseeLayerMark).Append(name);
+            if (r.AddresseePersonId != null) sb.Append(" and ").Append(r.AddresseeName);
+            sb.Append(" (").Append(ContextLabel(r.ContextKind)).Append(") ===\n");
+
+            // Relationship notes about this addressee, dated (F288/F309).
+            var relationship = personaAvailable.Where(p => r.AddresseePersonId != null && p.Kind == PersonaKinds.Relationship && p.Subject == r.AddresseePersonId)
+                .OrderByDescending(p => p.LastMs ?? 0).ThenBy(p => p.ItemId, StringComparer.Ordinal).ToList();
+            int relationshipBudget = (int)(budget * 0.03), relationshipUsed = 0;
+            var relationshipLines = new List<(long At, string Line)>();
+            foreach (var item in relationship)
+            {
+                string line = "- [" + Period(item.FirstMs, item.LastMs) + "] " + KindLabel(item.Kind) + item.Text;
+                int cost = estimator.Estimate(line);
+                if (relationshipUsed + cost > relationshipBudget) continue;
+                relationshipLines.Add((item.LastMs ?? 0, line));
+                relationshipUsed += cost;
+            }
+            foreach (var (_, line) in relationshipLines.OrderBy(x => x.At)) sb.Append(line).Append('\n');
+
+            // Habits in this context, where they differ from the overall ones in the first layer.
+            if (style.Scope != "all")
+            {
+                var lines = style.Render(name, ContextLabel(style.Scope)).Split('\n');
+                var differing = lines.Skip(1).Where(l => !first.HabitLines.Contains(l)).ToList();
+                if (differing.Count > 0)
+                {
+                    sb.Append("In ").Append(ContextLabel(style.Scope)).Append(", where it differs from the habits above. ").Append(lines[0]).Append('\n');
+                    foreach (var l in differing) sb.Append(l).Append('\n');
+                }
+            }
+
+            // How they talk to this addressee (stats from reply/mention/DM edges, F277/F309).
+            if (r.AddresseePersonId != null)
+            {
+                var withThem = visible.Where(p => p.PartnerPersonId == r.AddresseePersonId).ToList();
+                if (withThem.Count == 0) sb.Append("No archived exchanges between them before ").Append(Day(r.CoreAsOfMs)).Append(": ").Append(name).Append(" talks to them like to someone they barely know.\n");
+                else
+                {
+                    var mine = StyleFingerprint.Compute(withThem, new StyleFingerprint.Inputs());
+                    sb.Append(withThem.Count.ToString(CultureInfo.InvariantCulture)).Append(" exchanges from ").Append(Day(withThem[0].ReplyAtMs)).Append(" to ").Append(Day(withThem[^1].ReplyAtMs))
+                      .Append(". With ").Append(r.AddresseeName).Append(", ").Append(name).Append("'s messages are usually ").Append(Math.Round(mine.CharsP50).ToString(CultureInfo.InvariantCulture))
+                      .Append(" characters (").Append(Math.Round(style.CharsP50).ToString(CultureInfo.InvariantCulture)).Append(" overall)");
+                    if (mine.LatencyP50Ms is double lat) sb.Append(" and they reply within ").Append(ReplicaIndexer.Gap((long)lat)).Append(" (median)");
+                    sb.Append(".\n");
+                }
+            }
+
+            // More real exchanges, the ones the first layer does not hold: typicality × addressee × context × recency, the
+            // conversation cap counted on from the first layer (the addressee's own conversations are not capped).
+            var held = first.Pairs.ToHashSet(StringComparer.Ordinal);
+            var all = visible.Select(p => (Pair: p, Priority: Priority(p, r.CoreAsOfMs, style, r.AddresseePersonId, r.ContextKind))).Where(x => x.Priority > 0).ToList();
+            var candidates = all.Where(x => !held.Contains(x.Pair.PairId)).OrderByDescending(x => x.Priority).ThenBy(x => x.Pair.PairId, StringComparer.Ordinal).ToList();
+            string heading = "\n=== More real conversations of " + name + ", chosen for this chat (";
+            int fixedTokens = estimator.Estimate(sb.ToString()) + estimator.Estimate(SystemPrompt(name)) + estimator.Estimate(heading + " excerpts, oldest first) ===\n\n" + EndOfArchive) + 4;
+            int exemplarBudget = Math.Max(0, coreBudget - fixedTokens);
+            var chosen = new List<ReplicaPair>();
+            var perConversation = new Dictionary<string, int>(first.PerConversation, StringComparer.Ordinal);
+            int exemplarTokens = 0;
+            foreach (var (p, _) in candidates)
+            {
+                int count = perConversation.GetValueOrDefault(p.ConversationId);
+                bool addresseeConversation = r.AddresseePersonId != null && p.PartnerPersonId == r.AddresseePersonId;
+                if (!addresseeConversation && count >= first.Cap) continue;
+                int cost = estimator.Estimate(p.Rendered) + 4;
+                if (exemplarTokens + cost > exemplarBudget) continue;
+                chosen.Add(p);
+                perConversation[p.ConversationId] = count + 1;
+                exemplarTokens += cost;
+            }
+            sb.Append(heading).Append(chosen.Count.ToString(CultureInfo.InvariantCulture)).Append(" excerpts, oldest first) ===\n\n");
+            foreach (var p in chosen.OrderBy(p => p.ReplyAtMs).ThenBy(p => p.PairId, StringComparer.Ordinal))
+                sb.Append(p.Rendered.Replace(ReplicaIndexer.SelfToken, name, StringComparison.Ordinal)).Append("\n\n");
+            sb.Append(EndOfArchive);
+
+            var pairs = first.Pairs.Concat(chosen.Select(p => p.PairId)).ToList();
+            var coverage = new ComposeCoverage(pairs.Count, all.Count, first.PersonaItems + relationshipLines.Count, personaAvailable.Count, r.Facts.Count, 0, 0, 0, 0, 0, budget, false);
+            return (sb.ToString(), pairs, style, coverage);
+        }
+
+        /// <summary>
+        /// The first layer of a core, the same bytes for every addressee and context of one cutoff: the persona sheet
+        /// without relationship notes, the facts, the habits measured over every context, and the bulk of the real
+        /// exchanges, chosen by typicality and recency alone.
+        /// </summary>
+        private SharedLayer BuildShared(ComposeRequest r, int budget, List<ReplicaPair> visible)
+        {
+            var s = r.Snapshot;
+            string name = r.Name;
+            var general = Trailing(visible, r, s, null);
+            int limit = (int)(budget * CoreShare * SharedCoreShare);
             var sb = new StringBuilder();
 
             // Persona sheet: dated items visible as of the cutoff, newest first under the budget (F288/F289/F292).
-            var personaAvailable = s.Persona.Where(p => p.VisibleFromMs <= r.CoreAsOfMs).ToList();
-            var persona = personaAvailable.Where(p => p.Kind != PersonaKinds.Relationship || p.Subject == r.AddresseePersonId).OrderByDescending(p => p.LastMs ?? 0).ThenBy(p => p.ItemId, StringComparer.Ordinal).ToList();
+            var persona = s.Persona.Where(p => p.VisibleFromMs <= r.CoreAsOfMs && p.Kind != PersonaKinds.Relationship)
+                .OrderByDescending(p => p.LastMs ?? 0).ThenBy(p => p.ItemId, StringComparer.Ordinal).ToList();
             int personaBudget = (int)(budget * 0.10), personaUsed = 0;
             var personaLines = new List<(long At, string Line)>();
             foreach (var item in persona)
@@ -279,31 +418,15 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
                 }
             }
 
-            sb.Append("\n=== ").Append(name).Append(": measured writing habits ===\n").Append(style.Render(name, ContextLabel(style.Scope == "all" ? ContextKinds.Auto : style.Scope))).Append('\n');
+            string habits = general.Render(name, ContextLabel(ContextKinds.Auto));
+            sb.Append("\n=== ").Append(name).Append(": measured writing habits ===\n").Append(habits).Append('\n');
 
-            // How they talk to this addressee (stats from reply/mention/DM edges, F277/F309).
-            if (r.AddresseePersonId != null)
-            {
-                var withThem = visible.Where(p => p.PartnerPersonId == r.AddresseePersonId).ToList();
-                sb.Append("\n=== ").Append(name).Append(" and ").Append(r.AddresseeName).Append(" ===\n");
-                if (withThem.Count == 0) sb.Append("No archived exchanges between them before ").Append(Day(r.CoreAsOfMs)).Append(": ").Append(name).Append(" talks to them like to someone they barely know.\n");
-                else
-                {
-                    var mine = StyleFingerprint.Compute(withThem, new StyleFingerprint.Inputs());
-                    sb.Append(withThem.Count.ToString(CultureInfo.InvariantCulture)).Append(" exchanges from ").Append(Day(withThem[0].ReplyAtMs)).Append(" to ").Append(Day(withThem[^1].ReplyAtMs))
-                      .Append(". With ").Append(r.AddresseeName).Append(", ").Append(name).Append("'s messages are usually ").Append(Math.Round(mine.CharsP50).ToString(CultureInfo.InvariantCulture))
-                      .Append(" characters (").Append(Math.Round(style.CharsP50).ToString(CultureInfo.InvariantCulture)).Append(" overall)");
-                    if (mine.LatencyP50Ms is double lat) sb.Append(" and they reply within ").Append(ReplicaIndexer.Gap((long)lat)).Append(" (median)");
-                    sb.Append(".\n");
-                }
-            }
-
-            int fixedTokens = estimator.Estimate(sb.ToString()) + estimator.Estimate(SystemPrompt(name));
-            int exemplarBudget = Math.Max(0, coreBudget - fixedTokens);
-
-            // Real exchanges: typicality × addressee × context × recency, a cap per conversation, then chronological (F276/F298).
-            var candidates = visible.Select(p => (Pair: p, Priority: Priority(p, r, style))).Where(x => x.Priority > 0)
+            // Real exchanges: typicality × recency, a cap per conversation, then chronological (F276/F298).
+            var candidates = visible.Select(p => (Pair: p, Priority: Priority(p, r.CoreAsOfMs, general, null, null))).Where(x => x.Priority > 0)
                 .OrderByDescending(x => x.Priority).ThenBy(x => x.Pair.PairId, StringComparer.Ordinal).ToList();
+            string heading = "\n=== Real conversations of " + name + " (";
+            int fixedTokens = estimator.Estimate(sb.ToString()) + estimator.Estimate(SystemPrompt(name)) + estimator.Estimate(heading + " excerpts, oldest first) ===\n\n") + 4;
+            int exemplarBudget = Math.Max(0, limit - fixedTokens);
             var chosen = new List<ReplicaPair>();
             var perConversation = new Dictionary<string, int>(StringComparer.Ordinal);
             int exemplarTokens = 0;
@@ -311,31 +434,28 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
             foreach (var (p, _) in candidates)
             {
                 int count = perConversation.GetValueOrDefault(p.ConversationId);
-                bool addresseeConversation = r.AddresseePersonId != null && p.PartnerPersonId == r.AddresseePersonId;
-                if (!addresseeConversation && count >= cap) continue;
+                if (count >= cap) continue;
                 int cost = estimator.Estimate(p.Rendered) + 4;
                 if (exemplarTokens + cost > exemplarBudget) continue;
                 chosen.Add(p);
                 perConversation[p.ConversationId] = count + 1;
                 exemplarTokens += cost;
             }
-            sb.Append("\n=== Real conversations of ").Append(name).Append(" (").Append(chosen.Count.ToString(CultureInfo.InvariantCulture)).Append(" excerpts, oldest first) ===\n\n");
+            sb.Append(heading).Append(chosen.Count.ToString(CultureInfo.InvariantCulture)).Append(" excerpts, oldest first) ===\n\n");
             foreach (var p in chosen.OrderBy(p => p.ReplyAtMs).ThenBy(p => p.PairId, StringComparer.Ordinal))
                 sb.Append(p.Rendered.Replace(ReplicaIndexer.SelfToken, name, StringComparison.Ordinal)).Append("\n\n");
-            sb.Append("=== End of archived material ===");
-
-            var coverage = new ComposeCoverage(chosen.Count, candidates.Count, personaLines.Count, personaAvailable.Count, r.Facts.Count, 0, 0, 0, 0, 0, budget, false);
-            return (sb.ToString(), chosen.Select(p => p.PairId).ToList(), style, coverage);
+            return new SharedLayer(sb.ToString().TrimEnd('\n'), chosen.Select(p => p.PairId).ToList(), perConversation, cap, personaLines.Count,
+                habits.Split('\n').Skip(1).ToHashSet(StringComparer.Ordinal));
         }
 
         /// <summary>Style from a trailing window before the cutoff (never a calendar span or a lifetime: F310), in the
-        /// chat's context when there is enough of it there.</summary>
-        private static StyleFingerprint Trailing(List<ReplicaPair> visible, ComposeRequest r, ReplicaSnapshot s)
+        /// given context when there is enough of it there (null: every context).</summary>
+        private static StyleFingerprint Trailing(List<ReplicaPair> visible, ComposeRequest r, ReplicaSnapshot s, string? contextKind)
         {
             long from = r.CoreAsOfMs - 365L * 86_400_000L;
             var window = visible.Where(p => p.ReplyAtMs >= from).ToList();
             if (window.Count < 200) window = visible.TakeLast(1500).ToList();
-            var inContext = window.Where(p => p.ContextKind == r.ContextKind).ToList();
+            var inContext = contextKind == null ? new List<ReplicaPair>() : window.Where(p => p.ContextKind == contextKind).ToList();
             var use = inContext.Count >= 150 ? inContext : window;
             var inputs = new StyleFingerprint.Inputs
             {
@@ -344,18 +464,20 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
                 ReplyVectors = s.ReplyVectors.Count == 0 ? null : s.ReplyVectors,
                 ZoneAt = r.ZoneAt,
             };
-            return StyleFingerprint.Compute(use, inputs, ReferenceEquals(use, inContext) ? r.ContextKind : "all");
+            return StyleFingerprint.Compute(use, inputs, ReferenceEquals(use, inContext) ? contextKind! : "all");
         }
 
-        private static double Priority(ReplicaPair p, ComposeRequest r, StyleFingerprint style)
+        /// <summary>How much an exchange is worth a place in the core; <paramref name="addresseePersonId"/> and
+        /// <paramref name="contextKind"/> boost the chat's own (null for the first layer, which has neither).</summary>
+        private static double Priority(ReplicaPair p, long coreAsOfMs, StyleFingerprint style, string? addresseePersonId, string? contextKind)
         {
             if (p.Rendered.Length > 4000) return 0;
             double typical = style.Typicality(p.ReplyLines);
             double boost = 1;
-            if (r.AddresseePersonId != null && p.PartnerPersonId == r.AddresseePersonId) boost *= 2.0;
-            if (p.ContextKind == r.ContextKind) boost *= 1.5;
+            if (addresseePersonId != null && p.PartnerPersonId == addresseePersonId) boost *= 2.0;
+            if (contextKind != null && p.ContextKind == contextKind) boost *= 1.5;
             if (p.IsInitiation) boost *= 0.6;
-            double ageDays = Math.Max(0, (r.CoreAsOfMs - p.ReplyAtMs) / 86_400_000.0);
+            double ageDays = Math.Max(0, (coreAsOfMs - p.ReplyAtMs) / 86_400_000.0);
             double recency = 0.35 + 0.65 * Math.Pow(0.5, ageDays / 365);
             // A small stable jitter keeps equally typical exchanges from always losing to the same neighbours.
             double jitter = 0.9 + 0.2 * TextFeatures.Unit("core|" + p.PairId);

@@ -26,6 +26,12 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
         public long LatencyMs { get; init; }
         public string? Problem { get; init; }
         public IReadOnlyList<string> Signals { get; init; } = Array.Empty<string>();
+        /// <summary>The prompt the candidates ended on: the one given, or the smaller one it was repacked to after an
+        /// overflow (its <see cref="ComposedPrompt.Shrink"/> says how much smaller). Null when nothing was generated.</summary>
+        public ComposedPrompt? Prompt { get; init; }
+        /// <summary>The provider-side session that prompt was asked on. Still open when the request named a
+        /// <see cref="GenerateRequest.SessionScope"/>: the caller ends it.</summary>
+        public string? SessionKey { get; init; }
     }
 
     public sealed record GenerateRequest
@@ -43,6 +49,13 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
         public long? JobId { get; init; }
         public Func<string, int, int, Task>? Progress { get; init; }
         public string Purpose { get; init; } = "replica.compose";
+        /// <summary>
+        /// Set by a caller that asks more over the same composed prompt after this call (the evaluator: the same reply under
+        /// another config, then its discriminator): calls on one prompt with one scope share a provider-side session, which
+        /// this call leaves open for the caller to end (<see cref="GenerationResult.SessionKey"/>). Null: the session is
+        /// this call's own and ends with it.
+        /// </summary>
+        public string? SessionScope { get; init; }
     }
 
     /// <summary>
@@ -57,10 +70,6 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
     {
         private sealed record JudgeAnswer(List<string>? Ranking);
 
-        private static readonly LlmOutputSchema JudgeSchema = ReplicaLlm.Schema("candidate_ranking", "Option letters from most to least likely to be the real person.", """
-            {"type":"object","required":["ranking"],"properties":{"ranking":{"type":"array","items":{"type":"string"},"description":"option letters, best first"}}}
-            """);
-
         private readonly ReplicaLlm llm;
         private readonly Func<IEmbeddingEncoder?> encoder;
         private readonly Func<AssistantVoiceModel?> assistantVoice;
@@ -73,102 +82,147 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
             this.assistantVoice = assistantVoice;
         }
 
+        /// <summary>
+        /// The provider-side session of one composed prompt. Every call over that prompt (each candidate, the judge, and for
+        /// the evaluator the same reply under another config and its discriminator) is sent on it, rewound to the system
+        /// prompt each time, so AIRouter's scheduler sees one conversation: never parked behind other work between two of
+        /// its calls, and each call measured against the one before it, which it shares all of but its last instruction.
+        /// A different prompt, a repacked one included, is a key of its own and a first call, which the scheduler does not
+        /// score: two replies of one cutoff share the first layer of their core (most of the prompt, but under nine tenths
+        /// of it), and on one key a change of reply would read as a warm prefix lost.
+        /// </summary>
+        public static string SessionKeyFor(bool interactive, string versionId, ComposedPrompt prompt, string scope) =>
+            ReplicaLlm.SessionKey(interactive, "compose", versionId + "|" + prompt.PromptKey + "|" + scope);
+
+        /// <summary>Compose, judge and discriminate calls answer in a line or a few: thinking off, said outright, so no call of one
+        /// prompt is sent with another effort (and another ceiling) than the others.</summary>
+        internal const string Effort = "off";
+
         public async Task<GenerationResult> GenerateAsync(GenerateRequest g, CancellationToken ct)
         {
             var started = System.Diagnostics.Stopwatch.StartNew();
-            var prompt = g.Prompt;
             var cls = g.Interactive ? AIRouterWorkClass.Interactive : AIRouterWorkClass.Background;
-            string sessionKey = ReplicaLlm.SessionKey(g.Interactive, "compose", g.Snapshot.VersionId + "|" + prompt.CoreKey);
+            string scope = g.SessionScope ?? Guid.NewGuid().ToString("N");
+            string Key(ComposedPrompt p) => SessionKeyFor(g.Interactive, g.Snapshot.VersionId, p, scope);
+            var opened = new HashSet<string>(StringComparer.Ordinal);
+            // Once a prompt had to shrink, every later candidate and the judge use the one that fit: sent again, the
+            // overflowing one overflows again, and each candidate paid for it before repacking (24 to 29 Nov 2026).
+            var current = g.Prompt;
             int promptTokens = 0, cached = 0, completion = 0, calls = 0;
             string? model = null, lastProblem = null;
             var results = new List<CandidateResult>();
             var rng = new Random(TextFeatures.Seed(g.Scope));
-
-            for (int i = 0; i < g.Candidates; i++)
+            bool handedOver = false;
+            try
             {
-                ct.ThrowIfCancellationRequested();
-                if (g.Progress != null) await g.Progress("generating", i + 1, g.Candidates).ConfigureAwait(false);
-                int? burst = g.Config.BurstSampling ? SampleBurst(prompt.Style, rng) : null;
-                string tail = "\n" + ReplicaComposer.BurstInstruction(prompt.Name, burst);
-                var current = prompt;
-                LlmRequest Build(ComposedPrompt p, int maxOutput) => new()
+                for (int i = 0; i < g.Candidates; i++)
                 {
-                    Purpose = g.Purpose,
-                    SessionKey = sessionKey,
-                    SystemPrompt = p.System,
-                    Turns = p.WithTail(tail),
-                    MaxOutputTokens = maxOutput,
-                    Sampling = new ModelSamplingParameters(Temperature: g.Config.Temperature, TopP: g.Config.TopP, Seed: TextFeatures.Seed(g.Scope + "|" + i)),
-                    WorkClass = cls,
-                };
-                var result = await llm.TextAsync(g.Purpose, ReplicaPrompts.Compose, Build(current, current.MaxOutputTokens), g.JobId, ct,
-                    shrink => Build(current = g.Recompose(shrink), current.MaxOutputTokens)).ConfigureAwait(false);
-                calls++;
-                if (result.ErrorKind == LlmErrorKind.Truncated)
-                {
-                    // finish_reason=length: once more with twice the room; a still-truncated answer is dropped, not shown (F301).
-                    result = await llm.TextAsync(g.Purpose, ReplicaPrompts.Compose, Build(current, Math.Min(4_000, current.MaxOutputTokens * 2)), g.JobId, ct).ConfigureAwait(false);
+                    ct.ThrowIfCancellationRequested();
+                    if (g.Progress != null) await g.Progress("generating", i + 1, g.Candidates).ConfigureAwait(false);
+                    int? burst = g.Config.BurstSampling ? SampleBurst(current.Style, rng) : null;
+                    string tail = "\n" + ReplicaComposer.BurstInstruction(current.Name, burst);
+                    LlmRequest Build(ComposedPrompt p, int maxOutput)
+                    {
+                        string key = Key(p);
+                        opened.Add(key);
+                        return new()
+                        {
+                            Purpose = g.Purpose,
+                            SessionKey = key,
+                            KeepSession = true,
+                            Rewind = true,
+                            SystemPrompt = p.System,
+                            Turns = p.WithTail(tail),
+                            MaxOutputTokens = maxOutput,
+                            ReasoningEffort = Effort,
+                            Sampling = new ModelSamplingParameters(Temperature: g.Config.Temperature, TopP: g.Config.TopP, Seed: TextFeatures.Seed(g.Scope + "|" + i)),
+                            WorkClass = cls,
+                        };
+                    }
+                    var result = await llm.TextAsync(g.Purpose, ReplicaPrompts.Compose, Build(current, current.MaxOutputTokens), g.JobId, ct,
+                        shrink => Build(current = g.Recompose(current.Shrink * shrink), current.MaxOutputTokens)).ConfigureAwait(false);
                     calls++;
+                    if (result.ErrorKind == LlmErrorKind.Truncated)
+                    {
+                        // finish_reason=length: once more with twice the room; a still-truncated answer is dropped, not shown (F301).
+                        result = await llm.TextAsync(g.Purpose, ReplicaPrompts.Compose, Build(current, Math.Min(4_000, current.MaxOutputTokens * 2)), g.JobId, ct).ConfigureAwait(false);
+                        calls++;
+                    }
+                    promptTokens += result.PromptTokens;
+                    cached += result.CachedTokens;
+                    completion += result.CompletionTokens;
+                    model ??= result.Model;
+                    if (!result.Success)
+                    {
+                        lastProblem = $"{result.ErrorKind}: {result.ErrorMessage}";
+                        results.Add(new CandidateResult("", Array.Empty<string>(), burst, null, lastProblem));
+                        continue;
+                    }
+                    var lines = Clean(result.Text ?? "", current.Name, current.Style);
+                    results.Add(new CandidateResult(string.Join("\n", lines), lines, burst, null, lines.Count == 0 ? "empty after cleaning" : null));
                 }
-                promptTokens += result.PromptTokens;
-                cached += result.CachedTokens;
-                completion += result.CompletionTokens;
-                model ??= result.Model;
-                if (!result.Success)
-                {
-                    lastProblem = $"{result.ErrorKind}: {result.ErrorMessage}";
-                    results.Add(new CandidateResult("", Array.Empty<string>(), burst, null, lastProblem));
-                    continue;
-                }
-                var lines = Clean(result.Text ?? "", prompt.Name, prompt.Style);
-                results.Add(new CandidateResult(string.Join("\n", lines), lines, burst, null, lines.Count == 0 ? "empty after cleaning" : null));
-            }
+                var prompt = current;
+                string sessionKey = Key(prompt);
 
-            var usable = results.Select((r, i) => (r, i)).Where(x => x.r.Lines.Count > 0).ToList();
-            if (usable.Count == 0)
-                return new GenerationResult { Ok = false, Candidates = results, Problem = lastProblem ?? "every candidate was empty", Model = model, PromptTokens = promptTokens, CachedTokens = cached, CompletionTokens = completion, Calls = calls, LatencyMs = started.ElapsedMilliseconds };
+                var usable = results.Select((r, i) => (r, i)).Where(x => x.r.Lines.Count > 0).ToList();
+                handedOver = usable.Count == 0;
+                if (usable.Count == 0)
+                    return new GenerationResult { Ok = false, Candidates = results, Problem = lastProblem ?? "every candidate was empty", Model = model, PromptTokens = promptTokens, CachedTokens = cached, CompletionTokens = completion, Calls = calls, LatencyMs = started.ElapsedMilliseconds, Prompt = prompt, SessionKey = sessionKey };
 
-            if (g.Progress != null) await g.Progress("judging", usable.Count, g.Candidates).ConfigureAwait(false);
-            var signals = new List<string>();
-            IReadOnlyList<double>? llmScores = null;
-            if (g.LlmJudge && usable.Count > 1)
-            {
-                var (scores, judgeResult) = await LlmRankAsync(prompt, usable.Select(x => x.r).ToList(), sessionKey, cls, g, ct).ConfigureAwait(false);
-                calls++;
-                if (judgeResult != null)
+                if (g.Progress != null) await g.Progress("judging", usable.Count, g.Candidates).ConfigureAwait(false);
+                var signals = new List<string>();
+                IReadOnlyList<double>? llmScores = null;
+                if (g.LlmJudge && usable.Count > 1)
                 {
-                    promptTokens += judgeResult.PromptTokens;
-                    cached += judgeResult.CachedTokens;
-                    completion += judgeResult.CompletionTokens;
+                    opened.Add(sessionKey);
+                    var (scores, judgeResult) = await LlmRankAsync(prompt, usable.Select(x => x.r).ToList(), sessionKey, cls, g, ct).ConfigureAwait(false);
+                    calls++;
+                    if (judgeResult != null)
+                    {
+                        promptTokens += judgeResult.PromptTokens;
+                        cached += judgeResult.CachedTokens;
+                        completion += judgeResult.CompletionTokens;
+                    }
+                    llmScores = scores;
+                    if (scores != null) signals.Add("llm-judge");
                 }
-                llmScores = scores;
-                if (scores != null) signals.Add("llm-judge");
+                var vectors = await EmbedAsync(usable.Select(x => x.r.Text).ToList(), ct).ConfigureAwait(false);
+                if (vectors != null) signals.Add("embeddings");
+                var av = assistantVoice();
+                (double Mean, double Std)? baseline = av == null ? null : Baseline(av, g.Snapshot);
+                if (av != null) signals.Add("assistant-voice");
+                var scored = Judge.Score(usable.Select(x => x.r.Lines).ToList(), prompt.Style, vectors, prompt.Retrieved, g.Snapshot.ReplyVectors, av, baseline, llmScores);
+                for (int k = 0; k < usable.Count; k++) results[usable[k].i] = results[usable[k].i] with { Score = scored[k] };
+                int best = usable.Select((x, k) => (x.i, scored[k].Total)).OrderByDescending(x => x.Total).ThenBy(x => x.i).First().i;
+                var (final, transforms) = Transforms(results[best].Lines, prompt.Style);
+                handedOver = true;
+                return new GenerationResult
+                {
+                    Ok = true,
+                    Lines = final,
+                    Candidates = results,
+                    Chosen = best,
+                    Transforms = transforms,
+                    Model = model,
+                    PromptTokens = promptTokens,
+                    CachedTokens = cached,
+                    CompletionTokens = completion,
+                    Calls = calls,
+                    LatencyMs = started.ElapsedMilliseconds,
+                    Problem = results.Any(r => r.Error != null) ? lastProblem : null,
+                    Signals = signals,
+                    Prompt = prompt,
+                    SessionKey = sessionKey,
+                };
             }
-            var vectors = await EmbedAsync(usable.Select(x => x.r.Text).ToList(), ct).ConfigureAwait(false);
-            if (vectors != null) signals.Add("embeddings");
-            var av = assistantVoice();
-            (double Mean, double Std)? baseline = av == null ? null : Baseline(av, g.Snapshot);
-            if (av != null) signals.Add("assistant-voice");
-            var scored = Judge.Score(usable.Select(x => x.r.Lines).ToList(), prompt.Style, vectors, prompt.Retrieved, g.Snapshot.ReplyVectors, av, baseline, llmScores);
-            for (int k = 0; k < usable.Count; k++) results[usable[k].i] = results[usable[k].i] with { Score = scored[k] };
-            int best = usable.Select((x, k) => (x.i, scored[k].Total)).OrderByDescending(x => x.Total).ThenBy(x => x.i).First().i;
-            var (final, transforms) = Transforms(results[best].Lines, prompt.Style);
-            return new GenerationResult
+            finally
             {
-                Ok = true,
-                Lines = final,
-                Candidates = results,
-                Chosen = best,
-                Transforms = transforms,
-                Model = model,
-                PromptTokens = promptTokens,
-                CachedTokens = cached,
-                CompletionTokens = completion,
-                Calls = calls,
-                LatencyMs = started.ElapsedMilliseconds,
-                Problem = results.Any(r => r.Error != null) ? lastProblem : null,
-                Signals = signals,
-            };
+                // The sessions of prompts a repack left behind end here, and the last one too unless the caller asks on over it
+                // (and is told which it is: a call that throws tells it nothing).
+                string last = Key(current);
+                foreach (var key in opened)
+                    if (g.SessionScope == null || !handedOver || key != last) llm.EndSession(key);
+            }
         }
 
         /// <summary>Samples how many messages to write from the person's burst-size distribution.</summary>
@@ -248,23 +302,29 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
             // Deterministic shuffle against position bias.
             var order = Enumerable.Range(0, candidates.Count).OrderBy(i => TextFeatures.Unit(g.Scope + "|judge|" + i)).ToList();
             var letters = order.Select((_, k) => ((char)('A' + k)).ToString()).ToList();
+            // Asked over the prompt the candidates were composed on, byte for byte up to this task, and with no tool: a
+            // schema would go out as a forced tool, which the provider reads ahead of the whole conversation (see
+            // ReplicaLlm.TextJsonAsync). The answer is a line of JSON in plain text.
             var sb = new StringBuilder("\n\n[Judge task, not a chat message: here are ").Append(candidates.Count).Append(" possible next turns. Using ")
                 .Append(prompt.Name).Append("'s real messages above as the reference, rank them from most to least likely to have been written by ")
                 .Append(prompt.Name).Append(" at this moment: content, length, tone, habits, language, and whether ").Append(prompt.Name).Append(" would know this.]\n");
             for (int k = 0; k < order.Count; k++)
                 sb.Append("Option ").Append(letters[k]).Append(":\n").Append(string.Join("\n", candidates[order[k]].Lines)).Append('\n');
+            sb.Append("[Answer with this JSON object only, on one line, every option letter once, most likely first: {\"ranking\":[\"…\"]}]\n");
             var request = new LlmRequest
             {
                 Purpose = "replica.judge",
                 SessionKey = sessionKey,
+                KeepSession = true,
+                Rewind = true,
                 SystemPrompt = prompt.System,
                 Turns = prompt.WithTail(sb.ToString()),
                 MaxOutputTokens = 200,
+                ReasoningEffort = Effort,
                 Sampling = new ModelSamplingParameters(Temperature: 0),
                 WorkClass = cls,
-                OutputSchema = JudgeSchema,
             };
-            var outcome = await llm.StructuredAsync<JudgeAnswer>("replica.judge", ReplicaPrompts.Judge, request,
+            var outcome = await llm.TextJsonAsync<JudgeAnswer>("replica.judge", ReplicaPrompts.Judge, request,
                 a => a.Ranking is { Count: > 0 } r && r.Any(x => letters.Contains(x.Trim().ToUpperInvariant())) ? null : "the ranking names none of the options", g.JobId, ct).ConfigureAwait(false);
             if (!outcome.Ok) return (null, outcome.Result);
             var ranking = outcome.Value!.Ranking!.Select(x => x.Trim().ToUpperInvariant()).Where(letters.Contains).Distinct().ToList();

@@ -130,9 +130,13 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
     /// <summary>Prompt versions of every replica LLM purpose (recorded on every call and every derived row).</summary>
     public static class ReplicaPrompts
     {
-        public const string Compose = "replica.compose/v1";
-        public const string Judge = "replica.judge/v1";
-        public const string Discriminate = "replica.discriminate/v1";
+        // v2 (1 Dec 2026): the core in two layers (one shared by every addressee and context of a cutoff, then this chat's),
+        // and the judge and discriminator asked over the compose prompt with a JSON line in plain text instead of a forced
+        // tool. The evaluator reuses a stored item only when it was made with the current Compose version, so a change to
+        // the judge's or discriminator's prompt bumps Compose too.
+        public const string Compose = "replica.compose/v2";
+        public const string Judge = "replica.judge/v2";
+        public const string Discriminate = "replica.discriminate/v2";
         public const string Persona = "replica.persona/v1";
         public const string Reflex = "replica.reflex/v1";
         public const string AssistantTeacher = "replica.assistant-teacher/v1";

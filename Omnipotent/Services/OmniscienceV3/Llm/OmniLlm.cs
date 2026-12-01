@@ -57,6 +57,9 @@ namespace Omnipotent.Services.OmniscienceV3.Llm
 
         public Task<ModelContextInfo> ContextAsync(string? model, CancellationToken ct) => client.GetContextAsync(model, ct);
 
+        /// <summary>Ends a provider-side session a caller kept (<see cref="LlmRequest.KeepSession"/>) without a <see cref="CacheShapedSession"/>.</summary>
+        public void EndSession(string sessionKey) => client.EndSession(sessionKey);
+
         /// <summary>An answer this short is a label or a line: the call is sent with thinking off unless it asks otherwise.</summary>
         public const int ShortAnswerTokens = 2_000;
 
