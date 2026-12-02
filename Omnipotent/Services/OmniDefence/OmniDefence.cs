@@ -24,8 +24,10 @@ namespace Omnipotent.Services.OmniDefence
     public partial class OmniDefence : OmniService
     {
         private OmniDefenceStore store = null!;
-        // Null until the store has opened. The service counts as active from the moment it starts,
-        // so request-path hooks must treat a null tracker as "not ready yet", never dereference it.
+        // Null until the gate file has been read, the first step of a start. The service counts as
+        // active from the moment it starts, so request-path hooks must treat a null tracker as "not
+        // ready yet", never dereference it. Until its records load (tracker.Loaded) it knows only
+        // what the gate file held, and scoring is held.
         private volatile IpThreatTracker tracker = null!;
         private OmniDefenceOverviewSnapshot? overviewSnapshot;
         private OmniDefenceReadSnapshotCache? readSnapshots;
@@ -102,6 +104,27 @@ namespace Omnipotent.Services.OmniDefence
             {
                 Directory.CreateDirectory(OmniPaths.GetPath(OmniPaths.GlobalPaths.OmniDefenceDirectory));
                 store = new OmniDefenceStore(OmniPaths.GetPath(OmniPaths.GlobalPaths.OmniDefenceDatabaseFile));
+
+                // The gate first, from its own small file: it needs no database, so blocked IPs and
+                // honeypot routes are judged from the first request of the start. Until the records
+                // below have loaded, requests are recorded but their scoring is held.
+                var records = new IpThreatTracker(store) { AutoEscalated = OnAutoEscalated };
+                await startup.Step("gate", () =>
+                {
+                    LoadGateSnapshot(records);
+                    return Task.CompletedTask;
+                });
+                lock (heldLock)
+                {
+                    // A restarted service starts over: hold again until this start's records load.
+                    // Swapped under the same lock that opens scoring, so an earlier start still
+                    // finishing can never open it on these records while they are empty.
+                    scoringOpen = false;
+                    heldScoring = new();
+                    heldOverCap = 0;
+                    tracker = records;
+                }
+
                 // Three steps of its own: opening the database, checking the schema, scrubbing
                 // settings audits.
                 await store.InitializeAsync(startup.Step);
@@ -110,15 +133,26 @@ namespace Omnipotent.Services.OmniDefence
                 // tail of the log. Commit what is queued on the way out.
                 ServiceQuitRequest += () => { try { store.ShutdownAsync().GetAwaiter().GetResult(); } catch { } };
 
-                tracker = new IpThreatTracker(store) { AutoEscalated = OnAutoEscalated };
                 await startup.Step("settings", LoadSettingsAsync);
                 OmniDefenceStore.ReadCost? ipCost = null;
                 await startup.Step("IP records", async () => ipCost = await tracker.LoadAsync());
                 if (ipCost != null) startup.Detail("IP records", ipCost.ToString());
+                // Straight after the records, so no later step that fails can leave scoring off. A
+                // held request whose IP falls in a blocked region is caught by the gate's region
+                // check on its next request, once the regions below have loaded.
+                await startup.Step("held requests", () => OpenScoringAsync(records));
 
                 await startup.Step("honeypot routes", async () =>
                 {
-                    foreach (var hp in await store.ListHoneypotRoutesAsync())
+                    var stored = await store.ListHoneypotRoutesAsync();
+                    // The database decides: a route the gate file still listed was removed after the
+                    // file was last written.
+                    var kept = new HashSet<string>(stored.Select(hp => hp.Route), StringComparer.OrdinalIgnoreCase);
+                    foreach (var route in honeypotRoutes.Keys)
+                    {
+                        if (!kept.Contains(route)) honeypotRoutes.TryRemove(route, out _);
+                    }
+                    foreach (var hp in stored)
                     {
                         honeypotRoutes[hp.Route] = hp.ResponseKind;
                     }
@@ -133,6 +167,11 @@ namespace Omnipotent.Services.OmniDefence
                     }
                     RefreshBlockedRegionSnapshot();
                 });
+
+                // Records and honeypot routes are in from the database: write the gate file the next
+                // start will read.
+                SaveGateSnapshotSafely();
+                ServiceQuitRequest += SaveGateSnapshotSafely;
 
                 await ServiceLog($"OmniDefence active. Loaded {tracker.All().Count()} IP records ({ipCost}), {honeypotRoutes.Count} honeypot routes, {blockedRegions.Count} blocked regions.");
 
@@ -236,7 +275,157 @@ namespace Omnipotent.Services.OmniDefence
                 catch (OperationCanceledException) { return; }
                 try { await tracker.PersistAllDirtyAsync(); }
                 catch (Exception ex) { await ServiceLogError(ex, "OmniDefence periodic flush failed."); }
+                SaveGateSnapshotSafely();
             }
+        }
+
+        // ------------------------------------------------------------------
+        //  Start-up: the gate before the records, scoring after them
+        // ------------------------------------------------------------------
+
+        // Requests that arrive before the IP records have loaded are recorded at once but scored
+        // only once the records are in. Scored on arrival, each one made a blank record for its IP;
+        // its first write (the geo lookup's) overwrote the stored row's status, score and counts, so
+        // an IP blocked before the restart could come back as Normal.
+        private readonly object heldLock = new();
+        private List<(RequestRow Row, RequestOutcome Outcome)> heldScoring = new();
+        private volatile bool scoringOpen;
+        private long heldOverCap;
+
+        /// <summary>Requests held for scoring at most; beyond it they are recorded but never scored.</summary>
+        internal const int MaxHeldRequests = 20_000;
+
+        // The gate file's text as last read or written, so an unchanged gate is never rewritten.
+        private readonly object gateSnapshotLock = new();
+        private string? lastGateSnapshot;
+        internal string? gateSnapshotPathForTests;
+
+        private string GateSnapshotPath => gateSnapshotPathForTests ?? Path.Combine(
+            OmniPaths.GetPath(OmniPaths.GlobalPaths.OmniDefenceDirectory), OmniDefenceGateSnapshot.FileName);
+
+        /// <summary>Tests: a service over this store and tracker, where start-up stands before the records load.</summary>
+        internal void UseStoreForTests(OmniDefenceStore testStore, IpThreatTracker testTracker)
+        {
+            store = testStore;
+            tracker = testTracker;
+        }
+
+        private void LoadGateSnapshot(IpThreatTracker records)
+        {
+            string path = GateSnapshotPath;
+            var contents = OmniDefenceGateSnapshot.TryRead(path, out string? text, out string? problem);
+            if (contents == null)
+            {
+                startup.Detail("gate", problem ?? "no gate snapshot");
+                return;
+            }
+            var (ips, routes) = ApplyGateSnapshot(records, contents);
+            lock (gateSnapshotLock) lastGateSnapshot = text;
+            double ageMinutes = (DateTime.UtcNow - File.GetLastWriteTimeUtc(path)).TotalMinutes;
+            startup.Detail("gate", $"{ips} IPs and {routes} honeypot routes from a file written {ageMinutes:0} min before");
+        }
+
+        /// <summary>Hands the gate file's IPs to the tracker and its honeypot routes to the gate.</summary>
+        internal (int Ips, int Routes) ApplyGateSnapshot(IpThreatTracker records, OmniDefenceGateSnapshot.Contents contents)
+        {
+            int ips = records.PreloadGate(contents.Ips);
+            foreach (var kv in contents.Honeypots) honeypotRoutes[kv.Key] = kv.Value;
+            return (ips, contents.Honeypots.Count);
+        }
+
+        /// <summary>
+        /// Writes the gate file when the gate has changed since it was last written. Never before the
+        /// records have loaded: a file written from part of them would hide blocks from the next start.
+        /// </summary>
+        internal bool SaveGateSnapshotIfChanged()
+        {
+            // Built inside the lock: two saves at once (the 30 s flush and shutdown) must not let
+            // the older state be the one left on disk.
+            lock (gateSnapshotLock)
+            {
+                var records = tracker;
+                if (records is null || !records.Loaded) return false;
+                string json = OmniDefenceGateSnapshot.Build(records.All(), honeypotRoutes);
+                if (json == lastGateSnapshot) return false;
+                OmniDefenceGateSnapshot.Write(GateSnapshotPath, json);
+                lastGateSnapshot = json;
+                return true;
+            }
+        }
+
+        private void SaveGateSnapshotSafely()
+        {
+            try { SaveGateSnapshotIfChanged(); }
+            catch (Exception ex) { _ = ServiceLogError(ex, "OmniDefence could not write its gate snapshot; the next start judges callers only once its records load."); }
+        }
+
+        /// <summary>True when the request was held for scoring because the records have not loaded yet.</summary>
+        private bool HoldUntilLoaded(RequestRow row, RequestOutcome outcome)
+        {
+            if (scoringOpen) return false;
+            lock (heldLock)
+            {
+                if (scoringOpen) return false;
+                if (heldScoring.Count >= MaxHeldRequests) heldOverCap++;
+                else heldScoring.Add((ScoringCopy(row), outcome));
+                return true;
+            }
+        }
+
+        /// <summary>What scoring and alerting read from a row: no body or headers held in memory.</summary>
+        private static RequestRow ScoringCopy(RequestRow row) => new()
+        {
+            UtcTimestamp = row.UtcTimestamp,
+            Ip = row.Ip,
+            Method = row.Method,
+            Route = row.Route,
+            Query = row.Query,
+            StatusCode = row.StatusCode,
+            MatchedRoute = row.MatchedRoute,
+            ProfileId = row.ProfileId,
+            ProfileName = row.ProfileName,
+            ProfileRank = row.ProfileRank,
+            UserAgent = row.UserAgent,
+            DenyReason = row.DenyReason,
+        };
+
+        /// <summary>
+        /// Scores the requests held while <paramref name="records"/> loaded, in arrival order; from
+        /// here on each is scored as it arrives. Does nothing unless they are the service's current,
+        /// loaded records: a start overtaken by a restart must not open scoring on the new start's
+        /// records while they are still empty.
+        /// </summary>
+        internal Task OpenScoringAsync(IpThreatTracker records)
+        {
+            List<(RequestRow Row, RequestOutcome Outcome)> held;
+            long overCap;
+            lock (heldLock)
+            {
+                if (!ReferenceEquals(tracker, records) || !records.Loaded) return Task.CompletedTask;
+                held = heldScoring;
+                heldScoring = new();
+                scoringOpen = true;
+                overCap = heldOverCap;
+            }
+            int failed = 0;
+            foreach (var (row, outcome) in held)
+            {
+                try { Score(records, row, outcome); }
+                catch { failed++; }
+            }
+            startup.Detail("held requests", $"{held.Count} scored" +
+                (overCap > 0 ? $", {overCap} over the cap of {MaxHeldRequests} recorded but not scored" : "") +
+                (failed > 0 ? $", {failed} failed" : ""));
+            return Task.CompletedTask;
+        }
+
+        private void Score(IpThreatTracker records, RequestRow row, RequestOutcome outcome)
+        {
+            records.LinkProfile(records.GetOrCreate(row.Ip!), row.ProfileId, row.ProfileName, row.ProfileRank, row.UtcTimestamp);
+            outcome = ScoringOutcome(row, outcome);
+            var rec = records.RecordOutcome(row.Ip!, outcome);
+            _ = EnrichIpRecordAsync(rec);
+            if (string.IsNullOrWhiteSpace(rec.AssociatedProfileId)) _ = MaybeAlertAsync(rec, row, outcome);
         }
 
         // ------------------------------------------------------------------
@@ -244,9 +433,10 @@ namespace Omnipotent.Services.OmniDefence
         // ------------------------------------------------------------------
 
         /// <summary>
-        /// Gate decision for one request. Until the IP records have loaded there is nothing to judge
-        /// with, so requests pass: a null tracker used to throw here, and KliveAPI answered every
-        /// request on the server with a 500 for as long as the store took to open.
+        /// Gate decision for one request. Until the IP records have loaded it judges by the gate file
+        /// read at the start; before even that (well under a second) there is nothing to judge with,
+        /// so requests pass: a null tracker used to throw here, and KliveAPI answered every request on
+        /// the server with a 500 for as long as the store took to open.
         /// </summary>
         public IpThreatTracker.GateDecision EvaluateRequestGate(string ip, string route)
         {
@@ -289,16 +479,12 @@ namespace Omnipotent.Services.OmniDefence
         {
             try
             {
-                // Requests that land while the store is still opening are not scored (there is no
-                // tracker yet); they used to throw here and log one error per request.
+                // With no tracker there is nothing to score against (they used to throw here and log
+                // one error per request); with one whose records are still loading, scoring is held.
                 var records = tracker;
-                if (!string.IsNullOrEmpty(row.Ip) && records is not null)
+                if (!string.IsNullOrEmpty(row.Ip) && records is not null && !HoldUntilLoaded(row, outcome))
                 {
-                    records.LinkProfile(records.GetOrCreate(row.Ip!), row.ProfileId, row.ProfileName, row.ProfileRank, row.UtcTimestamp);
-                    outcome = ScoringOutcome(row, outcome);
-                    var rec = records.RecordOutcome(row.Ip!, outcome);
-                    _ = EnrichIpRecordAsync(rec);
-                    if (string.IsNullOrWhiteSpace(rec.AssociatedProfileId)) _ = MaybeAlertAsync(rec, row, outcome);
+                    Score(records, row, outcome);
                 }
                 // Queued, not inserted: this runs in the finally of every API request, so
                 // a per-row transaction here sets the write lock's arrival rate to the

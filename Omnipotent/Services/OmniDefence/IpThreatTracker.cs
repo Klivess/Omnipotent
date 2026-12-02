@@ -33,6 +33,18 @@ namespace Omnipotent.Services.OmniDefence
         // record on every startup/flush (which used to hold the DB lock for many minutes).
         private readonly ConcurrentDictionary<string, byte> dirty = new(StringComparer.OrdinalIgnoreCase);
 
+        // What the gate knows before the records load: read from a small file before the database
+        // opens (OmniDefenceGateSnapshot). Dropped once LoadAsync has filled the cache, after which
+        // the records alone decide. Never put into the cache: those IPs have no record to show yet.
+        private volatile IReadOnlyDictionary<string, OmniDefenceGateSnapshot.Entry>? preloadedGate;
+        private volatile bool loaded;
+
+        /// <summary>The profile rank that makes an IP Klives's: the gate never acts on it.</summary>
+        public const int KlivesRank = 5;
+
+        /// <summary>Whether every stored IP record has loaded. Until then only the preloaded gate is known.</summary>
+        public bool Loaded => loaded;
+
         // Tunables (overridable from OmniDefence service via Set* methods).
         public int AutoWatchScore { get; set; } = 50;
         public int AutoBlockScore { get; set; } = 200;
@@ -68,8 +80,32 @@ namespace Omnipotent.Services.OmniDefence
             {
                 cache[r.Ip] = r;
             }
+            // The database is the truth: an IP the file still had as blocked, but which was unblocked
+            // after the file was last written, is judged by its record from here on.
+            loaded = true;
+            preloadedGate = null;
             return cost;
         }
+
+        /// <summary>
+        /// Gives the gate what it needs before the records load: the statuses it acts on and the IPs
+        /// linked to Klives. Ignored once the records have loaded. Returns how many IPs it holds.
+        /// </summary>
+        internal int PreloadGate(IEnumerable<OmniDefenceGateSnapshot.Entry> entries)
+        {
+            if (loaded) return 0;
+            var map = new Dictionary<string, OmniDefenceGateSnapshot.Entry>(StringComparer.OrdinalIgnoreCase);
+            foreach (var entry in entries)
+            {
+                if (entry != null && !string.IsNullOrWhiteSpace(entry.Ip)) map[entry.Ip] = entry;
+            }
+            if (!loaded) preloadedGate = map;
+            return map.Count;
+        }
+
+        /// <summary>The preloaded gate entry for an IP, while the records are still loading.</summary>
+        private OmniDefenceGateSnapshot.Entry? Preloaded(string ip) =>
+            !loaded && preloadedGate is { } early && early.TryGetValue(ip, out var entry) ? entry : null;
 
         /// <summary>Audit-row ids covered by one read of a profile-link pass, so no read holds a read slot for long.</summary>
         internal const int ProfileLinkSpan = 5_000;
@@ -142,8 +178,8 @@ namespace Omnipotent.Services.OmniDefence
         /// </summary>
         public GateDecision Evaluate(string ip)
         {
-            if (!cache.TryGetValue(ip, out var rec)) return GateDecision.Allow;
-            return rec.Status switch
+            string? status = cache.TryGetValue(ip, out var rec) ? rec.Status : Preloaded(ip)?.Status;
+            return status switch
             {
                 nameof(IpStatus.Blocked) => GateDecision.Block,
                 nameof(IpStatus.Tarpit) => GateDecision.Tarpit,
@@ -391,7 +427,8 @@ namespace Omnipotent.Services.OmniDefence
         {
             if (string.IsNullOrWhiteSpace(ip)) return false;
             var rec = Get(ip);
-            return rec?.AssociatedProfileRank >= 5;
+            if (rec != null) return rec.AssociatedProfileRank >= KlivesRank;
+            return Preloaded(ip)?.Rank >= KlivesRank;
         }
     }
 

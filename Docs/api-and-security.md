@@ -360,6 +360,16 @@ session (`WebsiteNoProfile`) are +3. An IP the fingerprint classifier calls `Own
 alerts skip the website's logged-out traffic and IPs classed as people. The OmniDefence page's
 "Needs review" rail lists where the classifier and the gate still disagree.
 
+The gate works from the first step of a start, well under a second in. What it acts on (blocked, tarpitted and honeypotted
+IPs, IPs linked to Klives, honeypot routes) is kept in `SavedData/OmniDefence/gate.snapshot.json`,
+rewritten when it changes (checked every 30 s and on shutdown) and read before the database opens.
+Once the IP records have loaded, the database decides and the file's copy is dropped. Requests that
+arrive before then are recorded at once but scored only after the load (at most 20,000), so none is
+scored on a blank record that would overwrite the stored one. A server that has never written the file
+(its first start with this code) judges callers only once the records load, as before.
+`startup.details.gate` and `startup.details["held requests"]` in `/omnidefence/overview/status` say
+what each start read and held.
+
 The overview (`/omnidefence/overview`) is never computed on a request. A background worker rebuilds it
 and the route serves the last copy, marked `stale` with `ageSeconds` once it is over two minutes old.
 Each build step is named and timed (`health.buildSteps`), and a build that runs past two minutes logs
