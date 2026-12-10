@@ -305,6 +305,40 @@ namespace Omnipotent.Tests.OmniTumblr
         }
 
         [Fact]
+        public async Task CallsMadeTogether_GoOutOneSpacingApart()
+        {
+            var starts = new List<DateTime>();
+            var stub = new StubHandler
+            {
+                Respond = _ =>
+                {
+                    lock (starts) starts.Add(DateTime.UtcNow);
+                    return Task.FromResult(Json(HttpStatusCode.OK, "{\"meta\":{\"status\":200},\"response\":{\"user\":{}}}"));
+                },
+            };
+            var client = new TumblrApiClient(new HttpClient(stub)) { CallSpacing = TimeSpan.FromMilliseconds(150) };
+
+            // Three loops asking at once (the backlog after an edge block) must not burst.
+            await Task.WhenAll(Enumerable.Range(0, 3).Select(_ => client.GetUserLimitsAsync(OAuth1, CancellationToken.None)));
+
+            starts.Sort();
+            Assert.Equal(3, starts.Count);
+            for (int i = 1; i < starts.Count; i++)
+                Assert.True(starts[i] - starts[i - 1] >= TimeSpan.FromMilliseconds(140), $"gap {i} was {(starts[i] - starts[i - 1]).TotalMilliseconds:0} ms");
+        }
+
+        [Fact]
+        public async Task WithoutASpacing_CallsAreNotHeldBack()
+        {
+            var stub = new StubHandler();
+            var client = new TumblrApiClient(new HttpClient(stub));
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            for (int i = 0; i < 5; i++) await client.GetUserLimitsAsync(OAuth1, CancellationToken.None);
+            Assert.True(watch.Elapsed < TimeSpan.FromSeconds(2));
+            Assert.Equal(TimeSpan.Zero, client.CallSpacing);
+        }
+
+        [Fact]
         public async Task AnEdgeRefusalDuringTheOAuthHandshake_IsNotBlamedOnTheAppKeys()
         {
             var gate = new TumblrEdgeGate();
@@ -543,7 +577,7 @@ namespace Omnipotent.Tests.OmniTumblr
 
             gate.RecordRefused("user/info");
             Assert.False(gate.TryEnter(out var retryAt));
-            Assert.Equal(Start.AddMinutes(5), retryAt);
+            Assert.Equal(Start + TumblrEdgeGate.ProbeBackoff[0], retryAt);
 
             var waits = new List<double>();
             for (int i = 0; i < 5; i++)
@@ -555,7 +589,7 @@ namespace Omnipotent.Tests.OmniTumblr
                 Assert.False(gate.TryEnter(out _));  // everyone else waits for its outcome
                 gate.RecordRefused("user/info");
             }
-            Assert.Equal(new double[] { 5, 10, 20, 30, 30 }, waits);
+            Assert.Equal(new double[] { 20, 20, 30, 45, 60 }, waits);
             Assert.Equal(6, gate.Snapshot().FailedChecks);
         }
 
@@ -567,7 +601,7 @@ namespace Omnipotent.Tests.OmniTumblr
             gate.RecordRefused("blog/posts");
             clock.Advance(TimeSpan.FromSeconds(20));
             gate.RecordRefused("user/limits"); // started before the block was noticed
-            Assert.Equal(Start.AddMinutes(5), gate.RetryAtUtc);
+            Assert.Equal(Start + TumblrEdgeGate.ProbeBackoff[0], gate.RetryAtUtc);
             Assert.Equal(1, gate.Snapshot().FailedChecks);
         }
 
@@ -605,7 +639,7 @@ namespace Omnipotent.Tests.OmniTumblr
             Assert.Equal(new[] { true, false }, changes.Select(c => c.Blocked));
             Assert.Equal(42, changes[1].LastBlockMinutes);
             Assert.Equal(Start, changes[0].BlockedSinceUtc);
-            Assert.Equal(Start.AddMinutes(5), changes[0].NextCheckUtc);
+            Assert.Equal(Start + TumblrEdgeGate.ProbeBackoff[0], changes[0].NextCheckUtc);
         }
     }
 }

@@ -23,9 +23,14 @@ namespace Omnipotent.Services.OmniTumblr.Api
     /// </summary>
     public sealed class TumblrEdgeGate
     {
+        /// <summary>
+        /// Wait before each probe. Of 215 blocks (29 Nov – 10 Dec 2026) not one lifted at the old 5- and 15-minute
+        /// probes; nearly all lifted at the third, 35–38 minutes in. Early probes only add refused calls to the
+        /// server's record at the edge, so the first one now waits 20 minutes.
+        /// </summary>
         internal static readonly TimeSpan[] ProbeBackoff =
         {
-            TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(20), TimeSpan.FromMinutes(30),
+            TimeSpan.FromMinutes(20), TimeSpan.FromMinutes(20), TimeSpan.FromMinutes(30), TimeSpan.FromMinutes(45), TimeSpan.FromMinutes(60),
         };
         /// <summary>How long the other callers wait on a probe that never reports (it failed before a response).</summary>
         internal static readonly TimeSpan ProbeLease = TimeSpan.FromMinutes(2);

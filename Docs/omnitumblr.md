@@ -156,11 +156,11 @@ Tumblr's edge proxy sometimes rejects every request from the server's IP for hou
 The edge gate (`TumblrEdgeGate`) now handles it:
 
 - The client reports every response to the gate. An HTML 403 closes the gate, and any JSON answer, even an error, opens it again.
-- While the gate is closed, posts wait without using an attempt, and sync jobs are postponed. Every 5, 10, 20, then 30 minutes, one call goes out to test whether Tumblr is answering again. **Publish now** and **Retry** try at once.
-- When the gate opens, the waiting autopilot posts go out one at a time, spaced across blogs (see Scheduling), and sync catches up, spread over three minutes. An autopilot post still follows the missed-slot policy, so after the grace period it is skipped rather than posted many hours late.
+- While the gate is closed, posts wait without using an attempt, and sync jobs are postponed. After 20, 20, 30, 45, then every 60 minutes, one call goes out to test whether Tumblr is answering again. **Publish now** and **Retry** try at once.
+- When the gate opens, the waiting autopilot posts go out one at a time, spaced across blogs (see Scheduling), and sync catches up. Every Tumblr call, from any loop, now goes out at least `OmniTumblr_CallSpacingSeconds` (15) after the one before, so the catch-up takes minutes instead of arriving in one burst. An autopilot post still follows the missed-slot policy, so after the grace period it is skipped rather than posted many hours late.
 - The overview shows "Tumblr is refusing this server's requests". The event log records when the block starts and when it lifts. If it lasts over 2 hours, a Discord alert is sent.
 
-If the blocks keep coming back, the cause is the server's IP or network, not OmniTumblr. Send Tumblr traffic another way with `OmniTumblr_Proxy`.
+**What the live log showed (29 Nov – 10 Dec 2026, 215 blocks).** The blocks were not random. About 20 a day, at every hour including 3–5 am, with the same rhythm each time: Tumblr answered again, the ~40 calls that had waited went out within three minutes, and the next call was refused. When that next call was a tag lookup, it was refused 3–10 minutes after the reopening. When nothing called until the 30-minute activity sync, that call was refused instead. No block ever lifted at the 5- or 15-minute probe; nearly all lifted at the third, 35–38 minutes in. Over those days Tumblr answered the server 29% of the time. So the edge was refusing the server after each burst of its own calls, not blocking an IP at random. On 10 Dec 2026 three changes went in: calls are spaced out, the first probe waits 20 minutes, and the limits and activity syncs run less often (6 h and 1 h). If blocks continue at the same rate after that, the IP itself is the problem: send Tumblr traffic another way with `OmniTumblr_Proxy`.
 
 ### Analytics
 
@@ -195,6 +195,8 @@ The second has a v2 name on purpose: OmniSettings writes a default on first read
 `OmniTumblr_TagResearchEnabled` (default true) turns tag research off everywhere when false: suggested tags go on posts unchecked, and the daily tag and listing checks stop. It takes effect within a minute.
 
 `OmniTumblr_ReblogsEnabled` (default true) stops every blog's curated reblogs when false: nothing new is picked. Reblogs are still off for each blog until switched on in its strategy.
+
+`OmniTumblr_CallSpacingSeconds` (default 15, 0–300; 0 turns pacing off) is the least time between the starts of two Tumblr calls. It takes effect within a minute.
 
 `OmniTumblr_Proxy` (default empty, which means direct) sends every Tumblr call through a proxy: `http://host:port`, `https://…` or `socks5://host:port`, optionally with `user:pass@`. It takes effect within a minute. A value that cannot be parsed is ignored and logged once.
 

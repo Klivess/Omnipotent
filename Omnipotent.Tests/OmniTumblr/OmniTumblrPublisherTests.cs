@@ -294,7 +294,7 @@ namespace Omnipotent.Tests.OmniTumblr
                 await h.Publisher.PublishDueAsync(CancellationToken.None);
                 Assert.Equal(2 + i, h.Api.CreateCalls);
             }
-            Assert.Equal(new double[] { 5, 10, 20, 30, 30, 30, 30 }, waits);
+            Assert.Equal(new double[] { 20, 20, 30, 45, 60, 60, 60 }, waits);
             foreach (string id in new[] { first, second })
             {
                 var post = h.Post(id);

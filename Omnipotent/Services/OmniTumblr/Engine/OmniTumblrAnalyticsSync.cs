@@ -70,12 +70,14 @@ namespace Omnipotent.Services.OmniTumblr.Engine
     internal sealed class OmniTumblrAnalyticsSync
     {
         private static readonly TimeSpan UserInfoEvery = TimeSpan.FromHours(3);
-        private static readonly TimeSpan LimitsEvery = TimeSpan.FromHours(1);
+        // The publisher counts its own posts off these between reads, so a few reads a day keep it right
+        // (hourly was 84 of 443 calls on 10 Dec 2026).
+        private static readonly TimeSpan LimitsEvery = TimeSpan.FromHours(6);
         private static readonly TimeSpan BlogInfoEvery = TimeSpan.FromHours(6);
         private static readonly TimeSpan PostsActiveEvery = TimeSpan.FromHours(1);
         private static readonly TimeSpan PostsIdleEvery = TimeSpan.FromHours(6);
         private static readonly TimeSpan NotesEvery = TimeSpan.FromHours(2);
-        private static readonly TimeSpan ActivityEvery = TimeSpan.FromMinutes(30);
+        private static readonly TimeSpan ActivityEvery = TimeSpan.FromHours(1);
         private static readonly TimeSpan HousekeepingEvery = TimeSpan.FromHours(24);
         private static readonly TimeSpan TagsEvery = TimeSpan.FromHours(24);
         private static readonly TimeSpan ListedEvery = TimeSpan.FromHours(20);

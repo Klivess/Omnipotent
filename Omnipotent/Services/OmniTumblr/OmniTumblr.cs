@@ -43,6 +43,9 @@ namespace Omnipotent.Services.OmniTumblr
         internal bool TagResearchEnabled { get; private set; } = true;
         internal bool ReblogsEnabled { get; private set; } = true;
         internal TimeSpan FleetSpacing { get; private set; } = OmniTumblrPublisher.DefaultFleetSpacing;
+
+        /// <summary>Least gap between two Tumblr calls unless OmniTumblr_CallSpacingSeconds says otherwise (see TumblrApiClient.CallSpacing).</summary>
+        internal static readonly TimeSpan DefaultCallSpacing = TimeSpan.FromSeconds(15);
         internal DateTime StartedUtc { get; private set; }
         internal string StartupState { get; private set; } = "starting";
 
@@ -75,7 +78,7 @@ namespace Omnipotent.Services.OmniTumblr
                 Func<DateTime> clock = () => DateTime.UtcNow;
                 ApiBudget = new OmniTumblrApiBudget(clock);
                 EdgeGate = new TumblrEdgeGate(clock) { Changed = OnEdgeChanged };
-                TumblrApi = new TumblrApiClient(onCall: ApiBudget.Count, onRateHeaders: ApiBudget.Observe, edgeGate: EdgeGate);
+                TumblrApi = new TumblrApiClient(onCall: ApiBudget.Count, onRateHeaders: ApiBudget.Observe, edgeGate: EdgeGate) { CallSpacing = DefaultCallSpacing };
                 MediaTools = new OmniTumblrMediaTools(OmniPaths.GetPath(OmniPaths.GlobalPaths.FFMpegDirectory));
                 ContentSources = new OmniTumblrContentSources(new MemeScraperReelCatalog(FindService<MemeScraper.MemeScraper>), MediaTools, store.LibraryDirectory);
                 var languageModel = new KliveLlmCaptionModel(FindService<KliveLLM.KliveLLM>);
@@ -148,6 +151,8 @@ namespace Omnipotent.Services.OmniTumblr
             ReblogsEnabled = await GetBoolOmniSetting("OmniTumblr_ReblogsEnabled", defaultValue: true);
             int spacing = await GetIntOmniSetting("OmniTumblr_FleetSpacingMinutes", (int)OmniTumblrPublisher.DefaultFleetSpacing.TotalMinutes);
             FleetSpacing = TimeSpan.FromMinutes(Math.Clamp(spacing, 0, 6 * 60));
+            int callSpacing = await GetIntOmniSetting("OmniTumblr_CallSpacingSeconds", (int)DefaultCallSpacing.TotalSeconds);
+            if (TumblrApi != null) TumblrApi.CallSpacing = TimeSpan.FromSeconds(Math.Clamp(callSpacing, 0, 300));
 
             string proxy = (await GetStringOmniSetting("OmniTumblr_Proxy", "") ?? "").Trim();
             if (TumblrApi != null && proxy != TumblrApi.Proxy)
@@ -172,7 +177,7 @@ namespace Omnipotent.Services.OmniTumblr
         private void OnEdgeChanged(TumblrEdgeGateStatus status)
         {
             string message = status.Blocked
-                ? $"Tumblr's edge is refusing this server's requests (an HTML 403 from nginx, before the API) — the server's network, not the accounts or posts. Posts and sync wait; next check {status.NextCheckUtc:HH:mm} UTC."
+                ? $"Tumblr's edge is refusing this server's requests (an HTML 403 from nginx, before the API), not judging the accounts or posts. Posts and sync wait; next check {status.NextCheckUtc:HH:mm} UTC."
                   // Named so the history can say which calls set blocks off (OmniTumblrFleetPulse.TriggerOf reads it).
                   + (string.IsNullOrWhiteSpace(status.LastDetail) ? "" : $" First refused: {status.LastDetail}.")
                 : $"Tumblr is answering this server again after {OmniTumblrPublisher.Describe(TimeSpan.FromMinutes(status.LastBlockMinutes ?? 0))}; waiting posts are going out one at a time, spaced across the blogs.";

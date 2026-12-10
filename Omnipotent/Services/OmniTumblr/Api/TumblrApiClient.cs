@@ -28,6 +28,35 @@ namespace Omnipotent.Services.OmniTumblr.Api
         private volatile string proxy = "";
 
         public TimeSpan RequestTimeout { get; set; } = TimeSpan.FromSeconds(40);
+
+        /// <summary>
+        /// The least time between the starts of two Tumblr calls (OmniSetting OmniTumblr_CallSpacingSeconds; zero = no pacing).
+        /// Measured 27 Nov – 10 Dec 2026: every time Tumblr's edge let the server back in, the ~40 calls that had waited
+        /// went out within 3 minutes, and the edge refused again minutes later, about 20 times a day at every hour.
+        /// Calls now go out one at a time, this far apart, whoever makes them.
+        /// </summary>
+        public TimeSpan CallSpacing { get; set; } = TimeSpan.Zero;
+
+        private readonly SemaphoreSlim paceLock = new(1, 1);
+        private DateTime lastCallStartUtc = DateTime.MinValue;
+
+        /// <summary>Waits until this call may start (see <see cref="CallSpacing"/>). Called before a request is signed.</summary>
+        private async Task PaceAsync(CancellationToken ct)
+        {
+            TimeSpan spacing = CallSpacing;
+            if (spacing <= TimeSpan.Zero) return;
+            await paceLock.WaitAsync(ct);
+            try
+            {
+                TimeSpan wait = lastCallStartUtc + spacing - DateTime.UtcNow;
+                if (wait > TimeSpan.Zero) await Task.Delay(wait, ct);
+                lastCallStartUtc = DateTime.UtcNow;
+            }
+            finally
+            {
+                paceLock.Release();
+            }
+        }
         public TimeSpan UploadTimeout { get; set; } = TimeSpan.FromMinutes(15);
 
         /// <summary>Told about every response, so background work can wait out an edge block (see <see cref="TumblrEdgeGate"/>).</summary>
@@ -400,6 +429,7 @@ namespace Omnipotent.Services.OmniTumblr.Api
         private async Task<string> SendOAuthHandshakeAsync(HttpMethod method, Uri uri, string consumerKey, string consumerSecret,
             string? token, string? tokenSecret, IReadOnlyDictionary<string, string> extra, string label, CancellationToken ct)
         {
+            await PaceAsync(ct);
             using var req = new HttpRequestMessage(method, uri);
             req.Headers.TryAddWithoutValidation("User-Agent", UserAgent);
             req.Headers.TryAddWithoutValidation("Authorization",
@@ -443,6 +473,7 @@ namespace Omnipotent.Services.OmniTumblr.Api
 
         private async Task<TumblrOAuth2Token> SendOAuth2TokenRequestAsync(List<KeyValuePair<string, string>> form, string label, CancellationToken ct)
         {
+            await PaceAsync(ct);
             using var req = new HttpRequestMessage(HttpMethod.Post, ApiBase + "/v2/oauth2/token")
             {
                 Content = new FormUrlEncodedContent(form),
@@ -488,6 +519,8 @@ namespace Omnipotent.Services.OmniTumblr.Api
                 url += "?" + string.Join("&", parameters.Select(p => TumblrOAuth1.PercentEncode(p.Key) + "=" + TumblrOAuth1.PercentEncode(p.Value)));
             var uri = new Uri(url);
 
+            // Paced before signing, so a call that waited never carries a stale OAuth timestamp.
+            await PaceAsync(ct);
             using var req = new HttpRequestMessage(method, uri);
             req.Headers.TryAddWithoutValidation("User-Agent", UserAgent);
             req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
