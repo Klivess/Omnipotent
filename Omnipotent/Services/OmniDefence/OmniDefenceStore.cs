@@ -813,6 +813,35 @@ namespace Omnipotent.Services.OmniDefence
             await cmd.ExecuteNonQueryAsync();
         });
 
+        /// <summary>Many events in one transaction and one turn of the connection lock (a region rule touches thousands of IPs).</summary>
+        public Task InsertIpEventsAsync(IReadOnlyCollection<IpEventRow> rows) => WithLockAsync(async conn =>
+        {
+            if (rows == null || rows.Count == 0) return;
+            using var transaction = (SqliteTransaction)await conn.BeginTransactionAsync();
+            using var cmd = conn.CreateCommand();
+            cmd.Transaction = transaction;
+            cmd.CommandText = @"INSERT INTO ip_events
+                (utc_ts, ip, kind, actor_profile_id, actor_profile_name, detail)
+                VALUES ($ts,$ip,$kind,$apid,$apname,$detail)";
+            var ts = cmd.Parameters.Add("$ts", SqliteType.Integer);
+            var ip = cmd.Parameters.Add("$ip", SqliteType.Text);
+            var kind = cmd.Parameters.Add("$kind", SqliteType.Text);
+            var apid = cmd.Parameters.Add("$apid", SqliteType.Text);
+            var apname = cmd.Parameters.Add("$apname", SqliteType.Text);
+            var detail = cmd.Parameters.Add("$detail", SqliteType.Text);
+            foreach (var row in rows)
+            {
+                ts.Value = row.UtcTimestamp;
+                ip.Value = (object?)row.Ip ?? DBNull.Value;
+                kind.Value = row.Kind;
+                apid.Value = (object?)row.ActorProfileId ?? DBNull.Value;
+                apname.Value = (object?)row.ActorProfileName ?? DBNull.Value;
+                detail.Value = (object?)row.Detail ?? DBNull.Value;
+                await cmd.ExecuteNonQueryAsync();
+            }
+            await transaction.CommitAsync();
+        });
+
         // ---------- IP record upsert ----------
         public Task UpsertIpRecordAsync(IpRecord rec) => UpsertIpRecordsAsync(new[] { rec });
 

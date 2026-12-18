@@ -341,6 +341,8 @@ namespace Omnipotent.Services.OmniDefence
             // Blocked regions list
             await parent.CreateAPIRoute("/omnidefence/regions", async req =>
             {
+                // In-memory rules: never from the shared response cache, or a new rule is missing from the next read.
+                CacheDeps.MarkUncacheable("live OmniDefence region rules");
                 var rows = parent.BlockedRegionsSnapshot().OrderByDescending(r => r.Id).ToList();
                 await req.ReturnResponse(JsonConvert.SerializeObject(rows.Select(r => new
                 {
@@ -382,8 +384,14 @@ namespace Omnipotent.Services.OmniDefence
                 long id = await parent.Store.InsertBlockedRegionAsync(row);
                 row.Id = id;
                 parent.RegisterBlockedRegion(row);
-                int blockedCount = await parent.ApplyBlockedRegionToKnownIpsAsync(row, req.user?.UserID, req.user?.Name);
-                await req.ReturnResponse(JsonConvert.SerializeObject(new { ok = true, id, blockedCount }), "application/json");
+                int blockedCount = parent.ApplyBlockedRegionToKnownIps(row, req.user?.UserID, req.user?.Name);
+                await req.ReturnResponse(JsonConvert.SerializeObject(new
+                {
+                    ok = true,
+                    id,
+                    blockedCount,
+                    region = new { id, latMin = row.LatMin, latMax = row.LatMax, lonMin = row.LonMin, lonMax = row.LonMax, reason = row.Reason, createdUtc = row.CreatedUtc, createdBy = row.CreatedBy }
+                }), "application/json");
             }, HttpMethod.Post, OmniDefencePerms.RegionsManage);
 
             // Remove a blocked region
@@ -397,7 +405,7 @@ namespace Omnipotent.Services.OmniDefence
                 await parent.Store.DeleteBlockedRegionAsync(id);
                 parent.UnregisterBlockedRegion(id);
                 int unblockedCount = unblockIpsInRegion && region != null
-                    ? await parent.UnblockIpsInRegionAsync(region, req.user?.UserID, req.user?.Name)
+                    ? parent.UnblockIpsInRegion(region, req.user?.UserID, req.user?.Name)
                     : 0;
                 await req.ReturnResponse(JsonConvert.SerializeObject(new { ok = true, unblockedCount }), "application/json");
             }, HttpMethod.Post, OmniDefencePerms.RegionsManage);

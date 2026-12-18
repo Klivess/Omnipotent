@@ -983,23 +983,33 @@ namespace Omnipotent.Services.OmniDefence
             }
         }
 
-        public async Task<int> ApplyBlockedRegionToKnownIpsAsync(BlockedRegionRow region, string? actorProfileId, string? actorProfileName)
+        /// <summary>
+        /// Blocks every known IP inside a new region rule. The statuses change in memory at once (the
+        /// gate reads those), and the records and events are written afterwards in one batch each:
+        /// one write and two lock turns per IP used to hold the request for as long as the region was
+        /// big and the connection busy.
+        /// </summary>
+        public int ApplyBlockedRegionToKnownIps(BlockedRegionRow region, string? actorProfileId, string? actorProfileName)
         {
-            int blocked = 0;
+            long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            var changed = new List<IpRecord>();
+            var events = new List<IpEventRow>();
             foreach (var rec in tracker.All())
             {
-                if (TryApplyBlockedRegion(rec, region, out string reason))
-                {
-                    blocked++;
-                    await PersistRegionBlockAsync(rec, reason, actorProfileId, actorProfileName);
-                }
+                if (!TryApplyBlockedRegion(rec, region, out string reason)) continue;
+                changed.Add(rec);
+                events.Add(new IpEventRow { UtcTimestamp = now, Ip = rec.Ip, Kind = "RegionBlock", ActorProfileId = actorProfileId, ActorProfileName = actorProfileName, Detail = reason });
             }
-            return blocked;
+            PersistRegionChangesInBackground(changed, events, "region block");
+            return changed.Count;
         }
 
-        public async Task<int> UnblockIpsInRegionAsync(BlockedRegionRow region, string? actorProfileId, string? actorProfileName)
+        /// <summary>Releases the IPs a removed region rule blocked (not those another rule still covers); written as <see cref="ApplyBlockedRegionToKnownIps"/>.</summary>
+        public int UnblockIpsInRegion(BlockedRegionRow region, string? actorProfileId, string? actorProfileName)
         {
-            int unblocked = 0;
+            long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            var changed = new List<IpRecord>();
+            var events = new List<IpEventRow>();
             foreach (var rec in tracker.All())
             {
                 if (rec == null || !rec.Latitude.HasValue || !rec.Longitude.HasValue) continue;
@@ -1016,21 +1026,32 @@ namespace Omnipotent.Services.OmniDefence
                         reset = true;
                     }
                 }
-
                 if (!reset) continue;
-                unblocked++;
-                await tracker.PersistAsync(rec);
-                await RecordIpEventAsync(new IpEventRow
-                {
-                    UtcTimestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
-                    Ip = rec.Ip,
-                    Kind = "RegionUnblock",
-                    ActorProfileId = actorProfileId,
-                    ActorProfileName = actorProfileName,
-                    Detail = $"Removed region block #{region.Id}"
-                });
+                changed.Add(rec);
+                events.Add(new IpEventRow { UtcTimestamp = now, Ip = rec.Ip, Kind = "RegionUnblock", ActorProfileId = actorProfileId, ActorProfileName = actorProfileName, Detail = $"Removed region block #{region.Id}" });
             }
-            return unblocked;
+            PersistRegionChangesInBackground(changed, events, "region release");
+            return changed.Count;
+        }
+
+        private void PersistRegionChangesInBackground(List<IpRecord> records, List<IpEventRow> events, string what)
+        {
+            if (records.Count == 0) return;
+            // Dirty first: if the batch below fails, the 30 s flush still writes the statuses.
+            foreach (var rec in records)
+            {
+                tracker.MarkDirty(rec.Ip);
+                ReadSnapshots.Invalidate(OmniDefenceReadSnapshotCache.KeyFor("ip", rec.Ip));
+            }
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await store.UpsertIpRecordsAsync(records);
+                    await store.InsertIpEventsAsync(events);
+                }
+                catch (Exception ex) { await ServiceLogError(ex, $"OmniDefence {what} persistence failed ({records.Count} IPs); the dirty flush retries the records."); }
+            });
         }
 
         private async Task EnforceBlockedRegionsAsync(IpRecord rec)
