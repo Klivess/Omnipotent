@@ -52,6 +52,8 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Evidence
         private readonly ConcurrentDictionary<string, (bool IsSelf, long AtMs)> selfCache = new(StringComparer.Ordinal);
         private (AnalysisOffSet Set, long LoadedTicks, long Changes) off = (AnalysisOffSet.None, long.MinValue, -1);
         private const long OffRefreshMs = 15_000;
+        /// <summary>How long a self answer is trusted: is_self is set at run time and merges move people under new ids.</summary>
+        private const long SelfRefreshMs = 60_000;
 
         public CorpusReader(OmniscienceStores stores, IPolicyOracle policy)
         {
@@ -114,12 +116,13 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Evidence
         public bool IsSelf(string personId)
         {
             string canonical = Canonical(personId);
-            if (selfCache.TryGetValue(canonical, out var hit)) return hit.IsSelf;
+            long nowTicks = Environment.TickCount64;
+            if (selfCache.TryGetValue(canonical, out var hit) && nowTicks - hit.AtMs < SelfRefreshMs) return hit.IsSelf;
             using var c = stores.Corpus.OpenRead();
             bool self = c.Scalar<long?>(null, """
                 SELECT 1 FROM persons p WHERE p.is_self=1 AND (p.person_id=$c OR p.person_id IN (SELECT person_id FROM person_canonical WHERE canonical_id=$c)) LIMIT 1
                 """, ("$c", canonical)) != null;
-            selfCache[canonical] = (self, 0);
+            selfCache[canonical] = (self, nowTicks);
             return self;
         }
 

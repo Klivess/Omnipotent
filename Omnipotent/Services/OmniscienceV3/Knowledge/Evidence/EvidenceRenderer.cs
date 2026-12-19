@@ -46,6 +46,8 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Evidence
         private static readonly Regex ChannelMention = new(@"<#(\d+)>", RegexOptions.Compiled);
         private static readonly Regex CustomEmoji = new(@"<a?:([A-Za-z0-9_~\-]+):\d+>", RegexOptions.Compiled);
         private static readonly Regex DiscordTimestamp = new(@"<t:(-?\d{1,12})(?::[tTdDfFR])?>", RegexOptions.Compiled);
+        private const long MinUnixSeconds = -62_135_596_800L; // 0001-01-01T00:00:00Z
+        private const long MaxUnixSeconds = 253_402_300_799L; // 9999-12-31T23:59:59Z
         private static readonly Regex RefLike = new(@"\[(m|e|f|E|F|M)\s*:\s*", RegexOptions.Compiled);
 
         /// <summary>Neutralises fence markers and citation-shaped text inside corpus content.</summary>
@@ -73,7 +75,9 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Evidence
             s = RoleMention.Replace(s, "@(role)");
             s = ChannelMention.Replace(s, "#(channel)");
             s = CustomEmoji.Replace(s, m => ":" + m.Groups[1].Value + ":");
+            // Twelve digits reach past what a date can hold: an out-of-range tag is left as typed rather than thrown on.
             s = DiscordTimestamp.Replace(s, m => long.TryParse(m.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out long secs)
+                && secs >= MinUnixSeconds && secs <= MaxUnixSeconds
                 ? "(time " + Instant.Iso(secs * 1000) + ")" : m.Value);
             s = MarkStructure(s);
             return Sanitize(Truncate(s, maxChars));

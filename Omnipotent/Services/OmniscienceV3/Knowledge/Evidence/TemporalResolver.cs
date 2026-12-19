@@ -63,7 +63,7 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Evidence
                 var resolved = new List<TemporalResolution>();
                 foreach (var r in results)
                     foreach (var value in Values(r))
-                        if (ToResolution(value, zone, authorZone == null) is { } res) resolved.Add(res);
+                        if (ToResolution(value, zone, authorZone == null, DateOnly.FromDateTime(reference)) is { } res) resolved.Add(res);
                 if (resolved.Count > 0) return resolved;
             }
             return Array.Empty<TemporalResolution>();
@@ -114,7 +114,8 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Evidence
             }
         }
 
-        private static TemporalResolution? ToResolution(IReadOnlyDictionary<string, string> v, TimeZoneInfo zone, bool zoneUnknown)
+        /// <param name="referenceDay">The author-local day of the message: a bare time ("from 7 to 9pm") falls on it.</param>
+        private static TemporalResolution? ToResolution(IReadOnlyDictionary<string, string> v, TimeZoneInfo zone, bool zoneUnknown, DateOnly referenceDay)
         {
             v.TryGetValue("type", out var type);
             v.TryGetValue("timex", out var timex);
@@ -133,16 +134,21 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Evidence
                     interval = Range(Zones.DayStartUtcMs(ds, zone), Zones.DayStartUtcMs(de, zone) - 1);
                     break;
                 }
-                case "datetime" when v.TryGetValue("value", out var dt) && TryDateTime(dt, out var local):
+                case "datetime" when v.TryGetValue("value", out var dt) && TryDateTime(dt, referenceDay, out var local, out _):
                 {
                     long at = Zones.ResolveLocal(local, zone).UtcMs;
                     interval = Range(at, at + 59_999);
                     break;
                 }
-                case "datetimerange" or "timerange" when v.TryGetValue("start", out var s2) && TryDateTime(s2, out var ls):
+                case "datetimerange" or "timerange" when v.TryGetValue("start", out var s2) && TryDateTime(s2, referenceDay, out var ls, out _):
                 {
                     long start = Zones.ResolveLocal(ls, zone).UtcMs;
-                    long end = v.TryGetValue("end", out var e2) && TryDateTime(e2, out var le) ? Zones.ResolveLocal(le, zone).UtcMs : start + 3_600_000;
+                    long end = start + 3_600_000;
+                    if (v.TryGetValue("end", out var e2) && TryDateTime(e2, referenceDay, out var le, out bool endTimeOnly))
+                    {
+                        if (endTimeOnly && le < ls) le = le.AddDays(1); // "10pm to 2am" ends the next day
+                        end = Zones.ResolveLocal(le, zone).UtcMs;
+                    }
                     interval = Range(start, Math.Max(start, end));
                     break;
                 }
@@ -167,9 +173,17 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Evidence
         private static bool TryDate(string s, out DateOnly d) =>
             DateOnly.TryParseExact(s.Trim(), "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out d);
 
-        private static bool TryDateTime(string s, out DateTime local)
+        /// <summary>A recogniser value as a local wall-clock time; a bare time is put on <paramref name="referenceDay"/>, never on the server's today.</summary>
+        private static bool TryDateTime(string s, DateOnly referenceDay, out DateTime local, out bool timeOnly)
         {
-            bool ok = DateTime.TryParseExact(s.Trim(), new[] { "yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd HH:mm", "yyyy-MM-dd", "HH:mm:ss" }, CultureInfo.InvariantCulture,
+            timeOnly = false;
+            if (TimeOnly.TryParseExact(s.Trim(), new[] { "HH:mm:ss", "HH:mm" }, CultureInfo.InvariantCulture, DateTimeStyles.None, out var time))
+            {
+                timeOnly = true;
+                local = referenceDay.ToDateTime(time, DateTimeKind.Unspecified);
+                return true;
+            }
+            bool ok = DateTime.TryParseExact(s.Trim(), new[] { "yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd HH:mm", "yyyy-MM-dd" }, CultureInfo.InvariantCulture,
                 DateTimeStyles.None, out local);
             local = DateTime.SpecifyKind(local, DateTimeKind.Unspecified);
             return ok && local.Year > 1;

@@ -121,7 +121,6 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Plans
 
         public IReadOnlyList<PlanRecord> Build(string person, long asOfMs)
         {
-            var band = Context.Policy.BandOf(person, asOfMs);
             var facts = kit.Assertions.Query(new AssertionQuery
             {
                 SubjectIds = kit.Corpus.PersonIdsOf(person), AtMs = asOfMs, Mode = KnowledgeMode.AsKnownAt, Producer = Producers.Extract,
@@ -158,7 +157,8 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Plans
                     month = Int(detail, "age", "month");
                     day = Int(detail, "age", "day");
                     year = Int(detail, "age", "year");
-                    if (month == null || day == null) continue; // a birthday without a usable date is not schedulable
+                    // A birthday without a usable date is not schedulable; nor is one the model gave as 30 February or month 13.
+                    if (month is not int bm || day is not int bd || !IsYearlyDate(bm, bd)) continue;
                 }
                 bool allDay = kind == "birthday" || scheduled is not { } s || s.WidthMs > 3 * 3_600_000L;
                 var dims = Dims(r.AssertionId);
@@ -218,6 +218,7 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Plans
         /// 29 February falls on 28 February (or 1 March) in non-leap years.</summary>
         public static long NextYearly(int month, int day, long afterMs, TimeZoneInfo zone, string feb29Rule)
         {
+            if (!IsYearlyDate(month, day)) throw new ArgumentOutOfRangeException(nameof(day), $"{month}/{day} is not a day of the year.");
             var today = Zones.LocalDate(afterMs, zone);
             for (int y = today.Year; y <= today.Year + 8; y++)
             {
@@ -230,10 +231,13 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Plans
             throw new InvalidOperationException("No yearly occurrence found.");
         }
 
+        /// <summary>Whether a month and day name a day that occurs in some year (29 February included).</summary>
+        public static bool IsYearlyDate(int month, int day) => month is >= 1 and <= 12 && day >= 1 && day <= DateTime.DaysInMonth(2000, month);
+
         public long? NextOccurrence(PlanRecord p, long asOfMs)
         {
             if (p.Recurrence == "yearly" && p.Month is int m && p.Day is int d)
-                return NextYearly(m, d, asOfMs, Context.Settings.KlivesZone, Context.Settings.Get(Feb29Setting, "feb28"));
+                return IsYearlyDate(m, d) ? NextYearly(m, d, asOfMs, Context.Settings.KlivesZone, Context.Settings.Get(Feb29Setting, "feb28")) : null;
             if (p.Scheduled is { } s && !s.IsUnknown) return s.EarliestMs == long.MinValue ? s.LatestMs : s.EarliestMs;
             return null;
         }
@@ -242,6 +246,7 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Plans
         {
             long now = Context.Clock.NowMs;
             var plans = Build(person, now);
+            var subjectIds = kit.Corpus.PersonIdsOf(person);
             long seq = kit.Corpus.MaxSeq();
             var zone = Context.Settings.KlivesZone;
             await Context.Stores.Intel.WriteAsync((c, tx) =>
@@ -269,8 +274,16 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Plans
                         ("$g", p.GuildId), ("$pl", p.Platform), ("$n", now), ("$seq", seq));
                     SyncReminders(c, tx, p, status, zone, now);
                 }
-                foreach (var stale in c.Query(tx, "SELECT plan_id FROM kn_plans WHERE owner_person_id=$p OR (counterparty_person_id IS NULL AND owner_person_id=$p)", r => r.GetString(0), ("$p", person))
-                             .Where(id => !live.Contains(id)).ToList())
+                // A plan belongs to this projection when its fact is about this person, whoever made the promise: a promise
+                // Klives made, recorded under Ava, is Ava's to keep or drop, not his (its owner). A plan whose fact is gone
+                // falls to its owner's projection.
+                var mine = c.QueryIn(tx, """
+                        SELECT p.plan_id FROM kn_plans p JOIN assertions a ON a.assertion_id=p.assertion_id
+                        WHERE a.subject_kind='person' AND a.subject_id IN ({keys})
+                        """, subjectIds, r => r.GetString(0))
+                    .Concat(c.Query(tx, "SELECT plan_id FROM kn_plans p WHERE owner_person_id=$p AND NOT EXISTS (SELECT 1 FROM assertions a WHERE a.assertion_id=p.assertion_id)",
+                        r => r.GetString(0), ("$p", person)));
+                foreach (var stale in mine.Where(id => !live.Contains(id)).Distinct(StringComparer.Ordinal).ToList())
                 {
                     c.Exec(tx, "UPDATE kn_plans SET status='cancelled', updated_at_ms=$n WHERE plan_id=$i AND status <> 'cancelled'", ("$n", now), ("$i", stale));
                     c.Exec(tx, "UPDATE kn_reminders SET state='cancelled' WHERE plan_id=$i AND state='pending'", ("$i", stale));
@@ -307,8 +320,11 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Plans
             foreach (var (kind, fireAt) in times)
             {
                 string id = NaturalKeys.Id("rm", p.PlanId + "|" + kind + "|" + at.ToString(CultureInfo.InvariantCulture), 20);
-                c.Exec(tx, "INSERT OR IGNORE INTO kn_reminders(reminder_id, plan_id, occurrence_ms, fire_at_ms, kind, state, created_at_ms) VALUES($id,$p,$o,$f,$k,'pending',$n)",
-                    ("$id", id), ("$p", p.PlanId), ("$o", at), ("$f", fireAt), ("$k", kind), ("$n", now));
+                // A reminder cancelled while its plan looked gone is armed again now that it is back; one fired or missed stays so.
+                c.Exec(tx, """
+                    INSERT INTO kn_reminders(reminder_id, plan_id, occurrence_ms, fire_at_ms, kind, state, created_at_ms) VALUES($id,$p,$o,$f,$k,'pending',$n)
+                    ON CONFLICT(reminder_id) DO UPDATE SET state='pending', fire_at_ms=excluded.fire_at_ms WHERE kn_reminders.state='cancelled'
+                    """, ("$id", id), ("$p", p.PlanId), ("$o", at), ("$f", fireAt), ("$k", kind), ("$n", now));
             }
         }
 
@@ -356,10 +372,16 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Plans
             long now = Context.Clock.NowMs;
             int days = Context.Settings.Get(AgendaDaysSetting, 60);
             var zone = Context.Settings.KlivesZone;
-            var persons = new List<string>();
+            // Read from the projected plans, not rebuilt from the store for every owner: every person's projection ends here,
+            // and rebuilding all of them each time was tens of thousands of reads per person in a backfill. It also missed
+            // the plans whose fact is about someone other than their owner. Status is recomputed for the time that has passed.
+            List<PlanRecord> all;
             using (var c = Context.Stores.Intel.OpenRead())
-                persons = c.Query(null, "SELECT DISTINCT owner_person_id FROM kn_plans WHERE status <> 'cancelled' AND (involves_klives=1 OR kind='birthday')", r => r.GetString(0));
-            var all = persons.SelectMany(p => Build(p, now)).GroupBy(p => p.PlanId).Select(g => g.First()).ToList();
+                all = c.Query(null, """
+                    SELECT plan_id, kind, subtype, owner_person_id, counterparty_person_id, involves_klives, klives_promised, title, scheduled_earliest_ms, scheduled_latest_ms,
+                        local_zone, all_day, firmness, status, recurrence, month, day, year, assertion_id, natural_key, evidence_json, conversation_id, guild_id, platform, said_at_ms
+                    FROM kn_plans WHERE status <> 'cancelled' AND (involves_klives=1 OR kind='birthday')
+                    """, FromRow);
             long horizon = now + days * 86_400_000L;
             var dtos = all.Select(p => ToDto(p, now)).ToList();
             var upcoming = dtos.Where(d => d.Status is PlanStatuses.Upcoming or PlanStatuses.Due or PlanStatuses.Recurring && d.NextOccurrenceMs is long t && t <= horizon && (d.InvolvesKlives || d.Kind == "birthday"))
@@ -367,6 +389,21 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Plans
             var overdue = dtos.Where(d => d.Status == PlanStatuses.Overdue && d.InvolvesKlives).OrderBy(d => d.ScheduledLatestMs).ToList();
             var mine = dtos.Where(d => d.KlivesPromised && d.Status is not (PlanStatuses.Kept or PlanStatuses.Cancelled)).OrderBy(d => d.NextOccurrenceMs ?? long.MaxValue).ToList();
             await Context.ReadModels.PutAsync(AgendaModel, "klives", 1, now, kit.Corpus.MaxSeq(), new AgendaDto(now, zone.Id, upcoming, overdue, mine), ct).ConfigureAwait(false);
+        }
+
+        /// <summary>A projected plan as a record: its stored status says whether it was cancelled or done, its times say the rest.</summary>
+        private static PlanRecord FromRow(Microsoft.Data.Sqlite.SqliteDataReader r)
+        {
+            long? earliest = r.GetInt64OrNull(8), latest = r.GetInt64OrNull(9);
+            string status = r.GetString(13);
+            IReadOnlyList<EvidenceRef> evidence;
+            try { evidence = JsonSerializer.Deserialize<List<EvidenceRef>>(r.GetStringOrNull(20) ?? "[]", KernelJson.Options) ?? new List<EvidenceRef>(); }
+            catch (JsonException) { evidence = Array.Empty<EvidenceRef>(); }
+            return new PlanRecord(r.GetString(0), r.GetString(1), r.GetStringOrNull(2), r.GetString(3), r.GetStringOrNull(4), r.GetInt64(5) == 1, r.GetInt64(6) == 1, r.GetString(7),
+                earliest == null && latest == null ? null : new TimeInterval(earliest ?? long.MinValue, latest ?? long.MaxValue), r.GetStringOrNull(10), r.GetInt64(11) == 1,
+                r.GetString(12), status == PlanStatuses.Cancelled, status is PlanStatuses.Kept or PlanStatuses.Past, false, r.GetStringOrNull(14),
+                (int?)r.GetInt64OrNull(15), (int?)r.GetInt64OrNull(16), (int?)r.GetInt64OrNull(17), r.GetStringOrNull(18) ?? "", r.GetString(19), evidence, r.GetStringOrNull(21),
+                r.GetStringOrNull(22), r.GetStringOrNull(23), r.GetInt64OrNull(24));
         }
 
         public PlanItemDto ToDto(PlanRecord p, long now) => new(p.PlanId, p.Kind, p.Subtype, p.OwnerPersonId, p.CounterpartyPersonId, p.InvolvesKlives, p.KlivesPromised,

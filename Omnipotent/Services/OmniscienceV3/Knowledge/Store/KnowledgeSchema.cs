@@ -584,6 +584,13 @@ CREATE TABLE kn_standing_state(
   updated_at_ms INTEGER NOT NULL
 );
 """),
+            // The evaluation of a standing question under way: its run, when it began, and the stages it has finished, so a
+            // retry after a failure resumes it instead of asking the model everything again outside the daily budget.
+            new Migration(InquiryModule, 2, "standing-question evaluations resume where they stopped", """
+ALTER TABLE kn_standing_state ADD COLUMN attempt_run_id TEXT;
+ALTER TABLE kn_standing_state ADD COLUMN attempt_started_ms INTEGER;
+ALTER TABLE kn_standing_state ADD COLUMN attempt_stages_json TEXT;
+"""),
         };
 
         /// <summary>The intel.db table (or view) behind each knowledge dataset, for the Explore mirror (WS-C).</summary>

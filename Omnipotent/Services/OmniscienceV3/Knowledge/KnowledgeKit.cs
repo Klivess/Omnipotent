@@ -15,6 +15,15 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge
     public interface IModalityOracle
     {
         ModalityOpinion? Get(string messageId, int version);
+
+        /// <summary>Opinions for many messages; messages no model labelled are left out. Oracles that can read in bulk override this.</summary>
+        IReadOnlyDictionary<string, ModalityOpinion> GetMany(IReadOnlyCollection<(string MessageId, int Version)> messages)
+        {
+            var result = new Dictionary<string, ModalityOpinion>(StringComparer.Ordinal);
+            foreach (var (id, version) in messages)
+                if (!result.ContainsKey(id) && Get(id, version) is { } opinion) result[id] = opinion;
+            return result;
+        }
     }
 
     /// <summary>NLI over (quote, claim): does the quoted text entail, contradict or say nothing about the claim?</summary>

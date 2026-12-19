@@ -43,8 +43,8 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Inquiry
     /// <list type="number">
     /// <item><b>understand</b>: subjects resolved through names and aliases over time (ambiguity stops the run and asks),
     /// answer type, options, time scope (cross-checked by the deterministic resolver in Klives's zone), a neutral restatement;</item>
-    /// <item><b>policy</b>: special-category questions are refused (quoting only the person's own explicit statements);
-    /// restricted or routine questions about minors are refused, with the reason;</item>
+    /// (There is no policy stage: no question is refused for its topic or for a subject's age, and nothing here produces
+    /// <see cref="InquiryVerdict.Refused"/>; that verdict is only recognised on reports stored before it was taken out.)
     /// <item><b>plan</b>: evidence facets with multilingual queries and counter-queries, and a labelled base-rate prior;</item>
     /// <item><b>gather</b>: hybrid retrieval of the subjects' own words, others' words in their conversations, what they
     /// reacted to, and their facts, ranked by relevance × reliability × recency, near-duplicates folded, jokes and fiction
@@ -127,6 +127,7 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Inquiry
                 }
                 if (u.AboutKlives) foreach (var p in self) if (!subjects.Any(x => x.PersonId == p)) subjects.Add(new InquirySubjectRef(p, "Klives", true));
             }
+            subjects = DistinctLabels(subjects);
 
             long asOf = ctx.AsOfMs;
             long? from = req.FromMs;
@@ -177,6 +178,32 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Inquiry
 
         private string Label(string person) => kit.Corpus.IsSelf(person) ? "Klives" : kit.Corpus.DisplayName(person) ?? person;
 
+        /// <summary>
+        /// Subjects that share a display name get labels that tell them apart: the passes score a ranking by label and the
+        /// evidence names its authors by label, so two people both shown as "Alex" would otherwise be scored as one. The
+        /// first keeps the plain name; the others take another name they went by, or a number.
+        /// </summary>
+        private List<InquirySubjectRef> DistinctLabels(List<InquirySubjectRef> subjects)
+        {
+            var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var result = new List<InquirySubjectRef>(subjects.Count);
+            foreach (var s in subjects)
+            {
+                string label = s.Label.Trim();
+                if (!used.Add(label))
+                {
+                    var identities = kit.Corpus.IdentitiesOf(kit.Corpus.PersonIdsOf(s.PersonId)).Select(i => i.IdentityId).ToList();
+                    string? other = kit.Corpus.NamesOf(identities).OrderByDescending(n => n.ValidFromMs).Select(n => n.Value.Trim())
+                        .FirstOrDefault(n => n.Length > 0 && !used.Contains(label + " (" + n + ")") && !string.Equals(n, label, StringComparison.OrdinalIgnoreCase));
+                    string candidate = other != null ? label + " (" + other + ")" : label;
+                    for (int k = 2; !used.Add(candidate); k++) candidate = label + " (" + k.ToString(CultureInfo.InvariantCulture) + ")";
+                    label = candidate;
+                }
+                result.Add(s with { Label = label });
+            }
+            return result;
+        }
+
         private PersonCandidateDto Candidate(string person)
         {
             var identities = kit.Corpus.IdentitiesOf(kit.Corpus.PersonIdsOf(person)).Select(i => i.IdentityId).ToList();
@@ -192,16 +219,22 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Inquiry
                 if (word.Length >= 2) tokens.Add(word.TrimStart('@'));
             var words = text.Split(' ', StringSplitOptions.RemoveEmptyEntries);
             for (int i = 0; i + 1 < words.Length; i++) tokens.Add((words[i] + " " + words[i + 1]).Trim(',', '.', '?', '!', '\'', '"'));
+            // Only the first thirty people found are kept, and a person is described once however many words name them.
+            const int Wanted = 30;
             var found = new Dictionary<string, PersonCandidateDto>(StringComparer.Ordinal);
+            void Found(string person)
+            {
+                if (found.Count < Wanted && !found.ContainsKey(person)) found[person] = Candidate(person);
+            }
+            using var c = kit.Context.Stores.Intel.OpenRead();
             foreach (var t in tokens)
             {
-                foreach (var (person, name, _, _) in kit.Corpus.FindByName(t, 20))
-                    found.TryAdd(person, Candidate(person));
-                using var c = kit.Context.Stores.Intel.OpenRead();
+                if (found.Count >= Wanted) break;
+                foreach (var (person, _, _, _) in kit.Corpus.FindByName(t, 20)) Found(person);
                 foreach (var p in c.Query(null, "SELECT DISTINCT person_id FROM kn_aliases WHERE alias_norm=$a AND status IN ('accepted','confirmed')", r => r.GetString(0), ("$a", NaturalKeys.Normalize(t))))
-                    found.TryAdd(kit.Corpus.Canonical(p), Candidate(kit.Corpus.Canonical(p)));
+                    Found(kit.Corpus.Canonical(p));
             }
-            return found.Values.Take(30).ToList();
+            return found.Values.ToList();
         }
 
         // ── plan ─────────────────────────────────────────────────────────────────
@@ -417,12 +450,20 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Inquiry
             var items = new List<(double Score, EvidenceItem Item, string Print)>();
             int excludedJoke = 0, excludedLater = 0;
             var conversationsInfo = kit.Corpus.Conversations(messages.Values.Select(m => m.ConversationId).Distinct(StringComparer.Ordinal).ToList());
+            // Read once for the whole stage, not once per message: how each was meant in one batch, and each conversation's
+            // fiction label and each person's name once (a zone is per instant; its self test is cached by the reader). One by one they were thousands of reads after the search's
+            // time was up (a ranking of eight people gathers a couple of thousand messages).
+            var opinions = kit.Modality.GetMany(messages.Values.Where(m => m.SentAtMs <= spec.AsOfMs).Select(m => (m.MessageId, m.Version)).ToList());
+            var fiction = new Dictionary<string, double>(StringComparer.Ordinal);
+            var labels = new Dictionary<string, string>(subjectsIdentityPerson, StringComparer.Ordinal);
+            string LabelOf(string person) => labels.TryGetValue(person, out var l) ? l : labels[person] = Label(person);
             foreach (var (id, c) in candidates)
             {
                 if (!messages.TryGetValue(id, out var m)) continue;
                 if (m.SentAtMs > spec.AsOfMs) { excludedLater++; continue; }
-                var opinion = kit.Modality.Get(m.MessageId, m.Version);
-                if (opinion is { NonLiteralProbability: >= 0.8 } || kit.Fiction.FictionProbability(m.ConversationId) >= 0.7) { excludedJoke++; continue; }
+                var opinion = opinions.GetValueOrDefault(m.MessageId);
+                if (!fiction.TryGetValue(m.ConversationId, out double fictional)) fiction[m.ConversationId] = fictional = kit.Fiction.FictionProbability(m.ConversationId);
+                if (opinion is { NonLiteralProbability: >= 0.8 } || fictional >= 0.7) { excludedJoke++; continue; }
                 string reliability = c.Reliability;
                 if (reliability == "third_party" && m.AuthorPersonId != null && subjectsIdentityPerson.ContainsKey(m.AuthorPersonId)) reliability = "self";
                 if (reliability == "self" && (m.ForwardedJson != null || m.IsBot || m.IsWebhook)) reliability = "third_party";
@@ -431,11 +472,11 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Inquiry
                 conversationsInfo.TryGetValue(m.ConversationId, out var conv);
                 string where = conv == null ? m.Platform : (conv.Kind == "dm" ? "DM" : conv.Kind == "group_dm" ? "group chat" : (conv.GuildName ?? "server") + (conv.Title == null ? "" : " #" + conv.Title)) + " · " + m.Platform;
                 platforms.Add(m.Platform);
-                string author = m.AuthorPersonId != null ? Label(m.AuthorPersonId) : "unknown";
+                string author = m.AuthorPersonId != null ? LabelOf(m.AuthorPersonId) : "unknown";
                 string text = EvidenceRenderer.Content(m.Content, _ => null, 800);
                 var zone = m.AuthorPersonId != null ? kit.Zones.ZoneAt(m.AuthorPersonId, m.SentAtMs) : null;
                 string rendered = $"{EvidenceRenderer.Stamp("@", m.SentAtMs, m.Quality, zone)} {EvidenceRenderer.Sanitize(author)} in {EvidenceRenderer.Sanitize(where)} [{reliability}{(c.Counter ? ", counter-evidence search" : "")}{(m.DeletedAtMs != null ? ", later deleted" : "")}]: {text}";
-                if (reliability == "behaviour") rendered = $"{EvidenceRenderer.Stamp("@", m.SentAtMs, m.Quality, zone)} {EvidenceRenderer.Sanitize(Label(c.Subject!))} reacted to a message by {EvidenceRenderer.Sanitize(author)} in {EvidenceRenderer.Sanitize(where)} [behaviour]: {text}";
+                if (reliability == "behaviour") rendered = $"{EvidenceRenderer.Stamp("@", m.SentAtMs, m.Quality, zone)} {EvidenceRenderer.Sanitize(LabelOf(c.Subject!))} reacted to a message by {EvidenceRenderer.Sanitize(author)} in {EvidenceRenderer.Sanitize(where)} [behaviour]: {text}";
                 items.Add((score, new EvidenceItem("", reliability == "behaviour" ? "reaction" : "message", m.MessageId, null, c.Subject, reliability == "behaviour" ? c.Subject : m.AuthorPersonId,
                     m.SentAtMs, rendered, c.Facet, reliability, Math.Round(score, 4), c.Counter, m.ConversationId, m.GuildId, m.Platform, where), (m.AuthorPersonId ?? "") + "|" + TextMatch.Fingerprint(m.Content)));
             }

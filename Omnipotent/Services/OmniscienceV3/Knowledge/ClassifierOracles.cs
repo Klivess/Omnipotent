@@ -22,9 +22,22 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge
             this.fallback = fallback;
         }
 
-        public ModalityOpinion? Get(string messageId, int version)
+        public ModalityOpinion? Get(string messageId, int version) =>
+            From(ClassificationReader.ForMessages(stores, new[] { messageId }), messageId, version);
+
+        /// <summary>One read of the classifier's labels for all the messages; the fallback only for those it has not labelled.</summary>
+        public IReadOnlyDictionary<string, ModalityOpinion> GetMany(IReadOnlyCollection<(string MessageId, int Version)> messages)
         {
-            var found = ClassificationReader.ForMessages(stores, new[] { messageId });
+            var result = new Dictionary<string, ModalityOpinion>(StringComparer.Ordinal);
+            if (messages.Count == 0) return result;
+            var found = ClassificationReader.ForMessages(stores, messages.Select(m => m.MessageId).Distinct(StringComparer.Ordinal).ToList());
+            foreach (var (id, version) in messages)
+                if (!result.ContainsKey(id) && From(found, id, version) is { } opinion) result[id] = opinion;
+            return result;
+        }
+
+        private ModalityOpinion? From(IReadOnlyDictionary<string, MessageLabels> found, string messageId, int version)
+        {
             if (!found.TryGetValue(messageId, out var labels) || labels.ItemVersion != version) return fallback.Get(messageId, version);
             string model = "classifier/ls" + labels.Labelset.ToString(System.Globalization.CultureInfo.InvariantCulture);
             // Copypasta and the like are not the poster's own words (the classifier's gate): never a literal claim.

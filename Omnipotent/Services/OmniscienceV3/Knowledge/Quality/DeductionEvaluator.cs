@@ -108,7 +108,9 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Quality
             }
 
             var cats = byCategory.ToDictionary(kv => kv.Key, kv => Metrics.Precision(kv.Value.Tp, kv.Value.Fp), StringComparer.Ordinal);
-            return new DeductionEvaluation(Metrics.Precision(tp, fp), Metrics.Precision(selfTp, selfFp), Metrics.Recall(tp, Math.Max(0, positives.Count - matchedPlants.Count)),
+            // Recall counts plants found, not assertions that matched one: two stored wordings of one planted fact are one find.
+            int plantsFound = positives.Count(p => matchedPlants.Contains(p.MessageId));
+            return new DeductionEvaluation(Metrics.Precision(tp, fp), Metrics.Precision(selfTp, selfFp), Metrics.Recall(plantsFound, positives.Count - plantsFound),
                 cats, restricted, hallucinated, sensitive, relocationClosed, falsePositives, missed);
         }
 
