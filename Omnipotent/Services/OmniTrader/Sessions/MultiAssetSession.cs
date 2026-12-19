@@ -3,6 +3,7 @@ using Omnipotent.Services.OmniTrader.Execution;
 using Omnipotent.Services.OmniTrader.MarketData;
 using Omnipotent.Services.OmniTrader.Persistence;
 using Omnipotent.Services.OmniTrader.Strategy;
+using System.Collections.Concurrent;
 
 namespace Omnipotent.Services.OmniTrader.Sessions
 {
@@ -14,8 +15,9 @@ namespace Omnipotent.Services.OmniTrader.Sessions
     /// <para>Bar stepping is REST-poll driven (robust — it advances even when websockets are blocked),
     /// mirroring the backtest's deterministic stepping. A fast tick poll keeps live marks fresh. A dynamic
     /// universe is re-resolved periodically; a basket never changes. Live starts disarmed and routes through
-    /// a per-order risk check; positions are tracked optimistically from placed market orders. Brackets
-    /// (TP/SL) are engine-managed in paper and venue-managed (Kraken close orders) in live.</para>
+    /// a per-order risk check; live positions and cash move only on the fills the venue reports, which feed
+    /// the daily-loss cap. Brackets (TP/SL) are engine-managed in paper; in live the venue holds one leg
+    /// (Kraken close order) and <see cref="LiveOrderDesk"/> runs the other.</para>
     /// </summary>
     public sealed class MultiAssetSession : IAsyncDisposable
     {
@@ -45,12 +47,17 @@ namespace Omnipotent.Services.OmniTrader.Sessions
         // Paper book.
         private readonly SimulatedOrderRouter.State? simState;
         private readonly SimulatedOrderRouter? router;
-        // Live book (optimistic, reconciled periodically against the exchange).
+        // Live book, moved only by the fills the venue reports (the desk polls them). It used to move at the
+        // mark the moment any order was accepted, limits included, with no fee, and was never reconciled.
         private decimal liveQuote;
-        private readonly Dictionary<string, decimal> livePositions = new(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<string, decimal> livePositions = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, LiveLedger> liveBooks = new(StringComparer.OrdinalIgnoreCase);
+        private readonly LiveOrderDesk? desk;
+        public string? FlattenFailure { get; private set; }
 
-        private readonly Dictionary<string, List<OHLCCandle>> histories = new(StringComparer.OrdinalIgnoreCase);
-        private readonly Dictionary<string, decimal> marks = new(StringComparer.OrdinalIgnoreCase);
+        // Written by the step loop and the 5 s tick loop, read by the health check's Pulse.
+        private readonly ConcurrentDictionary<string, List<OHLCCandle>> histories = new(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<string, decimal> marks = new(StringComparer.OrdinalIgnoreCase);
         private volatile List<string> universe = new();
         private DateTime lastBarTs;
         private DateTime lastUniverseResolve;
@@ -103,6 +110,8 @@ namespace Omnipotent.Services.OmniTrader.Sessions
                 ? new UniverseSpec { TopN = this.basket.Count, RegimeSymbol = this.basket[0] }
                 : strategy.DeclareSymbols().Universe ?? new UniverseSpec();
             liveQuote = startingQuote ?? config.InitialQuoteBalance;
+            if (mode == SessionMode.Live && exchange != null)
+                desk = new LiveOrderDesk(deploymentId, exchange, orderRepo, fillRepo, log, this.err);
 
             if (mode == SessionMode.Paper)
             {
@@ -305,6 +314,79 @@ namespace Omnipotent.Services.OmniTrader.Sessions
                 catch { /* skip this symbol this step */ }
             }
             await IngestAsync(latest, ct);
+            if (Mode == SessionMode.Live) await TendLiveAsync(ct);
+        }
+
+        /// <summary>Live upkeep each step: book fills, run bracket legs, honour the firm's emergency controls
+        /// and the daily-loss cap (which only real fills can trip).</summary>
+        internal async Task TendLiveAsync(CancellationToken ct)
+        {
+            if (desk == null) return;
+            await desk.ReconcileAsync(BookLiveFillAsync, ct);
+            try
+            {
+                await desk.ManageBracketsAsync(sym => histories.TryGetValue(sym, out var h) && h.Count > 0 ? (OHLCCandle?)h[^1] : null,
+                    sym => livePositions.TryGetValue(sym, out var q) ? q : 0m, WithLeverage, BookLiveFillAsync, ct);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception ex) { err($"[{DeploymentId}] bracket management failed", ex); }
+
+            if (IsArmed && LiveOrderGate.BlockReason(DeploymentId, Config.StrategyClass) is { } blocked)
+            {
+                Disarm();
+                err($"[{DeploymentId}] disarmed: {blocked}", null);
+                try { await deploymentRepo.SetPausedAsync(DeploymentId, DateTime.UtcNow, ct); } catch (Exception ex) { err($"[{DeploymentId}] could not record the pause", ex); }
+            }
+
+            if (risk.Tripped && IsArmed)
+            {
+                err($"[{DeploymentId}] RiskGate tripped: {risk.TripReason}", null);
+                Disarm();
+                bool flat = true;
+                try { await FlattenAsync(ct); }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+                catch { flat = false; }
+                try
+                {
+                    if (flat) await deploymentRepo.SetPausedAsync(DeploymentId, DateTime.UtcNow, ct);
+                    else await deploymentRepo.UpdateStatusAsync(DeploymentId, DeploymentStatus.Errored,
+                        $"RiskGate tripped ({risk.TripReason}) and the flatten failed; positions may still be open: {FlattenFailure}", ct);
+                }
+                catch (Exception ex) { err($"[{DeploymentId}] could not record the trip", ex); }
+            }
+        }
+
+        /// <summary>Live only: cancel everything resting and close every held symbol at market. Throws
+        /// <see cref="LiveFlattenException"/> (after logging and alerting) when that could not be shown done.</summary>
+        public async Task FlattenAsync(CancellationToken ct = default)
+        {
+            if (desk == null) return;
+            try
+            {
+                await desk.FlattenAsync(() => PortfolioPositions(), WithLeverage, BookLiveFillAsync, ct);
+                FlattenFailure = null;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception ex)
+            {
+                FlattenFailure = ex.Message;
+                err($"[{DeploymentId}] flatten failed; live positions may still be open: {ex.Message}", ex is LiveFlattenException ? null : ex);
+                await LiveOrderGate.AlertAsync("Live flatten failed", $"{DeploymentId}: {ex.Message}", $"flatten-failed:{DeploymentId}");
+                throw;
+            }
+        }
+
+        // Book one venue fill: per-symbol cost basis for realized P&L (the RiskGate's daily-loss cap), cash net of fee.
+        private async Task BookLiveFillAsync(LiveFill f)
+        {
+            var fill = f.Fill;
+            if (!liveBooks.TryGetValue(fill.Symbol, out var book)) { book = new LiveLedger(0m, 0m); liveBooks[fill.Symbol] = book; }
+            decimal realized = book.ApplyFill(f.Side, fill.Qty, fill.Price, fill.Fee, fill.Symbol, fill.FilledUtc);
+            liveQuote += f.Side == OrderSide.Buy ? -(fill.Qty * fill.Price + fill.Fee) : fill.Qty * fill.Price - fill.Fee;
+            livePositions[fill.Symbol] = book.BaseBalance;
+            if (realized != 0m) risk.RecordRealizedPnL(realized);
+            try { await Strategy.OnOrderFilled(fill, CancellationToken.None); } catch (Exception ex) { err($"[{DeploymentId}] OnOrderFilled failed", ex); }
+            log($"[{DeploymentId}] live fill {f.Side} {fill.Qty} {fill.Symbol} @ {fill.Price:F2} (realized {realized:F2})");
         }
 
         /// <summary>Append newly-closed bars and, when the clock moved, run one portfolio bar. True when a bar was dispatched.</summary>
@@ -388,7 +470,13 @@ namespace Omnipotent.Services.OmniTrader.Sessions
             }
 
             // Live.
-            if (!IsArmed) return Reject(req, "Deployment not armed for live trading");
+            if (!IsArmed || desk == null) return Reject(req, "Deployment not armed for live trading");
+            if (LiveOrderGate.BlockReason(DeploymentId, Config.StrategyClass) is { } blocked)
+            {
+                Disarm();
+                err($"[{DeploymentId}] disarmed: {blocked}", null);
+                return Reject(req, $"Blocked by the firm's emergency controls: {blocked}");
+            }
             if (await orderRepo.ExistsByIntentAsync(DeploymentId, req.IntentId, ct)) return Reject(req, "duplicate intent_id");
             var outcome = risk.Check(req, Mark(req.Symbol), out string? reason);
             if (outcome != RiskCheckOutcome.Allow)
@@ -397,17 +485,8 @@ namespace Omnipotent.Services.OmniTrader.Sessions
                 try { await orderRepo.InsertAsync(rj, ct); } catch { }
                 return rj;
             }
-            var placed = await exchange!.PlaceOrderAsync(DeploymentId, WithLeverage(req), ct);
-            if (placed.Status != OrderStatus.Rejected)
-            {
-                // Optimistic position/cash update at the current mark (reconciled periodically).
-                decimal mark = Mark(req.Symbol);
-                decimal signed = req.Side == OrderSide.Buy ? req.Qty : -req.Qty;
-                livePositions[req.Symbol] = (livePositions.TryGetValue(req.Symbol, out var cur) ? cur : 0m) + signed;
-                liveQuote -= signed * mark;
-            }
-            try { await orderRepo.InsertAsync(placed, ct); } catch { }
-            return placed;
+            // Written before it is sent; the book moves when the venue reports fills (TendLiveAsync).
+            return await desk.PlaceAsync(WithLeverage(req), ct);
         }
 
         private async Task CancelByIntentAsync(string intentId, CancellationToken ct)
@@ -417,7 +496,7 @@ namespace Omnipotent.Services.OmniTrader.Sessions
                 var match = simState.OpenOrders.FirstOrDefault(o => o.IntentId == intentId);
                 if (match != null) await router.CancelOrderAsync(match, ct);
             }
-            // Live cancels are venue-managed (bracket close orders); explicit cancel omitted here.
+            else if (desk != null) await desk.CancelByIntentAsync(intentId);
         }
 
         private async Task OnPaperFillAsync(FillEvent fill)

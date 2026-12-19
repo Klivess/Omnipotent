@@ -6,6 +6,7 @@ using Omnipotent.Services.OmniTrader.Research.Alpha;
 using Omnipotent.Services.OmniTrader.Strategy;
 using Omnipotent.Services.OmniTrader.Strategy.Params;
 using Omnipotent.Services.OmniTrader.Studio;
+using System.Reflection;
 using System.Text.RegularExpressions;
 
 namespace Omnipotent.Services.OmniTrader.Sessions
@@ -192,7 +193,7 @@ namespace Omnipotent.Services.OmniTrader.Sessions
 
             // ── interval ─────────────────────────────────────────────────────────
             TimeInterval? evaluatedInterval = cand?.Interval ?? studio?.DefaultInterval;
-            TimeInterval interval = ParseInterval(req.Interval) ?? evaluatedInterval ?? TimeInterval.OneHour;
+            TimeInterval interval = ParseInterval(req.Interval) ?? evaluatedInterval ?? DefaultIntervalFor(d);
 
             // ── what it trades ───────────────────────────────────────────────────
             var defaults = DefaultParameters(d);
@@ -501,6 +502,19 @@ namespace Omnipotent.Services.OmniTrader.Sessions
         }
 
         /// <summary>The strategy's declared defaults, as the lab ran it (it never tunes before scoring).</summary>
+        /// <summary>
+        /// The bar size to deploy a strategy on when nothing tested or chose one. Every built-in used to get
+        /// 1h, so Cross-Sectional Momentum's 30-day lookback and 100-day regime average counted hours.
+        /// </summary>
+        public static TimeInterval DefaultIntervalFor(StrategyDescriptor d)
+        {
+            var declared = d.Type.GetCustomAttribute<TradingStrategyAttribute>()?.DefaultInterval ?? default;
+            if (Enum.IsDefined(declared)) return declared;
+            bool daily = d.Parameters.Any(p => Regex.IsMatch(p.Name, "Days?$|Days[A-Z_]", RegexOptions.None)
+                || Regex.IsMatch(p.Label, @"\bdays?\b", RegexOptions.IgnoreCase));
+            return daily ? TimeInterval.OneDay : TimeInterval.OneHour;
+        }
+
         public static Dictionary<string, object?> DefaultParameters(StrategyDescriptor d)
         {
             var map = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);

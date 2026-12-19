@@ -53,14 +53,26 @@ global using Omnipotent.Services.OmniTrader.Technicals;
 global using Omnipotent.Services.OmniTrader.Scripting;
 ";
 
-        /// <summary>Namespaces a script may use (prefix match on the symbol's namespace).</summary>
-        private static readonly string[] AllowedNamespaces =
+        /// <summary>System namespaces a script may use, matched exactly. A prefix match on "System.Linq" let in
+        /// System.Linq.Expressions, whose string-named Call/Property and Lambda().Compile() reach reflection.</summary>
+        private static readonly HashSet<string> AllowedNamespaces = new(StringComparer.Ordinal)
         {
-            "System.Collections", "System.Linq", "System.Text", "System.Globalization", "System.Numerics", "System.Buffers",
+            "System.Collections", "System.Collections.Generic", "System.Collections.Concurrent", "System.Collections.Immutable",
+            "System.Collections.ObjectModel", "System.Collections.Specialized", "System.Collections.Frozen",
+            "System.Linq", "System.Text", "System.Text.RegularExpressions", "System.Globalization",
+            "System.Numerics", "System.Buffers", "System.Buffers.Binary", "System.Buffers.Text",
             "System.Threading.Tasks",
+        };
+
+        /// <summary>The trading API, matched by prefix (everything under these is trading code).</summary>
+        private static readonly string[] AllowedPrefixes =
+        {
             "Omnipotent.Services.OmniTrader.Contracts", "Omnipotent.Services.OmniTrader.Strategy",
             "Omnipotent.Services.OmniTrader.Technicals", "Omnipotent.Services.OmniTrader.Scripting",
         };
+
+        /// <summary>Namespaces whose types hand out reflection: no member may return one of their types.</summary>
+        private static readonly string[] ReflectiveNamespaces = { "System.Reflection", "System.Linq.Expressions", "System.Runtime.Loader", "System.Runtime.InteropServices" };
 
         /// <summary>Types in the root System namespace (or allowed ones) that a script may not touch.</summary>
         private static readonly HashSet<string> DeniedTypes = new(StringComparer.Ordinal)
@@ -69,6 +81,8 @@ global using Omnipotent.Services.OmniTrader.Scripting;
             "System.Runtime.CompilerServices.Unsafe", "System.Threading.Tasks.Parallel", "System.Threading.Tasks.TaskFactory",
             "System.Threading.Tasks.TaskScheduler", "System.AppContext", "System.Delegate", "System.MulticastDelegate",
             "System.Buffers.ArrayPool`1",
+            // PLINQ runs script code on pool threads.
+            "System.Linq.ParallelEnumerable", "System.Linq.ParallelQuery", "System.Linq.ParallelQuery`1",
             // The guard and the compiler are for the host, not the script.
             "Omnipotent.Services.OmniTrader.Scripting.ScriptGuard", "Omnipotent.Services.OmniTrader.Scripting.ScriptCompiler",
         };
@@ -136,7 +150,7 @@ global using Omnipotent.Services.OmniTrader.Scripting;
                 return new ScriptCompileResult { Success = false, Diagnostics = diagnostics, ElapsedMs = sw.Elapsed.TotalMilliseconds };
 
             // 3. Guard injection, then the build that actually runs.
-            var guarded = (CSharpSyntaxTree)CSharpSyntaxTree.Create((CSharpSyntaxNode)new GuardRewriter().Visit(tree.GetRoot()), parse, "strategy.cs");
+            var guarded = (CSharpSyntaxTree)CSharpSyntaxTree.Create((CSharpSyntaxNode)new GuardRewriter(model).Visit(tree.GetRoot()), parse, "strategy.cs");
             var final = CSharpCompilation.Create(assemblyName, new[] { usings, guarded }, References.Value, options);
             using var ms = new MemoryStream();
             var emit = final.Emit(ms);
@@ -289,6 +303,12 @@ global using Omnipotent.Services.OmniTrader.Scripting;
                     return member.StartsWith("System.DateTime", StringComparison.Ordinal)
                         ? $"{symbol.ContainingType?.Name}.{symbol.Name} reads the wall clock; use Time (the bar's timestamp)."
                         : $"{symbol.ContainingType?.Name}.{symbol.Name} is not available to strategies.";
+
+                // An allowed member must not hand back a Type, a reflection object or an expression tree
+                // (Exception.TargetSite returns a MethodBase), or the script reaches Invoke without naming it.
+                var returned = symbol switch { IMethodSymbol m => m.ReturnType, IPropertySymbol p => p.Type, IFieldSymbol f => f.Type, _ => null };
+                if (returned != null && IsReflective(returned))
+                    return $"{symbol.ContainingType?.Name}.{symbol.Name} returns {returned.ToDisplayString()}, which is not available to strategies.";
             }
 
             string nsName = type.ContainingNamespace?.ToDisplayString() ?? "";
@@ -314,20 +334,61 @@ global using Omnipotent.Services.OmniTrader.Scripting;
         }
 
         private static bool IsAllowedNamespace(string ns)
-            => AllowedNamespaces.Any(a => ns == a || ns.StartsWith(a + ".", StringComparison.Ordinal));
+            => AllowedNamespaces.Contains(ns) || AllowedPrefixes.Any(a => ns == a || ns.StartsWith(a + ".", StringComparison.Ordinal));
+
+        private static bool IsReflective(ITypeSymbol type)
+        {
+            if (type is IArrayTypeSymbol array) return IsReflective(array.ElementType);
+            if (type is ITypeParameterSymbol) return false;
+            if (Definition(type) is "System.Type" or "System.Delegate" or "System.MulticastDelegate") return true;
+            string ns = type.ContainingNamespace?.ToDisplayString() ?? "";
+            if (ReflectiveNamespaces.Any(r => ns == r || ns.StartsWith(r + ".", StringComparison.Ordinal))) return true;
+            return type is INamedTypeSymbol named && named.TypeArguments.Any(IsReflective);
+        }
 
         // ── guard injection ──────────────────────────────────────────────────────
 
+        /// <summary>
+        /// Bounds every loop and every way script code can call itself. A StackOverflowException cannot be
+        /// caught and ends the whole process, so every body the script declares starts with a check:
+        /// methods, local functions, constructors, accessors, operators and lambdas take a depth scope;
+        /// async and iterator bodies (which resume later, maybe on another thread) and field initializers
+        /// (which run before any constructor body) take the stateless stack probe.
+        /// </summary>
         private sealed class GuardRewriter : CSharpSyntaxRewriter
         {
-            private static StatementSyntax Tick() => SyntaxFactory.ParseStatement("global::Omnipotent.Services.OmniTrader.Scripting.ScriptGuard.Tick();");
-            private static StatementSyntax Enter() => SyntaxFactory.ParseStatement("using var __omniGuard = global::Omnipotent.Services.OmniTrader.Scripting.ScriptGuard.Enter();");
+            private const string Guard = "global::Omnipotent.Services.OmniTrader.Scripting.ScriptGuard";
+            private readonly SemanticModel model;
+
+            public GuardRewriter(SemanticModel model) => this.model = model;
+
+            private static StatementSyntax Tick() => SyntaxFactory.ParseStatement($"{Guard}.Tick();");
+            private static StatementSyntax Enter() => SyntaxFactory.ParseStatement($"using var __omniGuard = {Guard}.Enter();");
+            private static StatementSyntax Probe() => SyntaxFactory.ParseStatement($"{Guard}.Probe();");
 
             private static StatementSyntax WithTick(StatementSyntax body)
             {
                 var block = body as BlockSyntax ?? SyntaxFactory.Block(body);
                 return block.WithStatements(block.Statements.Insert(0, Tick()));
             }
+
+            private static BlockSyntax Prepend(BlockSyntax body, StatementSyntax first) => body.WithStatements(body.Statements.Insert(0, first));
+
+            /// <summary>An expression body as a block that checks first.</summary>
+            private static BlockSyntax Guarded(ExpressionSyntax expr, bool returns, StatementSyntax first)
+            {
+                StatementSyntax stmt = expr is ThrowExpressionSyntax t ? SyntaxFactory.ThrowStatement(t.Expression)
+                    : returns ? SyntaxFactory.ReturnStatement(expr)
+                    : SyntaxFactory.ExpressionStatement(expr);
+                return SyntaxFactory.Block(first, stmt);
+            }
+
+            /// <summary>Whether an expression body is the value returned (not void, nor an async Task/ValueTask).</summary>
+            private static bool Returns(IMethodSymbol? method)
+                => method != null && !method.ReturnsVoid && (!method.IsAsync || method.ReturnType is INamedTypeSymbol { IsGenericType: true });
+
+            private static bool IsAsync(SyntaxTokenList modifiers) => modifiers.Any(SyntaxKind.AsyncKeyword);
+            private static bool ContainsYield(SyntaxNode node) => node.DescendantNodes().OfType<YieldStatementSyntax>().Any();
 
             public override SyntaxNode? VisitForStatement(ForStatementSyntax node)
             {
@@ -362,28 +423,122 @@ global using Omnipotent.Services.OmniTrader.Scripting;
             public override SyntaxNode? VisitMethodDeclaration(MethodDeclarationSyntax node)
             {
                 var visited = (MethodDeclarationSyntax)base.VisitMethodDeclaration(node)!;
-                if (visited.Modifiers.Any(SyntaxKind.AsyncKeyword) || visited.Modifiers.Any(SyntaxKind.AbstractKeyword)) return visited;
-                if (visited.Body != null) return visited.WithBody(visited.Body.WithStatements(visited.Body.Statements.Insert(0, Enter())));
-                if (visited.ExpressionBody != null)
-                {
-                    bool isVoid = visited.ReturnType is PredefinedTypeSyntax p && p.Keyword.IsKind(SyntaxKind.VoidKeyword);
-                    if (ContainsYield(visited)) return visited;
-                    StatementSyntax stmt = isVoid
-                        ? SyntaxFactory.ExpressionStatement(visited.ExpressionBody.Expression)
-                        : SyntaxFactory.ReturnStatement(visited.ExpressionBody.Expression);
-                    return visited.WithExpressionBody(null).WithSemicolonToken(default).WithBody(SyntaxFactory.Block(Enter(), stmt));
-                }
-                return visited;
+                if (visited.Body == null && visited.ExpressionBody == null) return visited;
+                var first = IsAsync(visited.Modifiers) || ContainsYield(visited) ? Probe() : Enter();
+                if (visited.Body != null) return visited.WithBody(Prepend(visited.Body, first));
+                var body = Guarded(visited.ExpressionBody!.Expression, Returns(model.GetDeclaredSymbol(node)), first);
+                return visited.WithExpressionBody(null).WithSemicolonToken(default).WithBody(body);
             }
 
             public override SyntaxNode? VisitLocalFunctionStatement(LocalFunctionStatementSyntax node)
             {
                 var visited = (LocalFunctionStatementSyntax)base.VisitLocalFunctionStatement(node)!;
-                if (visited.Modifiers.Any(SyntaxKind.AsyncKeyword) || visited.Body == null) return visited;
-                return visited.WithBody(visited.Body.WithStatements(visited.Body.Statements.Insert(0, Enter())));
+                if (visited.Body == null && visited.ExpressionBody == null) return visited;
+                var first = IsAsync(visited.Modifiers) || ContainsYield(visited) ? Probe() : Enter();
+                if (visited.Body != null) return visited.WithBody(Prepend(visited.Body, first));
+                var body = Guarded(visited.ExpressionBody!.Expression, Returns(model.GetDeclaredSymbol(node) as IMethodSymbol), first);
+                return visited.WithExpressionBody(null).WithSemicolonToken(default).WithBody(body);
             }
 
-            private static bool ContainsYield(SyntaxNode node) => node.DescendantNodes().OfType<YieldStatementSyntax>().Any();
+            public override SyntaxNode? VisitConstructorDeclaration(ConstructorDeclarationSyntax node)
+            {
+                var visited = (ConstructorDeclarationSyntax)base.VisitConstructorDeclaration(node)!;
+                if (visited.Body != null) return visited.WithBody(Prepend(visited.Body, Enter()));
+                if (visited.ExpressionBody == null) return visited;
+                return visited.WithExpressionBody(null).WithSemicolonToken(default).WithBody(Guarded(visited.ExpressionBody.Expression, false, Enter()));
+            }
+
+            public override SyntaxNode? VisitOperatorDeclaration(OperatorDeclarationSyntax node)
+            {
+                var visited = (OperatorDeclarationSyntax)base.VisitOperatorDeclaration(node)!;
+                if (visited.Body != null) return visited.WithBody(Prepend(visited.Body, Enter()));
+                if (visited.ExpressionBody == null) return visited;
+                var body = Guarded(visited.ExpressionBody.Expression, Returns(model.GetDeclaredSymbol(node)), Enter());
+                return visited.WithExpressionBody(null).WithSemicolonToken(default).WithBody(body);
+            }
+
+            public override SyntaxNode? VisitConversionOperatorDeclaration(ConversionOperatorDeclarationSyntax node)
+            {
+                var visited = (ConversionOperatorDeclarationSyntax)base.VisitConversionOperatorDeclaration(node)!;
+                if (visited.Body != null) return visited.WithBody(Prepend(visited.Body, Enter()));
+                if (visited.ExpressionBody == null) return visited;
+                return visited.WithExpressionBody(null).WithSemicolonToken(default).WithBody(Guarded(visited.ExpressionBody.Expression, true, Enter()));
+            }
+
+            // get/set/init/add/remove with a body; auto-accessors have none and run no script code.
+            public override SyntaxNode? VisitAccessorDeclaration(AccessorDeclarationSyntax node)
+            {
+                var visited = (AccessorDeclarationSyntax)base.VisitAccessorDeclaration(node)!;
+                if (visited.Body == null && visited.ExpressionBody == null) return visited;
+                var first = ContainsYield(visited) ? Probe() : Enter();
+                if (visited.Body != null) return visited.WithBody(Prepend(visited.Body, first));
+                var body = Guarded(visited.ExpressionBody!.Expression, Returns(model.GetDeclaredSymbol(node) as IMethodSymbol), first);
+                return visited.WithExpressionBody(null).WithSemicolonToken(default).WithBody(body);
+            }
+
+            // `double Edge => Edge * 0.5;` becomes `double Edge { get { Enter(); return Edge * 0.5; } }`.
+            public override SyntaxNode? VisitPropertyDeclaration(PropertyDeclarationSyntax node)
+            {
+                var visited = (PropertyDeclarationSyntax)base.VisitPropertyDeclaration(node)!;
+                if (visited.ExpressionBody == null) return visited;
+                return visited.WithExpressionBody(null).WithSemicolonToken(default).WithAccessorList(GetOnly(visited.ExpressionBody.Expression));
+            }
+
+            public override SyntaxNode? VisitIndexerDeclaration(IndexerDeclarationSyntax node)
+            {
+                var visited = (IndexerDeclarationSyntax)base.VisitIndexerDeclaration(node)!;
+                if (visited.ExpressionBody == null) return visited;
+                return visited.WithExpressionBody(null).WithSemicolonToken(default).WithAccessorList(GetOnly(visited.ExpressionBody.Expression));
+            }
+
+            private static AccessorListSyntax GetOnly(ExpressionSyntax expr)
+                => SyntaxFactory.AccessorList(SyntaxFactory.SingletonList(
+                    SyntaxFactory.AccessorDeclaration(SyntaxKind.GetAccessorDeclaration, Guarded(expr, true, Enter()))));
+
+            public override SyntaxNode? VisitParenthesizedLambdaExpression(ParenthesizedLambdaExpressionSyntax node)
+                => GuardFunction(node, (AnonymousFunctionExpressionSyntax)base.VisitParenthesizedLambdaExpression(node)!);
+
+            public override SyntaxNode? VisitSimpleLambdaExpression(SimpleLambdaExpressionSyntax node)
+                => GuardFunction(node, (AnonymousFunctionExpressionSyntax)base.VisitSimpleLambdaExpression(node)!);
+
+            public override SyntaxNode? VisitAnonymousMethodExpression(AnonymousMethodExpressionSyntax node)
+                => GuardFunction(node, (AnonymousFunctionExpressionSyntax)base.VisitAnonymousMethodExpression(node)!);
+
+            private SyntaxNode GuardFunction(AnonymousFunctionExpressionSyntax original, AnonymousFunctionExpressionSyntax visited)
+            {
+                // A lambda converted to an expression tree must stay an expression; it is data, not a call.
+                if (model.GetTypeInfo(original).ConvertedType is { } target
+                    && target.ContainingNamespace?.ToDisplayString() == "System.Linq.Expressions") return visited;
+                var first = IsAsync(visited.Modifiers) ? Probe() : Enter();
+                if (visited.Block != null) return visited.WithBlock(Prepend(visited.Block, first));
+                if (visited.ExpressionBody == null || model.GetSymbolInfo(original).Symbol is not IMethodSymbol method) return visited;
+                return visited.WithExpressionBody(null).WithBlock(Guarded(visited.ExpressionBody, Returns(method), first));
+            }
+
+            // Field and property initializers run before any constructor body, so a class whose initializer
+            // builds another script object (that builds this one) recursed with nothing in the way.
+            public override SyntaxNode? VisitClassDeclaration(ClassDeclarationSyntax node)
+                => WithInitializerProbe((TypeDeclarationSyntax)base.VisitClassDeclaration(node)!);
+
+            public override SyntaxNode? VisitStructDeclaration(StructDeclarationSyntax node)
+                => WithInitializerProbe((TypeDeclarationSyntax)base.VisitStructDeclaration(node)!);
+
+            public override SyntaxNode? VisitRecordDeclaration(RecordDeclarationSyntax node)
+                => WithInitializerProbe((TypeDeclarationSyntax)base.VisitRecordDeclaration(node)!);
+
+            private static TypeDeclarationSyntax WithInitializerProbe(TypeDeclarationSyntax type)
+            {
+                bool initializes = type.Members.Any(m => m switch
+                {
+                    FieldDeclarationSyntax f => !f.Modifiers.Any(SyntaxKind.StaticKeyword) && !f.Modifiers.Any(SyntaxKind.ConstKeyword)
+                        && f.Declaration.Variables.Any(v => v.Initializer != null),
+                    PropertyDeclarationSyntax p => !p.Modifiers.Any(SyntaxKind.StaticKeyword) && p.Initializer != null,
+                    _ => false,
+                });
+                if (!initializes) return type;
+                var probe = SyntaxFactory.ParseMemberDeclaration($"private readonly bool __omniProbe = {Guard}.Probe();")!;
+                return type.WithMembers(type.Members.Insert(0, probe));
+            }
         }
     }
 }

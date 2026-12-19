@@ -83,6 +83,10 @@ namespace Omnipotent.Services.OmniTrader.Strategy
         /// </summary>
         public bool RequiresUniverse { get; init; }
 
+        /// <summary>The bar size the strategy is written for, used when a deployment names none. Unset (0)
+        /// lets the planner judge from the parameters (day-named lookbacks mean daily bars).</summary>
+        public TimeInterval DefaultInterval { get; init; }
+
         public TradingStrategyAttribute(string name, string description)
         {
             Name = name;
