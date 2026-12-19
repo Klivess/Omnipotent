@@ -20,6 +20,10 @@ public sealed class StewardCostSimulatorMaterializer
     private const int MaxQueuedCustom = 8;
     private const int MaxPreparedCustom = 16;
     private static readonly TimeSpan MaxDefaultAge = TimeSpan.FromMinutes(2);
+    /// <summary>A default snapshot older than this is still served, and a rebuild is queued behind it.</summary>
+    private static readonly TimeSpan DefaultRefreshAge = TimeSpan.FromMinutes(1);
+    /// <summary>The fewest seconds between two default rebuilds, however often the page asks.</summary>
+    private static readonly TimeSpan MinDefaultInterval = TimeSpan.FromSeconds(20);
     private static readonly TimeSpan MaxCustomAge = TimeSpan.FromMinutes(10);
     private readonly Func<IReadOnlyDictionary<string, CostSimulationSnapshot>> buildDefaults;
     private readonly Func<AnalyticsRange, bool, CostSimulationSnapshot> buildCustom;
@@ -79,8 +83,11 @@ public sealed class StewardCostSimulatorMaterializer
             && now.Ticks - prepared.AsOfTicks <= (customRange == null ? MaxDefaultAge : MaxCustomAge).Ticks
             && prepared.AsOfTicks <= now.AddMinutes(1).Ticks)
         {
-            if (customRange != null && now.Ticks - prepared.AsOfTicks > TimeSpan.FromMinutes(1).Ticks)
-                QueueCustom(key, customRange, includeArchived);
+            if (now.Ticks - prepared.AsOfTicks > DefaultRefreshAge.Ticks)
+            {
+                if (customRange != null) QueueCustom(key, customRange, includeArchived);
+                else WakeDefault();
+            }
             return new CostSimulatorReadResult(prepared.Json, false, false, requiredAfter,
                 canonicalFrom, canonicalTo);
         }
@@ -129,10 +136,25 @@ public sealed class StewardCostSimulatorMaterializer
         _ = Task.Run(() => RunCustomAsync(ct), ct);
     }
 
+    // Builds only when a read asks for it (a missing, ageing or forced snapshot). Rebuilding on a
+    // 20 s timer parsed every Steward's whole usage journal and rewrote 16 files three times a
+    // minute, all day, whether or not anyone opened the cost page.
     private async Task RunDefaultsAsync(CancellationToken ct)
     {
+        DateTime lastBuild = DateTime.MinValue;
         while (!ct.IsCancellationRequested)
         {
+            try
+            {
+                await defaultWake.WaitAsync(ct);
+                TimeSpan sinceLast = DateTime.UtcNow - lastBuild;
+                if (sinceLast < MinDefaultInterval) await Task.Delay(MinDefaultInterval - sinceLast, ct);
+                // Requests that arrived during the pause are served by this build.
+                defaultWake.Wait(0);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
+
+            lastBuild = DateTime.UtcNow;
             try
             {
                 var snapshots = buildDefaults();
@@ -150,9 +172,6 @@ public sealed class StewardCostSimulatorMaterializer
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
             catch (Exception ex) { log($"Cost simulator default refresh failed: {ex.Message}"); }
-
-            try { await defaultWake.WaitAsync(TimeSpan.FromSeconds(20), ct); }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
         }
     }
 
