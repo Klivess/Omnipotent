@@ -96,6 +96,13 @@ namespace Omnipotent.Services.OmniTrader.Backtesting
                     continue;
                 }
 
+                // Claimed atomically: the same id can sit in two channels (restored on a restart while
+                // an earlier queue still runs), and only one worker may run it.
+                bool claimed;
+                try { claimed = await jobRepo.TryStartAsync(row.Id, DateTime.UtcNow, ct); }
+                catch (Exception ex) when (!ct.IsCancellationRequested) { err($"Failed to start backtest job {jobId}", ex); continue; }
+                if (!claimed) continue;
+
                 Interlocked.Increment(ref running);
                 try
                 {
@@ -134,8 +141,6 @@ namespace Omnipotent.Services.OmniTrader.Backtesting
 
         private async Task RunSingleJobAsync(BacktestJobRow row, CancellationToken ct)
         {
-            await jobRepo.StartAsync(row.Id, DateTime.UtcNow, ct);
-
             Func<double, int, int, Task> onProgress = async (pct, done, total) =>
             {
                 try { await jobRepo.UpdateProgressAsync(row.Id, pct, done, total, ct); } catch { }
@@ -271,7 +276,7 @@ namespace Omnipotent.Services.OmniTrader.Backtesting
                 result.Validation = await GenericValidation.RunAsync(
                     input, config, baseParams, schema,
                     p => { var s = registry.CreateInstance(config.StrategyClass); StrategyParams.Apply(s, p); return s; },
-                    result, config.Validation, ct);
+                    result, config.Validation, ct, cancellationCheck);
             }
             return result;
         }

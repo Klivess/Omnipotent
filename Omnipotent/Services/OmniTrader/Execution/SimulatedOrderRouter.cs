@@ -206,10 +206,12 @@ namespace Omnipotent.Services.OmniTrader.Execution
 
             // Snapshot to allow mutation during iteration.
             var toCheck = state.OpenOrders.ToList();
-            foreach (var intent in toCheck)
+            foreach (var snapshot in toCheck)
             {
+                // By id: a bracket leg resized earlier this bar is a new object with the same id.
+                var intent = state.OpenOrders.Find(o => o.Id == snapshot.Id);
+                if (intent == null) continue; // OCO sibling already cancelled this bar
                 if (intent.Status != OrderStatus.Open && intent.Status != OrderStatus.PartiallyFilled) continue;
-                if (!state.OpenOrders.Contains(intent)) continue; // OCO sibling already cancelled this bar
                 var req = intent.Request;
                 var trigger = TriggerPrice(req, candle);
                 if (trigger == null) continue;
@@ -402,7 +404,9 @@ namespace Omnipotent.Services.OmniTrader.Execution
         /// Maintain the protective bracket for a symbol after a fill. If the position is now flat, cancel
         /// any open bracket (this is also how OCO works — one leg filling flattens the book and removes the
         /// sibling). If the fill was a bracket entry (carried TP/SL), (re)register protective conditional
-        /// orders sized to the full position.
+        /// orders sized to the full position. Any other fill leaves the bracket in place but trims each
+        /// leg to the position (and drops a leg that would now add to it), so a partial close can never
+        /// leave a leg that flips the book when it triggers.
         /// </summary>
         private void SyncBrackets(string symbol, OrderRequest entryReq)
         {
@@ -426,6 +430,45 @@ namespace Omnipotent.Services.OmniTrader.Execution
                 if (entryReq.TakeProfitPrice.HasValue)
                     AddProtective(symbol, group, OrderType.TakeProfit, closeSide, qty, limit: entryReq.TakeProfitPrice.Value);
             }
+            else
+            {
+                decimal qty = Math.Abs(pos.Qty);
+                var closeSide = pos.Qty > 0m ? OrderSide.Sell : OrderSide.Buy;
+                for (int i = state.OpenOrders.Count - 1; i >= 0; i--)
+                {
+                    var leg = state.OpenOrders[i];
+                    if (leg.OcoGroup != group) continue;
+                    if (leg.Request.Side != closeSide) state.OpenOrders.RemoveAt(i);
+                    else if (leg.Request.Qty > qty) state.OpenOrders[i] = WithQty(leg, qty);
+                }
+            }
+        }
+
+        private static OrderIntent WithQty(OrderIntent leg, decimal qty)
+        {
+            var r = leg.Request;
+            return new OrderIntent
+            {
+                Id = leg.Id,
+                IntentId = leg.IntentId,
+                DeploymentId = leg.DeploymentId,
+                Request = new OrderRequest
+                {
+                    IntentId = r.IntentId,
+                    Side = r.Side,
+                    Type = r.Type,
+                    Symbol = r.Symbol,
+                    Qty = qty,
+                    LimitPrice = r.LimitPrice,
+                    StopPrice = r.StopPrice,
+                    Leverage = r.Leverage,
+                },
+                Status = leg.Status,
+                PlacedUtc = leg.PlacedUtc,
+                ExchangeOrderId = leg.ExchangeOrderId,
+                Error = leg.Error,
+                OcoGroup = leg.OcoGroup,
+            };
         }
 
         private void AddProtective(string symbol, string group, OrderType type, OrderSide side, decimal qty, decimal? stop = null, decimal? limit = null)
@@ -509,10 +552,12 @@ namespace Omnipotent.Services.OmniTrader.Execution
             }
 
             var toCheck = state.OpenOrders.ToList();
-            foreach (var intent in toCheck)
+            foreach (var snapshot in toCheck)
             {
+                // By id: a bracket leg resized earlier this bar is a new object with the same id.
+                var intent = state.OpenOrders.Find(o => o.Id == snapshot.Id);
+                if (intent == null) continue; // OCO sibling already cancelled this bar
                 if (intent.Status != OrderStatus.Open && intent.Status != OrderStatus.PartiallyFilled) continue;
-                if (!state.OpenOrders.Contains(intent)) continue; // OCO sibling already cancelled this bar
                 var req = intent.Request;
                 if (!bar.TryGetValue(req.Symbol, out var candle)) continue;
                 var trigger = TriggerPrice(req, candle);

@@ -30,6 +30,9 @@ namespace Omnipotent.Services.OmniTrader.Backtesting.Validation
         /// <paramref name="sessionFactory"/> builds a fresh session for (params, slicedInput) using the
         /// caller's cost config. <paramref name="inSampleDays"/>/<paramref name="oosDays"/> are window
         /// lengths in days; <paramref name="warmupDays"/> is the history each run needs before it can trade.
+        /// Windows are clamped (OOS and in-sample at least one bar, warmup not negative) so the fold
+        /// cursor always advances. <paramref name="cancellationCheck"/> is the job's cancel flag, polled
+        /// before every run.
         /// </summary>
         public static async Task<Result> RunAsync<TParam>(
             PortfolioInput input,
@@ -39,8 +42,12 @@ namespace Omnipotent.Services.OmniTrader.Backtesting.Validation
             int inSampleDays,
             int oosDays,
             int warmupDays,
-            CancellationToken ct = default)
+            CancellationToken ct = default,
+            Func<Task<bool>>? cancellationCheck = null)
         {
+            inSampleDays = Math.Max(1, inSampleDays);
+            oosDays = Math.Max(1, oosDays);
+            warmupDays = Math.Max(0, warmupDays);
             var dates = MasterDates(input);
             if (paramGrid.Count == 0 || dates.Count < warmupDays + inSampleDays + oosDays)
                 return new Result();
@@ -48,7 +55,10 @@ namespace Omnipotent.Services.OmniTrader.Backtesting.Validation
             var stitched = new List<EquityPoint> { new() { Ts = dates[0], MarkPrice = 0m, QuoteBalance = initialEquity, BaseBalance = 0m, Equity = initialEquity } };
             decimal running = initialEquity;
             var folds = new List<FoldResult>();
+            // Per-period (de-annualised) in-sample Sharpes: DeflatedSharpe compares them with the
+            // per-period Sharpe of the stitched curve.
             var pooledInSampleSharpes = new List<double>();
+            double barsPerYear = 0;
 
             int cursor = warmupDays;
             while (cursor + inSampleDays + oosDays <= dates.Count)
@@ -66,14 +76,17 @@ namespace Omnipotent.Services.OmniTrader.Backtesting.Validation
                 decimal bestSharpe = decimal.MinValue;
                 foreach (var p in paramGrid)
                 {
-                    ct.ThrowIfCancellationRequested();
+                    await ThrowIfCancelledAsync(cancellationCheck, ct);
                     var r = await sessionFactory(p, inSlice).RunPortfolioAsync(ct);
-                    pooledInSampleSharpes.Add((double)r.SharpeRatio);
+                    double runBarsPerYear = r.BarsPerYear > 0 ? r.BarsPerYear : 252;
+                    if (barsPerYear <= 0) barsPerYear = runBarsPerYear;
+                    pooledInSampleSharpes.Add((double)r.SharpeRatio / Math.Sqrt(runBarsPerYear));
                     if (r.SharpeRatio > bestSharpe) { bestSharpe = r.SharpeRatio; best = p; }
                 }
 
                 // ── Out-of-sample evaluation of the chosen params ──────────────────
                 var oosSlice = Slice(input, oosRunStart, oosEnd);
+                await ThrowIfCancelledAsync(cancellationCheck, ct);
                 var oosRes = await sessionFactory(best, oosSlice).RunPortfolioAsync(ct);
 
                 // Stitch only the OOS-period returns onto the running equity.
@@ -95,7 +108,8 @@ namespace Omnipotent.Services.OmniTrader.Backtesting.Validation
             }
 
             var (maxDD, maxDDPct) = BacktestMetrics.MaxDrawdown(stitched);
-            decimal stitchedSharpe = BacktestMetrics.Sharpe(stitched);
+            if (barsPerYear <= 0) barsPerYear = 252;
+            decimal stitchedSharpe = BacktestMetrics.Sharpe(stitched, barsPerYear);
             decimal pnlPct = initialEquity == 0m ? 0m : (running - initialEquity) / initialEquity * 100m;
 
             double trialStd = StdDev(pooledInSampleSharpes);
@@ -110,9 +124,17 @@ namespace Omnipotent.Services.OmniTrader.Backtesting.Validation
                 Folds = folds.Count,
                 TrialsPerFold = paramGrid.Count,
                 DeflatedSharpe = dsr.Dsr,
-                ExpectedMaxSharpe = dsr.ExpectedMaxSharpe,
+                // Annualised, like OosSharpe beside it.
+                ExpectedMaxSharpe = dsr.ExpectedMaxSharpe * Math.Sqrt(barsPerYear),
                 FoldResults = folds,
             };
+        }
+
+        private static async Task ThrowIfCancelledAsync(Func<Task<bool>>? cancellationCheck, CancellationToken ct)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (cancellationCheck != null && await cancellationCheck())
+                throw new OperationCanceledException("Backtest cancelled by user");
         }
 
         /// <summary>A small, sane default grid over the spec's sweep ranges (keeps runtime bounded).</summary>

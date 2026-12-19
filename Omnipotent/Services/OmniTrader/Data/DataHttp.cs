@@ -37,7 +37,7 @@ namespace Omnipotent.Services.OmniTrader.Data
                 using var resp = await (client ?? Browser).GetAsync(url, ct);
                 string body = await resp.Content.ReadAsStringAsync(ct);
                 if (!resp.IsSuccessStatusCode)
-                    throw new HttpRequestException($"{source} {(int)resp.StatusCode}");
+                    throw new HttpRequestException($"{source} {(int)resp.StatusCode}", null, resp.StatusCode);
                 SourceHealth.Success(source, sw.Elapsed.TotalMilliseconds, category);
                 return body;
             }
@@ -62,7 +62,7 @@ namespace Omnipotent.Services.OmniTrader.Data
                 using var content = new StringContent(json, System.Text.Encoding.UTF8, "application/json");
                 using var resp = await (client ?? Research).PostAsync(url, content, ct);
                 string body = await resp.Content.ReadAsStringAsync(ct);
-                if (!resp.IsSuccessStatusCode) throw new HttpRequestException($"{source} {(int)resp.StatusCode}");
+                if (!resp.IsSuccessStatusCode) throw new HttpRequestException($"{source} {(int)resp.StatusCode}", null, resp.StatusCode);
                 SourceHealth.Success(source, sw.Elapsed.TotalMilliseconds, category);
                 return body;
             }

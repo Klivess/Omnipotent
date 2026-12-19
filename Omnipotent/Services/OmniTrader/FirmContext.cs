@@ -92,13 +92,14 @@ namespace Omnipotent.Services.OmniTrader
             // stopped trading, and when, would defeat the point of having the control.
             Emergency = new EmergencyControls((action, detail) =>
             {
-                _ = Audit.AppendAsync("emergency-controls", action, "firm", detail);
+                LogIfFaulted(Audit.AppendAsync("emergency-controls", action, "firm", detail),
+                    $"emergency-control audit row for {action} was not written ({detail})");
                 _ = parent.ServiceLog($"[emergency] {action}: {detail}");
                 if (action == "safe_mode_entered")
-                    _ = Alerts.CriticalAsync("risk", "Safe mode engaged", detail, dedupeKey: "safe-mode",
-                        recoveryHint: "Resolve the underlying condition, then clear safe mode on the Risk page.");
+                    LogIfFaulted(Alerts.CriticalAsync("risk", "Safe mode engaged", detail, dedupeKey: "safe-mode",
+                        recoveryHint: "Resolve the underlying condition, then clear safe mode on the Risk page."), "safe-mode alert failed");
                 else if (action == "safe_mode_cleared")
-                    _ = Alerts.ResolveByDedupeAsync("safe-mode");
+                    LogIfFaulted(Alerts.ResolveByDedupeAsync("safe-mode"), "safe-mode alert resolve failed");
             });
 
             Risk = new RiskEngine(() => limits);
@@ -332,6 +333,20 @@ namespace Omnipotent.Services.OmniTrader
             }
         }
 
+        // The emergency callback is synchronous, so its writes cannot be awaited; a failure must still be logged.
+        private void LogIfFaulted(Task task, string what)
+            => task.ContinueWith(t => _ = parent.ServiceLogError(t.Exception!.GetBaseException(), what),
+                CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
+
+        // A restart builds a new FirmContext without disposing this one; its loops must not keep
+        // calling brokers and evaluating triggers beside the new one's.
+        private bool Superseded()
+        {
+            if (ReferenceEquals(parent.Firm, this)) return false;
+            try { backgroundCts?.Cancel(); } catch { }
+            return true;
+        }
+
         /// <summary>
         /// Scheduled reconciliation and health sweeps. These are what turn "the platform is correct
         /// when someone looks at it" into "the platform notices on its own".
@@ -348,6 +363,7 @@ namespace Omnipotent.Services.OmniTrader
                     try
                     {
                         await Task.Delay(TimeSpan.FromMinutes(5), ct);
+                        if (Superseded()) return;
                         await Orders.ReconcileOutstandingAsync(ct);
                         await Reconciliation.ReconcileAllAsync("scheduled", ct);
 
@@ -371,6 +387,7 @@ namespace Omnipotent.Services.OmniTrader
                     try
                     {
                         await Task.Delay(TimeSpan.FromMinutes(1), ct);
+                        if (Superseded()) return;
                         await Health.SweepAsync(ct);
                     }
                     catch (OperationCanceledException) { return; }
@@ -387,6 +404,7 @@ namespace Omnipotent.Services.OmniTrader
                     try
                     {
                         await Task.Delay(TimeSpan.FromMinutes(2), ct);
+                        if (Superseded()) return;
                         var recent = await OrderRepo.ListFilledSinceAsync(DateTime.UtcNow.AddHours(-6), ct);
                         foreach (var order in recent) await Journal.RecordOrderAsync(order, ct);
                     }

@@ -767,6 +767,21 @@ namespace Omnipotent.Services.OmniTrader.Persistence
             return json == null ? null : FirmJson.Read<JournalRecord>(json);
         }
 
+        /// <summary>The record for an order, matched inside the stored JSON (records written before ids
+        /// were derived from the order id).</summary>
+        public async Task<JournalRecord?> FindByOrderIdAsync(string orderId, CancellationToken ct = default)
+        {
+            CacheDeps.NoteRead(CacheKey);
+            await using var conn = await db.OpenAsync(ct);
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = @"SELECT json FROM journal_records
+                WHERE CASE WHEN json_valid(json) THEN json_extract(json, '$.OrderId') END = $o
+                LIMIT 1";
+            cmd.Parameters.AddWithValue("$o", orderId);
+            var json = await cmd.ExecuteScalarAsync(ct) as string;
+            return json == null ? null : FirmJson.Read<JournalRecord>(json);
+        }
+
         public async Task<List<JournalRecord>> ListAsync(string? reviewState = null, string? strategyId = null,
             int limit = 200, CancellationToken ct = default)
         {
