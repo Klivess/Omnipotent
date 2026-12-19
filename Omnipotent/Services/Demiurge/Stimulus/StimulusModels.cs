@@ -43,6 +43,10 @@ namespace Omnipotent.Services.Demiurge.Stimulus
         public StimulusDurability Durability { get; set; } = StimulusDurability.Standard;
         public bool Enabled { get; set; } = true;
         public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
+        /// <summary>Profile that created the hook through the website; empty for hooks an agent made
+        /// (see <see cref="OwningAgentID"/>) and for hooks made before this was recorded.</summary>
+        public string CreatedByUserID { get; set; } = "";
+        public string CreatedByName { get; set; } = "";
     }
 
     /// <summary>

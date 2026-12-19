@@ -48,6 +48,8 @@ namespace Omnipotent.Services.Demiurge.Discord
 
             discord.Client.MessageCreated += OnMessageCreated;
             discord.Client.ComponentInteractionCreated += OnComponentInteraction;
+            // A gate answered on the website (or anywhere else) retires its buttons here too.
+            parent.Gates.GateResolved += (gate, _) => RetireButtons(gate.GateID);
 
             // This is deliberately a startup reconciliation rather than a migration flag: it
             // repairs channels created by older versions, including channels whose names were
@@ -182,32 +184,49 @@ namespace Omnipotent.Services.Demiurge.Discord
         public async Task PostApprovalAsync(Steward steward, StewardGate gate)
         {
             if (steward.DiscordChannelID == 0) return;
-            DiscordChannel channel;
-            try { channel = await discord.Client.GetChannelAsync(steward.DiscordChannelID); }
-            catch { return; }
+            // The caller discards this task, so a failure has to be logged here or nobody hears of it
+            // while the agent sits waiting on a gate Klives was never pinged about.
+            try
+            {
+                var channel = await discord.Client.GetChannelAsync(steward.DiscordChannelID);
 
-            var embed = KliveBotDiscord.MakeSimpleEmbed(
-                $"Approval needed: {gate.Title}",
-                $"{gate.Description}\n\n**Why:** {gate.Rationale}",
-                DiscordColor.Orange);
+                var embed = KliveBotDiscord.MakeSimpleEmbed(
+                    $"Approval needed: {gate.Title}",
+                    $"{gate.Description}\n\n**Why:** {gate.Rationale}",
+                    DiscordColor.Orange);
 
-            string baseId = "gate_" + gate.GateID;
-            buttonMap[baseId + "_a"] = (steward.StewardID, gate.GateID, GateDecision.Approve);
-            buttonMap[baseId + "_d"] = (steward.StewardID, gate.GateID, GateDecision.Deny);
-            buttonMap[baseId + "_x"] = (steward.StewardID, gate.GateID, GateDecision.Discuss);
+                string baseId = "gate_" + gate.GateID;
+                embed.AddComponents(
+                    new DiscordButtonComponent(ButtonStyle.Success, baseId + "_a", "Approve"),
+                    new DiscordButtonComponent(ButtonStyle.Danger, baseId + "_d", "Deny"),
+                    new DiscordButtonComponent(ButtonStyle.Secondary, baseId + "_x", "Discuss"));
 
-            embed.AddComponents(
-                new DiscordButtonComponent(ButtonStyle.Success, baseId + "_a", "Approve"),
-                new DiscordButtonComponent(ButtonStyle.Danger, baseId + "_d", "Deny"),
-                new DiscordButtonComponent(ButtonStyle.Secondary, baseId + "_x", "Discuss"));
+                // @mention Klives so a blocking approval reaches him on his phone (mention in content;
+                // embeds don't ping). The agent is suspended awaiting this — it matters that he sees it.
+                embed.WithContent($"<@{OmniPaths.KlivesDiscordAccountID}>");
+                embed.WithAllowedMention(new UserMention(OmniPaths.KlivesDiscordAccountID));
 
-            // @mention Klives so a blocking approval reaches him on his phone (mention in content;
-            // embeds don't ping). The agent is suspended awaiting this — it matters that he sees it.
-            embed.WithContent($"<@{OmniPaths.KlivesDiscordAccountID}>");
-            embed.WithAllowedMention(new UserMention(OmniPaths.KlivesDiscordAccountID));
+                await channel.SendMessageAsync(embed);
 
-            await channel.SendMessageAsync(embed);
+                // Buttons exist only once the card is out; a gate answered meanwhile gets none.
+                buttonMap[baseId + "_a"] = (steward.StewardID, gate.GateID, GateDecision.Approve);
+                buttonMap[baseId + "_d"] = (steward.StewardID, gate.GateID, GateDecision.Deny);
+                buttonMap[baseId + "_x"] = (steward.StewardID, gate.GateID, GateDecision.Discuss);
+                if (!parent.Gates.ListPending(steward.StewardID).Any(g => g.GateID == gate.GateID))
+                    RetireButtons(gate.GateID);
+            }
+            catch (Exception ex) { log($"Approval card failed for {steward.StewardID} (gate {gate.GateID}, {gate.Title}): {ex.Message}"); }
         }
+
+        private void RetireButtons(string gateID)
+        {
+            buttonMap.TryRemove("gate_" + gateID + "_a", out _);
+            buttonMap.TryRemove("gate_" + gateID + "_d", out _);
+            buttonMap.TryRemove("gate_" + gateID + "_x", out _);
+        }
+
+        /// <summary>Only Klives answers a Steward's approvals, as only he steers one by message.</summary>
+        internal static bool MayAnswerApprovals(ulong discordUserID) => discordUserID == OmniPaths.KlivesDiscordAccountID;
 
         /// <summary>
         /// Posts an attention ping to the Steward channel with an @mention of Klives — for blocking
@@ -233,6 +252,15 @@ namespace Omnipotent.Services.Demiurge.Discord
             if (!buttonMap.TryGetValue(e.Id, out var m)) return;
             try
             {
+                // Steward channels are visible to the rest of the guild; a press from anyone else
+                // used to approve money and budget gates in Klives' name.
+                if (!MayAnswerApprovals(e.User.Id))
+                {
+                    await e.Interaction.CreateResponseAsync(InteractionResponseType.ChannelMessageWithSource,
+                        new DiscordInteractionResponseBuilder().WithContent("Only Klives can answer this approval.").AsEphemeral(true));
+                    log($"Ignored a Discord approval press by {e.User.Username} on Steward {m.stewardID}.");
+                    return;
+                }
                 // Discuss keeps the gate open and just posts to the channel; Approve/Deny resolve it.
                 if (m.decision == GateDecision.Discuss)
                 {
@@ -247,9 +275,7 @@ namespace Omnipotent.Services.Demiurge.Discord
                     new DiscordInteractionResponseBuilder().WithContent(ok ? $"{m.decision} recorded." : "Already resolved."));
 
                 // Retire the button ids for this gate.
-                buttonMap.TryRemove("gate_" + m.gateID + "_a", out _);
-                buttonMap.TryRemove("gate_" + m.gateID + "_d", out _);
-                buttonMap.TryRemove("gate_" + m.gateID + "_x", out _);
+                RetireButtons(m.gateID);
             }
             catch (Exception ex) { log($"Discord approval interaction failed: {ex.Message}"); }
         }
