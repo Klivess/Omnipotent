@@ -723,6 +723,35 @@ namespace Omnipotent.Services.OmniDefence
                 reply.State == ReadSnapshotState.Pending ? HttpStatusCode.Accepted : HttpStatusCode.ServiceUnavailable);
         }
 
+        /// <summary>
+        /// A whole address is matched exactly, which reads ix_*_ip_ts (that address's rows, newest first) and
+        /// answers at once. Part of an address is still matched anywhere in it, a scan of the log newest first.
+        /// "Contains" for a whole address walked the entire log for a quiet address and overran the 12 s read deadline.
+        /// </summary>
+        internal static void AppendIpFilter(StringBuilder sb, Dictionary<string, object?> p, string? ip)
+        {
+            if (string.IsNullOrWhiteSpace(ip)) return;
+            string text = ip.Trim();
+            if (IsWholeAddress(text))
+            {
+                sb.Append(" AND ip = $ip");
+                p["$ip"] = text.Contains(':') ? text.ToLowerInvariant() : text;
+            }
+            else
+            {
+                sb.Append(" AND ip LIKE $ip");
+                p["$ip"] = "%" + text + "%";
+            }
+        }
+
+        /// <summary>A full IPv4 (four parts) or IPv6 address; IPAddress.TryParse alone also takes "10.1" or "7".</summary>
+        internal static bool IsWholeAddress(string text)
+        {
+            if (!IPAddress.TryParse(text, out var parsed)) return false;
+            if (parsed.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6) return text.Contains(':');
+            return text.Count(c => c == '.') == 3;
+        }
+
         private static (string sql, Dictionary<string, object?> p) BuildRequestsQuery(NameValueCollection input)
         {
             var sb = new StringBuilder(RequestSelectSql + " WHERE 1=1");
@@ -739,7 +768,7 @@ namespace Omnipotent.Services.OmniDefence
             int limit = int.TryParse(input.Get("limit"), out var l) ? Math.Clamp(l, 1, 5000) : 500;
             int offset = int.TryParse(input.Get("offset"), out var o) ? Math.Clamp(o, 0, 100_000) : 0;
 
-            if (!string.IsNullOrWhiteSpace(ip)) { sb.Append(" AND ip LIKE $ip"); p["$ip"] = "%" + ip + "%"; }
+            AppendIpFilter(sb, p, ip);
             if (!string.IsNullOrWhiteSpace(profile)) { sb.Append(" AND (profile_id=$pid OR profile_name LIKE $pname)"); p["$pid"] = profile; p["$pname"] = "%" + profile + "%"; }
             if (!string.IsNullOrWhiteSpace(route)) { sb.Append(" AND route LIKE $route"); p["$route"] = "%" + route + "%"; }
             if (!string.IsNullOrWhiteSpace(statusCode) && statusCode.EndsWith("xx", StringComparison.OrdinalIgnoreCase) && int.TryParse(statusCode[..1], out var statusHundreds))
@@ -771,7 +800,7 @@ namespace Omnipotent.Services.OmniDefence
             string? to = req.userParameters.Get("to");
             int limit = int.TryParse(req.userParameters.Get("limit"), out var l) ? Math.Clamp(l, 1, 5000) : 500;
             int offset = int.TryParse(req.userParameters.Get("offset"), out var o) ? Math.Max(0, o) : 0;
-            if (!string.IsNullOrWhiteSpace(ip)) { sb.Append(" AND ip LIKE $ip"); p["$ip"] = "%" + ip + "%"; }
+            AppendIpFilter(sb, p, ip);
             if (!string.IsNullOrWhiteSpace(profile)) { sb.Append(" AND (profile_id=$pid OR profile_name LIKE $pname)"); p["$pid"] = profile; p["$pname"] = "%" + profile + "%"; }
             if (!string.IsNullOrWhiteSpace(type)) { sb.Append(" AND type=$type"); p["$type"] = type; }
             if (!string.IsNullOrWhiteSpace(from) && long.TryParse(from, out var f)) { sb.Append(" AND utc_ts >= $f"); p["$f"] = f; }
