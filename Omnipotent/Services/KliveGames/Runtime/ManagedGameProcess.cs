@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using Omnipotent.Services.KliveGames.Games.Minecraft;
 using Omnipotent.Services.KliveGames.Models;
 
 namespace Omnipotent.Services.KliveGames.Runtime
@@ -107,6 +108,16 @@ namespace Omnipotent.Services.KliveGames.Runtime
         public Task StartAsync(CancellationToken ct)
         {
             if (IsRunning) return Task.CompletedTask;
+
+            string exeName = Path.GetFileNameWithoutExtension(_spec.Executable);
+            if (exeName.Equals("java", StringComparison.OrdinalIgnoreCase) || exeName.Equals("javaw", StringComparison.OrdinalIgnoreCase))
+            {
+                foreach (var a in _spec.Arguments)
+                {
+                    string? risk = JvmArgsPolicy.HostCodeRisk(a, _spec.WorkingDirectory);
+                    if (risk != null) throw new InvalidOperationException($"Refused to start: {risk}. Remove it from the server's JVM args.");
+                }
+            }
 
             _stopRequested = false;
             var psi = new ProcessStartInfo

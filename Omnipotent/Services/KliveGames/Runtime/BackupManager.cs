@@ -44,9 +44,13 @@ namespace Omnipotent.Services.KliveGames.Runtime
 
         private string BackupDirFor(string instanceId)
         {
-            string dir = _root != null
-                ? Path.Combine(_root, instanceId)
-                : OmniPaths.GetPath(Path.Combine(OmniPaths.GlobalPaths.KliveGamesBackupsDirectory, instanceId));
+            // The id names a folder under the backups root: a rooted or "..\" id would point anywhere on disk.
+            if (string.IsNullOrEmpty(instanceId) || !instanceId.All(c => char.IsAsciiLetterOrDigit(c) || c == '-' || c == '_'))
+                throw new UnauthorizedAccessException("Invalid server id.");
+            string root = Path.GetFullPath(_root ?? OmniPaths.GetPath(OmniPaths.GlobalPaths.KliveGamesBackupsDirectory));
+            string dir = Path.GetFullPath(Path.Combine(root, instanceId));
+            if (!dir.StartsWith(root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                throw new UnauthorizedAccessException("Invalid server id.");
             Directory.CreateDirectory(dir);
             return dir;
         }

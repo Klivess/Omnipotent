@@ -29,8 +29,24 @@ namespace Omnipotent.Services.KliveGames.Runtime
 
         public StorageReading? Get(string id) => _readings.TryGetValue(id, out var r) ? r : null;
 
-        /// <summary>Asks for a fresh reading of this server soon (after a backup, restore, upload or delete).</summary>
+        /// <summary>Asks for a fresh reading of this server soon (after a provision, backup or restore).</summary>
         public void Invalidate(string id) => _wanted[id] = DateTime.UtcNow.AddSeconds(5);
+
+        // The file routes hold a server's folder, not the meter, so they mark the folder instead.
+        private static readonly ConcurrentDictionary<string, DateTime> _foldersChanged = new(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>Asks for a fresh reading of whichever server lives in this folder (after a file upload, edit or delete).</summary>
+        public static void FolderChanged(string serverDir)
+        {
+            string? key = FolderKey(serverDir);
+            if (key != null) _foldersChanged[key] = DateTime.UtcNow.AddSeconds(5);
+        }
+
+        private static string? FolderKey(string serverDir)
+        {
+            try { return string.IsNullOrWhiteSpace(serverDir) ? null : Path.TrimEndingDirectorySeparator(Path.GetFullPath(serverDir)); }
+            catch { return null; }
+        }
 
         public void Forget(string id)
         {
@@ -52,8 +68,11 @@ namespace Omnipotent.Services.KliveGames.Runtime
                     bool missing = !_readings.TryGetValue(id, out var reading);
                     bool stale = reading != null && now - reading.MeasuredUtc > RefreshEvery;
                     bool asked = _wanted.TryGetValue(id, out var due) && due <= now;
-                    if (!missing && !stale && !asked) continue;
+                    string? folder = FolderKey(serverDir);
+                    bool changed = folder != null && _foldersChanged.TryGetValue(folder, out var changedDue) && changedDue <= now;
+                    if (!missing && !stale && !asked && !changed) continue;
                     _wanted.TryRemove(id, out _);
+                    if (folder != null) _foldersChanged.TryRemove(folder, out _);
                     var fresh = await Task.Run(() => Measure(serverDir, backupDir), ct);
                     _readings[id] = fresh;
                 }

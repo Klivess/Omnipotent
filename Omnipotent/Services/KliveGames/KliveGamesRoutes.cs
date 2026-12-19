@@ -235,6 +235,13 @@ namespace Omnipotent.Services.KliveGames
             // Properties map. Only keys whose value actually changes count as a change (the page sends the
             // whole form back).
             var provider = parent.Providers.Get(inst.GameType);
+
+            // JVM args reach java.exe, which runs as this process: only tuning flags are accepted. Checked
+            // before anything is applied, and only when the value changes (the page sends the whole form back).
+            string? jvmArgs = jo["jvmArgs"] != null ? (string?)jo["jvmArgs"] ?? "" : null;
+            if (jvmArgs != null && jvmArgs != inst.JvmArgs)
+                Games.Minecraft.JvmArgsPolicy.Validate(jvmArgs);
+
             var current = provider.GetConfigSchema(inst).ToDictionary(f => f.Key, f => f.Value ?? "");
             var values = new Dictionary<string, string>();
             if (jo["values"] is JObject vobj)
@@ -247,7 +254,7 @@ namespace Omnipotent.Services.KliveGames
             // Runtime knobs.
             void Note(string key, bool differs) { if (differs) changed.Add(key); }
             if (jo["ram"] != null && int.TryParse(jo["ram"]!.ToString(), out int ram)) { int v = Math.Clamp(ram, 512, 32768); Note("memory", v != inst.RamMb); inst.RamMb = v; }
-            if (jo["jvmArgs"] != null) { string v = (string?)jo["jvmArgs"] ?? ""; Note("JVM args", v != inst.JvmArgs); inst.JvmArgs = v; }
+            if (jvmArgs != null) { Note("JVM args", jvmArgs != inst.JvmArgs); inst.JvmArgs = jvmArgs; }
             if (jo["useAikarFlags"] != null) { bool v = (bool?)jo["useAikarFlags"] ?? inst.UseAikarFlags; Note("Aikar flags", v != inst.UseAikarFlags); inst.UseAikarFlags = v; }
             if (jo["autoRestart"] != null) { bool v = (bool?)jo["autoRestart"] ?? inst.AutoRestart; Note("auto-restart", v != inst.AutoRestart); inst.AutoRestart = v; }
             if (jo["autoStart"] != null) { bool v = (bool?)jo["autoStart"] ?? inst.AutoStart; Note("start on boot", v != inst.AutoStart); inst.AutoStart = v; }
@@ -307,6 +314,7 @@ namespace Omnipotent.Services.KliveGames
 
             var fm = parent.GetFileManager(id);
             await fm.SaveUploadAsync(path, fileName, req.userMessageBytes ?? Array.Empty<byte>());
+            FolderChanged(id);
             await Ok(req, new { success = true });
         }
 
@@ -318,6 +326,7 @@ namespace Omnipotent.Services.KliveGames
             string content = (string?)jo["content"] ?? "";
             if (string.IsNullOrEmpty(id) || string.IsNullOrEmpty(path)) { await Err(req, "id and path are required."); return; }
             parent.GetFileManager(id).WriteText(path, content);
+            FolderChanged(id);
             await Ok(req, new { success = true });
         }
 
@@ -328,7 +337,15 @@ namespace Omnipotent.Services.KliveGames
             string? path = (string?)jo["path"];
             if (string.IsNullOrEmpty(id) || string.IsNullOrEmpty(path)) { await Err(req, "id and path are required."); return; }
             parent.GetFileManager(id).Delete(path);
+            FolderChanged(id);
             await Ok(req, new { success = true });
+        }
+
+        /// <summary>The disk-usage reading is taken in the background; ask for a fresh one after a file change.</summary>
+        private void FolderChanged(string id)
+        {
+            var inst = parent.GetInstance(id);
+            if (inst != null) Runtime.StorageMeter.FolderChanged(inst.ServerDirectory);
         }
 
         // ----------------------------------------------------------------- players
@@ -397,12 +414,13 @@ namespace Omnipotent.Services.KliveGames
             if (string.IsNullOrEmpty(id)) { await Err(req, "Server id is required."); return; }
             Live("klivegames backup job");
             var inst = parent.GetInstance(id);
+            if (inst == null) { await Err(req, "Server not found.", HttpStatusCode.NotFound); return; }
             await Ok(req, new
             {
                 success = true,
-                backups = parent.Backups.List(id),
-                job = parent.BackupJobOf(id)?.View(),
-                schedule = inst == null ? null : new { everyHours = inst.BackupEveryHours, keep = inst.BackupKeep, lastUtc = inst.LastBackupUtc },
+                backups = parent.Backups.List(inst.Id),
+                job = parent.BackupJobOf(inst.Id)?.View(),
+                schedule = new { everyHours = inst.BackupEveryHours, keep = inst.BackupKeep, lastUtc = inst.LastBackupUtc },
             });
         }
 
@@ -500,7 +518,9 @@ namespace Omnipotent.Services.KliveGames
             string? id = Q(req, "id");
             string? backupId = Q(req, "backupId");
             if (string.IsNullOrEmpty(id) || string.IsNullOrEmpty(backupId)) { await Err(req, "id and backupId are required."); return; }
-            string path = parent.Backups.ResolveBackupPath(id, backupId);
+            var inst = parent.GetInstance(id);
+            if (inst == null) { await Err(req, "Server not found.", HttpStatusCode.NotFound); return; }
+            string path = parent.Backups.ResolveBackupPath(inst.Id, backupId);
             var fi = new FileInfo(path);
             var headers = new NameValueCollection { { "Content-Disposition", $"attachment; filename=\"{fi.Name}\"" } };
             using var outStream = req.PrepareStreamResponse("application/zip", fi.Length, HttpStatusCode.OK, headers);
@@ -522,6 +542,21 @@ namespace Omnipotent.Services.KliveGames
         }
 
         // ----------------------------------------------------------------- websocket console
+
+        internal static readonly TimeSpan ConsoleRecheckEvery = TimeSpan.FromSeconds(15);
+        private Omnipotent.Profiles.KMProfileManager? profileManager;
+
+        private async Task<Omnipotent.Profiles.KMProfileManager?> ProfileManagerAsync()
+        {
+            if (profileManager != null) return profileManager;
+            try
+            {
+                var services = await parent.GetServicesByType<Omnipotent.Profiles.KMProfileManager>();
+                if (services != null && services.Length > 0) profileManager = (Omnipotent.Profiles.KMProfileManager)services[0];
+            }
+            catch { }
+            return profileManager;
+        }
 
         private async Task RegisterConsoleWebSocket()
         {
@@ -546,6 +581,38 @@ namespace Omnipotent.Services.KliveGames
                         return;
                     }
 
+                    // The socket outlives the upgrade check: the credential is checked again (session, profile,
+                    // grant) before every command and every ConsoleRecheckEvery, and a lapse ends the console.
+                    string? credential = context.Request.Headers["Authorization"];
+                    if (string.IsNullOrWhiteSpace(credential)) credential = queryParams["authorization"];
+                    var profiles = await ProfileManagerAsync();
+                    bool StillAllowed()
+                    {
+                        if (profiles == null || string.IsNullOrWhiteSpace(credential)) return false;
+                        var auth = profiles.Authenticate(credential, touch: false);
+                        return auth.Profile != null && AccessEvaluator.Can(auth.Profile, KliveGamesPerms.ConsoleUse);
+                    }
+                    if (!StillAllowed())
+                    {
+                        await socket.CloseAsync(WebSocketCloseStatus.PolicyViolation, "Unauthorized", CancellationToken.None);
+                        return;
+                    }
+
+                    var access = new CancellationTokenSource();
+                    _ = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            while (true)
+                            {
+                                await Task.Delay(ConsoleRecheckEvery, access.Token);
+                                if (!StillAllowed()) { access.Cancel(); return; }
+                            }
+                        }
+                        catch { /* socket ended */ }
+                    });
+
+                    bool revoked = false;
                     var subId = hub.AddSubscriber(socket);
                     try
                     {
@@ -554,7 +621,7 @@ namespace Omnipotent.Services.KliveGames
                         var buffer = new byte[8192];
                         while (socket.State == WebSocketState.Open)
                         {
-                            var result = await socket.ReceiveAsync(new ArraySegment<byte>(buffer), CancellationToken.None);
+                            var result = await socket.ReceiveAsync(new ArraySegment<byte>(buffer), access.Token);
                             if (result.MessageType == WebSocketMessageType.Close) break;
                             if (result.MessageType != WebSocketMessageType.Text) continue;
 
@@ -562,19 +629,27 @@ namespace Omnipotent.Services.KliveGames
                             ms.Write(buffer, 0, result.Count);
                             while (!result.EndOfMessage)
                             {
-                                result = await socket.ReceiveAsync(new ArraySegment<byte>(buffer), CancellationToken.None);
+                                result = await socket.ReceiveAsync(new ArraySegment<byte>(buffer), access.Token);
                                 ms.Write(buffer, 0, result.Count);
                             }
                             var text = Encoding.UTF8.GetString(ms.ToArray()).Trim();
-                            if (!string.IsNullOrEmpty(text))
-                                try { await parent.SendCommandAsync(id!, text); } catch { }
+                            if (string.IsNullOrEmpty(text)) continue;
+                            if (!StillAllowed()) { revoked = true; break; }
+                            try { await parent.SendCommandAsync(id!, text); } catch { }
                         }
                     }
-                    catch { /* client disconnected */ }
+                    catch { /* client disconnected, or access lapsed (the socket is aborted) */ }
                     finally
                     {
+                        try { access.Cancel(); } catch { }
                         hub.RemoveSubscriber(subId);
-                        try { if (socket.State == WebSocketState.Open) await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, "bye", CancellationToken.None); } catch { }
+                        try
+                        {
+                            if (socket.State == WebSocketState.Open)
+                                await socket.CloseAsync(revoked ? WebSocketCloseStatus.PolicyViolation : WebSocketCloseStatus.NormalClosure,
+                                    revoked ? "Access revoked" : "bye", CancellationToken.None);
+                        }
+                        catch { }
                     }
                 }), KliveGamesPerms.ConsoleUse);
         }
