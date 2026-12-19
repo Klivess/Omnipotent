@@ -49,83 +49,129 @@ namespace Omnipotent.Services.KliveMail.Persistence
 
         // ─────────────────────────── Ingestion ───────────────────────────
 
-        public async Task InsertMessageAsync(StoredMessage m, CancellationToken ct = default)
+        public Task InsertMessageAsync(StoredMessage m, CancellationToken ct = default)
+            => InsertMessagesAsync(new[] { m }, ct);
+
+        /// <summary>
+        /// Stores the rows of one delivery (one per envelope recipient) in one transaction: all of
+        /// them or none, so a sender told to retry does not duplicate the ones already kept. The
+        /// digest and search text are worked out before the write lock (once, when the rows share
+        /// a body), so a hostile body never holds up every other write.
+        /// </summary>
+        public async Task InsertMessagesAsync(IReadOnlyList<StoredMessage> messages, CancellationToken ct = default)
         {
-            var digest = KliveMailDigest.Build(m.Subject, m.BodyText, m.BodyHtml);
+            if (messages.Count == 0) return;
+            var prepared = new List<(StoredMessage Message, KliveMailDigest.Digest Digest, string HtmlText, string AttachText)>(messages.Count);
+            var attachText = new Dictionary<string, string>(StringComparer.Ordinal);
+            StoredMessage? previous = null;
+            foreach (var m in messages)
+            {
+                ct.ThrowIfCancellationRequested();
+                KliveMailDigest.Digest digest;
+                string htmlText;
+                if (previous != null && SameContent(previous, m))
+                {
+                    digest = prepared[^1].Digest;
+                    htmlText = prepared[^1].HtmlText;
+                }
+                else
+                {
+                    digest = KliveMailDigest.Build(m.Subject, m.BodyText, m.BodyHtml);
+                    htmlText = HtmlToText(m.BodyHtml);
+                }
+                string attach = string.Join(" ", m.Attachments.Select(a =>
+                {
+                    string key = (a.StoragePath ?? "") + "|" + a.FileName + "|" + a.ContentType;
+                    if (!attachText.TryGetValue(key, out var text)) attachText[key] = text = AttachmentSearchText(a);
+                    return text;
+                }));
+                prepared.Add((m, digest, htmlText, attach));
+                previous = m;
+            }
+
             await db.WithWriteLockAsync(async conn =>
             {
                 await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct);
-
-                await using (var cmd = conn.CreateCommand())
-                {
-                    cmd.Transaction = tx;
-                    cmd.CommandText = @"INSERT INTO messages
-                        (id,to_address,from_address,from_name,subject,date_utc,received_utc,message_id,in_reply_to,references_raw,thread_id,body_text,body_html,has_attachments,raw_size,is_read,is_deleted)
-                        VALUES ($id,$to,$from,$fromName,$subject,$date,$received,$messageId,$inReplyTo,$references,$thread,$bodyText,$bodyHtml,$hasAtt,$rawSize,$read,0)";
-                    cmd.Parameters.AddWithValue("$id", m.Id);
-                    cmd.Parameters.AddWithValue("$to", m.ToAddress ?? "");
-                    cmd.Parameters.AddWithValue("$from", m.FromAddress ?? "");
-                    cmd.Parameters.AddWithValue("$fromName", (object?)m.FromName ?? DBNull.Value);
-                    cmd.Parameters.AddWithValue("$subject", (object?)m.Subject ?? DBNull.Value);
-                    cmd.Parameters.AddWithValue("$date", (object?)m.DateUtc?.ToString("o") ?? DBNull.Value);
-                    cmd.Parameters.AddWithValue("$received", m.ReceivedUtc.ToString("o"));
-                    cmd.Parameters.AddWithValue("$messageId", (object?)m.MessageId ?? DBNull.Value);
-                    cmd.Parameters.AddWithValue("$inReplyTo", (object?)m.InReplyTo ?? DBNull.Value);
-                    cmd.Parameters.AddWithValue("$references", (object?)m.ReferencesRaw ?? DBNull.Value);
-                    cmd.Parameters.AddWithValue("$thread", string.IsNullOrEmpty(m.ThreadId) ? m.Id : m.ThreadId);
-                    cmd.Parameters.AddWithValue("$bodyText", (object?)m.BodyText ?? DBNull.Value);
-                    cmd.Parameters.AddWithValue("$bodyHtml", (object?)m.BodyHtml ?? DBNull.Value);
-                    cmd.Parameters.AddWithValue("$hasAtt", m.HasAttachments ? 1 : 0);
-                    cmd.Parameters.AddWithValue("$rawSize", m.RawSize);
-                    // A sent copy is filed read; inbound mail always arrives unread.
-                    cmd.Parameters.AddWithValue("$read", m.IsRead ? 1 : 0);
-                    await cmd.ExecuteNonQueryAsync(ct);
-                }
-
-                foreach (var a in m.Attachments)
-                {
-                    await using var acmd = conn.CreateCommand();
-                    acmd.Transaction = tx;
-                    acmd.CommandText = @"INSERT INTO attachments
-                        (id,message_id,file_name,content_type,size_bytes,storage_path,is_inline,content_id)
-                        VALUES ($id,$mid,$fn,$ct,$size,$path,$inline,$cid)";
-                    acmd.Parameters.AddWithValue("$id", a.Id);
-                    acmd.Parameters.AddWithValue("$mid", m.Id);
-                    acmd.Parameters.AddWithValue("$fn", a.FileName ?? "attachment");
-                    acmd.Parameters.AddWithValue("$ct", (object?)a.ContentType ?? DBNull.Value);
-                    acmd.Parameters.AddWithValue("$size", a.SizeBytes);
-                    acmd.Parameters.AddWithValue("$path", a.StoragePath ?? "");
-                    acmd.Parameters.AddWithValue("$inline", a.IsInline ? 1 : 0);
-                    acmd.Parameters.AddWithValue("$cid", (object?)a.ContentId ?? DBNull.Value);
-                    await acmd.ExecuteNonQueryAsync(ct);
-                }
-
-                await using (var fcmd = conn.CreateCommand())
-                {
-                    fcmd.Transaction = tx;
-                    fcmd.CommandText = @"INSERT INTO messages_fts(message_id,from_address,from_name,subject,body_text,body_html,attachments)
-                        VALUES ($mid,$from,$fromName,$subject,$bodyText,$bodyHtml,$attach)";
-                    fcmd.Parameters.AddWithValue("$mid", m.Id);
-                    fcmd.Parameters.AddWithValue("$from", m.FromAddress ?? "");
-                    fcmd.Parameters.AddWithValue("$fromName", (object?)m.FromName ?? DBNull.Value);
-                    fcmd.Parameters.AddWithValue("$subject", (object?)m.Subject ?? DBNull.Value);
-                    fcmd.Parameters.AddWithValue("$bodyText", (object?)m.BodyText ?? DBNull.Value);
-                    fcmd.Parameters.AddWithValue("$bodyHtml", (object?)HtmlToText(m.BodyHtml) ?? DBNull.Value);
-                    fcmd.Parameters.AddWithValue("$attach", (object?)string.Join(" ", m.Attachments.Select(a => AttachmentSearchText(a))) ?? DBNull.Value);
-                    await fcmd.ExecuteNonQueryAsync(ct);
-                }
-
-                await using (var dcmd = conn.CreateCommand())
-                {
-                    dcmd.Transaction = tx;
-                    AddDigestInsert(dcmd, m.Id, digest);
-                    await dcmd.ExecuteNonQueryAsync(ct);
-                }
-
+                foreach (var (m, digest, htmlText, attach) in prepared)
+                    await InsertRowsAsync(conn, tx, m, digest, htmlText, attach, ct);
                 await tx.CommitAsync(ct);
                 return true;
             }, ct);
             Changed();
+        }
+
+        private static bool SameContent(StoredMessage a, StoredMessage b)
+            => ReferenceEquals(a.BodyText, b.BodyText) && ReferenceEquals(a.BodyHtml, b.BodyHtml)
+               && string.Equals(a.Subject, b.Subject, StringComparison.Ordinal);
+
+        private static async Task InsertRowsAsync(SqliteConnection conn, SqliteTransaction tx, StoredMessage m,
+            KliveMailDigest.Digest digest, string htmlText, string attachText, CancellationToken ct)
+        {
+            await using (var cmd = conn.CreateCommand())
+            {
+                cmd.Transaction = tx;
+                cmd.CommandText = @"INSERT INTO messages
+                    (id,to_address,from_address,from_name,subject,date_utc,received_utc,message_id,in_reply_to,references_raw,thread_id,body_text,body_html,has_attachments,raw_size,is_read,is_deleted)
+                    VALUES ($id,$to,$from,$fromName,$subject,$date,$received,$messageId,$inReplyTo,$references,$thread,$bodyText,$bodyHtml,$hasAtt,$rawSize,$read,0)";
+                cmd.Parameters.AddWithValue("$id", m.Id);
+                cmd.Parameters.AddWithValue("$to", m.ToAddress ?? "");
+                cmd.Parameters.AddWithValue("$from", m.FromAddress ?? "");
+                cmd.Parameters.AddWithValue("$fromName", (object?)m.FromName ?? DBNull.Value);
+                cmd.Parameters.AddWithValue("$subject", (object?)m.Subject ?? DBNull.Value);
+                cmd.Parameters.AddWithValue("$date", (object?)m.DateUtc?.ToString("o") ?? DBNull.Value);
+                cmd.Parameters.AddWithValue("$received", m.ReceivedUtc.ToString("o"));
+                cmd.Parameters.AddWithValue("$messageId", (object?)m.MessageId ?? DBNull.Value);
+                cmd.Parameters.AddWithValue("$inReplyTo", (object?)m.InReplyTo ?? DBNull.Value);
+                cmd.Parameters.AddWithValue("$references", (object?)m.ReferencesRaw ?? DBNull.Value);
+                cmd.Parameters.AddWithValue("$thread", string.IsNullOrEmpty(m.ThreadId) ? m.Id : m.ThreadId);
+                cmd.Parameters.AddWithValue("$bodyText", (object?)m.BodyText ?? DBNull.Value);
+                cmd.Parameters.AddWithValue("$bodyHtml", (object?)m.BodyHtml ?? DBNull.Value);
+                cmd.Parameters.AddWithValue("$hasAtt", m.HasAttachments ? 1 : 0);
+                cmd.Parameters.AddWithValue("$rawSize", m.RawSize);
+                // A sent copy is filed read; inbound mail always arrives unread.
+                cmd.Parameters.AddWithValue("$read", m.IsRead ? 1 : 0);
+                await cmd.ExecuteNonQueryAsync(ct);
+            }
+
+            foreach (var a in m.Attachments)
+            {
+                await using var acmd = conn.CreateCommand();
+                acmd.Transaction = tx;
+                acmd.CommandText = @"INSERT INTO attachments
+                    (id,message_id,file_name,content_type,size_bytes,storage_path,is_inline,content_id)
+                    VALUES ($id,$mid,$fn,$ct,$size,$path,$inline,$cid)";
+                acmd.Parameters.AddWithValue("$id", a.Id);
+                acmd.Parameters.AddWithValue("$mid", m.Id);
+                acmd.Parameters.AddWithValue("$fn", a.FileName ?? "attachment");
+                acmd.Parameters.AddWithValue("$ct", (object?)a.ContentType ?? DBNull.Value);
+                acmd.Parameters.AddWithValue("$size", a.SizeBytes);
+                acmd.Parameters.AddWithValue("$path", a.StoragePath ?? "");
+                acmd.Parameters.AddWithValue("$inline", a.IsInline ? 1 : 0);
+                acmd.Parameters.AddWithValue("$cid", (object?)a.ContentId ?? DBNull.Value);
+                await acmd.ExecuteNonQueryAsync(ct);
+            }
+
+            await using (var fcmd = conn.CreateCommand())
+            {
+                fcmd.Transaction = tx;
+                fcmd.CommandText = @"INSERT INTO messages_fts(message_id,from_address,from_name,subject,body_text,body_html,attachments)
+                    VALUES ($mid,$from,$fromName,$subject,$bodyText,$bodyHtml,$attach)";
+                fcmd.Parameters.AddWithValue("$mid", m.Id);
+                fcmd.Parameters.AddWithValue("$from", m.FromAddress ?? "");
+                fcmd.Parameters.AddWithValue("$fromName", (object?)m.FromName ?? DBNull.Value);
+                fcmd.Parameters.AddWithValue("$subject", (object?)m.Subject ?? DBNull.Value);
+                fcmd.Parameters.AddWithValue("$bodyText", (object?)m.BodyText ?? DBNull.Value);
+                fcmd.Parameters.AddWithValue("$bodyHtml", htmlText);
+                fcmd.Parameters.AddWithValue("$attach", attachText);
+                await fcmd.ExecuteNonQueryAsync(ct);
+            }
+
+            await using (var dcmd = conn.CreateCommand())
+            {
+                dcmd.Transaction = tx;
+                AddDigestInsert(dcmd, m.Id, digest);
+                await dcmd.ExecuteNonQueryAsync(ct);
+            }
         }
 
         private static void AddDigestInsert(SqliteCommand cmd, string messageId, KliveMailDigest.Digest digest)
@@ -445,6 +491,8 @@ namespace Omnipotent.Services.KliveMail.Persistence
                 WHERE is_deleted IN (0, 1) AND received_utc >= $since GROUP BY day";
 
         public const int DailyDays = 30;
+        /// <summary>Unpinned addresses listed in the summary, most recent first; OthersTotal counts them all.</summary>
+        public const int MaxOthers = 50;
 
         public async Task<MailSummary> GetSummaryAsync(DateTime nowUtc, CancellationToken ct = default)
         {
@@ -499,9 +547,13 @@ namespace Omnipotent.Services.KliveMail.Persistence
                     });
                 }
             }
+            // The catch-all takes any local part, so a dictionary run of spam would otherwise put
+            // every address it tried into the page's rail.
+            summary.OthersTotal = byAddress.Count;
             summary.Others = byAddress.Values
                 .OrderByDescending(m => m.LastReceivedUtc ?? DateTime.MinValue)
                 .ThenBy(m => m.Address, StringComparer.Ordinal)
+                .Take(MaxOthers)
                 .ToList();
 
             DateTime today = nowUtc.Date;
@@ -593,25 +645,80 @@ namespace Omnipotent.Services.KliveMail.Persistence
             return address;
         }
 
-        // Decode an HTML body into searchable plain text: drop scripts/styles, replace block tags
-        // with spaces, strip the rest of the markup, collapse whitespace, and HTML-decode entities.
+        /// <summary>Only this much of an HTML body is turned into search text (and previews).</summary>
+        internal const int MaxHtmlTextInput = 1024 * 1024;
+        /// <summary>How much of a text-like attachment is read for search; 4,000 chars of it are kept.</summary>
+        private const int AttachmentReadChars = 16 * 1024;
+
+        private static readonly Regex Whitespace = new("\\s+", RegexOptions.Compiled);
+
+        // Decode an HTML body into searchable plain text: drop style/script/head blocks, turn every
+        // other tag into a space, HTML-decode entities and collapse whitespace. One pass: the regexes
+        // this replaced ("<[^>]+>", "<style[^>]*>.*?</style>") rescanned to the end of the input from
+        // every '<' with no closer, minutes of CPU for a few MB of hostile HTML.
         internal static string HtmlToText(string? html)
         {
             if (string.IsNullOrWhiteSpace(html)) return "";
-            var s = html;
-            s = Regex.Replace(s, "(?is)<style[^>]*>.*?</style>", " ");
-            s = Regex.Replace(s, "(?is)<script[^>]*>.*?</script>", " ");
-            s = Regex.Replace(s, "(?is)<head(?:\\s[^>]*)?>.*?</head>", " ");
-            s = Regex.Replace(s, "(?is)<br\\s*/?>", " ");
-            s = Regex.Replace(s, "(?is)</(p|div|li|tr|h[1-6]|table|section|article)>", " ");
-            s = Regex.Replace(s, "(?s)<[^>]+>", " ");
-            s = WebUtility.HtmlDecode(s);
-            s = Regex.Replace(s, "\\s+", " ");
-            return s.Trim();
+            if (html.Length > MaxHtmlTextInput) html = html[..MaxHtmlTextInput];
+            var sb = new StringBuilder(Math.Min(html.Length, 64 * 1024));
+            // Past these positions the searched-for text does not occur, so it is never looked for again.
+            int noCloseAngleFrom = int.MaxValue;
+            var noEndTagFrom = new Dictionary<string, int>(StringComparer.Ordinal);
+            int i = 0;
+            while (i < html.Length)
+            {
+                char c = html[i];
+                if (c != '<' || i + 1 >= html.Length || html[i + 1] == '>' || i + 1 >= noCloseAngleFrom)
+                {
+                    sb.Append(c);
+                    i++;
+                    continue;
+                }
+                int close = html.IndexOf('>', i + 1);
+                if (close < 0)
+                {
+                    noCloseAngleFrom = i + 1;
+                    sb.Append(c);
+                    i++;
+                    continue;
+                }
+                sb.Append(' ');
+                string? block = BlockTagAt(html, i + 1);
+                if (block != null)
+                {
+                    string endTag = "</" + block;
+                    int end = noEndTagFrom.TryGetValue(block, out int missingFrom) && close + 1 >= missingFrom
+                        ? -1 : html.IndexOf(endTag, close + 1, StringComparison.OrdinalIgnoreCase);
+                    if (end >= 0)
+                    {
+                        int endClose = html.IndexOf('>', end + endTag.Length);
+                        i = endClose < 0 ? html.Length : endClose + 1;
+                        continue;
+                    }
+                    noEndTagFrom[block] = Math.Min(close + 1, noEndTagFrom.GetValueOrDefault(block, int.MaxValue));
+                }
+                i = close + 1;
+            }
+            string s = WebUtility.HtmlDecode(sb.ToString());
+            return Whitespace.Replace(s, " ").Trim();
+        }
+
+        // "style", "script" or "head" when one opens at index (just past the '<'), else null.
+        private static string? BlockTagAt(string html, int index)
+        {
+            foreach (string name in new[] { "style", "script", "head" })
+            {
+                if (string.Compare(html, index, name, 0, name.Length, StringComparison.OrdinalIgnoreCase) != 0) continue;
+                int after = index + name.Length;
+                if (after >= html.Length) return null;
+                char next = html[after];
+                return next == '>' || next == '/' || char.IsWhiteSpace(next) ? name : null;
+            }
+            return null;
         }
 
         // Build the searchable text for an attachment: its file name plus, for text-like content
-        // types, a bounded slice of the stored file's contents.
+        // types, a bounded slice of the stored file's contents (only the start of the file is read).
         internal static string AttachmentSearchText(StoredAttachment a)
         {
             string text = a.FileName ?? "";
@@ -622,7 +729,11 @@ namespace Omnipotent.Services.KliveMail.Persistence
                     || ct is "application/json" or "application/xml" or "application/csv" or "image/svg+xml";
                 if (textLike && !string.IsNullOrWhiteSpace(a.StoragePath) && File.Exists(a.StoragePath))
                 {
-                    var raw = HtmlToText(File.ReadAllText(a.StoragePath));
+                    var buffer = new char[AttachmentReadChars];
+                    int read;
+                    using (var reader = new StreamReader(a.StoragePath, Encoding.UTF8, detectEncodingFromByteOrderMarks: true))
+                        read = reader.ReadBlock(buffer, 0, buffer.Length);
+                    var raw = HtmlToText(new string(buffer, 0, read));
                     if (raw.Length > 4000) raw = raw[..4000];
                     text = text + " " + raw;
                 }

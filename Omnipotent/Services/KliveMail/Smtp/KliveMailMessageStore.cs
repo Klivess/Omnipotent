@@ -11,30 +11,54 @@ using SmtpServer.Storage;
 namespace Omnipotent.Services.KliveMail.Smtp
 {
     // Receives the raw DATA buffer for each accepted message, parses it with MimeKit, and persists
-    // one row per @klive.dev envelope recipient (catch-all). Attachments are written to disk.
+    // one row per @klive.dev envelope recipient (catch-all). Attachments are written to disk once
+    // per message and shared by its rows.
     public sealed class KliveMailMessageStore : MessageStore
     {
         private readonly KliveMail service;
         private readonly KliveMailRepository repo;
 
-        public KliveMailMessageStore(KliveMail service, KliveMailRepository repo)
+        private readonly string? attachmentsRoot;
+
+        public KliveMailMessageStore(KliveMail service, KliveMailRepository repo, string? attachmentsRoot = null)
         {
             this.service = service;
             this.repo = repo;
+            this.attachmentsRoot = attachmentsRoot;
         }
+
+        /// <summary>
+        /// 451: the store failed (disk, SQLite busy, I/O), so the sender keeps the message and tries
+        /// again later. This used to answer 554, which senders take as final and bounce, so a
+        /// sign-in code was lost to a passing database error.
+        /// </summary>
+        internal static readonly SmtpResponse TryAgainLater = new((SmtpReplyCode)451, "Temporary local error, please try again later");
 
         public override async Task<SmtpResponse> SaveAsync(ISessionContext context, IMessageTransaction transaction, ReadOnlySequence<byte> buffer, CancellationToken cancellationToken)
         {
+            MimeMessage message;
             try
             {
-                await using var ms = new MemoryStream();
-                var position = buffer.GetPosition(0);
-                while (buffer.TryGet(ref position, out var memory))
-                    await ms.WriteAsync(memory, cancellationToken);
-                long rawSize = ms.Length;
-                ms.Position = 0;
+                // Parsed straight from the received buffer: no second copy of the whole message.
+                await using var raw = new SequenceStream(buffer);
+                message = await MimeMessage.LoadAsync(raw, cancellationToken);
+            }
+            catch (Exception ex) when (ex is FormatException or ParseException)
+            {
+                await service.LogStoreError(ex);
+                // The same bytes would fail the same way on every retry.
+                return SmtpResponse.TransactionFailed;
+            }
+            catch (Exception ex)
+            {
+                await service.LogStoreError(ex);
+                return TryAgainLater;
+            }
 
-                var message = await MimeMessage.LoadAsync(ms, cancellationToken);
+            string? attachmentsDir = null;
+            try
+            {
+                long rawSize = buffer.Length;
 
                 // Envelope recipients (RCPT TO) that are @klive.dev.
                 var recipients = transaction.To
@@ -54,6 +78,9 @@ namespace Omnipotent.Services.KliveMail.Smtp
                 }
                 if (recipients.Count == 0)
                     recipients.Add("catchall@" + KliveMailRepository.MailDomain);
+                // Every recipient is a stored copy; the mailbox filter already holds RCPT TO to this.
+                if (recipients.Count > KliveMailMailboxFilter.MaxRecipientsPerMessage)
+                    recipients = recipients.Take(KliveMailMailboxFilter.MaxRecipientsPerMessage).ToList();
 
                 var fromMb = message.From.Mailboxes.FirstOrDefault();
                 string fromAddress = (fromMb?.Address
@@ -62,11 +89,18 @@ namespace Omnipotent.Services.KliveMail.Smtp
 
                 string threadId = DeriveThreadId(message);
 
+                // Attachments are decoded and written once per message; every recipient's row points
+                // at the same files (they used to be written again for each recipient).
+                string firstId = Guid.NewGuid().ToString("N");
+                attachmentsDir = Path.Combine(attachmentsRoot ?? OmniPaths.GetPath(OmniPaths.GlobalPaths.KliveMailAttachmentsDirectory), firstId);
+                var files = await SaveAttachmentsAsync(message, attachmentsDir, cancellationToken);
+
+                var rows = new List<StoredMessage>(recipients.Count);
                 foreach (var rcpt in recipients)
                 {
                     var stored = new StoredMessage
                     {
-                        Id = Guid.NewGuid().ToString("N"),
+                        Id = rows.Count == 0 ? firstId : Guid.NewGuid().ToString("N"),
                         ToAddress = rcpt,
                         FromAddress = fromAddress,
                         FromName = fromName,
@@ -82,25 +116,45 @@ namespace Omnipotent.Services.KliveMail.Smtp
                         RawSize = rawSize
                     };
 
-                    stored.Attachments = await SaveAttachmentsAsync(message, stored.Id, cancellationToken);
+                    stored.Attachments = files.Select(f => new StoredAttachment
+                    {
+                        Id = Guid.NewGuid().ToString("N"),
+                        MessageId = stored.Id,
+                        FileName = f.FileName,
+                        ContentType = f.ContentType,
+                        SizeBytes = f.SizeBytes,
+                        StoragePath = f.StoragePath,
+                        IsInline = f.IsInline,
+                        ContentId = f.ContentId
+                    }).ToList();
                     // Images the HTML shows inline are kept so the page can draw them, but a logo is
                     // not an attachment: the paperclip means a file somebody sent.
                     stored.HasAttachments = stored.Attachments.Any(a => !a.IsInline);
-
-                    await repo.InsertMessageAsync(stored, cancellationToken);
-
-                    // Notify observers (e.g. the Projects stimulus bus) that mail arrived.
-                    service.RaiseMailStored(stored);
+                    rows.Add(stored);
                 }
 
-                await service.NotifyMailReceived(recipients, fromAddress, message.Subject ?? "(no subject)");
+                // All recipients in one transaction: a retry after a failure stores none twice.
+                await repo.InsertMessagesAsync(rows, cancellationToken);
+                attachmentsDir = null;
+
+                // Notify observers (e.g. the Projects stimulus bus) that mail arrived. The mail is
+                // stored now: nothing after this may turn the reply into a retry and a duplicate.
+                foreach (var stored in rows)
+                    service.RaiseMailStored(stored);
+                try { await service.NotifyMailReceived(recipients, fromAddress, message.Subject ?? "(no subject)"); }
+                catch { }
                 return SmtpResponse.Ok;
             }
             catch (Exception ex)
             {
                 await service.LogStoreError(ex);
-                // Transient failure: ask the sender to retry rather than dropping the message.
-                return SmtpResponse.TransactionFailed;
+                return TryAgainLater;
+            }
+            finally
+            {
+                // Nothing was stored: the files written for it would be orphans, and the retry writes its own.
+                if (attachmentsDir != null)
+                    try { if (Directory.Exists(attachmentsDir)) Directory.Delete(attachmentsDir, recursive: true); } catch { }
             }
         }
 
@@ -149,10 +203,9 @@ namespace Omnipotent.Services.KliveMail.Smtp
             return parts;
         }
 
-        private async Task<List<StoredAttachment>> SaveAttachmentsAsync(MimeMessage message, string messageId, CancellationToken ct)
+        private async Task<List<StoredAttachment>> SaveAttachmentsAsync(MimeMessage message, string attachmentsDir, CancellationToken ct)
         {
             var result = new List<StoredAttachment>();
-            var attachmentsDir = Path.Combine(OmniPaths.GetPath(OmniPaths.GlobalPaths.KliveMailAttachmentsDirectory), messageId);
 
             foreach (var (entity, isInline) in PartsToKeep(message))
             {
@@ -197,7 +250,6 @@ namespace Omnipotent.Services.KliveMail.Smtp
                     result.Add(new StoredAttachment
                     {
                         Id = attId,
-                        MessageId = messageId,
                         FileName = fileName,
                         ContentType = contentType ?? "application/octet-stream",
                         SizeBytes = new FileInfo(storagePath).Length,
@@ -221,5 +273,57 @@ namespace Omnipotent.Services.KliveMail.Smtp
             if (name.Length > 180) name = name.Substring(name.Length - 180);
             return name;
         }
+    }
+
+    /// <summary>A read-only, seekable stream over the DATA buffer, which stays valid for the length of SaveAsync.</summary>
+    internal sealed class SequenceStream : Stream
+    {
+        private readonly ReadOnlySequence<byte> sequence;
+        private long position;
+
+        public SequenceStream(ReadOnlySequence<byte> sequence) { this.sequence = sequence; }
+
+        public override bool CanRead => true;
+        public override bool CanSeek => true;
+        public override bool CanWrite => false;
+        public override long Length => sequence.Length;
+        public override long Position
+        {
+            get => position;
+            set => position = Math.Clamp(value, 0, sequence.Length);
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) => Read(buffer.AsSpan(offset, count));
+
+        public override int Read(Span<byte> buffer)
+        {
+            long left = sequence.Length - position;
+            if (left <= 0 || buffer.Length == 0) return 0;
+            int n = (int)Math.Min(buffer.Length, left);
+            sequence.Slice(position, n).CopyTo(buffer);
+            position += n;
+            return n;
+        }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            => Task.FromResult(Read(buffer, offset, count));
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+            => new(Read(buffer.Span));
+
+        public override long Seek(long offset, SeekOrigin origin)
+        {
+            Position = origin switch
+            {
+                SeekOrigin.Begin => offset,
+                SeekOrigin.Current => position + offset,
+                _ => sequence.Length + offset,
+            };
+            return position;
+        }
+
+        public override void Flush() { }
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 }

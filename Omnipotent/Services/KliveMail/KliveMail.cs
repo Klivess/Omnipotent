@@ -16,6 +16,11 @@ namespace Omnipotent.Services.KliveMail
     public sealed class KliveMail : OmniService
     {
         public const int SmtpPort = 25;
+        /// <summary>The largest message port 25 takes (the SIZE it advertises; DATA past it ends the
+        /// session). Without it anyone could stream gigabytes into this process's memory.</summary>
+        public const int MaxMessageBytes = 25 * 1024 * 1024;
+        /// <summary>A listener that ran this long before failing was healthy: the restart wait starts again at 15 s.</summary>
+        private static readonly TimeSpan HealthyRun = TimeSpan.FromMinutes(10);
 
         public KliveMailDb Db { get; private set; } = null!;
         public KliveMailRepository Repo { get; private set; } = null!;
@@ -120,9 +125,11 @@ namespace Omnipotent.Services.KliveMail
                 ? "KliveMail SMTP: STARTTLS enabled (reusing klive.dev certificate)."
                 : "KliveMail SMTP: no certificate available — running plaintext (senders may still deliver).");
 
-            var delay = TimeSpan.FromSeconds(15);
+            var firstDelay = TimeSpan.FromSeconds(15);
+            var delay = firstDelay;
             while (!ct.IsCancellationRequested)
             {
+                var startedUtc = DateTime.UtcNow;
                 try
                 {
                     var server = CreateSmtpServer(SmtpPort, cert, new KliveMailMessageStore(this, Repo));
@@ -132,6 +139,7 @@ namespace Omnipotent.Services.KliveMail
                     Health.SmtpListening(cert != null);
                     await server.StartAsync(ct);
                     if (ct.IsCancellationRequested) break;
+                    if (DateTime.UtcNow - startedUtc >= HealthyRun) delay = firstDelay;
                     Health.SmtpStopped();
                     await ServiceLogError(new InvalidOperationException("The SMTP listener returned without being stopped."),
                         $"KliveMail SMTP listener stopped; restarting in {delay.TotalSeconds:0} s.", false);
@@ -139,6 +147,7 @@ namespace Omnipotent.Services.KliveMail
                 catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
                 catch (Exception ex)
                 {
+                    if (DateTime.UtcNow - startedUtc >= HealthyRun) delay = firstDelay;
                     Health.SmtpFailed(ex.GetType().Name + ": " + ex.Message);
                     await ServiceLogError(ex, $"KliveMail SMTP listener failed; restarting in {delay.TotalSeconds:0} s.");
                     await AlertSmtpDownAsync(ex.Message);
@@ -160,6 +169,8 @@ namespace Omnipotent.Services.KliveMail
         {
             var options = new SmtpServerOptionsBuilder()
                 .ServerName(KliveMailRepository.MailDomain)
+                // Strict: past the limit the session is closed, not just the SIZE advertised.
+                .MaxMessageSize(MaxMessageBytes, MaxMessageSizeHandling.Strict)
                 .Endpoint(builder =>
                 {
                     // Every interface in production; tests bind loopback only.
@@ -269,6 +280,9 @@ namespace Omnipotent.Services.KliveMail
             var cc = KliveMailSender.ParseRecipients(ccRaw);
             if (to.Count == 0)
                 throw new ArgumentException("Provide at least one recipient address in 'to'.");
+            int maxRecipients = Math.Max(1, await GetIntOmniSetting("KliveMailMaxRecipientsPerSend", 10));
+            if (to.Count + cc.Count > maxRecipients)
+                throw new ArgumentException($"One send may address at most {maxRecipients} recipients (to + cc); this one names {to.Count + cc.Count}. Send fewer, personal messages.");
             foreach (string address in to.Concat(cc))
                 if (!KliveMailSender.IsValidAddress(address))
                     throw new ArgumentException($"'{address}' is not a valid email address.");
@@ -277,46 +291,105 @@ namespace Omnipotent.Services.KliveMail
             if (string.IsNullOrWhiteSpace(body))
                 throw new ArgumentException("Provide a 'body'.");
 
-            var relay = ResolveRelay(from, owner)
+            var relay = await ResolveRelayAsync(from, owner)
                 ?? throw new InvalidOperationException(KliveMailSender.NoRelayConfiguredMessage);
 
             string sender = KliveMailSender.IsValidAddress(from) ? from!.Trim() : relay.FromAddress;
+            // The relay sends as whatever From it is handed: only our own domain or the relay's
+            // verified sender may be claimed, and the sent copy is filed under that address.
+            if (!KliveMailSender.IsAllowedSender(sender, relay))
+                throw new ArgumentException($"KliveMail sends only as a @{KliveMailRepository.MailDomain} address or the relay's sender {relay.FromAddress}; '{sender}' is neither.");
+            if (KliveMailSender.IsValidAddress(replyTo) && !KliveMailSender.IsAllowedSender(replyTo!.Trim(), relay))
+                throw new ArgumentException($"replyTo must be a @{KliveMailRepository.MailDomain} address or {relay.FromAddress}, so replies come back to KliveMail.");
             var files = (attachments ?? Array.Empty<string>())
                 .Where(path => !string.IsNullOrWhiteSpace(path)).Select(path => path.Trim()).ToList();
             foreach (string path in files)
                 if (!File.Exists(path))
                     throw new FileNotFoundException($"Attachment '{path}' does not exist on the host.");
 
+            string? refused = outbound.TryReserve(owner ?? "host", to.Count + cc.Count, DateTime.UtcNow,
+                await GetIntOmniSetting("KliveMailMaxRecipientsPerOwnerPerHour", 30),
+                await GetIntOmniSetting("KliveMailMaxRecipientsPerOwnerPerDay", 100),
+                await GetIntOmniSetting("KliveMailMaxRecipientsPerDay", 300));
+            if (refused != null) throw new InvalidOperationException(refused);
+
             string outcome = await KliveMailSender.SendAsync(
                 relay, sender, to, cc, subject, body, isHtml, files, replyTo, ct);
+            RememberRelay(relay.AccountID);
             await ServiceLog($"KliveMail sent mail from {sender} to [{string.Join(", ", to)}] via {relay.Host}: {subject}");
             await FileSentCopyAsync(sender, to, cc, subject, body, isHtml, files.Count > 0, ct);
             return outcome;
         }
 
-        private KliveMailSender.RelaySettings? ResolveRelay(string? preferredFrom, string? owner)
+        private readonly KliveMailSender.OutboundBudget outbound = new();
+        private string? lastRelayAccountID;
+        private bool lastRelayLoaded;
+
+        private string LastRelayPath => Path.Combine(
+            OmniPaths.GetPath(OmniPaths.GlobalPaths.KliveMailDirectory), "relay-account.txt");
+
+        /// <summary>
+        /// The relay is the account Klives pinned in OmniSettings (KliveMailRelayAccountID), else the
+        /// one that last sent successfully while it stays Active, else the first usable Active account
+        /// in provider order. It used to be the first account under any provider key, so an account
+        /// registered later under an earlier key took over every Steward's mail, and a Banned relay
+        /// kept being used ahead of its replacement.
+        /// </summary>
+        private async Task<KliveMailSender.RelaySettings?> ResolveRelayAsync(string? preferredFrom, string? owner)
         {
             var registry = GetAccountRegistry();
             if (registry == null) return null;
-            foreach (string serviceKey in KliveMailSender.RelayServiceKeys)
+            string pinned = (await GetStringOmniSetting("KliveMailRelayAccountID", "") ?? "").Trim();
+            var accounts = KliveMailSender.RelayServiceKeys.SelectMany(key => registry.List(key)).ToList();
+            if (pinned.Length > 0 && registry.Get(pinned) is { } pinnedAccount && !accounts.Any(a => a.AccountID == pinned))
+                accounts.Add(pinnedAccount);
+            var candidates = KliveMailSender.OrderRelayCandidates(accounts, pinned, LastRelayAccountID());
+            if (pinned.Length > 0 && candidates.Count == 0)
+                throw new InvalidOperationException("The outbound relay pinned in OmniSettings (KliveMailRelayAccountID) is missing from the account registry or not Active. Klives must pin another account or clear the setting.");
+
+            // Only our own address may stand in for a relay account that names no sender.
+            string? fallbackFrom = KliveMailSender.IsOwnDomain(preferredFrom) ? preferredFrom!.Trim() : null;
+            foreach (var account in candidates)
             {
-                foreach (var account in registry.List(serviceKey))
+                string? ReadSecret(string field)
                 {
-                    string? ReadSecret(string field)
-                    {
-                        // The username-qualified form is unambiguous even with several accounts on
-                        // the same provider, and keeps decryption on the host side.
-                        var result = registry.TryResolveForTyping(
-                            "{account:" + serviceKey + "/" + account.Username + "/" + field + "}", owner);
-                        if (result.Error != null) return null;
-                        return result.Text.Contains("{account:", StringComparison.OrdinalIgnoreCase)
-                            ? null : result.Text;
-                    }
-                    var settings = KliveMailSender.FromAccount(account, ReadSecret, preferredFrom);
-                    if (settings != null) return settings;
+                    // The username-qualified form is unambiguous even with several accounts on
+                    // the same provider, and keeps decryption on the host side.
+                    var result = registry.TryResolveForTyping(
+                        "{account:" + account.ServiceKey + "/" + account.Username + "/" + field + "}", owner);
+                    if (result.Error != null) return null;
+                    return result.Text.Contains("{account:", StringComparison.OrdinalIgnoreCase)
+                        ? null : result.Text;
                 }
+                var settings = KliveMailSender.FromAccount(account, ReadSecret, fallbackFrom);
+                if (settings != null) return settings;
             }
             return null;
+        }
+
+        private string? LastRelayAccountID()
+        {
+            if (!lastRelayLoaded)
+            {
+                try { if (File.Exists(LastRelayPath)) lastRelayAccountID = File.ReadAllText(LastRelayPath).Trim(); }
+                catch { /* only a preference: without it the order falls back to provider order */ }
+                lastRelayLoaded = true;
+            }
+            return string.IsNullOrEmpty(lastRelayAccountID) ? null : lastRelayAccountID;
+        }
+
+        private void RememberRelay(string accountID)
+        {
+            if (string.IsNullOrEmpty(accountID) || accountID == LastRelayAccountID()) return;
+            lastRelayAccountID = accountID;
+            string temporary = LastRelayPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                File.WriteAllText(temporary, accountID);
+                File.Move(temporary, LastRelayPath, overwrite: true);
+            }
+            catch (Exception ex) { _ = ServiceLogError(ex, "KliveMail: could not save which relay sent last.", false); }
+            finally { try { if (File.Exists(temporary)) File.Delete(temporary); } catch { } }
         }
 
         /// <summary>A sent copy in the sender's own mailbox is the evidence that the send happened;
@@ -453,6 +526,7 @@ namespace Omnipotent.Services.KliveMail
                     trash = s.Trash,
                     mailboxes = s.Mailboxes,
                     others = s.Others,
+                    othersTotal = s.OthersTotal,
                     daily = s.Daily,
                     lastReceivedUtc = s.LastReceivedUtc,
                     received24h = s.Received24h,

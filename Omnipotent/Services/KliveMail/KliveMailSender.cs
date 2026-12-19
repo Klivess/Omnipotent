@@ -17,7 +17,7 @@ namespace Omnipotent.Services.KliveMail
     /// </summary>
     public static class KliveMailSender
     {
-        public sealed record RelaySettings(string Host, int Port, string Username, string Password, string FromAddress, string ServiceKey);
+        public sealed record RelaySettings(string Host, int Port, string Username, string Password, string FromAddress, string ServiceKey, string AccountID = "");
 
         /// <summary>Registry services checked, in order, for relay credentials.</summary>
         public static readonly IReadOnlyList<string> RelayServiceKeys =
@@ -44,6 +44,88 @@ namespace Omnipotent.Services.KliveMail
         public static bool IsValidAddress(string? address) =>
             !string.IsNullOrWhiteSpace(address) && AddressPattern.IsMatch(address.Trim());
 
+        public static bool IsOwnDomain(string? address) =>
+            IsValidAddress(address) && address!.Trim().EndsWith("@" + Persistence.KliveMailRepository.MailDomain, StringComparison.OrdinalIgnoreCase);
+
+        /// <summary>A From (or Reply-To) KliveMail may claim: one of its own addresses, or the relay's own sender.</summary>
+        public static bool IsAllowedSender(string? address, RelaySettings relay) =>
+            IsOwnDomain(address)
+            || (IsValidAddress(address) && string.Equals(address!.Trim(), relay.FromAddress, StringComparison.OrdinalIgnoreCase));
+
+        /// <summary>
+        /// The accounts to try as the relay, best first. A pinned account is the only candidate. Otherwise
+        /// Active accounts only (a Banned or Dead relay must give way to its replacement), the one that
+        /// last sent first (an account registered later cannot take an established relay's place), then
+        /// provider order, then registration order.
+        /// </summary>
+        public static List<RegisteredAccount> OrderRelayCandidates(IEnumerable<RegisteredAccount> accounts, string? pinnedAccountID, string? lastUsedAccountID)
+        {
+            var active = accounts.Where(a => a.Status == AccountStatus.Active).ToList();
+            if (!string.IsNullOrWhiteSpace(pinnedAccountID))
+                return active.Where(a => a.AccountID == pinnedAccountID.Trim()).Take(1).ToList();
+            return active
+                .Select((account, index) => (account, index, key: IndexOfKey(account.ServiceKey)))
+                .Where(x => x.key >= 0)
+                .OrderBy(x => !string.IsNullOrEmpty(lastUsedAccountID) && x.account.AccountID == lastUsedAccountID ? 0 : 1)
+                .ThenBy(x => x.key)
+                .ThenBy(x => x.index)
+                .Select(x => x.account)
+                .ToList();
+        }
+
+        private static int IndexOfKey(string? serviceKey)
+        {
+            for (int i = 0; i < RelayServiceKeys.Count; i++)
+                if (string.Equals(RelayServiceKeys[i], serviceKey, StringComparison.OrdinalIgnoreCase)) return i;
+            return -1;
+        }
+
+        /// <summary>
+        /// For a named provider only its own SMTP hosts are used: an account filed as "sendgrid" with
+        /// a host somewhere else would hand every message and the provider's key to that host.
+        /// "smtp" names no provider, so its host is whatever the account says.
+        /// </summary>
+        internal static bool IsProviderHost(string host, (string Host, int Port, string Username) wellKnown)
+        {
+            string[] labels = wellKnown.Host.Split('.');
+            string domain = labels.Length >= 2 ? labels[^2] + "." + labels[^1] : wellKnown.Host;
+            string h = host.Trim().TrimEnd('.');
+            return h.Equals(domain, StringComparison.OrdinalIgnoreCase)
+                || h.EndsWith("." + domain, StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>
+        /// Recipients sent per owner per hour and day, and by everyone per day, over a sliding window.
+        /// One shared relay serves every Steward: a looping or misled agent mailing hundreds of
+        /// addresses gets that account suspended, and then nobody can send. Kept in memory, so a
+        /// restart forgets it; the per-send recipient cap still holds.
+        /// </summary>
+        public sealed class OutboundBudget
+        {
+            private readonly object gate = new();
+            private readonly List<(DateTime At, string Owner, int Count)> sent = new();
+
+            /// <summary>Records the send and returns null, or returns why it is refused (nothing recorded).</summary>
+            public string? TryReserve(string owner, int recipients, DateTime nowUtc, int perOwnerHour, int perOwnerDay, int perDay)
+            {
+                lock (gate)
+                {
+                    sent.RemoveAll(s => nowUtc - s.At >= TimeSpan.FromDays(1));
+                    int ownerHour = sent.Where(s => s.Owner == owner && nowUtc - s.At < TimeSpan.FromHours(1)).Sum(s => s.Count);
+                    int ownerDay = sent.Where(s => s.Owner == owner).Sum(s => s.Count);
+                    int all = sent.Sum(s => s.Count);
+                    if (perOwnerHour > 0 && ownerHour + recipients > perOwnerHour)
+                        return $"Outbound mail limit: {ownerHour} recipient(s) already mailed in the last hour by this sender, and at most {perOwnerHour} are allowed per hour. Wait before sending more.";
+                    if (perOwnerDay > 0 && ownerDay + recipients > perOwnerDay)
+                        return $"Outbound mail limit: {ownerDay} recipient(s) already mailed in the last 24 hours by this sender, and at most {perOwnerDay} are allowed per day.";
+                    if (perDay > 0 && all + recipients > perDay)
+                        return $"Outbound mail limit: KliveMail has mailed {all} recipient(s) in the last 24 hours, and at most {perDay} are allowed per day across everyone sharing the relay.";
+                    sent.Add((nowUtc, owner, recipients));
+                    return null;
+                }
+            }
+        }
+
         /// <summary>Splits a comma/semicolon/whitespace separated recipient list.</summary>
         public static List<string> ParseRecipients(string? raw)
         {
@@ -68,6 +150,7 @@ namespace Omnipotent.Services.KliveMail
 
             string host = FirstNonEmpty(readSecret("host"), readSecret("smtpHost"), readSecret("server"),
                 ValueFromNotes(account.Notes, "host"), wellKnown?.Host);
+            if (wellKnown is { } provider && !IsProviderHost(host, provider)) host = provider.Host;
             string password = FirstNonEmpty(readSecret("password"), readSecret("apiKey"), readSecret("api_key"),
                 readSecret("key"), readSecret("token"), readSecret("smtpPassword"));
             string username = FirstNonEmpty(readSecret("username"), readSecret("user"), readSecret("login"),
@@ -79,7 +162,7 @@ namespace Omnipotent.Services.KliveMail
 
             if (host.Length == 0 || password.Length == 0 || !IsValidAddress(from)) return null;
             if (!int.TryParse(portText, out int port) || port <= 0 || port > 65535) port = 587;
-            return new RelaySettings(host, port, username, password, from.Trim(), serviceKey);
+            return new RelaySettings(host, port, username, password, from.Trim(), serviceKey, account.AccountID ?? "");
         }
 
         /// <summary>The message an agent gets when no relay is registered. It must be enough to fix

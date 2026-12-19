@@ -104,24 +104,34 @@ namespace Omnipotent.Services.KliveMail
 
         public sealed record RankedLink(string Url, int Score);
 
+        /// <summary>Links are looked for in this much of each body, and at most this many are ranked:
+        /// a mailed body of 200k unique URLs made every open of it run 2e10 string comparisons.</summary>
+        private const int LinkSearchChars = 512 * 1024;
+        private const int MaxLinksRanked = 500;
+
         /// <summary>Unique http(s) links from the HTML and text bodies, verification-looking ones first,
         /// footer noise (unsubscribe, privacy, app stores, socials) last.</summary>
         public static List<RankedLink> RankLinks(string? html, string? text, int max = 8)
         {
             var found = new List<string>();
+            var seen = new HashSet<string>(StringComparer.Ordinal);
             void Add(string raw)
             {
                 string url = WebUtility.HtmlDecode(raw).Trim().TrimEnd('.', ',', ';');
                 if (!url.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
                     && !url.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) return;
                 if (url.Length > 2000) return;
-                if (!found.Contains(url, StringComparer.Ordinal)) found.Add(url);
+                if (seen.Add(url)) found.Add(url);
             }
+            html = Head(html, LinkSearchChars);
+            text = Head(text, LinkSearchChars);
             if (!string.IsNullOrEmpty(html))
-                foreach (Match match in HrefPattern.Matches(html)) Add(match.Groups[1].Value);
+                for (var match = HrefPattern.Match(html); match.Success && found.Count < MaxLinksRanked; match = match.NextMatch())
+                    Add(match.Groups[1].Value);
             foreach (var source in new[] { text, html })
                 if (!string.IsNullOrEmpty(source))
-                    foreach (Match match in BareUrlPattern.Matches(source)) Add(match.Value);
+                    for (var match = BareUrlPattern.Match(source); match.Success && found.Count < MaxLinksRanked; match = match.NextMatch())
+                        Add(match.Value);
 
             int Score(string url)
             {
