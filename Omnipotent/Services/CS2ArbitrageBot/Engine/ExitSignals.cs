@@ -67,6 +67,16 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
         public long CacheHits;
         public long SkippedForBudget;
 
+        /// <summary>
+        /// Entries are kept this long past their fetch (twice the longest policy age, so a stale copy can still stand
+        /// in when the budget is reserved), then dropped: every item the screen passed used to stay cached for ever.
+        /// </summary>
+        public static readonly TimeSpan CacheRetention = TimeSpan.FromHours(48);
+        private static readonly TimeSpan SweepInterval = TimeSpan.FromHours(1);
+        /// <summary>Steam history older than the forecaster's volatility window (plus margin) is never read.</summary>
+        public const int HistoryKeepDays = PriceForecaster.VolatilityWindowDays + 7;
+        private DateTime lastSweepUtc;
+
         public ExitSignalsProvider(CSFloatWrapper csfloat, SteamMarketClient steam, Func<DateTime>? utcNow = null)
         {
             this.csfloat = csfloat;
@@ -89,8 +99,9 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
             Task<SteamOrderBook?> book = knownBook != null && knownBook.Age(utcNow()) <= policy.Book
                 ? Task.FromResult<SteamOrderBook?>(knownBook)
                 : Guard(signals, "Steam order book", () => steam.GetOrderBookAsync(marketHashName, policy.Book, policy.Priority, token), ct);
+            SweepIfDue();
             var history = Cached(histories, marketHashName, policy.History, signals, "Steam price history", null, 0,
-                async () => await steam.GetPriceHistoryAsync(marketHashName, policy.Priority, token), ct);
+                async () => TrimHistory(await steam.GetPriceHistoryAsync(marketHashName, policy.Priority, token), utcNow()), ct);
             var graph = Cached(graphs, marketHashName, policy.Graph, signals, "CSFloat daily sales", CSFloatWrapper.HistoryBucket, policy.HistoryReserve,
                 async () => await csfloat.GetSalesGraphAsync(marketHashName, token), ct);
             var recent = Cached(sales, marketHashName, policy.Sales, signals, "CSFloat recent sales", CSFloatWrapper.HistorySalesBucket, policy.SalesReserve,
@@ -110,6 +121,41 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
 
         /// <summary>Forgets cached competition for an item (after our own listing changed it).</summary>
         public void InvalidateCompetition(string marketHashName) => competitors.TryRemove(marketHashName, out _);
+
+        /// <summary>How many items each cache holds (histories, graphs, sales, competitors).</summary>
+        internal (int Histories, int Graphs, int Sales, int Competitors) CacheCounts => (histories.Count, graphs.Count, sales.Count, competitors.Count);
+
+        /// <summary>Drops cache entries fetched more than <see cref="CacheRetention"/> ago (at most once an hour).</summary>
+        internal void SweepIfDue()
+        {
+            DateTime now = utcNow();
+            if (now - lastSweepUtc < SweepInterval) return;
+            lastSweepUtc = now;
+            DateTime cutoff = now - CacheRetention;
+            Sweep(histories, cutoff);
+            Sweep(graphs, cutoff);
+            Sweep(sales, cutoff);
+            Sweep(competitors, cutoff);
+        }
+
+        private static void Sweep<T>(ConcurrentDictionary<string, (DateTime At, List<T> Value)> cache, DateTime cutoff)
+        {
+            foreach (var entry in cache)
+                if (entry.Value.At < cutoff) cache.TryRemove(KeyValuePair.Create(entry.Key, entry.Value));
+        }
+
+        /// <summary>
+        /// Keeps the part of Steam's history the forecaster reads (the last <see cref="HistoryKeepDays"/> days) and
+        /// always the latest point, so how long ago the item last sold stays known.
+        /// </summary>
+        internal static List<SteamPricePoint>? TrimHistory(List<SteamPricePoint>? history, DateTime nowUtc)
+        {
+            if (history == null || history.Count == 0) return history;
+            DateTime cutoff = nowUtc.AddDays(-HistoryKeepDays);
+            var kept = history.Where(p => p.TimeUtc >= cutoff).ToList();
+            if (kept.Count == 0) kept.Add(history.MaxBy(p => p.TimeUtc));
+            return kept.Count == history.Count ? history : kept;
+        }
 
         private async Task<T?> Guard<T>(ExitSignals signals, string what, Func<Task<T?>> fetch, CancellationToken outer) where T : class
         {

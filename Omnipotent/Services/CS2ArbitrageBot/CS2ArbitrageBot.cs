@@ -57,6 +57,7 @@ namespace Omnipotent.Services.CS2ArbitrageBot
         private volatile string startupState = "starting";
         private DateTime balanceFetchedUtc = DateTime.MinValue;
         private readonly SemaphoreSlim balanceLock = new(1, 1);
+        /// <summary>Until when each in-memory cooldown runs; expired ones are dropped by the housekeeping loop.</summary>
         private readonly ConcurrentDictionary<string, DateTime> alertCooldowns = new();
         private readonly ConcurrentDictionary<string, byte> salesInFlight = new();
         private readonly ConcurrentQueue<DateTime> unboughtAlertTimes = new();
@@ -142,8 +143,16 @@ namespace Omnipotent.Services.CS2ArbitrageBot
                 return;
             }
 
-            GetTimeManagerService().TaskDue += TimeManager_TaskDue;
-            ServiceQuitRequest += () => { try { scanalytics.FlushAsync().Wait(TimeSpan.FromSeconds(5)); } catch { } };
+            // A restart runs ServiceMain again on this same object: never hold two subscriptions (each would record
+            // the daily balances again), and let go of it when the service stops.
+            var timeManager = GetTimeManagerService();
+            timeManager.TaskDue -= TimeManager_TaskDue;
+            timeManager.TaskDue += TimeManager_TaskDue;
+            ServiceQuitRequest += () =>
+            {
+                try { timeManager.TaskDue -= TimeManager_TaskDue; } catch { }
+                try { scanalytics.FlushAsync().Wait(TimeSpan.FromSeconds(5)); } catch { }
+            };
             var ct = cancellationToken.Token;
             _ = Task.Run(() => HousekeepingLoopAsync(ct));
 
@@ -421,9 +430,7 @@ namespace Omnipotent.Services.CS2ArbitrageBot
                 double? headroom = null;
                 if (steamBalance is { } wallet && fx > 0 && settings.SteamWalletCapUsd > 0)
                 {
-                    double pendingProceeds = scanalytics?.PurchasesSnapshot()
-                        .Where(p => p.CurrentStrategicStage == StrategicStages.WaitingForMarketSaleOnSteam && p.ActualSalePriceOnSteam > 0)
-                        .Sum(p => ArbitrageMath.SteamSellerReceives((int)Math.Round(p.ActualSalePriceOnSteam * 100))) ?? 0;
+                    double pendingProceeds = scanalytics == null ? 0 : PendingSteamProceedsPence(scanalytics.PurchasesSnapshot(), DateTime.UtcNow);
                     headroom = settings.SteamWalletCapUsd * 100 * fx - wallet.TotalBalanceInPounds * 100 - pendingProceeds;
                 }
                 return new ExitEnvironment
@@ -438,6 +445,22 @@ namespace Omnipotent.Services.CS2ArbitrageBot
                 };
             }
         }
+
+        /// <summary>
+        /// How long a Steam listing's proceeds count as still to come. A listing goes into the highest buy order and is
+        /// recorded only once Klives has confirmed it, so it sells within moments (a day or two if the buy order moved)
+        /// and the money is then in the wallet balance. Nothing moves a position on from WaitingForMarketSaleOnSteam, so
+        /// counting every such listing took the bot's lifetime Steam sales off the headroom a second time, until the
+        /// wallet looked full for good and the Steam exit stopped.
+        /// </summary>
+        internal static readonly TimeSpan SteamSalePendingFor = TimeSpan.FromDays(2);
+
+        /// <summary>Seller proceeds (pence) of the Steam listings made within <see cref="SteamSalePendingFor"/>.</summary>
+        internal static double PendingSteamProceedsPence(IEnumerable<PurchasedListing> positions, DateTime nowUtc) =>
+            positions
+                .Where(p => p.CurrentStrategicStage == StrategicStages.WaitingForMarketSaleOnSteam && p.ActualSalePriceOnSteam > 0
+                            && p.ActualTimeResoldOnSteam != default && nowUtc - p.ActualTimeResoldOnSteam.ToUniversalTime() < SteamSalePendingFor)
+                .Sum(p => (double)ArbitrageMath.SteamSellerReceives((int)Math.Round(p.ActualSalePriceOnSteam * 100)));
 
         // ───────────────────────────── IExitHost ─────────────────────────────
 
@@ -484,6 +507,7 @@ namespace Omnipotent.Services.CS2ArbitrageBot
             await csFloatWrapper.DelistAsync(position.CSFloatResaleListingID, ct);
 
         Task<RelistFacts> IExitHost.InspectRelistAsync(PurchasedListing position, CancellationToken ct) => InspectRelistAsync(position, ct);
+        bool IExitHost.TryStartSale(PurchasedListing position, Func<Task> sale) => TryStartSale(position, sale);
 
         /// <summary>
         /// The relist's own state on CSFloat (one single-listing request) and, when it is not live, whether the unit is
@@ -895,17 +919,11 @@ namespace Omnipotent.Services.CS2ArbitrageBot
                     foreach (var p in due)
                     {
                         if (!IsAutoSellable(p, DateTime.UtcNow)) continue;
-                        if (!salesInFlight.TryAdd(p.CSFloatListingID, 0)) continue;
-                        _ = Task.Run(async () =>
+                        TryStartSale(p, async () =>
                         {
-                            try
-                            {
-                                string outcome = await Exits!.RunSaleAsync(p, ct);
-                                await ServiceLog($"Sale decision for {p.ItemMarketHashName} ({p.CSFloatListingID}): {outcome}.", false);
-                            }
-                            catch (Exception ex) { await ServiceLogError(ex, $"Selling {p.ItemMarketHashName} failed."); }
-                            finally { salesInFlight.TryRemove(p.CSFloatListingID, out _); }
-                        }, CancellationToken.None);
+                            string outcome = await Exits!.RunSaleAsync(p, ct);
+                            await ServiceLog($"Sale decision for {p.ItemMarketHashName} ({p.CSFloatListingID}): {outcome}.", false);
+                        });
                     }
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
@@ -915,6 +933,23 @@ namespace Omnipotent.Services.CS2ArbitrageBot
                 try { await Task.Delay(TimeSpan.FromMinutes(5), ct); }
                 catch (OperationCanceledException) { return; }
             }
+        }
+
+        /// <summary>
+        /// Runs a sale in the background under the position's in-flight claim, which the scheduler and the inventory
+        /// check respect; false when a sale already holds the position. The relist review hands its Steam sales over
+        /// here too, so one that waits a day for Klives's confirmation neither stalls the review loop nor gets sold twice.
+        /// </summary>
+        private bool TryStartSale(PurchasedListing p, Func<Task> sale)
+        {
+            if (!salesInFlight.TryAdd(p.CSFloatListingID, 0)) return false;
+            _ = Task.Run(async () =>
+            {
+                try { await sale(); }
+                catch (Exception ex) { await ServiceLogError(ex, $"Selling {p.ItemMarketHashName} failed."); }
+                finally { salesInFlight.TryRemove(p.CSFloatListingID, out _); }
+            }, CancellationToken.None);
+            return true;
         }
 
         public const int MaxSaleAttempts = 5;
@@ -1153,8 +1188,7 @@ namespace Omnipotent.Services.CS2ArbitrageBot
         private async Task<string?> ListOnCSFloatAsync(PurchasedListing p, int priceCents, CancellationToken ct)
         {
             var inventory = await csFloatWrapper.GetInventoryAsync(ct);
-            var candidates = inventory.Where(i => i.MarketHashName == p.ItemMarketHashName && i.Tradable).ToList();
-            var item = candidates.OrderBy(i => i.FloatValue is double f ? Math.Abs(f - p.ItemFloatValue) : double.MaxValue).FirstOrDefault();
+            var item = UnitToList(p, inventory);
             if (item == null)
             {
                 await ServiceLog($"{p.ItemMarketHashName} isn't tradable in the CSFloat inventory yet; retrying the sale later.");
@@ -1163,6 +1197,22 @@ namespace Omnipotent.Services.CS2ArbitrageBot
             string? listingId = await csFloatWrapper.CreateListingAsync(item.AssetId, priceCents, ct);
             if (string.IsNullOrEmpty(listingId)) throw new InvalidOperationException($"CSFloat created a listing for {p.ItemMarketHashName} without returning its id.");
             return listingId;
+        }
+
+        /// <summary>
+        /// The inventory unit that is this position's, if CSFloat shows it as tradable. A skin is its own unit only at
+        /// the bought float: the nearest float used to be taken, so while the bot's unit was still locked another unit
+        /// of the same item (one Klives keeps) could be listed at the price modelled for the bot's. Null means not
+        /// tradable yet (or which unit is ours can't be told yet); throws when no unit has the bought float at all.
+        /// </summary>
+        internal static CSFloatWrapper.InventoryItem? UnitToList(PurchasedListing p, IReadOnlyCollection<CSFloatWrapper.InventoryItem> inventory)
+        {
+            var units = inventory.Where(i => string.Equals(i.MarketHashName, p.ItemMarketHashName, StringComparison.Ordinal)).ToList();
+            if (p.ItemFloatValue <= 0) return units.FirstOrDefault(i => i.Tradable); // no float: the units are interchangeable
+            var own = units.Where(i => i.FloatValue is double f && Math.Abs(f - p.ItemFloatValue) < 1e-5).ToList();
+            if (own.Count > 0) return own.FirstOrDefault(i => i.Tradable);
+            if (units.Any(i => i.FloatValue == null)) return null;
+            throw new InvalidOperationException($"No unit of {p.ItemMarketHashName} with the bought float {p.ItemFloatValue:0.######} is in the inventory, so nothing was listed.");
         }
 
         /// <summary>
@@ -1234,6 +1284,7 @@ namespace Omnipotent.Services.CS2ArbitrageBot
                 try
                 {
                     await scanalytics.FlushAsync();
+                    PruneExpiredCooldowns(alertCooldowns, DateTime.UtcNow);
                     if (DateTime.UtcNow >= nextSettings)
                     {
                         engineSettings = await LoadEngineSettingsAsync();
@@ -1297,9 +1348,21 @@ namespace Omnipotent.Services.CS2ArbitrageBot
         private bool TryTakeCooldown(string key, TimeSpan cooldown)
         {
             DateTime now = DateTime.UtcNow;
-            if (alertCooldowns.TryGetValue(key, out var last) && now - last < cooldown) return false;
-            alertCooldowns[key] = now;
+            if (alertCooldowns.TryGetValue(key, out var until) && now < until) return false;
+            alertCooldowns[key] = now + cooldown;
             return true;
+        }
+
+        /// <summary>
+        /// Drops cooldowns that have run out. Every skipped listing takes one ("unbought-log:" + its id), and they
+        /// used to be kept for the life of the process.
+        /// </summary>
+        internal static int PruneExpiredCooldowns(ConcurrentDictionary<string, DateTime> cooldowns, DateTime nowUtc)
+        {
+            int removed = 0;
+            foreach (var entry in cooldowns)
+                if (entry.Value <= nowUtc && cooldowns.TryRemove(KeyValuePair.Create(entry.Key, entry.Value))) removed++;
+            return removed;
         }
 
         private async Task AlertKlivesAsync(string key, string title, string message, TimeSpan cooldown)

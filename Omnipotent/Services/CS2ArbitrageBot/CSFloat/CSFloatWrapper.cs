@@ -143,13 +143,6 @@ namespace Omnipotent.Services.CS2ArbitrageBot.CSFloat
             };
         }
 
-        /// <summary>Back-compat for callers holding raw listing JSON (e.g. manual purchase by id).</summary>
-        public ItemListing ConvertItemListingJSONItemToStruct(dynamic jsonItem, bool hasfloatValue = true)
-        {
-            var listing = CSFloatListing.FromJson(jsonItem is JToken token ? token : JToken.FromObject(jsonItem));
-            return ToLegacyItemListing(listing, parent?.ExchangeRate ?? 0);
-        }
-
         // ───────────────────────────── Listings ─────────────────────────────
 
         public sealed class ListingQuery
@@ -384,16 +377,6 @@ namespace Omnipotent.Services.CS2ArbitrageBot.CSFloat
                 Message = response.IsSuccessStatusCode ? "purchased" : ExtractMessage(body),
             };
         }
-
-        /// <summary>Back-compat wrapper used by the manual purchase path; throws on failure like the old API.</summary>
-        public async Task<bool> BuyCSFloatListing(int priceincents, string itemlistingID)
-        {
-            var result = await BuyListingAsync(itemlistingID, priceincents);
-            if (!result.Success) throw new Exception($"Failed to buy CSFloat listing. Status code: {result.StatusCode}. Message: {result.Message}");
-            return true;
-        }
-
-        public async Task<bool> BuyCSFloatListing(ItemListing listing) => await BuyCSFloatListing(listing.PriceInCents, listing.ItemListingID);
 
         /// <summary>Creates a buy-now listing for an item in the account's Steam inventory. Returns the new listing id.</summary>
         public async Task<string?> CreateListingAsync(string assetId, int priceCents, CancellationToken ct = default)

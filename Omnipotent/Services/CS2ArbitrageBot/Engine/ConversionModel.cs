@@ -131,9 +131,12 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
         /// Stage 3: replace the ask-based estimate with what the item actually sells for on CSFloat. The lower
         /// of the two is kept — an ask nobody fills is not a price.
         /// </summary>
-        public static void ApplySalesGraph(ConverterCandidate candidate, IReadOnlyList<CSFloatWrapper.SalesGraphPoint> graph, double gbpPerUsd, Options options)
+        public static void ApplySalesGraph(ConverterCandidate candidate, IReadOnlyList<CSFloatWrapper.SalesGraphPoint> graph, double gbpPerUsd, Options options, DateTime? nowUtc = null)
         {
-            var lastWeek = graph.OrderByDescending(p => p.DayUtc).Take(7).ToList();
+            // The graph lists only days that had sales, so "the last week" is the last 7 calendar days (today
+            // included), not the 7 newest entries: those can span months for a thin item.
+            DateTime weekStart = (nowUtc ?? DateTime.UtcNow).Date.AddDays(-6);
+            var lastWeek = graph.Where(p => p.DayUtc.Date >= weekStart).ToList();
             int sales = lastWeek.Sum(p => p.Count);
             candidate.CSFloatSales7d = sales;
             double unitCost = candidate.SteamUnitCostPence > 0 ? candidate.SteamUnitCostPence : candidate.SteamLowestSellPence;
