@@ -1,0 +1,180 @@
+using System.Net;
+using System.Reflection;
+using System.Text;
+using Omnipotent.Services.KliveLLM;
+using LlmService = Omnipotent.Services.KliveLLM.KliveLLM;
+
+namespace Omnipotent.Tests.AuditFixes.P017_KliveLLM
+{
+    /// <summary>
+    /// QueryLLM conversations and streamed replies: a call without a session id keeps nothing, a failed
+    /// turn leaves no unanswered user message behind, and a stream that drops before the provider's
+    /// finish_reason is never returned (or dispatched) as a finished turn.
+    /// </summary>
+    public class KliveLLMSessionAndStreamTests
+    {
+        private const string Reply = "{\"id\":\"gen-1\",\"model\":\"test/model\",\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"ok\"}}],"
+            + "\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1,\"total_tokens\":11}}";
+
+        private static LlmService Service(HttpMessageHandler handler)
+        {
+            var service = new LlmService(new HttpClient(handler))
+            {
+                Routing = LlmRoutingStore.InMemory(new LlmRoutingDocument()),
+                ActiveProviderOverride = LlmService.LLMProvider.OpenRouter,
+            };
+            service.RouterConfigurationOverride = router => router.IsLocal ? null : new LlmService.RemoteLLMProviderConfiguration(
+                LlmService.LLMProvider.OpenRouter, router.Name, "https://provider.test/v1/chat/completions", "key", "test/model");
+            return service;
+        }
+
+        private static int SessionCount(LlmService service)
+        {
+            var field = typeof(LlmService).GetField("sessions", BindingFlags.NonPublic | BindingFlags.Instance)!;
+            var map = (System.Collections.IDictionary)field.GetValue(service)!;
+            lock (map) return map.Count;
+        }
+
+        [Fact]
+        public async Task AQueryWithoutASessionId_KeepsNoSession()
+        {
+            var service = Service(new Handler((_, _) => Json(Reply)));
+
+            for (int i = 0; i < 5; i++)
+            {
+                var response = await service.QueryLLM("classify this " + i, systemPrompt: "You classify.");
+                Assert.True(response.Success);
+                Assert.Equal("ok", response.Response);
+                Assert.Null(response.SessionId);
+            }
+
+            Assert.Equal(0, SessionCount(service));
+        }
+
+        [Fact]
+        public async Task AFailedTurn_IsNotSentAgainWithTheNextMessage()
+        {
+            var bodies = new List<string>();
+            int call = 0;
+            var service = Service(new Handler((_, body) =>
+            {
+                lock (bodies) bodies.Add(body);
+                // The second message is refused outright (not retried).
+                return Interlocked.Increment(ref call) == 2
+                    ? new HttpResponseMessage(HttpStatusCode.BadRequest) { Content = new StringContent("{\"error\":{\"message\":\"bad\"}}") }
+                    : Json(Reply);
+            }));
+
+            Assert.True((await service.QueryLLM("first message", "discord-channel-1")).Success);
+            await Assert.ThrowsAnyAsync<Exception>(() => service.QueryLLM("lost message", "discord-channel-1"));
+            var third = await service.QueryLLM("third message", "discord-channel-1");
+
+            Assert.True(third.Success);
+            string last = bodies[^1];
+            Assert.Contains("first message", last);
+            Assert.Contains("third message", last);
+            Assert.DoesNotContain("lost message", last);
+            Assert.Equal(1, SessionCount(service));
+        }
+
+        [Fact]
+        public async Task AStreamThatDropsBeforeItFinishes_IsRetried_AndItsHalfWrittenToolCallIsNeverDispatched()
+        {
+            string partial =
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Working\"}}]}\n\n" +
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"run_code\",\"arguments\":\"{\\\"code\\\":\\\"del\"}}]}}]}\n\n";
+            int requests = 0;
+            var service = Service(new Handler((_, body) =>
+            {
+                Interlocked.Increment(ref requests);
+                bool streamed = Newtonsoft.Json.Linq.JObject.Parse(body).Value<bool?>("stream") == true;
+                if (!streamed) return Json(Reply);
+                var content = new StreamContent(new DroppingStream(partial));
+                content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("text/event-stream");
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = content };
+            }));
+
+            service.StartToolSession("agent-1", "SYSTEM");
+            service.AppendUserMessageToToolSession("agent-1", "do it");
+            var dispatched = new List<HFWrapper.HFToolCall>();
+            var response = await service.QueryToolSessionAsync("agent-1", new List<HFWrapper.HFTool>(),
+                onToken: _ => { }, onToolCallComplete: tc => { lock (dispatched) dispatched.Add(tc); });
+
+            Assert.Empty(dispatched);
+            Assert.True(response.Success);
+            Assert.Equal("ok", response.Response);
+            Assert.True(response.ToolCalls == null || response.ToolCalls.Count == 0);
+            Assert.Equal(2, requests);
+        }
+
+        [Fact]
+        public async Task AStreamThatDropsAfterItsFinishReason_IsKept()
+        {
+            string complete =
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"All done\"},\"finish_reason\":\"stop\"}]}\n\n";
+            int requests = 0;
+            var service = Service(new Handler((_, _) =>
+            {
+                Interlocked.Increment(ref requests);
+                var content = new StreamContent(new DroppingStream(complete));
+                content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("text/event-stream");
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = content };
+            }));
+
+            service.StartToolSession("agent-2", "SYSTEM");
+            service.AppendUserMessageToToolSession("agent-2", "do it");
+            var response = await service.QueryToolSessionAsync("agent-2", new List<HFWrapper.HFTool>(), onToken: _ => { });
+
+            Assert.True(response.Success);
+            Assert.Equal("All done", response.Response);
+            Assert.Equal("stop", response.FinishReason);
+            Assert.Equal(1, requests);
+        }
+
+        private static HttpResponseMessage Json(string body) =>
+            new(HttpStatusCode.OK) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
+
+        private sealed class Handler : HttpMessageHandler
+        {
+            private readonly Func<HttpRequestMessage, string, HttpResponseMessage> answer;
+            public Handler(Func<HttpRequestMessage, string, HttpResponseMessage> answer) => this.answer = answer;
+            protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            {
+                string body = request.Content == null ? "" : await request.Content.ReadAsStringAsync(cancellationToken);
+                return answer(request, body);
+            }
+        }
+
+        /// <summary>Serves a prefix, then fails the next read as a reset connection would.</summary>
+        private sealed class DroppingStream : Stream
+        {
+            private readonly byte[] prefix;
+            private int position;
+
+            public DroppingStream(string prefix) => this.prefix = Encoding.UTF8.GetBytes(prefix);
+
+            public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+            {
+                if (position >= prefix.Length) throw new IOException("The connection was reset.");
+                int n = Math.Min(buffer.Length, prefix.Length - position);
+                prefix.AsMemory(position, n).CopyTo(buffer);
+                position += n;
+                return ValueTask.FromResult(n);
+            }
+
+            public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+                ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+            public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException("async only");
+            public override bool CanRead => true;
+            public override bool CanSeek => false;
+            public override bool CanWrite => false;
+            public override long Length => throw new NotSupportedException();
+            public override long Position { get => position; set => throw new NotSupportedException(); }
+            public override void Flush() { }
+            public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+            public override void SetLength(long value) => throw new NotSupportedException();
+            public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        }
+    }
+}

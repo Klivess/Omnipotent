@@ -205,7 +205,11 @@ namespace Omnipotent.Services.KliveLLM
         private readonly object capabilitiesLock = new();
         private Dictionary<string, ModelCapabilities>? openRouterCapabilities;
         private DateTime openRouterCapabilitiesFetchedUtc = DateTime.MinValue;
+        private DateTime openRouterCapabilitiesFailedUtc = DateTime.MinValue;
         private static readonly TimeSpan CapabilitiesCacheTtl = TimeSpan.FromHours(6);
+        /// <summary>How long a failed /models fetch is not repeated. Without it every call that named a
+        /// model fetched the catalogue again (up to 10 s) for as long as /models was down.</summary>
+        internal static TimeSpan CatalogRetryAfterFailure { get; set; } = TimeSpan.FromMinutes(5);
 
         internal enum LLMProvider
         {
@@ -323,11 +327,14 @@ namespace Omnipotent.Services.KliveLLM
         {
             name = "KliveLLM";
             threadAnteriority = ThreadAnteriority.High;
+            // Routes and other services can call in before ServiceMain has finished its settings reads.
+            client = new HttpClient { Timeout = TimeSpan.FromMinutes(5) };
         }
 
         /// <summary>Test seam for deterministic provider-response policy tests.</summary>
         internal KliveLLM(HttpClient httpClient) : this()
         {
+            client.Dispose();
             client = httpClient ?? throw new ArgumentNullException(nameof(httpClient));
             // Never share the live fair-use queue with a test instance: a test that deliberately
             // provokes a 429 would otherwise penalise every other caller in the process.
@@ -339,22 +346,18 @@ namespace Omnipotent.Services.KliveLLM
             // The ledger, the saved routing and the /klivellm routes come up beside the rest of start-up:
             // none of them may wait on (or be lost to) a slow llama binary download.
             _ = Task.Run(StartKliveLlmConsoleAsync);
-            LLamaBinariesDownloadPath = await GetStringOmniSetting("CustomLLamaBinariesDownloadLink", "https://github.com/Klivess/Omnipotent/raw/refs/heads/master/OldCPULLamaBinaries.zip", false, true);
-            ModelDownloadUrl = await GetOmniSetting("LocalLLMGGUFDownloadURL", OmniSettingType.String, false, true);
+            // Subscribed before any optional step, so provider, thinking and scheduler changes apply
+            // even when the local model's set-up below waits or fails.
+            OnOmniSettingsChanged += KliveLLM_OnOmniSettingsChanged;
             huggingFaceToken = await GetOmniSetting("HuggingFaceLLMToken", OmniSettingType.String, true, false);
             await EnsureProviderSettingsExistAsync();
             thinkingType = await GetDropdownOmniSetting("ThinkingType", "Medium", ThinkingTypeOptions, false, false);
-            client = new HttpClient { Timeout = TimeSpan.FromMinutes(5) };
 
-            await EnsureLlamaBinariesAvailableAsync();
-            NativeLibraryConfig.All.WithLibrary(LLamaDLLFile, LLamaMTMDFile);
-
+            // The llama binaries, the GGUF URL and the model itself are only needed by the Local provider.
             if (await GetActiveProviderAsync() == LLMProvider.Local)
             {
                 await SetupLocalLLM();
             }
-
-            OnOmniSettingsChanged += KliveLLM_OnOmniSettingsChanged;
         }
 
         private async void KliveLLM_OnOmniSettingsChanged(object? sender, OmniSettingsChangedEventArgs e)
@@ -392,17 +395,17 @@ namespace Omnipotent.Services.KliveLLM
                 }
                 else
                 {
-                    modelWeights?.Dispose();
-                    modelWeights = null;
-                    localModelReady = false;
+                    await ReleaseLocalModelAsync();
                     ServiceLog("Switched to remote LLM provider. Local model resources have been released.");
                 }
             }
             if(e.Setting.Name == "LocalLLMGGUFDownloadURL" && valueChanged && await GetActiveProviderAsync() == LLMProvider.Local)
             {
                 ServiceLog("Local LLM model URL updated. Setting up local model...");
-                await SetupLocalLLM();
-                ServiceLog("Local LLM model URL updated. Model resources have been re-initialized with the new model.");
+                bool loaded = await SetupLocalLLM(e.Setting.Value);
+                ServiceLog(loaded
+                    ? $"Local LLM model URL updated. Model resources have been re-initialized with {Path.GetFileName(modelPath)}."
+                    : "Local LLM model URL updated, but the new model could not be loaded; see the error above.");
             }
         }
 
@@ -590,18 +593,93 @@ namespace Omnipotent.Services.KliveLLM
                 FairUse.SetAlpha(percent / 100d);
         }
 
-        private async Task SetupLocalLLM()
+        // One set-up or release of the local model at a time: two quick settings changes must not load
+        // two models, or free the weights while the other is still building contexts on them.
+        private readonly SemaphoreSlim localModelGate = new(1, 1);
+        private static bool nativeLibraryConfigured;
+
+        /// <summary>Loads the local model (binaries, GGUF, weights), replacing any model already loaded.
+        /// <paramref name="modelUrl"/> is a just-changed LocalLLMGGUFDownloadURL; null reads the setting.
+        /// Returns whether the model is ready.</summary>
+        private async Task<bool> SetupLocalLLM(string? modelUrl = null)
         {
+            string url;
             try
             {
+                // Only the Local provider needs a GGUF, so only it may wait on Klives for one. The wait
+                // is outside the gate so a switch back to a remote provider is never held behind it.
+                url = string.IsNullOrWhiteSpace(modelUrl)
+                    ? await GetOmniSetting("LocalLLMGGUFDownloadURL", OmniSettingType.String, false, true)
+                    : modelUrl.Trim();
+                LLamaBinariesDownloadPath = await GetStringOmniSetting("CustomLLamaBinariesDownloadLink", "https://github.com/Klivess/Omnipotent/raw/refs/heads/master/OldCPULLamaBinaries.zip", false, false);
+            }
+            catch (Exception ex)
+            {
+                await ServiceLogError(ex, $"INIT FAILED: {ex.Message}");
+                return false;
+            }
+
+            await localModelGate.WaitAsync();
+            try
+            {
+                // The provider may have been switched away while the URL was awaited.
+                if ((LLMProvider)cachedActiveProvider != LLMProvider.Local) return false;
+                ModelDownloadUrl = url;
+                await EnsureLlamaBinariesAvailableAsync();
+                if (!nativeLibraryConfigured)
+                {
+                    NativeLibraryConfig.All.WithLibrary(LLamaDLLFile, LLamaMTMDFile);
+                    nativeLibraryConfigured = true;
+                }
                 await EnsureModelDownloadedAsync();
+                // The new model is on disk: free the old one (its sessions first) before loading it.
+                await ReleaseLocalModelCoreAsync();
                 await InitializeLocalModelAsync();
+                return localModelReady;
             }
             catch (Exception ex)
             {
                 await ServiceLogError(ex, $"INIT FAILED: {ex.Message} | Inner: {ex.InnerException?.Message} | Stack: {ex.StackTrace}");
-                return;
+                return false;
             }
+            finally
+            {
+                localModelGate.Release();
+            }
+        }
+
+        /// <summary>Frees the local model: every local session's context first (each after its turn in
+        /// flight has finished), then the weights they were built on.</summary>
+        private async Task ReleaseLocalModelAsync()
+        {
+            await localModelGate.WaitAsync();
+            try { await ReleaseLocalModelCoreAsync(); }
+            finally { localModelGate.Release(); }
+        }
+
+        private async Task ReleaseLocalModelCoreAsync()
+        {
+            localModelReady = false;
+            var weights = modelWeights;
+            modelWeights = null;
+            List<KliveLLMSession> local;
+            lock (sessions)
+            {
+                local = sessions.Values.Where(s => s.isLocalLLM).ToList();
+                foreach (var s in local) sessions.Remove(s.sessionId);
+            }
+            foreach (var s in local) await DisposeSessionAsync(s);
+            weights?.Dispose();
+        }
+
+        /// <summary>Releases a session that has left <see cref="sessions"/>: a local one's native context
+        /// is disposed once the turn holding its lock (if any) has finished.</summary>
+        private static async Task DisposeSessionAsync(KliveLLMSession session)
+        {
+            if (!session.isLocalLLM) return;
+            await session.sessionLock.WaitAsync();
+            try { session.ReleaseNative(); }
+            finally { session.sessionLock.Release(); }
         }
 
         private async Task EnsureLlamaBinariesAvailableAsync()
@@ -611,6 +689,14 @@ namespace Omnipotent.Services.KliveLLM
             {
                 return;
             }
+
+            // These DLLs are loaded into the server process, so an archive is only used when it matches
+            // the SHA-256 Klives pinned for it. With none pinned nothing is downloaded.
+            string expectedSha256 = (await GetStringOmniSetting("LLamaBinariesSHA256", "", false, false) ?? "").Trim();
+            if (expectedSha256.Length == 0)
+                throw new InvalidOperationException(
+                    $"The llama binaries are missing from {LLamaBinariesFolder} and LLamaBinariesSHA256 is not set. Set it to the SHA-256 of the archive at "
+                    + $"{LLamaBinariesDownloadPath} (CustomLLamaBinariesDownloadLink), or put llama.dll and mtmd.dll in that folder yourself.");
 
             string tempZipPath = Path.Combine(Path.GetTempPath(), $"llama-binaries-{Guid.NewGuid():N}.zip");
             try
@@ -625,6 +711,13 @@ namespace Omnipotent.Services.KliveLLM
                 {
                     await remoteStream.CopyToAsync(fs);
                 }
+
+                string actualSha256;
+                await using (var zipRead = File.OpenRead(tempZipPath))
+                    actualSha256 = Convert.ToHexString(await System.Security.Cryptography.SHA256.HashDataAsync(zipRead));
+                if (!string.Equals(actualSha256, expectedSha256, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException(
+                        $"The llama binaries archive from {LLamaBinariesDownloadPath} has SHA-256 {actualSha256}, not the pinned {expectedSha256}; it was not extracted.");
 
                 ZipFile.ExtractToDirectory(tempZipPath, LLamaBinariesFolder, overwriteFiles: true);
 
@@ -905,6 +998,9 @@ namespace Omnipotent.Services.KliveLLM
             {
                 if (openRouterCapabilities != null && DateTime.UtcNow - openRouterCapabilitiesFetchedUtc < CapabilitiesCacheTtl)
                     return openRouterCapabilities;
+                // Recently failed: the last good catalogue (even past its TTL) beats another wait.
+                if (DateTime.UtcNow - openRouterCapabilitiesFailedUtc < CatalogRetryAfterFailure)
+                    return openRouterCapabilities;
             }
 
             try
@@ -915,7 +1011,7 @@ namespace Omnipotent.Services.KliveLLM
                     request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
 
                 using var response = await capabilitiesHttp.SendAsync(request, cancellationToken);
-                if (!response.IsSuccessStatusCode) return null;
+                if (!response.IsSuccessStatusCode) return OpenRouterCatalogFailed();
 
                 string body = await response.Content.ReadAsStringAsync(cancellationToken);
                 var json = JObject.Parse(body);
@@ -948,11 +1044,20 @@ namespace Omnipotent.Services.KliveLLM
                 }
                 return map;
             }
-            catch (OperationCanceledException) { throw; }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
             catch (Exception ex)
             {
-                ServiceLog($"GetModelCapabilities: OpenRouter catalog fetch failed ({ex.Message}); using static family fallback.");
-                return null;
+                ServiceLog($"GetModelCapabilities: OpenRouter catalog fetch failed ({ex.Message}); using the last catalogue or the static family fallback.");
+                return OpenRouterCatalogFailed();
+            }
+        }
+
+        private Dictionary<string, ModelCapabilities>? OpenRouterCatalogFailed()
+        {
+            lock (capabilitiesLock)
+            {
+                openRouterCapabilitiesFailedUtc = DateTime.UtcNow;
+                return openRouterCapabilities;
             }
         }
 
@@ -1925,39 +2030,56 @@ namespace Omnipotent.Services.KliveLLM
 
         private async Task<KliveLLMResponse> QueryRemoteLLMAsync(string prompt, string? sessionId, int? maxTokensOverride, string? systemPrompt = null, bool forceFreeModel = false, CancellationToken cancellationToken = default, Action<string>? onToken = null, string? thinkingOverride = null, bool honourThinkingOnAIRouter = false, LlmCallPlan? plan = null)
         {
-            // ensure session
-            if (string.IsNullOrEmpty(sessionId))
+            // A call without a session id is one-shot: nobody can continue or end its conversation, so
+            // it is never kept (it held the whole prompt and reply until the process restarted).
+            bool oneShot = string.IsNullOrEmpty(sessionId);
+            KliveLLMSession session;
+            if (oneShot)
             {
-                sessionId = Guid.NewGuid().ToString();
-                var s = new KliveLLMSession(this, false) { sessionId = sessionId };
+                session = new KliveLLMSession(this, false) { sessionId = Guid.NewGuid().ToString(), isChat = true };
                 if (!string.IsNullOrWhiteSpace(systemPrompt))
                 {
-                    s.chatHistory.Messages.Clear();
-                    s.chatHistory.AddMessage(AuthorRole.System, systemPrompt + ThinkingDirective);
+                    session.chatHistory.Messages.Clear();
+                    session.chatHistory.AddMessage(AuthorRole.System, systemPrompt + ThinkingDirective);
                 }
+            }
+            else
+            {
                 lock (sessions)
                 {
-                    sessions[sessionId] = s;
+                    SweepIdleChatSessionsLocked(DateTime.UtcNow);
+                    if (!sessions.TryGetValue(sessionId!, out session))
+                    {
+                        session = new KliveLLMSession(this, false) { sessionId = sessionId!, isChat = true };
+                        if (!string.IsNullOrWhiteSpace(systemPrompt))
+                        {
+                            session.chatHistory.Messages.Clear();
+                            session.chatHistory.AddMessage(AuthorRole.System, systemPrompt + ThinkingDirective);
+                        }
+                        sessions[sessionId!] = session;
+                    }
                 }
             }
 
-            KliveLLMSession session;
-            lock (sessions)
+            // One turn at a time per conversation: two quick messages on one Discord channel interleaved
+            // their turns, or failed with "Collection was modified" while the history was serialized.
+            await session.sessionLock.WaitAsync(cancellationToken);
+            try
             {
-                if (!sessions.TryGetValue(sessionId, out session))
+                var userTurn = new ChatHistory.Message(AuthorRole.User, StampIncoming(prompt));
+                session.chatHistory.Messages.Add(userTurn);
+                HFWrapper.HFLLMInferenceResponse response;
+                try
                 {
-                    session = new KliveLLMSession(this, false) { sessionId = sessionId };
-                    if (!string.IsNullOrWhiteSpace(systemPrompt))
-                    {
-                        session.chatHistory.Messages.Clear();
-                        session.chatHistory.AddMessage(AuthorRole.System, systemPrompt + ThinkingDirective);
-                    }
-                    sessions[sessionId] = session;
+                    response = await SendRemoteInferenceRequestAsync(session.chatHistory, maxTokensOverride, forceFreeModel, cancellationToken, onToken, thinkingOverride, honourThinkingOnAIRouter, plan);
                 }
-            }
-            session.chatHistory.AddMessage(AuthorRole.User, StampIncoming(prompt));
-            var response = await SendRemoteInferenceRequestAsync(session.chatHistory, maxTokensOverride, forceFreeModel, cancellationToken, onToken, thinkingOverride, honourThinkingOnAIRouter, plan);
-            {
+                catch
+                {
+                    // An unanswered user turn would be sent again, unanswered, with the next message.
+                    session.chatHistory.Messages.Remove(userTurn);
+                    throw;
+                }
+
                 // Providers occasionally return an assistant turn with null content. Coalesce to an
                 // empty string so it neither crashes downstream parsing nor poisons the session
                 // history — a stored null re-serializes as "content": null on the next turn and is
@@ -1970,7 +2092,8 @@ namespace Omnipotent.Services.KliveLLM
                 {
                     Response = content,
                     RawResponse = content,
-                    SessionId = sessionId,
+                    // A one-shot call has no session to come back to.
+                    SessionId = oneShot ? null : sessionId,
                     Conversation = session.chatHistory,
                     Success = true,
                     PromptTokens = response.usage?.prompt_tokens ?? 0,
@@ -1981,6 +2104,10 @@ namespace Omnipotent.Services.KliveLLM
                     // Without it a caller cannot tell a finished reply from one its max_tokens cut off.
                     FinishReason = response.choices[0].finish_reason,
                 };
+            }
+            finally
+            {
+                session.sessionLock.Release();
             }
         }
 
@@ -2159,6 +2286,7 @@ namespace Omnipotent.Services.KliveLLM
         private readonly object aiRouterCatalogLock = new();
         private HashSet<string>? aiRouterModels;
         private DateTime aiRouterModelsFetchedUtc = DateTime.MinValue;
+        private DateTime aiRouterModelsFailedUtc = DateTime.MinValue;
         private static readonly TimeSpan AIRouterCatalogTtl = TimeSpan.FromHours(6);
 
         /// <summary>
@@ -2203,6 +2331,9 @@ namespace Omnipotent.Services.KliveLLM
             {
                 if (aiRouterModels != null && DateTime.UtcNow - aiRouterModelsFetchedUtc < AIRouterCatalogTtl)
                     return aiRouterModels;
+                // Recently failed: the last good catalogue (even past its TTL) beats another wait.
+                if (DateTime.UtcNow - aiRouterModelsFailedUtc < CatalogRetryAfterFailure)
+                    return aiRouterModels;
             }
 
             try
@@ -2210,14 +2341,14 @@ namespace Omnipotent.Services.KliveLLM
                 using var request = new HttpRequestMessage(HttpMethod.Get, AIRouterEndpoint.TrimEnd('/') + "/models");
                 request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", remoteProvider.ApiKey);
                 using var response = await aiRouterCatalogHttp.SendAsync(request, cancellationToken);
-                if (!response.IsSuccessStatusCode) return null;
+                if (!response.IsSuccessStatusCode) return AIRouterCatalogFailed();
 
                 var json = JObject.Parse(await response.Content.ReadAsStringAsync(cancellationToken));
                 var ids = ((json["data"] as JArray) ?? new JArray())
                     .Select(entry => (string?)entry["id"])
                     .Where(id => !string.IsNullOrWhiteSpace(id))
                     .ToHashSet(StringComparer.OrdinalIgnoreCase)!;
-                if (ids.Count == 0) return null;
+                if (ids.Count == 0) return AIRouterCatalogFailed();
 
                 lock (aiRouterCatalogLock)
                 {
@@ -2229,8 +2360,18 @@ namespace Omnipotent.Services.KliveLLM
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
             catch (Exception ex)
             {
-                try { await ServiceLog($"AIRouter model catalogue unavailable ({ex.Message}); using the slug heuristic."); } catch { }
-                return null;
+                var last = AIRouterCatalogFailed();
+                try { await ServiceLog($"AIRouter model catalogue unavailable ({ex.Message}); using {(last != null ? "the last catalogue" : "the slug heuristic")}."); } catch { }
+                return last;
+            }
+        }
+
+        private HashSet<string>? AIRouterCatalogFailed()
+        {
+            lock (aiRouterCatalogLock)
+            {
+                aiRouterModelsFailedUtc = DateTime.UtcNow;
+                return aiRouterModels;
             }
         }
 
@@ -2859,8 +3000,8 @@ namespace Omnipotent.Services.KliveLLM
 
         // Chooses the transport: when a token sink is supplied we stream (stream=true + SSE) so the UI
         // can show tokens as they generate; otherwise we use the buffered request with its retry policy.
-        // If a streaming attempt fails BEFORE any token is emitted (connect/headers/auth), we fall back
-        // to the buffered path so streaming never reduces reliability.
+        // If a streaming attempt fails (connect/headers/auth, or a drop before the reply finished), we
+        // fall back to the buffered path so streaming never reduces reliability.
         internal async Task<HFWrapper.HFLLMInferenceResponse> SendInferencePayloadAsync(
             RemoteLLMProviderConfiguration remoteProvider,
             HFWrapper.HFLLMInferenceRequest payload,
@@ -2899,7 +3040,7 @@ namespace Omnipotent.Services.KliveLLM
             }
             catch (Exception ex)
             {
-                try { await ServiceLog($"Streaming attempt failed before output ({ex.Message}); falling back to non-streaming."); } catch { }
+                try { await ServiceLog($"Streaming attempt failed ({ex.Message}); falling back to non-streaming."); } catch { }
                 payload.stream = false;
                 payload.stream_options = null;
                 // The streaming lease is already released by its using-scope, and the prefix key is
@@ -2929,9 +3070,9 @@ namespace Omnipotent.Services.KliveLLM
 
         // Streams an OpenAI-compatible chat completion: posts stream=true, reads the SSE body as it
         // arrives, invokes onToken per content delta, merges any tool_call deltas by index, and
-        // synthesizes a normal HFLLMInferenceResponse so the rest of the pipeline is unchanged. A
-        // failure AFTER some content has streamed returns the partial result (no exception) rather than
-        // discarding the user-visible progress; a failure before any content throws (caller falls back).
+        // synthesizes a normal HFLLMInferenceResponse so the rest of the pipeline is unchanged. A drop
+        // after the provider's finish_reason returns the (complete) result; any other failure throws,
+        // and the caller falls back to a buffered request rather than keep a cut-off reply.
         private async Task<HFWrapper.HFLLMInferenceResponse> SendStreamingPayloadAsync(
             RemoteLLMProviderConfiguration remoteProvider,
             HFWrapper.HFLLMInferenceRequest payload,
@@ -3147,12 +3288,22 @@ namespace Omnipotent.Services.KliveLLM
             catch (Exception ex) when (ex is not KliveLLMStreamStalledException
                 && (contentSb.Length > 0 || toolCallsByIndex.Count > 0))
             {
-                // Mid-stream drop after we already emitted output — return the partial answer rather
-                // than failing the whole turn. A stall is different: the caller asked for it to be
-                // bounded, and a half-streamed tool call is worse than a clean retry.
+                // Mid-stream drop after output had started. Once the provider has sent its
+                // finish_reason the reply is whole and only the trailing usage chunk was lost. Before
+                // that the text is cut off and the last tool call's arguments may be half-written, so
+                // it must neither be run nor stored as a finished turn: fail the attempt as a network
+                // error, which the caller retries as a fresh request.
+                if (finishReason == null)
+                {
+                    trace?.NoteAttempt(Telemetry.LlmOutcome.Of(RemoteLLMFailureKind.Network), (int)response.StatusCode, attemptQueueMs, providerStopwatch.ElapsedMilliseconds);
+                    throw new RemoteLLMException(RemoteLLMFailureKind.Network,
+                        $"{remoteProvider.DisplayName} stream dropped before the reply finished ({ex.Message}).",
+                        remoteProvider.DisplayName, payload.model ?? remoteProvider.Model,
+                        requestedMaxTokens: payload.max_tokens, innerException: ex);
+                }
             }
 
-            // Stream finished (or dropped mid-way) — every remaining tool_call is now complete.
+            // Stream finished — every remaining tool_call is now complete.
             FireCompletedToolCalls(all: true);
 
             List<HFWrapper.HFToolCall> toolCalls = null;
@@ -3200,45 +3351,6 @@ namespace Omnipotent.Services.KliveLLM
                 },
                 usage = usage
             };
-        }
-
-        // TEMP DIAGNOSTIC (harness-leak hunt, Jul 2026): distinctive phrases that only occur in Claude
-        // Code / Agent-SDK harness scaffolding — never in legitimate KliveLLM traffic. Used to flag when
-        // that scaffolding leaks into a request/response so the source can be traced. Remove once found.
-        private static readonly string[] HarnessLeakMarkers =
-        {
-            "deferred tools are now available via ToolSearch",
-            "Available agent types for the Agent tool",
-            "available for use with the Skill tool",
-            "require authentication before their tools can be used",
-        };
-
-        private static bool ContainsHarnessLeak(string? text) =>
-            !string.IsNullOrEmpty(text) && HarnessLeakMarkers.Any(m => text.Contains(m, StringComparison.OrdinalIgnoreCase));
-
-        // Writes the full outbound payload + inbound response to a timestamped file under the KliveLLM
-        // data directory so a leaking exchange can be inspected offline. Best-effort; never throws.
-        private async Task DumpHarnessLeakAsync(string model, string payloadJson, string responseContent)
-        {
-            try
-            {
-                string dir = Path.Combine(OmniPaths.GetPath(OmniPaths.GlobalPaths.KliveLLMDirectory), "HarnessLeakDumps");
-                Directory.CreateDirectory(dir);
-                string file = Path.Combine(dir, $"leak_{DateTime.UtcNow:yyyyMMdd_HHmmss_fff}_{Guid.NewGuid():N}.txt");
-                var sb = new StringBuilder();
-                sb.AppendLine($"# Harness-leak capture {DateTime.UtcNow:O}");
-                sb.AppendLine($"# model: {model}");
-                sb.AppendLine($"# outbound(payload) leak: {ContainsHarnessLeak(payloadJson)}   inbound(response) leak: {ContainsHarnessLeak(responseContent)}");
-                sb.AppendLine();
-                sb.AppendLine("=== OUTBOUND PAYLOAD (what we sent the provider) ===");
-                sb.AppendLine(payloadJson);
-                sb.AppendLine();
-                sb.AppendLine("=== INBOUND RESPONSE (what the provider returned) ===");
-                sb.AppendLine(responseContent);
-                await File.WriteAllTextAsync(file, sb.ToString());
-                try { await ServiceLog($"Harness-leak exchange written to {file}"); } catch { }
-            }
-            catch { /* diagnostic only — never affect the request */ }
         }
 
         internal async Task<HFWrapper.HFLLMInferenceResponse> SendPayloadWithRetryAsync(
@@ -3350,26 +3462,6 @@ namespace Omnipotent.Services.KliveLLM
                     // entry survives disposal, so the per-minute limits still count this request.
                     fairUse?.Dispose();
                     routerGate?.Dispose();
-                }
-
-                // TEMP DIAGNOSTIC (harness-leak hunt, Jul 2026): detect Claude-Code / Agent-SDK harness
-                // scaffolding in this exchange. In the OUTBOUND payload => it was echoed from a poisoned
-                // context store (fix the store). Only in the INBOUND response => the model produced it
-                // fresh (prompt/tool confusion). Either way, dump the full exchange for inspection. Both
-                // calls are internally guarded so this can never affect the request. Remove once source found.
-                bool payloadLeak = ContainsHarnessLeak(payloadJson);
-                bool responseLeak = ContainsHarnessLeak(responseContent);
-                if (payloadLeak || responseLeak)
-                {
-                    try
-                    {
-                        await ServiceLog($"⚠ HARNESS-LEAK detected (model={payload.model}): outbound={payloadLeak}, inbound={responseLeak}. "
-                            + (payloadLeak
-                                ? "Scaffolding is ALREADY in what we send — the source is a poisoned context store, not the model."
-                                : "Model generated it fresh — prompt/tool confusion, not a poisoned store."));
-                    }
-                    catch { }
-                    await DumpHarnessLeakAsync(payload.model, payloadJson, responseContent);
                 }
 
                 using (response)
@@ -3960,10 +4052,32 @@ namespace Omnipotent.Services.KliveLLM
                 return;
             }
 
+            KliveLLMSession? removed;
             lock (sessions)
             {
-                sessions.Remove(sessionId);
+                sessions.Remove(sessionId, out removed);
             }
+            if (removed is { isLocalLLM: true }) _ = DisposeSessionAsync(removed);
+        }
+
+        /// <summary>How long a QueryLLM conversation may sit unused before it is dropped. Tool sessions
+        /// are not swept here: their owners end them, and brief sessions have their own expiry.</summary>
+        internal static TimeSpan ChatSessionIdleLimit { get; set; } = TimeSpan.FromHours(24);
+        private DateTime lastChatSweepUtc = DateTime.MinValue;
+
+        /// <summary>Drops chat sessions idle past <see cref="ChatSessionIdleLimit"/>, at most every ten
+        /// minutes. Call with the <see cref="sessions"/> lock held; returns the local ones to dispose.</summary>
+        private List<KliveLLMSession> SweepIdleChatSessionsLocked(DateTime nowUtc)
+        {
+            var dropped = new List<KliveLLMSession>();
+            if (nowUtc - lastChatSweepUtc < TimeSpan.FromMinutes(10)) return dropped;
+            lastChatSweepUtc = nowUtc;
+            foreach (var stale in sessions.Values.Where(s => s.isChat && nowUtc - s.lastUpdated > ChatSessionIdleLimit).ToList())
+            {
+                sessions.Remove(stale.sessionId);
+                if (stale.isLocalLLM) dropped.Add(stale);
+            }
+            return dropped;
         }
 
         private async Task<KliveLLMResponse> QueryLocalLLMAsync(
@@ -3989,36 +4103,52 @@ namespace Omnipotent.Services.KliveLLM
                 ResetSession(sessionId);
             }
 
+            // A one-shot call's session (and its native context, ~26K tokens of KV cache) lives only
+            // for this call; it used to stay in the session map until the process restarted.
+            bool oneShot = string.IsNullOrEmpty(sessionId);
+            KliveLLMSession? session = null;
             try
             {
-                // ensure session
-                if (string.IsNullOrEmpty(sessionId))
+                List<KliveLLMSession> swept;
+                if (oneShot)
                 {
                     sessionId = Guid.NewGuid().ToString();
-                    var s = new KliveLLMSession(this, true) { sessionId = sessionId };
-                    ApplyExplicitSystemPrompt(s.chatHistory, systemPrompt, ThinkingDirective);
+                    session = new KliveLLMSession(this, true) { sessionId = sessionId, isChat = true };
+                    ApplyExplicitSystemPrompt(session.chatHistory, systemPrompt, ThinkingDirective);
+                    swept = new List<KliveLLMSession>();
+                }
+                else
+                {
                     lock (sessions)
                     {
-                        sessions[sessionId] = s;
+                        swept = SweepIdleChatSessionsLocked(DateTime.UtcNow);
+                        if (!sessions.TryGetValue(sessionId!, out session))
+                        {
+                            session = new KliveLLMSession(this, true) { sessionId = sessionId!, isChat = true };
+                            ApplyExplicitSystemPrompt(session.chatHistory, systemPrompt, ThinkingDirective);
+                            sessions[sessionId!] = session;
+                        }
                     }
                 }
-
-                KliveLLMSession session;
-                lock (sessions)
-                {
-                    if (!sessions.TryGetValue(sessionId, out session))
-                    {
-                        session = new KliveLLMSession(this, true) { sessionId = sessionId };
-                        ApplyExplicitSystemPrompt(session.chatHistory, systemPrompt, ThinkingDirective);
-                        sessions[sessionId] = session;
-                    }
-                }
+                foreach (var stale in swept) _ = DisposeSessionAsync(stale);
 
                 await session.sessionLock.WaitAsync();
                 try
                 {
                     session.lastUpdated = DateTime.UtcNow;
                     try { await ServiceLog($"Querying local model for session {sessionId}"); } catch { }
+
+                    // A session from a model that has since been released or replaced has no usable
+                    // context: drop it, so the next message starts a fresh one on the current model.
+                    if (session.released || !session.isLocalLLM || !ReferenceEquals(session.weights, modelWeights))
+                    {
+                        lock (sessions)
+                        {
+                            if (sessions.TryGetValue(sessionId!, out var held) && ReferenceEquals(held, session)) sessions.Remove(sessionId!);
+                        }
+                        session.ReleaseNative();
+                        throw new InvalidOperationException("The local model was reloaded or released during this conversation; send the message again.");
+                    }
 
                     // Use LLama ChatSession to generate response
                     if (session.executor == null || session.chatSession == null)
@@ -4062,7 +4192,7 @@ namespace Omnipotent.Services.KliveLLM
 
                     resp.RawResponse = raw;
                     resp.Response = outStr;
-                    resp.SessionId = sessionId;
+                    resp.SessionId = oneShot ? null : sessionId;
                     resp.Conversation = session.chatHistory;
                     resp.Success = true;
                     if (resetSessionAfterQuery && !string.IsNullOrWhiteSpace(sessionId))
@@ -4096,6 +4226,10 @@ namespace Omnipotent.Services.KliveLLM
                     ResetSession(sessionId);
                 }
                 return new KliveLLMResponse() { Response = string.Empty, Conversation = new ChatHistory(), Success = false, ErrorMessage = fullError };
+            }
+            finally
+            {
+                if (oneShot) session?.ReleaseNative();
             }
         }
 
@@ -4189,11 +4323,6 @@ namespace Omnipotent.Services.KliveLLM
             return string.Join("\n", lines).Trim('`', '\n', '\r', ' ');
         }
 
-        public string ProducePayloadString(string role, string content, string model)
-        {
-            string payload = $"{{\"messages\":[{{\"role\":\"{role}\",\"content\":\"{content}\"}}],\"model\":\"{model}\",\"stream\":false}}";
-            return payload;
-        }
         public class KliveLLMSession
         {
             private KliveLLM parentService;
@@ -4218,12 +4347,20 @@ namespace Omnipotent.Services.KliveLLM
             internal string? lastRouterId;
 
 
+            /// <summary>A QueryLLM conversation (chatHistory), as opposed to a tool session: these are
+            /// swept once idle, because nothing else ever ends them.</summary>
+            internal bool isChat;
+
             //local
             public LLamaContext? context;
             public InteractiveExecutor? executor;
             public bool isLocalLLM;
             public readonly System.Threading.SemaphoreSlim sessionLock = new System.Threading.SemaphoreSlim(1, 1);
             public ChatSession? chatSession;
+            /// <summary>The weights <see cref="context"/> was built on: a session from a model since
+            /// replaced or released must not run again.</summary>
+            internal LLamaWeights? weights;
+            internal bool released;
 
             public KliveLLMSession(KliveLLM parentService, bool isLocalLLM, LLamaWeights modelWeights=null, ModelParams modelParams=null)
             {
@@ -4235,6 +4372,8 @@ namespace Omnipotent.Services.KliveLLM
                 {
                     modelWeights ??= parentService.modelWeights;
                     modelParams ??= parentService.modelParams;
+                    if (modelWeights == null) throw new InvalidOperationException("Local model not available");
+                    weights = modelWeights;
                     context = modelWeights.CreateContext(modelParams);
                     executor = new InteractiveExecutor(context);
                     chatSession = new ChatSession(executor, chatHistory);
@@ -4242,6 +4381,17 @@ namespace Omnipotent.Services.KliveLLM
                 // Seed system prompt - can be customized. The thinking directive (/no_think when thinking
                 // is Off) follows the configured ThinkingType.
                 chatHistory.AddMessage(AuthorRole.System, "You are a helpful assistant." + parentService.ThinkingDirective);
+            }
+
+            /// <summary>Frees the native context. Call with <see cref="sessionLock"/> held, after the
+            /// session has left the session map.</summary>
+            internal void ReleaseNative()
+            {
+                released = true;
+                chatSession = null;
+                executor = null;
+                context?.Dispose();
+                context = null;
             }
         }
     }

@@ -267,7 +267,7 @@ namespace Omnipotent.Services.KliveLLM
                 var body = Body(req);
                 var next = ReadDocument(body);
                 long? baseRevision = body.Value<long?>("baseRevision");
-                var result = llm.Routing.Apply(next, baseRevision, By(req), body.Value<string?>("note"), doc => Validate(llm, doc));
+                var result = llm.Routing.Apply(next, baseRevision, By(req), body.Value<string?>("note"), doc => ValidateWholeDocument(llm, req, doc));
                 if (!result.Ok)
                     throw new RouteError(result.Error ?? "The routing could not be applied.", result.Conflict ? HttpStatusCode.Conflict : HttpStatusCode.BadRequest,
                         new { revision = result.Document.Revision, conflict = result.Conflict });
@@ -280,7 +280,7 @@ namespace Omnipotent.Services.KliveLLM
                 long revision = body.Value<long?>("revision") ?? throw new RouteError("Which revision?");
                 var entry = llm.Routing.HistoryEntry(revision) ?? throw new RouteError($"Revision {revision} is not in the history.", HttpStatusCode.NotFound);
                 var target = (body.Value<bool?>("before") == true ? entry.Before : entry.After) ?? throw new RouteError("That history entry has no document to restore.");
-                var result = llm.Routing.Apply(target, llm.Routing.Revision, By(req), body.Value<string?>("note") ?? $"Restored revision {revision}", doc => Validate(llm, doc));
+                var result = llm.Routing.Apply(target, llm.Routing.Revision, By(req), body.Value<string?>("note") ?? $"Restored revision {revision}", doc => ValidateWholeDocument(llm, req, doc));
                 if (!result.Ok) throw new RouteError(result.Error ?? "The routing could not be restored.");
                 await Ok(req, new { ok = true, revision = result.Document.Revision, entry = Summary(result.Entry), routing = RoutingView(llm, result.Document) });
             }, KliveLLMPerms.RoutingManage);
@@ -577,8 +577,33 @@ namespace Omnipotent.Services.KliveLLM
             catch (JsonException ex) { throw new RouteError("The routing document is malformed: " + ex.Message); }
         }
 
+        /// <summary>
+        /// Validates a whole document sent to apply or revert, first putting back the parts the caller may
+        /// not change there. Routers (their URLs, which receive the router's stored key, and their billing)
+        /// need routers.manage, and text capture needs content.read, exactly as on their own routes; a
+        /// routing.manage holder could otherwise repoint an added router at their own host or switch
+        /// capture on for any service. Runs inside the store's lock on the candidate that will be saved.
+        /// </summary>
+        private static string? ValidateWholeDocument(KliveLLM llm, UserRequest req, LlmRoutingDocument doc)
+        {
+            bool routers = req.Can(KliveLLMPerms.RoutersManage), capture = req.Can(KliveLLMPerms.ContentRead);
+            if (!routers || !capture)
+            {
+                var saved = llm.Routing.Peek.Clone();
+                if (!routers) doc.Routers = saved.Routers;
+                if (!capture) doc.Capture = saved.Capture;
+            }
+            return Validate(llm, doc);
+        }
+
+        /// <summary>The longest a text-capture window may run, on every route that sets one.</summary>
+        private static readonly TimeSpan MaxCaptureWindow = TimeSpan.FromDays(14);
+
         private static string? Validate(KliveLLM llm, LlmRoutingDocument doc)
         {
+            var captureLimit = DateTime.UtcNow + MaxCaptureWindow;
+            foreach (var window in doc.Capture.Values)
+                if (window.UntilUtc > captureLimit) window.UntilUtc = captureLimit;
             var routers = LlmRouterRegistry.Merge(doc.Routers);
             foreach (var added in doc.Routers.Where(r => !LlmRouterIds.IsBuiltIn(r.Id)))
                 if (LlmRouterRegistry.Validate(added) is { } error) return $"{added.Name}: {error}";
