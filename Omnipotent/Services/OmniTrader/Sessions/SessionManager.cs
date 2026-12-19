@@ -42,6 +42,13 @@ namespace Omnipotent.Services.OmniTrader.Sessions
         private readonly ConcurrentDictionary<string, MultiAssetSession> multiSessions = new();
         private readonly MarketData.BinanceUniverseProvider universeProvider = new();
 
+        // Live deployments brought back after a restart whose last saved state shows coins held or orders
+        // still open. The recovered session starts with no position and tracks no orders, so once armed
+        // its strategy would buy again on top of what it already holds, and a pause or kill could not
+        // sell it. Arming them is refused (the reason is kept here) until the holding is dealt with on
+        // Kraken and the deployment is stopped and created again.
+        private readonly ConcurrentDictionary<string, string> recoveryHolds = new();
+
         public SessionManager(
             MarketDataRouter marketData,
             StrategyRegistry registry,
@@ -214,8 +221,16 @@ namespace Omnipotent.Services.OmniTrader.Sessions
             return id;
         }
 
+        /// <summary>Why a recovered live deployment may not be armed; null when nothing holds it.</summary>
+        public string? RecoveryHoldOf(string id) => recoveryHolds.TryGetValue(id, out var reason) ? reason : null;
+
         public async Task<bool> ArmLiveAsync(string id, CancellationToken ct = default)
         {
+            if (recoveryHolds.TryGetValue(id, out var hold))
+            {
+                err($"Refused to arm live deployment {id}: {hold}", null);
+                return false;
+            }
             if (liveSessions.TryGetValue(id, out var session)) session.Arm();
             else if (multiSessions.TryGetValue(id, out var multi) && multi.Mode == SessionMode.Live) multi.Arm();
             else return false;
@@ -289,6 +304,7 @@ namespace Omnipotent.Services.OmniTrader.Sessions
         public async Task<bool> KillAsync(string id, CancellationToken ct = default)
         {
             bool killed = false;
+            recoveryHolds.TryRemove(id, out _);
             if (liveSessions.TryRemove(id, out var live))
             {
                 live.Disarm();
@@ -389,6 +405,7 @@ namespace Omnipotent.Services.OmniTrader.Sessions
                                 startingQuote: row.EquityCurrent, basket: basket);
                             if (multiSessions.TryAdd(row.Id, session))
                             {
+                                HoldIfHolding(row.Id, await MultiAssetHoldingAsync(row.Id, ct));
                                 await session.StartAsync(ct);
                                 await deploymentRepo.SetPausedAsync(row.Id, DateTime.UtcNow, ct);
                                 log($"Recovered live multi-asset deployment {row.Id} as paused — requires re-arm.");
@@ -396,11 +413,16 @@ namespace Omnipotent.Services.OmniTrader.Sessions
                         }
                         else
                         {
+                            // Cash and coins as of the last bar it booked, where it used to restart with its
+                            // whole equity as cash and no coins.
+                            var last = await equityRepo.GetLatestAsync(row.Id, ct);
                             var session = new LiveSession(row.Id, row.Config, strategy, marketData, exchange,
                                 orderRepo, fillRepo, equityRepo, deploymentRepo, log, err,
-                                startingQuote: row.EquityCurrent);
+                                startingQuote: last?.QuoteBalance ?? row.EquityCurrent,
+                                startingBase: last?.BaseBalance ?? row.Config.InitialBaseBalance);
                             if (liveSessions.TryAdd(row.Id, session))
                             {
+                                HoldIfHolding(row.Id, await SingleAssetHoldingAsync(row, last, ct));
                                 await session.StartAsync(ct);
                                 await deploymentRepo.SetPausedAsync(row.Id, DateTime.UtcNow, ct);
                                 log($"Recovered live deployment {row.Id} as paused — requires re-arm.");
@@ -415,6 +437,48 @@ namespace Omnipotent.Services.OmniTrader.Sessions
                 }
             }
             CacheDeps.Bump(CacheKey);
+        }
+
+        private void HoldIfHolding(string id, string? holding)
+        {
+            if (holding == null) return;
+            string reason = $"{holding} from before the restart, which the recovered session cannot see. "
+                + "Settle it on Kraken, then stop this deployment and create it again.";
+            recoveryHolds[id] = reason;
+            err($"Live deployment {id} recovered but held from arming: {reason}", null);
+        }
+
+        /// <summary>What a recovered single-symbol live deployment still holds or has working; null when flat.</summary>
+        internal async Task<string?> SingleAssetHoldingAsync(DeploymentRow row, EquityPoint? last, CancellationToken ct)
+        {
+            var parts = new List<string>();
+            var open = await orderRepo.ListOpenAsync(row.Id, ct);
+            if (open.Count > 0) parts.Add($"{open.Count} order(s) not yet reconciled");
+            if (last != null)
+            {
+                decimal held = last.BaseBalance - row.Config.InitialBaseBalance;
+                // Dust worth under one unit of quote is not a position.
+                if (held != 0m && Math.Abs(held * last.MarkPrice) >= 1m)
+                    parts.Add($"{held:0.########} {row.Config.Symbol} held");
+            }
+            return parts.Count == 0 ? null : string.Join(" and ", parts);
+        }
+
+        /// <summary>
+        /// The net of a recovered multi-asset live deployment's placed orders per symbol (the session's book
+        /// is built from them and is not saved); null when every symbol nets to zero.
+        /// </summary>
+        internal async Task<string?> MultiAssetHoldingAsync(string id, CancellationToken ct)
+        {
+            var net = new Dictionary<string, decimal>(StringComparer.OrdinalIgnoreCase);
+            foreach (var o in await orderRepo.ListByDeploymentAsync(id, int.MaxValue, ct))
+            {
+                if (o.Status is nameof(OrderStatus.Rejected) or nameof(OrderStatus.Cancelled)) continue;
+                decimal signed = o.Side == "buy" ? o.Qty : -o.Qty;
+                net[o.Symbol] = (net.TryGetValue(o.Symbol, out var cur) ? cur : 0m) + signed;
+            }
+            var held = net.Where(kv => kv.Value != 0m).Select(kv => $"{kv.Value:0.########} {kv.Key}").ToList();
+            return held.Count == 0 ? null : string.Join(", ", held) + " held";
         }
 
         /// <summary>Whether a live deployment (single- or multi-asset) is currently armed for real orders.</summary>

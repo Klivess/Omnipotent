@@ -22,6 +22,15 @@ namespace Omnipotent.Services.OmniTrader.Strategy.Strategies
         [Param("Position Fraction", Group = "Sizing", Min = 0.01, Max = 1, Step = 0.01)]
         public decimal PositionFraction { get; set; } = 0.10m;
 
+        // Signals arrive on webhook threads, and a live fill is only booked at the next bar close, so the
+        // position still reads flat for a while after an entry is sent. Signals are handled one at a time,
+        // and while an entry has been sent but no fill seen for it, further signals are skipped.
+        private readonly SemaphoreSlim signalGate = new(1, 1);
+        private string? entryInFlight;
+        private int barsSinceEntry;
+        /// <summary>Bars to wait for an entry's fill before accepting signals again.</summary>
+        private const int EntryFillBars = 3;
+
         // Active deployments listening for signals, keyed by uppercased symbol.
         private static readonly ConcurrentDictionary<string, List<FlowSignalTraderStrategy>> SubscribersBySymbol
             = new(StringComparer.OrdinalIgnoreCase);
@@ -64,39 +73,73 @@ namespace Omnipotent.Services.OmniTrader.Strategy.Strategies
             return Task.CompletedTask;
         }
 
-        public override Task OnCandleClose(OHLCCandle candle, CancellationToken ct) => Task.CompletedTask;
+        public override Task OnCandleClose(OHLCCandle candle, CancellationToken ct)
+        {
+            if (Volatile.Read(ref entryInFlight) is { } pending)
+            {
+                if (Position != null && !Position.IsFlat) Interlocked.CompareExchange(ref entryInFlight, null, pending);
+                else if (++barsSinceEntry >= EntryFillBars && Interlocked.CompareExchange(ref entryInFlight, null, pending) == pending)
+                    Log($"No fill seen for the last FlowSignal entry after {EntryFillBars} bars; accepting signals again.");
+            }
+            return Task.CompletedTask;
+        }
+
+        public override Task OnOrderFilled(FillEvent fill, CancellationToken ct)
+        {
+            Interlocked.CompareExchange(ref entryInFlight, null, fill.IntentId);
+            return Task.CompletedTask;
+        }
 
         public async Task HandleSignalAsync(FlowSignalPayload signal, CancellationToken ct = default)
         {
-            if (Position != null && !Position.IsFlat)
+            await signalGate.WaitAsync(ct);
+            try
             {
-                Log("FlowSignal received but position already open; skipping.");
-                return;
+                if (Position != null && !Position.IsFlat)
+                {
+                    Log("FlowSignal received but position already open; skipping.");
+                    return;
+                }
+                if (Volatile.Read(ref entryInFlight) != null)
+                {
+                    Log("FlowSignal received while the last entry is still awaiting its fill; skipping.");
+                    return;
+                }
+                if (string.IsNullOrWhiteSpace(signal.Direction)) return;
+
+                var side = signal.Direction.Trim().Equals("LONG", StringComparison.OrdinalIgnoreCase)
+                    ? OrderSide.Buy
+                    : OrderSide.Sell;
+                decimal price = (decimal)signal.Price;
+                if (price <= 0) return;
+
+                decimal qty = QuoteBalance * PositionFraction / price;
+                if (qty <= 0) return;
+
+                // Marked before sending: a simulated fill can arrive (and clear it) before SubmitOrder returns.
+                string intentId = Guid.NewGuid().ToString("N");
+                barsSinceEntry = 0;
+                Volatile.Write(ref entryInFlight, intentId);
+
+                // Enter with the signal's stop and target as a protective bracket (OCO): the engine fills
+                // whichever is reached first and cancels the other — the strategy never closes manually.
+                // If sending throws, whether the order reached the venue is unknown, so the entry stays in
+                // flight until a fill or the bar wait releases it.
+                var intent = await SubmitOrder(new OrderRequest
+                {
+                    IntentId = intentId,
+                    Side = side,
+                    Type = OrderType.Market,
+                    Symbol = Symbol,
+                    Qty = qty,
+                    Leverage = Leverage,
+                    StopLossPrice = signal.Stop > 0 ? (decimal)signal.Stop : null,
+                    TakeProfitPrice = signal.Tp1 > 0 ? (decimal)signal.Tp1 : null,
+                }, ct);
+                if (intent.Status is OrderStatus.Rejected or OrderStatus.Cancelled or OrderStatus.Filled)
+                    Interlocked.CompareExchange(ref entryInFlight, null, intentId);
             }
-            if (string.IsNullOrWhiteSpace(signal.Direction)) return;
-
-            var side = signal.Direction.Trim().Equals("LONG", StringComparison.OrdinalIgnoreCase)
-                ? OrderSide.Buy
-                : OrderSide.Sell;
-            decimal price = (decimal)signal.Price;
-            if (price <= 0) return;
-
-            decimal qty = QuoteBalance * PositionFraction / price;
-            if (qty <= 0) return;
-
-            // Enter with the signal's stop and target as a protective bracket (OCO): the engine fills
-            // whichever is reached first and cancels the other — the strategy never closes manually.
-            await SubmitOrder(new OrderRequest
-            {
-                IntentId = Guid.NewGuid().ToString("N"),
-                Side = side,
-                Type = OrderType.Market,
-                Symbol = Symbol,
-                Qty = qty,
-                Leverage = Leverage,
-                StopLossPrice = signal.Stop > 0 ? (decimal)signal.Stop : null,
-                TakeProfitPrice = signal.Tp1 > 0 ? (decimal)signal.Tp1 : null,
-            }, ct);
+            finally { signalGate.Release(); }
         }
     }
 }

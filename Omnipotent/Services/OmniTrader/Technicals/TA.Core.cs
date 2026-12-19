@@ -266,19 +266,20 @@ namespace Omnipotent.Services.OmniTrader.Technicals
         public static double[] HighestBars(double[] src, int n) => ExtremeBars(src, n, max: true);
         public static double[] LowestBars(double[] src, int n) => ExtremeBars(src, n, max: false);
 
+        /// <summary>Monotonic deque as in <see cref="Extreme"/>, O(n); ties go to the most recent bar.</summary>
         private static double[] ExtremeBars(double[] src, int n, bool max)
         {
             var r = NaNs(src.Length);
-            for (int i = n - 1; i < src.Length; i++)
+            if (n < 1) return r;
+            var dq = new LinkedList<int>();
+            int lastNaN = -1;
+            for (int i = 0; i < src.Length; i++)
             {
-                int best = i;
-                bool ok = true;
-                for (int j = i - n + 1; j <= i; j++)
-                {
-                    if (!IsNum(src[j])) { ok = false; break; }
-                    if (max ? src[j] >= src[best] : src[j] <= src[best]) best = j;
-                }
-                if (ok) r[i] = i - best;
+                if (!IsNum(src[i])) { lastNaN = i; dq.Clear(); continue; }
+                while (dq.Count > 0 && (max ? src[dq.Last!.Value] <= src[i] : src[dq.Last!.Value] >= src[i])) dq.RemoveLast();
+                dq.AddLast(i);
+                while (dq.First!.Value <= i - n) dq.RemoveFirst();
+                if (i - lastNaN >= n) r[i] = i - dq.First.Value;
             }
             return r;
         }

@@ -74,6 +74,11 @@ namespace Omnipotent.Services.OmniTrader.Studio
         private readonly ConcurrentDictionary<string, ScriptLoadContext> contexts = new(StringComparer.OrdinalIgnoreCase);
         private readonly SemaphoreSlim writeGate = new(1, 1);
         private static readonly Regex PinnedKey = new(@"^studio:(?<id>[A-Za-z0-9_]+)@v(?<v>\d+)$");
+        // Pinned versions compiled on demand, oldest first. Each holds a compiled script assembly, so they
+        // are dropped when their strategy changes or goes, and beyond MaxPinned the oldest is dropped
+        // (it compiles again if asked for).
+        private readonly LinkedList<string> pinnedOrder = new();
+        private const int MaxPinned = 64;
 
         public StudioService(OmniTraderDb db, StrategyRegistry registry, BacktestJobQueue backtests, MarketDataRouter marketData, Action<string> log)
         {
@@ -223,7 +228,7 @@ namespace Omnipotent.Services.OmniTrader.Studio
                 if (s.Kind == StudioKind.Blueprint) { s.Source = null; s.Blueprint ??= new Blueprint(); }
                 else s.Blueprint = null;
 
-                if (logicChanged) s.Version++;
+                if (logicChanged) { s.Version++; EvictPinned(s.Id); }
                 s.UpdatedUtc = DateTime.UtcNow;
                 if (s.Status == StudioStatus.Archived && logicChanged) s.Status = StudioStatus.Draft;
                 Register(s);
@@ -260,47 +265,67 @@ namespace Omnipotent.Services.OmniTrader.Studio
 
         public async Task<bool> ArchiveAsync(string id, bool archived = true, CancellationToken ct = default)
         {
-            var s = await strategies.GetAsync(id, ct);
-            if (s == null) return false;
-            s.Status = archived ? StudioStatus.Archived : StudioStatus.Draft;
-            s.UpdatedUtc = DateTime.UtcNow;
-            if (archived) registry.Unregister(s.ClassName);
-            else Register(s);
-            await strategies.UpsertAsync(s, ct);
-            return true;
+            await writeGate.WaitAsync(ct);
+            try
+            {
+                var s = await strategies.GetAsync(id, ct);
+                if (s == null) return false;
+                s.Status = archived ? StudioStatus.Archived : StudioStatus.Draft;
+                s.UpdatedUtc = DateTime.UtcNow;
+                if (archived) { registry.Unregister(s.ClassName); EvictPinned(s.Id); }
+                else Register(s);
+                await strategies.UpsertAsync(s, ct);
+                return true;
+            }
+            finally { writeGate.Release(); }
         }
 
         /// <summary>Hard delete. Refused while a deployment runs it (archive instead).</summary>
         public async Task<(bool Deleted, string? Reason)> DeleteAsync(string id, Func<string, bool> inUse, CancellationToken ct = default)
         {
-            var s = await strategies.GetAsync(id, ct);
-            if (s == null) return (false, "not found");
-            if (inUse(s.ClassName)) return (false, "A deployment is running this strategy; archive it instead.");
-            registry.Unregister(s.ClassName);
-            if (contexts.TryRemove(s.Id, out var ctx)) ctx.Unload();
-            await strategies.DeleteAsync(id, ct);
-            foreach (var v in await versions.QueryAsync(new DocumentQuery { K1 = id, Limit = 1000 }, ct)) await versions.DeleteAsync(v.Key, ct);
-            return (true, null);
+            await writeGate.WaitAsync(ct);
+            try
+            {
+                var s = await strategies.GetAsync(id, ct);
+                if (s == null) return (false, "not found");
+                if (inUse(s.ClassName)) return (false, "A deployment is running this strategy; archive it instead.");
+                registry.Unregister(s.ClassName);
+                if (contexts.TryRemove(s.Id, out var ctx)) ctx.Unload();
+                EvictPinned(s.Id);
+                await strategies.DeleteAsync(id, ct);
+                foreach (var v in await versions.QueryAsync(new DocumentQuery { K1 = id, Limit = 1000 }, ct)) await versions.DeleteAsync(v.Key, ct);
+                return (true, null);
+            }
+            finally { writeGate.Release(); }
         }
 
+        /// <summary>
+        /// Note a finished backtest on its strategy. The document is read and written under the write gate,
+        /// where a run finishing during a save used to write the pre-save blueprint and version back.
+        /// </summary>
         public async Task RecordRunAsync(string id, string jobId, BacktestResult? result, CancellationToken ct = default)
         {
-            var s = await strategies.GetAsync(id, ct);
-            if (s == null) return;
-            s.LastBacktestJobId = jobId;
-            if (result != null)
+            await writeGate.WaitAsync(ct);
+            try
             {
-                s.LastMetrics = new Dictionary<string, double>
+                var s = await strategies.GetAsync(id, ct);
+                if (s == null) return;
+                s.LastBacktestJobId = jobId;
+                if (result != null)
                 {
-                    ["ReturnPct"] = (double)result.TotalPnLPercent,
-                    ["Sharpe"] = result.Analysis?.Sharpe ?? (double)result.SharpeRatio,
-                    ["MaxDrawdownPct"] = (double)result.MaxDrawdownPercent,
-                    ["Trades"] = result.TotalTrades,
-                    ["WinRatePct"] = (double)result.WinRate,
-                    ["ProfitFactor"] = (double)result.ProfitFactor,
-                };
+                    s.LastMetrics = new Dictionary<string, double>
+                    {
+                        ["ReturnPct"] = (double)result.TotalPnLPercent,
+                        ["Sharpe"] = result.Analysis?.Sharpe ?? (double)result.SharpeRatio,
+                        ["MaxDrawdownPct"] = (double)result.MaxDrawdownPercent,
+                        ["Trades"] = result.TotalTrades,
+                        ["WinRatePct"] = (double)result.WinRate,
+                        ["ProfitFactor"] = (double)result.ProfitFactor,
+                    };
+                }
+                await strategies.UpsertAsync(s, ct);
             }
-            await strategies.UpsertAsync(s, ct);
+            finally { writeGate.Release(); }
         }
 
         private async Task SnapshotAsync(StudioStrategy s, string? note, string author, CancellationToken ct)
@@ -316,7 +341,7 @@ namespace Omnipotent.Services.OmniTrader.Studio
         /// <summary>Compile a strategy and (re)register it. Updates status, diagnostics and the compiled summary in place.</summary>
         private StudioCheck Register(StudioStrategy s) => RegisterAs(s, s.ClassName, s.Version, updateRecord: true);
 
-        private StudioCheck RegisterAs(StudioStrategy s, string className, int version, bool updateRecord)
+        private StudioCheck RegisterAs(StudioStrategy s, string className, int version, bool updateRecord, bool indexName = true)
         {
             if (s.Kind == StudioKind.Blueprint)
             {
@@ -340,8 +365,8 @@ namespace Omnipotent.Services.OmniTrader.Studio
                     StudioId = s.Id,
                     Version = version,
                     Author = s.Author,
-                    Factory = () => new BlueprintStrategy(compiled) { ExternalBars = FetchExternal }
-                });
+                    Factory = () => new BlueprintStrategy(compiled) { ExternalBars = FetchExternal, ExternalBarsAsync = FetchExternalAsync }
+                }, indexName);
                 return new StudioCheck { Ok = true, Diagnostics = compiled.Diagnostics, Compiled = compiled.Texts, Parameters = compiled.Parameters, IsUniverse = compiled.IsPortfolio };
             }
 
@@ -383,7 +408,7 @@ namespace Omnipotent.Services.OmniTrader.Studio
                 Version = version,
                 Author = s.Author,
                 Factory = () => ScriptGuard.Run(() => (TradingStrategy)Activator.CreateInstance(type)!)
-            });
+            }, indexName);
             string contextKey = className.Contains('@') ? className : s.Id;
             if (contexts.TryGetValue(contextKey, out var old) && old != result.Context) old.Unload();
             if (result.Context != null) contexts[contextKey] = result.Context;
@@ -408,14 +433,55 @@ namespace Omnipotent.Services.OmniTrader.Studio
                     Author = s.Author, Version = version, DefaultSymbol = s.DefaultSymbol, DefaultInterval = s.DefaultInterval
                 };
                 var check = RegisterAs(snapshot, key, version, updateRecord: false);
-                return check.Ok ? registry.Resolve(key) : null;
+                if (!check.Ok) return null;
+                NotePinned(key);
+                return registry.Resolve(key);
             }
             catch { return null; }
+        }
+
+        private void NotePinned(string key)
+        {
+            var drop = new List<string>();
+            lock (pinnedOrder)
+            {
+                pinnedOrder.Remove(key);
+                pinnedOrder.AddLast(key);
+                while (pinnedOrder.Count > MaxPinned) { drop.Add(pinnedOrder.First!.Value); pinnedOrder.RemoveFirst(); }
+            }
+            foreach (var k in drop) DropPinned(k);
+        }
+
+        /// <summary>Forget every pinned version of a strategy compiled so far.</summary>
+        private void EvictPinned(string id)
+        {
+            string prefix = StudioStrategy.ClassNameFor(id) + "@v";
+            var keys = registry.ClassNamesWhere(k => k.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)).ToList();
+            lock (pinnedOrder)
+                foreach (var k in pinnedOrder.Where(k => k.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)).ToList())
+                {
+                    pinnedOrder.Remove(k);
+                    if (!keys.Contains(k, StringComparer.OrdinalIgnoreCase)) keys.Add(k);
+                }
+            foreach (var k in keys) DropPinned(k);
+        }
+
+        private void DropPinned(string key)
+        {
+            registry.Unregister(key);
+            if (contexts.TryRemove(key, out var ctx)) ctx.Unload();
         }
 
         private IReadOnlyList<OHLCCandle> FetchExternal(string symbol, TimeInterval interval, int count)
         {
             try { return marketData.GetHistoricalCandlesAsync(symbol, interval, Math.Min(count, 5000)).GetAwaiter().GetResult(); }
+            catch { return Array.Empty<OHLCCandle>(); }
+        }
+
+        private async Task<IReadOnlyList<OHLCCandle>> FetchExternalAsync(string symbol, TimeInterval interval, int count, CancellationToken ct)
+        {
+            try { return await marketData.GetHistoricalCandlesAsync(symbol, interval, Math.Min(count, 5000), ct); }
+            catch (OperationCanceledException) { throw; }
             catch { return Array.Empty<OHLCCandle>(); }
         }
 
@@ -461,8 +527,18 @@ namespace Omnipotent.Services.OmniTrader.Studio
             var config = BuildConfig(s, req, origin);
             if (registry.Resolve(config.StrategyClass) == null) throw new InvalidOperationException($"Could not compile {config.StrategyClass}.");
             string jobId = await backtests.EnqueueAsync(config, ct);
-            s.LastBacktestJobId = jobId;
-            await strategies.UpsertAsync(s, ct);
+            await writeGate.WaitAsync(ct);
+            try
+            {
+                // Re-read: a save may have landed while the job was queued, and writing the copy read above would undo it.
+                var current = await strategies.GetAsync(id, ct);
+                if (current != null)
+                {
+                    current.LastBacktestJobId = jobId;
+                    await strategies.UpsertAsync(current, ct);
+                }
+            }
+            finally { writeGate.Release(); }
             return jobId;
         }
 
@@ -486,7 +562,7 @@ namespace Omnipotent.Services.OmniTrader.Studio
             };
             string className = "studio:" + temp.Id;
             StudioCheck check;
-            using (Omnipotent.Services.KliveAPI.Telemetry.RequestTrace.AmbientSpan("studio-compile")) check = RegisterAs(temp, className, 1, updateRecord: false);
+            using (Omnipotent.Services.KliveAPI.Telemetry.RequestTrace.AmbientSpan("studio-compile")) check = RegisterAs(temp, className, 1, updateRecord: false, indexName: false);
             if (!check.Ok) return (check, null, "Compile failed");
             try
             {

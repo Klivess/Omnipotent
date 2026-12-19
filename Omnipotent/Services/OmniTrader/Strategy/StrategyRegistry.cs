@@ -68,22 +68,59 @@ namespace Omnipotent.Services.OmniTrader.Strategy
             }
         }
 
-        public void RegisterDynamic(StrategyDescriptor descriptor)
+        /// <summary>
+        /// Register (or replace) a runtime strategy. <paramref name="indexName"/> false keeps it out of the
+        /// display-name lookup (throwaway quick-test compiles). A built-in keeps its display name when a
+        /// runtime strategy is given the same one; between runtime strategies the newest has it, and the
+        /// previous one gets it back when the newest goes.
+        /// </summary>
+        public void RegisterDynamic(StrategyDescriptor descriptor, bool indexName = true)
         {
             if (descriptor.Factory == null) throw new ArgumentException("A runtime strategy needs a factory.");
-            if (byClassName.TryGetValue(descriptor.ClassName, out var previous)) byName.TryRemove(previous.Name, out _);
-            byClassName[descriptor.ClassName] = descriptor;
-            byName[descriptor.Name] = descriptor;
+            lock (nameLock)
+            {
+                byClassName.TryGetValue(descriptor.ClassName, out var previous);
+                byClassName[descriptor.ClassName] = descriptor;
+                if (previous != null && (!indexName || !string.Equals(previous.Name, descriptor.Name, StringComparison.OrdinalIgnoreCase)))
+                    ReleaseName(previous.Name, descriptor.ClassName);
+                if (indexName)
+                {
+                    bool builtinOwns = byName.TryGetValue(descriptor.Name, out var owner)
+                        && owner.Source == "builtin" && !string.Equals(owner.ClassName, descriptor.ClassName, StringComparison.OrdinalIgnoreCase);
+                    if (!builtinOwns) byName[descriptor.Name] = descriptor;
+                }
+            }
             Changed?.Invoke(descriptor.ClassName);
         }
 
         public bool Unregister(string className)
         {
-            if (!byClassName.TryRemove(className, out var removed)) return false;
-            if (byName.TryGetValue(removed.Name, out var named) && named.ClassName == className) byName.TryRemove(removed.Name, out _);
+            lock (nameLock)
+            {
+                if (!byClassName.TryRemove(className, out var removed)) return false;
+                ReleaseName(removed.Name, className);
+            }
             Changed?.Invoke(className);
             return true;
         }
+
+        private readonly object nameLock = new();
+
+        // If the name points at this class, hand it to another strategy of the same name (a built-in first), or drop it.
+        private void ReleaseName(string name, string className)
+        {
+            if (!byName.TryGetValue(name, out var named) || !string.Equals(named.ClassName, className, StringComparison.OrdinalIgnoreCase)) return;
+            var heir = byClassName.Values
+                .Where(d => string.Equals(d.Name, name, StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(d.ClassName, className, StringComparison.OrdinalIgnoreCase) && !d.ClassName.Contains('@'))
+                .OrderBy(d => d.Source == "builtin" ? 0 : 1)
+                .FirstOrDefault();
+            if (heir != null) byName[name] = heir;
+            else byName.TryRemove(name, out _);
+        }
+
+        /// <summary>Every registered class name matching a predicate (e.g. one Studio strategy's pinned versions).</summary>
+        public IReadOnlyList<string> ClassNamesWhere(Func<string, bool> predicate) => byClassName.Keys.Where(predicate).ToList();
 
         /// <summary>Consulted on a miss — the Studio uses it to compile a pinned version ("studio:id@v3") on demand.</summary>
         public Func<string, StrategyDescriptor?>? Fallback { get; set; }
