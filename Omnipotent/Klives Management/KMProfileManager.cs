@@ -31,7 +31,14 @@ namespace Omnipotent.Profiles
         private readonly SemaphoreSlim mutationLock = new(1, 1);
 
         private ProfileCredentials? credentials;
+        private readonly HashSet<string> staleLookupIds = new(StringComparer.Ordinal);
+        private readonly object staleLookupGate = new();
         private readonly LoginThrottle loginThrottle = new();
+        /// <summary>
+        /// Choosing a password (own change, or a chosen one at create/reset), per acting profile.
+        /// Every attempt counts, not only refusals: a refusal says another profile uses the password.
+        /// </summary>
+        private readonly AttemptLimiter passwordChoiceLimiter = new(5, TimeSpan.FromHours(1));
         private volatile bool acceptPasswordAsBearer = true;
         private volatile bool loaded;
 
@@ -79,6 +86,7 @@ namespace Omnipotent.Profiles
                     () => profiles.Any(p => !string.IsNullOrEmpty(p.PasswordLookup)),
                     msg => _ = ServiceLog(msg));
                 credentials.VerifyKeyCheck(Path.Combine(Dir, "credential-lookup.check"));
+                NoteStaleLookups();
 
                 Sessions = new SessionStore(Path.Combine(Dir, "sessions.json"), msg => _ = ServiceLog(msg));
                 Sessions.Load();
@@ -330,17 +338,45 @@ namespace Omnipotent.Profiles
                 if (candidate.PasswordHash == null) return candidate; // legacy plaintext matched exactly
                 if (ProfileCredentials.VerifyPassword(password, candidate.PasswordHash)) return candidate;
             }
-            if (credentials?.LookupsStale == true)
+            if (credentials == null) return null;
+            // Only profiles whose lookup is still under the old key are checked, so the fallback
+            // costs nothing once every profile has signed in (or changed password) again.
+            foreach (var id in StaleLookupIds())
             {
-                foreach (var p in profiles)
-                {
-                    if (!ProfileCredentials.VerifyPassword(password, p.PasswordHash)) continue;
-                    string lookup = credentials.ComputeLookup(password);
-                    await MutateProfileAsync(p.UserID, clone => clone.PasswordLookup = lookup, accessChanged: false);
-                    return GetProfileByIDFast(p.UserID);
-                }
+                var p = GetProfileByIDFast(id);
+                if (p == null) { MarkLookupFresh(id); continue; }
+                if (!ProfileCredentials.VerifyPassword(password, p.PasswordHash)) continue;
+                string lookup = credentials.ComputeLookup(password);
+                if (await MutateProfileAsync(p.UserID, clone => clone.PasswordLookup = lookup, accessChanged: false) != null)
+                    MarkLookupFresh(p.UserID);
+                return GetProfileByIDFast(p.UserID);
             }
             return null;
+        }
+
+        /// <summary>
+        /// After the lookup key was regenerated: the profiles whose stored lookup was made under the
+        /// old key. Filled once at start; each profile leaves it when its lookup is rebuilt.
+        /// </summary>
+        private void NoteStaleLookups()
+        {
+            lock (staleLookupGate)
+            {
+                staleLookupIds.Clear();
+                if (credentials?.LookupsStale != true) return;
+                foreach (var p in profiles)
+                    if (!string.IsNullOrEmpty(p.PasswordHash)) staleLookupIds.Add(p.UserID);
+            }
+        }
+
+        private List<string> StaleLookupIds()
+        {
+            lock (staleLookupGate) return staleLookupIds.Count == 0 ? new List<string>() : staleLookupIds.ToList();
+        }
+
+        private void MarkLookupFresh(string userId)
+        {
+            lock (staleLookupGate) staleLookupIds.Remove(userId);
         }
 
         /// <summary>True when no other profile already uses this password (passwords identify profiles).</summary>
@@ -361,19 +397,31 @@ namespace Omnipotent.Profiles
         /// <summary>
         /// An owner credential for Omnipotent's own loopback API calls (KliveAgent's omni_api tool),
         /// so they no longer need the owner's password. In-memory only, valid for this process run.
+        /// A cached token whose session has ended (or no longer belongs to the owner) is replaced.
         /// </summary>
         public string? IssueInternalToken()
         {
-            if (internalOwnerToken != null) return internalOwnerToken;
+            string? cached = internalOwnerToken;
+            if (cached != null && InternalTokenUsable(cached)) return cached;
             lock (internalTokenGate)
             {
-                if (internalOwnerToken != null) return internalOwnerToken;
+                cached = internalOwnerToken;
+                if (cached != null && InternalTokenUsable(cached)) return cached;
                 var owner = GetOwner();
                 if (owner == null || Sessions == null) return null;
+                if (cached != null && Sessions.Validate(cached, DateTime.UtcNow).Session is KMSession stale)
+                    Sessions.Revoke(stale.SessionId, null, "Owner changed");
                 var (token, _) = Sessions.Issue(owner.UserID, "127.0.0.1", "Omnipotent internal", SessionKind.Internal);
                 internalOwnerToken = token;
                 return token;
             }
+        }
+
+        private bool InternalTokenUsable(string token)
+        {
+            if (Sessions == null) return false;
+            var session = Sessions.Validate(token, DateTime.UtcNow).Session;
+            return session != null && session.ProfileId == GetOwner()?.UserID;
         }
 
         // ───────────────────────────── mutation ─────────────────────────────
@@ -468,9 +516,13 @@ namespace Omnipotent.Profiles
             {
                 profile = GetProfileByIDFast(userId);
                 if (profile == null) return false;
+                // Sessions end and the file goes before the profile leaves memory: if the delete
+                // fails the profile is still listed (so it can be retried) and is not signed in.
+                Sessions.RevokeAll(userId, null, "Profile deleted");
+                await GetDataHandler().DeleteFile(profile.CreateProfilePath()).WaitAsync(TimeSpan.FromSeconds(60));
                 profiles = profiles.Where(p => p.UserID != userId).ToList();
                 RebuildIndexes();
-                await GetDataHandler().DeleteFile(profile.CreateProfilePath());
+                MarkLookupFresh(userId);
             }
             finally
             {
@@ -479,7 +531,6 @@ namespace Omnipotent.Profiles
             CacheDeps.Bump("kmprofiles");
             CacheDeps.Bump(AccessDependencyKey(userId));
             PushToProfile(userId, new { type = "session-state", state = "ProfileNotFound" });
-            Sessions.RevokeAll(userId, null, "Profile deleted");
             return true;
         }
 
@@ -536,6 +587,15 @@ namespace Omnipotent.Profiles
                 _ = SafeDiscord(summary);
             }
         }
+
+        /// <summary>
+        /// Keys whose <see cref="PermissionDef.LegacyRank"/> was raised to owner-only after ranks
+        /// were converted. scheduler.run fires any service's task, including owner-only runs.
+        /// </summary>
+        internal static readonly IReadOnlySet<string> WithdrawnRankGrants = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "system.scheduler.run",
+        };
 
         /// <summary>
         /// The pure part of migration (tested directly): ranks become exactly the keys whose
@@ -604,6 +664,17 @@ namespace Omnipotent.Profiles
                 changed = true;
             }
 
+            // Keys that later became owner-only lose the grants rank conversion gave them. A grant
+            // someone handed out on purpose (GrantedById is a profile) is kept.
+            if (p.Grants != null && p.Grants.Any(g => g != null && g.GrantedById == "migration" && WithdrawnRankGrants.Contains(g.Key)))
+            {
+                var withdrawn = p.Grants.Where(g => g != null && g.GrantedById == "migration" && WithdrawnRankGrants.Contains(g.Key)).Select(g => g.Key).ToList();
+                p.Grants = p.Grants.Where(g => g != null && !(g.GrantedById == "migration" && WithdrawnRankGrants.Contains(g.Key))).ToList();
+                p.AccessVersion++;
+                note ??= $"{p.Name}: owner-only now, removed {string.Join(", ", withdrawn)}";
+                changed = true;
+            }
+
             if (p.LegacyPassword != null && credentials != null)
             {
                 if (p.PasswordHash == null) p.PasswordHash = ProfileCredentials.HashPassword(p.LegacyPassword);
@@ -632,6 +703,7 @@ namespace Omnipotent.Profiles
             Sessions.Revoked += OnSessionRevoked;
             profiles = profiles.Select(p => MigrateProfile(p, PermissionCatalog.All, credentials, DateTime.UtcNow).Profile).ToList();
             RebuildIndexes();
+            NoteStaleLookups();
             loaded = true;
         }
 
@@ -680,26 +752,49 @@ namespace Omnipotent.Profiles
                 }
                 catch { /* settings not ready yet: keep the last value */ }
                 try { Sessions?.FlushIfDirty(); } catch { }
-                try { ExpireSuspensions(); } catch { }
+                try { await ExpireSuspensionsAsync(); } catch { }
+                try
+                {
+                    DateTime now = DateTime.UtcNow;
+                    loginThrottle.Sweep(now);
+                    passwordChoiceLimiter.Sweep(now);
+                }
+                catch { }
                 try { await Task.Delay(TimeSpan.FromSeconds(30), cancellationToken.Token); }
                 catch (OperationCanceledException) { break; }
             }
             try { Sessions?.FlushIfDirty(); } catch { }
         }
 
+        /// <summary>Profiles whose expired suspension could not be saved as lifted (logged once).</summary>
+        private readonly HashSet<string> unsuspendFailing = new(StringComparer.Ordinal);
+
         /// <summary>Lifts suspensions whose time has passed so the profile's tabs refresh.</summary>
-        private void ExpireSuspensions()
+        /// <remarks>The event is recorded only once the lifted suspension is saved; a failed save is retried next pass.</remarks>
+        private async Task ExpireSuspensionsAsync()
         {
             DateTime now = DateTime.UtcNow;
             foreach (var p in profiles.Where(p => p.SuspendedUntilUtc != null && p.SuspendedUntilUtc <= now).ToList())
             {
-                _ = MutateProfileAsync(p.UserID, clone =>
+                KMProfile? lifted;
+                try
                 {
-                    clone.SuspendedUntilUtc = null;
-                    clone.SuspensionReason = null;
-                    clone.SuspendedById = null;
-                });
-                RecordEvent(p.UserID, "access.unsuspended", null, new { automatic = true });
+                    lifted = await MutateProfileAsync(p.UserID, clone =>
+                    {
+                        clone.SuspendedUntilUtc = null;
+                        clone.SuspensionReason = null;
+                        clone.SuspendedById = null;
+                    });
+                }
+                catch (Exception ex)
+                {
+                    // Logged once per failing streak, not every pass.
+                    if (unsuspendFailing.Add(p.UserID))
+                        await ServiceLogError(ex, $"Could not lift the expired suspension of {p.Name}; retrying every 30 s.");
+                    continue;
+                }
+                unsuspendFailing.Remove(p.UserID);
+                if (lifted != null) RecordEvent(p.UserID, "access.unsuspended", null, new { automatic = true });
             }
         }
 
@@ -819,42 +914,148 @@ namespace Omnipotent.Profiles
         }
 
         /// <summary>
-        /// Per-IP login throttle: the first few failures in ten minutes fail fast, after that each
-        /// attempt must wait an escalating delay (capped at five minutes).
+        /// Login throttle, per address: the first few failures in ten minutes fail fast, after that
+        /// each attempt must wait an escalating delay (capped at five minutes). Each attempt takes
+        /// its slot before the password is checked, so a burst of simultaneous guesses meets the
+        /// limit too, and gives it back if the password was right. Across all addresses, failures
+        /// beyond a budget are spaced out, so inventing a new address per guess (a forged
+        /// X-Forwarded-For from a local caller, a botnet) does not buy unlimited guesses.
         /// </summary>
         internal sealed class LoginThrottle
         {
-            private const int FreeFailures = 3;
-            private static readonly TimeSpan Window = TimeSpan.FromMinutes(10);
+            internal const int FreeFailures = 3;
+            internal static readonly TimeSpan Window = TimeSpan.FromMinutes(10);
             private static readonly TimeSpan MaxDelay = TimeSpan.FromMinutes(5);
-            private readonly ConcurrentDictionary<string, (int Failures, DateTime WindowStart, DateTime BlockedUntil)> state = new();
+            internal const int GlobalFreeFailures = 60;
+            internal static readonly TimeSpan GlobalSpacing = TimeSpan.FromSeconds(5);
+            internal const int MaxTrackedAddresses = 10_000;
 
-            public TimeSpan? RetryAfter(string ip, DateTime nowUtc)
+            private sealed class Entry
             {
-                if (!state.TryGetValue(ip, out var s)) return null;
-                if (nowUtc - s.WindowStart > Window) { state.TryRemove(ip, out _); return null; }
-                return s.BlockedUntil > nowUtc ? s.BlockedUntil - nowUtc : null;
+                public int Failures;
+                public DateTime WindowStart;
+                public DateTime BlockedUntil;
             }
 
-            public void Failed(string ip, DateTime nowUtc)
+            private readonly object gate = new();
+            private readonly Dictionary<string, Entry> state = new(StringComparer.Ordinal);
+            private int globalFailures;
+            private DateTime globalWindowStart;
+            private DateTime globalNextAllowed;
+
+            internal int TrackedAddresses { get { lock (gate) return state.Count; } }
+
+            /// <summary>
+            /// Reserves one attempt for <paramref name="ip"/>, counted as a failure until
+            /// <see cref="Succeeded"/> gives it back. False (with how long to wait) when refused.
+            /// </summary>
+            public bool TryBegin(string ip, DateTime nowUtc, out TimeSpan retryAfter)
             {
-                state.AddOrUpdate(ip,
-                    _ => (1, nowUtc, nowUtc),
-                    (_, s) =>
+                ip ??= "";
+                lock (gate)
+                {
+                    if (nowUtc - globalWindowStart > Window)
                     {
-                        if (nowUtc - s.WindowStart > Window) return (1, nowUtc, nowUtc);
-                        int failures = s.Failures + 1;
-                        DateTime blocked = nowUtc;
-                        if (failures > FreeFailures)
-                        {
-                            double seconds = Math.Min(MaxDelay.TotalSeconds, Math.Pow(2, failures - FreeFailures));
-                            blocked = nowUtc + TimeSpan.FromSeconds(seconds);
-                        }
-                        return (failures, s.WindowStart, blocked);
-                    });
+                        globalWindowStart = nowUtc;
+                        globalFailures = 0;
+                        globalNextAllowed = DateTime.MinValue;
+                    }
+                    if (state.TryGetValue(ip, out var s) && nowUtc - s.WindowStart > Window)
+                    {
+                        state.Remove(ip);
+                        s = null;
+                    }
+                    if (s != null && s.BlockedUntil > nowUtc)
+                    {
+                        retryAfter = s.BlockedUntil - nowUtc;
+                        return false;
+                    }
+                    if (globalFailures >= GlobalFreeFailures && globalNextAllowed > nowUtc)
+                    {
+                        retryAfter = globalNextAllowed - nowUtc;
+                        return false;
+                    }
+
+                    if (s == null)
+                    {
+                        if (state.Count >= MaxTrackedAddresses) SweepLocked(nowUtc);
+                        // Still full: this address goes untracked; the budget across addresses still applies.
+                        if (state.Count < MaxTrackedAddresses)
+                            state[ip] = s = new Entry { WindowStart = nowUtc, BlockedUntil = nowUtc };
+                    }
+                    if (s != null)
+                    {
+                        s.Failures++;
+                        if (s.Failures > FreeFailures)
+                            s.BlockedUntil = nowUtc + TimeSpan.FromSeconds(Math.Min(MaxDelay.TotalSeconds, Math.Pow(2, s.Failures - FreeFailures)));
+                    }
+                    globalFailures++;
+                    if (globalFailures > GlobalFreeFailures) globalNextAllowed = nowUtc + GlobalSpacing;
+                    retryAfter = TimeSpan.Zero;
+                    return true;
+                }
             }
 
-            public void Succeeded(string ip) => state.TryRemove(ip, out _);
+            /// <summary>The attempt reserved by <see cref="TryBegin"/> was a correct password: it no longer counts.</summary>
+            public void Succeeded(string ip)
+            {
+                ip ??= "";
+                lock (gate)
+                {
+                    if (globalFailures > 0) globalFailures--;
+                    if (!state.TryGetValue(ip, out var s)) return;
+                    if (--s.Failures <= 0) state.Remove(ip);
+                    else if (s.Failures <= FreeFailures) s.BlockedUntil = s.WindowStart;
+                }
+            }
+
+            /// <summary>Forgets addresses whose window has passed. Called by the maintenance loop.</summary>
+            public void Sweep(DateTime nowUtc)
+            {
+                lock (gate) SweepLocked(nowUtc);
+            }
+
+            private void SweepLocked(DateTime nowUtc)
+            {
+                foreach (var key in state.Where(kv => nowUtc - kv.Value.WindowStart > Window).Select(kv => kv.Key).ToList())
+                    state.Remove(key);
+            }
+        }
+
+        /// <summary>At most <c>max</c> attempts per key in each fixed window, whatever their outcome.</summary>
+        internal sealed class AttemptLimiter
+        {
+            private readonly int max;
+            private readonly TimeSpan window;
+            private readonly object gate = new();
+            private readonly Dictionary<string, (int Count, DateTime WindowStart)> state = new(StringComparer.Ordinal);
+
+            public AttemptLimiter(int max, TimeSpan window)
+            {
+                this.max = max;
+                this.window = window;
+            }
+
+            /// <summary>Takes one attempt; null when allowed, otherwise how long until the window resets.</summary>
+            public TimeSpan? TryTake(string key, DateTime nowUtc)
+            {
+                lock (gate)
+                {
+                    if (!state.TryGetValue(key, out var s) || nowUtc - s.WindowStart >= window) s = (0, nowUtc);
+                    if (s.Count >= max) return s.WindowStart + window - nowUtc;
+                    state[key] = (s.Count + 1, s.WindowStart);
+                    return null;
+                }
+            }
+
+            public void Sweep(DateTime nowUtc)
+            {
+                lock (gate)
+                {
+                    foreach (var key in state.Where(kv => nowUtc - kv.Value.WindowStart >= window).Select(kv => kv.Key).ToList())
+                        state.Remove(key);
+                }
+            }
         }
     }
 }

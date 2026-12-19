@@ -738,6 +738,32 @@ namespace Omnipotent.Profiles.Activity
             ISet<string>? types = null, string? service = null, bool deniedOnly = false)
         {
             limit = Math.Clamp(limit, 1, 500);
+            return ReadTimeline(profileId, beforeMs, sinceMs, limit, types, service, deniedOnly).Take(limit).ToList();
+        }
+
+        /// <summary>
+        /// One page of the timeline and the cursor for the next (null when there is none). A page
+        /// never ends part-way through a millisecond, since the next page reads only rows strictly
+        /// older than the cursor: rows sharing the boundary millisecond move to the next page whole.
+        /// </summary>
+        public (List<TimelineItem> Items, long? Next) GetTimelinePage(string profileId, long? beforeMs, long? sinceMs, int limit,
+            ISet<string>? types = null, string? service = null, bool deniedOnly = false)
+        {
+            limit = Math.Clamp(limit, 1, 500);
+            var fetched = ReadTimeline(profileId, beforeMs, sinceMs, limit + 1, types, service, deniedOnly);
+            if (fetched.Count <= limit) return (fetched, null);
+            long boundary = fetched[limit].TsMs;
+            var page = fetched.Take(limit).Where(i => i.TsMs != boundary).ToList();
+            if (page.Count > 0) return (page, boundary + 1);
+            // More than a whole page inside one millisecond: that millisecond is the page, whole.
+            return (ReadTimeline(profileId, boundary + 1, boundary, 10_000, types, service, deniedOnly), boundary);
+        }
+
+        /// <summary>Up to <paramref name="fetch"/> rows from each source, merged newest first.</summary>
+        private List<TimelineItem> ReadTimeline(string profileId, long? beforeMs, long? sinceMs, int fetch,
+            ISet<string>? types, string? service, bool deniedOnly)
+        {
+            int limit = fetch;
             long before = beforeMs ?? long.MaxValue;
             long since = sinceMs ?? 0;
             var items = new List<TimelineItem>();
@@ -790,7 +816,7 @@ namespace Omnipotent.Profiles.Activity
                     });
                 }
             }
-            return items.OrderByDescending(i => i.TsMs).Take(limit).ToList();
+            return items.OrderByDescending(i => i.TsMs).ToList();
         }
 
         public sealed class ActivitySummary

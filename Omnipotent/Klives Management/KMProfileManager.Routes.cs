@@ -77,6 +77,15 @@ namespace Omnipotent.Profiles
         private static ApiError StartingUp() => new(HttpStatusCode.ServiceUnavailable,
             "Klives Management is starting up. Try again in a moment.", new { reason = "Starting", retryAfterSeconds = 2 });
 
+        private static Task TooManyAttempts(UserRequest req, TimeSpan wait)
+        {
+            int seconds = Math.Max(1, (int)Math.Ceiling(wait.TotalSeconds));
+            var headers = NoStore();
+            headers["Retry-After"] = seconds.ToString();
+            return req.ReturnResponse(JsonConvert.SerializeObject(new { error = "Too many attempts. Try again shortly.", retryAfterSeconds = seconds }),
+                "application/json", headers, (HttpStatusCode)429);
+        }
+
         private static Task Ok(UserRequest req, object payload, HttpStatusCode code = HttpStatusCode.OK)
             => req.ReturnResponse(JsonConvert.SerializeObject(payload, ApiJson), "application/json", NoStore(), code);
 
@@ -332,29 +341,25 @@ namespace Omnipotent.Profiles
                 if (!loaded) throw StartingUp();
                 string ip = ClientIp(req);
                 DateTime now = DateTime.UtcNow;
-                if (loginThrottle.RetryAfter(ip, now) is TimeSpan wait)
-                {
-                    var headers = NoStore();
-                    headers["Retry-After"] = Math.Ceiling(wait.TotalSeconds).ToString();
-                    await req.ReturnResponse(JsonConvert.SerializeObject(new { error = "Too many attempts. Try again shortly.", retryAfterSeconds = (int)Math.Ceiling(wait.TotalSeconds) }),
-                        "application/json", headers, (HttpStatusCode)429);
-                    return;
-                }
 
                 var body = Body(req);
                 string? password = Str(body, "password") ?? Str(body, "value");
                 if (string.IsNullOrEmpty(password)) throw Bad("Enter your password.");
 
+                // The attempt is counted before the password is checked (see LoginThrottle).
+                if (!loginThrottle.TryBegin(ip, now, out var wait))
+                {
+                    await TooManyAttempts(req, wait);
+                    return;
+                }
                 var profile = await VerifyLoginPasswordAsync(password);
                 if (profile == null)
                 {
-                    loginThrottle.Failed(ip, now);
                     AuthEvent("LoginFailed", ip, null, req.req?.UserAgent, null);
                     throw new ApiError(HttpStatusCode.Unauthorized, "That password doesn't match any profile.", new { reason = "InvalidCredential" });
                 }
                 if (!profile.CanLogin)
                 {
-                    loginThrottle.Failed(ip, now);
                     AuthEvent("LoginDisabled", ip, profile, req.req?.UserAgent, null);
                     RecordEvent(profile.UserID, "login.refused", null, new { reason = "ProfileDisabled" }, ip);
                     throw new ApiError(HttpStatusCode.Unauthorized, "This profile can't sign in right now.", new { reason = "ProfileDisabled" });
@@ -399,7 +404,25 @@ namespace Omnipotent.Profiles
                     await req.ReturnResponse("Starting", "text/plain", retry, HttpStatusCode.ServiceUnavailable);
                     return;
                 }
-                var auth = Authenticate(req.req?.Headers["Authorization"], ClientIp(req), touch: false);
+                string? credential = req.req?.Headers["Authorization"];
+                string ip = ClientIp(req);
+                // A password here is a login attempt: the same throttle as /Login applies, so this
+                // route cannot be used to test guesses faster than signing in.
+                string? normalized = ProfileCredentials.NormalizeCredential(credential);
+                bool isPassword = normalized != null && !ProfileCredentials.IsSessionToken(normalized);
+                if (isPassword && !loginThrottle.TryBegin(ip, DateTime.UtcNow, out var wait))
+                {
+                    var limited = NoStore();
+                    limited["Retry-After"] = Math.Max(1, (int)Math.Ceiling(wait.TotalSeconds)).ToString();
+                    await req.ReturnResponse("TooManyAttempts", "text/plain", limited, (HttpStatusCode)429);
+                    return;
+                }
+                var auth = Authenticate(credential, ip, touch: false);
+                if (isPassword)
+                {
+                    if (auth.Profile != null) loginThrottle.Succeeded(ip);
+                    else AuthEvent("LoginFailed", ip, null, req.req?.UserAgent, "LoginStatus");
+                }
                 if (auth.Profile == null)
                 {
                     string state = auth.Failure switch
@@ -466,10 +489,15 @@ namespace Omnipotent.Profiles
                 var body = Body(req);
                 string current = Str(body, "currentPassword") ?? "";
                 string next = Str(body, "newPassword") ?? "";
+                if (passwordChoiceLimiter.TryTake(me.UserID, DateTime.UtcNow) is TimeSpan wait)
+                {
+                    await TooManyAttempts(req, wait);
+                    return;
+                }
                 var verified = await VerifyLoginPasswordAsync(current);
                 if (verified == null || verified.UserID != me.UserID) throw Forbidden("Your current password is wrong.");
-                ValidateNewPassword(next, me.UserID);
-                await MutateProfileAsync(me.UserID, p => ApplyPassword(p, next), accessChanged: false);
+                ValidateNewPassword(next, me.UserID, me, ClientIp(req));
+                if (await MutateProfileAsync(me.UserID, p => ApplyPassword(p, next), accessChanged: false) != null) MarkLookupFresh(me.UserID);
                 int others = Sessions.RevokeAll(me.UserID, me.UserID, "Password changed", req.session?.SessionId);
                 RecordEvent(me.UserID, "password.changed", me, new { signedOutSessions = others }, ClientIp(req));
                 Audit(me, "Credentials", "ChangeOwnPassword", null, ClientIp(req));
@@ -477,13 +505,26 @@ namespace Omnipotent.Profiles
             });
         }
 
-        private void ValidateNewPassword(string password, string? exceptProfileId)
+        /// <summary>
+        /// Passwords identify profiles, so one already in use is refused. That refusal tells the
+        /// caller the password belongs to someone else, so callers limit how often a profile may
+        /// try (<see cref="passwordChoiceLimiter"/>), the message does not say why, and Klives is
+        /// told at once which profile's password is now known to whom.
+        /// </summary>
+        private void ValidateNewPassword(string password, string? exceptProfileId, KMProfile actor, string? ip)
         {
             if (password.Length < 8) throw Bad("Passwords need at least 8 characters.");
             if (password.Length > 256) throw Bad("That password is too long.");
             if (ProfileCredentials.IsSessionToken(password)) throw Bad("Passwords can't start with 'kms_'.");
-            if (!IsPasswordAvailable(password, exceptProfileId))
-                throw Conflict("Another profile already uses that password. Choose a different one.");
+            var holder = FindByPassword(password);
+            if (holder != null && holder.UserID != exceptProfileId)
+            {
+                RecordEvent(holder.UserID, "password.collision", actor, new { triedBy = actor.UserID }, ip);
+                Audit(actor, "Credentials", "PasswordCollision", new { holder.UserID, holder.Name }, ip);
+                _ = SafeDiscord($"{actor.Name} tried to set a password that {holder.Name} already uses. " +
+                    $"Treat {holder.Name}'s password as known to {actor.Name} and reset it.");
+                throw Conflict("That password can't be used. Choose a different one.");
+            }
         }
 
         private async Task CreateDirectoryRoutes()
@@ -537,18 +578,32 @@ namespace Omnipotent.Profiles
 
                 string? password = Str(body, "password");
                 bool generated = string.IsNullOrEmpty(password) || Bool(body, "generatePassword") == true;
-                if (generated)
-                {
-                    do { password = ProfileCredentials.GeneratePassword(); } while (!IsPasswordAvailable(password!, null));
-                }
-                else ValidateNewPassword(password!, null);
-
                 var grants = new List<PermissionGrant>();
                 if (body["grants"] is JArray requested && requested.Count > 0)
                 {
                     if (!AccessEvaluator.Can(actor, ProfilesPerms.PermissionsGrant))
                         throw Forbidden("You can create profiles but not give them permissions.");
                     grants = ParseGrants(requested, actor, existing: null);
+                    // The same delegation rule as permissions/set: never owner-only keys or keys the actor lacks.
+                    DateTime now = DateTime.UtcNow;
+                    foreach (var g in grants)
+                    {
+                        if (CannotDelegate(actor, g.Key, now) is string why) throw Forbidden(why);
+                    }
+                }
+
+                if (generated)
+                {
+                    do { password = ProfileCredentials.GeneratePassword(); } while (!IsPasswordAvailable(password!, null));
+                }
+                else
+                {
+                    if (passwordChoiceLimiter.TryTake(actor.UserID, DateTime.UtcNow) is TimeSpan wait)
+                    {
+                        await TooManyAttempts(req, wait);
+                        return;
+                    }
+                    ValidateNewPassword(password!, null, actor, ClientIp(req));
                 }
 
                 bool apiAccess = Bool(body, "allowPasswordApiAccess") == true;
@@ -873,7 +928,10 @@ namespace Omnipotent.Profiles
 
             await Route("/KMProfiles/sessions", ProfilesPerms.AccessControl, HttpMethod.Get, async req =>
             {
+                var actor = Actor(req);
                 var target = RequireProfile(req.userParameters.Get("id"));
+                // Addresses, devices and open pages: only for profiles the viewer may manage (or their own).
+                if (actor.UserID != target.UserID) EnsureCanManage(actor, target);
                 bool includeEnded = req.userParameters.Get("ended") == "1";
                 await Ok(req, Sessions.ForProfile(target.UserID, includeEnded).Select(s => SessionRow(s, null)).ToList());
             });
@@ -920,8 +978,16 @@ namespace Omnipotent.Profiles
                 {
                     do { password = ProfileCredentials.GeneratePassword(); } while (!IsPasswordAvailable(password!, target.UserID));
                 }
-                else ValidateNewPassword(password!, target.UserID);
-                await MutateProfileAsync(target.UserID, p => ApplyPassword(p, password!), accessChanged: false);
+                else
+                {
+                    if (passwordChoiceLimiter.TryTake(actor.UserID, DateTime.UtcNow) is TimeSpan wait)
+                    {
+                        await TooManyAttempts(req, wait);
+                        return;
+                    }
+                    ValidateNewPassword(password!, target.UserID, actor, ClientIp(req));
+                }
+                if (await MutateProfileAsync(target.UserID, p => ApplyPassword(p, password!), accessChanged: false) != null) MarkLookupFresh(target.UserID);
                 PushToProfile(target.UserID, new { type = "session-state", state = "PasswordChanged" });
                 int revoked = Sessions.RevokeAll(target.UserID, actor.UserID, "Password reset");
                 RecordEvent(target.UserID, "password.reset", actor, new { signedOutSessions = revoked }, ClientIp(req));
@@ -944,8 +1010,9 @@ namespace Omnipotent.Profiles
                     : new HashSet<string>(q.Get("types")!.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries), StringComparer.Ordinal);
                 string? service = string.IsNullOrWhiteSpace(q.Get("service")) ? null : q.Get("service");
                 bool denied = q.Get("denied") == "1";
-                var items = Activity?.GetTimeline(target.UserID, before, since, limit, types, service, denied) ?? new();
-                await Ok(req, new { items, next = items.Count >= Math.Clamp(limit, 1, 500) ? items.Last().TsMs : (long?)null });
+                var (items, next) = Activity?.GetTimelinePage(target.UserID, before, since, limit, types, service, denied)
+                    ?? (new List<ProfileActivityStore.TimelineItem>(), (long?)null);
+                await Ok(req, new { items, next });
             });
 
             await Route("/KMProfiles/activity/summary", ProfilesPerms.ActivityRead, HttpMethod.Get, async req =>
@@ -1002,7 +1069,7 @@ namespace Omnipotent.Profiles
                 if (!loaded) throw StartingUp();
                 string ip = ClientIp(req);
                 DateTime now = DateTime.UtcNow;
-                if (loginThrottle.RetryAfter(ip, now) != null)
+                if (!loginThrottle.TryBegin(ip, now, out _))
                 {
                     await req.ReturnResponse("TooManyAttempts", "text/plain", NoStore(), (HttpStatusCode)429);
                     return;
@@ -1012,7 +1079,6 @@ namespace Omnipotent.Profiles
                 var profile = string.IsNullOrEmpty(password) ? null : await VerifyLoginPasswordAsync(password);
                 if (profile == null)
                 {
-                    loginThrottle.Failed(ip, now);
                     AuthEvent("LoginFailed", ip, null, req.req?.UserAgent, "legacy");
                     await req.ReturnResponse("ProfileNotFound", "text/plain", NoStore(), HttpStatusCode.NotFound);
                     return;

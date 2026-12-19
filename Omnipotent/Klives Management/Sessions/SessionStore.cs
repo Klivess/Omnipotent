@@ -166,12 +166,15 @@ namespace Omnipotent.Profiles.Sessions
             return true;
         }
 
-        /// <summary>Revokes every live session of a profile, optionally keeping one (the caller's own).</summary>
+        /// <summary>
+        /// Revokes every live sign-in of a profile, optionally keeping one (the caller's own). The
+        /// in-process <see cref="SessionKind.Internal"/> credential is not a sign-in and is kept.
+        /// </summary>
         public int RevokeAll(string profileId, string? revokedById, string reason, string? exceptSessionId = null)
         {
             DateTime now = DateTime.UtcNow;
             var targets = byId.Values
-                .Where(s => s.ProfileId == profileId && s.RevokedUtc == null && s.SessionId != exceptSessionId)
+                .Where(s => s.ProfileId == profileId && s.Kind != SessionKind.Internal && s.RevokedUtc == null && s.SessionId != exceptSessionId)
                 .ToList();
             foreach (var s in targets)
             {
