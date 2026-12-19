@@ -439,8 +439,10 @@ namespace Omnipotent.Tests.Demiurge
                 .Where(t => router.IsToolAllowed(StewardAgentTier.Text, t.function.name))
                 .Select(t => t.function.name)
                 .ToList();
-            Assert.Contains("run_script", offered);
-            Assert.Contains("execute_csharp", offered);
+            // Host code (in-process C#, host shell) is not a worker tool unless the Steward enables it.
+            Assert.DoesNotContain("run_script", offered);
+            Assert.DoesNotContain("execute_csharp", offered);
+            Assert.DoesNotContain("run_powershell", offered);
             Assert.Contains("grep", offered);
             Assert.Contains("search_code", offered);
             Assert.Contains("http_request", offered);

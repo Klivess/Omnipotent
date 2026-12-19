@@ -215,6 +215,12 @@ namespace Omnipotent.Services.Demiurge
         [JsonProperty(ObjectCreationHandling = ObjectCreationHandling.Replace)] public List<string> AskFirstDomains { get; set; } = new();
         /// <summary>Host PowerShell/Bash/C# tools. Off confines agents to their own desktops.</summary>
         public bool AllowHostShell { get; set; } = true;
+        /// <summary>
+        /// The same host tools (and script stimulus hooks) for WORKERS, on top of AllowHostShell. Off by
+        /// default: workers read web pages and inbound mail, and text there must not be able to steer one
+        /// into running code as Omnipotent on the host. Workers keep their own desktop's terminal.
+        /// </summary>
+        public bool AllowWorkerHostShell { get; set; } = false;
         /// <summary>klivemail op:send. Off means agents draft mail for Klives instead of sending it.</summary>
         public bool AllowOutboundEmail { get; set; } = true;
         /// <summary>Registering new external accounts. Off means agents reuse the registry or ask.</summary>
@@ -347,6 +353,7 @@ namespace Omnipotent.Services.Demiurge
                 case "blockeddomains": BlockedDomains = StewardAutonomyPolicy.ParseDomains(value); break;
                 case "askfirstdomains": AskFirstDomains = StewardAutonomyPolicy.ParseDomains(value); break;
                 case "allowhostshell": AllowHostShell = ParseBool(Text(value)); break;
+                case "allowworkerhostshell": AllowWorkerHostShell = ParseBool(Text(value)); break;
                 case "allowoutboundemail": AllowOutboundEmail = ParseBool(Text(value)); break;
                 case "allowaccountcreation": AllowAccountCreation = ParseBool(Text(value)); break;
                 case "liveactivitystreaming": LiveActivityStreaming = ParseBool(Text(value)); break;

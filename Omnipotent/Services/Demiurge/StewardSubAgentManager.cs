@@ -21,6 +21,16 @@ namespace Omnipotent.Services.Demiurge
         private readonly string dir;
         private readonly ConcurrentDictionary<string, object> locks = new(StringComparer.Ordinal);
 
+        // The parsed roster per Steward, with the file stamp it was read at. Get/ListActive run on every
+        // worker turn and every wake; they now cost a file stat instead of re-reading and re-parsing
+        // every record. Only touched under the Steward's lock. Callers get copies, never these objects.
+        private sealed record CachedRoster(List<StewardAgentRecord> Agents, DateTime WrittenAtUtc, long Length);
+        private readonly ConcurrentDictionary<string, CachedRoster> rosters = new(StringComparer.Ordinal);
+        private readonly ConcurrentDictionary<string, byte> quarantined = new(StringComparer.Ordinal);
+
+        /// <summary>Retired records older than this move from the live roster to the archive file.</summary>
+        public static readonly TimeSpan RetiredArchiveAfter = TimeSpan.FromDays(7);
+
         public StewardSubAgentManager(StewardStore stewardStore, StewardEventLogStore eventLog)
         {
             this.stewardStore = stewardStore;
@@ -31,6 +41,7 @@ namespace Omnipotent.Services.Demiurge
 
         private object LockFor(string stewardID) => locks.GetOrAdd(stewardID, _ => new object());
         private string AgentsPath(string stewardID) => Path.Combine(dir, stewardID + ".agents.json");
+        private string RetiredArchivePath(string stewardID) => Path.Combine(dir, stewardID + ".agents.retired.jsonl");
 
         // Response-cache dependency key. Every /demiurge/* GET is cacheable (RequireSteward notes a
         // read of the Steward index), so a store that neither notes its reads nor bumps on write has
@@ -48,7 +59,7 @@ namespace Omnipotent.Services.Demiurge
             {
                 var agents = LoadLocked(stewardID);
                 var commander = agents.FirstOrDefault(a => a.Role == CommanderRole);
-                if (commander != null) return commander;
+                if (commander != null) return Copy(commander);
                 commander = new StewardAgentRecord
                 {
                     AgentID = "commander",
@@ -61,7 +72,7 @@ namespace Omnipotent.Services.Demiurge
                 };
                 agents.Add(commander);
                 SaveLocked(stewardID, agents);
-                return commander;
+                return Copy(commander);
             }
         }
 
@@ -128,7 +139,7 @@ namespace Omnipotent.Services.Demiurge
                     Text = $"Spawned {tier} agent '{role}' ({agent.AgentID}) under {parentAgentID} "
                         + $"on a {missionKind.ToString().ToLowerInvariant()} mission.",
                 });
-                return agent;
+                return Copy(agent);
             }
         }
 
@@ -196,16 +207,36 @@ namespace Omnipotent.Services.Demiurge
             lock (LockFor(stewardID))
                 return LoadLocked(stewardID)
                     .Where(a => !a.Retired && string.Equals(a.AgentID, agentID.Trim(), StringComparison.OrdinalIgnoreCase))
-                    .Select(Clone)
+                    .Select(Copy)
                     .FirstOrDefault();
         }
 
-        private static StewardAgentRecord Clone(StewardAgentRecord source) =>
-            JsonConvert.DeserializeObject<StewardAgentRecord>(JsonConvert.SerializeObject(source))!;
+        private static StewardAgentRecord Clone(StewardAgentRecord source) => Copy(source);
+
+        /// <summary>An independent copy, so a caller's edits never reach the cached roster.</summary>
+        private static StewardAgentRecord Copy(StewardAgentRecord a) => new()
+        {
+            AgentID = a.AgentID,
+            StewardID = a.StewardID,
+            ParentAgentID = a.ParentAgentID,
+            Tier = a.Tier,
+            Role = a.Role,
+            Objective = a.Objective,
+            MissionKind = a.MissionKind,
+            WorkStatus = a.WorkStatus,
+            ActiveMilestoneIDs = new List<string>(a.ActiveMilestoneIDs ?? new List<string>()),
+            DeliverablePaths = new List<string>(a.DeliverablePaths ?? new List<string>()),
+            LastReport = a.LastReport,
+            LastReportAt = a.LastReportAt,
+            LastWakeAt = a.LastWakeAt,
+            Retired = a.Retired,
+            CreatedAt = a.CreatedAt,
+            RetiredAt = a.RetiredAt,
+        };
 
         public List<StewardAgentRecord> ListActive(string stewardID)
         {
-            lock (LockFor(stewardID)) return LoadLocked(stewardID).Where(a => !a.Retired).ToList();
+            lock (LockFor(stewardID)) return LoadLocked(stewardID).Where(a => !a.Retired).Select(Copy).ToList();
         }
 
         public bool UpdateWorkState(string stewardID, string agentID, StewardAgentWorkStatus status,
@@ -365,9 +396,11 @@ namespace Omnipotent.Services.Demiurge
             string.Equals(agent.AgentID, "commander", StringComparison.OrdinalIgnoreCase)
             || string.Equals(agent.Role, CommanderRole, StringComparison.OrdinalIgnoreCase);
 
-        /// <summary>Last sign of life: a report if there is one, else the last wake, else creation.</summary>
+        /// <summary>Last sign of life: the later of its last report and its last wake, else creation. A
+        /// worker woken after a quiet spell is alive now, whatever its last report says.</summary>
         private static DateTime LastActivity(StewardAgentRecord a) =>
-            a.LastReportAt ?? a.LastWakeAt ?? a.CreatedAt;
+            a.LastReportAt is { } report && a.LastWakeAt is { } wake ? (report > wake ? report : wake)
+            : a.LastReportAt ?? a.LastWakeAt ?? a.CreatedAt;
 
         /// <summary>
         /// A finished bounded worker holding a slot it no longer needs. Standing agents are never
@@ -458,29 +491,139 @@ namespace Omnipotent.Services.Demiurge
             return text.Length <= max ? text : text[..max] + "…";
         }
 
+        /// <summary>
+        /// The roster, from memory while the file is unchanged. A roster file that exists but cannot be
+        /// read is an error, never an empty roster: EnsureCommander runs on every Commander wake and
+        /// would save a Commander-only roster over it, erasing every worker and its assignment. A
+        /// transient lock is retried; a torn or corrupt file falls back to the .bak of the previous
+        /// save, after the bad copy is set aside. With neither readable this throws and nothing saves.
+        /// </summary>
         private List<StewardAgentRecord> LoadLocked(string stewardID)
         {
             CacheDeps.NoteRead(CacheKey(stewardID));
             string path = AgentsPath(stewardID);
-            if (!File.Exists(path)) return new();
-            try
+            var info = new FileInfo(path);
+            if (!info.Exists)
             {
-                var agents = JsonConvert.DeserializeObject<List<StewardAgentRecord>>(File.ReadAllText(path)) ?? new();
-                foreach (var agent in agents)
-                    if (agent.WorkStatus == StewardAgentWorkStatus.Blocked)
-                        agent.WorkStatus = StewardAgentWorkStatus.Assigned;
+                rosters.TryRemove(stewardID, out _);
+                return new();
+            }
+            if (rosters.TryGetValue(stewardID, out var cached)
+                && cached.WrittenAtUtc == info.LastWriteTimeUtc && cached.Length == info.Length)
+                return cached.Agents;
+
+            List<StewardAgentRecord>? agents;
+            string? failure = null;
+            try { agents = ParseRoster(ReadWithRetry(path)); }
+            catch (FileNotFoundException) { rosters.TryRemove(stewardID, out _); return new(); }
+            catch (IOException ex)
+            {
+                throw new InvalidOperationException($"The agent roster for this Steward could not be read ({ex.Message}); it was left unchanged. Try again shortly.", ex);
+            }
+            catch (JsonException ex) { agents = null; failure = ex.Message; }
+
+            if (agents == null)
+            {
+                failure ??= "the file is empty or not a roster";
+                string quarantine = $"{path}.corrupt-{DateTime.UtcNow:yyyyMMddHHmmss}";
+                try
+                {
+                    // Once per version of the bad file, not once per read.
+                    if (quarantined.TryAdd(path + "|" + info.LastWriteTimeUtc.Ticks, 0) && !File.Exists(quarantine))
+                        File.Copy(path, quarantine);
+                }
+                catch { }
+                try
+                {
+                    string backup = path + ".bak";
+                    agents = File.Exists(backup) ? ParseRoster(ReadWithRetry(backup)) : null;
+                }
+                catch (Exception ex) when (ex is IOException or JsonException) { agents = null; }
+                if (agents == null)
+                    throw new InvalidOperationException(
+                        $"The agent roster for this Steward is unreadable ({failure}) and has no readable backup; it was left unchanged. The bad copy is at {Path.GetFileName(quarantine)}.");
+                // Adopt the backup as the roster file, so later loads (and the cache stamp) agree.
+                SaveLocked(stewardID, agents);
                 return agents;
             }
-            catch { return new(); }
+
+            rosters[stewardID] = new CachedRoster(agents, info.LastWriteTimeUtc, info.Length);
+            return agents;
+        }
+
+        private static List<StewardAgentRecord>? ParseRoster(string json)
+        {
+            if (string.IsNullOrWhiteSpace(json)) return null;
+            var agents = JsonConvert.DeserializeObject<List<StewardAgentRecord>>(json);
+            if (agents == null) return null;
+            foreach (var agent in agents)
+                if (agent.WorkStatus == StewardAgentWorkStatus.Blocked)
+                    agent.WorkStatus = StewardAgentWorkStatus.Assigned;
+            return agents;
+        }
+
+        private static string ReadWithRetry(string path)
+        {
+            for (int attempt = 1; ; attempt++)
+            {
+                try { return File.ReadAllText(path); }
+                catch (IOException) when (attempt < 4 && File.Exists(path)) { Thread.Sleep(100 * attempt); }
+            }
         }
 
         private void SaveLocked(string stewardID, List<StewardAgentRecord> agents)
         {
             string path = AgentsPath(stewardID);
             string tmp = path + ".tmp";
-            File.WriteAllText(tmp, JsonConvert.SerializeObject(agents, Formatting.Indented));
-            File.Move(tmp, path, overwrite: true);
+            try
+            {
+                try { ArchiveRetiredLocked(stewardID, agents, DateTime.UtcNow); }
+                catch { /* housekeeping: the records simply stay in the roster until a later save */ }
+                // Flushed before the swap and the previous roster kept as .bak: a crash can leave neither
+                // a torn roster nor no way back to the last good one.
+                using (var stream = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
+                using (var writer = new StreamWriter(stream))
+                {
+                    writer.Write(JsonConvert.SerializeObject(agents, Formatting.Indented));
+                    writer.Flush();
+                    stream.Flush(true);
+                }
+                if (File.Exists(path)) File.Replace(tmp, path, path + ".bak", ignoreMetadataErrors: true);
+                else File.Move(tmp, path);
+                var info = new FileInfo(path);
+                rosters[stewardID] = new CachedRoster(agents, info.LastWriteTimeUtc, info.Length);
+            }
+            catch
+            {
+                // The caller may already have changed records in the cached list; the disk is the truth.
+                rosters.TryRemove(stewardID, out _);
+                throw;
+            }
             CacheDeps.Bump(CacheKey(stewardID)); // after the move — the new roster is now visible
+        }
+
+        /// <summary>
+        /// Moves records retired more than <see cref="RetiredArchiveAfter"/> ago out of the live roster
+        /// into an append-only archive beside it. Nothing reads retired records back (every lookup is of
+        /// active agents), so without this the roster every turn reads only ever grew. Archived first and
+        /// flushed, so a failed save can at worst leave a record in both files, never in neither.
+        /// </summary>
+        private void ArchiveRetiredLocked(string stewardID, List<StewardAgentRecord> agents, DateTime nowUtc)
+        {
+            var stale = agents.Where(a => a.Retired
+                    && nowUtc - (a.RetiredAt ?? a.LastWakeAt ?? a.CreatedAt) >= RetiredArchiveAfter
+                    // A helper's parent stays while the helper does, so the delegation depth walk holds.
+                    && !agents.Any(child => !child.Retired && child.ParentAgentID == a.AgentID))
+                .ToList();
+            if (stale.Count == 0) return;
+            using (var stream = new FileStream(RetiredArchivePath(stewardID), FileMode.Append, FileAccess.Write, FileShare.Read))
+            using (var writer = new StreamWriter(stream))
+            {
+                foreach (var record in stale) writer.WriteLine(JsonConvert.SerializeObject(record, Formatting.None));
+                writer.Flush();
+                stream.Flush(true);
+            }
+            agents.RemoveAll(a => stale.Contains(a));
         }
     }
 }

@@ -62,10 +62,11 @@ public class NonVisionStewardCapabilityTests
         StewardAgentTier tier)
     {
         var router = Router();
+        // With host code enabled for workers (off by default), the surface matches the Commander's.
         var visual = Names(StewardAgentToolCatalog.BuildWorkerCanonical(
-            router, tier, visionEnabled: true));
+            router, tier, visionEnabled: true, hostCodeAllowed: true));
         var nonVisual = Names(StewardAgentToolCatalog.BuildWorkerCanonical(
-            router, tier, visionEnabled: false));
+            router, tier, visionEnabled: false, hostCodeAllowed: true));
 
         AssertRetainsNonVisualSurface(nonVisual);
         Assert.DoesNotContain("computer_screenshot", nonVisual);

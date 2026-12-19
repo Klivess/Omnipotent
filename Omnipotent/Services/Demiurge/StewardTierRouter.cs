@@ -25,10 +25,10 @@ namespace Omnipotent.Services.Demiurge
 
         // ── Tool gating ──
 
-        /// <summary>Tools available to every tier (scripts/HTTP/files/messaging/agent lifecycle).</summary>
+        /// <summary>Tools available to every tier (HTTP/files/messaging/agent lifecycle).</summary>
         private static readonly HashSet<string> TextTierTools = new(StringComparer.Ordinal)
         {
-            "run_script", "execute_csharp", "run_powershell", "run_bash", "http_request",
+            "http_request",
             "grep", "search_code", "read_code_file", "list_code_directory", "get_global_path",
             "read_file", "write_file", "list_files", "stat_file", "resolve_steward_path", "make_directory", "move_file", "copy_file", "delete_file", "mark_file_important",
             "send_agent_message", "spawn_sub_agent",
@@ -46,6 +46,16 @@ namespace Omnipotent.Services.Demiurge
             "search_knowledge", "read_knowledge_doc", "web_search", "web_fetch",
             "query_events", "cross_steward_search",
             "playbook_get", "playbook_save", "playbook_list",
+        };
+
+        /// <summary>
+        /// Code that runs on the host as Omnipotent: in-process C# and host PowerShell/Bash. Workers browse
+        /// and read mail, so a page or message steering one must not reach these; a worker gets them only
+        /// when Klives turns on AllowWorkerHostShell. Its own desktop terminal is unaffected.
+        /// </summary>
+        private static readonly HashSet<string> HostCodeTools = new(StringComparer.Ordinal)
+        {
+            "run_script", "execute_csharp", "run_powershell", "run_bash",
         };
 
         /// <summary>Tools reserved to the Commander (strategy/lifecycle-level), not sub-agents.</summary>
@@ -102,8 +112,9 @@ namespace Omnipotent.Services.Demiurge
         /// actually enabled. Every tier receives every operation that has a text/structured
         /// observation path, including coordinate actions whose points came from OCR or DOM.
         /// </summary>
-        public bool IsToolAllowed(StewardAgentTier tier, string toolName, bool visionEnabled)
+        public bool IsToolAllowed(StewardAgentTier tier, string toolName, bool visionEnabled, bool hostCodeAllowed = false)
         {
+            if (HostCodeTools.Contains(toolName)) return hostCodeAllowed;
             if (TextTierTools.Contains(toolName)) return true;
             if (ComputerTools.Contains(toolName))
             {
@@ -118,6 +129,30 @@ namespace Omnipotent.Services.Demiurge
         /// <summary>Compatibility overload for callers asking about the tier's maximum capability.</summary>
         public bool IsToolAllowed(StewardAgentTier tier, string toolName) =>
             IsToolAllowed(tier, toolName, visionEnabled: tier != StewardAgentTier.Text);
+
+        /// <summary>Whether this Steward's workers may run host code: both Klives' switches must be on.</summary>
+        public bool WorkerHostCodeAllowed(string stewardID)
+        {
+            var s = settings.Get(stewardID);
+            return s.AllowHostShell && s.AllowWorkerHostShell;
+        }
+
+        /// <summary>
+        /// Calls that would run code on the host: the host tools themselves, and a stimulus hook whose
+        /// source is a script (it compiles and loops C# inside Omnipotent).
+        /// </summary>
+        public static bool RunsHostCode(string toolName, string? argumentsJson)
+        {
+            if (HostCodeTools.Contains(toolName)) return true;
+            if (toolName != "create_stimulus_hook" || string.IsNullOrWhiteSpace(argumentsJson)) return false;
+            try
+            {
+                var kind = Newtonsoft.Json.Linq.JObject.Parse(argumentsJson)["sourceKind"];
+                return kind?.Type == Newtonsoft.Json.Linq.JTokenType.String
+                    && string.Equals(((string?)kind)?.Trim(), "script", StringComparison.OrdinalIgnoreCase);
+            }
+            catch (Newtonsoft.Json.JsonException) { return false; }
+        }
 
         /// <summary>True only for calls whose model-facing result is raw pixels with no text equivalent.</summary>
         public static bool RequiresImagePerception(string toolName) => ImagePerceptionTools.Contains(toolName);

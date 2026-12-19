@@ -14,7 +14,17 @@ public static class StewardToolCallJournal
         string? wakeID, string? agentID)
     {
         if (string.IsNullOrWhiteSpace(wakeID)) return 0;
-        var events = eventLog.EnumerateRange(stewardID, null, null)
+        return ReconcileInterruptedWake(eventLog, stewardID, wakeID, agentID,
+            eventLog.EnumerateRange(stewardID, null, null));
+    }
+
+    /// <summary>Same repair from events the caller already read; anything outside the wake (and
+    /// agent, when given) is ignored, so a caller may pass a superset.</summary>
+    public static int ReconcileInterruptedWake(StewardEventLogStore eventLog, string stewardID,
+        string? wakeID, string? agentID, IEnumerable<StewardEvent> candidateEvents)
+    {
+        if (string.IsNullOrWhiteSpace(wakeID)) return 0;
+        var events = candidateEvents
             .Where(e => string.Equals(e.WakeID, wakeID, StringComparison.Ordinal)
                 && (string.IsNullOrWhiteSpace(agentID)
                     || string.Equals(e.AgentID, agentID, StringComparison.Ordinal)))

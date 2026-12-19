@@ -34,6 +34,7 @@ internal static class StewardToolCallConvergence
     {
         if (string.IsNullOrWhiteSpace(toolName)) return false;
         if (ReadOnlyObservations.Contains(toolName)) return false;
+        if (WorldChangingTools.Contains(toolName)) return true;
         foreach (string fragment in WorldChangingFragments)
             if (toolName.Contains(fragment, StringComparison.Ordinal)) return true;
         return false;
@@ -56,12 +57,25 @@ internal static class StewardToolCallConvergence
         "read_knowledge_doc", "recall_memories", "list_agents", "get_plan",
     };
 
+    /// <summary>
+    /// Canonical tools whose names carry no action word but which act: the browser facade's catch-all
+    /// member (click/fill/type/select/press/wait/...) resolves to computer_browser_action, and raw CDP,
+    /// HTTP and in-process scripts can change anything. Matched by exact name, because the dispatcher
+    /// sees canonical names, not the op the model chose.
+    /// </summary>
+    private static readonly HashSet<string> WorldChangingTools = new(StringComparer.Ordinal)
+    {
+        "computer_browser_action", "computer_cdp", "http_request", "execute_csharp", "run_script",
+        "computer_clipboard_set", "computer_confirm_action", "ensure_desktop_ready",
+    };
+
     private static readonly string[] WorldChangingFragments =
     {
         "navigate", "click", "type", "fill", "press", "key", "scroll", "select", "check", "upload",
         "submit", "drag", "mouse", "tab", "terminal", "bash", "powershell", "script", "write",
         "delete", "move", "spawn", "assign", "retire", "send", "reply", "post", "update", "record",
         "set_", "solve", "register", "wait", "open", "launch", "focus", "reload", "back", "forward",
+        "create", "save", "copy", "make_", "mark_", "acknowledge", "complete", "claim", "amend",
     };
 
     private static int Register(IDictionary<string, int> recentSignatures, string kind,
