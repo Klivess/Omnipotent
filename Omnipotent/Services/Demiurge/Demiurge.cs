@@ -83,6 +83,9 @@ namespace Omnipotent.Services.Demiurge
         /// <summary>Per-Steward Discord integration. Null until KliveBotDiscord is available.</summary>
         public StewardDiscordManager? DiscordManager { get; private set; }
         private StewardReportScheduler? reportScheduler;
+        private KliveBotDiscord? discordBot;
+        /// <summary>The Gates instance the Discord approval cards are wired to; a restart builds a new one.</summary>
+        private StewardGateManager? discordWiredGates;
         private System.Threading.Timer? discordInitRetryTimer;
         private System.Threading.Timer? mailWiringRetryTimer;
         // ── Phase 7: watchdog ──
@@ -168,6 +171,12 @@ namespace Omnipotent.Services.Demiurge
 
         private async Task ServiceMainAsync()
         {
+            // A restart (dashboard or crash) runs this again on the same instance. Whatever the last
+            // start left running would keep firing into the stores it was built with — hooks into the
+            // old bus and an event log whose sequence cache the new one no longer shares.
+            StopRuntimeLoops();
+            ServiceQuitRequest += StopRuntimeLoops;
+
             // Register the complete HTTP surface before touching any Steward data. A cold database,
             // a large shared-file manifest, or an optional service starting late must never make the
             // routes themselves disappear. Until the required stores are ready the guard installed by
@@ -614,6 +623,29 @@ namespace Omnipotent.Services.Demiurge
             ServiceLog("Demiurge service started.");
         }
 
+        /// <summary>
+        /// Stops the timers, loops and stimulus sources a start created. Runs when the service is
+        /// asked to quit and again at the top of every start, so a restart never leaves two sets live.
+        /// The Discord manager itself survives (it has no way to unsubscribe); its per-start wiring is
+        /// redone on the new Gates and Adapters by <see cref="InitialiseDiscordAsync"/>.
+        /// </summary>
+        private void StopRuntimeLoops()
+        {
+            try { keepaliveTimer?.Dispose(); } catch { }
+            keepaliveTimer = null;
+            try { retentionTimer?.Dispose(); } catch { }
+            retentionTimer = null;
+            try { discordInitRetryTimer?.Dispose(); } catch { }
+            discordInitRetryTimer = null;
+            try { mailWiringRetryTimer?.Dispose(); } catch { }
+            mailWiringRetryTimer = null;
+            try { Watchdog?.Stop(); } catch { }
+            try { reportScheduler?.Stop(); } catch { }
+            reportScheduler = null;
+            try { Adapters?.Dispose(); } catch { }
+            discordWiredGates = null;
+        }
+
         private void SetInitializationStage(string stage)
             => Volatile.Write(ref initializationStage, stage);
 
@@ -842,11 +874,17 @@ namespace Omnipotent.Services.Demiurge
             // LLM-outage backoff: if recent wakes keep failing (provider down), don't keep
             // firing a doomed keepalive every 15 min — back off exponentially (cap 4h) so a
             // sustained outage produces occasional retries, not a steady stream of WakeFailed.
-            var outcomes = tail.Where(e => e.Type is StewardEventTypes.WakeCompleted or StewardEventTypes.WakeFailed).ToList();
+            // Workers write their own outcomes into the same log; only the Commander's count here.
+            var outcomes = tail.Where(e => e.Type is StewardEventTypes.WakeCompleted or StewardEventTypes.WakeFailed
+                && IsCommanderEvent(e)).ToList();
             int consecutiveFailures = 0;
             for (int i = outcomes.Count - 1; i >= 0 && outcomes[i].Type == StewardEventTypes.WakeFailed; i--) consecutiveFailures++;
             bool providerRetryDue = StewardWakeRecovery.RetryDue(runtime, "commander", now);
-            var lastWake = tail.LastOrDefault(e => e.Type == StewardEventTypes.CommanderWake);
+            // The tail is every agent's events, so a busy Steward pushes the last CommanderWake out
+            // of it within minutes. Missing from the window is not "never woken": ask the log's
+            // per-type index, or the keepalive re-wakes the Commander on every 15 s tick.
+            var lastWake = tail.LastOrDefault(e => e.Type == StewardEventTypes.CommanderWake)
+                ?? EventLog.GetLastOfType(steward.StewardID, StewardEventTypes.CommanderWake);
             bool resumeDue = StewardLoopRecovery.RetryDue(runtime.Checkpoint.ResumeAction, now, lastWake?.Timestamp);
             bool failureBackoff = false;
             if (consecutiveFailures >= 2 && !providerRetryDue && !resumeDue)
@@ -880,6 +918,10 @@ namespace Omnipotent.Services.Demiurge
 
             HeartbeatWorkers(steward);
         }
+
+        /// <summary>The Commander's own events; older logs wrote its outcomes with no agent ID.</summary>
+        internal static bool IsCommanderEvent(StewardEvent e) =>
+            string.IsNullOrEmpty(e.AgentID) || string.Equals(e.AgentID, "commander", StringComparison.OrdinalIgnoreCase);
 
         /// <summary>
         /// Puts the task force back to work the moment Klives resumes the Steward.
@@ -1268,12 +1310,19 @@ namespace Omnipotent.Services.Demiurge
                 if (!directive.IsOpen) continue;
                 if (directive.Kind == StewardDirectiveKind.Steering && directive.Status == StewardDirectiveStatus.Acknowledged)
                     continue; // answered chats are history, not work to re-inject after restart
+                // A rule never resolves, and every seed already carries it. Re-sending it on each
+                // restart and resume presented an old rule as a fresh message and queued a wake per
+                // worker per rule, so a rule is pushed only to an agent it never reached.
+                bool rule = directive.Kind == StewardDirectiveKind.Rule;
                 if (directive.Scope == StewardDirectiveScope.Commander || directive.Scope == StewardDirectiveScope.AllAgents)
                 {
-                    string? wakeID = CommanderRunner.DeliverHumanDirective(steward, directive);
-                    MarkDirectiveDelivered(steward, directive, "commander", wakeID);
+                    if (!rule || !WasDeliveredTo(directive, "commander"))
+                    {
+                        string? wakeID = CommanderRunner.DeliverHumanDirective(steward, directive);
+                        MarkDirectiveDelivered(steward, directive, "commander", wakeID);
+                    }
                     if (directive.Scope == StewardDirectiveScope.AllAgents)
-                        DeliverDirectiveToActiveWorkers(steward, directive);
+                        DeliverDirectiveToActiveWorkers(steward, directive, onlyUndelivered: rule);
                     continue;
                 }
                 foreach (string target in directive.TargetAgentIDs)
@@ -1281,6 +1330,7 @@ namespace Omnipotent.Services.Demiurge
                     var agent = SubAgents.ListActive(stewardID).FirstOrDefault(x =>
                         string.Equals(x.AgentID, target, StringComparison.OrdinalIgnoreCase));
                     if (agent == null) continue;
+                    if (rule && WasDeliveredTo(directive, agent.AgentID)) continue;
                     string trigger = $"Message from Klives [directive:{directive.DirectiveID}]: {directive.Text}";
                     string? wakeID = SubAgentRunner.Wake(steward, agent, trigger, queueIfBusy: true);
                     MarkDirectiveDelivered(steward, directive, agent.AgentID, wakeID);
@@ -1310,6 +1360,8 @@ namespace Omnipotent.Services.Demiurge
             // either sits on the books forever or disappears the moment the Commander replies to it. Save it
             // as what it actually is. Only fires on unambiguous constraint grammar with no deliverable named.
             bool promotedToRule = false;
+            var sentKind = kind;
+            var sentScope = scope;
             if (allowRulePromotion
                 && kind != StewardDirectiveKind.Rule && expected.Count == 0 && Settings.Get(steward.StewardID).AutoPromoteRules
                 && StewardDirectiveClassifier.ClassifyStandingConstraint(text) == StewardDirectiveKind.Rule)
@@ -1332,8 +1384,10 @@ namespace Omnipotent.Services.Demiurge
                 // as the kind he sent instead, and let him replace a rule deliberately if he wants this one.
                 ServiceLog($"Demiurge: rule promotion for {steward.StewardID} exceeded the standing-rule capacity; kept as the original kind.");
                 promotedToRule = false;
-                directive = Directives.Create(steward.StewardID, text, StewardDirectiveKind.Steering,
-                    StewardDirectiveScope.Commander, targetAgentIDs, expected, priority, key, batchID);
+                kind = sentKind;
+                scope = sentScope;
+                directive = Directives.Create(steward.StewardID, text, kind, scope, targetAgentIDs,
+                    expected, priority, key, batchID);
             }
             var messageEvent = EventLog.Append(new StewardEvent
             {
@@ -1450,17 +1504,21 @@ namespace Omnipotent.Services.Demiurge
             });
         }
 
+        internal static bool WasDeliveredTo(StewardDirective directive, string agentID) =>
+            directive.Deliveries.Any(d => string.Equals(d.AgentID, agentID, StringComparison.OrdinalIgnoreCase));
+
         /// <summary>
         /// Rules affect every active worker immediately, not merely the Commander or a worker's
         /// next natural context rollover. The durable rule remains in each future seed as the
         /// recovery source of truth if a live worker queue is unavailable.
         /// </summary>
-        private void DeliverDirectiveToActiveWorkers(Steward steward, StewardDirective directive)
+        private void DeliverDirectiveToActiveWorkers(Steward steward, StewardDirective directive, bool onlyUndelivered = false)
         {
             if (directive.Scope != StewardDirectiveScope.AllAgents) return;
             foreach (var agent in SubAgents.ListActive(steward.StewardID)
                 .Where(x => !string.Equals(x.AgentID, "commander", StringComparison.OrdinalIgnoreCase)))
             {
+                if (onlyUndelivered && WasDeliveredTo(directive, agent.AgentID)) continue;
                 string trigger = $"Message from Klives [directive:{directive.DirectiveID}]: {directive.Text}";
                 string? wakeID = SubAgentRunner.Wake(steward, agent, trigger, queueIfBusy: true);
                 MarkDirectiveDelivered(steward, directive, agent.AgentID, wakeID);
@@ -1517,6 +1575,25 @@ namespace Omnipotent.Services.Demiurge
                         : "Steward halted by Klives (fleet halt-all).",
             }));
             return true;
+        }
+
+        /// <summary>Re-raises the approval blocker (and Waiting) for a Steward that still has open gates.</summary>
+        private void RaisePendingApprovalBlocker(string stewardID)
+        {
+            var pending = Gates.ListPending(stewardID);
+            if (pending.Count == 0) return;
+            var next = pending[0];
+            RuntimeState.SetDisposition(stewardID, StewardExecutionDisposition.Waiting);
+            RuntimeState.SetBlocker(stewardID, new StewardRuntimeBlocker
+            {
+                BlockerID = next.GateID,
+                Category = StewardBlockerCategory.Approval,
+                Code = "approval:" + next.Kind,
+                Summary = pending.Count == 1 ? next.Title : $"{pending.Count} approvals pending; next: {next.Title}",
+                Detail = next.Description,
+                Retryable = false,
+                Evidence = { new StewardEvidenceReference { Kind = StewardEvidenceKind.Event, Reference = next.GateID } },
+            });
         }
 
         /// <summary>Runs one step of a lifecycle action, timed when the action carries a trace.</summary>
@@ -1603,6 +1680,9 @@ namespace Omnipotent.Services.Demiurge
                     // refuses the wake below on its own, and a halt caught in a wake's startup window
                     // leaves a cancel-on-birth flag that kills whichever wake starts next.
                     RuntimeState.ClearProviderAdmission(steward.StewardID);
+                    // Clearing every blocker also took an approval one whose gate is still open, and
+                    // nothing raises it again until a gate opens or resolves. Put it back.
+                    RaisePendingApprovalBlocker(steward.StewardID);
                 });
                 CommanderRunner.ClearPendingCancellation(steward.StewardID);
                 Timed(trace, stewardID, "record-event", () => EventLog.Append(new StewardEvent
@@ -1988,6 +2068,11 @@ namespace Omnipotent.Services.Demiurge
         public (bool cleared, int restored, List<string> stewardIDs) ClearCacheHalt(string clearedBy, bool unhalt,
             StewardActionTrace? trace = null)
         {
+            // Only the Stewards this halt actually stopped may be restored by clearing it. One Klives
+            // had already halted by hand was skipped by the halt (HaltSteward refuses a second halt),
+            // so it is not the halt's to release. Read before the latch is released.
+            var haltedByCache = new HashSet<string>(CacheHealth.GetState().HaltedStewardIDs ?? new List<string>(),
+                StringComparer.Ordinal);
             bool cleared = Timed(trace, "fleet", "clear-latch", () => CacheHealth.Clear(clearedBy));
             // Restart the warm ramp BEFORE anything is restored. Every conversation in a halted fleet
             // is cold, so releasing all of them at once is the worst possible load: full prefills at
@@ -1997,13 +2082,24 @@ namespace Omnipotent.Services.Demiurge
             if (cleared)
                 foreach (var steward in Store.ListStewards())
                 {
+                    try
+                    {
+                        // The halt outcome is recorded after its alert is sent; a Steward still
+                        // carrying the halt's own blocker was stopped by it even if that has not landed.
+                        if (RuntimeState.Get(steward.StewardID).Blocker?.BlockerID == CacheHaltBlockerID)
+                            haltedByCache.Add(steward.StewardID);
+                    }
+                    catch { }
                     try { Timed(trace, steward.StewardID, "clear-blocker", () => RuntimeState.ClearBlocker(steward.StewardID, CacheHaltBlockerID)); }
                     catch (Exception ex) { _ = ServiceLogError(ex, $"Demiurge: cache-halt blocker clear failed for {steward.StewardID}"); }
                 }
             var restored = new List<string>();
-            if (unhalt)
+            // A latch that was not engaged has no halt of its own to undo: its list belongs to an
+            // incident already cleared, and Stewards halted since then were halted by Klives.
+            if (unhalt && cleared)
                 foreach (var steward in Store.ListStewards())
                 {
+                    if (!haltedByCache.Contains(steward.StewardID)) continue;
                     try { if (UnhaltSteward(steward.StewardID, trace)) restored.Add(steward.StewardID); }
                     catch (Exception ex) { _ = ServiceLogError(ex, $"Demiurge: cache-halt clear could not restore {steward.StewardID}"); }
                 }
@@ -2259,7 +2355,11 @@ namespace Omnipotent.Services.Demiurge
             if (toolName is "ensure_desktop_ready")
                 return await DispatchEnsureDesktopReadyAsync(steward, actingAgentID, ct);
             if (toolName.StartsWith("computer_", StringComparison.Ordinal))
-                return await DispatchComputerToolAsync(steward, actingAgentID, toolName, argsJson, ct);
+            {
+                var guard = await GuardSensitiveComputerInputAsync(steward, actingAgentID, wakeID, toolName, argsJson, ct);
+                if (guard.Refusal != null) return guard.Refusal;
+                return await DispatchComputerToolAsync(steward, actingAgentID, toolName, argsJson, ct, guard.SecretsApproved);
+            }
 
             var tools = new StewardCommanderTools(
                 steward, EventLog, Digests, SubAgents, Gates, Budget, Vault, Store, actingAgentID, wakeID)
@@ -2346,7 +2446,7 @@ namespace Omnipotent.Services.Demiurge
             var approvalTools = new StewardCommanderTools(
                 steward, EventLog, Digests, SubAgents, Gates, Budget, Vault, Store, "commander", wakeID);
             var approval = await approvalTools.DispatchAsync("request_user_approval", approvalArgs, ct);
-            if (approval.ResultText.StartsWith("Klives Approve", StringComparison.Ordinal))
+            if (IsGateApproved(approval))
             {
                 StewardAutonomyPolicy.RecordApproval(steward.StewardID, domain);
                 return null;
@@ -2366,6 +2466,146 @@ namespace Omnipotent.Services.Demiurge
                 ? Task.CompletedTask
                 : DiscordManager.PostDirectiveCompletionAsync(steward, directive, artifactPaths, summary);
 
+        // stewardID|kind|subject|host → when Klives' approval of that sensitive input lapses.
+        private readonly ConcurrentDictionary<string, DateTime> sensitiveInputApprovals = new(StringComparer.OrdinalIgnoreCase);
+        private static readonly TimeSpan SecretHostApprovalLifetime = TimeSpan.FromHours(24);
+        private static readonly TimeSpan CheckoutApprovalLifetime = TimeSpan.FromMinutes(30);
+
+        private static string SensitiveApprovalKey(string stewardID, string kind, string subject, string host) =>
+            stewardID + "|" + kind + "|" + subject + "|" + host;
+
+        private bool HasSensitiveApproval(string stewardID, string kind, string subject, string? host) =>
+            host != null && sensitiveInputApprovals.TryGetValue(SensitiveApprovalKey(stewardID, kind, subject, host), out var until)
+            && until > DateTime.UtcNow;
+
+        // An approval for an unidentified page is good for that one call only, so nothing is remembered.
+        private void RecordSensitiveApproval(string stewardID, string kind, string subject, string? host, TimeSpan lifetime)
+        {
+            if (host != null) sensitiveInputApprovals[SensitiveApprovalKey(stewardID, kind, subject, host)] = DateTime.UtcNow + lifetime;
+        }
+
+        private bool SecretMayBeTypedOn(string stewardID, StewardSensitiveInputPolicy.SecretUse use, string? host) =>
+            StewardSensitiveInputPolicy.AccountMatchesHost(use.ServiceKey, host)
+            || HasSensitiveApproval(stewardID, "secret", use.Token, host);
+
+        /// <summary>
+        /// Holds the two desktop inputs that can lose Klives a login or money until he approves them,
+        /// whichever computer tool the agent picked: a stored secret about to be typed on a page that
+        /// is not its own site, and a click or Enter that may commit a purchase (a purchase-like
+        /// button, or any commit on a checkout/payment page). Before this, only the voluntary
+        /// confirm tools opened a gate. Returns the refusal to hand back, and whether Klives approved
+        /// the secrets in this call (so the resolver need not re-check the page).
+        /// </summary>
+        private async Task<(CommanderToolResult? Refusal, bool SecretsApproved)> GuardSensitiveComputerInputAsync(
+            Steward steward, string actingAgentID, string wakeID, string toolName, string argsJson, CancellationToken ct)
+        {
+            JObject args;
+            try { args = JObject.Parse(string.IsNullOrWhiteSpace(argsJson) ? "{}" : argsJson); }
+            catch { return (null, false); }
+            var secrets = StewardSensitiveInputPolicy.FindSecretUses(toolName, args, name => Vault.Exists(steward.StewardID, name));
+            string? purchaseTarget = StewardSensitiveInputPolicy.PurchaseTarget(toolName, args);
+            bool commitInput = StewardSensitiveInputPolicy.IsCommitInput(toolName, args);
+            if (secrets.Count == 0 && purchaseTarget == null && !commitInput) return (null, false);
+
+            string? url = await ActivePageUrlAsync(steward, actingAgentID, ct);
+            string? host = StewardSensitiveInputPolicy.HostOf(url);
+            string where = url == null ? "a window with no identifiable web page" : Truncate(url, 200);
+
+            bool secretsApproved = false;
+            var unbound = secrets.Where(s => !SecretMayBeTypedOn(steward.StewardID, s, host)).ToList();
+            if (unbound.Count > 0)
+            {
+                string tokens = string.Join(", ", unbound.Select(s => s.Token));
+                string owners = string.Join("; ", unbound.Select(s => s.ServiceKey == null
+                    ? $"{s.Token} is a Steward vault secret, bound to no site"
+                    : $"{s.Token} is the login registered for {s.ServiceKey}"));
+                var approval = await RequestSensitiveInputApprovalAsync(steward, wakeID,
+                    $"Type a stored secret on {host ?? "an unidentified page"}?",
+                    $"{actingAgentID} wants to type {tokens} into {where}. {owners}. Approve only if this page really is "
+                    + (host == null ? "where it belongs." : $"where it belongs; the same secret may then be typed on {host} for 24 hours without asking."),
+                    "A stored password or card is typed without asking only on its own site, so an injected instruction or a lookalike page cannot collect it.",
+                    ct);
+                if (!IsGateApproved(approval))
+                    return (new CommanderToolResult(
+                        $"SECRET_HOST_GATE: nothing was typed — Klives did not approve typing {tokens} on {host ?? "this page"}. {approval.ResultText}")
+                    { Succeeded = false }, false);
+                foreach (var use in unbound)
+                    RecordSensitiveApproval(steward.StewardID, "secret", use.Token, host, SecretHostApprovalLifetime);
+                secretsApproved = true;
+            }
+
+            bool possiblePurchase = purchaseTarget != null || (commitInput && StewardSensitiveInputPolicy.IsCheckoutUrl(url));
+            if (possiblePurchase && !HasSensitiveApproval(steward.StewardID, "checkout", "", host)
+                && await PurchaseGateEnabledAsync())
+            {
+                var spend = Budget.GetSpend(steward.StewardID);
+                string action = purchaseTarget != null
+                    ? $"press \"{Truncate(purchaseTarget.Trim(), 80)}\""
+                    : $"send {toolName} input on a checkout/payment page";
+                var approval = await RequestSensitiveInputApprovalAsync(steward, wakeID,
+                    $"Possible purchase on {host ?? "an unidentified page"}",
+                    $"{actingAgentID} wants to {action} at {where}. This may spend real money. Money recorded so far: "
+                    + $"${spend.MoneySpendUsd:0.##} of a ${steward.MoneyBudgetUsd:0.##} budget. "
+                    + (host == null ? "Approving allows this one input."
+                        : $"Approving allows the task force's checkout clicks on {host} for 30 minutes.")
+                    + " The spend must still be recorded with record_money_spend.",
+                    "Checkout and payment clicks are held for Klives in code, whichever click tool the agent uses.",
+                    ct);
+                if (!IsGateApproved(approval))
+                    return (new CommanderToolResult(
+                        $"PURCHASE_GATE: the input was not sent — Klives did not approve a possible purchase on {host ?? "this page"}. {approval.ResultText}")
+                    { Succeeded = false }, secretsApproved);
+                RecordSensitiveApproval(steward.StewardID, "checkout", "", host, CheckoutApprovalLifetime);
+            }
+            return (null, secretsApproved);
+        }
+
+        /// <summary>Opened on the Commander's behalf whoever asked, as ask-first sites are: a worker
+        /// cannot open gates itself, and the card names the agent that wants to act.</summary>
+        private Task<CommanderToolResult> RequestSensitiveInputApprovalAsync(Steward steward, string wakeID,
+            string title, string description, string rationale, CancellationToken ct)
+        {
+            var approvalTools = new StewardCommanderTools(
+                steward, EventLog, Digests, SubAgents, Gates, Budget, Vault, Store, "commander", wakeID);
+            return approvalTools.DispatchAsync("request_user_approval",
+                JsonConvert.SerializeObject(new { title, description, rationale }), ct);
+        }
+
+        /// <summary>OmniSetting Demiurge_PurchaseClickApproval (default on): hold possible purchases for Klives.</summary>
+        private async Task<bool> PurchaseGateEnabledAsync()
+        {
+            try { return await GetBoolOmniSetting("Demiurge_PurchaseClickApproval", true); }
+            catch { return true; }
+        }
+
+        /// <summary>The URL of the agent's active browser tab, or null when it cannot be read.</summary>
+        private async Task<string?> ActivePageUrlAsync(Steward steward, string agentID, CancellationToken ct)
+        {
+            if (Desktops == null || !OperatingSystem.IsWindows()) return null;
+            try { return await ActivePageUrlWindowsAsync(steward, agentID, ct); }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch { return null; }
+        }
+
+        [SupportedOSPlatform("windows")]
+        private async Task<string?> ActivePageUrlWindowsAsync(Steward steward, string agentID, CancellationToken ct)
+        {
+            var record = Desktops!.Registry.ResolveForAgent(steward.StewardID, agentID);
+            if (record == null || record.Lost || record.Suspended) return null;
+            var daemon = Desktops.DaemonFor(record.ContainerID);
+            if (!daemon.Configured) return null;
+            string? state = await daemon.GetJsonAsync("/browser/state", "browser-state", ct, timeoutSeconds: 5);
+            return StewardSensitiveInputPolicy.ActiveTabUrl(state);
+        }
+
+        /// <summary>
+        /// Whether a request_user_approval result is Klives pressing Approve. Only the decision
+        /// prefix counts: the text goes on with his free-text comment ("not approved, wrong item"),
+        /// and an "already pending" reply quotes his discussion, so neither may be searched.
+        /// </summary>
+        internal static bool IsGateApproved(CommanderToolResult approval) =>
+            approval.Succeeded && approval.ResultText.StartsWith($"Klives {GateDecision.Approve}:", StringComparison.Ordinal);
+
         private async Task<CommanderToolResult> DispatchComputerConfirmationAsync(
             Steward steward, string actingAgentID, string wakeID, string toolName, string argsJson, CancellationToken ct)
         {
@@ -2384,7 +2624,7 @@ namespace Omnipotent.Services.Demiurge
             var approvalTools = new StewardCommanderTools(
                 steward, EventLog, Digests, SubAgents, Gates, Budget, Vault, Store, actingAgentID, wakeID);
             var approval = await approvalTools.DispatchAsync("request_user_approval", approvalArgs, ct);
-            if (!approval.ResultText.Contains("Approve", StringComparison.OrdinalIgnoreCase)) return approval;
+            if (!IsGateApproved(approval)) return approval;
             if (toolName == "computer_confirm_action")
                 return new CommanderToolResult("Klives approved. Perform the described non-click action now.");
 
@@ -2544,7 +2784,8 @@ namespace Omnipotent.Services.Demiurge
         }
 
         private async Task<CommanderToolResult> DispatchComputerToolAsync(
-            Steward steward, string actingAgentID, string toolName, string argsJson, CancellationToken ct)
+            Steward steward, string actingAgentID, string toolName, string argsJson, CancellationToken ct,
+            bool secretsApproved = false)
         {
             if (!Settings.Get(steward.StewardID).ContainersEnabled)
                 return new CommanderToolResult("This Steward has containers disabled. Enable containers in Steward settings before desktop work.") { Succeeded = false };
@@ -2578,7 +2819,7 @@ namespace Omnipotent.Services.Demiurge
                     if (!preflight.Succeeded) return preflight;
                 }
             }
-            return await DispatchComputerToolWindowsAsync(steward, actingAgentID, toolName, argsJson, ct);
+            return await DispatchComputerToolWindowsAsync(steward, actingAgentID, toolName, argsJson, ct, secretsApproved);
         }
 
         /// <summary>
@@ -2720,22 +2961,45 @@ namespace Omnipotent.Services.Demiurge
 
         [SupportedOSPlatform("windows")]
         private async Task<CommanderToolResult> DispatchComputerToolWindowsAsync(
-            Steward steward, string actingAgentID, string toolName, string argsJson, CancellationToken ct)
+            Steward steward, string actingAgentID, string toolName, string argsJson, CancellationToken ct,
+            bool secretsApproved = false)
         {
             try
             {
                 var computerSettings = Settings.Get(steward.StewardID);
+                string? pageHost = null;
+                bool pageHostRead = false;
                 var adapter = await Desktops!.GetAdapterForAgentAsync(
                     steward, actingAgentID,
                     // Vault {name} tokens first (Steward-local scratch secrets), then shared
                     // {account:service/field} placeholders. The two regexes cannot collide; an
                     // ambiguous/unknown account ref throws and surfaces as an actionable tool failure.
-                    resolveSecretsAsync: text =>
+                    resolveSecretsAsync: async text =>
                     {
+                        // Last check before a secret leaves: the page in front of the agent right now
+                        // must be the account's own site or one Klives approved, unless he approved
+                        // this very call. The gate itself is opened earlier, never while the desktop is held.
+                        if (!secretsApproved)
+                        {
+                            var uses = StewardSensitiveInputPolicy.FindSecretUses(text, name => Vault.Exists(steward.StewardID, name));
+                            if (uses.Count > 0)
+                            {
+                                if (!pageHostRead)
+                                {
+                                    pageHost = StewardSensitiveInputPolicy.HostOf(await ActivePageUrlAsync(steward, actingAgentID, ct));
+                                    pageHostRead = true;
+                                }
+                                var refused = uses.FirstOrDefault(u => !SecretMayBeTypedOn(steward.StewardID, u, pageHost));
+                                if (refused != null)
+                                    throw new InvalidOperationException(
+                                        $"SECRET_HOST_GATE: {refused.Token} was not typed — the page in front of you ({pageHost ?? "unidentified"}) "
+                                        + "is not that secret's site and Klives has not approved it there. Check the address bar, then retry the same call.");
+                            }
+                        }
                         text = Vault.ResolveSecrets(steward.StewardID, text);
                         var reg = GetAccountRegistry();
                         if (reg != null) text = reg.ResolveAccountPlaceholders(text, "steward:" + steward.StewardID);
-                        return Task.FromResult(text);
+                        return text;
                     },
                     actionSettleMs: computerSettings.ComputerActionSettleMs,
                     typingDelayMs: computerSettings.ComputerTypingDelayMs,
@@ -3089,6 +3353,7 @@ namespace Omnipotent.Services.Demiurge
                 //    stop costing ~2 GB the moment he takes it.
                 try { await DisposeAgentDesktopAsync(pid, agentID); }
                 catch (Exception ex) { _ = ServiceLogError(ex, $"Demiurge: disposing {agentID}'s desktop on retirement failed"); }
+                DeleteRetiredAgentStorage(pid, agentID);
 
                 var handover = new StewardAgentHandover
                 {
@@ -3377,8 +3642,61 @@ namespace Omnipotent.Services.Demiurge
                         }
                     }
                 }
+
+                // Retired agents' runtime trees and browser profiles: any the retirement itself could
+                // not delete (a file still locked, an older retirement path). The handover record is
+                // the positive evidence the agent was retired; an unreadable roster proves nothing.
+                foreach (var steward in Store.ListStewards())
+                {
+                    try
+                    {
+                        foreach (string agentID in Handovers.List(steward.StewardID).Select(h => h.AgentID).Distinct(StringComparer.Ordinal))
+                            DeleteRetiredAgentStorage(steward.StewardID, agentID);
+                    }
+                    catch (Exception ex) { _ = ServiceLogError(ex, $"Demiurge: retired-agent storage sweep failed for {steward.StewardID}"); }
+                }
             }
             catch (Exception ex) { _ = ServiceLogError(ex, "Demiurge: container reap failed"); }
+        }
+
+        /// <summary>
+        /// Deletes a retired agent's own runtime tree (venvs, node_modules) and Chromium profile under
+        /// /project/.klive. Both used to stay forever: disk grew with every worker, and the profile's
+        /// live session cookies stayed readable by every remaining agent through the shared volume.
+        /// Only once its desktop is gone, and never for an ID still on the roster. A session handed to
+        /// another agent was copied into that agent's own profile, so nothing it holds is lost here.
+        /// </summary>
+        private void DeleteRetiredAgentStorage(string stewardID, string agentID)
+        {
+            if (string.IsNullOrWhiteSpace(agentID) || string.Equals(agentID, "commander", StringComparison.OrdinalIgnoreCase)) return;
+            try
+            {
+                string segment = BrowserProfileHandoff.ProfileSegment(agentID);
+                if (string.Equals(segment, "shared", StringComparison.OrdinalIgnoreCase)) return;
+                bool SameOwner(string? other) => other != null
+                    && string.Equals(BrowserProfileHandoff.ProfileSegment(other), segment, StringComparison.OrdinalIgnoreCase);
+                if (SubAgents.ListActive(stewardID).Any(a => SameOwner(a.AgentID))) return;
+                if (Desktops != null && Desktops.Registry.ForSteward(stewardID).Any(r => SameOwner(r.AgentID))) return;
+
+                string klive = Path.GetFullPath(Path.Combine(StewardWorkspaceLocator.HostRoot(stewardID), ".klive"));
+                foreach (string dir in new[]
+                {
+                    Path.Combine(klive, "agent-runtime", segment),
+                    BrowserProfileHandoff.ProfilePath(stewardID, agentID),
+                })
+                {
+                    string full = Path.GetFullPath(dir);
+                    if (!full.StartsWith(klive + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (!Directory.Exists(full)) continue;
+                    try
+                    {
+                        Directory.Delete(full, recursive: true);
+                        ServiceLog($"Demiurge: deleted retired agent {agentID}'s {Path.GetFileName(Path.GetDirectoryName(full))} folder in Steward {stewardID}.");
+                    }
+                    catch (Exception ex) { _ = ServiceLogError(ex, $"Demiurge: could not delete retired agent {agentID}'s folder {full}; the hourly reap retries"); }
+                }
+            }
+            catch (Exception ex) { _ = ServiceLogError(ex, $"Demiurge: retired-agent storage cleanup failed for {agentID}"); }
         }
 
         internal static bool IsDesktopOwnerRetired(string? agentID, ISet<string> activeIDs) =>
@@ -3459,7 +3777,13 @@ namespace Omnipotent.Services.Demiurge
         /// </summary>
         private async Task InitialiseDiscordAsync()
         {
-            if (DiscordManager != null) return; // already initialised (idempotent for the retry timer)
+            if (DiscordManager != null)
+            {
+                // Already initialised (idempotent for the retry timer). After a restart the manager is
+                // still here but Gates and Adapters are new, so the per-start wiring must be redone.
+                WireDiscordSurface();
+                return;
+            }
             try
             {
                 // Bounded: see TryResolveServiceAsync. The retry timer below is the actual mechanism
@@ -3475,50 +3799,119 @@ namespace Omnipotent.Services.Demiurge
                     return;
                 }
                 DiscordManager = new StewardDiscordManager(this, discord, msg => ServiceLog(msg));
+                discordBot = discord;
                 await DiscordManager.InitialiseAsync();
-
-                // Wire the Discord push stimulus source so 'discord' hooks observe real messages,
-                // then re-arm so any existing discord hooks attach to the now-live source.
-                Adapters.DiscordSource = handler =>
-                {
-                    Task OnMsg(DiscordClient sender, DSharpPlus.EventArgs.MessageCreateEventArgs args)
-                    {
-                        try
-                        {
-                            _ = handler(new InboundDiscordStimulus
-                            {
-                                ChannelId = args.Channel.Id.ToString(),
-                                AuthorId = args.Author.Id.ToString(),
-                                AuthorName = args.Author.Username,
-                                Content = args.Message.Content ?? "",
-                                IsPrivate = args.Channel.IsPrivate,
-                            });
-                        }
-                        catch { }
-                        return Task.CompletedTask;
-                    }
-                    discord.Client.MessageCreated += OnMsg;
-                    return new ActionDisposable(() => { try { discord.Client.MessageCreated -= OnMsg; } catch { } });
-                };
-                try { Adapters.ArmAll(); }
-                catch (Exception ex) { _ = ServiceLogError(ex, "Demiurge: re-arm after Discord source wiring failed"); }
-
-                // A gate opening posts an approval card to the Steward's channel; the button press
-                // and a website click race to resolve the same gate (first responder wins).
-                Gates.GateOpened += gate =>
-                {
-                    var steward = Store.GetSteward(gate.StewardID);
-                    if (steward != null) _ = DiscordManager!.PostApprovalAsync(steward, gate);
-                };
-
-                reportScheduler = new StewardReportScheduler(this, DiscordManager, msg => ServiceLog(msg));
-                reportScheduler.Start();
+                WireDiscordSurface();
                 // Success — stop retrying if a retry timer was running.
                 discordInitRetryTimer?.Dispose();
                 discordInitRetryTimer = null;
                 ServiceLog("Demiurge: Discord surface initialised.");
             }
             catch (Exception ex) { _ = ServiceLogError(ex, "Demiurge: Discord init failed (non-fatal)"); }
+        }
+
+        /// <summary>
+        /// The Discord pieces that belong to one start: the 'discord' stimulus source on the current
+        /// Adapters, approval cards on the current Gates, and the report scheduler. Idempotent per
+        /// Gates instance, so the retry timer and a restart can both call it.
+        /// </summary>
+        private void WireDiscordSurface()
+        {
+            var manager = DiscordManager;
+            var discord = discordBot;
+            if (manager == null || discord == null || Gates == null || Adapters == null) return;
+            if (ReferenceEquals(discordWiredGates, Gates)) return;
+            discordWiredGates = Gates;
+
+            // Wire the Discord push stimulus source so 'discord' hooks observe real messages,
+            // then re-arm so any existing discord hooks attach to the now-live source.
+            Adapters.DiscordSource = handler =>
+            {
+                Task OnMsg(DiscordClient sender, DSharpPlus.EventArgs.MessageCreateEventArgs args)
+                {
+                    try
+                    {
+                        // Bots — KliveBot's own Commander replies and approval cards above all — are
+                        // never a stimulus: each one would cost a triage call and could wake the
+                        // Commander into posting again.
+                        if (args.Author == null || args.Author.IsBot) return Task.CompletedTask;
+                        if (sender.CurrentUser != null && args.Author.Id == sender.CurrentUser.Id) return Task.CompletedTask;
+                        string channelID = args.Channel.Id.ToString();
+                        if (!discordStimulusLimiter.TryTake(channelID, DateTime.UtcNow))
+                        {
+                            NoteDiscordStimulusDropped(channelID);
+                            return Task.CompletedTask;
+                        }
+                        _ = handler(new InboundDiscordStimulus
+                        {
+                            ChannelId = channelID,
+                            AuthorId = args.Author.Id.ToString(),
+                            AuthorName = args.Author.Username,
+                            Content = args.Message.Content ?? "",
+                            IsPrivate = args.Channel.IsPrivate,
+                        });
+                    }
+                    catch { }
+                    return Task.CompletedTask;
+                }
+                discord.Client.MessageCreated += OnMsg;
+                return new ActionDisposable(() => { try { discord.Client.MessageCreated -= OnMsg; } catch { } });
+            };
+            try { Adapters.ArmAll(); }
+            catch (Exception ex) { _ = ServiceLogError(ex, "Demiurge: re-arm after Discord source wiring failed"); }
+
+            // A gate opening posts an approval card to the Steward's channel; the button press
+            // and a website click race to resolve the same gate (first responder wins).
+            Gates.GateOpened += gate =>
+            {
+                var steward = Store.GetSteward(gate.StewardID);
+                if (steward != null) _ = manager.PostApprovalAsync(steward, gate);
+            };
+
+            try { reportScheduler?.Stop(); } catch { }
+            reportScheduler = new StewardReportScheduler(this, manager, msg => ServiceLog(msg));
+            reportScheduler.Start();
+        }
+
+        /// <summary>Discord messages one channel may feed to paid stimulus triage per minute.</summary>
+        internal const int DiscordStimuliPerChannelPerMinute = 12;
+        private readonly SlidingWindowLimiter discordStimulusLimiter =
+            new(DiscordStimuliPerChannelPerMinute, TimeSpan.FromMinutes(1));
+        private readonly ConcurrentDictionary<string, DateTime> discordStimulusDropLogs = new(StringComparer.Ordinal);
+
+        private void NoteDiscordStimulusDropped(string channelID)
+        {
+            DateTime now = DateTime.UtcNow;
+            if (discordStimulusDropLogs.TryGetValue(channelID, out var last) && now - last < TimeSpan.FromMinutes(10)) return;
+            discordStimulusDropLogs[channelID] = now;
+            ServiceLog($"Demiurge: Discord channel {channelID} sent more than {DiscordStimuliPerChannelPerMinute} messages in a minute; "
+                + "the rest are not passed to stimulus triage until it slows down.");
+        }
+
+        /// <summary>At most N events per key inside a sliding window. Thread-safe.</summary>
+        internal sealed class SlidingWindowLimiter
+        {
+            private readonly int limit;
+            private readonly TimeSpan window;
+            private readonly ConcurrentDictionary<string, Queue<DateTime>> hits = new(StringComparer.Ordinal);
+
+            public SlidingWindowLimiter(int limit, TimeSpan window)
+            {
+                this.limit = Math.Max(1, limit);
+                this.window = window;
+            }
+
+            public bool TryTake(string key, DateTime nowUtc)
+            {
+                var queue = hits.GetOrAdd(key ?? "", _ => new Queue<DateTime>());
+                lock (queue)
+                {
+                    while (queue.Count > 0 && nowUtc - queue.Peek() >= window) queue.Dequeue();
+                    if (queue.Count >= limit) return false;
+                    queue.Enqueue(nowUtc);
+                    return true;
+                }
+            }
         }
 
         /// <summary>Retries Discord init periodically until KliveBotDiscord is available (it may start after us).</summary>
@@ -3728,6 +4121,51 @@ namespace Omnipotent.Services.Demiurge
         private static Task<bool> AuthorizeWsAsync(Profiles.KMProfileManager.KMProfile? user, PermissionDef needed)
             => Task.FromResult(user != null && AccessEvaluator.Can(user, needed));
 
+        /// <summary>How often an open Demiurge WebSocket re-checks the credential that opened it.</summary>
+        internal static readonly TimeSpan WebSocketAccessRecheckInterval = TimeSpan.FromSeconds(30);
+
+        /// <summary>
+        /// Keeps an open WebSocket honest after the upgrade. Access is checked once when the socket
+        /// opens; without this, signing out everywhere, a suspension, a removed permission or a lapsed
+        /// temporary grant left a live desktop view, remote control or event feed running for as long
+        /// as the socket stayed up. The same credential is re-resolved (without touching the session)
+        /// on a timer, and the socket is aborted the moment it no longer grants the permission.
+        /// </summary>
+        private IDisposable WatchWebSocketAccess(HttpListenerContext context, NameValueCollection query,
+            WebSocket socket, PermissionDef needed, string what)
+        {
+            string? credential = context.Request.Headers["Authorization"];
+            if (string.IsNullOrWhiteSpace(credential)) credential = query["authorization"];
+            var stop = new CancellationTokenSource();
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    while (!stop.IsCancellationRequested && socket.State == WebSocketState.Open)
+                    {
+                        await Task.Delay(WebSocketAccessRecheckInterval, stop.Token);
+                        if (WebSocketAccessStillGranted(credential, needed) != false) continue;
+                        ServiceLog($"Demiurge: closed a {what} socket — the credential that opened it no longer grants {needed.Key}.");
+                        try { socket.Abort(); } catch { }
+                        return;
+                    }
+                }
+                catch (OperationCanceledException) { }
+                catch (Exception ex) { _ = ServiceLogError(ex, $"Demiurge: {what} access re-check failed"); }
+            });
+            return new ActionDisposable(() => { try { stop.Cancel(); } catch { } });
+        }
+
+        /// <summary>False when the credential no longer grants the permission; null when that cannot be
+        /// told right now (profiles still loading), which keeps the socket and asks again next time.</summary>
+        private bool? WebSocketAccessStillGranted(string? credential, PermissionDef needed)
+        {
+            var profiles = GetActiveServices().OfType<Profiles.KMProfileManager>().FirstOrDefault();
+            if (profiles == null || !profiles.IsLoaded) return null;
+            var auth = profiles.Authenticate(credential, touch: false);
+            return auth.Profile != null && AccessEvaluator.Can(auth.Profile, needed);
+        }
+
         // Resolved once, then reused by all 65 HTTP route registrations. See RegisterHttpRouteAsync.
         private Omnipotent.Services.KliveAPI.KliveAPI? routeApi;
 
@@ -3903,6 +4341,7 @@ namespace Omnipotent.Services.Demiurge
                         }
                         string? stewardID = query["stewardID"] ?? query["projectID"];
                         long since = long.TryParse(query["since"], out var s) ? s : 0;
+                        using var access = WatchWebSocketAccess(context, query, socket, DemiurgePerms.EventsStream, "event stream");
                         await EventBroadcaster.HandleAsync(socket, stewardID, since,
                             (pid, sinceExclusive) => EventLog.ReadSince(pid, sinceExclusive));
                     },
@@ -3922,6 +4361,7 @@ namespace Omnipotent.Services.Demiurge
                             try { await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, "desktop subsystem unavailable", CancellationToken.None); } catch { }
                             return;
                         }
+                        using var access = WatchWebSocketAccess(context, query, socket, DemiurgePerms.ScreensView, "desktop live view");
                         await StreamContainerScreenAsync(socket, query);
                     },
                     DemiurgePerms.ScreensView);
@@ -3944,6 +4384,7 @@ namespace Omnipotent.Services.Demiurge
                             try { await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, "desktop subsystem unavailable", CancellationToken.None); } catch { }
                             return;
                         }
+                        using var access = WatchWebSocketAccess(context, query, socket, DemiurgePerms.ScreensControl, "desktop remote control");
                         await HandleContainerRemoteInputAsync(socket, query);
                     },
                     DemiurgePerms.ScreensControl);
