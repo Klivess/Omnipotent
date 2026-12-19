@@ -61,6 +61,9 @@ namespace Omnipotent.Services.OmniTrader.Ledger
         public required decimal Amount { get; init; }
         /// <summary>Signed quantity change for inventory/exposure entries.</summary>
         public decimal Quantity { get; init; }
+        /// <summary>For reconciliation adoptions and alignments: the position quantity the entry left
+        /// the book at (the venue's quantity), so a replay lands on the same figure.</summary>
+        public decimal? ResultingQuantity { get; init; }
         public decimal? Price { get; init; }
 
         public CostKind CostKind { get; init; } = CostKind.None;
@@ -196,6 +199,12 @@ namespace Omnipotent.Services.OmniTrader.Ledger
         public int DustIgnored { get; set; }
         /// <summary>Re-detections of a condition that already has an open break.</summary>
         public int SuppressedDuplicates { get; set; }
+        /// <summary>Re-detected conditions whose open break is material: still unresolved, so still
+        /// counted, although no new row is written for them.</summary>
+        public int CarriedMaterialBreaks { get; set; }
+        /// <summary>Positions brought into line with the venue because the difference came from
+        /// outside the firm layer: an adopted holding moving, or a live engine session trading.</summary>
+        public int Aligned { get; set; }
         /// <summary>Open breaks closed because the condition they described has gone away.</summary>
         public int AutoResolved { get; set; }
 
@@ -205,6 +214,6 @@ namespace Omnipotent.Services.OmniTrader.Ledger
         /// </summary>
         public HashSet<BreakKind> CheckedKinds { get; init; } = new();
 
-        public int MaterialBreaks => Breaks.Count(b => b.Material);
+        public int MaterialBreaks => Breaks.Count(b => b.Material) + CarriedMaterialBreaks;
     }
 }

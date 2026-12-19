@@ -31,6 +31,14 @@ namespace Omnipotent.Services.OmniTrader.Ledger
         public DateTime? LastRunUtc { get; private set; }
         public ReconciliationRun? LastRun { get; private set; }
 
+        /// <summary>The strategy engine's live sessions, which trade the same accounts from their own
+        /// order book. Null when no engine runs alongside the firm layer.</summary>
+        public IEngineActivity? Engine { get; set; }
+
+        /// <summary>How far back an engine session's orders on an instrument explain a change in the
+        /// venue's holding of it (a close leg can rest for days before it fills).</summary>
+        public static readonly TimeSpan EngineAttributionWindow = TimeSpan.FromDays(30);
+
         public ReconciliationService(
             VenueRegistry venues, InstrumentMaster instruments, FirmLedger ledger,
             FirmOrderRepository orderRepo, ReconciliationRepository repo, AccountRepository accountRepo,
@@ -102,6 +110,10 @@ namespace Omnipotent.Services.OmniTrader.Ledger
             int duplicates = run.Breaks.RemoveAll(b =>
                 openHere.Any(o => BreakIdentity(o).Equals(BreakIdentity(b), StringComparison.OrdinalIgnoreCase)));
             run.SuppressedDuplicates = duplicates;
+            // A re-detected condition writes no new row, but its open break is still there and still
+            // material; dropping it from the count read as "all clear" and resolved the alert.
+            run.CarriedMaterialBreaks = openHere.Count(o => o.Material && detected.Contains(BreakIdentity(o)));
+            int freshMaterial = run.Breaks.Count(b => b.Material);
 
             foreach (var stale in openHere.Where(b => ShouldRetire(b, run.CheckedKinds, detected)))
             {
@@ -123,8 +135,11 @@ namespace Omnipotent.Services.OmniTrader.Ledger
                     dedupeKey: $"recon-break:{adapter.Venue}:{adapter.Environment}",
                     recoveryHint: "Review the breaks on the Portfolio page and resolve or explain each one.",
                     ct: ct);
-                emergency.EnterSafeMode($"{run.MaterialBreaks} unresolved reconciliation break(s) at {adapter.Venue}",
-                    "reconciliation", automatic: true);
+                // Safe mode trips on a newly found break. One already open tripped it when it was
+                // found; if the operator has since cleared safe mode, that was their decision.
+                if (freshMaterial > 0)
+                    emergency.EnterSafeMode($"{run.MaterialBreaks} unresolved reconciliation break(s) at {adapter.Venue}",
+                        "reconciliation", automatic: true);
             }
             else
             {
@@ -186,6 +201,11 @@ namespace Omnipotent.Services.OmniTrader.Ledger
                 if (known != null) continue;
                 if (!string.IsNullOrWhiteSpace(snapshot.ClientReference)
                     && await orderRepo.GetByClientReferenceAsync(snapshot.ClientReference!, ct) != null) continue;
+                // A close leg the venue spawned from an entry the firm placed.
+                if (!string.IsNullOrWhiteSpace(snapshot.ParentVenueOrderId)
+                    && await orderRepo.GetByVenueOrderIdAsync(snapshot.ParentVenueOrderId!, ct) != null) continue;
+                // Live engine sessions keep their orders in their own table, not firm_orders.
+                if (Engine != null && await Engine.OwnsOrderAsync(snapshot, ct)) continue;
 
                 run.Breaks.Add(new ReconciliationBreak
                 {
@@ -231,6 +251,19 @@ namespace Omnipotent.Services.OmniTrader.Ledger
                 decimal difference = position.Quantity - venueQty;
                 if (Math.Abs(difference) <= Tolerance(position.Quantity)) continue;
 
+                var classification = await ClassifyPositionBreakAsync(adapter, position.InstrumentId, ct);
+                if (classification != BreakClassification.Timing
+                    && await ExternalExplanationAsync(adapter, position, ct) is { } explanation)
+                {
+                    decimal before = position.Quantity;
+                    await ledger.AdoptExternalHoldingAsync(position.AccountId, adapter.Venue, adapter.Environment,
+                        position.InstrumentId, position.Exposure, venueQty, position.MarkPrice, ct,
+                        note: $"Aligned {position.InstrumentId} to the {adapter.Venue} quantity ({before} → {venueQty}): {explanation}.");
+                    run.Aligned++;
+                    log?.Invoke($"aligned {position.InstrumentId} {before} → {venueQty} at {adapter.Venue}: {explanation}");
+                    continue;
+                }
+
                 run.Breaks.Add(new ReconciliationBreak
                 {
                     Id = Guid.NewGuid().ToString("N"),
@@ -238,7 +271,7 @@ namespace Omnipotent.Services.OmniTrader.Ledger
                     Venue = adapter.Venue,
                     Environment = adapter.Environment,
                     Kind = BreakKind.Position,
-                    Classification = await ClassifyPositionBreakAsync(adapter, position.InstrumentId, ct),
+                    Classification = classification,
                     Subject = position.InstrumentId,
                     InternalValue = position.Quantity,
                     VenueValue = venueQty,
@@ -330,6 +363,30 @@ namespace Omnipotent.Services.OmniTrader.Ledger
             bool recentlyTraded = recent.Any(o => string.Equals(o.InstrumentId, instrumentId, StringComparison.OrdinalIgnoreCase)
                                                && o.Venue == adapter.Venue);
             return recentlyTraded ? BreakClassification.Timing : BreakClassification.Unexplained;
+        }
+
+        /// <summary>
+        /// Why a position difference is not the firm's to explain, or null when it is. A holding the
+        /// firm only ever adopted follows the venue, as adoption itself does; and a live engine session
+        /// trades the same account from its own book, so its fills (and the venue's close legs of its
+        /// entries) move the venue quantity without any firm order. Either way the book is aligned with
+        /// a recorded entry rather than accused every sweep with no way to clear it.
+        /// </summary>
+        private async Task<string?> ExternalExplanationAsync(IVenueAdapter adapter, FirmPosition position, CancellationToken ct)
+        {
+            // A firm order still working or of unproven outcome may be the cause, and its fill is
+            // booked by order reconciliation; aligning now would count it twice.
+            bool firmOrderPending = (await orderRepo.ListOpenAsync(ct)).Concat(await orderRepo.ListUnknownAsync(ct))
+                .Any(o => o.Venue == adapter.Venue && o.Environment == adapter.Environment
+                       && string.Equals(o.InstrumentId, position.InstrumentId, StringComparison.OrdinalIgnoreCase));
+            if (firmOrderPending) return null;
+
+            if (!ledger.HasPlatformFills(position.AccountId, position.InstrumentId))
+                return "an adopted holding the platform never traded, changed at the venue";
+            if (Engine != null && await Engine.TradedSinceAsync(adapter.Venue, position.InstrumentId,
+                    DateTime.UtcNow - EngineAttributionWindow, ct))
+                return "a live engine session trades this instrument on the same account";
+            return null;
         }
 
         /// <summary>What makes two breaks "the same condition" for deduplication.</summary>

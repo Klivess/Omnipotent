@@ -166,6 +166,9 @@ namespace Omnipotent.Services.OmniTrader.Venues
         public string FeeCurrency { get; init; } = "";
         public required OrderStatus Status { get; init; }
         public string? ClientReference { get; init; }
+        /// <summary>The order that created this one, when the venue says so: a conditional close leg
+        /// (Kraken's <c>refid</c>) is a separate working order spawned by its entry.</summary>
+        public string? ParentVenueOrderId { get; init; }
         public DateTime? CreatedUtc { get; init; }
         public string? Reason { get; init; }
     }
