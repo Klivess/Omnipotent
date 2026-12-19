@@ -18,6 +18,17 @@ namespace Omnipotent.Services.OmniTrader.Risk
         public string Key => $"{Kind}:{Scope}".ToLowerInvariant();
     }
 
+    /// <summary>Everything an operator set here, in a form that can be stored and put back after a restart.</summary>
+    public sealed class EmergencyControlsState
+    {
+        public List<KillSwitch> Switches { get; set; } = new();
+        public bool SafeModeActive { get; set; }
+        public string? SafeModeReason { get; set; }
+        public DateTime? SafeModeSinceUtc { get; set; }
+        public string? SafeModeTriggeredBy { get; set; }
+        public string? SafeModeTrigger { get; set; }
+    }
+
     /// <summary>
     /// Firm-wide emergency authority: disable new automated proposals, and trip safe mode when the
     /// platform's own thresholds are breached.
@@ -35,20 +46,82 @@ namespace Omnipotent.Services.OmniTrader.Risk
         public string? SafeModeReason { get; private set; }
         public DateTime? SafeModeSinceUtc { get; private set; }
         public string? SafeModeTriggeredBy { get; private set; }
+        /// <summary>Which automatic check tripped safe mode ("daily_loss", "drawdown", …); null when set by hand.</summary>
+        public string? SafeModeTrigger { get; private set; }
+
+        /// <summary>
+        /// Where switch and safe-mode changes are stored. Without it they live only in memory and a
+        /// restart silently clears what the operator set; the owner restores them with
+        /// <see cref="RestoreState"/> before anything trades.
+        /// </summary>
+        public Func<EmergencyControlsState, Task>? Persist { get; set; }
+        private readonly SemaphoreSlim persistGate = new(1, 1);
 
         public EmergencyControls(Action<string, string>? onChange = null) => this.onChange = onChange;
 
+        public EmergencyControlsState ExportState() => new()
+        {
+            Switches = switches.Values.ToList(),
+            SafeModeActive = SafeModeActive,
+            SafeModeReason = SafeModeReason,
+            SafeModeSinceUtc = SafeModeSinceUtc,
+            SafeModeTriggeredBy = SafeModeTriggeredBy,
+            SafeModeTrigger = SafeModeTrigger
+        };
+
+        /// <summary>Put back stored switches and safe mode. Adds to what is set now and never clears anything.</summary>
+        public void RestoreState(EmergencyControlsState state)
+        {
+            foreach (var s in state.Switches) switches.TryAdd(s.Key, s);
+            if (state.SafeModeActive && !SafeModeActive)
+            {
+                SafeModeActive = true;
+                SafeModeReason = state.SafeModeReason;
+                SafeModeSinceUtc = state.SafeModeSinceUtc ?? DateTime.UtcNow;
+                SafeModeTriggeredBy = state.SafeModeTriggeredBy;
+                SafeModeTrigger = state.SafeModeTrigger;
+            }
+            if (state.Switches.Count > 0 || state.SafeModeActive)
+                onChange?.Invoke("emergency_state_restored",
+                    $"{state.Switches.Count} kill switch(es){(state.SafeModeActive ? $", safe mode: {state.SafeModeReason}" : "")}");
+        }
+
+        /// <summary>Writes the current state; writes run one at a time and each takes the state as it is
+        /// when it runs, so the last write always holds the latest change.</summary>
+        private void QueuePersist()
+        {
+            var persist = Persist;
+            if (persist == null) return;
+            _ = Task.Run(async () =>
+            {
+                await persistGate.WaitAsync();
+                try { await persist(ExportState()); }
+                catch (Exception ex) { onChange?.Invoke("emergency_state_persist_failed", ex.Message); }
+                finally { persistGate.Release(); }
+            });
+        }
+
         public IReadOnlyList<KillSwitch> Active => switches.Values.OrderByDescending(s => s.TriggeredUtc).ToList();
 
-        /// <summary>Trip safe mode. Automated proposals stop firm-wide until it is explicitly cleared.</summary>
-        public void EnterSafeMode(string reason, string triggeredBy, bool automatic = false)
+        /// <summary>Trip safe mode. Automated proposals stop firm-wide until it is explicitly cleared.
+        /// <paramref name="trigger"/> names a repeating automatic check: while safe mode is already on for
+        /// that check, a new figure updates the reason only, so the trip keeps its first time and is
+        /// recorded once rather than at every pass.</summary>
+        public void EnterSafeMode(string reason, string triggeredBy, bool automatic = false, string? trigger = null)
         {
             if (SafeModeActive && SafeModeReason == reason) return;
+            if (SafeModeActive && trigger != null && SafeModeTrigger == trigger)
+            {
+                SafeModeReason = reason;
+                return;
+            }
             SafeModeActive = true;
             SafeModeReason = reason;
             SafeModeSinceUtc = DateTime.UtcNow;
             SafeModeTriggeredBy = triggeredBy;
+            SafeModeTrigger = trigger;
             onChange?.Invoke("safe_mode_entered", $"{reason} (by {triggeredBy}{(automatic ? ", automatic" : "")})");
+            QueuePersist();
         }
 
         public void ExitSafeMode(string clearedBy)
@@ -59,13 +132,16 @@ namespace Omnipotent.Services.OmniTrader.Risk
             SafeModeReason = null;
             SafeModeSinceUtc = null;
             SafeModeTriggeredBy = null;
+            SafeModeTrigger = null;
             onChange?.Invoke("safe_mode_cleared", $"cleared by {clearedBy} (was: {was})");
+            QueuePersist();
         }
 
         public void Engage(KillSwitch killSwitch)
         {
             switches[killSwitch.Key] = killSwitch;
             onChange?.Invoke("killswitch_engaged", $"{killSwitch.Key}: {killSwitch.Reason} (by {killSwitch.TriggeredBy})");
+            QueuePersist();
         }
 
         public bool Release(KillScopeKind kind, string scope, string releasedBy)
@@ -73,14 +149,24 @@ namespace Omnipotent.Services.OmniTrader.Risk
             string key = $"{kind}:{scope}".ToLowerInvariant();
             if (!switches.TryRemove(key, out _)) return false;
             onChange?.Invoke("killswitch_released", $"{key} released by {releasedBy}");
+            QueuePersist();
             return true;
         }
 
         /// <summary>Whether automated exposure is currently permitted for a given scope. Returns the
         /// blocking reason so the UI and the risk decision can both explain the block.</summary>
         public bool IsBlocked(VenueId venue, string? accountId, string? strategyId, out string? reason)
+            => IsBlocked(venue, accountId, strategyId, reducesExposure: false, out reason);
+
+        /// <summary>
+        /// As above, for an order the risk engine found only reduces a held position
+        /// (<see cref="RiskDecision.ReducesExposure"/>). Switches and safe mode stop new exposure; they
+        /// must not stop the book being cut, which is what an operator reaches for when they are on.
+        /// </summary>
+        public bool IsBlocked(VenueId venue, string? accountId, string? strategyId, bool reducesExposure, out string? reason)
         {
             reason = null;
+            if (reducesExposure) return false;
             if (SafeModeActive) { reason = SafeModeReason ?? "safe mode active"; return true; }
 
             if (switches.TryGetValue($"{KillScopeKind.Firm}:".ToLowerInvariant(), out var firm))
@@ -100,26 +186,26 @@ namespace Omnipotent.Services.OmniTrader.Risk
             return false;
         }
 
-        /// <summary>Evaluate the automatic safe-mode triggers. Called after every fill, reconciliation
-        /// pass and health sweep; trips at most once per distinct reason.</summary>
+        /// <summary>Evaluate the automatic safe-mode triggers (the scheduled reconciliation pass calls
+        /// it); trips once per check while that check stays breached.</summary>
         public void EvaluateAutomaticTriggers(RiskPortfolioState portfolio, RiskOperationalState ops, RiskLimits limits)
         {
             if (portfolio.DailyRealizedPnL <= -Math.Abs(limits.MaxFirmDailyLoss))
                 EnterSafeMode($"Daily loss {portfolio.DailyRealizedPnL:F2} breached the {limits.MaxFirmDailyLoss:F2} firm limit",
-                    "risk-engine", automatic: true);
+                    "risk-engine", automatic: true, trigger: "daily_loss");
 
             else if (portfolio.DrawdownPercent > limits.MaxDrawdownPercent)
                 EnterSafeMode($"Drawdown {portfolio.DrawdownPercent:F2}% breached the {limits.MaxDrawdownPercent:F2}% limit",
-                    "risk-engine", automatic: true);
+                    "risk-engine", automatic: true, trigger: "drawdown");
 
             else if (ops.UnknownOrders > limits.MaxUnresolvedUnknownOrders)
-                EnterSafeMode($"{ops.UnknownOrders} order(s) with an unproven outcome", "risk-engine", automatic: true);
+                EnterSafeMode($"{ops.UnknownOrders} order(s) with an unproven outcome", "risk-engine", automatic: true, trigger: "unknown_orders");
 
             else if (ops.UnreconciledBreaks > limits.MaxUnreconciledBreaks)
-                EnterSafeMode($"{ops.UnreconciledBreaks} unresolved reconciliation break(s)", "risk-engine", automatic: true);
+                EnterSafeMode($"{ops.UnreconciledBreaks} unresolved reconciliation break(s)", "risk-engine", automatic: true, trigger: "reconciliation_breaks");
 
             else if (ops.RecentRejections >= limits.RepeatedRejectionThreshold)
-                EnterSafeMode($"{ops.RecentRejections} repeated broker rejections", "risk-engine", automatic: true);
+                EnterSafeMode($"{ops.RecentRejections} repeated broker rejections", "risk-engine", automatic: true, trigger: "repeated_rejections");
         }
     }
 }

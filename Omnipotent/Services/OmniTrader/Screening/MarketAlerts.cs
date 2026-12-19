@@ -66,6 +66,12 @@ namespace Omnipotent.Services.OmniTrader.Screening
         private readonly Func<string, Task> notify;
         private readonly Action<string, Exception?> err;
         private readonly SemaphoreSlim gate = new(1, 1);
+        /// <summary>
+        /// Held for every read-modify-write of a stored alert. A tick spends seconds on bar fetches per
+        /// alert, so it commits its result onto the stored record under this lock rather than writing
+        /// back the copy it loaded, which would undo an edit or re-create a deleted alert.
+        /// </summary>
+        private readonly SemaphoreSlim writeGate = new(1, 1);
 
         public MarketAlertService(OmniTraderDb db, MarketDataRouter marketData, Func<string, Task> notify, Action<string, Exception?> err)
         {
@@ -103,18 +109,66 @@ namespace Omnipotent.Services.OmniTrader.Screening
             if (errors.Count > 0) throw new ArgumentException(string.Join("; ", errors));
             a.Symbol = a.Symbol.Trim().ToUpperInvariant();
             a.Name = string.IsNullOrWhiteSpace(a.Name) ? $"{a.Symbol} {a.Condition}" : a.Name.Trim();
-            var existing = await alerts.GetAsync(a.Id, ct);
-            if (existing != null && (existing.Condition != a.Condition || existing.Symbol != a.Symbol || existing.Interval != a.Interval))
+            await writeGate.WaitAsync(ct);
+            try
             {
-                // A different question starts with no memory of the old one's state.
-                a.LastBarUtc = null; a.LastValue = null; a.LastError = null;
+                var existing = await alerts.GetAsync(a.Id, ct);
+                if (existing != null && !SameQuestion(existing, a))
+                {
+                    // A different question starts with no memory of the old one's state.
+                    a.LastBarUtc = null; a.LastValue = null; a.LastError = null;
+                }
+                else if (existing != null)
+                {
+                    // The same question keeps the stored run state, not whatever copy of it the editor held.
+                    CopyRunState(existing, a);
+                }
+                a.UpdatedUtc = DateTime.UtcNow;
+                await alerts.UpsertAsync(a, ct);
+                return a;
             }
-            a.UpdatedUtc = DateTime.UtcNow;
-            await alerts.UpsertAsync(a, ct);
-            return a;
+            finally { writeGate.Release(); }
         }
 
-        public Task<bool> DeleteAsync(string id, CancellationToken ct = default) => alerts.DeleteAsync(id, ct);
+        public async Task<bool> DeleteAsync(string id, CancellationToken ct = default)
+        {
+            await writeGate.WaitAsync(ct);
+            try { return await alerts.DeleteAsync(id, ct); }
+            finally { writeGate.Release(); }
+        }
+
+        private static bool SameQuestion(MarketAlert x, MarketAlert y)
+            => x.Condition == y.Condition && x.Symbol == y.Symbol && x.Interval == y.Interval;
+
+        private static void CopyRunState(MarketAlert from, MarketAlert to)
+        {
+            to.LastCheckedUtc = from.LastCheckedUtc;
+            to.LastBarUtc = from.LastBarUtc;
+            to.LastValue = from.LastValue;
+            to.LastTriggeredUtc = from.LastTriggeredUtc;
+            to.TriggerCount = from.TriggerCount;
+            to.LastError = from.LastError;
+        }
+
+        /// <summary>
+        /// Writes what a check learned onto the alert as it is stored now. Returns false, writing
+        /// nothing, when the alert was deleted, disabled or given a different question while the check
+        /// ran: that check's result no longer belongs to it.
+        /// </summary>
+        private async Task<bool> CommitCheckAsync(MarketAlert checkedCopy, bool disable, CancellationToken ct)
+        {
+            await writeGate.WaitAsync(ct);
+            try
+            {
+                var current = await alerts.GetAsync(checkedCopy.Id, ct);
+                if (current == null || !current.Enabled || !SameQuestion(current, checkedCopy)) return false;
+                CopyRunState(checkedCopy, current);
+                if (disable) current.Enabled = false;
+                await alerts.UpsertAsync(current, ct);
+                return true;
+            }
+            finally { writeGate.Release(); }
+        }
 
         /// <summary>Evaluate a condition on the latest closed bars without recording anything.</summary>
         public async Task<(bool? Value, DateTime? BarUtc, double? Close, int TrueBars, int Bars, string? Error)> TestAsync(MarketAlert a, CancellationToken ct = default)
@@ -168,7 +222,7 @@ namespace Omnipotent.Services.OmniTrader.Screening
                     {
                         a.LastError = ex.Message;
                         a.LastCheckedUtc = now;
-                        await alerts.UpsertAsync(a, ct);
+                        await CommitCheckAsync(a, disable: false, ct);
                     }
                 }
             }
@@ -180,15 +234,14 @@ namespace Omnipotent.Services.OmniTrader.Screening
             a.LastCheckedUtc = now;
             if (a.ExpiresUtc is { } exp && now >= exp)
             {
-                a.Enabled = false;
-                await alerts.UpsertAsync(a, ct);
+                await CommitCheckAsync(a, disable: true, ct);
                 return;
             }
             var compiled = FormulaCompiler.Compile(a.Condition);
             var bars = await marketData.GetHistoricalCandlesAsync(a.Symbol, a.Interval, Math.Clamp(compiled.Lookback + 60, 100, 5000), ct);
-            if (bars.Count == 0) { a.LastError = "no bars"; await alerts.UpsertAsync(a, ct); return; }
+            if (bars.Count == 0) { a.LastError = "no bars"; await CommitCheckAsync(a, disable: false, ct); return; }
             var lastBar = bars[^1];
-            if (a.LastBarUtc == lastBar.Timestamp) { await alerts.UpsertAsync(a, ct); return; }
+            if (a.LastBarUtc == lastBar.Timestamp) { await CommitCheckAsync(a, disable: false, ct); return; }
 
             var values = await EvaluateAsync(compiled, bars, a.Interval, ct);
             double v = values[^1];
@@ -208,7 +261,11 @@ namespace Omnipotent.Services.OmniTrader.Screening
             {
                 a.LastTriggeredUtc = now;
                 a.TriggerCount++;
-                if (a.Mode == AlertMode.Once) a.Enabled = false;
+            }
+            // Committed before anything is sent: an alert edited or deleted during the check stays quiet.
+            if (!await CommitCheckAsync(a, disable: fire && a.Mode == AlertMode.Once, ct)) return;
+            if (fire)
+            {
                 var e = new AlertEvent
                 {
                     AlertId = a.Id, AlertName = a.Name, Symbol = a.Symbol, Condition = a.Condition,
@@ -225,7 +282,6 @@ namespace Omnipotent.Services.OmniTrader.Screening
                     catch (Exception ex) { err($"alert {a.Id} notify", ex); }
                 }
             }
-            await alerts.UpsertAsync(a, ct);
         }
 
         private async Task<double[]> EvaluateAsync(CompiledFormula compiled, IReadOnlyList<OHLCCandle> bars, TimeInterval interval, CancellationToken ct)

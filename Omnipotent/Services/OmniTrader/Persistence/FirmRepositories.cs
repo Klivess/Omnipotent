@@ -224,6 +224,13 @@ namespace Omnipotent.Services.OmniTrader.Persistence
         public decimal SimulatedValue { get; init; }
     }
 
+    public sealed class FirmPeakEquity
+    {
+        public string Currency { get; set; } = "";
+        public decimal Value { get; set; }
+        public DateTime AtUtc { get; set; }
+    }
+
     public sealed class FirmValueRepository
     {
         private const string CacheKey = "omnitrader:firm-value";
@@ -270,6 +277,15 @@ namespace Omnipotent.Services.OmniTrader.Persistence
 
             CacheDeps.Bump(CacheKey);
         }, ct);
+
+        private const string PeakKey = "portfolio.peak-equity";
+
+        /// <summary>The highest complete real-money valuation, kept so drawdown survives a restart.</summary>
+        public Task<FirmPeakEquity?> GetPeakAsync(CancellationToken ct = default)
+            => new FirmSettingsRepository(db).GetAsync<FirmPeakEquity>(PeakKey, ct);
+
+        public Task SetPeakAsync(FirmPeakEquity peak, CancellationToken ct = default)
+            => new FirmSettingsRepository(db).SetAsync(PeakKey, peak, ct);
 
         public async Task<List<FirmValuePoint>> SeriesAsync(DateTime? fromUtc = null, CancellationToken ct = default)
         {

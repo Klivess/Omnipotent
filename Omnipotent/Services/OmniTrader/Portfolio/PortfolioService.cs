@@ -75,6 +75,10 @@ namespace Omnipotent.Services.OmniTrader.Portfolio
         public Dictionary<string, decimal> ExposureByStrategy { get; init; } = new(StringComparer.OrdinalIgnoreCase);
         public List<Valuation> Valuations { get; init; } = new();
         public List<string> Warnings { get; init; } = new();
+
+        /// <summary>Account snapshots fetched while valuing, so the risk state built from this view
+        /// does not ask the same venue again.</summary>
+        internal Dictionary<IVenueAdapter, VenueAccountSnapshot> AccountSnapshots { get; } = new();
     }
 
     public sealed class PortfolioLine
@@ -112,10 +116,21 @@ namespace Omnipotent.Services.OmniTrader.Portfolio
         private readonly LedgerRepository ledgerRepo;
         private readonly AccountRepository accountRepo;
         private readonly FirmValueRepository valueRepo;
+        /// <summary>Good rates only, keyed "native->reporting".</summary>
         private readonly ConcurrentDictionary<string, (decimal Rate, DateTime AsOf, string Source)> fxCache = new(StringComparer.OrdinalIgnoreCase);
+        /// <summary>When a cross last failed, so an outage is not retried on every line of a valuation.</summary>
+        private readonly ConcurrentDictionary<string, DateTime> fxFailedUtc = new(StringComparer.OrdinalIgnoreCase);
+        private static readonly TimeSpan FxFresh = TimeSpan.FromMinutes(30);
+        private static readonly TimeSpan FxRetryAfterFailure = TimeSpan.FromMinutes(2);
+        /// <summary>How old a last good rate may be and still value the firm when the cross cannot be read.</summary>
+        private static readonly TimeSpan FxLastGoodLimit = TimeSpan.FromHours(24);
 
         public string ReportingCurrency { get; set; } = "GBP";
         public decimal PeakEquity { get; private set; }
+        // The peak is stored so a restart in drawdown does not measure drawdown from the depressed value.
+        private readonly SemaphoreSlim peakGate = new(1, 1);
+        private bool peakLoaded;
+        private decimal storedPeak;
 
         public PortfolioService(FirmLedger ledger, InstrumentMaster instruments, VenueRegistry venues,
             MarketDataRouter marketData, LedgerRepository ledgerRepo, AccountRepository accountRepo,
@@ -134,21 +149,26 @@ namespace Omnipotent.Services.OmniTrader.Portfolio
         {
             var view = new FirmPortfolioView { ReportingCurrency = ReportingCurrency, AsOfUtc = DateTime.UtcNow };
 
-            // Refresh marks for everything we hold before measuring anything.
+            // Refresh marks for everything we hold before measuring anything. One venue's marks are
+            // read in turn (its adapter paces and logs in on its own); different venues side by side.
             var marks = new Dictionary<string, decimal>(StringComparer.OrdinalIgnoreCase);
-            foreach (var position in ledger.Positions)
+            var toMark = ledger.Positions.GroupBy(p => p.InstrumentId, StringComparer.OrdinalIgnoreCase).Select(g => g.First());
+            var markedByVenue = await Task.WhenAll(toMark.GroupBy(p => p.Venue).Select(async group =>
             {
-                if (marks.ContainsKey(position.InstrumentId)) continue;
-                decimal mark = await GetMarkAsync(position.InstrumentId, position.Venue, ct);
-                if (mark > 0m) marks[position.InstrumentId] = mark;
-            }
+                var found = new List<(string InstrumentId, decimal Mark)>();
+                foreach (var position in group)
+                    found.Add((position.InstrumentId, await GetMarkAsync(position.InstrumentId, position.Venue, ct)));
+                return found;
+            }));
+            foreach (var (instrumentId, mark) in markedByVenue.SelectMany(m => m))
+                if (mark > 0m) marks[instrumentId] = mark;
             ledger.ApplyMarks(marks);
 
             foreach (var position in ledger.Positions)
             {
                 var instrument = instruments.Get(position.InstrumentId);
                 string native = instrument?.QuoteCurrency ?? "USD";
-                decimal rate = await GetRateAsync(native, ct);
+                decimal rate = await RateForAsync(view, native, IsRealMoney(position.Environment), ct);
 
                 decimal notionalNative = position.Notional;
                 decimal notionalReporting = notionalNative * rate;
@@ -196,7 +216,7 @@ namespace Omnipotent.Services.OmniTrader.Portfolio
             {
                 string currency = key.Contains('|') ? key[(key.IndexOf('|') + 1)..] : "USD";
                 string account = key.Contains('|') ? key[..key.IndexOf('|')] : key;
-                decimal rate = await GetRateAsync(currency, ct);
+                var (rate, source) = await RateAndSourceForAsync(view, currency, IsRealMoneyAccount(account) && amount != 0m, ct);
                 (IsRealMoneyAccount(account) ? view.Real : view.Simulated).Cash += amount * rate;
                 if (amount != 0m)
                     view.Valuations.Add(new Valuation
@@ -206,26 +226,31 @@ namespace Omnipotent.Services.OmniTrader.Portfolio
                         Rate = rate,
                         ReportingCurrency = ReportingCurrency,
                         ReportingAmount = amount * rate,
-                        Source = fxCache.TryGetValue(currency, out var c) ? c.Source : "identity",
+                        Source = source,
                         AsOfUtc = DateTime.UtcNow
                     });
             }
 
             // Broker-reported derivative equity — the CFD account's own number, not a derived one.
-            foreach (var adapter in venues.All.Where(a => a.Capabilities.Exposure == ExposureKind.Derivative))
+            // Each account is a different adapter, so they are asked side by side.
+            var derivativeAccounts = await Task.WhenAll(venues.All.Where(a => a.Capabilities.Exposure == ExposureKind.Derivative)
+                .Select(async adapter =>
+                {
+                    try { return (adapter, Account: (VenueAccountSnapshot?)await adapter.GetAccountAsync(ct), Error: (Exception?)null); }
+                    catch (Exception ex) { return (adapter, Account: (VenueAccountSnapshot?)null, Error: ex); }
+                }));
+            foreach (var (adapter, account, error) in derivativeAccounts)
             {
-                try
+                if (account == null)
                 {
-                    var account = await adapter.GetAccountAsync(ct);
-                    decimal rate = await GetRateAsync(account.BaseCurrency, ct);
-                    (IsRealMoney(adapter.Environment) ? view.Real : view.Simulated).DerivativeEquity
-                        += (account.Equity ?? account.Balance ?? 0m) * rate;
-                }
-                catch (Exception ex)
-                {
-                    view.Warnings.Add($"{adapter.Venue} account unavailable: {ex.Message}");
+                    view.Warnings.Add($"{adapter.Venue} account unavailable: {error?.Message}");
                     if (IsRealMoney(adapter.Environment)) view.ValuationComplete = false;
+                    continue;
                 }
+                view.AccountSnapshots[adapter] = account;
+                decimal rate = await RateForAsync(view, account.BaseCurrency, IsRealMoney(adapter.Environment), ct);
+                (IsRealMoney(adapter.Environment) ? view.Real : view.Simulated).DerivativeEquity
+                    += (account.Equity ?? account.Balance ?? 0m) * rate;
             }
 
             view.HasRealAccounts = venues.All.Any(a => IsRealMoney(a.Environment) && a.IsConfigured);
@@ -236,8 +261,48 @@ namespace Omnipotent.Services.OmniTrader.Portfolio
             var (simRealized, _) = await ledgerRepo.SumSinceAsync(DateTime.UtcNow.Date, null, SimulatedEnvironments, ct);
             view.SimulatedRealizedPnLToday = simRealized;
 
-            if (view.TotalValue > PeakEquity) PeakEquity = view.TotalValue;
+            await TrackPeakAsync(view, ct);
             return view;
+        }
+
+        /// <summary>
+        /// Raises the peak from a complete valuation and stores it whenever it rises. The stored peak
+        /// is read back on the first valuation after a start. A partial valuation is missing money (or
+        /// was converted at a fallback rate), so it never sets the peak.
+        /// </summary>
+        private async Task TrackPeakAsync(FirmPortfolioView view, CancellationToken ct)
+        {
+            await peakGate.WaitAsync(ct);
+            try
+            {
+                if (!peakLoaded)
+                {
+                    try
+                    {
+                        var stored = await valueRepo.GetPeakAsync(ct);
+                        if (stored != null && string.Equals(stored.Currency, ReportingCurrency, StringComparison.OrdinalIgnoreCase))
+                        {
+                            storedPeak = stored.Value;
+                            if (stored.Value > PeakEquity) PeakEquity = stored.Value;
+                        }
+                        peakLoaded = true;
+                    }
+                    // Unread, the stored peak is retried on the next valuation and is never overwritten meanwhile.
+                    catch (Exception ex) when (ex is not OperationCanceledException) { view.Warnings.Add($"stored peak equity unreadable: {ex.Message}"); }
+                }
+
+                if (view.ValuationComplete && view.TotalValue > PeakEquity) PeakEquity = view.TotalValue;
+                if (peakLoaded && PeakEquity > storedPeak)
+                {
+                    try
+                    {
+                        await valueRepo.SetPeakAsync(new FirmPeakEquity { Currency = ReportingCurrency, Value = PeakEquity, AtUtc = view.AsOfUtc }, ct);
+                        storedPeak = PeakEquity;
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException) { view.Warnings.Add($"storing peak equity failed: {ex.Message}"); }
+                }
+            }
+            finally { peakGate.Release(); }
         }
 
         /// <summary>
@@ -274,21 +339,59 @@ namespace Omnipotent.Services.OmniTrader.Portfolio
             foreach (var line in view.Lines)
                 byVenue[line.Venue] = (byVenue.TryGetValue(line.Venue, out var v) ? v : 0m) + line.Notional;
 
+            // What an order closes is measured against the smaller of the book's and the venue's
+            // quantity, so a disagreement never lets a "reduce" open the other way.
+            var held = new Dictionary<string, decimal>(StringComparer.OrdinalIgnoreCase);
+            foreach (var line in view.Lines)
+            {
+                decimal qty = line.Quantity;
+                if (line.VenueQuantity is { } venueQty)
+                    qty = Math.Sign(venueQty) != Math.Sign(qty) ? 0m : Math.Sign(qty) * Math.Min(Math.Abs(qty), Math.Abs(venueQty));
+                string key = RiskPortfolioState.PositionKey(line.InstrumentId, line.Venue, line.Environment);
+                held[key] = (held.TryGetValue(key, out var h) ? h : 0m) + qty;
+            }
+
+            // Accounts the valuation already fetched are reused; the rest are asked side by side
+            // (one call per adapter).
+            var snapshots = await Task.WhenAll(venues.All.Select(async adapter =>
+            {
+                if (view.AccountSnapshots.TryGetValue(adapter, out var known)) return (adapter, Account: (VenueAccountSnapshot?)known);
+                try { return (adapter, Account: (VenueAccountSnapshot?)await adapter.GetAccountAsync(ct)); }
+                catch { return (adapter, Account: (VenueAccountSnapshot?)null); } // unreachable: no free inventory, which fails safe
+            }));
+
             var freeInventory = new Dictionary<string, decimal>(StringComparer.OrdinalIgnoreCase);
             decimal? availableFunds = null;
-            foreach (var adapter in venues.All)
+            var accounts = new Dictionary<string, RiskAccountState>(StringComparer.OrdinalIgnoreCase);
+            var rates = new Dictionary<string, decimal>(StringComparer.OrdinalIgnoreCase);
+            foreach (var (adapter, account) in snapshots)
             {
-                try
+                if (account == null) continue;
+                var free = new Dictionary<string, decimal>(StringComparer.OrdinalIgnoreCase);
+                foreach (var (asset, qty) in account.Inventory)
                 {
-                    var account = await adapter.GetAccountAsync(ct);
-                    foreach (var (asset, qty) in account.Inventory)
-                    {
-                        decimal reserved = account.Reserved.TryGetValue(asset, out var r) ? r : 0m;
-                        freeInventory[asset] = Math.Max(0m, qty - reserved);
-                    }
-                    if (account.AvailableFunds is { } funds) availableFunds = (availableFunds ?? 0m) + funds;
+                    decimal reserved = account.Reserved.TryGetValue(asset, out var r) ? r : 0m;
+                    free[asset] = Math.Max(0m, qty - reserved);
+                    freeInventory[asset] = free[asset];
                 }
-                catch { /* an unreachable venue contributes no free inventory — which fails safe */ }
+                if (account.AvailableFunds is { } funds) availableFunds = (availableFunds ?? 0m) + funds;
+                accounts[RiskPortfolioState.AccountKey(adapter.Venue, adapter.Environment)] = new RiskAccountState
+                {
+                    FreeInventory = free,
+                    AvailableFunds = account.AvailableFunds,
+                    Currency = account.BaseCurrency
+                };
+            }
+
+            // Rates for the currencies an order or an account is likely to be in, so funds in one can
+            // be compared with an order priced in another. Only rates actually read are given.
+            var currencies = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { ReportingCurrency, "USD", "USDT", "USDC", "GBP", "EUR" };
+            foreach (var a in accounts.Values) currencies.Add(a.Currency);
+            foreach (var line in view.Lines) currencies.Add(line.NativeCurrency);
+            foreach (var currency in currencies)
+            {
+                var fx = await ResolveRateAsync(currency, ct);
+                if (fx.Resolved) rates[currency.ToUpperInvariant()] = fx.Rate;
             }
 
             var openByStrategy = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
@@ -310,7 +413,10 @@ namespace Omnipotent.Services.OmniTrader.Portfolio
                 DailyPnLByStrategy = await ledger.DailyPnLByStrategyAsync(ct),
                 OpenPositionsByStrategy = openByStrategy,
                 FreeInventory = freeInventory,
-                AvailableFunds = availableFunds
+                AvailableFunds = availableFunds,
+                Accounts = accounts,
+                HeldQuantity = held,
+                RatesToReporting = rates
             };
         }
 
@@ -386,38 +492,72 @@ namespace Omnipotent.Services.OmniTrader.Portfolio
         }
 
         /// <summary>
-        /// Rate from a native currency into the reporting currency. Crypto quote assets are treated as
-        /// USD-equivalents; fiat crosses come from the venue's own crypto pairs so no extra data
-        /// provider is required. An unresolvable rate returns 1 and is recorded as such rather than
-        /// silently distorting the total.
+        /// Rate from a native currency into the reporting currency: multiply a native amount by it.
+        /// Crypto quote assets are treated as USD-equivalents; fiat crosses come from the venue's own
+        /// crypto pairs so no extra data provider is required.
         /// </summary>
         public async Task<decimal> GetRateAsync(string nativeCurrency, CancellationToken ct = default)
+            => (await ResolveRateAsync(nativeCurrency, ct)).Rate;
+
+        /// <summary>
+        /// The rate with where it came from. When the cross cannot be read, the last good rate (up to
+        /// <see cref="FxLastGoodLimit"/> old) is used; failing that the rate is 1 with
+        /// <c>Resolved</c> false, and a valuation that needed it is marked incomplete rather than
+        /// recorded at a made-up rate.
+        /// </summary>
+        internal async Task<(decimal Rate, bool Resolved, string Source)> ResolveRateAsync(string nativeCurrency, CancellationToken ct = default)
         {
             string native = Normalise(nativeCurrency);
             string reporting = Normalise(ReportingCurrency);
-            if (string.Equals(native, reporting, StringComparison.OrdinalIgnoreCase)) return 1m;
+            if (string.Equals(native, reporting, StringComparison.OrdinalIgnoreCase)) return (1m, true, "identity");
 
-            if (fxCache.TryGetValue(native, out var cached) && DateTime.UtcNow - cached.AsOf < TimeSpan.FromMinutes(30)
-                && string.Equals(cached.Source, reporting, StringComparison.OrdinalIgnoreCase) == false)
-                return cached.Rate;
+            string key = $"{native}->{reporting}";
+            bool haveGood = fxCache.TryGetValue(key, out var cached);
+            if (haveGood && DateTime.UtcNow - cached.AsOf < FxFresh) return (cached.Rate, true, cached.Source);
 
-            decimal rate = 1m;
-            string source = "identity";
-            try
+            bool recentlyFailed = fxFailedUtc.TryGetValue(key, out var failedAt) && DateTime.UtcNow - failedAt < FxRetryAfterFailure;
+            if (!recentlyFailed)
             {
-                // BTC priced in both currencies gives the cross without another data source.
-                decimal nativeLeg = await marketData.GetLatestPriceAsync("BTC" + (native == "USD" ? "USDT" : native));
-                decimal reportingLeg = await marketData.GetLatestPriceAsync("BTC" + (reporting == "USD" ? "USDT" : reporting));
-                if (nativeLeg > 0m && reportingLeg > 0m)
+                try
                 {
-                    rate = nativeLeg / reportingLeg;
-                    source = $"BTC cross ({native}->{reporting})";
+                    // BTC priced in both currencies gives the cross without another data source.
+                    decimal nativeLeg = await marketData.GetLatestPriceAsync("BTC" + (native == "USD" ? "USDT" : native));
+                    decimal reportingLeg = await marketData.GetLatestPriceAsync("BTC" + (reporting == "USD" ? "USDT" : reporting));
+                    if (nativeLeg > 0m && reportingLeg > 0m)
+                    {
+                        var good = (CrossRate(nativeLeg, reportingLeg), DateTime.UtcNow, $"BTC cross ({native}->{reporting})");
+                        fxCache[key] = good;
+                        fxFailedUtc.TryRemove(key, out _);
+                        return (good.Item1, true, good.Item3);
+                    }
                 }
+                catch (Exception) when (!ct.IsCancellationRequested) { }
+                fxFailedUtc[key] = DateTime.UtcNow;
             }
-            catch { }
 
-            fxCache[native] = (rate, DateTime.UtcNow, source);
-            return rate;
+            if (haveGood && DateTime.UtcNow - cached.AsOf < FxLastGoodLimit)
+                return (cached.Rate, true, $"{cached.Source}, last good {cached.AsOf:yyyy-MM-dd HH:mm} UTC");
+            return (1m, false, $"unresolved ({native}->{reporting})");
+        }
+
+        /// <summary>Native-to-reporting rate from BTC's price in each: one native unit is 1/nativeLeg BTC,
+        /// worth reportingLeg/nativeLeg in the reporting currency.</summary>
+        internal static decimal CrossRate(decimal btcInNative, decimal btcInReporting) => btcInReporting / btcInNative;
+
+        /// <summary>A rate for a line of the valuation; an unresolved rate on real money makes the valuation incomplete.</summary>
+        private async Task<decimal> RateForAsync(FirmPortfolioView view, string currency, bool realMoney, CancellationToken ct)
+            => (await RateAndSourceForAsync(view, currency, realMoney, ct)).Rate;
+
+        private async Task<(decimal Rate, string Source)> RateAndSourceForAsync(FirmPortfolioView view, string currency, bool realMoney, CancellationToken ct)
+        {
+            var fx = await ResolveRateAsync(currency, ct);
+            if (!fx.Resolved && realMoney)
+            {
+                view.ValuationComplete = false;
+                string warning = $"No {Normalise(currency)}->{Normalise(ReportingCurrency)} rate: {Normalise(currency)} amounts are counted 1:1.";
+                if (!view.Warnings.Contains(warning)) view.Warnings.Add(warning);
+            }
+            return (fx.Rate, fx.Source);
         }
 
         private static string Normalise(string currency) => currency.ToUpperInvariant() switch
