@@ -54,15 +54,20 @@ public sealed class OpenRouterContextWindowResolver
     public const int FallbackMaxCompletionTokens = 2_048;
 
     private static readonly TimeSpan CacheTtl = TimeSpan.FromHours(6);
+    // After a failed refresh, callers keep what they had (the last good catalog, or the fail-safe
+    // limits) for this long instead of each paying another request timeout behind the refresh gate.
+    private static readonly TimeSpan FailureBackoff = TimeSpan.FromMinutes(2);
     private readonly Func<Task<string?>> tokenProvider;
     private readonly Action<string> log;
     private readonly HttpClient http;
     private readonly SemaphoreSlim refreshGate = new(1, 1);
     private Dictionary<string, CatalogEntry>? cachedCatalog;
     private DateTime cachedAtUtc;
+    private DateTime catalogRetryAfterUtc;
     private readonly object providerCacheLock = new();
     private readonly Dictionary<string, ProviderCacheEntry> providerCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, Task<ProviderCacheEntry?>> providerRequests = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, DateTime> providerRetryAfter = new(StringComparer.OrdinalIgnoreCase);
 
     internal sealed record CatalogEntry(
         string Model,
@@ -189,6 +194,10 @@ public sealed class OpenRouterContextWindowResolver
             if (providerCache.TryGetValue(model, out var cached)
                 && DateTime.UtcNow - cached.FetchedAtUtc < CacheTtl)
                 return new OpenRouterModelProviderSupport(model, cached.Providers, FromCatalog: true);
+            if (providerRetryAfter.TryGetValue(model, out var retryAfter) && DateTime.UtcNow < retryAfter)
+                return cached != null
+                    ? new OpenRouterModelProviderSupport(model, cached.Providers, FromCatalog: true)
+                    : new OpenRouterModelProviderSupport(model, Array.Empty<OpenRouterProviderOption>(), FromCatalog: false);
 
             if (!providerRequests.TryGetValue(model, out pending!))
             {
@@ -207,9 +216,23 @@ public sealed class OpenRouterContextWindowResolver
         }
 
         if (fetched == null)
-            return new OpenRouterModelProviderSupport(model, Array.Empty<OpenRouterProviderOption>(), FromCatalog: false);
+        {
+            ProviderCacheEntry? stale;
+            lock (providerCacheLock)
+            {
+                providerRetryAfter[model] = DateTime.UtcNow + FailureBackoff;
+                providerCache.TryGetValue(model, out stale);
+            }
+            return stale != null
+                ? new OpenRouterModelProviderSupport(model, stale.Providers, FromCatalog: true)
+                : new OpenRouterModelProviderSupport(model, Array.Empty<OpenRouterProviderOption>(), FromCatalog: false);
+        }
 
-        lock (providerCacheLock) providerCache[model] = fetched;
+        lock (providerCacheLock)
+        {
+            providerCache[model] = fetched;
+            providerRetryAfter.Remove(model);
+        }
         return new OpenRouterModelProviderSupport(model, fetched.Providers, FromCatalog: true);
     }
 
@@ -235,7 +258,7 @@ public sealed class OpenRouterContextWindowResolver
             string body = await response.Content.ReadAsStringAsync(ct);
             return new ProviderCacheEntry(DateTime.UtcNow, ParseProviders(body));
         }
-        catch (OperationCanceledException) { throw; }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
             log($"OpenRouter provider catalog fetch for {model} failed ({ex.Message}).");
@@ -247,11 +270,15 @@ public sealed class OpenRouterContextWindowResolver
     {
         if (cachedCatalog != null && DateTime.UtcNow - cachedAtUtc < CacheTtl)
             return cachedCatalog;
+        if (DateTime.UtcNow < catalogRetryAfterUtc)
+            return cachedCatalog;
 
         await refreshGate.WaitAsync(ct);
         try
         {
             if (cachedCatalog != null && DateTime.UtcNow - cachedAtUtc < CacheTtl)
+                return cachedCatalog;
+            if (DateTime.UtcNow < catalogRetryAfterUtc)
                 return cachedCatalog;
 
             try
@@ -265,34 +292,42 @@ public sealed class OpenRouterContextWindowResolver
 
                 using var response = await http.SendAsync(request, ct);
                 if (!response.IsSuccessStatusCode)
-                {
-                    log($"OpenRouter context catalog returned HTTP {(int)response.StatusCode}; using fail-safe limits.");
-                    return null;
-                }
+                    return RefreshFailed($"returned HTTP {(int)response.StatusCode}");
 
                 string body = await response.Content.ReadAsStringAsync(ct);
                 var parsed = ParseCatalog(body);
                 if (parsed.Count == 0)
-                {
-                    log("OpenRouter context catalog was empty; using fail-safe limits.");
-                    return null;
-                }
+                    return RefreshFailed("was empty");
 
                 cachedCatalog = parsed;
                 cachedAtUtc = DateTime.UtcNow;
+                catalogRetryAfterUtc = default;
                 return cachedCatalog;
             }
-            catch (OperationCanceledException) { throw; }
+            // Only the caller's own cancel propagates; an HttpClient timeout is a failed refresh.
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch (Exception ex)
             {
-                log($"OpenRouter context catalog fetch failed ({ex.Message}); using fail-safe limits.");
-                return null;
+                return RefreshFailed($"fetch failed ({ex.Message})");
             }
         }
         finally
         {
             refreshGate.Release();
         }
+    }
+
+    /// <summary>
+    /// A failed refresh keeps serving the last good catalog: model limits change rarely, and the
+    /// fail-safe limits would shrink every wake to an 8k window. Retries back off briefly.
+    /// </summary>
+    private Dictionary<string, CatalogEntry>? RefreshFailed(string what)
+    {
+        catalogRetryAfterUtc = DateTime.UtcNow + FailureBackoff;
+        log(cachedCatalog != null
+            ? $"OpenRouter context catalog {what}; keeping the catalog fetched {cachedAtUtc:u}."
+            : $"OpenRouter context catalog {what}; using fail-safe limits.");
+        return cachedCatalog;
     }
 
     internal static Dictionary<string, CatalogEntry> ParseCatalog(string body)

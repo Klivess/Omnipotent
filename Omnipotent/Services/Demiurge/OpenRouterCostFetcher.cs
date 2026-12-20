@@ -55,7 +55,8 @@ namespace Omnipotent.Services.Demiurge
                     var cost = json["data"]?["total_cost"]?.Value<double?>();
                     if (cost.HasValue) return cost.Value;
                 }
-                catch (OperationCanceledException) { throw; }
+                // A request timeout is one failed attempt; only the caller's cancel stops the retries.
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
                 catch (Exception ex)
                 {
                     log($"OpenRouterCostFetcher: attempt {i + 1} failed ({ex.Message}).");

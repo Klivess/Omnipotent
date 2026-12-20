@@ -28,10 +28,10 @@ namespace Omnipotent.Tests.Demiurge
             var art = store.Save(pid, new byte[] { 9, 9 }, "image/jpeg", "load-bearing description");
 
             // Age the record past 48h by rewriting its index entry (the layout is the store's contract).
-            string indexPath = Path.Combine(OmniPaths.GetPath(OmniPaths.GlobalPaths.DemiurgeDirectory), "Artifacts", pid + ".index.json");
-            var records = JsonConvert.DeserializeObject<List<StewardArtifactStore.ArtifactRecord>>(File.ReadAllText(indexPath))!;
-            records[0].CapturedAt = DateTime.UtcNow - TimeSpan.FromHours(49);
-            File.WriteAllText(indexPath, JsonConvert.SerializeObject(records));
+            string indexPath = Path.Combine(OmniPaths.GetPath(OmniPaths.GlobalPaths.DemiurgeDirectory), "Artifacts", pid + ".index.jsonl");
+            var record0 = JsonConvert.DeserializeObject<StewardArtifactStore.ArtifactRecord>(File.ReadAllLines(indexPath)[0])!;
+            record0.CapturedAt = DateTime.UtcNow - TimeSpan.FromHours(49);
+            File.WriteAllText(indexPath, JsonConvert.SerializeObject(record0) + "\n");
 
             var freshStore = new StewardArtifactStore(_ => { });
             int degraded = freshStore.RunRetentionSweep();

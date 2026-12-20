@@ -39,7 +39,7 @@ namespace Omnipotent.Services.Demiurge
             out string? askFirstDomain)
         {
             askFirstDomain = null;
-            if (!settings.AllowHostShell && HostShellTools.Contains(toolName))
+            if (!settings.AllowHostShell && (HostShellTools.Contains(toolName) || IsScriptHook(toolName, argsJson)))
                 return "AUTONOMY_POLICY: Klives has switched off host shell and script tools for this Steward. " +
                        "Do the work inside your own desktop (computer_terminal runs any shell there) or with the Steward file tools.";
             if (!settings.AllowOutboundEmail && toolName == "klivemail_send")
@@ -48,6 +48,13 @@ namespace Omnipotent.Services.Demiurge
             if (!settings.AllowAccountCreation && toolName == "account_register")
                 return "AUTONOMY_POLICY: Klives has switched off creating new accounts for this Steward. Use an account already in " +
                        "the registry (account op:list), or ask him through request_user_approval.";
+
+            // A page script can navigate (location.href=…, window.open) to any site, however the target is
+            // spelled, so on a Steward with blocked sites the page-script escape hatches are refused outright.
+            if (settings.BlockedDomains.Count > 0 && IsPageScript(toolName, argsJson))
+                return $"AUTONOMY_POLICY: this Steward has a blocked-sites list ({string.Join(", ", settings.BlockedDomains)}), so " +
+                       $"page scripts through {toolName} are refused: a script could load one of those sites. Use the structured " +
+                       "browser operations (computer_navigate, computer_browser_action click/fill/…) instead.";
 
             string? url = UrlTools.Contains(toolName) ? UrlOf(argsJson)
                 : toolName == "computer_cdp" ? CdpNavigationUrlOf(argsJson)
@@ -74,10 +81,11 @@ namespace Omnipotent.Services.Demiurge
         {
             var lines = new List<string>();
             if (settings.BlockedDomains.Count > 0)
-                lines.Add("Never use these sites (refused at dispatch): " + string.Join(", ", settings.BlockedDomains) + ".");
+                lines.Add("Never use these sites (refused at dispatch): " + string.Join(", ", settings.BlockedDomains) +
+                    ". Page scripts (computer_cdp evaluate, browser op=script) are refused while this list is set.");
             if (settings.AskFirstDomains.Count > 0)
                 lines.Add("Ask first (your first use opens an approval card for Klives; approval lasts 24h): " + string.Join(", ", settings.AskFirstDomains) + ".");
-            if (!settings.AllowHostShell) lines.Add("Host shell/script tools are OFF — work inside your own desktop instead.");
+            if (!settings.AllowHostShell) lines.Add("Host shell/script tools are OFF, script stimulus hooks included — work inside your own desktop instead.");
             if (!settings.AllowOutboundEmail) lines.Add("Outbound email is OFF — draft messages for Klives instead of sending them.");
             if (!settings.AllowAccountCreation) lines.Add("Creating new accounts is OFF — reuse registered accounts or ask Klives.");
             return string.Join("\n", lines);
@@ -100,6 +108,44 @@ namespace Omnipotent.Services.Demiurge
         private static string? Match(string host, IEnumerable<string> domains) =>
             domains.FirstOrDefault(d => string.Equals(host, d, StringComparison.OrdinalIgnoreCase)
                 || host.EndsWith("." + d, StringComparison.OrdinalIgnoreCase));
+
+        /// <summary>
+        /// A script stimulus hook compiles its C# body and runs it inside Omnipotent on every poll, so it is
+        /// host code exactly like execute_csharp.
+        /// </summary>
+        internal static bool IsScriptHook(string toolName, string? argsJson)
+        {
+            if (toolName != "create_stimulus_hook") return false;
+            if (string.IsNullOrWhiteSpace(argsJson)) return false;
+            try
+            {
+                return string.Equals(((string?)JObject.Parse(argsJson)["sourceKind"] ?? "").Trim(), "script",
+                    StringComparison.OrdinalIgnoreCase);
+            }
+            // Unparseable arguments cannot be told apart from a script hook; refuse rather than guess.
+            catch { return true; }
+        }
+
+        private static readonly IReadOnlySet<string> PageScriptCdpMethods = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "Runtime.evaluate", "Runtime.callFunctionOn", "Runtime.compileScript", "Runtime.runScript",
+            "Page.addScriptToEvaluateOnNewDocument", "Debugger.setScriptSource", "Debugger.evaluateOnCallFrame",
+        };
+
+        /// <summary>Tool calls that run JavaScript in the agent's live browser page.</summary>
+        private static bool IsPageScript(string toolName, string? argsJson)
+        {
+            if (toolName is not ("computer_cdp" or "computer_browser_action")) return false;
+            JObject args;
+            try { args = JObject.Parse(string.IsNullOrWhiteSpace(argsJson) ? "{}" : argsJson); }
+            catch { return true; }
+            if (toolName == "computer_browser_action")
+                return string.Equals(((string?)args["op"] ?? "").Trim(), "script", StringComparison.OrdinalIgnoreCase);
+            string action = ((string?)args["action"] ?? "").Trim();
+            if (string.Equals(action, "evaluate", StringComparison.OrdinalIgnoreCase)) return true;
+            return string.Equals(action, "send", StringComparison.OrdinalIgnoreCase)
+                && PageScriptCdpMethods.Contains(((string?)args["method"] ?? "").Trim());
+        }
 
         private static string? UrlOf(string? argsJson)
         {

@@ -32,6 +32,15 @@ namespace Omnipotent.Services.Demiurge
             "frameid", "correlationid", "idempotencykey",
         };
 
+        /// <summary>
+        /// Tools whose 'code' argument is the script body itself, not a one-time code: for them 'code' is
+        /// the whole intent and is kept, or every failing script would look like a repeat of the last one.
+        /// </summary>
+        private static readonly HashSet<string> ScriptCodeTools = new(StringComparer.OrdinalIgnoreCase)
+        {
+            "execute_csharp", "run_script", "run_bash", "run_powershell", "computer_terminal", "execute_js",
+        };
+
         /// <summary>Pointer-ish arguments, bucketed so a re-click a few pixels away still counts as the same target.</summary>
         private static readonly HashSet<string> CoordinateKeys = new(StringComparer.OrdinalIgnoreCase)
         {
@@ -73,7 +82,7 @@ namespace Omnipotent.Services.Demiurge
             {
                 var parsed = string.IsNullOrWhiteSpace(argsJson) ? new JObject() : JObject.Parse(argsJson);
                 op = ((string?)parsed["op"] ?? "").Trim().ToLowerInvariant();
-                canonical = Canonicalize(parsed);
+                canonical = Canonicalize(parsed, keepCode: ScriptCodeTools.Contains(tool));
             }
             catch
             {
@@ -99,7 +108,7 @@ namespace Omnipotent.Services.Demiurge
         /// bucketed, strings case- and whitespace-normalised. Values are otherwise kept in full — writing
         /// different content to the same path is a different attempt, not a repeat of the last one.
         /// </summary>
-        private static string Canonicalize(JToken token)
+        private static string Canonicalize(JToken token, bool keepCode)
         {
             switch (token.Type)
             {
@@ -107,18 +116,19 @@ namespace Omnipotent.Services.Demiurge
                 {
                     var parts = new List<string>();
                     foreach (var property in ((JObject)token).Properties()
-                        .Where(p => !VolatileKeys.Contains(p.Name))
+                        .Where(p => !VolatileKeys.Contains(p.Name)
+                            || (keepCode && string.Equals(p.Name, "code", StringComparison.OrdinalIgnoreCase)))
                         .OrderBy(p => p.Name, StringComparer.OrdinalIgnoreCase))
                     {
                         string value = CoordinateKeys.Contains(property.Name) && IsNumeric(property.Value)
                             ? Bucket(property.Value.Value<double>()).ToString()
-                            : Canonicalize(property.Value);
+                            : Canonicalize(property.Value, keepCode);
                         parts.Add($"{property.Name.ToLowerInvariant()}={value}");
                     }
                     return "{" + string.Join(",", parts) + "}";
                 }
                 case JTokenType.Array:
-                    return "[" + string.Join(",", ((JArray)token).Select(Canonicalize)) + "]";
+                    return "[" + string.Join(",", ((JArray)token).Select(t => Canonicalize(t, keepCode))) + "]";
                 case JTokenType.Null:
                 case JTokenType.Undefined:
                     return "";
