@@ -93,6 +93,16 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Explore
             {
                 e = bucketExpr ?? throw ApiException.BadRequest("This drill has no time bucket to narrow.");
                 if (f.Op is FilterOp.Contains) throw ApiException.BadRequest("A time bucket cannot be searched by text.");
+                // The drill's validation leaves bucket filters out (they are not a dimension of the dataset): their value count is checked here.
+                int n = f.Values.Count;
+                bool counted = f.Op switch
+                {
+                    FilterOp.IsNull or FilterOp.IsNotNull => n == 0,
+                    FilterOp.Between => n == 2,
+                    FilterOp.In or FilterOp.NotIn => n is >= 1 and <= 1000,
+                    _ => n == 1,
+                };
+                if (!counted) throw ApiException.BadRequest($"Filter on '{f.Dimension}' has the wrong number of values for {f.Op}.");
                 vals = f.Values.Select(v => (object?)BucketCodeOf(bucket, v)).ToList();
                 // Buckets are whole units: "between a and b" includes both ends.
                 if (f.Op == FilterOp.Between) { p.Where.Add($"{e} >= {p.Param(vals[0])} AND {e} <= {p.Param(vals[1])}"); return; }
@@ -309,8 +319,11 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Explore
             if (ExploreValidation.Validate(q, new[] { ds }) is { } problem) throw ApiException.BadRequest(problem);
             if (!mayReadPermission(ds.RequiredPermission)) throw ApiException.Forbidden($"'{ds.Title}' needs the {ds.RequiredPermission} permission.");
             string cacheKey = JsonSerializer.Serialize(q, KernelJson.Options) + "|" + Context.Settings.KlivesZone.Id;
+            // The version the answer is read at: a mirror write that lands while the query runs must not have this answer
+            // filed under its newer version.
+            long readVersion = Version;
             lock (cache)
-                if (cache.TryGetValue(cacheKey, out var hit) && hit.Version == Version) return hit.Result;
+                if (cache.TryGetValue(cacheKey, out var hit) && hit.Version == readVersion) return hit.Result;
 
             var p = new SqlParts { Bound = b };
             foreach (var f in q.Filters) AddFilter(p, f);
@@ -378,7 +391,7 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Explore
             lock (cache)
             {
                 if (!cache.ContainsKey(cacheKey)) cacheOrder.AddLast(cacheKey);
-                cache[cacheKey] = (Version, result);
+                cache[cacheKey] = (readVersion, result);
                 while (cacheOrder.Count > 256) { cache.Remove(cacheOrder.First!.Value); cacheOrder.RemoveFirst(); }
             }
             return result;
@@ -644,20 +657,41 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Explore
             if (request.Query != null)
             {
                 if (request.Format == ExportFormat.Parquet) throw ApiException.BadRequest("Aggregate results export as CSV or JSON; Parquet is for records (pass a drill token).");
-                var result = await QueryAsync(request.Query with { Limit = MaxGroups, Cursor = null }, mayReadPermission, ct).ConfigureAwait(false);
-                await using var w = new StreamWriter(path, false, new UTF8Encoding(false));
-                if (request.Format == ExportFormat.Csv)
+                // Every group, a page of MaxGroups at a time. Pages are read separately, so a mirror write between them could
+                // shift rows from one page to the next: the export is then written again, and refused if the mirror keeps moving.
+                const int Attempts = 3;
+                for (int attempt = 1; ; attempt++)
                 {
-                    await w.WriteLineAsync(string.Join(",", result.Columns.Select(c => Csv(c.Title)))).ConfigureAwait(false);
-                    foreach (var r in result.Rows)
-                        await w.WriteLineAsync(string.Join(",", r.Select(v => Csv(v.ValueKind == JsonValueKind.String ? v.GetString() : v.ValueKind == JsonValueKind.Null ? "" : v.GetRawText())))).ConfigureAwait(false);
+                    long startVersion = Version;
+                    long written = 0;
+                    int pages = 0;
+                    await using (var w = new StreamWriter(path, false, new UTF8Encoding(false)))
+                    {
+                        string? cursor = null;
+                        do
+                        {
+                            var result = await QueryAsync(request.Query with { Limit = MaxGroups, Cursor = cursor }, mayReadPermission, ct).ConfigureAwait(false);
+                            if (request.Format == ExportFormat.Csv)
+                            {
+                                if (pages == 0) await w.WriteLineAsync(string.Join(",", result.Columns.Select(c => Csv(c.Title)))).ConfigureAwait(false);
+                                foreach (var r in result.Rows)
+                                    await w.WriteLineAsync(string.Join(",", r.Select(v => Csv(v.ValueKind == JsonValueKind.String ? v.GetString() : v.ValueKind == JsonValueKind.Null ? "" : v.GetRawText())))).ConfigureAwait(false);
+                            }
+                            else
+                            {
+                                foreach (var r in result.Rows)
+                                    await w.WriteLineAsync(JsonSerializer.Serialize(result.Columns.Select((c, i) => (c.Id, r[i])).ToDictionary(x => x.Id, x => x.Item2))).ConfigureAwait(false);
+                            }
+                            written += result.Rows.Count;
+                            pages++;
+                            cursor = result.NextCursor;
+                        } while (cursor != null);
+                    }
+                    if (pages == 1 || Version == startVersion) return written;
+                    if (attempt == Attempts)
+                        throw new ApiException(System.Net.HttpStatusCode.Conflict, "mirror_changed",
+                            $"The result has more than {MaxGroups} groups and the data changed while it was being exported. Try again, or narrow the query.");
                 }
-                else
-                {
-                    foreach (var r in result.Rows)
-                        await w.WriteLineAsync(JsonSerializer.Serialize(result.Columns.Select((c, i) => (c.Id, r[i])).ToDictionary(x => x.Id, x => x.Item2))).ConfigureAwait(false);
-                }
-                return result.Rows.Count;
             }
             throw ApiException.BadRequest("Pass a drill token (records) or a query (aggregate).");
         }

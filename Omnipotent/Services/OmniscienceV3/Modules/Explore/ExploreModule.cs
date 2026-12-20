@@ -174,6 +174,27 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Explore
             cmd.ExecuteNonQuery();
         }
 
+        internal string? ReadText(string key)
+        {
+            using var cmd = Db.CreateCommand();
+            cmd.CommandText = "SELECT value FROM mirror_text_state WHERE key = $k";
+            cmd.Parameters.Add(new DuckDBParameter("k", key));
+            return cmd.ExecuteScalar() as string;
+        }
+
+        internal void WriteText(string key, string? value)
+        {
+            using var cmd = Db.CreateCommand();
+            if (value == null) cmd.CommandText = "DELETE FROM mirror_text_state WHERE key = $k";
+            else
+            {
+                cmd.CommandText = "INSERT OR REPLACE INTO mirror_text_state(key, value) VALUES ($k, $v)";
+                cmd.Parameters.Add(new DuckDBParameter("v", value));
+            }
+            cmd.Parameters.Add(new DuckDBParameter("k", key));
+            cmd.ExecuteNonQuery();
+        }
+
         /// <summary>The mirror's version: moves on every write, keys the result cache.</summary>
         internal long Version => Interlocked.Read(ref version);
 

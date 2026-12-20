@@ -43,7 +43,9 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.DataControls
 
         private sealed record ForgetToken(string Person, bool IncludeDirectChats, string Level, long ExpiresAtMs);
 
-        private sealed record ForgetTarget(List<string> Persons, List<string> Identities, List<string> DirectChats, string Level = LevelErase);
+        /// <param name="LostEvidence">People whose knowledge lost evidence it rested on, saved with the claims' removal: a
+        /// retried run finds those claims gone and could not tell who they were about.</param>
+        private sealed record ForgetTarget(List<string> Persons, List<string> Identities, List<string> DirectChats, string Level = LevelErase, List<string>? LostEvidence = null);
 
         private readonly ConcurrentDictionary<string, ForgetToken> forgetTokens = new(StringComparer.Ordinal);
 
@@ -206,11 +208,11 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.DataControls
             c.Scalar<long>(tx, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=$t", ("$t", table)) > 0;
 
         /// <summary>
-        /// Knowledge that rests on these messages in ways a column sweep cannot see: claims (linked through
-        /// <c>kn_claim_messages</c>) and rows that quote them in <c>evidence_json</c>. They go, quotes and all; the people they
-        /// were about are added to <paramref name="affected"/>, so their facts can be consolidated again from what is left.
+        /// Knowledge that rests on these messages in a way a column sweep cannot see: claims (linked through
+        /// <c>kn_claim_messages</c>). They go; the people they were about are added to <paramref name="affected"/>, so their
+        /// facts can be consolidated again from what is left.
         /// </summary>
-        private static int RemoveKnowledgeCiting(SqliteConnection c, SqliteTransaction tx, IReadOnlyList<string> messageIds, HashSet<string> affected)
+        private static int RemoveClaimsCiting(SqliteConnection c, SqliteTransaction tx, IReadOnlyList<string> messageIds, HashSet<string> affected)
         {
             int n = 0;
             if (messageIds.Count == 0) return 0;
@@ -231,7 +233,17 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.DataControls
                     n += c.Exec(tx, $"DELETE FROM kn_claims WHERE claim_id IN ({list})", args);
                 }
             }
-            var ids = messageIds.ToHashSet(StringComparer.Ordinal);
+            return n;
+        }
+
+        /// <summary>
+        /// Knowledge rows that quote any of these messages in <c>evidence_json</c>: they go, quotes and all. The tables have
+        /// no index by message, so each is read once per forget with every message of the run, not once per batch.
+        /// </summary>
+        private static int RemoveEvidenceQuoting(SqliteConnection c, SqliteTransaction tx, HashSet<string> ids)
+        {
+            int n = 0;
+            if (ids.Count == 0) return 0;
             foreach (string table in EvidenceJsonTables)
             {
                 if (!TableExists(c, tx, table)) continue;
@@ -322,30 +334,60 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.DataControls
                 var references = OperatorReferences();
                 bool erase = target.Level != LevelDerived;
 
-                // People whose knowledge lost evidence it rested on (a claim or a quote from these messages): consolidated again at the end.
-                var lostEvidence = new HashSet<string>(StringComparer.Ordinal);
+                // People whose knowledge lost evidence it rested on (a claim from these messages): consolidated again at the end.
+                // Saved with the run as claims go, so a retry (which finds those claims already gone) still knows them.
+                var lostEvidence = new HashSet<string>(target.LostEvidence ?? new List<string>(), StringComparer.Ordinal);
 
-                // Everything derived from a batch of messages: vectors, and every derived row keyed by a message.
-                async Task RemoveDerivedOfAsync(IReadOnlyList<string> ids)
+                // Everything derived from a batch of messages: vectors, and every derived row keyed by a message; for an erase
+                // also what was read from their media (text in pictures, voice transcripts, captions, image vectors).
+                async Task RemoveDerivedOfAsync(IReadOnlyList<string> ids, BatchMedia? media = null)
                 {
-                    if (Context.Vectors != null) Add("vectors", await Context.Vectors.DeleteEverywhereAsync(VectorSpaces.Message, ids, ct).ConfigureAwait(false));
+                    if (Context.Vectors != null)
+                    {
+                        Add("vectors", await Context.Vectors.DeleteEverywhereAsync(VectorSpaces.Message, ids, ct).ConfigureAwait(false));
+                        if (media is { Attachments.Count: > 0 }) Add("vectors", await Context.Vectors.DeleteEverywhereAsync(VectorSpaces.Image, media.Attachments, ct).ConfigureAwait(false));
+                    }
                     Add("derived rows", await Context.Stores.Intel.WriteAsync((c, tx) =>
                     {
                         Secure(c, tx);
                         // Before the column sweep: it would remove the claim-to-message links this needs.
-                        int n = RemoveKnowledgeCiting(c, tx, ids, lostEvidence);
+                        int before = lostEvidence.Count;
+                        int n = RemoveClaimsCiting(c, tx, ids, lostEvidence);
+                        if (lostEvidence.Count > before)
+                            c.Exec(tx, "UPDATE dc_forget SET target_json=$t WHERE run_id=$r",
+                                ("$t", Json(target with { LostEvidence = lostEvidence.OrderBy(p => p, StringComparer.Ordinal).ToList() })), ("$r", runId));
                         foreach (var chunk in ids.Chunk(400))
                         {
                             var (list, args) = SqlHelpers.InList(chunk, "$m");
                             foreach (string table in tables["message_id"]) n += c.Exec(tx, $"DELETE FROM {table} WHERE message_id IN ({list})", args);
                             n += c.Exec(tx, $"DELETE FROM labels WHERE item_kind='message' AND item_id IN ({list})", args);
                         }
+                        if (media != null) n += RemoveMediaDerived(c, tx, media);
                         return n;
                     }, ct).ConfigureAwait(false));
                 }
 
+                // Knowledge that quotes any of their messages, once for the whole run and before any message goes.
+                var quoted = new HashSet<string>(StringComparer.Ordinal);
+                using (var corpus = Context.Stores.Corpus.OpenRead())
+                {
+                    if (target.Identities.Count > 0)
+                        quoted.UnionWith(corpus.QueryIn(null, "SELECT message_id FROM messages WHERE author_identity_id IN ({keys})", target.Identities, r => r.GetString(0)));
+                    if (erase && target.DirectChats.Count > 0)
+                        quoted.UnionWith(corpus.QueryIn(null, "SELECT message_id FROM messages WHERE conversation_id IN ({keys})", target.DirectChats, r => r.GetString(0)));
+                }
+                Add("derived rows", await Context.Stores.Intel.WriteAsync((c, tx) =>
+                {
+                    Secure(c, tx);
+                    return RemoveEvidenceQuoting(c, tx, quoted);
+                }, ct).ConfigureAwait(false));
+
                 if (erase)
                 {
+                    // Their accounts as the platforms name them: other people's stored payloads that mention them or quote
+                    // what they wrote are rewritten without them.
+                    var userIds = target.Identities.Select(CorpusIds.Native).ToHashSet(StringComparer.Ordinal);
+
                     // 1. Messages, a batch at a time: first everything derived from a batch, then the batch itself. A crash in
                     //    between repeats the batch; it never leaves derived rows whose source is already gone.
                     async Task RemoveMessagesAsync(string where, IReadOnlyCollection<string> keys, string what)
@@ -354,13 +396,17 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.DataControls
                         {
                             ct.ThrowIfCancellationRequested();
                             List<string> ids;
+                            BatchMedia media;
                             using (var corpus = Context.Stores.Corpus.OpenRead())
+                            {
                                 ids = keys.Count == 0 ? new List<string>() : corpus.QueryInWith($"SELECT message_id FROM messages WHERE {where} IN ({{keys}}) LIMIT $l", keys, r => r.GetString(0), ("$l", ForgetBatch))
                                     .Take(ForgetBatch).ToList();
+                                media = MediaOf(corpus, ids);
+                            }
                             if (ids.Count == 0) return;
-                            await RemoveDerivedOfAsync(ids).ConfigureAwait(false);
+                            await RemoveDerivedOfAsync(ids, media).ConfigureAwait(false);
                             Add("operator rows", await RemoveOperatorReferencesAsync(references, ids, ct).ConfigureAwait(false));
-                            var (removed, attachments, files, left) = await Context.Stores.Corpus.WriteAsync((c, tx) => DeleteMessages(c, tx, ids), ct).ConfigureAwait(false);
+                            var (removed, attachments, files, left) = await Context.Stores.Corpus.WriteAsync((c, tx) => DeleteMessages(c, tx, ids, userIds), ct).ConfigureAwait(false);
                             Add(what, removed);
                             Add("attachments", attachments);
                             Add("media files", files);
@@ -404,7 +450,8 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.DataControls
                 using (var intel = Context.Stores.Intel.OpenRead())
                     lostEvidence.UnionWith(TableExists(intel, null, "assertions") ? NamedWith(intel, target.Persons, tables) : new HashSet<string>(StringComparer.Ordinal));
                 if (Context.Vectors != null) Add("vectors", await Context.Vectors.DeleteEverywhereAsync(VectorSpaces.Person, target.Persons, ct).ConfigureAwait(false));
-                Add("derived rows", await Context.Stores.Intel.WriteAsync((c, tx) => DeleteDerived(c, tx, target, tables), ct).ConfigureAwait(false));
+                // The quotes once more: knowledge worked out from their messages while this run was removing them.
+                Add("derived rows", await Context.Stores.Intel.WriteAsync((c, tx) => DeleteDerived(c, tx, target, tables) + RemoveEvidenceQuoting(c, tx, quoted), ct).ConfigureAwait(false));
                 foreach (string p in target.Persons) await Context.ReadModels.DeleteAsync(Projections.ProjectionModule.Dossier, p, ct).ConfigureAwait(false);
 
                 // 4. Klives's own records: everything about them for an erase; otherwise only what drives or holds analysis of them.
@@ -459,14 +506,21 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.DataControls
         /// <summary>From here on this connection overwrites what it frees, so deleted text does not linger in the file's free pages.</summary>
         private static void Secure(SqliteConnection c, SqliteTransaction tx) => c.Exec(tx, "PRAGMA secure_delete=ON");
 
-        private (int Messages, int Attachments, int Files, int FilesLeft) DeleteMessages(SqliteConnection c, SqliteTransaction tx, IReadOnlyList<string> ids)
+        private (int Messages, int Attachments, int Files, int FilesLeft) DeleteMessages(SqliteConnection c, SqliteTransaction tx, IReadOnlyList<string> ids, IReadOnlySet<string> userIds)
         {
             Secure(c, tx);
             int messages = 0, attachments = 0;
             var hashes = new HashSet<string>(StringComparer.Ordinal);
+            var batch = ids.ToHashSet(StringComparer.Ordinal);
+            var platformIds = ids.Select(CorpusIds.Native).ToHashSet(StringComparer.Ordinal);
             foreach (var chunk in ids.Chunk(400))
             {
                 var (list, args) = SqlHelpers.InList(chunk, "$m");
+                // Somebody else's reply stays, but not the copy of this message (its author and text) that its payload carries.
+                foreach (var (reply, raw) in c.Query(tx, $"SELECT message_id, raw_json FROM messages WHERE reply_to_message_id IN ({list}) AND raw_json IS NOT NULL",
+                             r => (r.GetString(0), r.GetString(1)), args))
+                    if (!batch.Contains(reply) && RawPayloadScrub.Scrub(raw, userIds, platformIds) is { } scrubbed)
+                        c.Exec(tx, "UPDATE messages SET raw_json=$j WHERE message_id=$m", ("$j", scrubbed), ("$m", reply));
                 hashes.UnionWith(c.Query(tx, $"SELECT DISTINCT cas_sha256 FROM attachments WHERE cas_sha256 IS NOT NULL AND message_id IN ({list})", r => r.GetString(0), args));
                 foreach (string table in MessageChildTables) c.Exec(tx, $"DELETE FROM {table} WHERE message_id IN ({list})", args);
                 attachments += c.Exec(tx, $"DELETE FROM attachments WHERE message_id IN ({list})", args);
@@ -474,6 +528,44 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.DataControls
             }
             var (files, left) = RemoveUnreferencedMedia(c, tx, hashes);
             return (messages, attachments, files, left);
+        }
+
+        /// <summary>A batch's attachments, and the stored files among them that nothing outside the batch refers to.</summary>
+        private sealed record BatchMedia(List<string> Attachments, List<string> LastUses);
+
+        private static BatchMedia MediaOf(SqliteConnection corpus, IReadOnlyList<string> ids)
+        {
+            if (ids.Count == 0) return new BatchMedia(new List<string>(), new List<string>());
+            var rows = corpus.QueryIn(null, "SELECT attachment_id, cas_sha256 FROM attachments WHERE message_id IN ({keys})", ids, r => (Id: r.GetString(0), Sha: r.GetStringOrNull(1)));
+            var batch = ids.ToHashSet(StringComparer.Ordinal);
+            // The same file posted by someone else keeps its text, caption and the like: those belong to that copy too.
+            var lastUses = rows.Select(a => a.Sha).OfType<string>().Distinct(StringComparer.Ordinal)
+                .Where(sha => corpus.Query(null, "SELECT message_id FROM attachments WHERE cas_sha256=$s", r => r.GetString(0), ("$s", sha)).All(batch.Contains)
+                              && corpus.Scalar<long>(null, "SELECT COUNT(*) FROM identity_avatars WHERE cas_sha256=$s", ("$s", sha)) == 0)
+                .ToList();
+            return new BatchMedia(rows.Select(a => a.Id).ToList(), lastUses);
+        }
+
+        /// <summary>What was read from a batch's media: its OCR, transcript and caption labels (the media search index follows
+        /// them), and the text and caption caches of the files only it used. The image vectors go with the batch's other vectors.</summary>
+        private static int RemoveMediaDerived(SqliteConnection c, SqliteTransaction tx, BatchMedia media)
+        {
+            int n = 0;
+            foreach (var chunk in media.Attachments.Chunk(400))
+            {
+                var (list, args) = SqlHelpers.InList(chunk, "$a");
+                n += c.Exec(tx, $"DELETE FROM labels WHERE item_kind='attachment' AND item_id IN ({list})", args);
+            }
+            foreach (string table in new[] { "media_text", "media_caption" })
+            {
+                if (!TableExists(c, tx, table)) continue;
+                foreach (var chunk in media.LastUses.Chunk(400))
+                {
+                    var (list, args) = SqlHelpers.InList(chunk, "$s");
+                    n += c.Exec(tx, $"DELETE FROM {table} WHERE sha256 IN ({list})", args);
+                }
+            }
+            return n;
         }
 
         /// <summary>Removes stored files that nothing refers to any more (neither an attachment nor an avatar).</summary>
@@ -522,9 +614,17 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.DataControls
             }
             foreach (string table in new[] { "reactions", "poll_votes", "presence_events", "voice_sessions", "typing_events", "member_events", "conversation_members", "identity_names", "identity_avatars" })
                 ByIdentity(table);
+            var userIds = t.Identities.Select(CorpusIds.Native).ToHashSet(StringComparer.Ordinal);
             foreach (var chunk in t.Identities.Chunk(400))
             {
                 var (list, args) = SqlHelpers.InList(chunk, "$i");
+                // Somebody else's message stays, but not the user objects of theirs that its payload carries for the mention.
+                foreach (var (message, raw) in c.Query(tx, $"""
+                             SELECT m.message_id, m.raw_json FROM messages m WHERE m.raw_json IS NOT NULL
+                             AND m.message_id IN (SELECT message_id FROM message_mentions WHERE target_kind='user' AND target_id IN ({list}))
+                             """, r => (r.GetString(0), r.GetString(1)), args))
+                    if (RawPayloadScrub.Scrub(raw, userIds) is { } scrubbed)
+                        c.Exec(tx, "UPDATE messages SET raw_json=$j WHERE message_id=$m", ("$j", scrubbed), ("$m", message));
                 n += c.Exec(tx, $"DELETE FROM message_mentions WHERE target_kind='user' AND target_id IN ({list})", args);
                 // What the importer set aside because it could not place it may still hold their rows: those name the account
                 // as a whole value (the platform's user id, or the account as v3 names it), never as part of another.
