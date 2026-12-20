@@ -103,8 +103,18 @@ namespace Omnipotent.Services.AccountRegistry
                     return;
                 }
 
-                var accounts = store.List();
-                var list = accounts.Select(a => new
+                // A decrypted listing is never cached: a hit would serve secrets as they were and
+                // skip the audit line below. Secrets come from the same single read as the list.
+                if (reveal) Services.KliveAPI.Caching.CacheDeps.MarkUncacheable("decrypted account secrets");
+                var revealed = reveal ? store.ListWithDecryptedSecrets() : null;
+                var accounts = revealed?.Select(r => r.Account).ToList() ?? store.List();
+                string SecretValue(int accountIndex, int secretIndex)
+                {
+                    if (revealed == null) return "••••••";
+                    var values = revealed[accountIndex].SecretValues;
+                    return secretIndex < values.Count ? values[secretIndex] ?? "" : "";
+                }
+                var list = accounts.Select((a, ai) => new
                 {
                     a.AccountID,
                     a.ServiceKey,
@@ -119,15 +129,17 @@ namespace Omnipotent.Services.AccountRegistry
                     a.CreatedAt,
                     a.UpdatedAt,
                     a.LastUsedAt,
-                    Secrets = a.Secrets.Select(s => new
+                    Secrets = a.Secrets.Select((s, si) => new
                     {
                         s.Name,
                         s.UpdatedAt,
-                        Value = reveal ? (store.GetDecryptedSecret(a.AccountID, s.Name) ?? "") : "••••••",
+                        Value = SecretValue(ai, si),
                         Placeholder = $"{{account:{a.ServiceKey}/{a.Username}/{s.Name}}}",
                     }).ToList(),
                 }).ToList();
-                await req.ReturnResponse(Json(list));
+                await req.ReturnResponse(Json(list), headers: reveal
+                    ? new System.Collections.Specialized.NameValueCollection { { "Cache-Control", "no-store" } }
+                    : null);
 
                 if (reveal && audit != null)
                 {

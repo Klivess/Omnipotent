@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using Newtonsoft.Json;
 using Omnipotent.Data_Handling;
+using Omnipotent.Services.KliveAPI.Caching;
 
 namespace Omnipotent.Services.AccountRegistry
 {
@@ -35,6 +36,8 @@ namespace Omnipotent.Services.AccountRegistry
         private readonly object gate = new();
         private byte[]? rootKey;
         private readonly object rootKeyGate = new();
+        private readonly string cacheKey;
+        private string? lastLoadFailure;
 
         // {account:<service>/<field>} or {account:<service>/<username>/<field>}. The ':' and '/'
         // are absent from the vault/EncryptedMemory {name} regex, so the two can never collide.
@@ -48,6 +51,7 @@ namespace Omnipotent.Services.AccountRegistry
             Directory.CreateDirectory(dir);
             indexPath = OmniPaths.GetPath(OmniPaths.GlobalPaths.AccountRegistryIndexFile);
             rootKeyPath = OmniPaths.GetPath(OmniPaths.GlobalPaths.AccountRegistryRootKeyFile);
+            cacheKey = CacheKeyFor(indexPath);
         }
 
         internal AccountRegistryStore(Action<string> log, string indexPath, string rootKeyPath)
@@ -57,7 +61,11 @@ namespace Omnipotent.Services.AccountRegistry
             this.rootKeyPath = Path.GetFullPath(rootKeyPath);
             Directory.CreateDirectory(Path.GetDirectoryName(this.indexPath)!);
             Directory.CreateDirectory(Path.GetDirectoryName(this.rootKeyPath)!);
+            cacheKey = CacheKeyFor(this.indexPath);
         }
+
+        // Response-cache dependency for everything read from this index (see CacheDeps).
+        private static string CacheKeyFor(string path) => "accountregistry:" + Path.GetFullPath(path).ToLowerInvariant();
 
         // ── service normalization / dedup key ──
 
@@ -328,6 +336,22 @@ namespace Omnipotent.Services.AccountRegistry
             }
         }
 
+        /// <summary>An account with each of its secrets decrypted, in the order of <c>Account.Secrets</c>
+        /// (null where a secret cannot be decrypted).</summary>
+        public record RevealedAccount(RegisteredAccount Account, List<string?> SecretValues);
+
+        /// <summary>
+        /// Every account with its secrets decrypted, from one read of the index. ONLY for the
+        /// Klives-only reveal listing; never returned to a model.
+        /// </summary>
+        public List<RevealedAccount> ListWithDecryptedSecrets()
+        {
+            List<RegisteredAccount> all;
+            lock (gate) all = LoadLocked();
+            return all.Select(a => new RevealedAccount(Clone(a),
+                a.Secrets.Select(s => Decrypt(a.AccountID, s.CipherB64)).ToList())).ToList();
+        }
+
         /// <summary>Decrypts a secret. ONLY called host-side (typing/reveal); never returned to a model.</summary>
         public string? GetDecryptedSecret(string accountID, string secretName)
         {
@@ -453,7 +477,8 @@ namespace Omnipotent.Services.AccountRegistry
             if (string.IsNullOrEmpty(text) || !text.Contains("{account:", StringComparison.OrdinalIgnoreCase))
                 return text ?? "";
             List<RegisteredAccount> all;
-            lock (gate) all = LoadLocked();
+            try { lock (gate) all = LoadLocked(); }
+            catch { return text; }
             return PlaceholderRegex.Replace(text, m =>
             {
                 try
@@ -544,6 +569,7 @@ namespace Omnipotent.Services.AccountRegistry
             string tmp = indexPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
             File.WriteAllText(tmp, JsonConvert.SerializeObject(accounts, Formatting.Indented));
             File.Move(tmp, indexPath, overwrite: true);
+            CacheDeps.Bump(cacheKey);
 
             return $"{clearedSecrets} unreadable secret(s) across {touchedAccounts} account(s); " +
                    $"full snapshot at {Path.GetFileName(snapshot)}";
@@ -636,18 +662,40 @@ namespace Omnipotent.Services.AccountRegistry
         private static RegisteredAccount Clone(RegisteredAccount a)
             => JsonConvert.DeserializeObject<RegisteredAccount>(JsonConvert.SerializeObject(a))!;
 
+        /// <summary>
+        /// Reads the index. Only a missing file reads as empty: every writer saves the list it loaded
+        /// over the whole file, so a file that exists but cannot be read or parsed (held by a scanner,
+        /// damaged, or holding a value this build does not know) throws instead, the file is left
+        /// exactly as it is, and nothing is written until it reads again.
+        /// </summary>
         private List<RegisteredAccount> LoadLocked()
         {
             // Resolve the root key BEFORE reading the index. Key recovery can rewrite the index
             // (parking ciphertext that can never be decrypted again), and a caller holding a list
             // read beforehand would save that stale copy straight back over the repair.
             RootKey();
+            CacheDeps.NoteRead(cacheKey);
             if (!File.Exists(indexPath)) return new();
-            try { return WithCurrentOwners(JsonConvert.DeserializeObject<List<RegisteredAccount>>(File.ReadAllText(indexPath)) ?? new()); }
+            try
+            {
+                string json;
+                for (int attempt = 0; ; attempt++)
+                {
+                    // Same transient locks SaveLocked retries through.
+                    try { json = File.ReadAllText(indexPath); break; }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException && attempt < 5) { Thread.Sleep(15); }
+                }
+                var accounts = WithCurrentOwners(JsonConvert.DeserializeObject<List<RegisteredAccount>>(json) ?? new());
+                lastLoadFailure = null;
+                return accounts;
+            }
             catch (Exception ex)
             {
-                log($"AccountRegistryStore: failed to load {indexPath} ({ex.Message}) — starting empty, file preserved.");
-                return new();
+                string message = $"The account registry at {indexPath} could not be read ({ex.Message}). " +
+                                 "The file was left untouched and nothing was saved; try again, or repair or restore it.";
+                if (message != lastLoadFailure) log("AccountRegistryStore: " + message);
+                lastLoadFailure = message;
+                throw new InvalidOperationException(message, ex);
             }
         }
 
@@ -683,6 +731,7 @@ namespace Omnipotent.Services.AccountRegistry
                 try { File.Move(tmp, indexPath, overwrite: true); break; }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException && attempt < 5) { Thread.Sleep(15); }
             }
+            CacheDeps.Bump(cacheKey);
         }
     }
 }
