@@ -1,4 +1,5 @@
 ﻿using DSharpPlus;
+using DSharpPlus.AsyncEvents;
 using DSharpPlus.Entities;
 using DSharpPlus.EventArgs;
 using Humanizer;
@@ -57,46 +58,54 @@ namespace Omnipotent.Services.Notifications
 
             List<DiscordComponent> components = new();
 
+            // Ids are unique per prompt so a press can only ever reach the prompt that drew the button.
+            string promptID = Guid.NewGuid().ToString("N");
             List<string> buttonIDs = new();
+            int index = 0;
             foreach (var button in buttonsInfo)
             {
-                string id = button.Key + RandomGeneration.GenerateRandomLengthOfNumbers(5);
+                string id = $"{promptID}-{index++}";
                 buttonIDs.Add(id);
                 components.Add(new DSharpPlus.Entities.DiscordButtonComponent(button.Value, id, button.Key));
             }
             embedBuilder.AddComponents(components.ToArray());
-            bool cancelled = false;
-            string submitted = "";
 
             var message = await KliveBotDiscord.SendMessageToKlives(embedBuilder);
 
-            CancellationTokenSource token = new();
-
-            KliveBotDiscord.Client.ComponentInteractionCreated += async (s, e) =>
+            TaskCompletionSource<string> completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            AsyncEventHandler<DiscordClient, ComponentInteractionCreateEventArgs> onPressed = async (s, e) =>
             {
-                for (global::System.Int32 i = 0; i < buttonIDs.Count; i++)
+                int i = buttonIDs.IndexOf(e.Id);
+                if (i < 0) return;
+                // Record the answer before acknowledging, so a failed acknowledgement cannot lose the press.
+                completion.TrySetResult(buttonsInfo.ElementAt(i).Key);
+                try
                 {
-                    if (e.Id == buttonIDs[i])
-                    {
-                        token.Cancel();
-                        DiscordInteractionResponseBuilder builder = new();
-                        builder.WithContent($"Submitted! ||option: {e.Id}||");
-                        await e.Interaction.CreateResponseAsync(InteractionResponseType.ChannelMessageWithSource, builder);
-                        submitted = buttonsInfo.ElementAt(i).Key;
-                        break;
-                    }
+                    DiscordInteractionResponseBuilder builder = new();
+                    builder.WithContent($"Submitted! ||option: {buttonsInfo.ElementAt(i).Key}||");
+                    await e.Interaction.CreateResponseAsync(InteractionResponseType.ChannelMessageWithSource, builder);
+                }
+                catch (Exception ex)
+                {
+                    await ServiceLogError(ex, "Failed to acknowledge a Discord button prompt press", false);
                 }
             };
-            Stopwatch countdown = Stopwatch.StartNew();
-            while (submitted == "")
+
+            var client = KliveBotDiscord.Client;
+            client.ComponentInteractionCreated += onPressed;
+            try
             {
-                if (countdown.Elapsed >= timeToAnswer)
-                {
-                    await message.RespondAsync("Prompt timed out. KliveBot will make do on its own.");
-                    throw new TimeoutException("No response to prompt.");
-                }
+                return await completion.Task.WaitAsync(timeToAnswer);
             }
-            return submitted;
+            catch (TimeoutException)
+            {
+                await message.RespondAsync("Prompt timed out. KliveBot will make do on its own.");
+                throw new TimeoutException("No response to prompt.");
+            }
+            finally
+            {
+                client.ComponentInteractionCreated -= onPressed;
+            }
         }
         public async Task<string> SendTextPromptToKlivesDiscord(string title, string description, TimeSpan timeToAnswer, string modalTitle = "", string modalPlaceholder = "")
         {
@@ -135,8 +144,9 @@ namespace Omnipotent.Services.Notifications
             var embedBuilder = KliveBotDiscord.MakeSimpleEmbed($"Notification: {title}", description, DSharpPlus.Entities.DiscordColor.DarkBlue);
 
 
-            string buttonID = RandomGeneration.GenerateRandomLengthOfNumbers(5);
-            string modalID = RandomGeneration.GenerateRandomLengthOfNumbers(5);
+            string promptID = Guid.NewGuid().ToString("N");
+            string buttonID = $"{promptID}-open";
+            string modalID = $"{promptID}-input";
 
             embedBuilder.AddComponents(new DiscordButtonComponent(ButtonStyle.Primary, buttonID, "Input Text"));
 
@@ -150,7 +160,7 @@ namespace Omnipotent.Services.Notifications
                 _pendingTextPrompts[normalizedTrackingId] = pending;
             }
 
-            KliveBotDiscord.Client.ComponentInteractionCreated += async (s, e) =>
+            AsyncEventHandler<DiscordClient, ComponentInteractionCreateEventArgs> onOpen = async (s, e) =>
             {
                 if (e.Id == buttonID)
                 {
@@ -162,17 +172,28 @@ namespace Omnipotent.Services.Notifications
                 }
             };
 
-            KliveBotDiscord.Client.ModalSubmitted += async (s, e) =>
+            AsyncEventHandler<DiscordClient, ModalSubmitEventArgs> onSubmitted = async (s, e) =>
             {
-                if (e.Values.ContainsKey(modalID))
+                if (e.Values.TryGetValue(modalID, out string submitted))
                 {
-                    DiscordInteractionResponseBuilder builder = new();
-                    string submitted = e.Values[modalID];
-                    builder.WithContent($"Submitted!");
-                    await e.Interaction.CreateResponseAsync(InteractionResponseType.ChannelMessageWithSource, builder);
+                    // Record the answer before acknowledging, so a failed acknowledgement cannot lose the reply.
                     pending.Completion.TrySetResult(submitted);
+                    try
+                    {
+                        DiscordInteractionResponseBuilder builder = new();
+                        builder.WithContent($"Submitted!");
+                        await e.Interaction.CreateResponseAsync(InteractionResponseType.ChannelMessageWithSource, builder);
+                    }
+                    catch (Exception ex)
+                    {
+                        await ServiceLogError(ex, "Failed to acknowledge a Discord text prompt reply", false);
+                    }
                 }
             };
+
+            var client = KliveBotDiscord.Client;
+            client.ComponentInteractionCreated += onOpen;
+            client.ModalSubmitted += onSubmitted;
 
             try
             {
@@ -185,6 +206,8 @@ namespace Omnipotent.Services.Notifications
             }
             finally
             {
+                client.ComponentInteractionCreated -= onOpen;
+                client.ModalSubmitted -= onSubmitted;
                 if (!string.IsNullOrEmpty(normalizedTrackingId))
                 {
                     _pendingTextPrompts.TryRemove(normalizedTrackingId, out _);
