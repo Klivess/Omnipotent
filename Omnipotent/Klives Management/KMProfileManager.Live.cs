@@ -5,6 +5,7 @@ using System.Text;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using Omnipotent.Profiles.Activity;
+using Omnipotent.Profiles.Credentials;
 using Omnipotent.Profiles.Permissions;
 using Omnipotent.Profiles.Sessions;
 
@@ -35,7 +36,7 @@ namespace Omnipotent.Profiles
             await api.CreateWebSocketRoute("/KMProfiles/SessionWatch", (context, socket, query, _) => HandleSessionWatchAsync(context, socket, query),
                 Perms.Public);
 
-            await api.CreateWebSocketRoute("/KMProfiles/admin/live", (context, socket, query, user) => HandleAdminLiveAsync(socket, query, user),
+            await api.CreateWebSocketRoute("/KMProfiles/admin/live", (context, socket, query, user) => HandleAdminLiveAsync(context, socket, query, user),
                 ProfilesPerms.ActivityLive);
         }
 
@@ -53,7 +54,17 @@ namespace Omnipotent.Profiles
 
             string ip = "";
             try { ip = Omnipotent.Services.OmniDefence.OmniDefence.ExtractClientIp(context.Request); } catch { }
-            var auth = Authenticate(query["authorization"] ?? context.Request.Headers["Authorization"], ip);
+            string? credential = ProfileCredentials.NormalizeCredential(query["authorization"] ?? context.Request.Headers["Authorization"]);
+            // Only session tokens are checked here. Answering SessionActive or ProfileNotFound to a
+            // password made this public socket an unthrottled, unrecorded oracle for guessing any
+            // profile's password. The site trades an old password cookie for a session token when
+            // it loads, so the tab simply reconnects.
+            if (credential != null && !ProfileCredentials.IsSessionToken(credential))
+            {
+                try { await socket.CloseOutputAsync(TryAgainLater, "Session token required", CancellationToken.None); } catch { }
+                return;
+            }
+            var auth = Authenticate(credential, ip);
             string? failure = auth.Profile == null
                 ? auth.Failure switch
                 {
@@ -205,8 +216,13 @@ namespace Omnipotent.Profiles
         /// Follow one profile live: an initial snapshot (presence, sessions), then every presence
         /// change, request and event as it happens.
         /// </summary>
-        private async Task HandleAdminLiveAsync(WebSocket socket, NameValueCollection query, KMProfile? viewer)
+        private async Task HandleAdminLiveAsync(HttpListenerContext context, WebSocket socket, NameValueCollection query, KMProfile? viewer)
         {
+            // The credential the socket opened with (KliveAPI's order: header, then query), checked
+            // again on every pass so a revoked or expired session, or a changed password, ends the
+            // stream rather than only a lost grant.
+            string? credential = string.IsNullOrWhiteSpace(context.Request.Headers["Authorization"])
+                ? query["authorization"] : context.Request.Headers["Authorization"];
             var target = GetProfileByIDFast(query["profileId"]);
             if (viewer == null || target == null)
             {
@@ -288,7 +304,10 @@ namespace Omnipotent.Profiles
                         // Keep-alive: refresh the presence card even when nothing happened.
                         await SendAsync(socket, JsonConvert.SerializeObject(new { type = "presence", change = "tick", presence = Presence.Summarize(profileId, DateTime.UtcNow) }, ApiJson), closed.Token);
                     }
-                    // Stop following a profile the viewer may no longer watch.
+                    // Stop following a profile the viewer may no longer watch, or once the session
+                    // the socket opened with has been revoked or has expired.
+                    var current = Authenticate(credential, touch: false);
+                    if (current.Profile == null || current.Profile.UserID != viewer.UserID) break;
                     var liveViewer = GetProfileByIDFast(viewer.UserID);
                     if (!AccessEvaluator.Can(liveViewer, ProfilesPerms.ActivityLive)) break;
                 }

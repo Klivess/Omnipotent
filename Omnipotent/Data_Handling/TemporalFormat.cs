@@ -82,18 +82,29 @@ namespace Omnipotent.Data_Handling
             var m = DurationRegex.Match(text);
             if (!m.Success || (!m.Groups[1].Success && !m.Groups[2].Success && !m.Groups[3].Success && !m.Groups[4].Success))
                 return false;
-            duration =
-                TimeSpan.FromDays(m.Groups[1].Success ? int.Parse(m.Groups[1].Value) : 0) +
-                TimeSpan.FromHours(m.Groups[2].Success ? int.Parse(m.Groups[2].Value) : 0) +
-                TimeSpan.FromMinutes(m.Groups[3].Success ? int.Parse(m.Groups[3].Value) : 0) +
-                TimeSpan.FromSeconds(m.Groups[4].Success ? int.Parse(m.Groups[4].Value) : 0);
+            // \d+ is unbounded: a number or total too large for a TimeSpan is "could not parse",
+            // never an exception thrown into the agent tool that asked.
+            long days = 0, hours = 0, minutes = 0, seconds = 0;
+            if ((m.Groups[1].Success && !long.TryParse(m.Groups[1].Value, out days))
+                || (m.Groups[2].Success && !long.TryParse(m.Groups[2].Value, out hours))
+                || (m.Groups[3].Success && !long.TryParse(m.Groups[3].Value, out minutes))
+                || (m.Groups[4].Success && !long.TryParse(m.Groups[4].Value, out seconds)))
+                return false;
+            try
+            {
+                long totalSeconds = checked(days * 86_400 + hours * 3_600 + minutes * 60 + seconds);
+                if (totalSeconds > (long)TimeSpan.MaxValue.TotalSeconds) return false;
+                duration = TimeSpan.FromTicks(checked(totalSeconds * TimeSpan.TicksPerSecond));
+            }
+            catch (OverflowException) { return false; }
             return duration > TimeSpan.Zero;
         }
 
         /// <summary>
         /// Parses a FUTURE instant for scheduling: "in 2h30m"/"45m" (relative to now), or an absolute
-        /// date-time treated as UTC ("2026-07-15 09:00"). A time-of-day with no year ("09:00") that
-        /// falls in the past rolls forward to the next occurrence; an explicitly dated past instant
+        /// date-time treated as UTC ("2026-07-15 09:00"). A time-of-day ("09:00") or a month and day
+        /// with no year ("Jan 5 09:00") that falls in the past rolls forward to its next occurrence
+        /// (tomorrow, or that date next year); an explicitly dated past instant
         /// is returned as-is for the caller to reject with a useful message.
         /// </summary>
         public static bool TryParseFutureInstant(string? text, DateTime nowUtc, out DateTime instantUtc)
@@ -102,30 +113,77 @@ namespace Omnipotent.Data_Handling
             if (string.IsNullOrWhiteSpace(text)) return false;
             if (TryParseDuration(text, out var span))
             {
+                if (span > DateTime.MaxValue - nowUtc) return false;
                 instantUtc = nowUtc + span;
                 return true;
+            }
+            // A 4-digit year, or a third two-digit date part ("1/5/27"), names the year.
+            bool hasExplicitYear = System.Text.RegularExpressions.Regex.IsMatch(text, @"\d{4}")
+                || System.Text.RegularExpressions.Regex.IsMatch(text, @"\d{1,2}\s*[-/]\s*\d{1,2}\s*[-/]\s*\d{2}\b");
+            bool hasDateComponent = hasExplicitYear
+                || System.Text.RegularExpressions.Regex.IsMatch(text, @"\d{1,2}\s*[-/]\s*\d{1,2}")
+                || System.Text.RegularExpressions.Regex.IsMatch(text, @"(?i)\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)");
+            if (hasDateComponent && !hasExplicitYear)
+            {
+                // Month and day with no year ("Jan 5 09:00", "01/05 09:00"). DateTime.TryParse is no
+                // guide here: it reads "Jan 5 09:00" as 05:09 today and refuses "01/05 09:00". Read
+                // the exact forms instead; the next occurrence is that date in the caller's year or a
+                // later one, never the past date walked forward a day at a time to tomorrow.
+                if (!TryParseMonthDay(text, out int month, out int day, out TimeSpan timeOfDay)) return false;
+                for (int year = nowUtc.Year; year <= nowUtc.Year + 8 && year <= DateTime.MaxValue.Year; year++)
+                {
+                    if (day > DateTime.DaysInMonth(year, month)) continue; // 29 Feb
+                    var candidate = new DateTime(year, month, day, 0, 0, 0, DateTimeKind.Utc) + timeOfDay;
+                    if (candidate > nowUtc) { instantUtc = candidate; return true; }
+                }
+                return false;
             }
             if (DateTime.TryParse(text, System.Globalization.CultureInfo.InvariantCulture,
                 System.Globalization.DateTimeStyles.AssumeUniversal | System.Globalization.DateTimeStyles.AdjustToUniversal,
                 out var parsed))
             {
-                bool hasExplicitYear = System.Text.RegularExpressions.Regex.IsMatch(text, @"\d{4}");
-                bool hasDateComponent = hasExplicitYear
-                    || System.Text.RegularExpressions.Regex.IsMatch(text, @"\d{1,2}\s*[-/]\s*\d{1,2}")
-                    || System.Text.RegularExpressions.Regex.IsMatch(text, @"(?i)\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)");
                 if (!hasDateComponent)
                 {
                     // Bare time-of-day: DateTime.TryParse resolves "09:00" against the
                     // machine's real today, but the instant must be anchored to the
                     // caller's reference date (they can differ — tests, replays).
                     parsed = DateTime.SpecifyKind(nowUtc.Date + parsed.TimeOfDay, DateTimeKind.Utc);
-                }
-                if (!hasExplicitYear)
                     while (parsed <= nowUtc) parsed = parsed.AddDays(1);
+                }
                 instantUtc = parsed;
                 return true;
             }
             return false;
+        }
+
+        private static readonly string[] MonthDayFormats = BuildMonthDayFormats();
+
+        private static string[] BuildMonthDayFormats()
+        {
+            string[] dates = { "MMM d", "MMMM d", "d MMM", "d MMMM", "M/d", "M-d" };
+            string[] times = { "", " H:mm", " H:mm:ss", " h:mm tt", " htt", " h tt" };
+            var formats = new List<string>();
+            foreach (var d in dates)
+                foreach (var t in times)
+                    formats.Add("yyyy " + d + t);
+            return formats.ToArray();
+        }
+
+        /// <summary>Reads a month and day with no year ("Jan 5", "5 January 09:00", "01/05 9:30 pm").</summary>
+        private static bool TryParseMonthDay(string text, out int month, out int day, out TimeSpan timeOfDay)
+        {
+            month = day = 0;
+            timeOfDay = default;
+            string normal = System.Text.RegularExpressions.Regex.Replace(text.Replace(',', ' '), @"(?i)\bat\b", " ");
+            normal = System.Text.RegularExpressions.Regex.Replace(normal, @"\s+", " ").Trim();
+            // A leap year, so "Feb 29" reads; the caller picks the real year.
+            if (!DateTime.TryParseExact("2000 " + normal, MonthDayFormats, System.Globalization.CultureInfo.InvariantCulture,
+                    System.Globalization.DateTimeStyles.None, out var value))
+                return false;
+            month = value.Month;
+            day = value.Day;
+            timeOfDay = value.TimeOfDay;
+            return true;
         }
 
         /// <summary>
@@ -138,6 +196,7 @@ namespace Omnipotent.Data_Handling
             if (string.IsNullOrWhiteSpace(text)) return false;
             if (TryParseDuration(text, out var span))
             {
+                if (span > nowUtc - DateTime.MinValue) return false;
                 instantUtc = nowUtc - span;
                 return true;
             }

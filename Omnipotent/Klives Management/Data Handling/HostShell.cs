@@ -124,17 +124,26 @@ namespace Omnipotent.Data_Handling
             };
 
             using var proc = new Process { StartInfo = psi };
-            var stdout = new StringBuilder();
-            var stderr = new StringBuilder();
-            proc.OutputDataReceived += (_, e) => { if (e.Data != null) stdout.AppendLine(e.Data); };
-            proc.ErrorDataReceived += (_, e) => { if (e.Data != null) stderr.AppendLine(e.Data); };
+            // Output is kept as a bounded head and tail, never whole: a script printing gigabytes
+            // (a huge Get-Content, an endless loop) used to grow inside the shared process until
+            // the timeout, which can run to 15 minutes.
+            var stdout = new BoundedCapture();
+            var stderr = new BoundedCapture();
 
             if (!proc.Start())
                 return new ShellResult(-1, "", $"Failed to start {exe}.", false, label);
-            proc.BeginOutputReadLine();
-            proc.BeginErrorReadLine();
 
-            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            using var outputLimit = new CancellationTokenSource();
+            void CheckOutputLimit()
+            {
+                if (stdout.TotalChars + stderr.TotalChars <= MaxOutputChars) return;
+                try { outputLimit.Cancel(); } catch (ObjectDisposedException) { }
+            }
+            var pumps = Task.WhenAll(
+                PumpAsync(proc.StandardOutput, stdout, CheckOutputLimit),
+                PumpAsync(proc.StandardError, stderr, CheckOutputLimit));
+
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct, outputLimit.Token);
             timeoutCts.CancelAfter(timeout);
             try
             {
@@ -145,22 +154,107 @@ namespace Omnipotent.Data_Handling
                     proc.StandardInput.Close();
                 }
                 await proc.WaitForExitAsync(timeoutCts.Token);
+                // Read to the end of both pipes, so the last lines are captured.
+                await pumps.WaitAsync(timeoutCts.Token);
             }
             catch (OperationCanceledException)
             {
                 try { proc.Kill(entireProcessTree: true); } catch { }
                 // Give the readers a beat to flush what was produced before the kill.
-                try { await Task.Delay(150, CancellationToken.None); } catch { }
+                try { await pumps.WaitAsync(TimeSpan.FromMilliseconds(500), CancellationToken.None); } catch { }
                 bool byCaller = ct.IsCancellationRequested;
                 if (byCaller) ct.ThrowIfCancellationRequested();
+                if (outputLimit.IsCancellationRequested)
+                    return new ShellResult(-1, stdout.ToString(),
+                        $"Output passed {MaxOutputChars / (1024 * 1024)}M characters; process tree killed.\n" + stderr,
+                        false, label);
                 return new ShellResult(-1, stdout.ToString(),
                     $"Timed out after {timeout.TotalSeconds:0}s.\n" + stderr,
                     true, label);
             }
-            // WaitForExitAsync returns when the process exits, but the async readers may have one
-            // more callback queued; a short join ensures the last lines are captured.
-            try { await Task.Delay(50, CancellationToken.None); } catch { }
             return new ShellResult(proc.ExitCode, stdout.ToString(), stderr.ToString(), false, label);
+        }
+
+        /// <summary>Past this much combined output the process tree is killed: nothing reads it all.</summary>
+        private const long MaxOutputChars = 256L * 1024 * 1024;
+
+        private static async Task PumpAsync(StreamReader reader, BoundedCapture capture, Action afterChunk)
+        {
+            var buffer = new char[8192];
+            try
+            {
+                int read;
+                while ((read = await reader.ReadAsync(buffer.AsMemory())) > 0)
+                {
+                    capture.Append(buffer.AsSpan(0, read));
+                    afterChunk();
+                }
+            }
+            catch (ObjectDisposedException) { }
+            catch (IOException) { }
+        }
+
+        /// <summary>
+        /// Keeps the first and last 64K characters of a stream plus a count of what was dropped
+        /// between them. Callers cap the text far lower than this before an agent sees it.
+        /// </summary>
+        private sealed class BoundedCapture
+        {
+            private const int HeadChars = 64 * 1024;
+            private const int TailChars = 64 * 1024;
+            private readonly object gate = new();
+            private readonly StringBuilder head = new();
+            private readonly char[] tail = new char[TailChars];
+            private int tailStart, tailCount;
+            private long dropped, total;
+
+            public long TotalChars { get { lock (gate) return total; } }
+
+            public void Append(ReadOnlySpan<char> data)
+            {
+                lock (gate)
+                {
+                    total += data.Length;
+                    int toHead = Math.Min(HeadChars - head.Length, data.Length);
+                    if (toHead > 0)
+                    {
+                        head.Append(data[..toHead]);
+                        data = data[toHead..];
+                    }
+                    if (data.Length == 0) return;
+                    if (data.Length >= TailChars)
+                    {
+                        dropped += tailCount + data.Length - TailChars;
+                        data[^TailChars..].CopyTo(tail);
+                        tailStart = 0;
+                        tailCount = TailChars;
+                        return;
+                    }
+                    int overflow = Math.Max(0, tailCount + data.Length - TailChars);
+                    dropped += overflow;
+                    tailStart = (tailStart + overflow) % TailChars;
+                    tailCount -= overflow;
+                    int writeAt = (tailStart + tailCount) % TailChars;
+                    int first = Math.Min(data.Length, TailChars - writeAt);
+                    data[..first].CopyTo(tail.AsSpan(writeAt));
+                    data[first..].CopyTo(tail.AsSpan(0));
+                    tailCount += data.Length;
+                }
+            }
+
+            public override string ToString()
+            {
+                lock (gate)
+                {
+                    var sb = new StringBuilder(head.Length + tailCount + 80);
+                    sb.Append(head);
+                    if (dropped > 0) sb.Append($"\n[... {dropped:N0} characters of output dropped ...]\n");
+                    int first = Math.Min(tailCount, TailChars - tailStart);
+                    sb.Append(tail, tailStart, first);
+                    sb.Append(tail, 0, tailCount - first);
+                    return sb.ToString();
+                }
+            }
         }
 
         /// <summary>Resolves an executable name against PATH (and PATHEXT-less direct hit), else null.</summary>
@@ -281,13 +375,18 @@ namespace Omnipotent.Data_Handling
             var cmdLine = new System.Text.StringBuilder(commandLine);
             var si = new DetachStartupInfo { cb = (uint)System.Runtime.InteropServices.Marshal.SizeOf<DetachStartupInfo>() };
             var pi = new DetachProcessInfo();
-            bool ok = await Task.Run(() => CreateProcessW(
-                null, cmdLine, IntPtr.Zero, IntPtr.Zero, false,
-                CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB,
-                IntPtr.Zero, dir, ref si, out pi));
+            // The last error is per thread: read it inside the lambda, on the thread that made the
+            // call, not after the await, which may resume elsewhere.
+            var (ok, winErr) = await Task.Run(() =>
+            {
+                bool started = CreateProcessW(
+                    null, cmdLine, IntPtr.Zero, IntPtr.Zero, false,
+                    CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB,
+                    IntPtr.Zero, dir, ref si, out pi);
+                return (started, started ? 0 : System.Runtime.InteropServices.Marshal.GetLastWin32Error());
+            });
             if (!ok)
             {
-                int winErr = System.Runtime.InteropServices.Marshal.GetLastWin32Error();
                 // ACCESS_DENIED (5) means this process is a NON-PRIMARY member of a job object, so the OS
                 // refuses CREATE_BREAKAWAY_FROM_JOB. Fall back to a plain no-window child: it still escapes
                 // the caller's timeout/kill via the sentinel-file contract, it just stays in the parent job
@@ -296,13 +395,17 @@ namespace Omnipotent.Data_Handling
                 {
                     si = new DetachStartupInfo { cb = (uint)System.Runtime.InteropServices.Marshal.SizeOf<DetachStartupInfo>() };
                     pi = new DetachProcessInfo();
-                    ok = await Task.Run(() => CreateProcessW(
-                        null, cmdLine, IntPtr.Zero, IntPtr.Zero, false,
-                        CREATE_NO_WINDOW,
-                        IntPtr.Zero, dir, ref si, out pi));
-                    if (!ok)
+                    var (fallbackOk, fallbackErr) = await Task.Run(() =>
+                    {
+                        bool started = CreateProcessW(
+                            null, cmdLine, IntPtr.Zero, IntPtr.Zero, false,
+                            CREATE_NO_WINDOW,
+                            IntPtr.Zero, dir, ref si, out pi);
+                        return (started, started ? 0 : System.Runtime.InteropServices.Marshal.GetLastWin32Error());
+                    });
+                    if (!fallbackOk)
                         throw new System.ComponentModel.Win32Exception(
-                            System.Runtime.InteropServices.Marshal.GetLastWin32Error(), "Failed to start detached " + label + " (fallback).");
+                            fallbackErr, "Failed to start detached " + label + " (fallback).");
                 }
                 else
                 {
