@@ -228,6 +228,10 @@ namespace Omnipotent.Tests.OmniBlox
         public bool Firewall { get; set; } = true;
         /// <summary>Refuse every pass/product update with a 500, to exercise retries.</summary>
         public bool RefuseProductUpdates { get; set; }
+        /// <summary>The next game-pass or developer-product create is made, but its answer is lost (a 502).</summary>
+        public bool LoseNextCreateAnswer { get; set; }
+        /// <summary>Every game pass and developer product made, in order.</summary>
+        public List<(bool GamePass, long Id, string Name)> Created { get; } = new();
         private long nextVersion = 1, nextId = 7000;
 
         // ── The owner's session (users, publish and the questionnaire service) ──
@@ -511,10 +515,23 @@ namespace Omnipotent.Tests.OmniBlox
                 return Json(JObject.Parse($"{{\"path\":\"universes/1/places/2/versions/1/luau-execution-sessions/s1/tasks/t1\",\"state\":\"COMPLETE\",\"output\":{EngineOutput}}}"));
             if (path.EndsWith("/logs"))
                 return Json(new { luauExecutionSessionTaskLogs = new[] { new { messages = new[] { "ok" } } } });
-            if (path.Contains("/game-passes/v1/") && request.Method == HttpMethod.Post)
-                return Json(new { gamePassId = nextId++, name = "pass" });
-            if (path.Contains("/developer-products/v2/") && request.Method == HttpMethod.Post)
-                return Json(new { productId = nextId++, name = "product" });
+            if (path.EndsWith("/game-passes/creator") && request.Method == HttpMethod.Get)
+                return Json(new { gamePasses = Created.Where(c => c.GamePass).Select(c => new { gamePassId = c.Id, name = c.Name }), nextPageToken = "" });
+            if (path.EndsWith("/developer-products/creator") && request.Method == HttpMethod.Get)
+                return Json(new { developerProducts = Created.Where(c => !c.GamePass).Select(c => new { productId = c.Id, name = c.Name }), nextPageToken = "" });
+            if ((path.Contains("/game-passes/v1/") || path.Contains("/developer-products/v2/")) && request.Method == HttpMethod.Post)
+            {
+                bool pass = path.Contains("/game-passes/v1/");
+                long id = nextId++;
+                var named = System.Text.RegularExpressions.Regex.Match(body, "name=\"?name\"?\r\n(?:[^\r\n]+\r\n)*\r\n([^\r\n]*)");
+                lock (Created) Created.Add((pass, id, named.Success ? named.Groups[1].Value : ""));
+                if (LoseNextCreateAnswer)
+                {
+                    LoseNextCreateAnswer = false;
+                    return new HttpResponseMessage(HttpStatusCode.BadGateway) { Content = new StringContent("{\"errors\":[{\"code\":0,\"message\":\"Bad gateway\"}]}", Encoding.UTF8, "application/json") };
+                }
+                return pass ? Json(new { gamePassId = id, name = "pass" }) : Json(new { productId = id, name = "product" });
+            }
             if (path.Contains("/game-passes/v1/") || path.Contains("/developer-products/v2/"))
                 return new HttpResponseMessage(HttpStatusCode.NoContent) { Content = new StringContent("") };
             if (path.StartsWith("/cloud/v2/universes/") && request.Method == HttpMethod.Patch)

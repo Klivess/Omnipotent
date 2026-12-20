@@ -474,6 +474,10 @@ namespace Omnipotent.Services.OmniBlox.Core
         public bool Retired { get; set; }
         /// <summary>When Roblox confirmed it is off sale (null on products marked before that was checked).</summary>
         public DateTime? RetiredUtc { get; set; }
+        /// <summary>A create whose answer never came: Roblox may have made it, so the next sync adopts the one under its name before making another.</summary>
+        public DateTime? CreateUnconfirmedUtc { get; set; }
+        /// <summary>The icon last sent to Roblox, by content (an unchanged icon is not uploaded again).</summary>
+        public string? IconHash { get; set; }
     }
 
     /// <summary>The owner's decision at a launch gate.</summary>
@@ -498,6 +502,8 @@ namespace Omnipotent.Services.OmniBlox.Core
         public DateTime? LastPublishedUtc { get; set; }
         public bool IsPublic { get; set; }
         public DateTime? LaunchRequestedUtc { get; set; }
+        /// <summary>The owner took the game down or made it private while it was launching: it is paused, and when they resume it the launch puts its products back on sale.</summary>
+        public bool HeldByOwner { get; set; }
         public DateTime? LaunchApprovedUtc { get; set; }
         /// <summary>The owner played this revision and signed it off for marketing (the build gate).</summary>
         public int? SignoffRevision { get; set; }

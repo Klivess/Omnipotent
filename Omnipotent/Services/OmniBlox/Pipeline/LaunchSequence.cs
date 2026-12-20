@@ -23,6 +23,8 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
         {
             var now = ctx.Clock();
             void Step(string name) => ctx.Update(gameId, g => g.Publish.LastLaunchStep = name);
+            // The owner held it (taken down or made private while launching): nothing goes on Roblox until they resume it.
+            if (ctx.Game(gameId) is { Paused: true } paused) return (LaunchResult.Waiting, paused.WaitingReason ?? "paused by the owner");
 
             // 1. The key.
             Step("api key");
@@ -46,6 +48,18 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
             {
                 ctx.Update(gameId, g => { g.Store.ComplianceOk = false; g.Store.ComplianceNotes = compliance.Errors.Concat(compliance.Warnings).ToList(); g.Publish.LaunchRequestedUtc = null; });
                 return (LaunchResult.BackToMarketing, "compliance failed: " + string.Join("; ", compliance.Errors));
+            }
+
+            // Waiting on the owner or on Roblox, nothing about the place changes: the final build is not redone every recheck.
+            // The approval is asked only after the final build ran clean in Roblox's engine on this revision.
+            game = ctx.Game(gameId)!;
+            if (!Approvals.LaunchApproved(ctx, game) && StageGates.EnginePassed(game)
+                && ctx.Store.Read(s => s.Studio.OwnerTasks.Any(t => t.Status == OwnerTaskStatus.Open && t.Kind == OwnerTaskKind.LaunchApproval && t.GameId == gameId)))
+                return (LaunchResult.Waiting, "waiting for the owner's launch approval");
+            if (game.Publish.LastLaunchStep == "maturity rating" && Approvals.LaunchApproved(ctx, game) && StageGates.EnginePassed(game))
+            {
+                await StorePageChoresAsync(ctx, gameId, ct);
+                if (await PlayerReach.RatingGateAsync(ctx, gameId, slot, ct) is string stillUnrated) return (LaunchResult.Waiting, stillUnrated);
             }
 
             // 4. The final build and 5. the game running clean in Roblox's engine — before anything irreversible
@@ -90,10 +104,17 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
             Step("retire old products");
             await StorePageChores.RetireStaleProductsAsync(ctx, slot, ct);
 
-            // 7. Products exist on Roblox (ids are baked into the place's config).
+            // 7. Products exist on Roblox (ids are baked into the place's config). Those the owner took off sale when they
+            // held the launch go back on sale with it.
             Step("products");
+            if (ctx.Game(gameId)!.Publish.HeldByOwner)
+                ctx.Update(gameId, g =>
+                {
+                    foreach (var p in g.Products.Where(p => p.Retired && p.RobloxId != null)) { p.Retired = false; p.RetiredUtc = null; p.SyncedUtc = null; }
+                });
             var (productsChanged, refused) = await SyncProductsAsync(ctx, gameId, slot, all: false, ct);
             if (refused != null) return (LaunchResult.Waiting, refused);
+            if (ctx.Game(gameId)!.Publish.HeldByOwner) ctx.Update(gameId, g => g.Publish.HeldByOwner = false);
 
             // 8. The publish build: the same files (so the same revision, which the engine run above covers) with the
             // new product ids in its config.
@@ -125,17 +146,17 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
             // candidates, shown nowhere until a personalization is set up, and never on the store page.) Never blocks
             // the launch: what is not done now is finished from housekeeping, and the owner is asked only when it needs them.
             Step("icon, thumbnails and questionnaire");
-            await StorePageChores.IconAsync(ctx, gameId, ct);
-            await StorePageChores.QuestionnaireAsync(ctx, gameId, ct);
+            await StorePageChoresAsync(ctx, gameId, ct);
 
             // 11. A maturity rating. Roblox lets nobody but the creator play an unrated experience, so going public
             // without one launches a game no player can open (the first launch did, and nothing noticed for four days).
             Step("maturity rating");
             if (await PlayerReach.RatingGateAsync(ctx, gameId, slot, ct) is string unrated) return (LaunchResult.Waiting, unrated);
 
-            // 12. Publish and 13. go public.
+            // 12. Publish and 13. go public — unless the owner held the launch while this step ran.
             Step("publish");
             game = ctx.Game(gameId)!;
+            if (game.Paused) return (LaunchResult.Waiting, game.WaitingReason ?? "paused by the owner");
             if (game.Publish.LastPublishedRevision != revision)
             {
                 var published = await ctx.Cloud.PublishPlaceAsync(slot.UniverseId, slot.PlaceId, build.Compile.PlaceXml, isXml: true, publish: true, ct);
@@ -187,28 +208,51 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
         {
             var game = ctx.Game(gameId)!;
             bool changed = false;
+            byte[]? scene = null;
+            bool rendered = false;
             foreach (var product in game.Products.Where(p => all ? !p.Retired : p.RobloxId == null || p.SyncedUtc == null))
             {
+                // One render of the world for every product's icon: only the headline differs.
+                if (!rendered) { scene = SceneForIcons(ctx, gameId); rendered = true; }
+                byte[]? icon = ProductIcon(ctx, scene, product);
+                string? iconHash = icon == null ? null : Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(icon))[..16];
                 var spec = new ProductSpec
                 {
                     Name = Clip(product.Name, 50),
                     Description = Clip(product.Description, 900),
                     PriceRobux = product.PriceRobux,
                     IsForSale = true,
-                    ImagePng = ProductIcon(ctx, gameId, product),
+                    ImagePng = icon,
                 };
+                // An update sends the icon only when it changed (a create always does).
+                var updateSpec = product.IconHash != null && product.IconHash == iconHash
+                    ? new ProductSpec { Name = spec.Name, Description = spec.Description, PriceRobux = spec.PriceRobux, IsForSale = true }
+                    : spec;
                 try
                 {
                     long id;
-                    if (product.Kind == ProductKind.GamePass)
+                    long? existing = product.RobloxId ?? (product.CreateUnconfirmedUtc != null ? await FindUnconfirmedAsync(ctx, game, slot, product, spec.Name, ct) : null);
+                    if (existing is long known)
                     {
-                        if (product.RobloxId is long existing) { await ctx.Cloud.UpdateGamePassAsync(slot.UniverseId, existing, spec, ct); id = existing; }
-                        else id = (await ctx.Cloud.CreateGamePassAsync(slot.UniverseId, spec, ct)).GamePassId;
+                        if (product.Kind == ProductKind.GamePass) await ctx.Cloud.UpdateGamePassAsync(slot.UniverseId, known, product.RobloxId == null ? spec : updateSpec, ct);
+                        else await ctx.Cloud.UpdateDeveloperProductAsync(slot.UniverseId, known, product.RobloxId == null ? spec : updateSpec, ct);
+                        id = known;
                     }
                     else
                     {
-                        if (product.RobloxId is long existing) { await ctx.Cloud.UpdateDeveloperProductAsync(slot.UniverseId, existing, spec, ct); id = existing; }
-                        else id = (await ctx.Cloud.CreateDeveloperProductAsync(slot.UniverseId, spec, ct)).ProductId;
+                        try
+                        {
+                            id = product.Kind == ProductKind.GamePass
+                                ? (await ctx.Cloud.CreateGamePassAsync(slot.UniverseId, spec, ct)).GamePassId
+                                : (await ctx.Cloud.CreateDeveloperProductAsync(slot.UniverseId, spec, ct)).ProductId;
+                        }
+                        catch (Exception ex) when (OutcomeUnknown(ex, ct))
+                        {
+                            // No answer: Roblox may have made it. Recorded, so the next attempt looks before making another.
+                            var at = ctx.Clock();
+                            ctx.Update(gameId, g => { if (g.Products.FirstOrDefault(x => x.Key == product.Key) is { } p) p.CreateUnconfirmedUtc ??= at; });
+                            throw;
+                        }
                     }
                     if (id <= 0) throw new InvalidOperationException($"Roblox returned no id for {product.Name}");
                     ctx.Update(gameId, g =>
@@ -216,6 +260,8 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
                         var p = g.Products.First(x => x.Key == product.Key);
                         p.RobloxId = id;
                         p.SyncedUtc = ctx.Clock();
+                        p.CreateUnconfirmedUtc = null;
+                        if (icon != null) p.IconHash = iconHash;
                     });
                     changed = true;
                 }
@@ -229,18 +275,75 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
             return (changed, null);
         }
 
+        /// <summary>A create that failed without Roblox saying no: a server error, a dropped connection or a timeout.</summary>
+        private static bool OutcomeUnknown(Exception ex, CancellationToken ct) => ex switch
+        {
+            RobloxApiException api => (int)api.Status >= 500,
+            HttpRequestException or TimeoutException => true,
+            TaskCanceledException => !ct.IsCancellationRequested,
+            _ => false,
+        };
+
+        /// <summary>
+        /// The game pass or developer product an unanswered create made, if it did: one in the experience under the product's
+        /// name that none of the game's products holds. Any further copies (older retries) are taken off sale.
+        /// </summary>
+        private static async Task<long?> FindUnconfirmedAsync(StudioContext ctx, GameDossier game, ExperienceSlot slot, ProductRecord product, string name, CancellationToken ct)
+        {
+            var held = game.Products.Where(p => p.RobloxId != null).Select(p => p.RobloxId!.Value).ToHashSet();
+            List<long> matches = product.Kind == ProductKind.GamePass
+                ? (await ctx.Cloud.ListGamePassesAsync(slot.UniverseId, ct)).Where(p => p.Name == name && !held.Contains(p.GamePassId)).Select(p => p.GamePassId).ToList()
+                : (await ctx.Cloud.ListDeveloperProductsAsync(slot.UniverseId, ct)).Where(p => p.Name == name && !held.Contains(p.ProductId)).Select(p => p.ProductId).ToList();
+            if (matches.Count == 0) return null;
+            matches.Sort();
+            foreach (long extra in matches.Skip(1))
+            {
+                var offSale = new ProductSpec { Name = name, Description = "", PriceRobux = Math.Max(1, product.PriceRobux), IsForSale = false, OnlySaleState = true };
+                try
+                {
+                    if (product.Kind == ProductKind.GamePass) await ctx.Cloud.UpdateGamePassAsync(slot.UniverseId, extra, offSale, ct);
+                    else await ctx.Cloud.UpdateDeveloperProductAsync(slot.UniverseId, extra, offSale, ct);
+                }
+                catch (RobloxApiException ex) when (!ex.IsAuth)
+                {
+                    ctx.Event(EventLevel.Warning, "launch.duplicate", $"A second \"{name}\" (id {extra}) is on sale in experience {slot.UniverseId} and Roblox refused to take it off sale ({ex.Message}); set it to not for sale in the Creator Dashboard.", game.GameId);
+                }
+            }
+            ctx.Event(EventLevel.Info, "launch.adopted", $"\"{name}\" was made on Roblox by an earlier attempt whose answer was lost (id {matches[0]}); using it rather than making another.", game.GameId);
+            return matches[0];
+        }
+
+        /// <summary>The icon, thumbnails and questionnaire chores, one at a time with the housekeeping sweep (none is done twice).</summary>
+        private static async Task StorePageChoresAsync(StudioContext ctx, string gameId, CancellationToken ct)
+        {
+            await ctx.ChoreGate.WaitAsync(ct);
+            try
+            {
+                await StorePageChores.IconAsync(ctx, gameId, ct);
+                await StorePageChores.QuestionnaireAsync(ctx, gameId, ct);
+            }
+            finally { ctx.ChoreGate.Release(); }
+        }
+
         private static string BuildErrors(BuildTools.BuildRun build) =>
             string.Join("; ", build.Compile.Errors
                 .Concat(build.Types?.Errors.Select(d => d.ToString()) ?? Enumerable.Empty<string>())
                 .Concat(build.Geometry.Where(g => g.IsError).Select(g => g.ToString())).Take(5));
 
-        /// <summary>A small product image: the game's own world behind the product name, in the bright marketing look.</summary>
-        private static byte[]? ProductIcon(StudioContext ctx, string gameId, ProductRecord product)
+        /// <summary>The game's own world, rendered once for the product icons.</summary>
+        private static byte[]? SceneForIcons(StudioContext ctx, string gameId)
         {
+            try { return ctx.Render(gameId, "iso", 600, 600, labels: false, caption: false, marketing: true); }
+            catch (Exception ex) when (ex is not OperationCanceledException) { return null; }
+        }
+
+        /// <summary>A small product image: the game's own world behind the product name, in the bright marketing look.</summary>
+        private static byte[]? ProductIcon(StudioContext ctx, byte[]? scene, ProductRecord product)
+        {
+            if (scene == null) return null;
             try
             {
-                var render = ctx.Render(gameId, "iso", 600, 600, labels: false, caption: false, marketing: true);
-                return ctx.Marketing.MakeIcon(new ArtSpec { Headline = product.Name, SceneRender = render, Accent = new RbxColor3uint8(255, 190, 60) });
+                return ctx.Marketing.MakeIcon(new ArtSpec { Headline = product.Name, SceneRender = scene, Accent = new RbxColor3uint8(255, 190, 60) });
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {

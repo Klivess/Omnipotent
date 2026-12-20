@@ -380,7 +380,7 @@ namespace Omnipotent.Services.OmniBlox
                 Days = days,
                 summary.Events, summary.Sessions, summary.AvgSessionSeconds, summary.MedianSessionSeconds, summary.DeathsPerSession,
                 summary.Purchases, summary.PurchaseRobux, summary.PurchasesByKey, summary.FeedbackByRating, summary.FeedbackByReason,
-                TopErrors = summary.TopErrors.Select(e => new { e.Message, e.Count }).ToList(), summary.Funnel, summary.SessionsByDay, summary.PeakPlayersPerServer, summary.LastEventUtc,
+                TopErrors = summary.TopErrors.Select(e => new { e.Message, e.Count }).ToList(), summary.Funnel, summary.FunnelName, summary.Funnels, summary.FunnelStepNames, summary.SessionsByDay, summary.PeakPlayersPerServer, summary.LastEventUtc,
             };
         }
 

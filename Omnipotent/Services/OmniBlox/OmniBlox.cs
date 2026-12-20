@@ -107,8 +107,8 @@ namespace Omnipotent.Services.OmniBlox
                 await RefreshSettingsAsync();
                 Orchestrator = new Orchestrator(ctx);
                 Connection = new RobloxConnection(ctx, new RobloxQuickLogin(http, clock), SaveSessionCookieAsync,
-                    async creator => { settings.CreatorUserId = creator; await SaveSettingAsync("OmniBlox_CreatorUserId", creator.ToString(CultureInfo.InvariantCulture), sensitive: false); },
-                    async key => { settings.ApiKey = key; await SaveSettingAsync("OmniBlox_RobloxApiKey", key, sensitive: true); });
+                    async creator => { settings.CreatorUserId = creator; await SaveSettingAsync(CreatorUserIdSetting, creator.ToString(CultureInfo.InvariantCulture), sensitive: false); },
+                    async key => { settings.ApiKey = key; await SaveSettingAsync(ApiKeySetting, key, sensitive: true); });
                 var orchestrator = Orchestrator;
                 Actions = new GameActions(ctx, orchestrator.LaunchStepAsync);
                 ServiceQuitRequest += OnQuit;
@@ -136,12 +136,16 @@ namespace Omnipotent.Services.OmniBlox
         {
             var ctx = Context;
             if (ctx == null) return;
+            // Values the studio set itself (a rotated cookie, a connected key or creator) whose save has not landed are
+            // retried here, and the stored value never replaces them: it is the older one.
+            foreach (var (setting, unsaved) in unsavedSettings.ToArray()) await TrySaveSettingAsync(setting, unsaved, retry: true);
+            long writesAtStart = Interlocked.Read(ref settingWrites);
             var s = new StudioSettings
             {
                 Enabled = await GetBoolOmniSetting("OmniBlox_Enabled", defaultValue: false),
-                ApiKey = NullIfBlank(await GetStringOmniSetting("OmniBlox_RobloxApiKey", "", sensitive: true)),
+                ApiKey = NullIfBlank(await GetStringOmniSetting(ApiKeySetting, "", sensitive: true)),
                 SessionCookie = NullIfBlank(await GetStringOmniSetting(SessionCookieSetting, "", sensitive: true)),
-                CreatorUserId = ParseId(await GetStringOmniSetting("OmniBlox_CreatorUserId", "")),
+                CreatorUserId = ParseId(await GetStringOmniSetting(CreatorUserIdSetting, "")),
                 CreatorGroupId = ParseId(await GetStringOmniSetting("OmniBlox_CreatorGroupId", "")),
                 Slots = (await GetStringListOmniSetting("OmniBlox_ExperienceSlots", new List<string>())).Select(ExperienceSlot.Parse).Where(x => x != null).Select(x => x!).ToList(),
                 PlaytestSlot = ExperienceSlot.Parse(await GetStringOmniSetting("OmniBlox_PlaytestSlot", "")),
@@ -163,9 +167,12 @@ namespace Omnipotent.Services.OmniBlox
             // Mutate in place: the Roblox client holds a closure over this object.
             var t = ctx.Settings;
             t.Enabled = s.Enabled;
-            t.ApiKey = s.ApiKey;
-            t.SessionCookie = s.SessionCookie;
-            t.CreatorUserId = s.CreatorUserId;
+            if (Interlocked.Read(ref settingWrites) == writesAtStart)
+            {
+                t.ApiKey = unsavedSettings.TryGetValue(ApiKeySetting, out var key) ? NullIfBlank(key.Value) : s.ApiKey;
+                t.SessionCookie = unsavedSettings.TryGetValue(SessionCookieSetting, out var cookie) ? NullIfBlank(cookie.Value) : s.SessionCookie;
+                t.CreatorUserId = unsavedSettings.TryGetValue(CreatorUserIdSetting, out var creator) ? ParseId(creator.Value) : s.CreatorUserId;
+            }
             t.CreatorGroupId = s.CreatorGroupId;
             t.Slots = s.Slots;
             t.PlaytestSlot = s.PlaytestSlot;
@@ -182,6 +189,12 @@ namespace Omnipotent.Services.OmniBlox
         }
 
         internal const string SessionCookieSetting = "OmniBlox_RobloxSessionCookie";
+        private const string ApiKeySetting = "OmniBlox_RobloxApiKey";
+        private const string CreatorUserIdSetting = "OmniBlox_CreatorUserId";
+
+        /// <summary>Setting → value the studio applied in memory but could not save yet (see <see cref="RefreshSettingsAsync"/>).</summary>
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (string Value, bool Sensitive)> unsavedSettings = new(StringComparer.Ordinal);
+        private long settingWrites;
 
         /// <summary>
         /// Keeps the owner's Roblox session in its OmniSetting (null forgets it): one Roblox rotated (or the next restart
@@ -196,14 +209,23 @@ namespace Omnipotent.Services.OmniBlox
         /// <summary>Writes one of OmniBlox's string OmniSettings (what the dashboard's Roblox account card changes).</summary>
         private async Task SaveSettingAsync(string setting, string value, bool sensitive)
         {
+            var unsaved = (value, sensitive);
+            unsavedSettings[setting] = unsaved;
+            Interlocked.Increment(ref settingWrites);
+            await TrySaveSettingAsync(setting, unsaved, retry: false);
+        }
+
+        private async Task TrySaveSettingAsync(string setting, (string Value, bool Sensitive) unsaved, bool retry)
+        {
             try
             {
                 var manager = await GetOmniGlobalSettingsManager();
-                await manager.SetOmniSetting(setting, value, serviceID, name, OmniSettingType.String, sensitive: sensitive);
+                await manager.SetOmniSetting(setting, unsaved.Value, serviceID, name, OmniSettingType.String, sensitive: unsaved.Sensitive);
+                unsavedSettings.TryRemove(new KeyValuePair<string, (string, bool)>(setting, unsaved));
             }
             catch (Exception ex)
             {
-                await ServiceLogError(ex, $"[OmniBlox] could not save {setting}", false);
+                await ServiceLogError(ex, $"[OmniBlox] could not save {setting}; the studio keeps the new value and retries the save every minute", appearInConsole: !retry);
             }
         }
 
@@ -332,7 +354,35 @@ namespace Omnipotent.Services.OmniBlox
             var rag = resolve();
             if (rag == null) return "Page fetching is unavailable right now (KliveRAG is not running).";
             if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https")) return "Not a web URL.";
+            if (await RefusedHostAsync(uri, ct) is { } refused) return refused;
             return await rag.WebFetchAsync(url, 2500).WaitAsync(TimeSpan.FromSeconds(60), ct);
+        }
+
+        /// <summary>
+        /// The researcher's URLs come from search results and pages it read, so they may point at this server or the
+        /// home network: only hosts that resolve to public addresses are fetched, and never with credentials in the URL.
+        /// </summary>
+        internal static async Task<string?> RefusedHostAsync(Uri uri, CancellationToken ct)
+        {
+            if (uri.UserInfo.Length > 0) return "Refused: the URL carries credentials.";
+            string host = uri.IdnHost.TrimEnd('.');
+            if (host.Length == 0 || host.Equals("localhost", StringComparison.OrdinalIgnoreCase) || host.EndsWith(".localhost", StringComparison.OrdinalIgnoreCase)
+                || host.EndsWith(".local", StringComparison.OrdinalIgnoreCase) || host.EndsWith(".internal", StringComparison.OrdinalIgnoreCase) || !host.Contains('.') && !host.Contains(':'))
+                return "Refused: not a public web host.";
+            System.Net.IPAddress[] addresses;
+            try
+            {
+                addresses = System.Net.IPAddress.TryParse(host.Trim('[', ']'), out var literal)
+                    ? new[] { literal }
+                    : await System.Net.Dns.GetHostAddressesAsync(host, ct).WaitAsync(TimeSpan.FromSeconds(10), ct);
+            }
+            catch (Exception ex) when (ex is System.Net.Sockets.SocketException or ArgumentException or TimeoutException)
+            {
+                return "Could not resolve that host.";
+            }
+            if (addresses.Length == 0 || addresses.Any(a => !Omnipotent.Services.OmniscienceV3.Modules.Links.HttpLinkFetcher.IsPublic(a)))
+                return "Refused: that host is on a private, local or reserved network.";
+            return null;
         }
     }
 }

@@ -773,23 +773,19 @@ namespace Omnipotent.Services.OmniBlox
                 await Respond(req, new { ok = true, kept = Ctx.Playtests.Ingest(gameId, payload, DateTime.UtcNow) });
                 return;
             }
-            int kept = Ctx.Telemetry.Ingest(gameId, payload, DateTime.UtcNow);
+            // Counted from what the store kept, not the payload: the rate limit and name filter can drop events.
+            var keptByName = new Dictionary<string, int>(StringComparer.Ordinal);
+            int kept = Ctx.Telemetry.Ingest(gameId, payload, DateTime.UtcNow, keptByName);
             if (kept > 0)
                 Ctx.Store.Mutate(s =>
                 {
                     if (s.Game(gameId) is not { } g) return;
                     var t = g.Stats.Telemetry;
                     t.Events += kept;
-                    foreach (var e in (payload["events"] as JArray ?? new JArray()).OfType<JObject>())
-                    {
-                        switch ((string?)e["n"])
-                        {
-                            case "session_start": t.Sessions++; break;
-                            case "error": t.Errors++; break;
-                            case "purchase": t.Purchases++; break;
-                            case "feedback": t.Feedback++; break;
-                        }
-                    }
+                    t.Sessions += keptByName.GetValueOrDefault("session_start");
+                    t.Errors += keptByName.GetValueOrDefault("error");
+                    t.Purchases += keptByName.GetValueOrDefault("purchase");
+                    t.Feedback += keptByName.GetValueOrDefault("feedback");
                     t.LastEventUtc = DateTime.UtcNow;
                     s.MarkGame(gameId);
                 });

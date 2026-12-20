@@ -37,7 +37,7 @@ namespace Omnipotent.Services.OmniBlox.Roblox
         private string Key(string capability) =>
             apiKey() is { Length: > 0 } k ? k.Trim() : throw new RobloxKeyMissingException(capability);
 
-        private async Task<RobloxResponse> SendAsync(string bucket, string capability, HttpMethod method, string url, Func<HttpContent?>? content, CancellationToken ct)
+        private async Task<RobloxResponse> SendAsync(string bucket, string capability, HttpMethod method, string url, Func<HttpContent?>? content, CancellationToken ct, int maxAttempts = 4)
         {
             string key = Key(capability);
             var response = await http.SendAsync(bucket, () =>
@@ -47,7 +47,7 @@ namespace Omnipotent.Services.OmniBlox.Roblox
                 var c = content?.Invoke();
                 if (c != null) req.Content = c;
                 return req;
-            }, ct);
+            }, ct, maxAttempts);
             if (!response.Ok)
             {
                 string? hint = response.Status is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden
@@ -151,7 +151,7 @@ namespace Omnipotent.Services.OmniBlox.Roblox
         public async Task<GamePassInfo> CreateGamePassAsync(long universeId, ProductSpec spec, CancellationToken ct)
         {
             var response = await SendAsync("game-pass", "game passes (game-pass:write)", HttpMethod.Post,
-                $"{Base}/game-passes/v1/universes/{universeId}/game-passes", () => ProductForm(spec, includeName: true), ct);
+                $"{Base}/game-passes/v1/universes/{universeId}/game-passes", () => ProductForm(spec, includeName: true), ct, maxAttempts: 1); // a retry could make a second one
             return ParseGamePass(JObject.Parse(response.Body));
         }
 
@@ -177,7 +177,7 @@ namespace Omnipotent.Services.OmniBlox.Roblox
         public async Task<DeveloperProductInfo> CreateDeveloperProductAsync(long universeId, ProductSpec spec, CancellationToken ct)
         {
             var response = await SendAsync("developer-product", "developer products (developer-product:write)", HttpMethod.Post,
-                $"{Base}/developer-products/v2/universes/{universeId}/developer-products", () => ProductForm(spec, includeName: true), ct);
+                $"{Base}/developer-products/v2/universes/{universeId}/developer-products", () => ProductForm(spec, includeName: true), ct, maxAttempts: 1); // a retry could make a second one
             return ParseDeveloperProduct(JObject.Parse(response.Body));
         }
 

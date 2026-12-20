@@ -1038,7 +1038,7 @@ local function requireModule(target)
 	entry = { state = "loading" }
 	loaded[target] = entry
 	local name = target:GetFullName()
-	local compiled, chunk = pcall(luau.load, target.Source, { debugName = "=" .. name, environment = makeEnv(target) })
+	local compiled, chunk = pcall(luau.load, target.Source, { debugName = "=" .. name, environment = makeEnv(target), injectGlobals = false })
 	if not compiled then
 		entry.state = "error"
 		error(tostring(chunk), 0)
@@ -1060,8 +1060,60 @@ local function requireModule(target)
 	return entry.value
 end
 
+-- The only Luau globals game scripts get. Scripts are loaded with injectGlobals = false, so nothing of Lune's
+-- own environment reaches them: no getfenv/setfenv (which would hand back this chunk's globals and Lune's
+-- require, @lune/process and @lune/fs with them), no loadstring, no full debug or os library.
+local scriptGlobals = {
+	assert = assert,
+	error = error,
+	ipairs = ipairs,
+	pairs = pairs,
+	next = next,
+	select = select,
+	type = type,
+	typeof = typeof,
+	tostring = tostring,
+	tonumber = tonumber,
+	pcall = pcall,
+	ypcall = pcall,
+	xpcall = xpcall,
+	rawget = rawget,
+	rawset = rawset,
+	rawequal = rawequal,
+	rawlen = rawlen,
+	setmetatable = setmetatable,
+	getmetatable = getmetatable,
+	unpack = unpack or table.unpack,
+	newproxy = newproxy,
+	gcinfo = gcinfo,
+	collectgarbage = function(option)
+		if option == nil or option == "count" then
+			return collectgarbage("count")
+		end
+		error("collectgarbage must be called with 'count'", 2)
+	end,
+	_VERSION = _VERSION,
+	string = string,
+	table = table,
+	math = math,
+	coroutine = coroutine,
+	utf8 = utf8,
+	bit32 = bit32,
+	buffer = buffer,
+	vector = vector,
+	os = { time = os.time, clock = os.clock, date = os.date, difftime = os.difftime },
+	debug = {
+		traceback = debug.traceback,
+		info = debug.info,
+		profilebegin = function() end,
+		profileend = function() end,
+		setmemorycategory = function() end,
+		resetmemorycategory = function() end,
+	},
+}
+
 makeEnv = function(scriptInstance)
-	return {
+	local env = {
 		script = scriptInstance,
 		game = gameProxy,
 		Game = gameProxy,
@@ -1128,6 +1180,10 @@ makeEnv = function(scriptInstance)
 		RaycastParams = { new = params },
 		OverlapParams = { new = params },
 	}
+	for name, value in scriptGlobals do
+		env[name] = value
+	end
+	return env
 end
 
 -- ─────────────── run ───────────────
@@ -1147,7 +1203,7 @@ end)
 
 local taskScript = "local runner = require(game:GetService('ServerScriptService'):WaitForChild('OmniKitServer'):WaitForChild('TestRunner'))\n"
 	.. "return runner.RunAll({ bootSeconds = " .. tostring(bootSeconds) .. " })"
-local entry = luau.load(taskScript, { debugName = "=OpenCloudTask", environment = makeEnv(nil) })
+local entry = luau.load(taskScript, { debugName = "=OpenCloudTask", environment = makeEnv(nil), injectGlobals = false })
 local ok, result = xpcall(entry, function(m)
 	return tostring(m) .. "\n" .. debug.traceback(nil, 2)
 end)
