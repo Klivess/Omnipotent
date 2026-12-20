@@ -1,5 +1,6 @@
 using Omnipotent.Services.Demiurge;
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
@@ -35,9 +36,23 @@ namespace Omnipotent.Services.KliveRAG.Connectors
         /// key would restart every Steward's catch-up from the first event and re-embed all of it.</summary>
         private static string CursorKey(string stewardID) => $"projects:{stewardID}";
         private const int BackfillPage = 2000;
+        /// <summary>The longest run of unread events the live push reads itself before moving the cursor; past it, catch-up does.</summary>
+        private const int LiveGapFill = 64;
 
         private readonly Func<Task<Demiurge.Demiurge?>> resolveDemiurge;
         private int subscribed;
+        private StewardEventLogStore? subscribedLog;
+        private volatile bool detached;
+
+        /// <summary>
+        /// One lock per Steward around its cursor. The cursor means "every event up to here is indexed", so only the
+        /// catch-up pass, which reads every event in order, moves it past a gap; the live push moves it only from the
+        /// event just before its own. (The push used to set it to its own event unconditionally, so an event appended
+        /// before that Steward's catch-up turn made catch-up skip everything since the last cursor, for good.)
+        /// </summary>
+        private readonly ConcurrentDictionary<string, SemaphoreSlim> cursorLocks = new(StringComparer.Ordinal);
+
+        private SemaphoreSlim CursorLock(string stewardID) => cursorLocks.GetOrAdd(stewardID, _ => new SemaphoreSlim(1, 1));
 
         public DemiurgeEventConnector(RagIndexWriter writer, Action<string> log, Func<Task<Demiurge.Demiurge?>> resolveDemiurge)
             : base(writer, log)
@@ -51,8 +66,11 @@ namespace Omnipotent.Services.KliveRAG.Connectors
             if (demiurge?.EventLog == null) return; // Demiurge not up yet — retried next pass
 
             // Wire the live push exactly once.
-            if (Interlocked.CompareExchange(ref subscribed, 1, 0) == 0)
+            if (!detached && Interlocked.CompareExchange(ref subscribed, 1, 0) == 0)
+            {
+                subscribedLog = demiurge.EventLog;
                 demiurge.EventLog.EventAppended += OnEventAppended;
+            }
 
             foreach (var pid in demiurge.EventLog.AllStewardIDsWithLogs())
             {
@@ -78,14 +96,30 @@ namespace Omnipotent.Services.KliveRAG.Connectors
                         await UpsertEventAsync(evt, stewardName, ct);
                     watermark = Math.Max(watermark, evt.Sequence);
                 }
-                await SetCursorAsync(cursorKey, watermark.ToString(), ct);
+                // Never backwards: the live push may have moved it on meanwhile.
+                var gate = CursorLock(pid);
+                await gate.WaitAsync(ct);
+                try
+                {
+                    long stored = long.TryParse(GetCursor(cursorKey), out var s) ? s : 0;
+                    if (watermark > stored) await SetCursorAsync(cursorKey, watermark.ToString(), ct);
+                }
+                finally { gate.Release(); }
                 if (batch.Count < BackfillPage) break;
             }
         }
 
+        /// <summary>Stops the live push (the service is stopping; a restart builds a new connector).</summary>
+        public void Detach()
+        {
+            detached = true;
+            var log = Interlocked.Exchange(ref subscribedLog, null);
+            if (log != null) log.EventAppended -= OnEventAppended;
+        }
+
         private void OnEventAppended(StewardEvent evt)
         {
-            if (evt == null || !IndexedTypes.Contains(evt.Type)) return;
+            if (detached || evt == null || !IndexedTypes.Contains(evt.Type)) return;
             // Fire-and-forget: the writer serialises on its WriteLock, so concurrent live upserts are safe.
             _ = Task.Run(async () =>
             {
@@ -94,8 +128,28 @@ namespace Omnipotent.Services.KliveRAG.Connectors
                     var demiurge = await resolveDemiurge();
                     string? name = demiurge != null ? SafeStewardName(demiurge, evt.StewardID) : null;
                     await UpsertEventAsync(evt, name, CancellationToken.None);
-                    // Keep the watermark ahead of live events so catch-up doesn't reprocess them.
-                    await SetCursorAsync(CursorKey(evt.StewardID), evt.Sequence.ToString(), CancellationToken.None);
+                    // Keep the watermark ahead of live events so catch-up doesn't reprocess them, but only when
+                    // nothing before this event is still unread: any gap is catch-up's to fill.
+                    var gate = CursorLock(evt.StewardID);
+                    await gate.WaitAsync();
+                    try
+                    {
+                        string key = CursorKey(evt.StewardID);
+                        long stored = long.TryParse(GetCursor(key), out var s) ? s : 0;
+                        // A short gap (tool calls and other events that are not indexed) is read and filled here.
+                        long gap = evt.Sequence - 1 - stored;
+                        if (gap > 0 && gap <= LiveGapFill && demiurge?.EventLog != null)
+                        {
+                            foreach (var g in demiurge.EventLog.ReadSince(evt.StewardID, stored, (int)gap))
+                            {
+                                if (g.Sequence != stored + 1) break;
+                                if (IndexedTypes.Contains(g.Type)) await UpsertEventAsync(g, name, CancellationToken.None);
+                                stored = g.Sequence;
+                            }
+                        }
+                        if (stored == evt.Sequence - 1) await SetCursorAsync(key, evt.Sequence.ToString(), CancellationToken.None);
+                    }
+                    finally { gate.Release(); }
                 }
                 catch (Exception ex) { Log($"[KliveRAG] live steward-event ingest failed: {ex.Message}"); }
             });

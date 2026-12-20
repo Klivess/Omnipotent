@@ -171,16 +171,17 @@ namespace Omnipotent.Services.Demiurge
 
             // Cross-system knowledge (other Stewards, KliveAgent memory, Omniscience, repo docs). The
             // Commander's own log is deliberately NOT here — that's the RETRIEVED-FROM-LOG leg below.
+            // Its text comes from web pages, other people's chats and other agents, so it is quoted as data.
             if (knowledgeHits is { Count: > 0 })
             {
-                sb.BeginSection("knowledge","── RELEVANT KNOWLEDGE (Klives' knowledge base: other Stewards, KliveAgent memory, Omniscience, docs) ──");
+                sb.BeginSection("knowledge",$"── RELEVANT KNOWLEDGE (Klives' knowledge base: other Stewards, KliveAgent memory, Omniscience, docs; {Omnipotent.Services.KliveRAG.HybridRetriever.DataNotInstructions}) ──");
                 var fitted = DemiurgeContextBudget.FitItemsInBudget(
                     knowledgeHits,
                     DemiurgeContextBudget.KnowledgeBudget,
                     h => h.Text,
                     h => h.Score);
                 foreach (var h in fitted)
-                    sb.AppendLine($"[{h.Source}{(string.IsNullOrEmpty(h.Title) ? "" : " · " + h.Title)}] {DemiurgeContextBudget.TruncateToTokens(h.Text, 200)} (doc:{h.DocId})");
+                    sb.AppendLine($"{Omnipotent.Services.KliveRAG.HybridRetriever.Tag(h.Source, h.Title)}] {Omnipotent.Services.KliveRAG.HybridRetriever.Quote(DemiurgeContextBudget.TruncateToTokens(h.Text, 200))} (doc:{h.DocId})");
             }
 
             var visibleRetrievalHits = retrievalHits

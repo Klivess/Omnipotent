@@ -39,15 +39,20 @@ namespace Omnipotent.Services.KliveRAG.Connectors
             if (!Directory.Exists(dir)) return;
             long watermark = long.TryParse(GetCursor(ConvCursor), out var w) ? w : 0;
             long newWatermark = watermark;
+            // The watermark may not pass a file that could not be read: it is read again next scan.
+            long failedBelow = long.MaxValue;
 
             foreach (var file in Directory.EnumerateFiles(dir, "*.json"))
             {
                 ct.ThrowIfCancellationRequested();
                 long mtime = FileMtimeMs(file);
                 if (mtime <= watermark) continue;
-                newWatermark = Math.Max(newWatermark, mtime);
 
-                var conv = TryRead<AgentConversation>(file);
+                var read = TryRead<AgentConversation>(file, out var conv);
+                if (read == ReadResult.Locked) failedBelow = Math.Min(failedBelow, mtime);
+                if (read != ReadResult.Ok) continue; // gone, or unparsable until it is written again
+
+                newWatermark = Math.Max(newWatermark, mtime);
                 if (conv?.Messages == null || conv.Messages.Count == 0) continue;
 
                 var pairs = BuildTurnPairs(conv);
@@ -67,6 +72,7 @@ namespace Omnipotent.Services.KliveRAG.Connectors
                 await Writer.UpsertAsync(doc, ct);
             }
 
+            newWatermark = Math.Min(newWatermark, failedBelow - 1);
             if (newWatermark > watermark) await SetCursorAsync(ConvCursor, newWatermark.ToString(), ct);
         }
 
@@ -78,14 +84,23 @@ namespace Omnipotent.Services.KliveRAG.Connectors
             long newWatermark = watermark;
 
             var presentDocIds = new HashSet<string>(StringComparer.Ordinal);
+            long failedBelow = long.MaxValue;
             foreach (var file in Directory.EnumerateFiles(dir, "*.json"))
             {
                 ct.ThrowIfCancellationRequested();
-                var mem = TryRead<AgentMemoryEntry>(file);
+                long mtime = FileMtimeMs(file);
+                var read = TryRead<AgentMemoryEntry>(file, out var mem);
+                if (read is ReadResult.Locked or ReadResult.Unparsable)
+                {
+                    // Not read is not deleted: its document (memories are saved as <id>.json) stays.
+                    presentDocIds.Add($"agentmem:{Path.GetFileNameWithoutExtension(file)}");
+                    if (read == ReadResult.Locked) failedBelow = Math.Min(failedBelow, mtime);
+                    continue;
+                }
+                if (read == ReadResult.Missing) continue;
                 if (mem == null || string.IsNullOrWhiteSpace(mem.Content)) continue;
                 presentDocIds.Add($"agentmem:{mem.Id}");
 
-                long mtime = FileMtimeMs(file);
                 if (mtime > watermark)
                 {
                     newWatermark = Math.Max(newWatermark, mtime);
@@ -111,6 +126,7 @@ namespace Omnipotent.Services.KliveRAG.Connectors
                 if (!presentDocIds.Contains(docId))
                     await Writer.DeleteAsync(docId, ct);
 
+            newWatermark = Math.Min(newWatermark, failedBelow - 1);
             if (newWatermark > watermark) await SetCursorAsync(MemCursor, newWatermark.ToString(), ct);
         }
 
@@ -146,15 +162,28 @@ namespace Omnipotent.Services.KliveRAG.Connectors
             catch { return 0; }
         }
 
-        private static T? TryRead<T>(string file) where T : class
+        private enum ReadResult { Ok, Missing, Locked, Unparsable }
+
+        /// <summary>Reads one file. Locked (sharing, antivirus) is retried next scan; Unparsable waits for the file to
+        /// be written again; Ok may still carry null for a file that parsed to nothing.</summary>
+        private static ReadResult TryRead<T>(string file, out T? value) where T : class
         {
+            value = null;
+            string json;
             try
             {
                 using var fs = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
                 using var sr = new StreamReader(fs);
-                return JsonConvert.DeserializeObject<T>(sr.ReadToEnd());
+                json = sr.ReadToEnd();
             }
-            catch { return null; } // locked / partial write — retried next scan
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { return ReadResult.Missing; }
+            catch { return ReadResult.Locked; }
+            try
+            {
+                value = JsonConvert.DeserializeObject<T>(json);
+                return ReadResult.Ok;
+            }
+            catch { return ReadResult.Unparsable; }
         }
 
         private static string Short(string s) => string.IsNullOrEmpty(s) ? "" : (s.Length <= 8 ? s : s.Substring(0, 8));

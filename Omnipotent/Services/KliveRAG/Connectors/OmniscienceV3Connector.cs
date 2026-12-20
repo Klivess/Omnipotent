@@ -115,19 +115,38 @@ namespace Omnipotent.Services.KliveRAG.Connectors
             var byPerson = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
             var refresh = new HashSet<string>(StringComparer.Ordinal);
             int letGo = 0;
+            var forgottenDocs = new List<string>();
             foreach (var (id, meta) in held.Where(kv => IsV3Document(kv.Key)))
             {
                 // What v3 no longer allows goes first: forgotten, merged away, analysis off, possibly a minor.
                 if (KnowledgeFeed.PersonOf(id) is not { } person || !feed.MayHold(person, now))
                 {
-                    await Writer.DeleteAsync(id, ct).ConfigureAwait(false);
-                    letGo++;
+                    if (KnowledgeFeed.PersonOf(id) is { } gone && WasForgotten(runtime, gone)) forgottenDocs.Add(id);
+                    else
+                    {
+                        await Writer.DeleteAsync(id, ct).ConfigureAwait(false);
+                        letGo++;
+                    }
                     continue;
                 }
                 (byPerson.TryGetValue(person, out var ids) ? ids : byPerson[person] = new(StringComparer.Ordinal)).Add(id);
                 // A document that names someone v3 no longer allows (or does not say whom it names) is rebuilt from the
                 // person's profile as it stands, which leaves such facts out.
                 if (NamesOf(meta) is not { } names || !names.All(n => feed.MayHold(n, now))) refresh.Add(person);
+            }
+            if (forgottenDocs.Count > 0)
+            {
+                // Klives' own records that name them (KliveAgent conversations and memories) are withheld too. Their
+                // name is known here only from the documents about to go, and is not kept once they have.
+                var names = Writer.GetDocTitles(forgottenDocs).Values
+                    .Select(t => t.IndexOf(": ", StringComparison.Ordinal) is var colon and > 0 ? t[..colon] : t)
+                    .Where(n => !string.Equals(n, "Someone", StringComparison.Ordinal))
+                    .Distinct(StringComparer.Ordinal).ToList();
+                int withheld = await Writer.WithholdChunksNamingAsync(names,
+                    new[] { RagSource.AgentConversations, RagSource.AgentMemories }, ct).ConfigureAwait(false);
+                foreach (var id in forgottenDocs) await Writer.DeleteAsync(id, ct).ConfigureAwait(false);
+                letGo += forgottenDocs.Count;
+                if (withheld > 0) Log($"[KliveRAG] Omniscience v3: withheld {withheld} part(s) of KliveAgent's conversations and memories that named someone forgotten.");
             }
             foreach (var person in refresh)
                 await ReplaceAsync(byPerson, person, feed.DocumentsFor(person), ct).ConfigureAwait(false);
@@ -170,6 +189,22 @@ namespace Omnipotent.Services.KliveRAG.Connectors
                     SingleChunk = true,
                 }, ct).ConfigureAwait(false);
             byPerson[person] = keep;
+        }
+
+        /// <summary>Whether this person is no longer held because Klives had them forgotten (erased, or analysis switched off),
+        /// rather than merged into someone else or gone for another reason.</summary>
+        private static bool WasForgotten(V3Runtime runtime, string personId)
+        {
+            try
+            {
+                var context = runtime.Host.Context;
+                return Omnipotent.Services.OmniscienceV3.Storage.Forgotten.IsPerson(context.Stores.Operator, personId)
+                    || Omnipotent.Services.OmniscienceV3.Knowledge.KnowledgeKit.For(context).Corpus.AnalysisOff.Person(personId);
+            }
+            catch (Exception ex) when (ex is ObjectDisposedException or InvalidOperationException or Microsoft.Data.Sqlite.SqliteException)
+            {
+                return false;
+            }
         }
 
         /// <summary>

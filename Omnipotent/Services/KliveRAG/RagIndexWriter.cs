@@ -12,20 +12,58 @@ namespace Omnipotent.Services.KliveRAG
     /// detection: an unchanged document is a no-op; a changed one re-chunks and only the chunks
     /// whose per-chunk hash changed are re-inserted (and thus re-embedded). Deleted chunks cascade
     /// their embeddings + FTS rows via triggers/foreign keys. All writes serialise on the db WriteLock.
+    ///
+    /// Every document passes through <see cref="mask"/> first (the service gives it KliveAgent's secret
+    /// masker): a key pasted into one Steward's chat or one KliveAgent conversation would otherwise be served
+    /// to every other agent's prompt, and to its model provider, whenever a search matched it.
     /// </summary>
     public sealed class RagIndexWriter
     {
         private readonly KliveRAGDb db;
+        private readonly Func<string, string>? mask;
 
-        public RagIndexWriter(KliveRAGDb db)
+        public RagIndexWriter(KliveRAGDb db, Func<string, string>? mask = null)
         {
             this.db = db;
+            this.mask = mask;
+        }
+
+        /// <summary>The document as it may be stored: title, text and chunk boundaries with their secrets replaced.
+        /// The same instance when there were none.</summary>
+        private RagDocument Masked(RagDocument doc)
+        {
+            if (mask == null) return doc;
+            string content = mask(doc.Content);
+            string? title = doc.Title == null ? null : mask(doc.Title);
+            List<string>? pre = doc.PreChunks?.Select(mask).ToList();
+            bool changed = !string.Equals(content, doc.Content, StringComparison.Ordinal)
+                || !string.Equals(title, doc.Title, StringComparison.Ordinal)
+                || (pre != null && !pre.SequenceEqual(doc.PreChunks!, StringComparer.Ordinal));
+            if (!changed) return doc;
+            return new RagDocument
+            {
+                DocId = doc.DocId,
+                Source = doc.Source,
+                Title = title,
+                Uri = doc.Uri,
+                Content = content,
+                // Still changes whenever the connector's own hash does (which may cover more than the text).
+                ContentHash = RagChunker.Hash(doc.ContentHash + "\n" + content),
+                CreatedAtUnixMs = doc.CreatedAtUnixMs,
+                IndexedAtUnixMs = doc.IndexedAtUnixMs,
+                ExpiresAtUnixMs = doc.ExpiresAtUnixMs,
+                MetaJson = doc.MetaJson,
+                IsMarkdown = doc.IsMarkdown,
+                SingleChunk = doc.SingleChunk,
+                PreChunks = pre,
+            };
         }
 
         /// <summary>Upserts one document. Returns true if anything changed (doc was new or content differed).</summary>
         public async Task<bool> UpsertAsync(RagDocument doc, CancellationToken ct = default)
         {
             if (string.IsNullOrEmpty(doc.DocId) || string.IsNullOrEmpty(doc.Content)) return false;
+            doc = Masked(doc);
             var chunks = RagChunker.Chunk(doc);
             if (chunks.Count == 0) return false;
 
@@ -184,6 +222,138 @@ VALUES($cid,$did,$seq,$src,$created,$text,$hash,$tok,NULL)";
                 while (r.Read()) meta[r.GetString(0)] = r.IsDBNull(1) ? null : r.GetString(1);
             }
             return meta;
+        }
+
+        /// <summary>The stored titles of the given documents (id → title); a document that is not stored, or has no title, is absent.</summary>
+        public Dictionary<string, string> GetDocTitles(IReadOnlyCollection<string> docIds)
+        {
+            var titles = new Dictionary<string, string>(StringComparer.Ordinal);
+            if (docIds.Count == 0) return titles;
+            using var conn = db.Open();
+            foreach (var chunk in docIds.Distinct(StringComparer.Ordinal).Chunk(400))
+            {
+                using var cmd = conn.CreateCommand();
+                var names = new List<string>();
+                for (int i = 0; i < chunk.Length; i++)
+                {
+                    names.Add("$d" + i);
+                    cmd.Parameters.AddWithValue("$d" + i, chunk[i]);
+                }
+                cmd.CommandText = $"SELECT doc_id, title FROM rag_documents WHERE doc_id IN ({string.Join(",", names)}) AND title IS NOT NULL";
+                using var r = cmd.ExecuteReader();
+                while (r.Read()) titles[r.GetString(0)] = r.GetString(1);
+            }
+            return titles;
+        }
+
+        // ── withheld chunks ──
+        //
+        // A chunk of Klives' own records (a KliveAgent conversation turn, a memory) that names someone he has since
+        // had Omniscience forget. The chunk stays in the index (its file is KliveAgent's, and is re-read whenever it
+        // changes) but is never served again. Only chunk ids are kept, never whom they named.
+
+        /// <summary>Marks every chunk of <paramref name="sources"/> whose text names one of <paramref name="names"/> as
+        /// withheld. Returns how many were newly marked.</summary>
+        public async Task<int> WithholdChunksNamingAsync(IEnumerable<string> names, IReadOnlyCollection<string> sources, CancellationToken ct = default)
+        {
+            var found = new Dictionary<string, string>(StringComparer.Ordinal);
+            using (var conn = db.Open())
+            {
+                foreach (var name in names.Select(n => (n ?? "").Trim()).Where(n => n.Length >= 3).Distinct(StringComparer.OrdinalIgnoreCase))
+                {
+                    ct.ThrowIfCancellationRequested();
+                    using var cmd = conn.CreateCommand();
+                    var srcNames = new List<string>();
+                    foreach (var s in sources)
+                    {
+                        srcNames.Add("$s" + srcNames.Count);
+                        cmd.Parameters.AddWithValue(srcNames[^1], s);
+                    }
+                    if (db.FtsAvailable)
+                    {
+                        // A phrase: the name's words in order, as whole words ("Sam" is not "Samuel").
+                        cmd.CommandText = $@"SELECT c.chunk_id, c.doc_id FROM rag_chunks_fts f JOIN rag_chunks c ON c.rowid = f.rowid
+WHERE rag_chunks_fts MATCH $q AND c.source IN ({string.Join(",", srcNames)})";
+                        cmd.Parameters.AddWithValue("$q", "\"" + name.Replace("\"", "\"\"") + "\"");
+                    }
+                    else
+                    {
+                        cmd.CommandText = $"SELECT chunk_id, doc_id FROM rag_chunks WHERE source IN ({string.Join(",", srcNames)}) AND text LIKE $q ESCAPE '\\'";
+                        cmd.Parameters.AddWithValue("$q", "%" + name.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_") + "%");
+                    }
+                    try
+                    {
+                        using var r = cmd.ExecuteReader();
+                        while (r.Read()) found[r.GetString(0)] = r.GetString(1);
+                    }
+                    catch (SqliteException) { /* a name FTS cannot parse as a phrase: nothing to match on */ }
+                }
+            }
+            if (found.Count == 0) return 0;
+
+            await db.WriteLock.WaitAsync(ct);
+            try
+            {
+                using var conn = db.Open();
+                using var tx = conn.BeginTransaction();
+                int added = 0;
+                long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                foreach (var (chunkId, docId) in found)
+                {
+                    using var ins = conn.CreateCommand();
+                    ins.Transaction = tx;
+                    ins.CommandText = "INSERT OR IGNORE INTO rag_withheld_chunks(chunk_id, doc_id, withheld_at) VALUES($c,$d,$t)";
+                    ins.Parameters.AddWithValue("$c", chunkId);
+                    ins.Parameters.AddWithValue("$d", docId);
+                    ins.Parameters.AddWithValue("$t", now);
+                    added += ins.ExecuteNonQuery();
+                }
+                tx.Commit();
+                return added;
+            }
+            finally { db.WriteLock.Release(); }
+        }
+
+        /// <summary>The withheld chunks among <paramref name="chunkIds"/>.</summary>
+        public HashSet<string> WithheldChunks(IReadOnlyCollection<string> chunkIds)
+        {
+            var withheld = new HashSet<string>(StringComparer.Ordinal);
+            if (chunkIds.Count == 0) return withheld;
+            using var conn = db.Open();
+            foreach (var chunk in chunkIds.Distinct(StringComparer.Ordinal).Chunk(400))
+            {
+                using var cmd = conn.CreateCommand();
+                var names = new List<string>();
+                for (int i = 0; i < chunk.Length; i++)
+                {
+                    names.Add("$c" + i);
+                    cmd.Parameters.AddWithValue("$c" + i, chunk[i]);
+                }
+                cmd.CommandText = $"SELECT chunk_id FROM rag_withheld_chunks WHERE chunk_id IN ({string.Join(",", names)})";
+                using var r = cmd.ExecuteReader();
+                while (r.Read()) withheld.Add(r.GetString(0));
+            }
+            return withheld;
+        }
+
+        /// <summary>The text of a document without its withheld chunks; null when none of its chunks is withheld.</summary>
+        public string? TextWithoutWithheld(string docId)
+        {
+            using var conn = db.Open();
+            using (var any = conn.CreateCommand())
+            {
+                any.CommandText = "SELECT 1 FROM rag_withheld_chunks WHERE doc_id=$d LIMIT 1";
+                any.Parameters.AddWithValue("$d", docId);
+                if (any.ExecuteScalar() == null) return null;
+            }
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = @"SELECT c.text FROM rag_chunks c WHERE c.doc_id=$d
+AND NOT EXISTS (SELECT 1 FROM rag_withheld_chunks w WHERE w.chunk_id = c.chunk_id) ORDER BY c.seq";
+            cmd.Parameters.AddWithValue("$d", docId);
+            var parts = new List<string>();
+            using var r = cmd.ExecuteReader();
+            while (r.Read()) parts.Add(r.GetString(0));
+            return string.Join("\n\n", parts);
         }
 
         /// <summary>Reads a connector's persisted watermark (null if never run).</summary>

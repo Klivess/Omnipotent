@@ -65,9 +65,17 @@ namespace Omnipotent.Services.KliveRAG
             }
         }
 
-        /// <summary>The hits that may be shown now (see the class summary). Anything dropped is also removed from the index soon.</summary>
+        /// <summary>The hits that may be shown now (see the class summary). Anything dropped is also removed from the index soon.
+        /// Parts of KliveAgent's conversations and memories that named someone since forgotten are dropped too
+        /// (<see cref="RagIndexWriter.WithholdChunksNamingAsync"/>).</summary>
         private async Task<List<RagHit>> ServableAsync(List<RagHit> hits)
         {
+            var own = hits.Where(h => h.Source is RagSource.AgentConversations or RagSource.AgentMemories).Select(h => h.ChunkId).ToList();
+            if (own.Count > 0)
+            {
+                var withheldChunks = Writer.WithheldChunks(own);
+                if (withheldChunks.Count > 0) hits = hits.Where(h => !withheldChunks.Contains(h.ChunkId)).ToList();
+            }
             if (hits.Count == 0 || !hits.Any(h => h.Source == RagSource.Omniscience)) return hits;
             var ids = hits.Where(h => h.Source == RagSource.Omniscience).Select(h => h.DocId).Distinct(StringComparer.Ordinal).ToList();
             var (v3, runtime) = await OmniscienceFeederAsync().ConfigureAwait(false);

@@ -46,7 +46,7 @@ namespace Omnipotent.Tests.KliveRAG
             using var conn = db.Open();
             using var cmd = conn.CreateCommand();
             cmd.CommandText = "PRAGMA user_version;";
-            Assert.Equal(2, Convert.ToInt32(cmd.ExecuteScalar()));
+            Assert.Equal(3, Convert.ToInt32(cmd.ExecuteScalar()));
             // The shipped Microsoft.Data.Sqlite bundle includes FTS5.
             Assert.True(db.FtsAvailable);
         }

@@ -126,6 +126,7 @@ namespace Omnipotent.Services.KliveRAG
                 {
                     (1, SchemaV1),
                     (2, SchemaV2),
+                    (3, SchemaV3),
                 };
 
                 foreach (var (version, sql) in migrations)
@@ -280,6 +281,17 @@ WHEN (old.embedded_at IS NULL) <> (new.embedded_at IS NULL) BEGIN
     UPDATE rag_counters SET value = value + (CASE WHEN new.embedded_at IS NULL THEN -1 ELSE 1 END)
         WHERE name = 'chunks_embedded';
 END;
+";
+
+        // Chunks of Klives' own records (KliveAgent conversations, memories) that name someone Omniscience has
+        // since forgotten: kept in the index, never served (RagIndexWriter.WithholdChunksNamingAsync). Ids only.
+        private const string SchemaV3 = @"
+CREATE TABLE IF NOT EXISTS rag_withheld_chunks (
+    chunk_id    TEXT PRIMARY KEY,
+    doc_id      TEXT NOT NULL,
+    withheld_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ragwithheld_doc ON rag_withheld_chunks(doc_id);
 ";
 
         // External-content FTS5 mirror over rag_chunks.text, kept in sync by triggers. The
