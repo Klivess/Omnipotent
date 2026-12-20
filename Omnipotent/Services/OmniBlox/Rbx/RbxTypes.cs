@@ -364,6 +364,12 @@ namespace Omnipotent.Services.OmniBlox.Rbx
     /// <summary>A model or place file: its top-level instances plus the file's metadata.</summary>
     public sealed class RbxDocument
     {
+        /// <summary>
+        /// The deepest nesting the readers accept. Real models stay far shallower; a chain thousands deep only
+        /// serves to overflow the stack of whatever walks it recursively, and that kills the whole process.
+        /// </summary>
+        public const int MaxDepth = 512;
+
         public List<RbxInstance> Roots { get; } = new();
         public Dictionary<string, string> Metadata { get; } = new(StringComparer.Ordinal);
 

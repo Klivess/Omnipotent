@@ -213,6 +213,30 @@ namespace Omnipotent.Services.OmniBlox.Core
         public string? Directive { get; set; }
         /// <summary>Recent watchdog interventions, newest last.</summary>
         public List<string> History { get; set; } = new();
+        /// <summary>
+        /// The same counts kept per kind of attempt (a test run, a builder cycle, a launch step…), so a clean
+        /// builder cycle does not wipe out the failing test it was trying to fix.
+        /// </summary>
+        public Dictionary<string, FailureTrack> Tracks { get; set; } = new();
+    }
+
+    /// <summary>One kind of attempt, as the watchdog sees it.</summary>
+    public sealed class FailureTrack
+    {
+        /// <summary>The stage the game was in when this kind of attempt last ran.</summary>
+        public GameStage Stage { get; set; }
+        /// <summary>The progress mark after the last attempt of this kind.</summary>
+        public string? LastMark { get; set; }
+        /// <summary>The signature of the last failure; null once this kind of attempt went well.</summary>
+        public string? Signature { get; set; }
+        /// <summary>The same failure in a row.</summary>
+        public int Same { get; set; }
+        /// <summary>Failed attempts in a row, whatever the failure.</summary>
+        public int FailedInARow { get; set; }
+        /// <summary>Attempts in a row that changed nothing that matters.</summary>
+        public int Stalled { get; set; }
+        /// <summary>The last failure, word for word (clipped), for the directive and the owner task.</summary>
+        public List<string> Failures { get; set; } = new();
     }
 
     public sealed class ResearchNotes

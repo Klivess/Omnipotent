@@ -42,12 +42,35 @@ namespace Omnipotent.Services.OmniBlox.Rbx
             var pendingRefs = new List<(RbxInstance Owner, string Property, string Referent)>();
 
             foreach (var item in root.Elements("Item"))
-                doc.AddRoot(ReadItem(item, byReferent, pendingRefs, shared, doc));
+                doc.AddRoot(ReadTree(item, byReferent, pendingRefs, shared, doc));
 
             foreach (var (owner, property, referent) in pendingRefs)
                 owner.Properties[property] = RbxValue.Reference(byReferent.TryGetValue(referent, out var target) ? target : null);
 
             return doc;
+        }
+
+        /// <summary>
+        /// One top-level item and everything under it, in document order, with an explicit stack: recursion one
+        /// frame per level let a deeply nested model overflow the stack and kill the process.
+        /// </summary>
+        private static RbxInstance ReadTree(XElement top, Dictionary<string, RbxInstance> byReferent,
+            List<(RbxInstance, string, string)> pendingRefs, Dictionary<string, byte[]> shared, RbxDocument doc)
+        {
+            RbxInstance? result = null;
+            var stack = new Stack<(XElement Item, RbxInstance? Parent, int Depth)>();
+            stack.Push((top, null, 1));
+            while (stack.Count > 0)
+            {
+                var (item, parent, depth) = stack.Pop();
+                if (depth > RbxDocument.MaxDepth) throw new FormatException($"The model is nested more than {RbxDocument.MaxDepth} levels deep.");
+                var inst = ReadItem(item, byReferent, pendingRefs, shared, doc);
+                if (parent == null) result = inst;
+                else parent.AddChild(inst);
+                var children = item.Elements("Item").ToList();
+                for (int i = children.Count - 1; i >= 0; i--) stack.Push((children[i], inst, depth + 1));
+            }
+            return result!;
         }
 
         private static RbxInstance ReadItem(XElement item, Dictionary<string, RbxInstance> byReferent,
@@ -86,8 +109,6 @@ namespace Omnipotent.Services.OmniBlox.Rbx
                     }
                 }
 
-            foreach (var child in item.Elements("Item"))
-                inst.AddChild(ReadItem(child, byReferent, pendingRefs, shared, doc));
             return inst;
         }
 

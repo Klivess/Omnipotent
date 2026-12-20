@@ -15,6 +15,17 @@ namespace Omnipotent.Services.OmniBlox.Rbx
     /// </summary>
     public static class RbxBinaryReader
     {
+        /// <summary>
+        /// What one file may make the reader allocate. A chunk's header states its own decompressed size and a
+        /// tiny zstd chunk can really expand to 2 GB, so every claim is checked before anything is allocated.
+        /// Roblox's own biggest shipped model (16 MB) unpacks to 92 MB with an 84 MB chunk; a file past these
+        /// limits, or unpacking to more than <see cref="MaxExpansion"/> times its size, is refused, not read.
+        /// </summary>
+        public const int MaxChunkBytes = 256 * 1024 * 1024;
+        public const long MaxTotalBytes = 512L * 1024 * 1024;
+        public const int MaxExpansion = 16;
+        public const int MaxInstances = 500_000;
+
         private static readonly byte[] Magic = Encoding.ASCII.GetBytes("<roblox!");
         private static readonly byte[] Signature = { 0x89, 0xFF, 0x0D, 0x0A, 0x1A, 0x0A };
 
@@ -25,6 +36,7 @@ namespace Omnipotent.Services.OmniBlox.Rbx
         {
             public required string Name { get; init; }
             public required int[] Referents { get; init; }
+            public required RbxInstance[] Instances { get; init; }
         }
 
         public static RbxDocument Read(byte[] data)
@@ -40,6 +52,8 @@ namespace Omnipotent.Services.OmniBlox.Rbx
             var pendingRefs = new List<(RbxInstance Owner, string Property, int Referent)>();
             var order = new List<RbxInstance>();
             bool sawParents = false;
+            long totalBytes = 0;
+            long totalAllowed = Math.Min(MaxTotalBytes, 64L * 1024 * 1024 + (long)MaxExpansion * data.Length);
 
             while (pos + 16 <= data.Length)
             {
@@ -47,6 +61,11 @@ namespace Omnipotent.Services.OmniBlox.Rbx
                 uint compressed = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(pos + 4));
                 uint uncompressed = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(pos + 8));
                 pos += 16;
+                if (uncompressed > MaxChunkBytes)
+                    throw new FormatException($"{chunkName} chunk claims {uncompressed} bytes, over the {MaxChunkBytes / (1024 * 1024)} MB a chunk may have.");
+                totalBytes += uncompressed;
+                if (totalBytes > totalAllowed)
+                    throw new FormatException($"The file's chunks add up to over {totalAllowed / (1024 * 1024)} MB, too much for a {data.Length / 1024} KB file.");
 
                 byte[] body;
                 if (compressed == 0)
@@ -92,15 +111,19 @@ namespace Omnipotent.Services.OmniBlox.Rbx
                             string className = r.Utf8();
                             byte format = r.U8();
                             int count = r.I32();
+                            if (order.Count + (long)count > MaxInstances)
+                                throw new FormatException($"The file has over {MaxInstances} instances.");
                             int[] refs = r.Referents(count);
                             if (format == 1) r.Skip(count); // service markers
-                            classes[classId] = new ClassChunk { Name = className, Referents = refs };
-                            foreach (int referent in refs)
+                            var made = new RbxInstance[refs.Length];
+                            for (int i = 0; i < refs.Length; i++)
                             {
-                                var inst = new RbxInstance(className) { Referent = "RBX" + referent.ToString("X") };
-                                instances[referent] = inst;
+                                var inst = new RbxInstance(className) { Referent = "RBX" + refs[i].ToString("X") };
+                                instances[refs[i]] = inst;
                                 order.Add(inst);
+                                made[i] = inst;
                             }
+                            classes[classId] = new ClassChunk { Name = className, Referents = refs, Instances = made };
                             break;
                         }
                     case "PROP":
@@ -133,11 +156,41 @@ namespace Omnipotent.Services.OmniBlox.Rbx
 
             if (!sawParents)
                 foreach (var inst in order) doc.AddRoot(inst);
+            else
+            {
+                // A root parented by a later link is no longer a root, and an instance named a root twice is listed once.
+                var roots = new HashSet<RbxInstance>(ReferenceEqualityComparer.Instance);
+                doc.Roots.RemoveAll(root => root.Parent != null || !roots.Add(root));
+            }
+            CheckTree(order);
 
             foreach (var (owner, property, referent) in pendingRefs)
                 owner.Properties[property] = RbxValue.Reference(referent >= 0 && instances.TryGetValue(referent, out var target) ? target : null);
 
             return doc;
+        }
+
+        /// <summary>
+        /// Refuses a tree nested deeper than <see cref="RbxDocument.MaxDepth"/> or parent links that form a loop.
+        /// PRNT links are applied without recursion, so a chain thousands deep loads fine here and then overflows
+        /// the stack of the first code that walks it recursively, which kills the whole process; a loop hangs
+        /// anything that walks up the parents. Every instance must hang under one with no parent.
+        /// </summary>
+        private static void CheckTree(List<RbxInstance> order)
+        {
+            var seen = new HashSet<RbxInstance>(ReferenceEqualityComparer.Instance);
+            var stack = new Stack<(RbxInstance Inst, int Depth)>();
+            foreach (var inst in order)
+                if (inst.Parent == null) stack.Push((inst, 1));
+            while (stack.Count > 0)
+            {
+                var (inst, depth) = stack.Pop();
+                if (depth > RbxDocument.MaxDepth) throw new FormatException($"The model is nested more than {RbxDocument.MaxDepth} levels deep.");
+                if (!seen.Add(inst)) continue;
+                foreach (var child in inst.Children) stack.Push((child, depth + 1));
+            }
+            foreach (var inst in order)
+                if (!seen.Contains(inst)) throw new FormatException("The model's parent links form a loop.");
         }
 
         private static void ReadProperty(ChunkReader r, Dictionary<int, ClassChunk> classes, Dictionary<int, RbxInstance> instances,
@@ -147,9 +200,9 @@ namespace Omnipotent.Services.OmniBlox.Rbx
             string name = r.Utf8();
             byte typeId = r.U8();
             if (!classes.TryGetValue(classId, out var cls)) return;
-            int n = cls.Referents.Length;
-            var targets = new RbxInstance[n];
-            for (int i = 0; i < n; i++) targets[i] = instances[cls.Referents[i]];
+            // Shared by every PROP chunk of the class: a property of an unknown type costs a few bytes, and must not cost an array per chunk.
+            var targets = cls.Instances;
+            int n = targets.Length;
 
             try
             {
@@ -269,6 +322,7 @@ namespace Omnipotent.Services.OmniBlox.Rbx
                         for (int i = 0; i < n; i++)
                         {
                             int count = r.I32();
+                            r.NeedItems(count, 12);
                             var keys = new List<RbxNumberKeypoint>(count);
                             for (int k = 0; k < count; k++) keys.Add(new RbxNumberKeypoint(r.F32Le(), r.F32Le(), r.F32Le()));
                             targets[i].Properties[name] = new RbxValue(RbxType.NumberSequence, keys);
@@ -278,6 +332,7 @@ namespace Omnipotent.Services.OmniBlox.Rbx
                         for (int i = 0; i < n; i++)
                         {
                             int count = r.I32();
+                            r.NeedItems(count, 20);
                             var keys = new List<RbxColorKeypoint>(count);
                             for (int k = 0; k < count; k++)
                             {
@@ -394,10 +449,13 @@ namespace Omnipotent.Services.OmniBlox.Rbx
 
             public ChunkReader(byte[] buf) => this.buf = buf;
 
-            private void Need(int count)
+            private void Need(long count)
             {
                 if (count < 0 || pos + count > buf.Length) throw new FormatException("Chunk truncated.");
             }
+
+            /// <summary>A count read from the file, checked against the bytes left before anything is sized from it.</summary>
+            public void NeedItems(int count, int width) => Need((long)count * width);
 
             public byte U8() { Need(1); return buf[pos++]; }
             public void Skip(int count) { Need(count); pos += count; }
@@ -429,7 +487,7 @@ namespace Omnipotent.Services.OmniBlox.Rbx
             /// <summary>Un-interleave <paramref name="count"/> values of <paramref name="width"/> bytes each.</summary>
             public byte[] InterleavedRaw(int count, int width)
             {
-                Need(count * width);
+                Need((long)count * width);
                 var output = new byte[count * width];
                 for (int i = 0; i < count; i++)
                     for (int b = 0; b < width; b++)

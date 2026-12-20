@@ -59,7 +59,7 @@ namespace Omnipotent.Services.OmniBlox.Rbx
             w.WriteElementString("External", "null");
             w.WriteElementString("External", "nil");
 
-            foreach (var root in doc.Roots) WriteItem(w, root, referents, shared);
+            foreach (var root in doc.Roots) WriteTree(w, root, referents, shared);
 
             if (shared.Count > 0)
             {
@@ -77,15 +77,36 @@ namespace Omnipotent.Services.OmniBlox.Rbx
             w.Flush();
         }
 
-        private static void WriteItem(XmlWriter w, RbxInstance inst, Dictionary<RbxInstance, string> referents, Dictionary<string, byte[]> shared)
+        /// <summary>
+        /// An instance and everything under it, with an explicit stack: recursion one frame per level let a deeply
+        /// nested harvested model overflow the stack, which no catch can stop, and take the whole process down.
+        /// </summary>
+        private static void WriteTree(XmlWriter w, RbxInstance root, Dictionary<RbxInstance, string> referents, Dictionary<string, byte[]> shared)
+        {
+            var stack = new Stack<(RbxInstance Inst, int NextChild)>();
+            OpenItem(w, root, referents, shared);
+            stack.Push((root, 0));
+            while (stack.Count > 0)
+            {
+                var (inst, next) = stack.Pop();
+                if (next < inst.Children.Count)
+                {
+                    stack.Push((inst, next + 1));
+                    var child = inst.Children[next];
+                    OpenItem(w, child, referents, shared);
+                    stack.Push((child, 0));
+                }
+                else w.WriteEndElement();
+            }
+        }
+
+        private static void OpenItem(XmlWriter w, RbxInstance inst, Dictionary<RbxInstance, string> referents, Dictionary<string, byte[]> shared)
         {
             w.WriteStartElement("Item");
             w.WriteAttributeString("class", inst.ClassName);
             w.WriteAttributeString("referent", referents[inst]);
             w.WriteStartElement("Properties");
             foreach (var (name, value) in inst.Properties) WriteProperty(w, name, value, referents, shared);
-            w.WriteEndElement();
-            foreach (var child in inst.Children) WriteItem(w, child, referents, shared);
             w.WriteEndElement();
         }
 

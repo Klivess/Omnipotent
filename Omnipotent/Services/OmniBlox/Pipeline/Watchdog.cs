@@ -64,14 +64,20 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
 
         /// <summary>
         /// Called after every cycle and every test run. <paramref name="failures"/> are this attempt's blocking
-        /// problems (empty when it went well). Returns the ladder level the game is now on.
+        /// problems (empty when it went well); <paramref name="what"/> names the kind of attempt ("a test run",
+        /// "a builder cycle"…). Each kind keeps its own counts: a failing test sends the game back to Build, and the
+        /// builder's clean cycle in between used to clear the test's failure and reset the ladder, so the same test
+        /// failure bounced between Test and Build forever without the watchdog ever stepping in.
+        /// Returns the ladder level the game is now on.
         /// </summary>
         public static int Observe(StudioContext ctx, string gameId, IEnumerable<string> failures, string what)
         {
             var game = ctx.Game(gameId);
             if (game == null) return 0;
+            var failureList = failures.ToList();
             string mark = Mark(ctx, game);
-            string? signature = Signature(failures);
+            string? signature = Signature(failureList);
+            string source = what.Trim().ToLowerInvariant();
             int level = 0;
             string? newDirective = null;
             bool askOwner = false;
@@ -79,41 +85,58 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
             ctx.Update(gameId, g =>
             {
                 var p = g.Progress;
-                bool moved = p.LastMark != mark;
+                // Attempts of an earlier stage are behind the game now (the builder's, once a test runs; the test's, once it launches).
+                foreach (var key in p.Tracks.Where(kv => kv.Value.Stage < g.Stage).Select(kv => kv.Key).ToList()) p.Tracks.Remove(key);
+                if (!p.Tracks.TryGetValue(source, out var t)) p.Tracks[source] = t = new FailureTrack();
+                // Moved is measured against the last attempt of the same kind: Test and Build alternate, and their marks always differ.
+                bool moved = t.LastMark != mark;
+                t.LastMark = mark;
+                t.Stage = g.Stage;
                 p.LastMark = mark;
                 if (signature == null)
                 {
-                    p.SameFailureCount = 0;
-                    p.LastFailureSignature = null;
-                }
-                else if (signature == p.LastFailureSignature)
-                {
-                    p.SameFailureCount++;
+                    t.Signature = null;
+                    t.Same = 0;
+                    t.FailedInARow = 0;
+                    t.Failures.Clear();
                 }
                 else
                 {
-                    p.LastFailureSignature = signature;
-                    p.SameFailureCount = 1;
+                    if (signature == t.Signature) t.Same++;
+                    else
+                    {
+                        t.Signature = signature;
+                        t.Same = 1;
+                    }
+                    t.FailedInARow++;
+                    t.Failures = failureList.Take(6).Select(f => Clip(f, 300)).ToList();
                 }
-                p.StalledCycles = moved ? 0 : p.StalledCycles + 1;
-                if (moved && signature == null)
+                t.Stalled = moved ? 0 : t.Stalled + 1;
+                // Only when nothing is failing any more does the ladder start over.
+                if (moved && signature == null && p.Tracks.Values.All(x => x.Signature == null))
                 {
                     p.LastProgressUtc = ctx.Clock();
                     if (p.Level > 0) p.History.Add($"{ctx.Clock():MM-dd HH:mm} moving again after {what}; ladder reset");
                     p.Level = 0;
                     p.Directive = null;
+                    foreach (var x in p.Tracks.Values) x.Stalled = 0;
                 }
-                int pressure = Math.Max(p.SameFailureCount, p.StalledCycles);
+                var worst = p.Tracks.Values.OrderByDescending(Pressure).First();
+                int pressure = Pressure(worst);
+                p.StalledCycles = p.Tracks.Values.Max(x => x.Stalled);
+                p.SameFailureCount = worst.Same;
+                p.LastFailureSignature = worst.Signature;
                 int wanted = pressure >= AskOwnerAt ? 3 : pressure >= DeepDiveAt ? 2 : pressure >= RethinkAt ? 1 : 0;
                 if (wanted > p.Level)
                 {
                     p.Level = wanted;
-                    var repeated = failures.Take(6).ToList();
+                    var repeated = worst.Failures.Take(6).ToList();
                     summary = repeated.Count > 0 ? string.Join("; ", repeated) : "no visible progress (the game's files, checklist and milestones did not change)";
+                    string how = worst.FailedInARow / 2 > Math.Max(worst.Same, worst.Stalled) ? "failed, in changing ways" : "ended the same way";
                     newDirective = wanted switch
                     {
-                        1 => $"WATCHDOG (rethink): the last {pressure} attempts ended the same way — {Clip(summary, 700)}. The approach so far is not working. Re-read the exact failure, find the code that produces it (diagnose_failure shows the failing check's own source), and change approach instead of repeating it.",
-                        2 => $"WATCHDOG (deep dive): {pressure} attempts in a row ended the same way — {Clip(summary, 700)}. Spend this cycle on diagnosis only until you have PROVED the cause: run diagnose_failure, read the check and the code it exercises, run run_tests after each single change, and write down what each experiment showed. Do not declare anything complete until the failure is gone.",
+                        1 => $"WATCHDOG (rethink): the last {pressure} attempts {how} — {Clip(summary, 700)}. The approach so far is not working. Re-read the exact failure, find the code that produces it (diagnose_failure shows the failing check's own source), and change approach instead of repeating it.",
+                        2 => $"WATCHDOG (deep dive): {pressure} attempts in a row {how} — {Clip(summary, 700)}. Spend this cycle on diagnosis only until you have PROVED the cause: run diagnose_failure, read the check and the code it exercises, run run_tests after each single change, and write down what each experiment showed. Do not declare anything complete until the failure is gone.",
                         _ => null,
                     };
                     if (newDirective != null) p.Directive = newDirective;
@@ -130,6 +153,12 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
                 AskOwner(ctx, gameId, summary);
             return level;
         }
+
+        /// <summary>
+        /// How hard one kind of attempt is stuck: the same failure in a row, or nothing changing; failures that keep
+        /// changing count at half weight, so a game failing a different way every time still reaches the owner.
+        /// </summary>
+        private static int Pressure(FailureTrack t) => Math.Max(Math.Max(t.Same, t.Stalled), t.FailedInARow / 2);
 
         /// <summary>The top of the ladder: pause and ask, with everything the owner needs to decide.</summary>
         public static void AskOwner(StudioContext ctx, string gameId, string why)
@@ -160,6 +189,7 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
             g.Progress.StalledCycles = 0;
             g.Progress.SameFailureCount = 0;
             g.Progress.Directive = null;
+            g.Progress.Tracks.Clear();
             g.Progress.History.Add($"{now:MM-dd HH:mm} reset: {reason}");
             if (g.Progress.History.Count > HistoryKept) g.Progress.History.RemoveRange(0, g.Progress.History.Count - HistoryKept);
         }
