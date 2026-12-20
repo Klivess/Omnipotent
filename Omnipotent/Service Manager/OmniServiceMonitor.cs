@@ -79,18 +79,25 @@ namespace Omnipotent.Service_Manager
             public DateTime LastActivityUtc { get; set; } = DateTime.UtcNow;
             public string CurrentPath { get; set; } = string.Empty;
             public Runspace Runspace { get; init; } = null!;
+            // Not disposed with the session: a command still running when the session is closed or
+            // reaped releases it in its finally.
             public SemaphoreSlim ExecutionLock { get; } = new(1, 1);
             public List<CommandRecord> History { get; } = new();
+            public volatile PowerShell? RunningCommand;
 
             public void Dispose()
             {
                 try
                 {
-                    Runspace.Dispose();
+                    RunningCommand?.Stop();
                 }
                 catch { }
 
-                ExecutionLock.Dispose();
+                try
+                {
+                    Runspace.Dispose();
+                }
+                catch { }
             }
         }
 
@@ -108,6 +115,9 @@ namespace Omnipotent.Service_Manager
         private const int MaxHistorySize = 1000;
         private const int MaxSessionHistorySize = 250;
         private const int CommandTimeout = 60000; // 60 seconds
+        private static readonly TimeSpan TerminalSessionCommandTimeout = TimeSpan.FromMinutes(10);
+        private static readonly TimeSpan TerminalSessionIdleTimeout = TimeSpan.FromHours(12);
+        private const int MaxTerminalSessionsPerUser = 8;
 
         public struct OmniMonitoredThread
         {
@@ -151,6 +161,7 @@ namespace Omnipotent.Service_Manager
                 Thread ramAndCpuCounters = new(UpdateCPUandRAMCounters);
                 ramAndCpuCounters.Start();
                 await SetupUptimeTrackingAsync();
+                _ = ReapIdleTerminalSessionsLoopAsync();
                 await ServiceLog("OmniServiceMonitor uptime and terminal routes registered.");
             }
             catch (Exception ex)
@@ -453,7 +464,54 @@ namespace Omnipotent.Service_Manager
 
             await SetRunspaceLocationAsync(session, session.CurrentPath);
             terminalSessions[session.SessionId] = session;
+
+            // Each runspace holds tens of MB; a new browser or cleared storage opens a fresh one, so
+            // keep only the user's most recently used sessions.
+            var surplus = terminalSessions.Values
+                .Where(s => s.SessionId != session.SessionId && string.Equals(s.ExecutedByUser, userName, StringComparison.OrdinalIgnoreCase))
+                .OrderByDescending(s => s.LastActivityUtc)
+                .Skip(MaxTerminalSessionsPerUser - 1)
+                .ToList();
+            foreach (var old in surplus) TryReapTerminalSession(old);
             return session;
+        }
+
+        /// <summary>Removes and disposes a session unless a command is running in it.</summary>
+        private bool TryReapTerminalSession(TerminalSession session)
+        {
+            if (!session.ExecutionLock.Wait(0)) return false;
+            try
+            {
+                if (!terminalSessions.TryRemove(new KeyValuePair<string, TerminalSession>(session.SessionId, session))) return false;
+                session.Dispose();
+                return true;
+            }
+            finally
+            {
+                session.ExecutionLock.Release();
+            }
+        }
+
+        private async Task ReapIdleTerminalSessionsLoopAsync()
+        {
+            while (true)
+            {
+                await Task.Delay(TimeSpan.FromMinutes(5));
+                try
+                {
+                    var cutoff = DateTime.UtcNow - TerminalSessionIdleTimeout;
+                    int reaped = 0;
+                    foreach (var session in terminalSessions.Values.Where(s => s.LastActivityUtc < cutoff).ToList())
+                    {
+                        if (TryReapTerminalSession(session)) reaped++;
+                    }
+                    if (reaped > 0) await ServiceLog($"Closed {reaped} terminal session(s) idle for over {TerminalSessionIdleTimeout.TotalHours:0} hours.");
+                }
+                catch (Exception ex)
+                {
+                    await ServiceLogError(ex, "Error closing idle terminal sessions");
+                }
+            }
         }
 
         private async Task SetRunspaceLocationAsync(TerminalSession session, string path)
@@ -596,12 +654,29 @@ namespace Omnipotent.Service_Manager
                 ps.AddScript(command);
                 ps.AddCommand("Out-String").AddParameter("Width", 4096);
 
-                var results = await Task.Run(() => ps.Invoke());
-                record.Output = BuildTerminalOutput(results, ps.Streams.Warning, ps.Streams.Verbose, ps.Streams.Debug, ps.Streams.Information);
-                record.Error = BuildTerminalError(ps.Streams.Error);
-                record.ExitCode = ps.HadErrors ? 1 : 0;
-                record.Status = ps.HadErrors ? "error" : "completed";
-                record.CompletedAtUtc = DateTime.UtcNow;
+                session.RunningCommand = ps;
+                var invoke = Task.Run(() => ps.Invoke());
+                bool timedOut = await Task.WhenAny(invoke, Task.Delay(TerminalSessionCommandTimeout)) != invoke;
+                if (timedOut)
+                {
+                    // Stop the pipeline so the session (and its lock) is usable again.
+                    try { ps.Stop(); } catch { }
+                    await Task.WhenAny(invoke, Task.Delay(TimeSpan.FromSeconds(30)));
+                    _ = invoke.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+                    record.Error = $"Command stopped after {TerminalSessionCommandTimeout.TotalMinutes:0} minutes.";
+                    record.ExitCode = -1;
+                    record.Status = "error";
+                    record.CompletedAtUtc = DateTime.UtcNow;
+                }
+                else
+                {
+                    var results = await invoke;
+                    record.Output = BuildTerminalOutput(results, ps.Streams.Warning, ps.Streams.Verbose, ps.Streams.Debug, ps.Streams.Information);
+                    record.Error = BuildTerminalError(ps.Streams.Error);
+                    record.ExitCode = ps.HadErrors ? 1 : 0;
+                    record.Status = ps.HadErrors ? "error" : "completed";
+                    record.CompletedAtUtc = DateTime.UtcNow;
+                }
 
                 session.CurrentPath = await GetRunspaceLocationAsync(session);
                 record.WorkingDirectory = session.CurrentPath;
@@ -617,6 +692,7 @@ namespace Omnipotent.Service_Manager
             }
             finally
             {
+                session.RunningCommand = null;
                 session.ExecutionLock.Release();
             }
 
@@ -695,6 +771,10 @@ namespace Omnipotent.Service_Manager
                     session = await CreateTerminalSessionAsync(userName);
                     createdNewSession = true;
                     await ServiceLog($"Terminal session created for {userName}: {session.SessionId}");
+                }
+                else
+                {
+                    session.LastActivityUtc = DateTime.UtcNow;
                 }
 
                 await req.ReturnResponse(JsonConvert.SerializeObject(new
@@ -846,8 +926,8 @@ namespace Omnipotent.Service_Manager
                     }
                 }
 
-                // Execute command asynchronously
-                _ = ExecuteCommandAsync(record);
+                // Execute command asynchronously (Task.Run: ExecuteCommandAsync blocks until the command ends)
+                _ = Task.Run(() => ExecuteCommandAsync(record));
 
                 // Return immediate response with command ID
                 await req.ReturnResponse(
@@ -860,7 +940,8 @@ namespace Omnipotent.Service_Manager
                     "application/json",
                     code: HttpStatusCode.Accepted);
 
-                await ServiceLog($"Command queued by {req.user?.Name}: {command.Substring(0, Math.Min(100, command.Length))}");
+                // Never the command text: it can carry credentials, and logs are readable with logs.read alone.
+                await ServiceLog($"Terminal command {record.CommandId} queued by {req.user?.Name} ({command.Length} characters).");
             }
             catch (Exception ex)
             {
@@ -1064,7 +1145,7 @@ namespace Omnipotent.Service_Manager
                     {
                         if (e.Data != null)
                         {
-                            outputBuilder.AppendLine(e.Data);
+                            lock (outputBuilder) outputBuilder.AppendLine(e.Data);
                         }
                     };
 
@@ -1072,7 +1153,7 @@ namespace Omnipotent.Service_Manager
                     {
                         if (e.Data != null)
                         {
-                            errorBuilder.AppendLine(e.Data);
+                            lock (errorBuilder) errorBuilder.AppendLine(e.Data);
                         }
                     };
 
@@ -1081,8 +1162,20 @@ namespace Omnipotent.Service_Manager
                     process.BeginOutputReadLine();
                     process.BeginErrorReadLine();
 
-                    // Wait for completion with timeout
-                    if (process.WaitForExit(CommandTimeout))
+                    // Wait for completion with timeout. WaitForExitAsync also waits for the output to be drained.
+                    using var timeout = new CancellationTokenSource(CommandTimeout);
+                    bool exited;
+                    try
+                    {
+                        await process.WaitForExitAsync(timeout.Token);
+                        exited = true;
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        exited = false;
+                    }
+
+                    if (exited)
                     {
                         record.Output = outputBuilder.ToString();
                         record.Error = errorBuilder.ToString();
@@ -1091,22 +1184,25 @@ namespace Omnipotent.Service_Manager
                     }
                     else
                     {
-                        process.Kill();
-                        record.Error = "Command execution timeout";
+                        // cmd.exe alone would leave its children (e.g. `ping -t`) running.
+                        try { process.Kill(entireProcessTree: true); } catch { }
+                        process.WaitForExit(5000);
+                        lock (outputBuilder) record.Output = outputBuilder.ToString();
+                        lock (errorBuilder) record.Error = (errorBuilder.ToString() + Environment.NewLine + "Command execution timeout").Trim();
                         record.Status = "error";
                         record.ExitCode = -1;
                     }
                 }
 
                 record.CompletedAtUtc = DateTime.UtcNow;
-                await ServiceLog($"Command completed: {record.Command.Substring(0, Math.Min(50, record.Command.Length))} - {record.Status}");
+                await ServiceLog($"Terminal command {record.CommandId} finished: {record.Status}");
             }
             catch (Exception ex)
             {
                 record.Error = $"Execution error: {ex.Message}";
                 record.Status = "error";
                 record.CompletedAtUtc = DateTime.UtcNow;
-                await ServiceLogError(ex, $"Error executing command: {record.Command}");
+                await ServiceLogError(ex, $"Error executing terminal command {record.CommandId}");
             }
         }
     }

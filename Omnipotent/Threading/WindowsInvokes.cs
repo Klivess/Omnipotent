@@ -8,24 +8,10 @@ using System.Threading.Tasks;
 
 namespace Omnipotent.Threading
 {
+    // Empty: it held unused SuspendThread/TerminateThread imports (nothing suspends or kills service
+    // threads). Kept only while OmniService.cs still has a `using static` of it.
     static class WindowsInvokes
     {
-        static uint THREAD_SUSPEND_RESUME = 0x0002;
-        static uint THREAD_QUERY_INFORMATION = 0x0040;
-
-        [DllImport("kernel32.dll", SetLastError = true)]
-        static extern int SuspendThread(IntPtr hThread);
-
-        [DllImport("kernel32.dll")]
-        static extern IntPtr OpenThread(uint dwDesiredAccess, bool bInheritHandle,
-           uint dwThreadId);
-
-        [DllImport("kernel32.dll", SetLastError = true)]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        static extern bool CloseHandle(IntPtr hObject);
-
-        [DllImport("kernel32.dll")]
-        static extern bool TerminateThread(IntPtr hThread, uint dwExitCode);
     }
 
     /// <summary>
@@ -217,6 +203,7 @@ namespace Omnipotent.Threading
         {
             if (p == null) { Send(MouseAbs(x, y, MOUSEEVENTF_MOVE)); return; }
             HumanMoveTo(x, y, p, ct);
+            ct.ThrowIfCancellationRequested();
         }
 
         /// <summary>RELATIVE mouse motion (raw delta, no ABSOLUTE flag). Many 3D/FPS games read raw mouse
@@ -244,14 +231,24 @@ namespace Omnipotent.Threading
             _ => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
         };
 
+        /// <summary>Most clicks one call sends (a triple-click); larger counts from tool or viewer JSON are capped.</summary>
+        public const int MaxClicks = 3;
+
+        /// <summary>
+        /// Click at (x,y). Throws OperationCanceledException when <paramref name="ct"/> fires before a press,
+        /// so a stopped run never clicks; a press already made is always released.
+        /// </summary>
         public static void Click(int x, int y, MouseButton button, int clicks = 1, HumanInputProfile? p = null, CancellationToken ct = default)
         {
             var (down, up) = ButtonFlags(button);
+            clicks = Math.Clamp(clicks, 1, MaxClicks);
             if (p == null)
             {
+                ct.ThrowIfCancellationRequested();
                 Send(MouseAbs(x, y, MOUSEEVENTF_MOVE));
-                for (int i = 0; i < Math.Max(1, clicks); i++)
+                for (int i = 0; i < clicks; i++)
                 {
+                    ct.ThrowIfCancellationRequested();
                     Send(MouseAbs(x, y, down));
                     Send(MouseAbs(x, y, up));
                 }
@@ -261,9 +258,10 @@ namespace Omnipotent.Threading
             // Humanized: curve to a slightly-spread landing pixel, then press with a real dwell + inter-click gaps.
             var (lx, ly) = p.LandingPoint(x, y);
             HumanMoveTo(lx, ly, p, ct);
-            for (int i = 0; i < Math.Max(1, clicks); i++)
+            for (int i = 0; i < clicks; i++)
             {
                 if (i > 0) SleepCt(p.NextDoubleClickGapMs(), ct);
+                ct.ThrowIfCancellationRequested();
                 Send(MouseAbs(lx, ly, down));
                 SleepCt(p.NextClickDwellMs(), ct);
                 Send(MouseAbs(lx, ly, up));
@@ -277,6 +275,7 @@ namespace Omnipotent.Threading
             if (p == null) { Send(MouseAbs(x, y, MOUSEEVENTF_MOVE)); Send(MouseAbs(x, y, down)); return; }
             HumanMoveTo(x, y, p, ct);
             SleepCt(p.NextPressDwellMs(), ct);
+            ct.ThrowIfCancellationRequested();
             Send(MouseAbs(x, y, down));
         }
 
@@ -286,6 +285,14 @@ namespace Omnipotent.Threading
             var (_, up) = ButtonFlags(button);
             if (p == null) { Send(MouseAbs(x, y, MOUSEEVENTF_MOVE)); Send(MouseAbs(x, y, up)); return; }
             HumanMoveTo(x, y, p, ct);
+            if (ct.IsCancellationRequested)
+            {
+                // A release always goes out, so a stopped run never leaves the button held; it lands where
+                // the cursor stopped rather than jumping to the target.
+                var (cx, cy) = GetCursorPosition();
+                Send(MouseAbs(cx, cy, up));
+                return;
+            }
             SleepCt(p.NextPressDwellMs(), ct);
             Send(MouseAbs(x, y, up));
         }
@@ -312,9 +319,17 @@ namespace Omnipotent.Threading
             // holding, dwell, release.
             HumanMoveTo(fromX, fromY, p, ct);
             SleepCt(p.NextPressDwellMs(), ct);
+            ct.ThrowIfCancellationRequested();
             Send(MouseAbs(fromX, fromY, down));
             SleepCt(p.NextPressDwellMs(), ct);
-            HumanMovePath(fromX, fromY, toX, toY, p, ct);
+            if (!ct.IsCancellationRequested) HumanMovePath(fromX, fromY, toX, toY, p, ct);
+            if (ct.IsCancellationRequested)
+            {
+                // Stopped mid-drag: let go back at the grab point so the drag drops nothing anywhere new.
+                Send(MouseAbs(fromX, fromY, MOUSEEVENTF_MOVE));
+                Send(MouseAbs(fromX, fromY, up));
+                ct.ThrowIfCancellationRequested();
+            }
             SleepCt(p.NextPressDwellMs(), ct);
             Send(MouseAbs(toX, toY, up));
         }
@@ -376,11 +391,13 @@ namespace Omnipotent.Threading
             // Humanized: space the notches out (variable inter-notch delay) instead of an instant burst.
             for (int i = 0; i < Math.Abs(v); i++)
             {
+                ct.ThrowIfCancellationRequested();
                 Send(WheelInput(MOUSEEVENTF_WHEEL, Math.Sign(v) * WHEEL_DELTA));
                 if (p != null && i < Math.Abs(v) - 1) SleepCt(p.NextScrollDelayMs(), ct);
             }
             for (int i = 0; i < Math.Abs(h); i++)
             {
+                ct.ThrowIfCancellationRequested();
                 Send(WheelInput(MOUSEEVENTF_HWHEEL, Math.Sign(h) * WHEEL_DELTA));
                 if (p != null && i < Math.Abs(h) - 1) SleepCt(p.NextScrollDelayMs(), ct);
             }
@@ -566,7 +583,8 @@ namespace Omnipotent.Threading
             int steps = p.StepCount(dist);
             for (int i = 1; i <= steps; i++)
             {
-                if (ct.IsCancellationRequested) { Send(MouseAbs(tx, ty, MOUSEEVENTF_MOVE)); return; }
+                // Stopped: leave the cursor where it is; callers check ct before any button or wheel event.
+                if (ct.IsCancellationRequested) return;
                 double t = EaseInOut((double)i / steps);
                 var (bx, by) = Bezier(sx, sy, c1x, c1y, c2x, c2y, ex, ey, t);
                 if (i < steps) { bx += p.NextJitter(); by += p.NextJitter(); } // tremor, except the last step
@@ -585,6 +603,7 @@ namespace Omnipotent.Threading
                     SleepCt(p.NextStepDelayMs(), ct);
                 }
             }
+            if (ct.IsCancellationRequested) return;
             Send(MouseAbs(tx, ty, MOUSEEVENTF_MOVE)); // land EXACTLY on target
         }
 

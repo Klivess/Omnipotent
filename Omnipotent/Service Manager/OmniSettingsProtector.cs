@@ -35,6 +35,12 @@ internal sealed class OmniSettingsProtector : IDisposable
     private readonly HashSet<string> testMigratedPaths = new(StringComparer.OrdinalIgnoreCase);
     private bool keyEstablished;
     private bool disposed;
+    private bool directoriesHardened;
+    // The unwrapped key, kept after the first load so reads don't rewrite ACLs and call DPAPI each
+    // time. It is dropped (and the file fully re-read) whenever the key file's size or write time changes.
+    private byte[]? cachedKey;
+    private DateTime cachedKeyWriteUtc;
+    private long cachedKeyLength;
 
     internal OmniSettingsProtector()
     {
@@ -144,7 +150,10 @@ internal sealed class OmniSettingsProtector : IDisposable
     private void EnsurePrivateKeyDirectories()
     {
         RequireWindows();
+        // ACL writes are slow; once per instance unless a directory has since been removed.
+        if (directoriesHardened && ownedKeyDirectories.All(Directory.Exists)) return;
         foreach (string directory in ownedKeyDirectories) HardenDirectory(directory);
+        directoriesHardened = true;
     }
 
     internal string Protect(string? value, OmniSetting identity)
@@ -244,8 +253,16 @@ internal sealed class OmniSettingsProtector : IDisposable
         {
             ObjectDisposedException.ThrowIf(disposed, this);
             if (testKey != null) return testKey.ToArray();
-            EnsurePrivateKeyDirectories();
             string keyPath = Path.Combine(keyDirectory!, KeyFileName);
+            if (cachedKey != null)
+            {
+                ValidatePath(keyPath);
+                var current = new FileInfo(keyPath);
+                if (current.Exists && current.Length == cachedKeyLength && current.LastWriteTimeUtc == cachedKeyWriteUtc)
+                    return cachedKey.ToArray();
+                ForgetCachedKey();
+            }
+            EnsurePrivateKeyDirectories();
             ValidatePath(keyPath);
             if (!allowCreate) keyEstablished = true; // A failed decrypt can never be followed by regeneration.
             if (!File.Exists(keyPath))
@@ -255,6 +272,10 @@ internal sealed class OmniSettingsProtector : IDisposable
                 CreateKeyFile(keyPath);
             }
             HardenFile(keyPath);
+            // Stamped before the read, so a change during it is caught on the next load.
+            var stamp = new FileInfo(keyPath);
+            DateTime stampWriteUtc = stamp.LastWriteTimeUtc;
+            long stampLength = stamp.Length;
             byte[] stored = ReadProtectedKeyFile(keyPath);
             byte[]? wrapped = null;
             byte[]? key = null;
@@ -268,6 +289,10 @@ internal sealed class OmniSettingsProtector : IDisposable
                 if (key.Length != KeyBytes)
                     throw new CryptographicException("The OmniSettings encryption key is invalid.");
                 keyEstablished = true;
+                cachedKey = GC.AllocateArray<byte>(KeyBytes, pinned: true);
+                key.CopyTo(cachedKey, 0);
+                cachedKeyWriteUtc = stampWriteUtc;
+                cachedKeyLength = stampLength;
                 byte[] result = key;
                 key = null;
                 return result;
@@ -279,6 +304,12 @@ internal sealed class OmniSettingsProtector : IDisposable
                 if (key != null) CryptographicOperations.ZeroMemory(key);
             }
         }
+    }
+
+    private void ForgetCachedKey()
+    {
+        if (cachedKey != null) CryptographicOperations.ZeroMemory(cachedKey);
+        cachedKey = null;
     }
 
     private static byte[] ReadProtectedKeyFile(string keyPath)
@@ -410,6 +441,7 @@ internal sealed class OmniSettingsProtector : IDisposable
             if (disposed) return;
             disposed = true;
             if (testKey != null) CryptographicOperations.ZeroMemory(testKey);
+            ForgetCachedKey();
             testMigratedPaths.Clear();
         }
     }
