@@ -4,6 +4,7 @@ using Omnipotent.Services.CS2ArbitrageBot.CS2ArbitrageBotLabs;
 using Omnipotent.Services.CS2ArbitrageBot.Engine;
 using SteamKit2;
 using SteamKit2.Authentication;
+using System.Security.Cryptography;
 using System.Text;
 
 namespace Omnipotent.Services.CS2ArbitrageBot.Steam
@@ -90,6 +91,42 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Steam
             sessionProblem = problem;
         }
 
+        // ── Steam tokens at rest ──
+        // The refresh token signs in to the trading account without the password or Steam Guard, yet it sat in plain
+        // text (SteamAuthState.json and SteamRefreshToken.txt) while the password is an encrypted setting. The tokens and
+        // the guard data are now sealed with DPAPI for the service's Windows user; plain values from before are sealed on
+        // the next save, and SteamRefreshToken.txt is no longer written and is removed once its token is saved sealed.
+        internal const string SealedPrefix = "dpapi1:";
+        private static readonly byte[] SealEntropy = Encoding.UTF8.GetBytes("Omnipotent.CS2ArbitrageBot.SteamAuth.v1");
+
+        internal static bool IsSealed(string? value) => value?.StartsWith(SealedPrefix, StringComparison.Ordinal) == true;
+
+        internal static string? Seal(string? value)
+        {
+            if (string.IsNullOrEmpty(value) || IsSealed(value) || !OperatingSystem.IsWindows()) return value;
+            byte[] sealedBytes = ProtectedData.Protect(Encoding.UTF8.GetBytes(value), SealEntropy, DataProtectionScope.CurrentUser);
+            return SealedPrefix + Convert.ToBase64String(sealedBytes);
+        }
+
+        /// <summary>The plain value (a value saved before sealing is returned as is); null when it can't be unsealed here.</summary>
+        internal static string? Unseal(string? stored)
+        {
+            if (!IsSealed(stored)) return stored;
+            if (!OperatingSystem.IsWindows()) return null;
+            try
+            {
+                byte[] plain = ProtectedData.Unprotect(Convert.FromBase64String(stored![SealedPrefix.Length..]), SealEntropy, DataProtectionScope.CurrentUser);
+                return Encoding.UTF8.GetString(plain);
+            }
+            catch (Exception ex) when (ex is CryptographicException or FormatException)
+            {
+                return null;
+            }
+        }
+
+        private static bool HasPlainSecret(SteamAuthState state) =>
+            new[] { state.RefreshToken, state.AccessToken, state.GuardData }.Any(v => !string.IsNullOrEmpty(v) && !IsSealed(v));
+
         private class SteamAuthState
         {
             public string? RefreshToken { get; set; }
@@ -165,8 +202,130 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Steam
             public double TotalBalanceInPounds;
         }
 
-        /// <summary>The unit's marketable asset id, or why there is none (no login, inventory unreadable, still held, not there).</summary>
-        private async Task<(string? AssetId, SteamSellResult? Problem)> FindInventoryAssetAsync(string marketHashName)
+        // ── Which unit a Steam sale lists ──
+        // The sale used to list the first marketable unit with the item's name: Klives's own better-float copy, or a
+        // unit another position had listed on CSFloat. A skin's unit is now the one whose float CSFloat reports for the
+        // position (Steam's inventory has no floats); units relisted on CSFloat and units another sale is listing are
+        // left out; and when the bot's unit can't be told apart, nothing is listed.
+        // Each sale also paged the inventory 75 items at a time after its own login probe, and due sales run in
+        // parallel: one read (1000 a page) is now shared for a minute by every sale.
+        internal sealed record InventoryAsset(string AssetId, string MarketHashName, bool Marketable);
+        private sealed record InventoryRead(DateTime AtUtc, List<InventoryAsset>? Assets, SteamSellResult? Problem);
+        internal static readonly TimeSpan InventorySnapshotAge = TimeSpan.FromMinutes(1);
+        private const int InventoryPageSize = 1000;
+        /// <summary>How long a listed unit stays reserved after its sale, while the snapshot may still show it.</summary>
+        private static readonly TimeSpan ListedClaimHold = TimeSpan.FromMinutes(30);
+        private readonly SemaphoreSlim inventoryGate = new(1, 1);
+        private volatile InventoryRead? lastInventoryRead;
+        private readonly Dictionary<string, DateTime> claimedAssets = new(StringComparer.Ordinal);
+
+        /// <summary>
+        /// The unit to list among <paramref name="units"/> (Steam inventory, this item only): one of
+        /// <paramref name="ownAssetIds"/> when the bot's unit is known by its float (null for items without a float, whose
+        /// units are alike), never an excluded or claimed one. Null asset with the reason when there is none.
+        /// </summary>
+        internal static (string? AssetId, SteamSellResult? Problem) PickUnit(IReadOnlyList<InventoryAsset> units, IReadOnlySet<string>? ownAssetIds,
+            IReadOnlySet<string> excluded, Func<string, bool> claimed)
+        {
+            var candidates = units.Where(u => (ownAssetIds == null || ownAssetIds.Contains(u.AssetId)) && !excluded.Contains(u.AssetId) && !claimed(u.AssetId)).ToList();
+            var pick = candidates.FirstOrDefault(u => u.Marketable);
+            if (pick != null) return (pick.AssetId, null);
+            if (candidates.Count > 0)
+                return (null, new SteamSellResult(SteamSellOutcome.NotMarketableYet, "in the Steam inventory but not marketable yet (trade hold)"));
+            if (units.Any(u => ownAssetIds == null || ownAssetIds.Contains(u.AssetId)))
+                return (null, new SteamSellResult(SteamSellOutcome.InventoryUnavailable, "every matching unit is listed on CSFloat or being listed by another sale"));
+            return (null, new SteamSellResult(SteamSellOutcome.NotInInventory,
+                ownAssetIds == null ? "not in the Steam inventory (sold or moved by hand?)" : "the bot's unit (by its float) is not in the Steam inventory"));
+        }
+
+        /// <summary>The position's own unit's marketable asset id (reserved until the sale ends), or why there is none.</summary>
+        private async Task<(string? AssetId, SteamSellResult? Problem)> FindInventoryAssetAsync(Scanalytics.PurchasedListing position)
+        {
+            string marketHashName = position.ItemMarketHashName;
+            CancellationToken ct = parent.parent.ServiceCancellation;
+            var (assets, problem) = await ReadSteamInventoryAsync();
+            if (problem is SteamSellResult unreadable) return (null, unreadable);
+            var units = assets!.Where(a => a.MarketHashName == marketHashName).ToList();
+            if (units.Count == 0)
+            {
+                parent.parent.ServiceLogError($"Could not find asset ID for item {marketHashName} in Steam inventory.");
+                return (null, new SteamSellResult(SteamSellOutcome.NotInInventory, "not in the Steam inventory (sold or moved by hand?)"));
+            }
+
+            var csfloat = parent.parent.csFloatWrapper;
+            HashSet<string>? own = null;
+            if (position.ItemFloatValue > 0)
+            {
+                List<CSFloat.CSFloatWrapper.InventoryItem> seen;
+                try { seen = await csfloat.GetInventoryAsync(ct); }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    return (null, new SteamSellResult(SteamSellOutcome.InventoryUnavailable, "couldn't read the CSFloat inventory to tell which unit is the bot's: " + ex.Message));
+                }
+                // An empty answer is likelier a hiccup than an emptied inventory.
+                if (seen.Count == 0) return (null, new SteamSellResult(SteamSellOutcome.InventoryUnavailable, "the CSFloat inventory came back empty"));
+                own = seen.Where(i => i.MarketHashName == marketHashName && i.FloatValue is double f && Math.Abs(f - position.ItemFloatValue) < 1e-5)
+                    .Select(i => i.AssetId).ToHashSet(StringComparer.Ordinal);
+            }
+
+            // Other positions' units listed on CSFloat stay in the Steam inventory, still marketable.
+            var excluded = new HashSet<string>(StringComparer.Ordinal);
+            var relisted = parent.parent.scanalytics.PurchasesSnapshot().Where(o => o.CSFloatListingID != position.CSFloatListingID
+                && o.ItemMarketHashName == marketHashName && o.CurrentStrategicStage == Scanalytics.StrategicStages.WaitingForCSFloatResale
+                && !string.IsNullOrEmpty(o.CSFloatResaleListingID)).ToList();
+            foreach (var other in relisted)
+            {
+                try
+                {
+                    var listing = await csfloat.GetListingAsync(other.CSFloatResaleListingID, ct);
+                    if (!string.IsNullOrEmpty(listing?.AssetId)) excluded.Add(listing.AssetId);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    return (null, new SteamSellResult(SteamSellOutcome.InventoryUnavailable, "couldn't read another unit's CSFloat listing: " + ex.Message));
+                }
+            }
+
+            lock (claimedAssets)
+            {
+                DateTime now = DateTime.UtcNow;
+                foreach (var stale in claimedAssets.Where(kv => kv.Value <= now).Select(kv => kv.Key).ToList()) claimedAssets.Remove(stale);
+                var (assetId, refused) = PickUnit(units, own, excluded, claimedAssets.ContainsKey);
+                if (assetId != null) claimedAssets[assetId] = DateTime.MaxValue;
+                else parent.parent.ServiceLogError($"Not listing {marketHashName} on Steam: {refused!.Value.Detail}.");
+                return (assetId, refused);
+            }
+        }
+
+        private void ReleaseAsset(string assetId, bool listed)
+        {
+            lock (claimedAssets)
+            {
+                if (listed) claimedAssets[assetId] = DateTime.UtcNow + ListedClaimHold;
+                else claimedAssets.Remove(assetId);
+            }
+            if (listed) lastInventoryRead = null;
+        }
+
+        /// <summary>The whole CS2 inventory (or why it can't be read), read at most once a minute for every sale.</summary>
+        private async Task<(List<InventoryAsset>? Assets, SteamSellResult? Problem)> ReadSteamInventoryAsync()
+        {
+            await inventoryGate.WaitAsync();
+            try
+            {
+                var last = lastInventoryRead;
+                if (last != null && DateTime.UtcNow - last.AtUtc <= InventorySnapshotAge) return (last.Assets, last.Problem);
+                var (assets, problem) = await FetchSteamInventoryAsync();
+                lastInventoryRead = new InventoryRead(DateTime.UtcNow, assets, problem);
+                return (assets, problem);
+            }
+            finally
+            {
+                inventoryGate.Release();
+            }
+        }
+
+        private async Task<(List<InventoryAsset>? Assets, SteamSellResult? Problem)> FetchSteamInventoryAsync()
         {
             if (!await CheckIfCommunityCookieStringWorks())
             {
@@ -176,14 +335,14 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Steam
 
             string cookieString = await ProduceCommunityCookieString();
             string steamID = GetEffectiveSteamId();
+            var result = new List<InventoryAsset>();
             string? lastAssetId = null;
             bool moreItems = true;
-            string? foundButNotMarketableAssetId = null;
 
             int throttled = 0;
             while (moreItems)
             {
-                string url = $"https://steamcommunity.com/inventory/{steamID}/{SteamAPIWrapper.CS2APPID}/2?l=english&count=75";
+                string url = $"https://steamcommunity.com/inventory/{steamID}/{SteamAPIWrapper.CS2APPID}/2?l=english&count={InventoryPageSize}";
                 if (lastAssetId != null)
                 {
                     url += $"&start_assetid={lastAssetId}";
@@ -213,71 +372,64 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Steam
                 string content = await response.Content.ReadAsStringAsync();
                 dynamic json = JsonConvert.DeserializeObject(content);
 
-                int assetCount = 0;
-                int descCount = 0;
-
                 // Build a lookup from classid+instanceid → description for efficiency
                 var descLookup = new Dictionary<string, dynamic>();
                 if (json.descriptions != null)
                 {
                     foreach (var desc in json.descriptions)
                     {
-                        descCount++;
                         string key = Convert.ToString(desc.classid) + "_" + Convert.ToString(desc.instanceid);
                         descLookup.TryAdd(key, desc);
                     }
                 }
 
+                string? pageLast = null;
                 if (json.assets != null)
                 {
                     foreach (var asset in json.assets)
                     {
-                        assetCount++;
                         string key = Convert.ToString(asset.classid) + "_" + Convert.ToString(asset.instanceid);
-
+                        string assetId = Convert.ToString((object)asset.assetid) ?? "";
+                        pageLast = assetId;
                         if (descLookup.TryGetValue(key, out var desc))
                         {
-                            string descName = Convert.ToString(desc.market_hash_name);
-                            if (descName == marketHashName)
-                            {
-                                int marketable = Convert.ToInt32(desc.marketable);
-                                if (marketable == 1)
-                                {
-                                    string found = Convert.ToString(asset.assetid);
-                                    return (found, null);
-                                }
-                                else
-                                {
-                                    foundButNotMarketableAssetId = Convert.ToString(asset.assetid);
-                                    parent.parent.ServiceLog($"Found {marketHashName} (assetid: {foundButNotMarketableAssetId}) but marketable={marketable}, skipping.");
-                                }
-                            }
+                            string name = Convert.ToString((object)desc.market_hash_name) ?? "";
+                            bool marketable = Convert.ToInt32((object)desc.marketable) == 1;
+                            result.Add(new InventoryAsset(assetId, name, marketable));
                         }
-
-                        lastAssetId = Convert.ToString(asset.assetid);
                     }
                 }
 
-                parent.parent.ServiceLog($"Inventory page scanned: {assetCount} assets, {descCount} descriptions. Searching for: {marketHashName}");
                 moreItems = json.more_items != null && (bool)json.more_items;
+                string? nextStart = json.last_assetid != null ? Convert.ToString((object)json.last_assetid) : pageLast;
+                if (moreItems && (string.IsNullOrEmpty(nextStart) || nextStart == lastAssetId)) break; // no progress: stop rather than loop
+                lastAssetId = nextStart;
             }
 
-            if (foundButNotMarketableAssetId != null)
-            {
-                parent.parent.ServiceLogError($"Item {marketHashName} exists in inventory (assetid: {foundButNotMarketableAssetId}) but is not marketable (likely trade-held).");
-                return (null, new SteamSellResult(SteamSellOutcome.NotMarketableYet, "in the Steam inventory but not marketable yet (trade hold)"));
-            }
-            parent.parent.ServiceLogError($"Could not find asset ID for item {marketHashName} in Steam inventory.");
-            return (null, new SteamSellResult(SteamSellOutcome.NotInInventory, "not in the Steam inventory (sold or moved by hand?)"));
+            parent.parent.ServiceLog($"Steam inventory read: {result.Count} assets.");
+            return (result, null);
         }
 
         /// <summary>Lists the unit on the Steam Market. Never throws for Steam's answers; says what stopped it.</summary>
         public async Task<SteamSellResult> SellItem(Scanalytics.PurchasedListing purchasedListing, int salePriceInPence)
         {
-            var (assetId, problem) = await FindInventoryAssetAsync(purchasedListing.ItemMarketHashName);
+            var (assetId, problem) = await FindInventoryAssetAsync(purchasedListing);
             if (problem is SteamSellResult stopped) return stopped;
             if (string.IsNullOrEmpty(assetId)) return new SteamSellResult(SteamSellOutcome.NotInInventory, "not in the Steam inventory");
 
+            bool submitted = false;
+            try
+            {
+                return await ListAssetAsync(purchasedListing, assetId, salePriceInPence, () => submitted = true);
+            }
+            finally
+            {
+                ReleaseAsset(assetId, submitted);
+            }
+        }
+
+        private async Task<SteamSellResult> ListAssetAsync(Scanalytics.PurchasedListing purchasedListing, string assetId, int salePriceInPence, Action markSubmitted)
+        {
             string cookieString = await ProduceCommunityCookieString();
             string? sessionId = ExtractSessionIdFromCookies(cookieString);
             if (string.IsNullOrEmpty(sessionId))
@@ -324,9 +476,10 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Steam
                     dynamic json = JsonConvert.DeserializeObject(responseBody);
                     if (json.success == true)
                     {
+                        markSubmitted();
                         parent.parent.ServiceLog($"Successfully submitted sell request for {purchasedListing.ItemMarketHashName} on Steam Market for £{salePriceInPence / 100.0:F2}. Awaiting mobile confirmation.");
 
-                        bool confirmed = await WaitForSteamMobileConfirmation(purchasedListing.ItemMarketHashName, salePriceInPence);
+                        bool confirmed = await WaitForSteamMobileConfirmation(purchasedListing.ItemMarketHashName, salePriceInPence, purchasedListing.ItemFloatValue);
                         return confirmed
                             ? SteamSellResult.Ok()
                             : new SteamSellResult(SteamSellOutcome.NotConfirmed, "listed on Steam, but the listing was not confirmed in the Steam app");
@@ -372,14 +525,16 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Steam
         /// One Discord prompt per listing (it used to be "are you ready?" followed by "confirmed?"):
         /// confirm it in the Steam app, then tap Done.
         /// </summary>
-        private async Task<bool> WaitForSteamMobileConfirmation(string itemName, int salePriceInPence)
+        private async Task<bool> WaitForSteamMobileConfirmation(string itemName, int salePriceInPence, float floatValue = 0)
         {
             try
             {
+                // The float says which unit is being sold, so a copy Klives keeps can't be confirmed by mistake.
+                string unit = floatValue > 0 ? $" (float {floatValue.ToString("0.000000", System.Globalization.CultureInfo.InvariantCulture)})" : "";
                 string confirmResponse = (string)await parent.parent.ExecuteServiceMethod<Omnipotent.Services.Notifications.NotificationsService>(
                     "SendButtonsPromptToKlivesDiscord",
                     "CS2 Arbitrage — confirm the Steam listing",
-                    $"**{itemName}** is listed on the Steam Market at **£{salePriceInPence / 100.0:F2}** and needs your confirmation.\n" +
+                    $"**{itemName}**{unit} is listed on the Steam Market at **£{salePriceInPence / 100.0:F2}** and needs your confirmation.\n" +
                     "Steam app → Confirmations → Confirm, then tap **Done**.",
                     new Dictionary<string, DSharpPlus.ButtonStyle>
                     {
@@ -801,11 +956,12 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Steam
                     state.GuardData = authResult.NewGuardData;
                 }
 
-                state.RefreshToken = steamRefreshToken;
-                state.AccessToken = steamAccessToken;
+                state.RefreshToken = Seal(steamRefreshToken);
+                state.AccessToken = Seal(steamAccessToken);
+                state.GuardData = Seal(state.GuardData);
                 state.UpdatedAtUtc = DateTime.UtcNow;
                 await parent.parent.GetDataHandler().WriteToFile(statePath, JsonConvert.SerializeObject(state, Formatting.Indented));
-                await parent.parent.GetDataHandler().WriteToFile(OmniPaths.GetPath(OmniPaths.GlobalPaths.CS2ArbitrageBotSteamRefreshToken), steamRefreshToken);
+                await RemoveLegacyRefreshTokenFileAsync();
                 await RecordLoginPromptAsync(promptedAt.Value, "approved");
 
                 parent.parent.ServiceLog("Programmatically obtained Steam refresh token via SteamKit2 credentials flow.");
@@ -948,7 +1104,7 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Steam
                 if (!string.IsNullOrWhiteSpace(stateJson))
                 {
                     SteamAuthState? state = JsonConvert.DeserializeObject<SteamAuthState>(stateJson);
-                    guardData = state?.GuardData;
+                    guardData = Unseal(state?.GuardData);
                 }
             }
             catch { }
@@ -960,30 +1116,39 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Steam
         {
             try
             {
+                bool plainOnDisk = false;
                 string statePath = OmniPaths.GetPath(OmniPaths.GlobalPaths.CS2ArbitrageBotSteamAuthState);
-                string stateJson = await parent.parent.GetDataHandler().ReadDataFromFile(statePath);
+                string stateJson = File.Exists(statePath) ? await parent.parent.GetDataHandler().ReadDataFromFile(statePath) : "";
                 if (!string.IsNullOrWhiteSpace(stateJson))
                 {
                     SteamAuthState? state = JsonConvert.DeserializeObject<SteamAuthState>(stateJson);
                     if (state is not null)
                     {
-                        steamRefreshToken ??= state.RefreshToken;
-                        steamAccessToken ??= state.AccessToken;
+                        steamRefreshToken ??= Unseal(state.RefreshToken);
+                        steamAccessToken ??= Unseal(state.AccessToken);
+                        plainOnDisk = HasPlainSecret(state);
                     }
                 }
 
                 authenticatedSteamId64 ??= TryExtractSteamIdFromJwt(steamAccessToken) ?? TryExtractSteamIdFromJwt(steamRefreshToken);
 
-                if (string.IsNullOrWhiteSpace(steamRefreshToken))
+                string refreshTokenPath = OmniPaths.GetPath(OmniPaths.GlobalPaths.CS2ArbitrageBotSteamRefreshToken);
+                if (File.Exists(refreshTokenPath))
                 {
-                    string refreshTokenPath = OmniPaths.GetPath(OmniPaths.GlobalPaths.CS2ArbitrageBotSteamRefreshToken);
-                    string rawToken = await parent.parent.GetDataHandler().ReadDataFromFile(refreshTokenPath);
-                    if (!string.IsNullOrWhiteSpace(rawToken))
+                    plainOnDisk = true;
+                    if (string.IsNullOrWhiteSpace(steamRefreshToken))
                     {
-                        steamRefreshToken = rawToken.Trim();
-                        authenticatedSteamId64 ??= TryExtractSteamIdFromJwt(steamRefreshToken);
+                        string rawToken = await parent.parent.GetDataHandler().ReadDataFromFile(refreshTokenPath);
+                        if (!string.IsNullOrWhiteSpace(rawToken))
+                        {
+                            steamRefreshToken = rawToken.Trim();
+                            authenticatedSteamId64 ??= TryExtractSteamIdFromJwt(steamRefreshToken);
+                        }
                     }
                 }
+
+                // Seal what was saved in plain text (and drop the old token file) once there is a token to keep.
+                if (plainOnDisk && !string.IsNullOrWhiteSpace(steamRefreshToken)) await SaveSteamAuthStateToDisk();
             }
             catch (Exception ex)
             {
@@ -1003,20 +1168,39 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Steam
             }
             catch
             {
+                // An unreadable file (not a missing one) is kept aside rather than lost with its guard data.
+                if (File.Exists(statePath))
+                {
+                    try { File.Copy(statePath, statePath + ".unreadable.bak", overwrite: true); } catch { }
+                }
                 state = new SteamAuthState();
             }
-            state.RefreshToken = steamRefreshToken;
-            state.AccessToken = steamAccessToken;
+            try
+            {
+                state.RefreshToken = Seal(steamRefreshToken);
+                state.AccessToken = Seal(steamAccessToken);
+                state.GuardData = Seal(state.GuardData);
+            }
+            catch (CryptographicException ex)
+            {
+                // Never fall back to plain text; the login still works from memory until the next restart.
+                parent.parent.ServiceLogError(ex, "Couldn't encrypt the Steam tokens; they were not saved.", false);
+                return;
+            }
             state.UpdatedAtUtc = DateTime.UtcNow;
 
             string stateJson = JsonConvert.SerializeObject(state, Formatting.Indented);
             await parent.parent.GetDataHandler().WriteToFile(statePath, stateJson);
+            await RemoveLegacyRefreshTokenFileAsync();
+        }
 
-            if (!string.IsNullOrWhiteSpace(steamRefreshToken))
-            {
-                string refreshTokenPath = OmniPaths.GetPath(OmniPaths.GlobalPaths.CS2ArbitrageBotSteamRefreshToken);
-                await parent.parent.GetDataHandler().WriteToFile(refreshTokenPath, steamRefreshToken);
-            }
+        /// <summary>Deletes the plain-text SteamRefreshToken.txt (the token now lives sealed in SteamAuthState.json).</summary>
+        private async Task RemoveLegacyRefreshTokenFileAsync()
+        {
+            string refreshTokenPath = OmniPaths.GetPath(OmniPaths.GlobalPaths.CS2ArbitrageBotSteamRefreshToken);
+            if (!File.Exists(refreshTokenPath)) return;
+            try { await parent.parent.GetDataHandler().DeleteFile(refreshTokenPath); }
+            catch (Exception ex) { parent.parent.ServiceLogError(ex, "Couldn't delete the old plain-text Steam refresh token file.", false); }
         }
 
         public async Task<string> ProduceCommunityCookieString()
