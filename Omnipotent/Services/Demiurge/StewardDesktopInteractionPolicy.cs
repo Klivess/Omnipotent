@@ -42,12 +42,26 @@ public static class StewardDesktopInteractionPolicy
         ".postasync(", ".putasync(", ".patchasync(", ".deleteasync(",
         "axios.post(", "axios.put(", "axios.patch(", "axios.delete(",
         "httpmethod.post", "httpmethod.put", "httpmethod.patch", "httpmethod.delete",
+        "method: 'post'", "method: \"post\"",
+        "method:'post'", "method:\"post\"", "method = 'post'", "method = \"post\"",
+    };
+
+    /// <summary>
+    /// Command-line flags that make an HTTP client send a body or a mutating verb. They only count
+    /// inside a command that runs an HTTP client: on their own, `[ -d dir ]`, `docker run -d` and
+    /// `git branch -d` are ordinary shell.
+    /// </summary>
+    private static readonly string[] HttpClientMutationFlags =
+    {
         "-method post", "-method put", "-method patch", "-method delete",
         "--request post", "--request put", "--request patch", "--request delete",
         "-x post", "-x put", "-x patch", "-x delete", "--data ", "--data=", " -d ",
-        "--form ", "--post-data", "method: 'post'", "method: \"post\"",
-        "method:'post'", "method:\"post\"", "method = 'post'", "method = \"post\"",
+        "--form ", "--post-data",
     };
+
+    private static readonly Regex HttpClientCommand = new(
+        @"(?<![\w.$-])(?:curl|wget|http|https|xh|invoke-webrequest|invoke-restmethod|iwr|irm)(?:\.exe)?(?=\s)",
+        RegexOptions.Compiled);
 
     public static string? FindViolation(StewardSettings settings, string toolName, string? argumentsJson,
         string? stewardRoot = null)
@@ -102,7 +116,7 @@ public static class StewardDesktopInteractionPolicy
              || lower.Contains(" key", StringComparison.Ordinal));
         bool scriptedBrowserLaunch = Regex.IsMatch(lower,
             @"(?im)(?:^|[\s;&|])(?:chromium(?:-browser)?|google-chrome|firefox(?:-esr)?)\s+[^\r\n]*(?:https?://|--remote-debugging)");
-        bool hiddenNetworkMutation = HiddenNetworkMutationMarkers.Any(lower.Contains)
+        bool hiddenNetworkMutation = (HiddenNetworkMutationMarkers.Any(lower.Contains) || HttpClientMutates(lower))
             && Regex.Matches(material, @"https?://[^\s'""<>]+", RegexOptions.IgnoreCase)
                 .Cast<Match>().Any(m => IsPublicUrl(m.Value));
         if (!direct && !rawCdp && !syntheticDesktopInput && !scriptedBrowserLaunch && !hiddenNetworkMutation) return null;
@@ -110,6 +124,20 @@ public static class StewardDesktopInteractionPolicy
         return ViolationText(hiddenNetworkMutation
             ? "hidden mutation of a public website over HTTP"
             : "hidden browser automation");
+    }
+
+    /// <summary>True when one shell command (split on newlines, ;, &&, || and |) runs an HTTP client
+    /// with a body or mutating-verb flag. Line continuations are joined first.</summary>
+    private static bool HttpClientMutates(string lower)
+    {
+        string joined = Regex.Replace(lower, @"[\\`]\r?\n", " ");
+        foreach (string command in Regex.Split(joined, @"\r?\n|;|&&|\|\||\|"))
+        {
+            if (!HttpClientCommand.IsMatch(command)) continue;
+            string padded = " " + command + " ";
+            if (HttpClientMutationFlags.Any(padded.Contains)) return true;
+        }
+        return false;
     }
 
     /// <summary>

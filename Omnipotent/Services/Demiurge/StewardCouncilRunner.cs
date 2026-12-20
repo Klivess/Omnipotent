@@ -61,6 +61,9 @@ namespace Omnipotent.Services.Demiurge
         public Func<string, string>? DescribeBudget { get; set; }
         /// <summary>Current Grand Plan summary line for the shared context (empty when none).</summary>
         public Func<string, string>? DescribeGrandPlan { get; set; }
+        /// <summary>Releases one seat's or the Chair's model session once the council is over:
+        /// (sessionId). Without it every council leaves its sessions in the LLM service.</summary>
+        public Action<string>? EndSession { get; set; }
         public StewardCouncilRunner(StewardCouncilStore store, StewardEventLogStore eventLog, Action<string> log)
         {
             this.store = store;
@@ -126,13 +129,15 @@ namespace Omnipotent.Services.Demiurge
                 if (QueryAsync == null || ContinueAsync == null)
                     throw new InvalidOperationException("Council runner is not wired to an LLM.");
 
-                string sharedContext = BuildSharedContext(steward, session);
+                // One system prompt for every seat and the Chair, so the briefing is a shared
+                // cacheable prefix; each seat's role arrives in its first user message.
+                string sharedSystem = CouncilSystemPrompt() + "\n\n" + BuildSharedContext(steward, session);
 
                 // ── Round 1: openings (sequential for spend enforcement) ──
                 var openingByRole = new Dictionary<string, string>(StringComparer.Ordinal);
                 foreach (string role in panel)
                 {
-                    string? opening = await RunOpeningAsync(session, role, sharedContext, modelRoutes, ct);
+                    string? opening = await RunOpeningAsync(session, role, sharedSystem, modelRoutes, ct);
                     if (opening != null) openingByRole[role] = opening;
                     if (ReachedCostCeiling(session, maxCostUsd))
                         return FinishAtCostCeiling(session, openingByRole, maxCostUsd);
@@ -173,7 +178,7 @@ namespace Omnipotent.Services.Demiurge
                 {
                     if (AcquireTurnAsync == null || lease != null)
                         chair = await QueryRoutesAsync(session, $"demiurge-council-{session.CouncilID}-chair",
-                            ChairSystemPrompt(), chairPrompt, modelRoutes, ChairMaxTokens, ct);
+                            sharedSystem, chairPrompt, modelRoutes, ChairMaxTokens, ct);
                     if (chair is { Success: true } && !string.IsNullOrWhiteSpace(chair.Text))
                         await RecordStatementAsync(session, "Chair", 3, chair);
                 }
@@ -215,6 +220,16 @@ namespace Omnipotent.Services.Demiurge
                 store.Update(session);
                 return session;
             }
+            finally
+            {
+                if (EndSession != null)
+                    foreach (string sessionID in panel.Select(role => $"demiurge-council-{session.CouncilID}-{Slug(role)}")
+                                 .Append($"demiurge-council-{session.CouncilID}-chair"))
+                    {
+                        try { EndSession(sessionID); }
+                        catch (Exception ex) { log($"StewardCouncilRunner: could not end session {sessionID}: {ex.Message}"); }
+                    }
+            }
         }
 
         /// <summary>Formats a finished council into the text handed back to the Commander as the tool result.</summary>
@@ -231,10 +246,10 @@ namespace Omnipotent.Services.Demiurge
 
         // ── rounds ──
 
-        private async Task<string?> RunOpeningAsync(CouncilSession session, string role, string sharedContext,
+        private async Task<string?> RunOpeningAsync(CouncilSession session, string role, string sharedSystem,
             IReadOnlyList<string> modelRoutes, CancellationToken ct)
         {
-            string prompt = sharedContext +
+            string prompt = RoleBrief(role) +
                 $"\n\nYou are the {role} seat. Give your OPENING position:\n" +
                 "1. Your recommendation.\n" +
                 "2. The top 3 assumptions it rests on.\n" +
@@ -244,7 +259,7 @@ namespace Omnipotent.Services.Demiurge
             await using var lease = AcquireTurnAsync == null ? null : await AcquireTurnAsync(session.StewardID, ct);
             if (AcquireTurnAsync != null && lease == null) return null;
             var turn = await QueryRoutesAsync(session, $"demiurge-council-{session.CouncilID}-{Slug(role)}",
-                RoleSystemPrompt(role), prompt, modelRoutes, OpeningMaxTokens, ct);
+                sharedSystem, prompt, modelRoutes, OpeningMaxTokens, ct);
             if (turn is not { Success: true } || string.IsNullOrWhiteSpace(turn.Text)) return null;
             await RecordStatementAsync(session, role, 1, turn);
             return turn.Text.Trim();
@@ -399,10 +414,8 @@ namespace Omnipotent.Services.Demiurge
         private string BuildChairPrompt(CouncilSession session)
         {
             var sb = new System.Text.StringBuilder();
-            sb.AppendLine($"TOPIC: {session.Topic}");
-            sb.AppendLine();
-            sb.AppendLine("BRIEFING:");
-            sb.AppendLine(DemiurgeContextBudget.TruncateToTokens(session.Briefing, BriefingTokenCap));
+            // The topic and briefing are already in the shared system prompt.
+            sb.AppendLine(ChairBrief());
             sb.AppendLine();
             sb.AppendLine("FULL PANEL TRANSCRIPT:");
             foreach (var st in session.Statements.Where(s => s.Round <= 2).OrderBy(s => s.Round).ThenBy(s => s.Role))
@@ -423,11 +436,16 @@ namespace Omnipotent.Services.Demiurge
             return sb.ToString();
         }
 
-        private static string RoleSystemPrompt(string role)
+        /// <summary>Identical for every seat and the Chair of a council (it is followed by the shared
+        /// briefing), so the provider can serve the whole prefix from its prompt cache.</summary>
+        private static string CouncilSystemPrompt() =>
+            "You take part in an adversarial decision council convened by the Commander of an autonomous Steward. " +
+            "The council exists to pressure-test a decision before it is made. Your role on it, a panel seat or the Chair, " +
+            "is given in the first message. Reason only from the briefing below — you have no tools and no other information. " +
+            "Be rigorous, concrete, and brief.";
+
+        private static string RoleBrief(string role)
         {
-            string common = "You are one seat on an adversarial decision council convened by the Commander of an autonomous " +
-                "Steward. The council exists to pressure-test a decision before it is made. Reason only from the briefing " +
-                "you are given — you have no tools and no other information. Be rigorous, concrete, and brief.";
             string persona = role switch
             {
                 "Strategist" => "You hold the STRATEGIST seat: think in long horizons and second-order effects. Ask whether this " +
@@ -440,10 +458,10 @@ namespace Omnipotent.Services.Demiurge
                     "be done now with the resources at hand, and the simplest thing that could work.",
                 _ => $"You hold the {role} seat: argue that perspective as forcefully and honestly as the evidence allows.",
             };
-            return common + "\n\n" + persona;
+            return persona;
         }
 
-        private static string ChairSystemPrompt() =>
+        private static string ChairBrief() =>
             "You are the CHAIR of an adversarial decision council. You did not argue a side; your job is to synthesize the panel's " +
             "deliberation into a clear, decision-ready advisory verdict for the Commander. Do not vote-count — weigh the arguments on merit. " +
             "You cannot refuse, veto, halt, or block the Steward; turn every concern into a recommendation, condition, evidence request, " +

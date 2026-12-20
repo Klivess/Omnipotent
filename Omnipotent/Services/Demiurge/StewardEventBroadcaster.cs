@@ -55,6 +55,8 @@ namespace Omnipotent.Services.Demiurge
         }
         private readonly Action<string> log;
         private readonly StewardAgentActivityTracker? activity;
+        /// <summary>Idle keepalive period; shortened by tests.</summary>
+        internal TimeSpan HeartbeatInterval { get; init; } = TimeSpan.FromSeconds(25);
 
         public StewardEventBroadcaster(StewardEventLogStore eventLog, Action<string> log,
             StewardAgentActivityTracker? activity = null)
@@ -172,20 +174,25 @@ namespace Omnipotent.Services.Demiurge
 
         private async Task SendLoopAsync(Subscriber sub)
         {
-            var heartbeat = Task.Delay(TimeSpan.FromSeconds(25));
+            var heartbeat = Task.Delay(HeartbeatInterval);
+            Task<string>? read = null;
             while (sub.Socket.State == WebSocketState.Open)
             {
                 string msg;
-                var read = sub.Outbox.Reader.ReadAsync().AsTask();
+                // The pending read is kept across heartbeats: an abandoned ReadAsync stays queued in
+                // the channel and would take (and lose) the next event written to it.
+                read ??= sub.Outbox.Reader.ReadAsync().AsTask();
                 var done = await Task.WhenAny(read, heartbeat);
                 if (done == heartbeat)
                 {
                     // Keepalive so idle connections (and proxies) don't drop the socket.
                     await SendTextAsync(sub.Socket, "{\"kind\":\"ping\"}");
-                    heartbeat = Task.Delay(TimeSpan.FromSeconds(25));
+                    heartbeat = Task.Delay(HeartbeatInterval);
                     continue;
                 }
-                try { msg = await read; }
+                var completed = read;
+                read = null;
+                try { msg = await completed; }
                 catch (ChannelClosedException) { break; }
                 await SendTextAsync(sub.Socket, msg);
                 if (Interlocked.Exchange(ref sub.NeedsResync, 0) == 1)

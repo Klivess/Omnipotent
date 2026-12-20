@@ -66,8 +66,8 @@ namespace Omnipotent.Services.Demiurge
             List<StewardEvent> entries;
             try
             {
-                entries = eventLog.EnumerateRange(stewardID, null, null)
-                    .Where(e => e.Type == StewardEventTypes.ExternalAction)
+                // The ledger index, not a walk of the whole log: this runs on every wake.
+                entries = eventLog.ListExternalActions(stewardID)
                     .OrderByDescending(e => e.Sequence)
                     .Take(Math.Clamp(maxEntries, 1, 60))
                     .OrderBy(e => e.Sequence)
@@ -94,8 +94,7 @@ namespace Omnipotent.Services.Demiurge
             string needle = Trim(target, 120);
             try
             {
-                return eventLog.EnumerateRange(stewardID, null, null)
-                    .Where(e => e.Type == StewardEventTypes.ExternalAction)
+                return eventLog.ListExternalActions(stewardID)
                     .Any(e => e.Text.StartsWith(normalized, StringComparison.OrdinalIgnoreCase)
                         && e.Text.Contains(needle, StringComparison.OrdinalIgnoreCase));
             }

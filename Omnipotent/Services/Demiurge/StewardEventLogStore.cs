@@ -29,6 +29,16 @@ namespace Omnipotent.Services.Demiurge
         /// <summary>Stewards whose sparse offset/last-of-type index has been built from a full read of
         /// the log. Tracked separately from <see cref="seqCache"/>, which the cheap tail read fills.</summary>
         private readonly ConcurrentDictionary<string, byte> fullyIndexed = new(StringComparer.Ordinal);
+        /// <summary>Serialises index builds per Steward. Builds read the log outside
+        /// <see cref="LockFor"/>, so an old-cursor read never holds up the Steward's appends.</summary>
+        private readonly ConcurrentDictionary<string, object> buildLocks = new(StringComparer.Ordinal);
+        /// <summary>Every external-action event per Steward, built once from a prefiltered scan and
+        /// extended by Append. The ledger is read on every wake; the log it lives in is unbounded.</summary>
+        private readonly ConcurrentDictionary<string, List<StewardEvent>> externalActions = new(StringComparer.Ordinal);
+        private static readonly byte[][] ExternalActionNeedles = DemiurgeLegacyNames
+            .StoredEventTypes(StewardEventTypes.ExternalAction)
+            .Select(name => System.Text.Encoding.UTF8.GetBytes("\"" + name + "\""))
+            .ToArray();
         private const int SparseStride = 128;
         /// <summary>Bytes read from the log's end when only the last sequence is wanted. One event's
         /// payload is capped at 32KB, so this always spans at least one complete record.</summary>
@@ -53,6 +63,7 @@ namespace Omnipotent.Services.Demiurge
         }
 
         private object LockFor(string stewardID) => locks.GetOrAdd(stewardID, _ => new object());
+        private object BuildLockFor(string stewardID) => buildLocks.GetOrAdd(stewardID, _ => new object());
         private string LogPath(string stewardID) => Path.Combine(root, stewardID + ".log.jsonl");
 
         // Response-cache dependency keys: per-Steward log + the coarse set of logs.
@@ -104,10 +115,13 @@ namespace Omnipotent.Services.Demiurge
                 seqCache[evt.StewardID] = next;
                 // Extend the sparse index only while it is complete. A partial index built from
                 // appends alone would leave earlier offsets missing, and the early-return in
-                // EnsureIndexLocked would then accept it as authoritative.
+                // EnsureIndex would then accept it as authoritative.
                 if (fullyIndexed.ContainsKey(evt.StewardID) && (next - 1) % SparseStride == 0)
                     sparseOffsets.GetOrAdd(evt.StewardID, _ => new()).Add((next, offset));
                 lastByType.GetOrAdd(evt.StewardID, _ => new(StringComparer.Ordinal))[evt.Type] = evt;
+                if (evt.Type == StewardEventTypes.ExternalAction
+                    && externalActions.TryGetValue(evt.StewardID, out var ledger))
+                    ledger.Add(evt);
                 // Bump under the append lock (write is durably visible above): invalidates
                 // any cached read of this Steward's log, and the coarse Steward-set key.
                 CacheDeps.Bump(CacheKey(evt.StewardID));
@@ -136,19 +150,24 @@ namespace Omnipotent.Services.Demiurge
                 return ReadNewestFromTail(stewardID, sinceExclusive, max);
 
             var results = new List<StewardEvent>();
+            string path = LogPath(stewardID);
+            if (!File.Exists(path)) return results;
+            EnsureIndex(stewardID);
+            long offset = 0;
+            // Only the offset lookup needs the append lock (Append extends the list). The read
+            // itself is of append-only bytes, like EnumerateRange: a record still being written is
+            // skipped as a partial line and returned by the next read.
             lock (LockFor(stewardID))
             {
-                string path = LogPath(stewardID);
-                if (!File.Exists(path)) return results;
-                EnsureIndexLocked(stewardID);
-                long offset = 0;
                 if (sparseOffsets.TryGetValue(stewardID, out var offsets))
                     foreach (var item in offsets)
                     {
                         if (item.sequence > sinceExclusive + 1) break;
                         offset = item.offset;
                     }
-                using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            }
+            using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            {
                 fs.Seek(offset, SeekOrigin.Begin);
                 using var sr = new StreamReader(fs);
                 string? line;
@@ -161,6 +180,52 @@ namespace Omnipotent.Services.Demiurge
                 }
             }
             return results;
+        }
+
+        /// <summary>
+        /// Every external-action event of the Steward, ascending. The first call per Steward scans
+        /// the log once, deserializing only lines that name the type; later calls are served from
+        /// memory, which Append keeps current.
+        /// </summary>
+        public List<StewardEvent> ListExternalActions(string stewardID)
+        {
+            CacheDeps.NoteRead(CacheKey(stewardID));
+            if (!externalActions.ContainsKey(stewardID))
+            {
+                lock (BuildLockFor(stewardID))
+                {
+                    if (!externalActions.ContainsKey(stewardID))
+                    {
+                        string path = LogPath(stewardID);
+                        var found = new List<StewardEvent>();
+                        long snapshot;
+                        lock (LockFor(stewardID)) snapshot = FileLength(path);
+                        ScanLines(path, 0, snapshot, (line, _) => CollectExternalAction(line, found));
+                        lock (LockFor(stewardID))
+                        {
+                            // Appends made during the unlocked scan are past the snapshot.
+                            long end = FileLength(path);
+                            if (end > snapshot)
+                                ScanLines(path, snapshot, end, (line, _) => CollectExternalAction(line, found));
+                            externalActions[stewardID] = found;
+                        }
+                    }
+                }
+            }
+            lock (LockFor(stewardID))
+                return externalActions.TryGetValue(stewardID, out var ledger)
+                    ? ledger.OrderBy(e => e.Sequence).ToList()
+                    : new List<StewardEvent>();
+        }
+
+        private static void CollectExternalAction(ReadOnlySpan<byte> line, List<StewardEvent> found)
+        {
+            bool candidate = false;
+            foreach (var needle in ExternalActionNeedles)
+                if (line.IndexOf(needle) >= 0) { candidate = true; break; }
+            if (!candidate) return;
+            var e = ParseLine(line);
+            if (e != null && e.Type == StewardEventTypes.ExternalAction) found.Add(e);
         }
 
         /// <summary>
@@ -325,9 +390,9 @@ namespace Omnipotent.Services.Demiurge
         public StewardEvent? GetLastOfType(string stewardID, string type)
         {
             CacheDeps.NoteRead(CacheKey(stewardID));
+            EnsureIndex(stewardID);
             lock (LockFor(stewardID))
             {
-                EnsureIndexLocked(stewardID);
                 return lastByType.TryGetValue(stewardID, out var byType) && byType.TryGetValue(type, out var evt)
                     ? evt : null;
             }
@@ -472,56 +537,109 @@ namespace Omnipotent.Services.Demiurge
             }
         }
 
-        private void EnsureIndexLocked(string stewardID)
+        /// <summary>
+        /// Builds the sparse offset and last-of-type index from one full read of the log. The bulk
+        /// of the read runs outside the append lock, up to a length taken under it (Append writes
+        /// whole records under that lock, so the length is a record boundary); only the records
+        /// appended meanwhile are read under the lock, before the index is published.
+        /// </summary>
+        private void EnsureIndex(string stewardID)
         {
             if (fullyIndexed.ContainsKey(stewardID)) return;
-            Interlocked.Increment(ref fullIndexBuilds);
-            long last = 0;
-            string path = LogPath(stewardID);
-            var offsets = new List<(long sequence, long offset)>();
-            var types = new Dictionary<string, StewardEvent>(StringComparer.Ordinal);
-            if (File.Exists(path))
+            lock (BuildLockFor(stewardID))
             {
-                using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-                long lineOffset = 0;
-                long consumed = 0;
-                var bytes = new List<byte>(4096);
-                // Chunked rather than byte-at-a-time: this walks the whole log, and a long-lived
-                // Steward's log is measured in hundreds of MB.
-                var chunk = new byte[64 * 1024];
-                int read;
-                while ((read = fs.Read(chunk, 0, chunk.Length)) > 0)
+                if (fullyIndexed.ContainsKey(stewardID)) return;
+                Interlocked.Increment(ref fullIndexBuilds);
+                long last = 0;
+                string path = LogPath(stewardID);
+                var offsets = new List<(long sequence, long offset)>();
+                var types = new Dictionary<string, StewardEvent>(StringComparer.Ordinal);
+                long snapshot;
+                lock (LockFor(stewardID)) snapshot = FileLength(path);
+                ScanLines(path, 0, snapshot, IndexLine);
+                lock (LockFor(stewardID))
                 {
-                    for (int i = 0; i < read; i++)
-                    {
-                        if (chunk[i] != (byte)'\n') { bytes.Add(chunk[i]); continue; }
-                        IndexLine(bytes, lineOffset);
-                        bytes.Clear();
-                        lineOffset = consumed + i + 1;
-                    }
-                    consumed += read;
+                    long end = FileLength(path);
+                    if (end > snapshot) ScanLines(path, snapshot, end, IndexLine);
+                    seqCache[stewardID] = last;
+                    sparseOffsets[stewardID] = offsets;
+                    lastByType[stewardID] = types;
+                    fullyIndexed[stewardID] = 0;
                 }
-                if (bytes.Count > 0) IndexLine(bytes, lineOffset);
 
-                void IndexLine(List<byte> lineBytes, long offset)
+                void IndexLine(ReadOnlySpan<byte> line, long offset)
                 {
-                    try
-                    {
-                        string line = System.Text.Encoding.UTF8.GetString(lineBytes.ToArray()).TrimEnd('\r').TrimStart('\uFEFF');
-                        if (string.IsNullOrWhiteSpace(line)) return;
-                        var e = JsonConvert.DeserializeObject<StewardEvent>(line);
-                        if (e == null) return;
-                        if ((e.Sequence - 1) % SparseStride == 0) offsets.Add((e.Sequence, offset));
-                        if (e.Sequence > last) last = e.Sequence;
-                        types[e.Type] = e;
-                    }
-                    catch { }
+                    var e = ParseLine(line);
+                    if (e == null) return;
+                    if ((e.Sequence - 1) % SparseStride == 0) offsets.Add((e.Sequence, offset));
+                    if (e.Sequence > last) last = e.Sequence;
+                    types[e.Type] = e;
                 }
             }
-            seqCache[stewardID] = last;
-            sparseOffsets[stewardID] = offsets;
-            lastByType[stewardID] = types;
-            fullyIndexed[stewardID] = 0;
+        }
+
+        private delegate void LineHandler(ReadOnlySpan<byte> line, long offset);
+
+        private static long FileLength(string path)
+        {
+            var info = new FileInfo(path);
+            return info.Exists ? info.Length : 0;
+        }
+
+        /// <summary>Calls <paramref name="onLine"/> for every line in [start, end) with the line's
+        /// byte offset. Chunked: this can walk a log of hundreds of MB.</summary>
+        private static void ScanLines(string path, long start, long end, LineHandler onLine)
+        {
+            if (end <= start || !File.Exists(path)) return;
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite,
+                bufferSize: 1, FileOptions.SequentialScan);
+            fs.Seek(start, SeekOrigin.Begin);
+            var chunk = new byte[64 * 1024];
+            byte[] pending = new byte[4096];
+            int pendingLength = 0;
+            long position = start;
+            long lineOffset = start;
+            while (position < end)
+            {
+                int read = fs.Read(chunk, 0, (int)Math.Min(chunk.Length, end - position));
+                if (read <= 0) break;
+                int lineStart = 0;
+                while (lineStart < read)
+                {
+                    int newline = chunk.AsSpan(lineStart, read - lineStart).IndexOf((byte)'\n');
+                    if (newline < 0) break;
+                    if (pendingLength > 0)
+                    {
+                        Keep(chunk.AsSpan(lineStart, newline));
+                        onLine(pending.AsSpan(0, pendingLength), lineOffset);
+                        pendingLength = 0;
+                    }
+                    else onLine(chunk.AsSpan(lineStart, newline), lineOffset);
+                    lineStart += newline + 1;
+                    lineOffset = position + lineStart;
+                }
+                if (lineStart < read) Keep(chunk.AsSpan(lineStart, read - lineStart));
+                position += read;
+            }
+            if (pendingLength > 0) onLine(pending.AsSpan(0, pendingLength), lineOffset);
+
+            void Keep(ReadOnlySpan<byte> bytes)
+            {
+                if (pendingLength + bytes.Length > pending.Length)
+                    Array.Resize(ref pending, Math.Max(pending.Length * 2, pendingLength + bytes.Length));
+                bytes.CopyTo(pending.AsSpan(pendingLength));
+                pendingLength += bytes.Length;
+            }
+        }
+
+        private static StewardEvent? ParseLine(ReadOnlySpan<byte> bytes)
+        {
+            try
+            {
+                string line = System.Text.Encoding.UTF8.GetString(bytes).TrimEnd('\r').TrimStart('\uFEFF');
+                return string.IsNullOrWhiteSpace(line) ? null : JsonConvert.DeserializeObject<StewardEvent>(line);
+            }
+            catch { return null; /* partial/corrupt record */ }
         }
 
         private static string TruncateUtf8(string s, int maxBytes)
