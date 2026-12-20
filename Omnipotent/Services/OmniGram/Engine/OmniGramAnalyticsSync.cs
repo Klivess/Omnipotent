@@ -682,27 +682,27 @@ namespace Omnipotent.Services.OmniGram.Engine
         {
             var (token, _) = auth.GetCredentials(accountId);
             DateTime now = clock();
-            var targets = store.Read(s =>
-            {
-                var insights = s.InsightsOf(accountId);
-                var known = insights.Comments.GroupBy(c => c.MediaId).ToDictionary(g => g.Key, g => g.Count(c => c.ParentId == null), StringComparer.Ordinal);
-                return insights.Index
-                    .Where(m => m.PublishedUtc > now.AddDays(m.OmniPostId != null ? -14 : -7) && (m.Comments ?? 0) > 0)
-                    .Where(m => !known.TryGetValue(m.Id, out var count) || count < (m.Comments ?? 0))
-                    .OrderByDescending(m => m.PublishedUtc)
-                    .Take(8)
-                    .Select(m => (m.Id, m.OmniPostId))
-                    .ToList();
-            });
+            // comments_count counts replies too, and only one page is read, so the stored comments can never be
+            // compared with it: remember the count each media was read at instead.
+            var targets = store.Read(s => s.InsightsOf(accountId).Index
+                .Where(m => m.PublishedUtc > now.AddDays(m.OmniPostId != null ? -14 : -7) && (m.Comments ?? 0) > 0)
+                .Where(m => m.CommentsSyncedCount != m.Comments)
+                .OrderByDescending(m => m.PublishedUtc)
+                .Take(8)
+                .Select(m => (m.Id, m.OmniPostId, Count: m.Comments))
+                .ToList());
             string username = store.Read(s => s.Account(accountId)?.Username ?? "");
             int fresh = 0;
-            foreach (var (mediaId, omniPostId) in targets)
+            foreach (var (mediaId, omniPostId, count) in targets)
             {
                 if (ct.IsCancellationRequested) break;
                 var comments = await api.GetCommentsAsync(token, mediaId, 50, ct);
                 fresh += store.Mutate(s =>
                 {
-                    int added = OmniGramInsights.MergeComments(s.InsightsOf(accountId), mediaId, omniPostId, comments, username);
+                    var insights = s.InsightsOf(accountId);
+                    int added = OmniGramInsights.MergeComments(insights, mediaId, omniPostId, comments, username);
+                    var entry = insights.Index.FirstOrDefault(m => m.Id == mediaId);
+                    if (entry != null) entry.CommentsSyncedCount = count;
                     s.MarkInsights(accountId);
                     return added;
                 });

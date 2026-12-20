@@ -191,6 +191,11 @@ namespace Omnipotent.Services.OmniGram.Engine
                  .Select(p => p.SlotUtc!.Value)
                  .ToHashSet();
 
+        /// <summary>Another post (not a companion story) already holds <paramref name="slot"/>.</summary>
+        private static bool SlotHeld(IEnumerable<OmniGramPost> posts, DateTime slot, string exceptPostId) =>
+            posts.Any(p => p.PostId != exceptPostId && p.SlotUtc == slot && !IsCompanionStory(p)
+                && (p.IsPending || p.Status is PostStatus.Published or PostStatus.Skipped));
+
         /// <summary>A story queued automatically after its reel was published (it shares the reel's slot).</summary>
         internal static bool IsCompanionStory(OmniGramPost p) => p.Format == PostFormat.Story && p.CompanionPostId != null;
 
@@ -286,9 +291,7 @@ namespace Omnipotent.Services.OmniGram.Engine
                 if (account == null || !account.Autopilot || account.Paused || account.Strategy.Source == ContentSourceKind.None) return null;
                 var grace = TimeSpan.FromHours(Math.Clamp(account.Strategy.MissedSlotGraceHours, 0, 72));
                 if (now - failed.SlotUtc.Value > grace) return null;
-                bool filled = s.PostsOf(account.AccountId).Any(p => p.PostId != failedPostId && p.SlotUtc == failed.SlotUtc && !IsCompanionStory(p)
-                    && (p.IsPending || p.Status is PostStatus.Published or PostStatus.Skipped));
-                if (filled) return null;
+                if (SlotHeld(s.PostsOf(account.AccountId), failed.SlotUtc.Value, failedPostId)) return null;
                 return new
                 {
                     AccountId = account.AccountId,
@@ -303,7 +306,9 @@ namespace Omnipotent.Services.OmniGram.Engine
             return store.Mutate(s =>
             {
                 var account = s.Account(snap.AccountId);
-                if (account == null) return null;
+                if (account == null || !account.Autopilot || account.Paused) return null;
+                // The plan loop may have filled the slot while candidates were being probed.
+                if (SlotHeld(s.PostsOf(account.AccountId), snap.Slot, failedPostId)) return null;
                 var excludedNow = ExcludedKeys(s, account, account.Strategy);
                 var candidate = candidates.FirstOrDefault(c => !excludedNow.Contains(c.Key));
                 if (candidate == null)
@@ -547,6 +552,7 @@ namespace Omnipotent.Services.OmniGram.Engine
 
             if (permanentFailure != null)
             {
+                ct.ThrowIfCancellationRequested(); // a cancelled step is not proof the media is unusable
                 bool autopilot = post.Origin == PostOrigin.Autopilot;
                 store.Mutate(s =>
                 {

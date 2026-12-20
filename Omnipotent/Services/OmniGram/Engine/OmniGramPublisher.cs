@@ -38,6 +38,9 @@ namespace Omnipotent.Services.OmniGram.Engine
         private readonly Func<string, Task> alert;
         private readonly SemaphoreSlim passLock = new(1, 1);
         private readonly ConcurrentDictionary<string, DateTime> lastAlertUtc = new(StringComparer.Ordinal);
+        /// <summary>Ready posts the last pass found held by a gate with no retry time (paused, needs reconnecting,
+        /// awaiting approval…). They are not "due" for the wake-up timer, so the loop falls back to its poll.</summary>
+        private volatile HashSet<string> gateHeld = new(StringComparer.Ordinal);
 
         /// <summary>Kill switch (OmniSetting OmniGramV2_PublishingEnabled).</summary>
         public Func<bool> PublishingEnabled { get; set; } = () => true;
@@ -83,14 +86,16 @@ namespace Omnipotent.Services.OmniGram.Engine
                 }
 
                 var tried = new HashSet<string>(StringComparer.Ordinal);
+                var held = new HashSet<string>(StringComparer.Ordinal);
                 while (!ct.IsCancellationRequested)
                 {
-                    var job = ClaimNext(tried);
+                    var job = ClaimNext(tried, held);
                     if (job == null) break;
                     tried.Add(job.PostId);
                     await StartAsync(job, ct);
                     if (await AdvanceAsync(job.PostId, ct)) published++; // images are often ready at once
                 }
+                gateHeld = held;
 
                 await PostPendingFirstCommentsAsync(ct);
                 return published;
@@ -102,20 +107,24 @@ namespace Omnipotent.Services.OmniGram.Engine
         }
 
         /// <summary>When the engine should wake next: the earliest due post or container check.</summary>
-        public DateTime? NextDueUtc() => store.Read(s =>
+        public DateTime? NextDueUtc()
         {
-            DateTime? next = null;
-            void Consider(DateTime at) { if (next == null || at < next) next = at; }
-            foreach (var p in s.AllPosts())
+            var held = gateHeld;
+            return store.Read(s =>
             {
-                if (p.Status == PostStatus.Ready && !p.CaptionPending)
-                    Consider(p.NextAttemptUtc.HasValue && p.NextAttemptUtc > p.ScheduledUtc ? p.NextAttemptUtc.Value : p.ScheduledUtc);
-                else if (p.Status == PostStatus.Publishing && p.Publish.NextCheckUtc is DateTime check)
-                    Consider(check);
-                if (p.FirstCommentPending && p.NextAttemptUtc is DateTime retry) Consider(retry);
-            }
-            return next;
-        });
+                DateTime? next = null;
+                void Consider(DateTime at) { if (next == null || at < next) next = at; }
+                foreach (var p in s.AllPosts())
+                {
+                    if (p.Status == PostStatus.Ready && !p.CaptionPending && !held.Contains(p.PostId))
+                        Consider(p.NextAttemptUtc.HasValue && p.NextAttemptUtc > p.ScheduledUtc ? p.NextAttemptUtc.Value : p.ScheduledUtc);
+                    else if (p.Status == PostStatus.Publishing && p.Publish.NextCheckUtc is DateTime check)
+                        Consider(check);
+                    if (p.FirstCommentPending && p.NextAttemptUtc is DateTime retry) Consider(retry);
+                }
+                return next;
+            });
+        }
 
         /// <summary>
         /// After a restart, posts left in Publishing either have a container (keep checking it — it may even
@@ -162,16 +171,16 @@ namespace Omnipotent.Services.OmniGram.Engine
                 .ToList());
         }
 
-        private Job? ClaimNext(HashSet<string> tried)
+        private Job? ClaimNext(HashSet<string> tried, HashSet<string> held)
         {
             var contentFailures = new List<string>();
-            var claimed = ClaimNextLocked(tried, contentFailures);
+            var claimed = ClaimNextLocked(tried, held, contentFailures);
             foreach (string failedPostId in contentFailures)
                 _ = Task.Run(() => NotifyContentFailureAsync(failedPostId));
             return claimed;
         }
 
-        private Job? ClaimNextLocked(HashSet<string> tried, List<string> contentFailures)
+        private Job? ClaimNextLocked(HashSet<string> tried, HashSet<string> held, List<string> contentFailures)
         {
             DateTime now = clock();
             bool publishingEnabled = PublishingEnabled();
@@ -241,6 +250,7 @@ namespace Omnipotent.Services.OmniGram.Engine
                             changed = true;
                         }
                         if (changed) s.Touch(post, now);
+                        if (!retryAt.HasValue) held.Add(post.PostId);
                         continue;
                     }
 
@@ -742,14 +752,16 @@ namespace Omnipotent.Services.OmniGram.Engine
             {
                 var p = s.FindPost(postId);
                 return p is { FirstCommentPending: true, IgMediaId: not null }
-                    ? (MediaId: p.IgMediaId, Text: IgCaption.ComposeFirstComment(p.FirstComment, p.Hashtags, p.HashtagPlacement))
-                    : (MediaId: (string?)null, Text: (string?)null);
+                    ? (MediaId: p.IgMediaId, Text: IgCaption.ComposeFirstComment(p.FirstComment, p.Hashtags, p.HashtagPlacement), Attempts: p.FirstCommentAttempts, Username: s.Account(p.AccountId)?.Username)
+                    : (MediaId: (string?)null, Text: (string?)null, Attempts: 0, Username: (string?)null);
             });
             if (target.MediaId == null || target.Text == null) return;
             DateTime now = clock();
             try
             {
-                string commentId = await api.CreateCommentAsync(token, target.MediaId, target.Text, ct);
+                // A failed attempt may still have posted the comment (a lost answer): look before posting again.
+                string? commentId = target.Attempts > 0 ? await FindOwnCommentAsync(token, target.MediaId, target.Text, target.Username, ct) : null;
+                commentId ??= await api.CreateCommentAsync(token, target.MediaId, target.Text, ct);
                 Update(postId, p =>
                 {
                     p.FirstCommentPending = false;
@@ -767,7 +779,7 @@ namespace Omnipotent.Services.OmniGram.Engine
                     p.FirstCommentAttempts++;
                     p.FirstCommentError = ex.Kind == IgErrorKind.PermissionDenied
                         ? "Instagram refused the comment: reconnect the account and allow it to manage comments."
-                        : ex.Message;
+                        : ex.Ambiguous ? ex.Message + " (it may have been posted; checked before any retry)" : ex.Message;
                     if (permanent || p.FirstCommentAttempts >= 3)
                     {
                         p.FirstCommentPending = false;
@@ -779,6 +791,17 @@ namespace Omnipotent.Services.OmniGram.Engine
                     }
                 });
             }
+        }
+
+        /// <summary>The id of a comment this account already left on the media with the same text, or null.</summary>
+        private async Task<string?> FindOwnCommentAsync(string token, string mediaId, string text, string? username, CancellationToken ct)
+        {
+            var comments = await api.GetCommentsAsync(token, mediaId, 100, ct);
+            string want = NormalizeComment(text);
+            return comments.FirstOrDefault(c => !string.IsNullOrEmpty(c.Id) && NormalizeComment(c.Text) == want
+                && (string.IsNullOrEmpty(username) || string.Equals(c.Username, username, StringComparison.OrdinalIgnoreCase)))?.Id;
+
+            static string NormalizeComment(string? t) => string.Join(' ', (t ?? "").Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
         }
 
         // ─────────────────────────────── Failures ───────────────────────────────

@@ -597,6 +597,8 @@ namespace Omnipotent.Services.OmniGram.Models
         public long? Saves { get; set; }
         public long? TotalInteractions { get; set; }
         public DateTime? InsightsSyncedUtc { get; set; }
+        /// <summary>comments_count when this media's comments were last read; they are read again only when it changes.</summary>
+        public long? CommentsSyncedCount { get; set; }
         /// <summary>Set when the media was published by OmniGram.</summary>
         public string? OmniPostId { get; set; }
         public DateTime? LastSeenUtc { get; set; }

@@ -138,6 +138,7 @@ namespace Omnipotent.Services.OmniGram.Engine
         public static List<string> NormalizeHashtags(IEnumerable<string>? tags, int max)
         {
             var result = new List<string>();
+            if (max <= 0) return result;
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (string raw in tags ?? Enumerable.Empty<string>())
             {

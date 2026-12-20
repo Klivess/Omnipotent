@@ -542,6 +542,7 @@ namespace Omnipotent.Services.OmniGram.Api
 
         public async Task<string> ReplyToCommentAsync(string token, string commentId, string message, CancellationToken ct)
         {
+            RequireObjectId(commentId, "comment/reply");
             var form = new List<KeyValuePair<string, string>> { new("access_token", token), new("message", message) };
             var json = await SendAsync(HttpMethod.Post, Graph($"{commentId}/replies"), form, "comment/reply", ct);
             return Str(json["id"]) ?? "";
@@ -549,13 +550,34 @@ namespace Omnipotent.Services.OmniGram.Api
 
         public async Task SetCommentHiddenAsync(string token, string commentId, bool hidden, CancellationToken ct)
         {
+            RequireObjectId(commentId, "comment/hide");
             var form = new List<KeyValuePair<string, string>> { new("access_token", token), new("hide", hidden ? "true" : "false") };
             await SendAsync(HttpMethod.Post, Graph(commentId), form, "comment/hide", ct);
         }
 
+        /// <summary>
+        /// Deletes a comment. DELETE on a media id is the same request and removes the post itself, so the id is
+        /// first confirmed to be a comment: only comments have a "media" field.
+        /// </summary>
         public async Task DeleteCommentAsync(string token, string commentId, CancellationToken ct)
         {
+            RequireObjectId(commentId, "comment/delete");
+            JObject node;
+            try { node = await GetAsync(token, commentId, "id,media", "comment/check", ct); }
+            catch (InstagramApiException ex) when (ex.Kind is IgErrorKind.BadRequest or IgErrorKind.NotFound)
+            {
+                throw new InstagramApiException(IgErrorKind.BadRequest, ex.Status, ex.ErrorCode, ex.Subcode, "comment/delete: that id is not a comment this account can see.", "comment/delete", ex);
+            }
+            if (node["media"] is null or { Type: JTokenType.Null })
+                throw new InstagramApiException(IgErrorKind.BadRequest, 0, null, null, "comment/delete: that id is not a comment.", "comment/delete");
             await SendAsync(HttpMethod.Delete, Graph(commentId) + "?" + Encode(new[] { new KeyValuePair<string, string>("access_token", token) }), null, "comment/delete", ct);
+        }
+
+        /// <summary>Instagram object ids are numeric; anything else would reach a different Graph path.</summary>
+        private static void RequireObjectId(string id, string label)
+        {
+            if (string.IsNullOrEmpty(id) || id.Length > 40 || !id.All(char.IsAsciiDigit))
+                throw new InstagramApiException(IgErrorKind.BadRequest, 0, null, null, $"{label}: that is not an Instagram id.", label);
         }
 
         // ─────────────────────────────── Plumbing ───────────────────────────────
