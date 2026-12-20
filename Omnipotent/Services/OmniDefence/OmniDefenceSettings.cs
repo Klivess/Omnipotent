@@ -46,6 +46,15 @@ namespace Omnipotent.Services.OmniDefence
         // Browser beacon
         public bool BeaconEnabled = true;
 
+        // Request log retention (OmniDefenceStore's upkeep pass). 0 keeps them for good.
+        /// <summary>Days a request row is kept.</summary>
+        public int RequestRetentionDays = 365;
+        /// <summary>Days a request's stored body and headers are kept; the row itself stays.</summary>
+        public int RequestBodyRetentionDays = 30;
+
+        /// <summary>A retention setting as applied: 0 or less keeps for good, anything else at least a week and at most ten years.</summary>
+        public static int RetentionDays(int days) => days <= 0 ? 0 : Math.Clamp(days, 7, 3650);
+
         public static readonly string[] AllowedActions = { "None", "Watch", "Tarpit", "Honeypot", "Block" };
 
         public static readonly HashSet<string> ActionableClasses = new(StringComparer.OrdinalIgnoreCase)

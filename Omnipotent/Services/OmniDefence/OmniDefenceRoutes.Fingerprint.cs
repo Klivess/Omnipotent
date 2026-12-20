@@ -152,6 +152,9 @@ namespace Omnipotent.Services.OmniDefence
 
             await Route("/omnidefence/fingerprint/status", async req =>
             {
+                // Live counters and in-memory settings: the API-key check below notes an OmniSettings
+                // read, which let the response cache keep the first answer while nothing invalidated it.
+                CacheDeps.MarkUncacheable("live OmniDefence fingerprint status");
                 var engine = parent.Fingerprints;
                 var intelSvc = parent.Intel;
                 await req.ReturnResponse(JsonConvert.SerializeObject(new

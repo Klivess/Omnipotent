@@ -68,6 +68,24 @@ namespace Omnipotent.Services.OmniDefence
         public async Task InitializeAsync(Func<string, Func<Task>, Task>? step = null)
         {
             step ??= (_, run) => run();
+            // The store is reachable (auth events, IP events) before this returns, so every step runs
+            // under the write lock: a write arriving now waits for an open, up-to-date connection
+            // instead of failing ("not initialized", or a command outside the scrub's transaction).
+            await writeLock.WaitAsync();
+            try
+            {
+                await InitializeLockedAsync(step);
+            }
+            finally
+            {
+                writeLock.Release();
+            }
+            StartAuditFlusher();
+            StartUpkeep();
+        }
+
+        private async Task InitializeLockedAsync(Func<string, Func<Task>, Task> step)
+        {
             await step("opening the database", async () =>
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(dbPath)!);
@@ -244,7 +262,6 @@ namespace Omnipotent.Services.OmniDefence
             {
                 SensitiveAuditMigrationChangedRows = await ScrubLegacySensitiveSettingsAuditsAsync();
             });
-            StartAuditFlusher();
         }
 
         private async Task ApplySchemaAsync(string[] schema)
@@ -395,6 +412,10 @@ namespace Omnipotent.Services.OmniDefence
             {
                 try { await flushLoop; } catch { }
             }
+            if (upkeepLoop != null)
+            {
+                try { await upkeepLoop; } catch { }
+            }
             try { await FlushRequestsAsync(); } catch { }
         }
 
@@ -511,8 +532,18 @@ namespace Omnipotent.Services.OmniDefence
         /// <summary>How long a row may sit unflushed when traffic is light.</summary>
         private static readonly TimeSpan FlushInterval = TimeSpan.FromMilliseconds(250);
 
-        /// <summary>Audit rows discarded because the queue was saturated.</summary>
+        /// <summary>Audit rows discarded: the queue was saturated, or a batch failed to commit twice.</summary>
         public long DroppedAuditRows => Interlocked.Read(ref droppedAuditRows);
+
+        private long auditFlushFailures;
+        private volatile string? lastAuditFlushError;
+        private long lastAuditFlushErrorLoggedTicks;
+
+        /// <summary>Batches of audit rows that failed to commit.</summary>
+        public long AuditFlushFailures => Interlocked.Read(ref auditFlushFailures);
+
+        /// <summary>When and why the last batch failed to commit, or null if none has.</summary>
+        public string? LastAuditFlushError => lastAuditFlushError;
 
         /// <summary>Rows waiting to be committed.</summary>
         public int PendingAuditRows => pendingRequests.Count;
@@ -564,7 +595,38 @@ namespace Omnipotent.Services.OmniDefence
                     batch.Add(queued);
                 }
                 if (batch.Count == 0) return;
-                await InsertRequestsAsync(batch);
+                try
+                {
+                    await InsertRequestsAsync(batch);
+                }
+                catch (Exception ex)
+                {
+                    NoteFailedFlush(batch, ex);
+                    throw;
+                }
+            }
+        }
+
+        /// <summary>
+        /// A failed batch is rolled back whole. Its rows go back on the queue once (a disk that
+        /// was full or busy may have recovered by the next pass); a row that fails a second time
+        /// is counted as dropped. The batch used to vanish with no log line and no count.
+        /// </summary>
+        private void NoteFailedFlush(List<RequestRow> batch, Exception ex)
+        {
+            Interlocked.Increment(ref auditFlushFailures);
+            lastAuditFlushError = DateTime.UtcNow.ToString("O") + " " + ex.GetType().Name + ": " + ex.Message;
+            foreach (var row in batch)
+            {
+                if (row.FlushAttempts++ == 0 && pendingRequests.Count < MaxPendingRequests) pendingRequests.Enqueue(row);
+                else Interlocked.Increment(ref droppedAuditRows);
+            }
+            long now = DateTime.UtcNow.Ticks;
+            long last = Interlocked.Read(ref lastAuditFlushErrorLoggedTicks);
+            if (now - last >= TimeSpan.FromMinutes(5).Ticks
+                && Interlocked.CompareExchange(ref lastAuditFlushErrorLoggedTicks, now, last) == last)
+            {
+                try { Omnipotent.Logging.OmniLogging.LogErrorStatic("OmniDefence", ex, $"Request audit batch of {batch.Count} rows failed to commit."); } catch { }
             }
         }
 
@@ -585,6 +647,188 @@ namespace Omnipotent.Services.OmniDefence
             }
             await transaction.CommitAsync();
         });
+
+        // ---------- Request log upkeep ----------
+        // The request log had no retention: every row was kept for good with up to 32 KB of headers
+        // and, for public and unknown routes, up to 64 KB of body, so anyone posting large bodies to
+        // made-up paths grew the file without limit. A background pass, first run some minutes after
+        // a start (never during it), now drops bodies and headers after RequestBodyRetentionDays and
+        // whole rows after RequestRetentionDays (OmniDefenceSettings; 0 keeps them for good). The
+        // same pass blanks credential values in the queries of rows written before they were
+        // redacted on the way in, and adds the (profile_id, utc_ts) index that /omnidefence/profile
+        // reads. Each step works through id ranges in short transactions on the write lock, and
+        // marks its progress in od_settings so a restart resumes where it stopped.
+
+        internal const string QueryScrubWatermarkKey = "query_scrub_v1_through_id";
+        internal const string BodyStripWatermarkKey = "request_body_strip_through_id";
+        private static readonly TimeSpan UpkeepFirstDelay = TimeSpan.FromMinutes(10);
+        private static readonly TimeSpan UpkeepInterval = TimeSpan.FromHours(6);
+        private static readonly TimeSpan UpkeepYield = TimeSpan.FromMilliseconds(20);
+        private const int UpkeepBatch = 2000;
+        private Task? upkeepLoop;
+        private volatile string? lastUpkeepError;
+
+        /// <summary>When and why the last request-log upkeep pass failed, or null.</summary>
+        public string? LastUpkeepError => lastUpkeepError;
+
+        private void StartUpkeep()
+        {
+            CancellationToken ct = flushCts!.Token;
+            upkeepLoop = Task.Run(async () =>
+            {
+                try
+                {
+                    await Task.Delay(UpkeepFirstDelay, ct);
+                    while (!ct.IsCancellationRequested)
+                    {
+                        try
+                        {
+                            await RunUpkeepAsync(DateTimeOffset.UtcNow.ToUnixTimeSeconds(), ct);
+                            lastUpkeepError = null;
+                        }
+                        catch (OperationCanceledException) { return; }
+                        catch (Exception ex)
+                        {
+                            lastUpkeepError = DateTime.UtcNow.ToString("O") + " " + ex.GetType().Name + ": " + ex.Message;
+                            try { Omnipotent.Logging.OmniLogging.LogErrorStatic("OmniDefence", ex, "Request log upkeep failed."); } catch { }
+                        }
+                        await Task.Delay(UpkeepInterval, ct);
+                    }
+                }
+                catch (OperationCanceledException) { }
+            }, ct);
+        }
+
+        /// <summary>One upkeep pass (see above). Public to the tests, which run it with their own clock.</summary>
+        internal async Task RunUpkeepAsync(long nowUtc, CancellationToken ct)
+        {
+            await WithLockAsync(async conn =>
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = "CREATE INDEX IF NOT EXISTS ix_requests_profile_ts ON requests(profile_id, utc_ts DESC)";
+                await cmd.ExecuteNonQueryAsync(ct);
+            });
+            await ScrubStoredQueriesAsync(ct);
+
+            var settings = OmniDefenceSettings.Parse(await GetSettingAsync(OmniDefenceSettings.StorageKey));
+            int bodyDays = OmniDefenceSettings.RetentionDays(settings.RequestBodyRetentionDays);
+            int rowDays = OmniDefenceSettings.RetentionDays(settings.RequestRetentionDays);
+            if (bodyDays > 0) await StripOldBodiesAsync(nowUtc - bodyDays * 86_400L, ct);
+            if (rowDays > 0) await DeleteOldRequestsAsync(nowUtc - rowDays * 86_400L, ct);
+        }
+
+        private async Task<long> ReadWatermarkAsync(string key) =>
+            await GetSettingAsync(key) is string text
+                && long.TryParse(text, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out long id)
+                && id > 0 ? id : 0;
+
+        private Task WriteWatermarkAsync(string key, long id) =>
+            SetSettingAsync(key, id.ToString(System.Globalization.CultureInfo.InvariantCulture));
+
+        /// <summary>The id of the newest row logged before <paramref name="cutoff"/>, from the utc_ts index; 0 if none.</summary>
+        private Task<long> LastIdBeforeAsync(long cutoff) => ScalarLongAsync(
+            "SELECT COALESCE((SELECT id FROM requests INDEXED BY ix_requests_ts WHERE utc_ts < $cut ORDER BY utc_ts DESC LIMIT 1), 0)",
+            new() { ["$cut"] = cutoff });
+
+        private async Task ScrubStoredQueriesAsync(CancellationToken ct)
+        {
+            long through = await ScalarLongAsync("SELECT COALESCE(MAX(id), 0) FROM requests", new());
+            long after = await ReadWatermarkAsync(QueryScrubWatermarkKey);
+            if (after > through) after = 0; // the log was rebuilt under a kept settings table
+            while (after < through)
+            {
+                ct.ThrowIfCancellationRequested();
+                long upTo = Math.Min(after + UpkeepBatch, through);
+                var changed = await WithReadAsync(async conn =>
+                {
+                    using var cmd = conn.CreateCommand();
+                    cmd.CommandText = "SELECT id, query FROM requests WHERE id > $a AND id <= $b AND query IS NOT NULL AND query <> ''";
+                    cmd.Parameters.AddWithValue("$a", after);
+                    cmd.Parameters.AddWithValue("$b", upTo);
+                    var list = new List<(long Id, string Query)>();
+                    using var rdr = await cmd.ExecuteReaderAsync(ct);
+                    while (await rdr.ReadAsync(ct))
+                    {
+                        if (rdr.IsDBNull(1)) continue;
+                        string query = rdr.GetString(1);
+                        string? redacted = RedactSensitiveQuery(query);
+                        if (redacted != null && !string.Equals(redacted, query, StringComparison.Ordinal)) list.Add((rdr.GetInt64(0), redacted));
+                    }
+                    return list;
+                });
+                if (changed.Count > 0)
+                {
+                    await WithLockAsync(async conn =>
+                    {
+                        using var transaction = (SqliteTransaction)await conn.BeginTransactionAsync(ct);
+                        using var cmd = conn.CreateCommand();
+                        cmd.Transaction = transaction;
+                        cmd.CommandText = "UPDATE requests SET query=$q WHERE id=$id";
+                        var q = cmd.Parameters.Add("$q", SqliteType.Text);
+                        var id = cmd.Parameters.Add("$id", SqliteType.Integer);
+                        foreach (var row in changed)
+                        {
+                            q.Value = row.Query;
+                            id.Value = row.Id;
+                            await cmd.ExecuteNonQueryAsync(ct);
+                        }
+                        await transaction.CommitAsync(ct);
+                    });
+                }
+                after = upTo;
+                await WriteWatermarkAsync(QueryScrubWatermarkKey, after);
+                await Task.Delay(UpkeepYield, ct);
+            }
+        }
+
+        private async Task StripOldBodiesAsync(long cutoff, CancellationToken ct)
+        {
+            long boundary = await LastIdBeforeAsync(cutoff);
+            long after = await ReadWatermarkAsync(BodyStripWatermarkKey);
+            long maxId = await ScalarLongAsync("SELECT COALESCE(MAX(id), 0) FROM requests", new());
+            if (after > maxId) after = 0;
+            while (after < boundary)
+            {
+                ct.ThrowIfCancellationRequested();
+                long upTo = Math.Min(after + UpkeepBatch, boundary);
+                await WithLockAsync(async conn =>
+                {
+                    using var cmd = conn.CreateCommand();
+                    cmd.CommandText = @"UPDATE requests SET body_text=NULL, headers_json=NULL,
+                            body_truncated = CASE WHEN body_text IS NOT NULL THEN 1 ELSE body_truncated END
+                        WHERE id > $a AND id <= $b AND utc_ts < $cut AND (body_text IS NOT NULL OR headers_json IS NOT NULL)";
+                    cmd.Parameters.AddWithValue("$a", after);
+                    cmd.Parameters.AddWithValue("$b", upTo);
+                    cmd.Parameters.AddWithValue("$cut", cutoff);
+                    await cmd.ExecuteNonQueryAsync(ct);
+                });
+                after = upTo;
+                await WriteWatermarkAsync(BodyStripWatermarkKey, after);
+                await Task.Delay(UpkeepYield, ct);
+            }
+        }
+
+        private async Task DeleteOldRequestsAsync(long cutoff, CancellationToken ct)
+        {
+            long boundary = await LastIdBeforeAsync(cutoff);
+            long after = await ScalarLongAsync("SELECT COALESCE(MIN(id), 0) FROM requests", new()) - 1;
+            while (after < boundary)
+            {
+                ct.ThrowIfCancellationRequested();
+                long upTo = Math.Min(after + UpkeepBatch, boundary);
+                await WithLockAsync(async conn =>
+                {
+                    using var cmd = conn.CreateCommand();
+                    cmd.CommandText = "DELETE FROM requests WHERE id > $a AND id <= $b AND utc_ts < $cut";
+                    cmd.Parameters.AddWithValue("$a", after);
+                    cmd.Parameters.AddWithValue("$b", upTo);
+                    cmd.Parameters.AddWithValue("$cut", cutoff);
+                    await cmd.ExecuteNonQueryAsync(ct);
+                });
+                after = upTo;
+                await Task.Delay(UpkeepYield, ct);
+            }
+        }
 
         // ---------- Overview totals ----------
         // The overview's all-time counters, carried forward from a rowid watermark. It used to recount
@@ -665,7 +909,7 @@ namespace Omnipotent.Services.OmniDefence
 
         private static void BindRequestParameters(SqliteCommand cmd, RequestRow row)
         {
-            KliveAPI.KliveAPI.RedactSensitiveSettingsRequestAudit(row);
+            PrepareForStorage(row);
             cmd.Parameters.AddWithValue("$ts", row.UtcTimestamp);
             cmd.Parameters.AddWithValue("$ip", (object?)row.Ip ?? DBNull.Value);
             cmd.Parameters.AddWithValue("$method", (object?)row.Method ?? DBNull.Value);
@@ -692,7 +936,7 @@ namespace Omnipotent.Services.OmniDefence
 
         private static void SetRequestParameters(SqliteCommand cmd, RequestRow row)
         {
-            KliveAPI.KliveAPI.RedactSensitiveSettingsRequestAudit(row);
+            PrepareForStorage(row);
             cmd.Parameters["$ts"].Value = row.UtcTimestamp;
             cmd.Parameters["$ip"].Value = (object?)row.Ip ?? DBNull.Value;
             cmd.Parameters["$method"].Value = (object?)row.Method ?? DBNull.Value;
@@ -717,11 +961,72 @@ namespace Omnipotent.Services.OmniDefence
             cmd.Parameters["$hdrs"].Value = (object?)row.HeadersJson ?? DBNull.Value;
         }
 
+        /// <summary>Most of a body kept for a request that matched no route and carried no profile.</summary>
+        internal const int UnmatchedBodyKeepChars = 4096;
+
+        /// <summary>
+        /// What is removed from an audit row before it is written: settings payloads, the values of
+        /// query parameters that carry credentials (the website sends its session token as
+        /// <c>?authorization=</c> on socket upgrades, and anyone with traffic.read could read it back),
+        /// and all but the start of an anonymous body sent to a path that does not exist.
+        /// </summary>
+        internal static void PrepareForStorage(RequestRow row)
+        {
+            KliveAPI.KliveAPI.RedactSensitiveSettingsRequestAudit(row);
+            row.Query = RedactSensitiveQuery(row.Query);
+            if (!row.MatchedRoute && string.IsNullOrEmpty(row.ProfileId) && row.BodyText != null && row.BodyText.Length > UnmatchedBodyKeepChars)
+            {
+                int keep = UnmatchedBodyKeepChars;
+                if (char.IsHighSurrogate(row.BodyText[keep - 1])) keep--;
+                row.BodyText = row.BodyText.Substring(0, keep);
+                row.BodyTruncated = true;
+            }
+        }
+
+        private static readonly string[] SensitiveQueryNameParts =
+            { "auth", "token", "password", "passwd", "secret", "apikey", "session", "credential", "signature" };
+        private static readonly HashSet<string> SensitiveQueryNames = new(StringComparer.Ordinal) { "key", "pwd", "pass", "sig", "code" };
+
+        internal static bool IsSensitiveQueryName(string name)
+        {
+            var sb = new System.Text.StringBuilder(name.Length);
+            foreach (char c in name)
+                if (char.IsLetterOrDigit(c)) sb.Append(char.ToLowerInvariant(c));
+            string normalized = sb.ToString();
+            if (normalized.Length == 0) return false;
+            return SensitiveQueryNames.Contains(normalized) || SensitiveQueryNameParts.Any(normalized.Contains);
+        }
+
+        /// <summary>
+        /// The query string with the value of every credential-like parameter replaced by
+        /// <c>[REDACTED:length]</c>. Names, order and every other value are kept; running it twice changes nothing.
+        /// </summary>
+        internal static string? RedactSensitiveQuery(string? query)
+        {
+            if (string.IsNullOrEmpty(query) || query.IndexOf('=') < 0) return query;
+            bool leading = query[0] == '?';
+            string[] parts = (leading ? query.Substring(1) : query).Split('&');
+            bool changed = false;
+            for (int i = 0; i < parts.Length; i++)
+            {
+                string part = parts[i];
+                int eq = part.IndexOf('=');
+                if (eq <= 0 || eq == part.Length - 1) continue;
+                if (part.AsSpan(eq + 1).StartsWith("[REDACTED", StringComparison.Ordinal)) continue;
+                string name = Uri.UnescapeDataString(part.Substring(0, eq).Replace('+', ' '));
+                if (!IsSensitiveQueryName(name)) continue;
+                parts[i] = part.Substring(0, eq + 1) + "[REDACTED:" + (part.Length - eq - 1) + "]";
+                changed = true;
+            }
+            if (!changed) return query;
+            return (leading ? "?" : "") + string.Join("&", parts);
+        }
+
         // ---------- Insert helpers ----------
 
         public Task InsertRequestAsync(RequestRow row) => WithLockAsync(async conn =>
         {
-            KliveAPI.KliveAPI.RedactSensitiveSettingsRequestAudit(row);
+            PrepareForStorage(row);
             using var cmd = conn.CreateCommand();
             cmd.CommandText = RequestInsertSql;
             cmd.Parameters.AddWithValue("$ts", row.UtcTimestamp);
@@ -1180,42 +1485,6 @@ namespace Omnipotent.Services.OmniDefence
             await cmd.ExecuteNonQueryAsync();
         });
 
-        public Task<IpRecord?> GetIpRecordAsync(string ip) => WithReadAsync(async conn =>
-        {
-            using var cmd = conn.CreateCommand();
-            cmd.CommandText = "SELECT * FROM ip_records WHERE ip=$ip";
-            cmd.Parameters.AddWithValue("$ip", ip);
-            using var rdr = await cmd.ExecuteReaderAsync();
-            if (await rdr.ReadAsync()) return ReadIpRecord(rdr);
-            return null;
-        });
-
-        public Task<List<IpRecord>> ListIpRecordsAsync(string? statusFilter, double minScore, string? query, int limit, int offset)
-            => WithReadAsync(async conn =>
-        {
-            using var cmd = conn.CreateCommand();
-            var sb = new System.Text.StringBuilder("SELECT * FROM ip_records WHERE threat_score >= $min");
-            cmd.Parameters.AddWithValue("$min", minScore);
-            if (!string.IsNullOrWhiteSpace(statusFilter))
-            {
-                sb.Append(" AND status=$st");
-                cmd.Parameters.AddWithValue("$st", statusFilter);
-            }
-            if (!string.IsNullOrWhiteSpace(query))
-            {
-                sb.Append(" AND (ip LIKE $q OR country LIKE $q OR city LIKE $q OR region LIKE $q OR asn LIKE $q OR isp LIKE $q OR org LIKE $q OR notes LIKE $q OR associated_profile_name LIKE $q OR associated_profile_id LIKE $q)");
-                cmd.Parameters.AddWithValue("$q", "%" + query + "%");
-            }
-            sb.Append(" ORDER BY threat_score DESC, last_seen DESC LIMIT $lim OFFSET $off");
-            cmd.Parameters.AddWithValue("$lim", limit);
-            cmd.Parameters.AddWithValue("$off", offset);
-            cmd.CommandText = sb.ToString();
-            var list = new List<IpRecord>();
-            using var rdr = await cmd.ExecuteReaderAsync();
-            while (await rdr.ReadAsync()) list.Add(ReadIpRecord(rdr));
-            return list;
-        });
-
         /// <summary>What one read cost: waiting for a read slot, opening a connection, reading; the rows and the database pages read.</summary>
         public sealed record ReadCost(long SlotWaitMs, long OpenMs, long ReadMs, long Rows, int PagesRead)
         {
@@ -1256,16 +1525,6 @@ namespace Omnipotent.Services.OmniDefence
             }
         }
 
-        public Task<List<IpRecord>> LoadAllIpRecordsAsync() => WithReadAsync(async conn =>
-        {
-            using var cmd = conn.CreateCommand();
-            cmd.CommandText = "SELECT * FROM ip_records";
-            var list = new List<IpRecord>();
-            using var rdr = await cmd.ExecuteReaderAsync();
-            while (await rdr.ReadAsync()) list.Add(ReadIpRecord(rdr));
-            return list;
-        });
-
         // ---------- Generic filtered selects ----------
         public Task<List<Dictionary<string, object?>>> QueryAsync(string sql, Dictionary<string, object?> parameters)
             => WithReadAsync(async conn =>
@@ -1295,6 +1554,23 @@ namespace Omnipotent.Services.OmniDefence
             Dictionary<string, object?> parameters, CancellationToken cancellationToken)
             => WithBoundedReadAsync((conn, ct) => QueryOnConnectionAsync(conn, sql, parameters, ct),
                 cancellationToken);
+
+        /// <summary>
+        /// Runs <paramref name="sql"/> on a bounded read slot and hands the open reader to
+        /// <paramref name="consume"/>, so a large result is written out row by row instead of held.
+        /// Throws <see cref="TimeoutException"/> before calling it when no read slot frees in time.
+        /// </summary>
+        public Task StreamBoundedAsync(string sql, Dictionary<string, object?> parameters,
+            Func<SqliteDataReader, CancellationToken, Task> consume, CancellationToken cancellationToken)
+            => WithBoundedReadAsync(async (conn, ct) =>
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = sql;
+                foreach (var kv in parameters) cmd.Parameters.AddWithValue(kv.Key, kv.Value ?? DBNull.Value);
+                using var reader = await cmd.ExecuteReaderAsync(ct);
+                await consume(reader, ct);
+                return true;
+            }, cancellationToken);
 
         /// <summary>All IP detail reads share one bounded pool slot and one SQLite connection.</summary>
         public Task<(IpRecord? Record, List<Dictionary<string, object?>> RecentRequests,
@@ -1519,6 +1795,8 @@ namespace Omnipotent.Services.OmniDefence
         public string? BodyText;
         public bool BodyTruncated;
         public string? HeadersJson;
+        /// <summary>Failed commits of this row; a row that fails twice is dropped and counted.</summary>
+        internal int FlushAttempts;
     }
 
     public class AuthEventRow
