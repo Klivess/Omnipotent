@@ -40,7 +40,13 @@ namespace Omnipotent.Services.Demiurge.Stimulus
         {
         }
 
-        public record TriageResult(bool Confirmed, string Verdict);
+        /// <summary><paramref name="Evaluated"/> is false when no model judged the stimulus and it was
+        /// confirmed only because triage fails open.</summary>
+        public record TriageResult(bool Confirmed, string Verdict, bool Evaluated = true);
+
+        /// <summary>Longest verdict kept. It is model output steered by untrusted event text and is
+        /// shown to the destination agent, so it stays one short line.</summary>
+        internal const int MaxVerdictLength = 200;
 
         /// <summary>
         /// Decides whether a raw stimulus meets its hook's criterion. Returns the confirm/reject
@@ -78,7 +84,7 @@ namespace Omnipotent.Services.Demiurge.Stimulus
             }
 
             log("StimulusAgent: every configured triage route failed — failing open (delivering).");
-            return new TriageResult(true, "Triage unavailable; delivered without evaluation.");
+            return new TriageResult(true, "Triage unavailable; delivered without evaluation.", Evaluated: false);
         }
 
         private async Task<TriageResult?> TryEvaluate(string stewardID, string prompt, IReadOnlyList<string> routes)
@@ -119,13 +125,46 @@ Reply on ONE line, starting with either CONFIRM or REJECT, followed by a colon a
 CONFIRM: supplier replied with a price quote.";
         }
 
-        private static TriageResult Parse(string response)
+        /// <summary>
+        /// Finds the CONFIRM/REJECT line. Models often bold it ("**CONFIRM**: ...") or put a short
+        /// preamble first; reading only a bare first line turned those confirmations into silent
+        /// rejections. A reply with no decision at all fails open, like a failed call.
+        /// </summary>
+        internal static TriageResult Parse(string response)
         {
-            string line = response.Trim().Split('\n', 2)[0].Trim();
-            bool confirmed = line.StartsWith("CONFIRM", StringComparison.OrdinalIgnoreCase);
-            int colon = line.IndexOf(':');
-            string verdict = colon >= 0 && colon + 1 < line.Length ? line[(colon + 1)..].Trim() : line;
-            return new TriageResult(confirmed, verdict);
+            var lines = response.Replace("\r", "").Split('\n')
+                .Select(StripDecoration)
+                .Where(l => l.Length > 0)
+                .Take(6);
+            foreach (string line in lines)
+            {
+                // The whole leading word, so a preamble such as "Rejecting spam is the goal..." is not a decision.
+                string word = new string(line.TakeWhile(char.IsLetter).ToArray()).ToUpperInvariant();
+                bool confirm = word is "CONFIRM" or "CONFIRMED";
+                if (!confirm && word is not ("REJECT" or "REJECTED")) continue;
+                int colon = line.IndexOf(':');
+                string verdict = colon >= 0 ? StripDecoration(line[(colon + 1)..]) : "";
+                return new TriageResult(confirm, CleanVerdict(verdict.Length > 0 ? verdict : line));
+            }
+            return new TriageResult(true, "Triage reply had no CONFIRM/REJECT decision; delivered without evaluation.",
+                Evaluated: false);
+        }
+
+        private static string StripDecoration(string s) =>
+            s.Trim().Trim('*', '_', '`', '#', '>', '"', '\'', '-', ' ', '\t').Trim();
+
+        /// <summary>One line, no control characters or angle brackets (so it cannot pose as a
+        /// prompt delimiter), at most <see cref="MaxVerdictLength"/> characters.</summary>
+        private static string CleanVerdict(string verdict)
+        {
+            var sb = new System.Text.StringBuilder(verdict.Length);
+            foreach (char c in verdict)
+            {
+                if (char.IsControl(c)) sb.Append(' ');
+                else if (c is not ('<' or '>')) sb.Append(c);
+            }
+            string clean = sb.ToString().Trim();
+            return clean.Length <= MaxVerdictLength ? clean : clean[..MaxVerdictLength].TrimEnd() + "…";
         }
 
         private static string Truncate(string s, int max) => string.IsNullOrEmpty(s) ? "" : (s.Length <= max ? s : s[..max] + "…");

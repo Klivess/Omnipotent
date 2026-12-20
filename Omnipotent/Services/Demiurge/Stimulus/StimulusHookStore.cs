@@ -25,12 +25,25 @@ namespace Omnipotent.Services.Demiurge.Stimulus
         }
 
         private object LockFor(string stewardID) => locks.GetOrAdd(stewardID, _ => new object());
-        private string HooksPath(string stewardID) => Path.Combine(dir, stewardID + ".hooks.json");
+        private string HooksPath(string stewardID) =>
+            IsSafeID(stewardID)
+                ? Path.Combine(dir, stewardID + ".hooks.json")
+                : throw new ArgumentException("Steward ID is not a valid identifier.", nameof(stewardID));
+
+        /// <summary>
+        /// Steward and hook IDs become file names here and in the stimulus queue, and the public
+        /// webhook route hands in a raw query value: a rooted, UNC or "..\" value would make
+        /// Path.Combine open a file anywhere (or reach out over SMB). IDs are GUIDs in practice.
+        /// </summary>
+        public static bool IsSafeID(string? id) =>
+            !string.IsNullOrEmpty(id) && id.Length <= 128 && id.All(c => char.IsAsciiLetterOrDigit(c) || c == '-' || c == '_');
 
         public StimulusHookRecord Create(StimulusHookRecord hook)
         {
             Validate(hook);
             if (string.IsNullOrWhiteSpace(hook.HookID)) hook.HookID = Guid.NewGuid().ToString("N");
+            else if (!IsSafeID(hook.HookID))
+                throw new InvalidOperationException("hookID may contain only letters, digits, '-' and '_' (at most 128 characters).");
             EnsureIngressToken(hook);
             lock (LockFor(hook.StewardID))
             {
@@ -59,12 +72,19 @@ namespace Omnipotent.Services.Demiurge.Stimulus
 
         private static void Validate(StimulusHookRecord hook)
         {
+            if (!IsSafeID(hook.StewardID))
+                throw new InvalidOperationException("Steward ID is not a valid identifier.");
             if (!hook.SourceKind.Equals("timer", StringComparison.OrdinalIgnoreCase)) return;
 
             JObject spec;
             try
             {
-                spec = JObject.Parse(string.IsNullOrWhiteSpace(hook.SourceSpecJson) ? "{}" : hook.SourceSpecJson);
+                // DateParseHandling.None: the default turns an ISO string into a Date token, which the
+                // String check below then rejected, so no wall-clock-anchored timer could be created.
+                using var reader = new JsonTextReader(new StringReader(
+                    string.IsNullOrWhiteSpace(hook.SourceSpecJson) ? "{}" : hook.SourceSpecJson))
+                { DateParseHandling = DateParseHandling.None };
+                spec = JObject.Load(reader);
             }
             catch (JsonException ex)
             {
@@ -81,6 +101,7 @@ namespace Omnipotent.Services.Demiurge.Stimulus
 
         public bool Delete(string stewardID, string hookID)
         {
+            if (!HasHooksFile(stewardID)) return false;
             bool removed;
             lock (LockFor(stewardID))
             {
@@ -94,13 +115,19 @@ namespace Omnipotent.Services.Demiurge.Stimulus
 
         public List<StimulusHookRecord> List(string stewardID)
         {
+            if (!HasHooksFile(stewardID)) return new();
             lock (LockFor(stewardID)) return LoadLocked(stewardID);
         }
 
         public StimulusHookRecord? Get(string stewardID, string hookID)
         {
+            if (!HasHooksFile(stewardID)) return null;
             lock (LockFor(stewardID)) return LoadLocked(stewardID).FirstOrDefault(h => h.HookID == hookID);
         }
+
+        // Read paths take a raw ID (the webhook route is public): refuse an unsafe ID before it
+        // touches the disk, and don't add a lock for a Steward that has no hooks file.
+        private bool HasHooksFile(string stewardID) => IsSafeID(stewardID) && File.Exists(HooksPath(stewardID));
 
         /// <summary>All hooks across all Stewards (for the adapters to arm on boot).</summary>
         public List<StimulusHookRecord> AllHooks()

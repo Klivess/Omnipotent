@@ -6,9 +6,12 @@ namespace Omnipotent.Services.Demiurge.Stimulus
     /// <summary>
     /// Commander-authored C# script adapter (§5.2 "sources — limitless"): the Commander writes a
     /// small C# snippet that observes anything it can reach and calls Emit(payload) to push a raw
-    /// stimulus into the bus. Same Roslyn philosophy as KliveAgent's scripting, but a deliberately
-    /// narrow globals surface — a script can emit stimuli, sleep, do HTTP and log; it does not get
-    /// the live service graph. The snippet body runs in a loop until cancelled.
+    /// stimulus into the bus. Same Roslyn philosophy as KliveAgent's scripting. Only the globals are
+    /// narrow (emit stimuli, sleep, HTTP, log; no handle on the live service graph): the script is
+    /// compiled against every assembly the server references, with no symbol checks, and runs
+    /// in-process with the server's full rights. It is arbitrary host code execution, which is why
+    /// creating one needs the Critical hooks.manage permission. The snippet body runs in a loop
+    /// until cancelled.
     ///
     /// The hook's SourceSpecJson carries { "script": "...C# body...", "pollSeconds": N }.
     /// </summary>
@@ -50,7 +53,8 @@ namespace Omnipotent.Services.Demiurge.Stimulus
                 .Select(d => d.ToString()).ToList();
         }
 
-        /// <summary>The narrow surface a stimulus script may use.</summary>
+        /// <summary>The globals a stimulus script is handed. Not a sandbox: the script can still call
+        /// any API in the referenced assemblies (files, processes, reflection).</summary>
         public sealed class ScriptGlobals
         {
             private readonly Func<string, Task> emit;
