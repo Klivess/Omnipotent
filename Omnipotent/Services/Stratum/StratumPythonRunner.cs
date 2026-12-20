@@ -24,6 +24,10 @@ namespace Omnipotent.Services.Stratum
         private readonly SemaphoreSlim bootstrapLock = new(1, 1);
         private bool bootstrapped;
 
+        /// <summary>Whether firmware compiles may install lib_deps from the PlatformIO registry
+        /// (their install/build scripts run on this host). Set by the service from OmniSettings.</summary>
+        public Func<Task<bool>> FirmwareLibraryDepsAllowed { get; set; } = () => Task.FromResult(false);
+
         public string VenvRoot => venvRoot;
         public string VenvPython => venvPython;
         public bool IsBootstrapped => bootstrapped;
@@ -326,11 +330,26 @@ namespace Omnipotent.Services.Stratum
             if (!File.Exists(installerPath) || new FileInfo(installerPath).Length < 1_000_000)
             {
                 progress($"Downloading {fileName} (~30 MB)…");
-                using var http = new HttpClient { Timeout = TimeSpan.FromMinutes(10) };
-                using var resp = await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct);
-                resp.EnsureSuccessStatusCode();
-                await using var fs = File.Create(installerPath);
-                await resp.Content.CopyToAsync(fs, ct);
+                // Download to a .part file and move it into place only once complete, so an
+                // interrupted download is never mistaken for a cached installer.
+                string partPath = installerPath + ".part";
+                try
+                {
+                    using var http = new HttpClient { Timeout = TimeSpan.FromMinutes(10) };
+                    using var resp = await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct);
+                    resp.EnsureSuccessStatusCode();
+                    long? expected = resp.Content.Headers.ContentLength;
+                    await using (var fs = File.Create(partPath))
+                        await resp.Content.CopyToAsync(fs, ct);
+                    long got = new FileInfo(partPath).Length;
+                    if ((expected.HasValue && got != expected.Value) || got < 1_000_000)
+                        throw new Exception($"Python installer download incomplete ({got} of {expected?.ToString() ?? "unknown"} bytes).");
+                    File.Move(partPath, installerPath, overwrite: true);
+                }
+                finally
+                {
+                    try { if (File.Exists(partPath)) File.Delete(partPath); } catch { }
+                }
             }
             else
             {
@@ -351,9 +370,23 @@ namespace Omnipotent.Services.Stratum
                 "Shortcuts=0",
                 $"TargetDir={LocalCpythonRoot}",
             };
-            var (exit, stdout, stderr) = await RunAsync(installerPath, args, null, TimeSpan.FromMinutes(15), null, ct);
+            int exit;
+            string stdout, stderr;
+            try
+            {
+                (exit, stdout, stderr) = await RunAsync(installerPath, args, null, TimeSpan.FromMinutes(15), null, ct);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                // A corrupt cached installer that cannot even start must not be reused next time.
+                try { File.Delete(installerPath); } catch { }
+                throw;
+            }
             if (exit != 0)
+            {
+                try { File.Delete(installerPath); } catch { }
                 throw new Exception($"CPython installer exited {exit}. stderr:\n{stderr}\nstdout:\n{stdout}");
+            }
             progress("CPython installed.");
         }
 

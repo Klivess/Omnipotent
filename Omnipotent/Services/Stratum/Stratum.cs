@@ -58,7 +58,11 @@ namespace Omnipotent.Services.Stratum
 
             RunStore = new StratumRunStore(msg => ServiceLog(msg));
             AgentManager = new StratumAgentManager(this, RunStore);
-            PythonRunner = new StratumPythonRunner();
+            PythonRunner = new StratumPythonRunner
+            {
+                // Off by default: a registry library's install/build scripts run as the server account.
+                FirmwareLibraryDepsAllowed = () => GetBoolOmniSetting("StratumFirmwareAllowLibDeps", false),
+            };
             ToolManager = new StratumToolManager();
             Timeline = new StratumTimelineStore(msg => ServiceLog(msg));
             EngineerTurnRunner = new StratumEngineerTurnRunner(this, Timeline);

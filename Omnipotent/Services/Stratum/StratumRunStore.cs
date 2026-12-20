@@ -42,6 +42,9 @@ namespace Omnipotent.Services.Stratum
             }
         }
 
+        // Gates are read by gateID alone (no runID), so they lock on their own key.
+        private object GateLockFor(string projectID, string gateID) => LockFor(projectID, "gate:" + gateID);
+
         private string ProjectRunDir(string projectID)
         {
             string dir = Path.Combine(runsRoot, projectID);
@@ -71,19 +74,19 @@ namespace Omnipotent.Services.Stratum
                 string path = RunSnapshotPath(run.ProjectID, run.RunID);
                 string tmp = path + ".tmp";
                 File.WriteAllText(tmp, JsonConvert.SerializeObject(run, Formatting.Indented));
-                if (File.Exists(path)) File.Delete(path);
-                File.Move(tmp, path);
+                // Replace in one step: there is never a moment with no snapshot on disk.
+                File.Move(tmp, path, overwrite: true);
             }
         }
 
         public StratumAgentRun? LoadRun(string projectID, string runID)
         {
             string path = RunSnapshotPath(projectID, runID);
-            if (!File.Exists(path)) return null;
             try
             {
                 lock (LockFor(projectID, runID))
                 {
+                    if (!File.Exists(path)) return null;
                     return JsonConvert.DeserializeObject<StratumAgentRun>(File.ReadAllText(path));
                 }
             }
@@ -104,7 +107,12 @@ namespace Omnipotent.Services.Stratum
                 if (file.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase)) continue;
                 try
                 {
-                    var r = JsonConvert.DeserializeObject<StratumAgentRun>(File.ReadAllText(file));
+                    StratumAgentRun? r;
+                    lock (LockFor(projectID, Path.GetFileNameWithoutExtension(file)))
+                    {
+                        if (!File.Exists(file)) continue;
+                        r = JsonConvert.DeserializeObject<StratumAgentRun>(File.ReadAllText(file));
+                    }
                     if (r != null) results.Add(r);
                 }
                 catch { /* skip malformed */ }
@@ -181,21 +189,26 @@ namespace Omnipotent.Services.Stratum
             if (gate == null || string.IsNullOrWhiteSpace(gate.GateID))
                 throw new ArgumentException("gate requires GateID");
 
-            lock (LockFor(projectID, gate.RunID))
+            lock (GateLockFor(projectID, gate.GateID))
             {
                 string path = GatePath(projectID, gate.GateID);
                 string tmp = path + ".tmp";
                 File.WriteAllText(tmp, JsonConvert.SerializeObject(gate, Formatting.Indented));
-                if (File.Exists(path)) File.Delete(path);
-                File.Move(tmp, path);
+                File.Move(tmp, path, overwrite: true);
             }
         }
 
         public StratumApprovalGate? LoadGate(string projectID, string gateID)
         {
             string path = GatePath(projectID, gateID);
-            if (!File.Exists(path)) return null;
-            try { return JsonConvert.DeserializeObject<StratumApprovalGate>(File.ReadAllText(path)); }
+            try
+            {
+                lock (GateLockFor(projectID, gateID))
+                {
+                    if (!File.Exists(path)) return null;
+                    return JsonConvert.DeserializeObject<StratumApprovalGate>(File.ReadAllText(path));
+                }
+            }
             catch (Exception ex) { log($"Failed to load gate {gateID}: {ex.Message}"); return null; }
         }
 
@@ -209,7 +222,12 @@ namespace Omnipotent.Services.Stratum
             {
                 try
                 {
-                    var g = JsonConvert.DeserializeObject<StratumApprovalGate>(File.ReadAllText(f));
+                    StratumApprovalGate? g;
+                    lock (GateLockFor(projectID, Path.GetFileNameWithoutExtension(f)))
+                    {
+                        if (!File.Exists(f)) continue;
+                        g = JsonConvert.DeserializeObject<StratumApprovalGate>(File.ReadAllText(f));
+                    }
                     if (g != null) list.Add(g);
                 }
                 catch (Exception ex) { log($"Failed to load gate file {f}: {ex.Message}"); }

@@ -40,8 +40,10 @@ namespace Omnipotent.Services.Stratum
 
         private static string SafeName(string s)
         {
+            // Quotes and backslashes too: the name also lands inside Python string literals, and
+            // GetInvalidFileNameChars does not cover them on Linux.
             var invalid = Path.GetInvalidFileNameChars();
-            var clean = new string(s.Select(c => invalid.Contains(c) ? '_' : c).ToArray()).Replace(' ', '_');
+            var clean = new string((s ?? "").Select(c => invalid.Contains(c) || c == '\'' || c == '"' || c == '\\' || char.IsControl(c) ? '_' : c).ToArray()).Replace(' ', '_');
             return clean.Length > 80 ? clean.Substring(0, 80) : clean;
         }
 
@@ -71,7 +73,7 @@ namespace Omnipotent.Services.Stratum
                 if (Math.Abs(irx) > 1e-9) sb.AppendLine($"{v} = {v}.rotate((0, 0, 0), (1, 0, 0), {N(irx)})");
                 if (Math.Abs(iry) > 1e-9) sb.AppendLine($"{v} = {v}.rotate((0, 0, 0), (0, 1, 0), {N(iry)})");
                 if (Math.Abs(irz) > 1e-9) sb.AppendLine($"{v} = {v}.rotate((0, 0, 0), (0, 0, 1), {N(irz)})");
-                sb.AppendLine($"_placed.append(('{safe}_{instIdx}', {PyStr(entry.SubtaskTitle)}, {v}, ({N(ix)}, {N(iy)}, {N(iz)})))");
+                sb.AppendLine($"_placed.append(({PyStr($"{safe}_{instIdx}")}, {PyStr(entry.SubtaskTitle)}, {v}, ({N(ix)}, {N(iy)}, {N(iz)})))");
             }
         }
 
@@ -205,7 +207,7 @@ def _check_pair(a, b):
                     if (Math.Abs(erx) > 1e-9) sb.AppendLine($"{boxVar} = {boxVar}.rotate((0, 0, 0), (1, 0, 0), {N(erx)})");
                     if (Math.Abs(ery) > 1e-9) sb.AppendLine($"{boxVar} = {boxVar}.rotate((0, 0, 0), (0, 1, 0), {N(ery)})");
                     if (Math.Abs(erz) > 1e-9) sb.AppendLine($"{boxVar} = {boxVar}.rotate((0, 0, 0), (0, 0, 1), {N(erz)})");
-                    sb.AppendLine($"asm.add({boxVar}, name='_electronics_{safeInst}',");
+                    sb.AppendLine($"asm.add({boxVar}, name={PyStr("_electronics_" + safeInst)},");
                     sb.AppendLine($"        loc=cq.Location(cq.Vector({N(ex)}, {N(ey)}, {N(ez)})))");
                 }
             }
