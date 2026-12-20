@@ -51,6 +51,10 @@ internal sealed record KliveAgentRunSettings(
     /// tool does the same job (calling it again runs it).</summary>
     public bool ToolSpeedGate { get; init; } = true;
 
+    /// <summary>Once a run has read outside content (web, inbound mail, the desktop's screen), hold host shell,
+    /// in-process code, service changes and saved instructions for Klives's approval (KliveAgentOutsideContent).</summary>
+    public bool HoldToolsAfterOutsideContent { get; init; } = true;
+
     internal const string ThinkingBySteps = "steps";
     internal const string ThinkingByErrors = "errors";
     internal static readonly string[] ThinkingEscalationModes = { ThinkingBySteps, ThinkingByErrors };
@@ -90,9 +94,10 @@ internal sealed record KliveAgentRunSettings(
         var adaptivePatience = agent.GetBoolOmniSetting("KliveAgent_AdaptiveToolPatience", true);
         var patienceFloor = agent.GetIntOmniSetting("KliveAgent_ToolPatienceFloorSeconds", 20);
         var speedGate = agent.GetBoolOmniSetting("KliveAgent_ToolSpeedGate", true);
+        var holdAfterOutside = agent.GetBoolOmniSetting(KliveAgentOutsideContent.HoldSettingName, true);
         await Task.WhenAll(stream, computer, screenshots, scriptTimeout, fast, reasoning, tokens, minutes, retries,
             frames, idle, target, vision, compileBudget, autoRepair, keepSession, toolDeadline, thinking,
-            adaptivePatience, patienceFloor, speedGate);
+            adaptivePatience, patienceFloor, speedGate, holdAfterOutside);
         return new(await stream, await computer, Math.Max(1, await screenshots), Math.Max(1, await scriptTimeout),
             await fast ?? "", await reasoning ?? "", Math.Max(0, await tokens), Math.Max(0, await minutes),
             Math.Clamp(await retries, 0, 20), Math.Max(1, await frames), Math.Clamp(await idle, 30, 1800),
@@ -105,6 +110,7 @@ internal sealed record KliveAgentRunSettings(
             AdaptiveToolPatience = await adaptivePatience,
             ToolPatienceFloorSeconds = Math.Clamp(await patienceFloor, 5, 600),
             ToolSpeedGate = await speedGate,
+            HoldToolsAfterOutsideContent = await holdAfterOutside,
             ThinkingEscalation = string.Equals((await thinking)?.Trim(), ThinkingByErrors, StringComparison.OrdinalIgnoreCase)
                 ? ThinkingByErrors : ThinkingBySteps,
         };

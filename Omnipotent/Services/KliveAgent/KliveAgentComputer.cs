@@ -283,8 +283,10 @@ public sealed class KliveAgentComputer
             if (problem != null) return (ComputerToolResult.Fail(problem), failed);
         }
 
-        var adapter = await desktops.GetAdapterForAgentAsync(OwnerSteward, AgentID,
-            resolveSecretsAsync: ResolveSecretsAsync,
+        ContainerToolAdapter? adapter = null;
+        var adapterForProbe = () => adapter;
+        adapter = await desktops.GetAdapterForAgentAsync(OwnerSteward, AgentID,
+            resolveSecretsAsync: SecretResolverFor(toolName, argsJson, adapterForProbe, ct, onProgress),
             actionSettleMs: settings.ComputerActionSettleMs,
             typingDelayMs: settings.ComputerTypingDelayMs,
             requireVisualReady: !framebufferIndependent,
@@ -349,6 +351,154 @@ public sealed class KliveAgentComputer
         return text;
     }
 
+    private static readonly System.Text.RegularExpressions.Regex VaultToken = new(@"\{([A-Za-z0-9_\-\.]+)\}", System.Text.RegularExpressions.RegexOptions.Compiled);
+    private static readonly System.Text.RegularExpressions.Regex AccountRef = new(@"\{account:([^{}]+)\}",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    /// <summary>
+    /// The resolver one desktop call gets. A secret that would be TYPED goes only where it belongs: an
+    /// account reference into a page of that account's own site, a vault value into a web page in the
+    /// browser. Anywhere else — another site, a terminal, a window that is not the browser, a page whose
+    /// address cannot be read — Klives is asked first, because a page or an injected instruction can ask
+    /// for {account:github.com/password} and would otherwise receive the real value. Calls that never
+    /// type (the CAPTCHA solver looking up its own key) resolve as before.
+    /// </summary>
+    [SupportedOSPlatform("windows")]
+    private Func<string, Task<string>> SecretResolverFor(string toolName, string? argsJson, Func<ContainerToolAdapter?> adapter,
+        CancellationToken ct, Action<HostControlProgress> onProgress)
+    {
+        var destination = TypingDestination(toolName, argsJson);
+        if (destination == null) return ResolveSecretsAsync;
+        Task<(string? Host, string Where)>? probe = null;
+        bool approvedForCall = false;
+        return async text =>
+        {
+            if (string.IsNullOrEmpty(text) || !text.Contains('{')) return text ?? string.Empty;
+            var vault = ResolveHost()?.Secrets;
+            bool usesVault = vault != null && VaultToken.Matches(text).Any(m => vault.Exists(m.Groups[1].Value));
+            var services = AccountRef.Matches(text)
+                .Select(m => AccountRegistry.AccountRegistryStore.NormalizeService(m.Groups[1].Value.Split('/')[0]))
+                .Where(k => k.Length > 0).Distinct(StringComparer.Ordinal).ToList();
+            if ((usesVault || services.Count > 0) && !approvedForCall)
+            {
+                var (pageHost, where) = await (probe ??= ProbeTypingDestinationAsync(adapter(), destination.Value, ct));
+                var foreign = services.Where(k => pageHost == null || !HostMatchesService(pageHost, k)).ToList();
+                if (foreign.Count > 0 || (usesVault && pageHost == null))
+                {
+                    string what = services.Count > 0 ? $"the saved {string.Join(", ", services)} credential" : "a saved secret";
+                    string why = foreign.Count > 0 && pageHost != null
+                        ? $" The account is for {string.Join(", ", foreign)}, and this page is {pageHost}."
+                        : "";
+                    var approvals = ResolveHost()?.Approvals;
+                    byte[]? frame;
+                    lock (frameLock) frame = lastFrameJpeg;
+                    bool approved = approvals != null && await approvals.RequestAsync(
+                        $"KliveAgent wants to type {what} into {where}.{why} Approve only if this is the right place for it.", frame, ct, onProgress);
+                    if (!approved)
+                        throw new InvalidOperationException(
+                            $"Not typed: {what} may only be typed into its own site's page, and this is {where}.{why} Klives did not approve it. " +
+                            "Navigate to the right site (or the right field), or report the mismatch.");
+                }
+                approvedForCall = true;
+            }
+            return await ResolveSecretsAsync(text);
+        };
+    }
+
+    /// <summary>Where a call types its text, or null when it types nothing into a page or window.</summary>
+    internal static (bool FrontWindow, int TabIndex)? TypingDestination(string toolName, string? argsJson)
+    {
+        var a = ParseArgs(argsJson);
+        int tab = a.TryGetProperty("tabIndex", out var t) && t.TryGetInt32(out var ti) ? Math.Clamp(ti, -1, 200) : -1;
+        string op = (Str(a, "op") ?? Str(a, "action") ?? "").Trim().ToLowerInvariant();
+        return toolName switch
+        {
+            "computer_type" => (true, -1),
+            "computer_browser_action" when op is "fill" or "type" or "select" => (false, tab),
+            "computer_cdp" when op == "type" => (false, tab),
+            _ => null,
+        };
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static async Task<(string? Host, string Where)> ProbeTypingDestinationAsync(ContainerToolAdapter? adapter,
+        (bool FrontWindow, int TabIndex) destination, CancellationToken ct)
+    {
+        if (adapter == null) return (null, "a window that could not be checked");
+        if (destination.FrontWindow)
+        {
+            var windows = await adapter.ExecuteAsync("computer_window_state", "{}", ct);
+            if (!FrontWindowIsBrowser(windows.Text))
+                return (null, "a window that is not the web browser (a terminal or another app)");
+        }
+        var tabs = await adapter.ExecuteAsync("computer_browser_inspect", JsonSerializer.Serialize(new { mode = "tabs", maxItems = 50 }), ct);
+        string? url = TabUrl(tabs.Text, destination.TabIndex);
+        if (url == null) return (null, "a page whose address could not be read");
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme is not ("https" or "http") || string.IsNullOrEmpty(uri.Host))
+            return (null, $"a page that is not a web site ({Trim(url, 80)})");
+        return (uri.Host.ToLowerInvariant(), uri.Host.ToLowerInvariant());
+    }
+
+    /// <summary>Whether the active window in a computer_window_state listing (its line starts with '*') is a browser.</summary>
+    internal static bool FrontWindowIsBrowser(string? windowState)
+    {
+        foreach (string raw in (windowState ?? "").Split('\n'))
+        {
+            string line = raw.TrimEnd('\r');
+            if (!line.StartsWith('*')) continue;
+            int at = line.IndexOf(" class=", StringComparison.Ordinal);
+            string cls = at < 0 ? "" : line[(at + 7)..].Split(' ')[0];
+            return System.Text.RegularExpressions.Regex.IsMatch(cls, "chrom|firefox|navigator|brave|msedge", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        }
+        return false;
+    }
+
+    /// <summary>The URL of the requested tab (or the active one) in a computer_browser_inspect mode=tabs result.</summary>
+    internal static string? TabUrl(string? tabsResult, int tabIndex)
+    {
+        string text = tabsResult ?? "";
+        int start = text.IndexOf('[');
+        int end = text.LastIndexOf(']');
+        if (start < 0 || end <= start) return null;
+        try
+        {
+            using var doc = JsonDocument.Parse(text[start..(end + 1)]);
+            if (doc.RootElement.ValueKind != JsonValueKind.Array) return null;
+            var tabs = doc.RootElement.EnumerateArray().Where(e => e.ValueKind == JsonValueKind.Object).ToList();
+            JsonElement? pick = null;
+            foreach (var tab in tabs)
+            {
+                bool match = tabIndex >= 0
+                    ? tab.TryGetProperty("index", out var i) && i.TryGetInt32(out var n) && n == tabIndex
+                    : tab.TryGetProperty("active", out var act) && act.ValueKind == JsonValueKind.True;
+                if (match) { pick = tab; break; }
+            }
+            if (pick == null && tabIndex < 0 && tabs.Count == 1) pick = tabs[0];
+            return pick is { } p && p.TryGetProperty("url", out var u) && u.ValueKind == JsonValueKind.String ? u.GetString() : null;
+        }
+        catch (JsonException) { return null; }
+    }
+
+    /// <summary>
+    /// Whether a page host belongs to an account's service key (as the registry normalises it): the same
+    /// host, a subdomain of it, or its parent ("accounts.google.com" on google.com). A bare name ("github")
+    /// matches only as the site's own name (github.com, gist.github.com), never as another site's subdomain.
+    /// </summary>
+    internal static bool HostMatchesService(string host, string serviceKey)
+    {
+        host = (host ?? "").Trim().TrimEnd('.').ToLowerInvariant();
+        if (host.StartsWith("www.", StringComparison.Ordinal)) host = host[4..];
+        string key = (serviceKey ?? "").Trim().TrimEnd('.').ToLowerInvariant();
+        if (host.Length == 0 || key.Length == 0) return false;
+        if (!key.Contains('.'))
+        {
+            var labels = host.Split('.');
+            return labels.Length >= 2 && labels[^2] == key;
+        }
+        return host == key || host.EndsWith("." + key, StringComparison.Ordinal)
+            || (host.Contains('.') && key.EndsWith("." + host, StringComparison.Ordinal));
+    }
+
     internal static ComputerToolResult Map(ContainerToolAdapter.ContainerToolResult result)
     {
         var frames = (result.Frames ?? new List<ComputerFrame>())
@@ -377,21 +527,87 @@ public sealed class KliveAgentComputer
         if (host?.Approvals == null)
             return ComputerToolResult.Fail($"No approval channel is available (HostControlManager is not running), so \"{summary}\" was NOT performed.");
 
-        byte[]? frame;
-        lock (frameLock) frame = lastFrameJpeg;
-        bool approved = await host.Approvals.RequestAsync(summary, frame, ct, onProgress);
+        if (!OperatingSystem.IsWindows())
+            return ComputerToolResult.Fail($"KliveAgent's desktop is unavailable, so \"{summary}\" was NOT performed.");
+
+        // Klives approves the desktop as it is now, not the last frame some earlier tool happened to take.
+        var now = await RunOnDesktopAsync("computer_screenshot", "{}", ct, onProgress);
+        byte[]? frame = now.Success ? now.ModelImageJpeg : null;
+        if (!click)
+        {
+            if (frame == null) lock (frameLock) frame = lastFrameJpeg;
+            bool approvedAction = await host.Approvals.RequestAsync(summary, frame, ct, onProgress);
+            return approvedAction
+                ? ComputerToolResult.Ok($"APPROVED: {summary}. Proceed with the action now.")
+                : ComputerToolResult.Fail($"DENIED: {summary}. Nothing was performed. Stop and report this to Klives.");
+        }
+
+        if (!HasInt(args, "x") || !HasInt(args, "y"))
+            return ComputerToolResult.Fail($"computer_confirm_and_click needs the x and y of the control, so \"{summary}\" was NOT performed.");
+        int x = Int(args, "x"), y = Int(args, "y");
+        if (frame == null)
+            return ComputerToolResult.Fail($"Could not capture the desktop to show Klives where the click lands, so \"{summary}\" was NOT performed. " + now.Text);
+
+        // The point the click will land on is marked on what he sees, so a harmless summary cannot carry a
+        // click on something else.
+        var marked = new ScreenCapturer().Annotate(frame, $"Click lands here ({x},{y})", x, y);
+        bool approved = await host.Approvals.RequestAsync($"{summary} (click at {x},{y}, marked on the screenshot)", marked, ct, onProgress);
         if (!approved)
             return ComputerToolResult.Fail($"DENIED: {summary}. Nothing was performed. Stop and report this to Klives.");
-        if (!click)
-            return ComputerToolResult.Ok($"APPROVED: {summary}. Proceed with the action now.");
 
-        int x = Int(args, "x"), y = Int(args, "y");
+        // What he approved must still be what is under the point: a page that moved on while he decided
+        // (a new dialog, a re-laid-out form) would turn the approved click into a different one.
+        var after = await RunOnDesktopAsync("computer_screenshot", "{}", ct, onProgress);
+        if (!after.Success || after.ModelImageJpeg is not { Length: > 0 } afterFrame || ClickAreaChanged(frame, afterFrame, x, y))
+            return ComputerToolResult.Fail(
+                $"NOT CLICKED: the desktop around ({x},{y}) changed while Klives was approving \"{summary}\", so the approved click could land on something else. " +
+                "Look at the screen again and ask again with computer_confirm_and_click.");
+
         string clickArgs = JsonSerializer.Serialize(new { x, y, button = Str(args, "button") ?? "left" });
-        var clicked = OperatingSystem.IsWindows()
-            ? await RunOnDesktopAsync("computer_click", clickArgs, ct, onProgress)
-            : ComputerToolResult.Fail("Desktop unavailable.");
+        var clicked = await RunOnDesktopAsync("computer_click", clickArgs, ct, onProgress);
         clicked.Text = $"APPROVED and clicked ({x},{y}) [{summary}]. " + clicked.Text;
         return clicked;
+    }
+
+    /// <summary>Mean luma change at or above which the area around an approved click counts as changed.</summary>
+    internal const double ClickAreaChangeThreshold = 6.0;
+
+    /// <summary>
+    /// Whether the area around (x,y) looks different in two frames of the same desktop: a 32×32 grayscale
+    /// thumbnail of a 240×140 box around the point, compared by mean luma difference. Different frame
+    /// sizes count as changed.
+    /// </summary>
+    [SupportedOSPlatform("windows")]
+    internal static bool ClickAreaChanged(byte[] beforeJpeg, byte[] afterJpeg, int x, int y)
+    {
+        try
+        {
+            using var before = (System.Drawing.Bitmap)System.Drawing.Image.FromStream(new MemoryStream(beforeJpeg));
+            using var after = (System.Drawing.Bitmap)System.Drawing.Image.FromStream(new MemoryStream(afterJpeg));
+            if (before.Width != after.Width || before.Height != after.Height) return true;
+            var box = System.Drawing.Rectangle.Intersect(new System.Drawing.Rectangle(x - 120, y - 70, 240, 140),
+                new System.Drawing.Rectangle(0, 0, before.Width, before.Height));
+            if (box.Width <= 0 || box.Height <= 0) return true;
+            using var beforeBox = before.Clone(box, before.PixelFormat);
+            using var afterBox = after.Clone(box, after.PixelFormat);
+            double delta = ScreenCapturer.ThumbDelta(
+                ScreenCapturer.GrayThumb(ScreenCapturer.EncodeJpeg(beforeBox, 90)),
+                ScreenCapturer.GrayThumb(ScreenCapturer.EncodeJpeg(afterBox, 90)));
+            return delta >= ClickAreaChangeThreshold;
+        }
+        catch
+        {
+            return true;
+        }
+    }
+
+    /// <summary>A perceptual signature of KliveAgent's desktop, for wait_for's screen watch (null when no
+    /// frame could be taken). Same measure as HostControlManager.CaptureScreenSignature on the host.</summary>
+    internal async Task<byte[]?> CaptureScreenSignatureAsync(CancellationToken ct)
+    {
+        if (!OperatingSystem.IsWindows()) return null;
+        var shot = await RunOnDesktopAsync("computer_screenshot", "{}", ct, _ => { });
+        return shot.Success && shot.ModelImageJpeg is { Length: > 0 } jpeg ? ScreenCapturer.GrayThumb(jpeg) : null;
     }
 
     // ── Human takeover ──
@@ -593,6 +809,9 @@ public sealed class KliveAgentComputer
 
     private static int Int(JsonElement a, string name, int fallback = 0) =>
         a.TryGetProperty(name, out var e) && e.TryGetInt32(out var v) ? v : fallback;
+
+    private static bool HasInt(JsonElement a, string name) =>
+        a.TryGetProperty(name, out var e) && e.TryGetInt32(out _);
 
     private static string Trim(string text, int max) => string.IsNullOrEmpty(text) || text.Length <= max ? text ?? "" : text[..max] + "…";
 }

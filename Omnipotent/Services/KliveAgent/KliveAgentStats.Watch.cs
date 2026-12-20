@@ -41,13 +41,13 @@ namespace Omnipotent.Services.KliveAgent
 
         private void WatchScript(AgentScriptResult result)
         {
-            // A script someone stopped says nothing about how well scripts are written.
-            if (!result.Success && result.FailureKind == "stopped") return;
+            // A script someone stopped, or one held for Klives's approval, says nothing about how well scripts are written.
+            if (!result.Success && result.FailureKind is "stopped" or "held") return;
 
             KliveAgentHealthAlert? alert = null;
             lock (_watchLock)
             {
-                _watchScripts.Enqueue(result.Success ? "" : KliveAgentBrain.ClassifyScriptError(result.ErrorMessage));
+                _watchScripts.Enqueue(result.Success ? "" : KliveAgentBrain.ClassifyScriptError(result.ErrorMessage, result.FailureKind));
                 while (_watchScripts.Count > WatchScriptWindow) _watchScripts.Dequeue();
                 if (_watchScripts.Count < WatchScriptWindow) return;
 
