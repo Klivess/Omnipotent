@@ -18,7 +18,8 @@ namespace Omnipotent.Services.Omniscience.Ingest.Discord
         private readonly string token;
         private WebsocketClient? socket;
         private CancellationTokenSource? cts;
-        private Task? heartbeatTask;
+        // One per connection: a new HELLO cancels the previous connection's heartbeat loop.
+        private CancellationTokenSource? heartbeatCts;
         private int heartbeatIntervalMs = 41250;
         private int? lastSequence;
         private string? sessionId;
@@ -36,12 +37,21 @@ namespace Omnipotent.Services.Omniscience.Ingest.Discord
                 ReconnectTimeout = TimeSpan.FromMinutes(2),
                 ErrorReconnectTimeout = TimeSpan.FromSeconds(5),
             };
-            socket.MessageReceived.Subscribe(OnSocketMessage);
+            // A handler that throws ends an Rx subscription for good, so neither may throw.
+            socket.MessageReceived.Subscribe(msg =>
+            {
+                try { OnSocketMessage(msg); }
+                catch (Exception ex) { try { OnError?.Invoke(ex); } catch { } }
+            });
             socket.DisconnectionHappened.Subscribe(d =>
             {
-                if (d.Exception != null) OnError?.Invoke(d.Exception);
-                lastSequence = null;
-                sessionId = null;
+                try
+                {
+                    lastSequence = null;
+                    sessionId = null;
+                    if (d.Exception != null) OnError?.Invoke(d.Exception);
+                }
+                catch { }
             });
             await socket.Start();
         }
@@ -49,6 +59,7 @@ namespace Omnipotent.Services.Omniscience.Ingest.Discord
         public async Task StopAsync()
         {
             try { cts?.Cancel(); } catch { }
+            try { heartbeatCts?.Cancel(); } catch { }
             if (socket != null)
             {
                 try { await socket.Stop(WebSocketCloseStatus.NormalClosure, "shutdown"); } catch { }
@@ -94,10 +105,18 @@ namespace Omnipotent.Services.Omniscience.Ingest.Discord
 
         private void StartHeartbeat()
         {
-            heartbeatTask?.Dispose();
-            heartbeatTask = Task.Run(async () =>
+            if (cts == null) return;
+            var connectionCts = CancellationTokenSource.CreateLinkedTokenSource(cts.Token);
+            var previous = Interlocked.Exchange(ref heartbeatCts, connectionCts);
+            if (previous != null)
             {
-                while (cts != null && !cts.IsCancellationRequested && socket != null && socket.IsRunning)
+                try { previous.Cancel(); } catch { }
+                previous.Dispose();
+            }
+            CancellationToken token = connectionCts.Token;
+            _ = Task.Run(async () =>
+            {
+                while (!token.IsCancellationRequested && socket != null && socket.IsRunning)
                 {
                     try
                     {
@@ -107,7 +126,7 @@ namespace Omnipotent.Services.Omniscience.Ingest.Discord
                         socket.Send(hb.ToString(Newtonsoft.Json.Formatting.None));
                     }
                     catch (Exception ex) { OnError?.Invoke(ex); }
-                    try { await Task.Delay(heartbeatIntervalMs, cts.Token); } catch { return; }
+                    try { await Task.Delay(heartbeatIntervalMs, token); } catch { return; }
                 }
             });
         }

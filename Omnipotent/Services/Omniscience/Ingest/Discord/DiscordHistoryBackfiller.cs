@@ -11,80 +11,92 @@ using Microsoft.Data.Sqlite;
 namespace Omnipotent.Services.Omniscience.Ingest.Discord
 {
     /// <summary>
-    /// Walks every visible DM and guild text channel for a given source, paginating
-    /// backwards via /channels/{id}/messages?before=. Persists ingest_cursors so a
-    /// restart can pick up where it left off.
+    /// Walks every visible DM and guild text channel for a given source. Each run first
+    /// pages forward from the newest message read in order (latest_message_id), which
+    /// recovers anything sent while the gateway was down, then paginates backwards via
+    /// /channels/{id}/messages?before= through older history. Persists ingest_cursors so
+    /// a restart can pick up where it left off.
     /// </summary>
     public class DiscordHistoryBackfiller
     {
+        // A run of channel failures in a row means Discord or the network is down, not one bad channel.
+        private const int MaxConsecutiveChannelFailures = 10;
+
         private readonly Omniscience service;
         private readonly OmniscienceDb db;
         private readonly DiscordRestClient rest;
         private readonly IngestPipeline pipeline;
         private readonly string sourceId;
+        private readonly DateTime sessionStartedAt;
+        private int catchUpRequested;
+        private bool runComplete;
 
-        public DiscordHistoryBackfiller(Omniscience service, OmniscienceDb db, DiscordRestClient rest, IngestPipeline pipeline, string sourceId)
+        private sealed class ChannelRef
+        {
+            public JObject Channel = new();
+            public string? GuildId;
+            public string? GuildName;
+        }
+
+        /// <param name="sessionStartedAt">When this source's gateway connected. A channel with no forward
+        /// cursor yet catches up from the newest message stored before then, so live messages received
+        /// since cannot hide a gap behind them.</param>
+        public DiscordHistoryBackfiller(Omniscience service, OmniscienceDb db, DiscordRestClient rest, IngestPipeline pipeline, string sourceId,
+            DateTime? sessionStartedAt = null)
         {
             this.service = service;
             this.db = db;
             this.rest = rest;
             this.pipeline = pipeline;
             this.sourceId = sourceId;
+            this.sessionStartedAt = sessionStartedAt ?? DateTime.UtcNow;
         }
+
+        /// <summary>
+        /// Asks this run to page every channel forward again at its next step, e.g. after the gateway
+        /// reconnected. Requests made while one is pending are folded into it.
+        /// </summary>
+        public void RequestCatchUp() => Interlocked.Exchange(ref catchUpRequested, 1);
 
         public async Task RunAsync(CancellationToken ct)
         {
-            // ── DMs ──
-            try
+            runComplete = true;
+            Interlocked.Exchange(ref catchUpRequested, 0);
+
+            var channels = await EnumerateChannelsAsync(ct);
+            await CatchUpAsync(channels, ct);
+
+            // Per user policy: DMs first, then guilds ordered ascending by approximate_member_count
+            // so smaller communities ingest before huge ones (EnumerateChannelsAsync keeps that order).
+            int failures = 0;
+            foreach (var c in channels)
             {
-                var dms = await rest.GetDmChannelsAsync(ct) as JArray;
-                if (dms != null)
+                ct.ThrowIfCancellationRequested();
+                await CatchUpIfRequestedAsync(ct);
+                try
                 {
-                    foreach (var ch in dms.OfType<JObject>())
+                    await BackfillChannelAsync(c, ct);
+                    failures = 0;
+                }
+                catch (Exception ex) when (!ct.IsCancellationRequested)
+                {
+                    runComplete = false;
+                    _ = service.ServiceLogError(ex, $"Backfill failed for {Describe(c)}");
+                    if (++failures >= MaxConsecutiveChannelFailures)
                     {
-                        ct.ThrowIfCancellationRequested();
-                        await BackfillChannelAsync(ch, null, null, ct);
+                        await service.ServiceLog($"Discord backfill stopped after {failures} channel failures in a row; the rest waits for the next run.");
+                        break;
                     }
                 }
             }
-            catch (Exception ex) { _ = service.ServiceLogError(ex, "Backfill DM enumeration failed"); }
+            await CatchUpIfRequestedAsync(ct);
 
-            // ── Guilds ──
-            // Per user policy: DMs first (above), then guilds ordered ascending by
-            // approximate_member_count so smaller communities ingest before huge ones.
-            try
+            // Mark source synced only when every channel was listed and walked.
+            if (!runComplete)
             {
-                var guilds = await rest.GetGuildsAsync(ct) as JArray;
-                if (guilds != null)
-                {
-                    var ordered = guilds.OfType<JObject>()
-                        .OrderBy(g => g.Value<int?>("approximate_member_count") ?? int.MaxValue)
-                        .ToList();
-                    foreach (var g in ordered)
-                    {
-                        ct.ThrowIfCancellationRequested();
-                        string gid = g.Value<string>("id") ?? "";
-                        string gname = g.Value<string>("name") ?? "";
-                        try
-                        {
-                            var channels = await rest.GetGuildChannelsAsync(gid, ct) as JArray;
-                            if (channels == null) continue;
-                            foreach (var ch in channels.OfType<JObject>())
-                            {
-                                int type = ch.Value<int?>("type") ?? -1;
-                                // 0 = GUILD_TEXT, 5 = ANNOUNCEMENT, 11 = PUBLIC_THREAD, 12 = PRIVATE_THREAD, 15 = FORUM
-                                if (type != 0 && type != 5) continue;
-                                ct.ThrowIfCancellationRequested();
-                                await BackfillChannelAsync(ch, gid, gname, ct);
-                            }
-                        }
-                        catch (Exception ex) { _ = service.ServiceLogError(ex, $"Backfill failed for guild {gname}"); }
-                    }
-                }
+                await service.ServiceLog("Discord backfill finished with failures; last full sync not updated.");
+                return;
             }
-            catch (Exception ex) { _ = service.ServiceLogError(ex, "Backfill guild enumeration failed"); }
-
-            // Mark source synced.
             await db.WriteLock.WaitAsync(ct);
             try
             {
@@ -98,11 +110,96 @@ namespace Omnipotent.Services.Omniscience.Ingest.Discord
             finally { db.WriteLock.Release(); }
         }
 
-        private async Task BackfillChannelAsync(JObject ch, string? guildId, string? guildName, CancellationToken ct)
+        private async Task<List<ChannelRef>> EnumerateChannelsAsync(CancellationToken ct)
+        {
+            var list = new List<ChannelRef>();
+
+            // ── DMs ──
+            try
+            {
+                if (await rest.GetDmChannelsAsync(ct) is JArray dms)
+                    foreach (var ch in dms.OfType<JObject>())
+                        list.Add(new ChannelRef { Channel = ch });
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                runComplete = false;
+                _ = service.ServiceLogError(ex, "Backfill DM enumeration failed");
+            }
+
+            // ── Guilds ──
+            try
+            {
+                if (await rest.GetGuildsAsync(ct) is JArray guilds)
+                {
+                    var ordered = guilds.OfType<JObject>()
+                        .OrderBy(g => g.Value<int?>("approximate_member_count") ?? int.MaxValue)
+                        .ToList();
+                    foreach (var g in ordered)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        string gid = g.Value<string>("id") ?? "";
+                        string gname = g.Value<string>("name") ?? "";
+                        try
+                        {
+                            if (await rest.GetGuildChannelsAsync(gid, ct) is not JArray channels) continue;
+                            foreach (var ch in channels.OfType<JObject>())
+                            {
+                                int type = ch.Value<int?>("type") ?? -1;
+                                // 0 = GUILD_TEXT, 5 = ANNOUNCEMENT, 11 = PUBLIC_THREAD, 12 = PRIVATE_THREAD, 15 = FORUM
+                                if (type != 0 && type != 5) continue;
+                                list.Add(new ChannelRef { Channel = ch, GuildId = gid, GuildName = gname });
+                            }
+                        }
+                        catch (Exception ex) when (!ct.IsCancellationRequested)
+                        {
+                            runComplete = false;
+                            _ = service.ServiceLogError(ex, $"Backfill failed for guild {gname}");
+                        }
+                        // Pace ourselves to look human and avoid 429 storms.
+                        await Task.Delay(550, ct);
+                    }
+                }
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                runComplete = false;
+                _ = service.ServiceLogError(ex, "Backfill guild enumeration failed");
+            }
+            return list;
+        }
+
+        private async Task CatchUpIfRequestedAsync(CancellationToken ct)
+        {
+            if (Interlocked.Exchange(ref catchUpRequested, 0) == 0) return;
+            // Listed again: the channels' last_message_id must be current to tell which have new messages.
+            var fresh = await EnumerateChannelsAsync(ct);
+            await CatchUpAsync(fresh, ct);
+        }
+
+        private async Task CatchUpAsync(List<ChannelRef> channels, CancellationToken ct)
+        {
+            int failures = 0;
+            foreach (var c in channels)
+            {
+                ct.ThrowIfCancellationRequested();
+                try
+                {
+                    await CatchUpChannelAsync(c, ct);
+                    failures = 0;
+                }
+                catch (Exception ex) when (!ct.IsCancellationRequested)
+                {
+                    runComplete = false;
+                    _ = service.ServiceLogError(ex, $"Discord catch-up failed for {Describe(c)}");
+                    if (++failures >= MaxConsecutiveChannelFailures) return;
+                }
+            }
+        }
+
+        private static (string ChannelId, string ConvKind, string? Title) ChannelInfo(JObject ch)
         {
             string channelId = ch.Value<string>("id") ?? "";
-            if (string.IsNullOrEmpty(channelId)) return;
-
             int chType = ch.Value<int?>("type") ?? 0;
             string convKind = chType switch
             {
@@ -116,11 +213,118 @@ namespace Omnipotent.Services.Omniscience.Ingest.Discord
                 var rec = ch["recipients"] as JArray;
                 title = rec?.OfType<JObject>().Select(r => r.Value<string>("global_name") ?? r.Value<string>("username")).FirstOrDefault();
             }
+            return (channelId, convKind, title);
+        }
+
+        private static string Describe(ChannelRef c)
+        {
+            var (channelId, convKind, title) = ChannelInfo(c.Channel);
+            return c.GuildName != null ? $"{c.GuildName}#{title ?? channelId}" : $"{convKind}/{title ?? channelId}";
+        }
+
+        /// <summary>Discord ids are snowflakes: numeric order is time order.</summary>
+        internal static int CompareSnowflakes(string a, string b)
+        {
+            if (ulong.TryParse(a, out var x) && ulong.TryParse(b, out var y)) return x.CompareTo(y);
+            return a.Length != b.Length ? a.Length.CompareTo(b.Length) : string.CompareOrdinal(a, b);
+        }
+
+        private async Task IngestPageAsync(JArray page, ChannelRef c, string convKind, string? title, CancellationToken ct)
+        {
+            // Oldest first, so a failure part-way through a page never leaves a newer message stored ahead of a gap.
+            var ordered = page.OfType<JObject>()
+                .Where(m => !string.IsNullOrEmpty(m.Value<string>("id")))
+                .OrderBy(m => m.Value<string>("id")!, Comparer<string>.Create(CompareSnowflakes));
+            foreach (var m in ordered)
+            {
+                var hm = DiscordNormaliser.MessageFromJson(m, c.GuildId, c.GuildName, convKind, title);
+
+                // Group DM recipients are part of the channel object: stamp them as participants
+                // so social graph captures them even from messages that never mention them.
+                if (convKind != "guild_channel" && c.Channel["recipients"] is JArray recArr)
+                {
+                    foreach (var r in recArr.OfType<JObject>())
+                        hm.Participants.Add(DiscordNormaliser.IdentityFromJson(r));
+                }
+
+                await pipeline.IngestAsync(hm, ct);
+            }
+        }
+
+        private static string? NewestId(JArray page) =>
+            page.OfType<JObject>().Select(m => m.Value<string>("id")).Where(id => !string.IsNullOrEmpty(id))
+                .Aggregate((string?)null, (best, id) => best == null || CompareSnowflakes(id!, best) > 0 ? id : best);
+
+        private static string? OldestId(JArray page) =>
+            page.OfType<JObject>().Select(m => m.Value<string>("id")).Where(id => !string.IsNullOrEmpty(id))
+                .Aggregate((string?)null, (best, id) => best == null || CompareSnowflakes(id!, best) < 0 ? id : best);
+
+        // ── Forward: everything after the newest message read in order ──
+        private async Task CatchUpChannelAsync(ChannelRef c, CancellationToken ct)
+        {
+            var (channelId, convKind, title) = ChannelInfo(c.Channel);
+            if (string.IsNullOrEmpty(channelId)) return;
+            string conversationId = DiscordNormaliser.Platform + ":" + channelId;
+
+            var (_, latest, fully) = ReadCursor(conversationId);
+            // Cursors written before forward paging existed have no latest: start from the newest message
+            // stored before this session began. A channel never read at all is left to the backward walk,
+            // which starts at the newest message and records it.
+            string? after = latest ?? NewestStoredBefore(conversationId, sessionStartedAt);
+            if (after == null) return;
+
+            string? head = c.Channel.Value<string>("last_message_id");
+            if (!string.IsNullOrEmpty(head) && CompareSnowflakes(head, after) <= 0)
+            {
+                if (latest == null) WriteCursor(conversationId, null, after, fully);
+                return;
+            }
+
+            int pages = 0, count = 0;
+            while (true)
+            {
+                ct.ThrowIfCancellationRequested();
+                JArray? page;
+                try
+                {
+                    page = await rest.GetMessagesAfterAsync(channelId, after, 100, ct) as JArray;
+                }
+                catch (System.Net.Http.HttpRequestException ex) when ((int?)(ex.StatusCode) is 403 or 404 or 401)
+                {
+                    return; // no access any more; the backward walk records it
+                }
+                if (page == null || page.Count == 0) break;
+
+                await IngestPageAsync(page, c, convKind, title, ct);
+                string? newest = NewestId(page);
+                if (newest == null || CompareSnowflakes(newest, after) <= 0) break;
+                after = newest;
+                WriteCursor(conversationId, null, after, fully);
+                pages++;
+                count += page.Count;
+
+                // Pace ourselves to look human and avoid 429 storms.
+                await Task.Delay(550, ct);
+                if (page.Count < 100) break;
+            }
+            if (latest == null && pages == 0) WriteCursor(conversationId, null, after, fully);
+            if (count > 0)
+                await service.ServiceLog($"Caught up {count} missed msgs from {convKind}/{title ?? channelId}");
+        }
+
+        // ── Backward: older history, resumed from earliest_message_id ──
+        private async Task BackfillChannelAsync(ChannelRef c, CancellationToken ct)
+        {
+            JObject ch = c.Channel;
+            string? guildId = c.GuildId, guildName = c.GuildName;
+            var (channelId, convKind, title) = ChannelInfo(ch);
+            if (string.IsNullOrEmpty(channelId)) return;
 
             string conversationId = DiscordNormaliser.Platform + ":" + channelId;
 
             // Stamp title / guild_name on the conversation row immediately, even if it was already
             // ingested before this code path knew about names. We only fill nulls, never overwrite.
+            // The kind is corrected from the channel type: a group DM first seen live was stored as 'dm'.
             await db.WriteLock.WaitAsync(ct);
             try
             {
@@ -130,7 +334,8 @@ namespace Omnipotent.Services.Omniscience.Ingest.Discord
                     SET title = COALESCE(title, $t),
                         guild_name = COALESCE(guild_name, $gn),
                         guild_id = COALESCE(guild_id, $g),
-                        kind = CASE WHEN kind IS NULL OR kind='' OR (kind='guild_channel' AND $k IN ('dm','group_dm')) THEN $k ELSE kind END
+                        kind = CASE WHEN kind IS NULL OR kind='' OR (kind='guild_channel' AND $k IN ('dm','group_dm'))
+                                         OR (kind='dm' AND $k='group_dm') THEN $k ELSE kind END
                     WHERE conversation_id=$id";
                 cmd.Parameters.AddWithValue("$id", conversationId);
                 cmd.Parameters.AddWithValue("$t", (object?)title ?? DBNull.Value);
@@ -142,13 +347,14 @@ namespace Omnipotent.Services.Omniscience.Ingest.Discord
             catch { /* best-effort metadata stamp */ }
             finally { db.WriteLock.Release(); }
 
-            (string? earliest, bool fully) = ReadCursor(conversationId);
+            (string? earliest, string? latest, bool fully) = ReadCursor(conversationId);
 
             string? cursor = earliest;
             int batches = 0;
             while (!fully)
             {
                 ct.ThrowIfCancellationRequested();
+                await CatchUpIfRequestedAsync(ct);
                 JArray? page;
                 try
                 {
@@ -167,28 +373,15 @@ namespace Omnipotent.Services.Omniscience.Ingest.Discord
                     return;
                 }
 
-                foreach (var m in page.OfType<JObject>())
-                {
-                    var hm = DiscordNormaliser.MessageFromJson(m, guildId, guildName, convKind, title);
+                await IngestPageAsync(page, c, convKind, title, ct);
 
-                    // Group DM recipients are part of the channel object: stamp them as participants
-                    // so social graph captures them even from messages that never mention them.
-                    if (convKind != "guild_channel")
-                    {
-                        var recArr = ch["recipients"] as JArray;
-                        if (recArr != null)
-                        {
-                            foreach (var r in recArr.OfType<JObject>())
-                                hm.Participants.Add(DiscordNormaliser.IdentityFromJson(r));
-                        }
-                    }
-
-                    await pipeline.IngestAsync(hm, ct);
-                }
+                // The first page of a fresh walk starts at the newest message: forward catch-up resumes there.
+                string? newest = latest == null && cursor == null ? NewestId(page) : null;
+                if (newest != null) latest = newest;
 
                 // Oldest message in page becomes the next "before" cursor.
-                cursor = page.OfType<JObject>().Last().Value<string>("id");
-                WriteCursor(conversationId, cursor, null, fully: false);
+                cursor = OldestId(page) ?? cursor;
+                WriteCursor(conversationId, cursor, newest, fully: false);
 
                 batches++;
                 if (batches % 5 == 0)
@@ -199,18 +392,30 @@ namespace Omnipotent.Services.Omniscience.Ingest.Discord
             }
         }
 
-        private (string? earliest, bool fully) ReadCursor(string conversationId)
+        private string? NewestStoredBefore(string conversationId, DateTime before)
         {
             using var conn = db.Open();
             using var cmd = conn.CreateCommand();
-            cmd.CommandText = "SELECT earliest_message_id, fully_backfilled FROM ingest_cursors WHERE source_id=$s AND conversation_id=$c";
+            cmd.CommandText = @"SELECT platform_message_id FROM messages
+                WHERE conversation_id=$c AND sent_at < $t ORDER BY sent_at DESC LIMIT 1";
+            cmd.Parameters.AddWithValue("$c", conversationId);
+            cmd.Parameters.AddWithValue("$t", new DateTimeOffset(DateTime.SpecifyKind(before, DateTimeKind.Utc)).ToUnixTimeMilliseconds());
+            return cmd.ExecuteScalar() as string;
+        }
+
+        private (string? earliest, string? latest, bool fully) ReadCursor(string conversationId)
+        {
+            using var conn = db.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT earliest_message_id, latest_message_id, fully_backfilled FROM ingest_cursors WHERE source_id=$s AND conversation_id=$c";
             cmd.Parameters.AddWithValue("$s", sourceId);
             cmd.Parameters.AddWithValue("$c", conversationId);
             using var r = cmd.ExecuteReader();
-            if (!r.Read()) return (null, false);
+            if (!r.Read()) return (null, null, false);
             string? earliest = r.IsDBNull(0) ? null : r.GetString(0);
-            bool fully = r.GetInt64(1) != 0;
-            return (earliest, fully);
+            string? latest = r.IsDBNull(1) ? null : r.GetString(1);
+            bool fully = r.GetInt64(2) != 0;
+            return (earliest, latest, fully);
         }
 
         private void WriteCursor(string conversationId, string? earliest, string? latest, bool fully)

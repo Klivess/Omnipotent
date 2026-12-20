@@ -140,8 +140,12 @@ namespace Omnipotent.Services.Omniscience
         // per person, nearly twice the pages of reading the table (4,383 vs 2,361). "tier IS NOT NULL" would
         // not do: SQLite drops that term from a query on a NOT NULL column, so no query could match it.
         // merged_into_person_id is a column so the count never has to visit the table.
+        // idx_deletes_msg serves the event recorder's "delete already recorded" check, idx_merge_pair the
+        // graph pass's "pair already suggested" check.
         private const string ReadIndexes = @"
 CREATE INDEX IF NOT EXISTS idx_persons_live_tier ON persons(tier, merged_into_person_id) WHERE merged_into_person_id IS NULL AND tier >= '';
+CREATE INDEX IF NOT EXISTS idx_deletes_msg ON message_deletes(message_id);
+CREATE INDEX IF NOT EXISTS idx_merge_pair ON entity_merge_suggestions(entity_id_a, entity_id_b);
 ";
 
         // ── Migration: v12 (O(1) directory activity summaries) ──
