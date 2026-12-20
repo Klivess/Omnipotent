@@ -52,26 +52,36 @@ namespace Omnipotent.Services.MemeScraper
                 .ToList();
         }
 
-        private async Task ThumbnailBackfillLoopAsync()
+        private async Task ThumbnailBackfillLoopAsync(CancellationToken stop)
         {
             if (!OmniPaths.CheckIfOnServer())
             {
                 backfill.State = "off";
                 return; // a development machine's library is not worth the CPU
             }
-            await Task.Delay(BackfillStartDelay); // let the start-up storm settle first
-            while (true)
+            try
+            {
+                await BackfillLoopCoreAsync(stop);
+            }
+            catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+            backfill.State = "off";
+        }
+
+        private async Task BackfillLoopCoreAsync(CancellationToken stop)
+        {
+            await Task.Delay(BackfillStartDelay, stop); // let the start-up storm settle first
+            while (!stop.IsCancellationRequested)
             {
                 try
                 {
                     if (!await GetBoolOmniSetting(ThumbnailBackfillSetting, true))
                     {
                         backfill.State = "off";
-                        await Task.Delay(TimeSpan.FromMinutes(30));
+                        await Task.Delay(TimeSpan.FromMinutes(30), stop);
                         continue;
                     }
                     var media = mediaManager;
-                    if (media == null) { await Task.Delay(TimeSpan.FromMinutes(1)); continue; }
+                    if (media == null) { await Task.Delay(TimeSpan.FromMinutes(1), stop); continue; }
 
                     string folder = OmniPaths.GetPath(OmniPaths.GlobalPaths.MemeScraperThumbnailsDirectory);
                     Directory.CreateDirectory(folder);
@@ -83,12 +93,13 @@ namespace Omnipotent.Services.MemeScraper
                     if (backlog.Count == 0)
                     {
                         backfill.State = "done";
-                        await Task.Delay(TimeSpan.FromHours(1));
+                        await Task.Delay(TimeSpan.FromHours(1), stop);
                         continue;
                     }
 
                     foreach (var reel in backlog.Take(BackfillBatch))
                     {
+                        if (stop.IsCancellationRequested) break;
                         if (currentScrape != null) { backfill.State = "paused"; break; }
                         backfill.State = "running";
                         string? video = VideoPath(reel);
@@ -106,15 +117,15 @@ namespace Omnipotent.Services.MemeScraper
                         backfill.Remaining--;
                         if (made) { backfill.Made++; backfill.LastMadeUtc = DateTime.UtcNow; }
                         else backfill.Failed++;
-                        await Task.Delay(BackfillGap);
+                        await Task.Delay(BackfillGap, stop);
                     }
-                    await Task.Delay(backfill.State == "paused" ? TimeSpan.FromMinutes(2) : TimeSpan.FromSeconds(30));
+                    await Task.Delay(backfill.State == "paused" ? TimeSpan.FromMinutes(2) : TimeSpan.FromSeconds(30), stop);
                 }
-                catch (Exception ex)
+                catch (Exception ex) when (!stop.IsCancellationRequested)
                 {
                     backfill.State = "waiting";
                     _ = ServiceLogError(ex, "MemeScraper's thumbnail backfill hit an error; it tries again in 10 minutes.", false);
-                    await Task.Delay(TimeSpan.FromMinutes(10));
+                    await Task.Delay(TimeSpan.FromMinutes(10), stop);
                 }
             }
         }

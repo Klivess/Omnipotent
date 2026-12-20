@@ -1,6 +1,5 @@
 using Newtonsoft.Json;
 using Omnipotent.Data_Handling;
-using System.Security.Cryptography;
 using Stamp = Omnipotent.Services.MemeScraper.MemeScraperReelIndex.Stamp;
 
 namespace Omnipotent.Services.MemeScraper
@@ -312,66 +311,6 @@ namespace Omnipotent.Services.MemeScraper
             {
                 _ = parent?.ServiceLogError(ex, "Error saving Instagram reel");
                 throw;
-            }
-        }
-
-        public async Task RemoveDuplicateReelsByVideoContentAsync()
-        {
-            var path = index.ReelsDirectory;
-            var hashToReel = new Dictionary<string, InstagramScrapeUtilities.InstagramReel>();
-            var duplicateReels = new List<InstagramScrapeUtilities.InstagramReel>();
-
-            foreach (var reel in allScrapedReels)
-            {
-                string? videoFilePath = reel.InstagramReelVideoFilePath ?? reel.GetInstagramReelVideoFilePath();
-                if (string.IsNullOrWhiteSpace(videoFilePath) || !File.Exists(videoFilePath))
-                    continue;
-
-                string hash;
-                try
-                {
-                    using (var stream = File.OpenRead(videoFilePath))
-                    using (var sha = SHA256.Create())
-                    {
-                        var hashBytes = await sha.ComputeHashAsync(stream);
-                        hash = BitConverter.ToString(hashBytes).Replace("-", "").ToLowerInvariant();
-                    }
-                }
-                catch (Exception ex)
-                {
-                    _ = parent?.ServiceLogError(ex, $"Error hashing video file: {videoFilePath}");
-                    continue;
-                }
-
-                if (!hashToReel.ContainsKey(hash))
-                {
-                    hashToReel[hash] = reel;
-                }
-                else
-                {
-                    duplicateReels.Add(reel);
-                }
-            }
-
-            // Remove duplicates from memory
-            var duplicates = new HashSet<InstagramScrapeUtilities.InstagramReel>(duplicateReels);
-            RemoveReels(duplicates.Contains);
-
-            // Delete duplicate JSON files
-            foreach (var reel in duplicateReels)
-            {
-                try
-                {
-                    string filePath = Path.Combine(path, $"Reel{reel.PostID}.json");
-                    if (File.Exists(filePath))
-                    {
-                        File.Delete(filePath);
-                    }
-                }
-                catch (Exception ex)
-                {
-                    _ = parent?.ServiceLogError(ex, $"Error deleting duplicate reel file for PostID: {reel.PostID}");
-                }
             }
         }
     }

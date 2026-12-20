@@ -89,13 +89,23 @@ namespace Omnipotent.Services.MemeScraper
             try
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-                await File.AppendAllTextAsync(path, line + "\n");
+                // A crash mid-append leaves a torn line with no newline; start on a fresh line so this report isn't glued to it.
+                await File.AppendAllTextAsync(path, (EndsMidLine(path) ? "\n" : "") + line + "\n");
                 if (++linesOnDisk > maxEntries * 2) await CompactLockedAsync();
             }
             finally
             {
                 fileLock.Release();
             }
+        }
+
+        private static bool EndsMidLine(string file)
+        {
+            if (!File.Exists(file)) return false;
+            using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            if (stream.Length == 0) return false;
+            stream.Seek(-1, SeekOrigin.End);
+            return stream.ReadByte() != '\n';
         }
 
         private async Task CompactLockedAsync()

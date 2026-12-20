@@ -42,7 +42,7 @@ namespace Omnipotent.Services.MemeScraper.Scraping
                     if (string.IsNullOrEmpty(href) || !href.Contains("/reel", StringComparison.OrdinalIgnoreCase)) continue;
                     var m = ReelHref.Match(href);
                     if (!m.Success || byCode.ContainsKey(m.Groups[1].Value)) continue;
-                    byCode[m.Groups[1].Value] = new DiscoveredReel { ShortCode = m.Groups[1].Value, OwnerUsername = username, Provider = "instagram" };
+                    byCode[m.Groups[1].Value] = new DiscoveredReel { ShortCode = m.Groups[1].Value, PostID = ScrapeJson.MediaIdFromShortCode(m.Groups[1].Value), OwnerUsername = username, Provider = "instagram" };
                 }
             }
             return byCode.Values.ToList();
@@ -72,6 +72,8 @@ namespace Omnipotent.Services.MemeScraper.Scraping
             {
                 best = new DiscoveredReel { ShortCode = shortCode, Provider = "instagram" };
             }
+            // Only og:video (no media JSON) gives no pk; without a post id the reel could never be saved.
+            if (best != null && string.IsNullOrEmpty(best.PostID)) best.PostID = ScrapeJson.MediaIdFromShortCode(shortCode);
             if (best != null) ScrapeJson.AddUrl(best.VideoUrls, ogVideoUrl);
             return best != null && best.VideoUrls.Count > 0 ? best : null;
         }
@@ -153,6 +155,7 @@ namespace Omnipotent.Services.MemeScraper.Scraping
             if (!ScrapeJson.IsShortCode(reel.ShortCode)) return null;
             reel.PostID = ScrapeJson.NormalizeMediaId(ScrapeJson.Str(obj, "pk"));
             if (string.IsNullOrEmpty(reel.PostID)) reel.PostID = ScrapeJson.NormalizeMediaId(ScrapeJson.Str(obj, "id"));
+            if (string.IsNullOrEmpty(reel.PostID)) reel.PostID = ScrapeJson.MediaIdFromShortCode(reel.ShortCode);
             reel.OwnerUsername = ScrapeJson.Str(obj, "user.username", "owner.username");
             if (string.IsNullOrEmpty(reel.OwnerUsername)) reel.OwnerUsername = fallbackUsername;
             reel.OwnerID = ScrapeJson.Str(obj, "user.pk", "owner.pk", "owner.id");

@@ -40,7 +40,7 @@ namespace Omnipotent.Services.MemeScraper.Scraping
             {
                 if (!VideoUrls.Contains(url)) VideoUrls.Add(url);
             }
-            if (!Provider.Split('+').Contains(other.Provider)) Provider = string.IsNullOrEmpty(Provider) ? other.Provider : Provider + "+" + other.Provider;
+            if (!string.IsNullOrEmpty(other.Provider) && !Provider.Split('+').Contains(other.Provider)) Provider = string.IsNullOrEmpty(Provider) ? other.Provider : Provider + "+" + other.Provider;
         }
     }
 

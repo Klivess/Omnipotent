@@ -410,8 +410,10 @@ namespace Omnipotent.Services.MemeScraper
                 return;
             }
             bool deleteReels = body.Value<bool?>("deleteReels") ?? false;
-            int reels = mediaManager.allScrapedReels.Count(r => string.Equals(r.OwnerUsername, source.Username, StringComparison.OrdinalIgnoreCase));
-            await SourceManager.DeleteInstagramSource(source, deleteReels);
+            int reels = deleteReels
+                ? await SourceManager.DeleteInstagramSource(source, true)
+                : mediaManager.allScrapedReels.Count(r => MemeScraperSources.IsReelOf(source, r));
+            if (!deleteReels) await SourceManager.DeleteInstagramSource(source, false);
             await ServiceLog($"{request.user?.Name ?? "someone"} removed source @{source.Username}{(deleteReels ? $" and its {reels} reel(s)" : $", keeping its {reels} reel(s)")}.");
             await Json(request, new { removed = source.Username, reelsDeleted = deleteReels ? reels : 0 });
         }
