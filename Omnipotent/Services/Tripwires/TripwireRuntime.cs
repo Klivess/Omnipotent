@@ -142,7 +142,7 @@ namespace Omnipotent.Services.Tripwires
     public sealed class TripwireHealth
     {
         private long answers, recorded, recordFailures, dropped, closedVisits, previews, notFound;
-        private long geoOk, geoFailed, discordSent, discordFailed, discordSkipped;
+        private long geoOk, geoFailed, discordSent, discordFailed, discordSkipped, rateLimited;
         private readonly object gate = new();
         private readonly double[] answerMs = new double[256];
         private int answerCursor, answerFilled;
@@ -171,6 +171,8 @@ namespace Omnipotent.Services.Tripwires
         public void Preview() => Interlocked.Increment(ref previews);
         public void GeoOk() => Interlocked.Increment(ref geoOk);
         public void DiscordSkipped() => Interlocked.Increment(ref discordSkipped);
+        /// <summary>A visit sent on without being recorded, or a trip left without lookup and alert, because a flood budget was spent.</summary>
+        public void RateLimited() => Interlocked.Increment(ref rateLimited);
 
         public void RecordFailed(string message)
         {
@@ -216,6 +218,7 @@ namespace Omnipotent.Services.Tripwires
                     LastRecordError = lastRecordError,
                     LastRecordErrorUtc = lastRecordErrorUtc,
                     Dropped = Interlocked.Read(ref dropped),
+                    RateLimited = Interlocked.Read(ref rateLimited),
                     Queued = queued,
                     ClosedVisits = Interlocked.Read(ref closedVisits),
                     Previews = Interlocked.Read(ref previews),
@@ -256,6 +259,7 @@ namespace Omnipotent.Services.Tripwires
         public string? LastRecordError { get; set; }
         public DateTimeOffset? LastRecordErrorUtc { get; set; }
         public long Dropped { get; set; }
+        public long RateLimited { get; set; }
         public int Queued { get; set; }
         public long ClosedVisits { get; set; }
         public long Previews { get; set; }

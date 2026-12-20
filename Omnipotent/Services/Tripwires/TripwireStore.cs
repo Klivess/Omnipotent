@@ -131,6 +131,8 @@ CREATE TABLE IF NOT EXISTS tripwire_summary_snapshots (
             }
             // The overview's recent trips across every tripwire read newest first.
             await ExecuteAsync(conn, "CREATE INDEX IF NOT EXISTS idx_tripwire_events_time ON tripwire_events(tripped_utc DESC);", ct);
+            // The overview's per-address counts group on these two columns; the index saves a table scan and sort.
+            await ExecuteAsync(conn, "CREATE INDEX IF NOT EXISTS idx_tripwire_events_tripwire_ip ON tripwire_events(tripwire_id, ip_address);", ct);
         }
 
         private const string TripwireColumns = @"id, name, created_by, created_utc, updated_utc,
@@ -475,17 +477,43 @@ CREATE TABLE IF NOT EXISTS tripwire_summary_snapshots (
             }, ct);
         }
 
-        public async Task<bool> TryClaimDiscordNotificationAsync(string tripwireId, int cooldownSeconds, DateTimeOffset now, CancellationToken ct = default)
+        /// <summary>
+        /// Takes the tripwire's Discord cooldown slot. Previous is the stamp it replaced, so a send that fails can
+        /// hand the slot back with <see cref="RestoreDiscordClaimAsync"/>.
+        /// </summary>
+        public async Task<(bool Claimed, string? Previous)> TryClaimDiscordNotificationAsync(string tripwireId, int cooldownSeconds, DateTimeOffset now, CancellationToken ct = default)
         {
             return await WithWriteLockAsync(async conn =>
             {
+                string? previous;
+                await using (var read = conn.CreateCommand())
+                {
+                    read.CommandText = "SELECT last_discord_utc FROM tripwires WHERE id=$id";
+                    read.Parameters.AddWithValue("$id", tripwireId);
+                    object? value = await read.ExecuteScalarAsync(ct);
+                    previous = value == null || value == DBNull.Value ? null : Convert.ToString(value);
+                }
                 await using var cmd = conn.CreateCommand();
                 cmd.CommandText = @"UPDATE tripwires SET last_discord_utc=$now
                     WHERE id=$id AND (last_discord_utc IS NULL OR last_discord_utc <= $cutoff)";
                 cmd.Parameters.AddWithValue("$id", tripwireId);
                 cmd.Parameters.AddWithValue("$now", Iso(now));
                 cmd.Parameters.AddWithValue("$cutoff", Iso(now.AddSeconds(-Math.Max(0, cooldownSeconds))));
-                return await cmd.ExecuteNonQueryAsync(ct) > 0;
+                return (await cmd.ExecuteNonQueryAsync(ct) > 0, previous);
+            }, ct);
+        }
+
+        /// <summary>Gives back a cooldown slot whose alert was never delivered, unless a later alert has taken it since.</summary>
+        public async Task RestoreDiscordClaimAsync(string tripwireId, DateTimeOffset claimedAt, string? previous, CancellationToken ct = default)
+        {
+            await WithWriteLockAsync(async conn =>
+            {
+                await using var cmd = conn.CreateCommand();
+                cmd.CommandText = "UPDATE tripwires SET last_discord_utc=$previous WHERE id=$id AND last_discord_utc=$claimed";
+                cmd.Parameters.AddWithValue("$id", tripwireId);
+                cmd.Parameters.AddWithValue("$claimed", Iso(claimedAt));
+                cmd.Parameters.AddWithValue("$previous", Db(previous));
+                await cmd.ExecuteNonQueryAsync(ct);
             }, ct);
         }
 
@@ -634,20 +662,27 @@ CREATE TABLE IF NOT EXISTS tripwire_summary_snapshots (
             if (visitors.Count == 0) return visitors;
 
             var byHash = visitors.ToDictionary(v => v.VisitorHash, StringComparer.Ordinal);
-            foreach (var visitor in visitors)
+            var hashes = visitors.Select(v => v.VisitorHash).ToList();
+            // Each visitor's latest trip, all in one read.
+            await using (var latest = conn.CreateCommand())
             {
-                await using var latest = conn.CreateCommand();
+                var names = hashes.Select((_, i) => "$h" + i).ToList();
                 latest.CommandText = $@"SELECT {EventColumns}
-                    FROM tripwire_events e LEFT JOIN tripwire_targets t ON t.id=e.target_id
-                    WHERE e.tripwire_id=$id AND e.visitor_hash=$visitor ORDER BY e.tripped_utc DESC LIMIT 1";
+                    FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY visitor_hash ORDER BY tripped_utc DESC) AS visitor_rank
+                          FROM tripwire_events WHERE tripwire_id=$id AND visitor_hash IN ({string.Join(',', names)})) e
+                    LEFT JOIN tripwire_targets t ON t.id=e.target_id
+                    WHERE e.visitor_rank=1";
                 latest.Parameters.AddWithValue("$id", tripwireId);
-                latest.Parameters.AddWithValue("$visitor", visitor.VisitorHash);
+                for (int i = 0; i < hashes.Count; i++) latest.Parameters.AddWithValue("$h" + i, hashes[i]);
                 await using var reader = await latest.ExecuteReaderAsync(ct);
-                if (await reader.ReadAsync(ct)) visitor.Latest = ReadEvent(reader);
+                while (await reader.ReadAsync(ct))
+                {
+                    var item = ReadEvent(reader);
+                    if (item.VisitorHash != null && byHash.TryGetValue(item.VisitorHash, out var visitor)) visitor.Latest = item;
+                }
             }
 
             // Same visitor id elsewhere.
-            var hashes = visitors.Select(v => v.VisitorHash).ToList();
             await using (var also = conn.CreateCommand())
             {
                 var names = hashes.Select((_, i) => "$h" + i).ToList();
