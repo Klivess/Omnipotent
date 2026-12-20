@@ -52,20 +52,27 @@ internal static class BrowserProfileHandoff
             CopyDirectory(source, staging);
             RemoveRuntimeArtifacts(staging);
 
+            // The destination directory itself stays where it is and only its entries are swapped:
+            // a desktop bind-mounts exactly this directory, and replacing it would leave the
+            // container holding the old, deleted one.
             bool destinationExisted = Directory.Exists(destination);
-            if (destinationExisted) Directory.Move(destination, backup);
+            Directory.CreateDirectory(destination);
+            Directory.CreateDirectory(backup);
+            bool previousMovedAside = false;
             try
             {
-                Directory.Move(staging, destination);
+                MoveEntries(destination, backup);
+                previousMovedAside = true;
+                MoveEntries(staging, destination);
             }
             catch
             {
-                if (destinationExisted && !Directory.Exists(destination) && Directory.Exists(backup))
-                    Directory.Move(backup, destination);
+                if (previousMovedAside) DeleteEntries(destination);
+                MoveEntries(backup, destination);
                 throw;
             }
 
-            if (Directory.Exists(backup)) Directory.Delete(backup, recursive: true);
+            Directory.Delete(backup, recursive: true);
             return new BrowserProfileHandoffResult(true, destinationExisted);
         }
         finally
@@ -73,7 +80,31 @@ internal static class BrowserProfileHandoff
             // Staging/backup only survive a catastrophic process termination. Ordinary errors leave
             // the previous destination intact and do not accumulate secret-bearing profile copies.
             if (Directory.Exists(staging)) Directory.Delete(staging, recursive: true);
-            if (Directory.Exists(backup) && !Directory.Exists(destination)) Directory.Move(backup, destination);
+            if (Directory.Exists(backup))
+            {
+                if (Directory.Exists(destination) && !Directory.EnumerateFileSystemEntries(destination).Any())
+                    MoveEntries(backup, destination);
+                if (!Directory.EnumerateFileSystemEntries(backup).Any()) Directory.Delete(backup);
+            }
+        }
+    }
+
+    private static void MoveEntries(string from, string to)
+    {
+        foreach (string entry in Directory.EnumerateFileSystemEntries(from).ToList())
+        {
+            string target = Path.Combine(to, Path.GetFileName(entry));
+            if (Directory.Exists(entry)) Directory.Move(entry, target);
+            else File.Move(entry, target);
+        }
+    }
+
+    private static void DeleteEntries(string directory)
+    {
+        foreach (string entry in Directory.EnumerateFileSystemEntries(directory).ToList())
+        {
+            if (Directory.Exists(entry)) Directory.Delete(entry, recursive: true);
+            else File.Delete(entry);
         }
     }
 

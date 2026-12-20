@@ -75,8 +75,14 @@ namespace Omnipotent.Services.Demiurge.Containers
                     return false; // recent attempt failed; don't thrash installs
                 lastAttemptUtc = DateTime.UtcNow;
 
-                // Re-probe under the gate — the daemon may have come up while we waited.
-                if (await probeAsync(ct) == null) { Healthy(); return true; }
+                // Re-probe under the gate — the daemon may have come up while we waited. No repair
+                // was attempted, so the cooldown must not stay armed against a real failure later.
+                if (await probeAsync(ct) == null)
+                {
+                    lastAttemptUtc = DateTime.MinValue;
+                    Healthy();
+                    return true;
+                }
 
                 string? exe = FindDockerDesktopExe();
                 if (exe == null)
@@ -255,7 +261,10 @@ namespace Omnipotent.Services.Demiurge.Containers
             if (!File.Exists(wsl)) return;
             var list = await RunProcessAsync(wsl, new[] { "-l", "-v" }, TimeSpan.FromSeconds(20), ct);
             var running = ParseRunningDistros(list.Output);
-            if (running.All(DockerDistros.Contains))
+            // A failed or timed-out listing parses to no distros at all, which must not read as
+            // "nothing else is running": only Docker's own distros are terminated then.
+            bool listed = list.ExitCode == 0 && IsDistroListing(list.Output);
+            if (listed && running.All(DockerDistros.Contains))
             {
                 var shutdown = await RunProcessAsync(wsl, new[] { "--shutdown" }, TimeSpan.FromSeconds(60), ct);
                 log($"Desktop bootstrap: WSL VM shut down for a cold Docker start (exit {shutdown.ExitCode}).");
@@ -263,7 +272,21 @@ namespace Omnipotent.Services.Demiurge.Containers
             }
             foreach (string distro in DockerDistros)
                 await RunProcessAsync(wsl, new[] { "--terminate", distro }, TimeSpan.FromSeconds(30), ct);
-            log($"Desktop bootstrap: terminated Docker's WSL distros; left {string.Join(", ", running.Where(d => !DockerDistros.Contains(d)))} running.");
+            log(listed
+                ? $"Desktop bootstrap: terminated Docker's WSL distros; left {string.Join(", ", running.Where(d => !DockerDistros.Contains(d)))} running."
+                : $"Desktop bootstrap: terminated Docker's WSL distros only; the distro list was unavailable (exit {list.ExitCode}), so the WSL VM was not shut down.");
+        }
+
+        /// <summary>Pure: whether `wsl -l -v` output holds at least one distro row (NAME STATE VERSION,
+        /// the version a number), i.e. it is a real listing rather than an error or a timeout.</summary>
+        internal static bool IsDistroListing(string output)
+        {
+            foreach (string raw in output.Replace("\0", "").Split('\n'))
+            {
+                var parts = raw.Replace("*", " ").Split(new[] { ' ', '\t', '\r' }, StringSplitOptions.RemoveEmptyEntries);
+                if (parts.Length >= 3 && int.TryParse(parts[^1], out _)) return true;
+            }
+            return false;
         }
 
         /// <summary>Pure: running distro names from `wsl -l -v` (UTF-16 output arrives with NULs).</summary>

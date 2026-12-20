@@ -36,6 +36,42 @@ namespace Omnipotent.Services.Demiurge.Containers
         /// silent 24-minute wait this replaces.
         /// </summary>
         private static readonly TimeSpan DefaultVisualGateWait = TimeSpan.FromMinutes(5);
+
+        /// <summary>Per desktop: a long action holding its gate (a long computer_wait, typing a long
+        /// text) and when it expects to finish, so queued callers can tell busy from wedged.</summary>
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, LongAction> LongActions = new(StringComparer.Ordinal);
+        private sealed record LongAction(DateTime UntilUtc, string What);
+        private static readonly TimeSpan LongActionThreshold = TimeSpan.FromSeconds(30);
+        private static readonly TimeSpan LongActionGrace = TimeSpan.FromSeconds(60);
+
+        /// <summary>The declared long action on this desktop that runs past now + <paramref name="beyond"/>, if any.</summary>
+        private LongAction? LongActionBusyUntil(TimeSpan beyond) =>
+            LongActions.TryGetValue(containerID, out var busy) && busy.UntilUtc + LongActionGrace > DateTime.UtcNow + beyond ? busy : null;
+
+        private static string DescribeLongAction(LongAction busy) =>
+            $"This desktop is busy, not wedged: another action ({busy.What}) holds it until about {busy.UntilUtc:HH:mm:ss} UTC. "
+            + "Do something that does not need this desktop and retry after that.";
+
+        /// <summary>Declares a long action for the time it runs; short ones are not recorded.</summary>
+        private IDisposable DeclareLongAction(TimeSpan expected, string what)
+        {
+            if (expected < LongActionThreshold) return NoLongAction.Instance;
+            var entry = new LongAction(DateTime.UtcNow + expected, what);
+            LongActions[containerID] = entry;
+            return new LongActionScope(containerID, entry);
+        }
+
+        private sealed class NoLongAction : IDisposable
+        {
+            public static readonly NoLongAction Instance = new();
+            public void Dispose() { }
+        }
+
+        private sealed class LongActionScope(string containerID, LongAction entry) : IDisposable
+        {
+            public void Dispose() => LongActions.TryRemove(new KeyValuePair<string, LongAction>(containerID, entry));
+        }
+
         private readonly TimeSpan visualGateWait;
         private readonly string containerID;
         private readonly string? agentID;
@@ -173,7 +209,7 @@ namespace Omnipotent.Services.Demiurge.Containers
             int browserServiceHostPort = 0, string browserServiceHost = "127.0.0.1",
             int desktopWidth = 0, int desktopHeight = 0)
         {
-            browserService = new BrowserServiceClient(browserServiceHost, browserServiceHostPort);
+            browserService = new BrowserServiceClient(browserServiceHost, browserServiceHostPort, containerID);
             daemon = new ComputerDaemonClient(browserServiceHost, browserServiceHostPort, containerID);
             fallbackWidth = desktopWidth;
             fallbackHeight = desktopHeight;
@@ -283,8 +319,26 @@ namespace Omnipotent.Services.Demiurge.Containers
             // Container-local shell execution does not read or inject VNC state. Let it remain
             // usable while a live viewer or a degraded framebuffer has a visual action queued.
             bool usesVisualGate = tool is not ("computer_terminal" or "computer_window_state" or "computer_browser_inspect");
-            if (usesVisualGate && !await actionGate.WaitAsync(visualGateWait, ct))
+            // A declared long action (a long computer_wait or typing a long text) is busy, not
+            // wedged: say so at once instead of queueing behind it until the limit and then
+            // reporting the desktop as wedged.
+            bool gateHeld = false;
+            if (usesVisualGate && LongActionBusyUntil(visualGateWait) is { } busy)
             {
+                if (!await actionGate.WaitAsync(0, ct))
+                {
+                    doc?.Dispose();
+                    return ContainerToolResult.Fail(DescribeLongAction(busy), ContainerToolFailureKind.Contention);
+                }
+                gateHeld = true;
+            }
+            if (usesVisualGate && !gateHeld && !await actionGate.WaitAsync(visualGateWait, ct))
+            {
+                if (LongActionBusyUntil(TimeSpan.Zero) is { } stillBusy)
+                {
+                    doc?.Dispose();
+                    return ContainerToolResult.Fail(DescribeLongAction(stillBusy), ContainerToolFailureKind.Contention);
+                }
                 // Previously an unbounded wait, and the quietest failure in the system: no event is
                 // written until an action starts, so an agent queued behind a wedged predecessor
                 // simply produced nothing. On 2026-09-16 that read as 24 minutes of an agent doing
@@ -451,7 +505,7 @@ namespace Omnipotent.Services.Demiurge.Containers
             if (body.Length == 0)
                 body = state.Success ? "No mapped desktop windows were reported." :
                     "Window enumeration was unavailable: " + ComputerAudit.Truncate(state.Stderr, 500);
-            return ContainerToolResult.Ok(ComputerAudit.Truncate(header + "\n" + body, 16000));
+            return ContainerToolResult.Ok(Scrub(ComputerAudit.Truncate(header + "\n" + body, 16000)));
         }
 
         private async Task<ContainerToolResult> ReadScreenAsync(JsonElement a, CancellationToken ct)
@@ -491,7 +545,7 @@ namespace Omnipotent.Services.Demiurge.Containers
             }
 
             var observed = BuildScreenshotResult("Screen text read by OCR.", raw.jpeg, raw.width, raw.height);
-            return new ContainerToolResult(true, ComputerAudit.Truncate(text.ToString(), 24000), observed.Jpeg)
+            return new ContainerToolResult(true, Scrub(ComputerAudit.Truncate(text.ToString(), 24000)), observed.Jpeg)
             {
                 Frames = observed.Frames,
                 Width = observed.Width,
@@ -1396,10 +1450,13 @@ namespace Omnipotent.Services.Demiurge.Containers
         }
 
         /// <summary>The last physical click on this desktop, if it was recent enough to be the one
-        /// that opened the native chooser now on screen.</summary>
+        /// that opened the native chooser now on screen and it landed on a control known to open a
+        /// file chooser. Any other click (a Post or Delete button) is never pressed again: the
+        /// chooser came from somewhere else, and the keyboard route or a direct attach is used.</summary>
         private Dictionary<string, object?>? RememberedChooserTrigger()
         {
-            if (!LastPointer.TryGetValue(containerID, out var last) || DateTime.UtcNow - last.AtUtc > PointerMemoryLifetime)
+            if (!LastPointer.TryGetValue(containerID, out var last) || DateTime.UtcNow - last.AtUtc > PointerMemoryLifetime
+                || !last.OpensFileChooser)
                 return null;
             return new Dictionary<string, object?> { ["screenX"] = last.X, ["screenY"] = last.Y };
         }
@@ -1631,7 +1688,7 @@ namespace Omnipotent.Services.Demiurge.Containers
                     Text = $"No visible OCR match for '{ComputerAudit.Truncate(needle, 80)}' at occurrence {occurrence}. " + shot.Text,
                 };
             var match = matches[occurrence];
-            string text = $"OCR match {occurrence}: '{ComputerAudit.Truncate(match.Text, 120)}' centre=({match.CentreX},{match.CentreY}) confidence={match.Confidence:0}.";
+            string text = Scrub($"OCR match {occurrence}: '{ComputerAudit.Truncate(match.Text, 120)}' centre=({match.CentreX},{match.CentreY}) confidence={match.Confidence:0}.");
             if (!click) return shot with { Text = text + " " + shot.Text };
             return await VerifiedClickAsync(match.CentreX, match.CentreY, a, Math.Clamp(Int(a, "clicks", 1), 1, 2),
                 text + " Clicked OCR match.", raw.jpeg, ct, pre => OcrRetarget(pre, needle));
@@ -1964,7 +2021,9 @@ namespace Omnipotent.Services.Demiurge.Containers
             var notes = new List<string>();
             string overlays = ComputerInputGuard.DescribeOverlays(pre);
             if (overlays.Length > 0) notes.Add(overlays);
-            await (human.Enabled ? human.TypeTextAsync(text, ct) : input.TypeTextAsync(text, typingDelayMs, ct));
+            // Humanised typing averages roughly 150-300 ms a character.
+            using (DeclareLongAction(TimeSpan.FromMilliseconds((long)text.Length * (human.Enabled ? 300 : typingDelayMs + 5)), $"typing {text.Length} characters"))
+                await (human.Enabled ? human.TypeTextAsync(text, ct) : input.TypeTextAsync(text, typingDelayMs, ct));
             await Task.Delay(actionSettleMs, ct);
 
             if (pre?.Focus is { Kind: "editable" } focus && pre.Armed.Count > 0)
@@ -2267,6 +2326,7 @@ namespace Omnipotent.Services.Demiurge.Containers
             int maxMs = Math.Clamp(Int(a, "maxMs", Int(a, "ms", 1000)), 100, 600000);
             bool untilChange = Bool(a, "untilImageChange");
             string? untilText = Str(a, "untilText");
+            using var declared = DeclareLongAction(TimeSpan.FromMilliseconds(maxMs), $"computer_wait for up to {maxMs / 1000}s");
 
             // A plain timed wait does not need to poll a 4 MB framebuffer every 400ms.  Sleep once
             // and return one final observation, using the prior cached screenshot as the optional
@@ -2286,13 +2346,17 @@ namespace Omnipotent.Services.Demiurge.Containers
             {
                 int remaining = Math.Max(1, maxMs - (int)sw.ElapsedMilliseconds);
                 await Task.Delay(Math.Min(400, remaining), ct);
-                current = await CaptureRawAsync(ct);
+                var frame = await CaptureFrameWithRetryAsync(ct);
+                current = EncodeAndCacheDisplayFrame(frame);
                 if (untilChange && ComputerVision.FrameDelta(before.jpeg, current.jpeg) >= 3)
                 {
                     reason = "screen changed";
                     break;
                 }
-                if (!string.IsNullOrWhiteSpace(untilText) && (await ComputerVision.FindTextAsync(current.jpeg, untilText, ct)).Count > 0)
+                // OCR the lossless frame, as computer_find_text does: small status text does not
+                // survive the quality-70 display JPEG, and the wait then runs to maxMs.
+                if (!string.IsNullOrWhiteSpace(untilText) && (await ComputerVision.FindTextAsync(
+                        VncFrameEncoder.EncodePng(frame.bgra, frame.width, frame.height), untilText, ct)).Count > 0)
                 {
                     reason = $"text appeared: {ComputerAudit.Truncate(untilText, 80)}";
                     break;
@@ -2469,9 +2533,9 @@ namespace Omnipotent.Services.Demiurge.Containers
             // since the connection opened, which is why it so often answered "unavailable".
             string? text = await daemon.ClipboardGetAsync(ct);
             if (text != null)
-                return ContainerToolResult.Ok(text.Length == 0 ? "Clipboard is empty." : $"Clipboard: {text}");
+                return ContainerToolResult.Ok(text.Length == 0 ? "Clipboard is empty." : Scrub($"Clipboard: {text}"));
             return ContainerToolResult.Ok(transport.GetClipboardText() is { } clip
-                ? $"Clipboard: {clip}" : "Clipboard is unavailable until the desktop publishes a selection.");
+                ? Scrub($"Clipboard: {clip}") : "Clipboard is unavailable until the desktop publishes a selection.");
         }
 
         private async Task ClipboardSetAsync(string text, CancellationToken ct)

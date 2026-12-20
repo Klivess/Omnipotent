@@ -1012,6 +1012,10 @@ namespace Omnipotent.Services.Demiurge.Containers
             finally { gate.Release(); }
         }
 
+        /// <summary>How long a session handoff waits for the Steward's handoff slot and for the
+        /// source desktop to go quiet before telling the agent to retry.</summary>
+        internal static readonly TimeSpan SessionHandoffGateWait = TimeSpan.FromSeconds(30);
+
         /// <summary>
         /// Directly gives <paramref name="recipientAgentID"/> a copy of another Steward agent's
         /// persistent Chromium sign-in state. Cookie/session values never pass through an LLM tool
@@ -1036,10 +1040,14 @@ namespace Omnipotent.Services.Demiurge.Containers
                 return "Both agents already resolve to the same desktop and browser session.";
 
             var handoffGate = browserSessionHandoffGates.GetOrAdd(steward.StewardID, _ => new SemaphoreSlim(1, 1));
-            await handoffGate.WaitAsync(ct);
+            if (!await handoffGate.WaitAsync(SessionHandoffGateWait, ct))
+                throw new InvalidOperationException(
+                    "Another browser-session handoff in this Steward is still running. Nothing was changed; retry take_session in a minute.");
             // The recipient adapter is calling this while holding its own action gate. Acquiring it
             // again would self-deadlock; only drain the source desktop, which is the one another
-            // agent could otherwise still be mutating while its profile is copied.
+            // agent could otherwise still be mutating while its profile is copied. That wait is
+            // bounded: the source agent may itself be inside take_session holding its own gate and
+            // waiting on handoffGate, and an unbounded wait here deadlocked both.
             var actionGatesToHold = new[] { sourceRecord.ContainerID }
                 .Distinct(StringComparer.Ordinal).OrderBy(id => id, StringComparer.Ordinal)
                 .Select(id => actionGates.GetOrAdd(id, _ => new SemaphoreSlim(1, 1))).ToList();
@@ -1048,7 +1056,10 @@ namespace Omnipotent.Services.Demiurge.Containers
             {
                 foreach (var gate in actionGatesToHold)
                 {
-                    await gate.WaitAsync(ct);
+                    if (!await gate.WaitAsync(SessionHandoffGateWait, ct))
+                        throw new InvalidOperationException(
+                            $"Agent '{source}' is busy on its desktop, so its browser session could not be copied safely. " +
+                            "Nothing was changed; retry take_session shortly.");
                     heldActionGates.Add(gate);
                 }
 

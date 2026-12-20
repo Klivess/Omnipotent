@@ -56,11 +56,15 @@ namespace Omnipotent.Services.Demiurge.Containers
 
         private readonly int hostPort;
         private readonly string host;
+        private readonly string? containerID;
 
-        internal BrowserServiceClient(string host, int hostPort)
+        /// <param name="containerID">When known, /run carries the desktop's computerd token, so the
+        /// service can require it there: the port is reachable from other desktops, not only this host.</param>
+        internal BrowserServiceClient(string host, int hostPort, string? containerID = null)
         {
             this.host = string.IsNullOrWhiteSpace(host) ? "127.0.0.1" : host;
             this.hostPort = hostPort;
+            this.containerID = string.IsNullOrWhiteSpace(containerID) ? null : containerID;
         }
 
         internal bool Available => hostPort > 0;
@@ -132,8 +136,13 @@ namespace Omnipotent.Services.Demiurge.Containers
             {
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 timeout.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(timeoutSeconds, 5, 900)));
-                using var response = await Http.PostAsync($"http://{host}:{hostPort}/run",
-                    BuildRunContent(mode, payload, args), timeout.Token);
+                using var request = new HttpRequestMessage(HttpMethod.Post, $"http://{host}:{hostPort}/run")
+                {
+                    Content = BuildRunContent(mode, payload, args),
+                };
+                if (containerID != null)
+                    request.Headers.TryAddWithoutValidation("X-Klive-Token", ComputerDaemonToken.For(containerID));
+                using var response = await Http.SendAsync(request, timeout.Token);
 
                 // A 4xx is the service disagreeing with the harness about the protocol — an older
                 // service that predates a mode, or a request it cannot parse. Treating that as the
