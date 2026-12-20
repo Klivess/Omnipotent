@@ -827,6 +827,9 @@ namespace Omnipotent.Services.KliveAgent.Models
 
         [JsonProperty("acceptedMessageId")]
         public string? AcceptedMessageId { get; set; }
+
+        /// <summary>A copy carrying every field (the lists are shared), so a copy cannot miss one added later.</summary>
+        public AgentChatResponse ShallowCopy() => (AgentChatResponse)MemberwiseClone();
     }
 
     public class AgentSteeringMessage
@@ -1041,6 +1044,12 @@ namespace Omnipotent.Services.KliveAgent.Models
         /// never continues the same work twice.</summary>
         [JsonProperty("autoResumePending")]
         public bool AutoResumePending { get; set; }
+
+        /// <summary>Whether this run may be continued automatically if a restart cuts it off, decided when it
+        /// was accepted (the run control's ResumesAfterShutdown, saved so a hard kill honours it too). Null on
+        /// runs saved before it existed.</summary>
+        [JsonProperty("autoResumeAllowed", NullValueHandling = NullValueHandling.Ignore)]
+        public bool? AutoResumeAllowed { get; set; }
 
         /// <summary>Nobody is waiting on this run: another service started it (OmniTrader's Alpha Lab,
         /// a scheduled task). It queues behind live chat for a model slot, a clean finish is not news,

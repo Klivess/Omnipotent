@@ -10,10 +10,33 @@ namespace Omnipotent.Services.KliveAgent
         private readonly KliveAgent agentService;
         private readonly ConcurrentDictionary<string, AgentBackgroundTaskInfo> tasks = new();
         private readonly ConcurrentDictionary<string, CancellationTokenSource> cancellationTokens = new();
+        private readonly ConcurrentDictionary<string, Task> running = new();
+        private readonly CancellationToken serviceToken;
 
-        public KliveAgentBackgroundTasks(KliveAgent agentService)
+        /// <summary>The message a task stopped by KliveAgent stopping or restarting is recorded with.</summary>
+        internal const string StoppedByServiceMessage = "Stopped because KliveAgent stopped or restarted (background tasks do not resume across restarts).";
+
+        /// <param name="serviceToken">The service's token: every task stops when it is cancelled, where a task
+        /// used to run on unseen and uncancellable after KliveAgent restarted.</param>
+        public KliveAgentBackgroundTasks(KliveAgent agentService, CancellationToken serviceToken = default)
         {
             this.agentService = agentService;
+            this.serviceToken = serviceToken;
+        }
+
+        /// <summary>
+        /// Stops every task still running and waits up to <paramref name="wait"/> for them to record how they
+        /// ended, so the instance that replaces this one reads their final records.
+        /// </summary>
+        public async Task StopAllAsync(TimeSpan wait)
+        {
+            foreach (var cts in cancellationTokens.Values)
+            {
+                try { cts.Cancel(); } catch (ObjectDisposedException) { }
+            }
+            var tasks = running.Values.ToArray();
+            if (tasks.Length == 0) return;
+            try { await Task.WhenAll(tasks).WaitAsync(wait); } catch { }
         }
 
         public async Task InitializeAsync()
@@ -64,7 +87,7 @@ namespace Omnipotent.Services.KliveAgent
                 Code = guard.MaskText(code)!,
             };
 
-            var cts = new CancellationTokenSource();
+            var cts = CancellationTokenSource.CreateLinkedTokenSource(serviceToken);
             tasks[taskInfo.TaskId] = taskInfo;
             cancellationTokens[taskInfo.TaskId] = cts;
 
@@ -72,7 +95,7 @@ namespace Omnipotent.Services.KliveAgent
             // orphaned, rather than losing it — the finally block only persists terminal states.
             _ = PersistTaskAsync(taskInfo);
 
-            _ = Task.Run(async () =>
+            var work = Task.Run(async () =>
             {
                 try
                 {
@@ -80,25 +103,32 @@ namespace Omnipotent.Services.KliveAgent
                     // JavaScript, like every script KliveAgent writes (C# scripts were retired on 22 Nov 2026).
                     var result = await KliveAgentJsEngine.RunOnceAsync(code, globals, TimeSpan.FromHours(24));
 
-                    taskInfo.Status = result.Success ? AgentTaskStatus.Completed : AgentTaskStatus.Failed;
                     taskInfo.Result = guard.MaskText(result.Output)!;
                     taskInfo.ErrorMessage = guard.MaskText(result.ErrorMessage)!;
                     taskInfo.CompletedAt = DateTime.UtcNow;
+                    // A stopped script returns its result rather than throwing.
+                    if (cts.IsCancellationRequested)
+                    {
+                        MarkCancelled(taskInfo);
+                        return;
+                    }
+                    taskInfo.Status = result.Success ? AgentTaskStatus.Completed : AgentTaskStatus.Failed;
 
-                    // Notify Klives on completion
+                    // Notify Klives on completion. Only the masked record goes to Discord, clipped: what the
+                    // script printed can hold a secret, and the DM is kept by a third party.
                     try
                     {
                         var statusEmoji = result.Success ? "✅" : "❌";
                         await agentService.ExecuteServiceMethod<Services.KliveBot_Discord.KliveBotDiscord>(
                             "SendMessageToKlives",
-                            $"{statusEmoji} KliveAgent background task finished: {description}\n{(result.Success ? result.Output : result.ErrorMessage)}");
+                            $"{statusEmoji} KliveAgent background task finished: {Clip(guard.MaskText(description), 200)}\n"
+                            + Clip(result.Success ? taskInfo.Result : taskInfo.ErrorMessage, 1500));
                     }
                     catch { }
                 }
                 catch (OperationCanceledException)
                 {
-                    taskInfo.Status = AgentTaskStatus.Cancelled;
-                    taskInfo.CompletedAt = DateTime.UtcNow;
+                    MarkCancelled(taskInfo);
                 }
                 catch (Exception ex)
                 {
@@ -110,18 +140,34 @@ namespace Omnipotent.Services.KliveAgent
                 {
                     await PersistTaskAsync(taskInfo);
                     cancellationTokens.TryRemove(taskInfo.TaskId, out _);
+                    try { cts.Dispose(); } catch { }
                 }
             });
+            running[taskInfo.TaskId] = work;
+            _ = work.ContinueWith(_ => running.TryRemove(taskInfo.TaskId, out var _), TaskScheduler.Default);
 
             agentService.ServiceLog($"Background task spawned: {description} (ID: {taskInfo.TaskId})");
             return taskInfo.TaskId;
+        }
+
+        private void MarkCancelled(AgentBackgroundTaskInfo taskInfo)
+        {
+            taskInfo.Status = AgentTaskStatus.Cancelled;
+            taskInfo.CompletedAt ??= DateTime.UtcNow;
+            if (serviceToken.IsCancellationRequested) taskInfo.ErrorMessage = StoppedByServiceMessage;
+        }
+
+        private static string Clip(string? text, int max)
+        {
+            text ??= string.Empty;
+            return text.Length <= max ? text : text[..max] + "…";
         }
 
         public bool CancelTask(string taskId)
         {
             if (cancellationTokens.TryGetValue(taskId, out var cts))
             {
-                cts.Cancel();
+                try { cts.Cancel(); } catch (ObjectDisposedException) { }
                 if (tasks.TryGetValue(taskId, out var task))
                 {
                     task.Status = AgentTaskStatus.Cancelled;

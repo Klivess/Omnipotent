@@ -54,6 +54,14 @@ namespace Omnipotent.Services.KliveAgent
         internal async Task<bool> UsesV2EngineAsync(string conversationId)
         {
             if (Talk.GetListener(conversationId) != null) return false;
+            return await PrefersV2EngineAsync(conversationId);
+        }
+
+        /// <summary>Whether the conversation's pin, else the KliveAgent_Engine setting, asks for v2, whether or
+        /// not talk is attached. A turn that runs on v1 because talk is attached reads this to know that the
+        /// conversation wanted v2's holds on money and messaging.</summary>
+        internal async Task<bool> PrefersV2EngineAsync(string conversationId)
+        {
             if (conversations.TryGetValue(conversationId, out var conversation) && NormalizeEngine(conversation.Engine) is { } own)
                 return own == "v2";
             string engine = await GetStringOmniSetting("KliveAgent_Engine", "v1", false, false) ?? "v1";
@@ -79,9 +87,19 @@ namespace Omnipotent.Services.KliveAgent
         internal async Task PinConversationEngineAsync(string conversationId, string? engine)
         {
             if (engine == null || !IsSafeIdentifier(conversationId)) return;
-            try { await EnsureConversationLoadedAsync(conversationId); } catch (IOException) { }
+            // A conversation on disk that could not be read gets no empty stand-in here: the message's own
+            // load then refuses it, where an entry added here was saved over the unread history.
+            try { await EnsureConversationLoadedAsync(conversationId); } catch (IOException) { return; }
             var conversation = conversations.GetOrAdd(conversationId, id => new AgentConversation { ConversationId = id, SourceChannel = AgentSourceChannel.API });
-            lock (ConversationSync(conversationId)) conversation.Engine = NormalizeEngine(engine);
+            string? pin = NormalizeEngine(engine);
+            bool save;
+            lock (ConversationSync(conversationId))
+            {
+                save = !string.Equals(conversation.Engine, pin, StringComparison.Ordinal) && conversation.Messages?.Count > 0;
+                conversation.Engine = pin;
+            }
+            // A new chat's pin is saved with its first message; a changed pin on an existing one is saved now.
+            if (save) await PersistConversationAsync(conversation);
         }
 
         /// <summary>A new, empty conversation pinned to an engine (the goal suite runs each goal in its own).</summary>
@@ -440,7 +458,11 @@ namespace Omnipotent.Services.KliveAgent
                 }
 
                 SetInitProgress(45, "Restoring background tasks…");
-                BackgroundTasks = new KliveAgentBackgroundTasks(this);
+                // The last instance's tasks were stopped with its token; let them write how they ended
+                // before their records are read.
+                if (BackgroundTasks is { } previousTasks) await previousTasks.StopAllAsync(TimeSpan.FromSeconds(15));
+                if (Superseded()) return;
+                BackgroundTasks = new KliveAgentBackgroundTasks(this, serviceToken);
                 await BackgroundTasks.InitializeAsync();
                 if (Superseded()) return;
 
@@ -894,6 +916,7 @@ namespace Omnipotent.Services.KliveAgent
                     ResumedFromRequestId = resumedFrom?.RequestId,
                     ResumeCount = resumeCount,
                     Background = background,
+                    AutoResumeAllowed = resumesAfterShutdown,
                 };
 
                 pendingApiResponses[pending.RequestId] = pending;
@@ -1064,6 +1087,9 @@ namespace Omnipotent.Services.KliveAgent
                                 steering.Status = "rejected";
                             pending.CompletedAt ??= DateTime.UtcNow;
                             pending.LastProgressAt = DateTime.UtcNow;
+                            // The live view's screenshot: a finished run kept it in memory for its 7 days
+                            // and every run list and conversation sent it again.
+                            pending.LatestFrame = null;
                             TouchRunLocked(pending);
                         }
                         ((ICollection<KeyValuePair<string, string>>)activeRunByConversation)
@@ -1183,6 +1209,9 @@ namespace Omnipotent.Services.KliveAgent
                         Response = "The run's record is gone, so its result is unknown.",
                         ErrorMessage = "Run record not found.",
                     };
+                // A caller waiting on the answer (a Discord DM, which replies with it) is watching the run, so
+                // it gets no second "finished" DM. A background run's failure is still news.
+                if (!background) pending.LastObservedAt = DateTime.UtcNow;
                 AgentChatResponse? final;
                 lock (pending) final = pending.CompletedAt != null ? pending.FinalResponse : null;
                 if (final != null) return final;
@@ -1210,7 +1239,8 @@ namespace Omnipotent.Services.KliveAgent
                         || string.Equals(r.ConversationId, conversationId, StringComparison.OrdinalIgnoreCase))
                     && (includeCompleted || r.CompletedAt == null))
                 .OrderByDescending(r => r.CreatedAt)
-                .Select(SnapshotRun)
+                // Only a run still working has a live view to pick up.
+                .Select(r => SnapshotRun(r, includeFrame: r.CompletedAt == null))
                 .ToList();
         }
 
@@ -1444,11 +1474,19 @@ namespace Omnipotent.Services.KliveAgent
 
         private async Task RunPendingRunWatchdogAsync(CancellationToken serviceToken)
         {
+            DateTime lastNotificationPrune = DateTime.UtcNow;
             while (!serviceToken.IsCancellationRequested)
             {
                 try
                 {
                     await Task.Delay(TimeSpan.FromSeconds(30), serviceToken);
+
+                    if (DateTime.UtcNow - lastNotificationPrune >= NotificationPruneInterval)
+                    {
+                        lastNotificationPrune = DateTime.UtcNow;
+                        var expired = TakeExpiredNotifications(lastNotificationPrune);
+                        if (expired.Count > 0) await DeleteNotificationFilesAsync(expired);
+                    }
 
                     double stallMinutes = await GetIntOmniSetting("KliveAgent_StallTimeoutMinutes", 5);
                     if (stallMinutes < 1) stallMinutes = 1;
@@ -1563,25 +1601,17 @@ namespace Omnipotent.Services.KliveAgent
         {
             if (pending.CompletedAt != null && pending.FinalResponse != null)
             {
-                var final = pending.FinalResponse;
-                return new AgentChatResponse
-                {
-                    Success = final.Success,
-                    ConversationId = pending.ConversationId,
-                    ClientMessageId = pending.ClientMessageId,
-                    Response = final.Response,
-                    ScriptsExecuted = final.ScriptsExecuted == null
-                        ? new List<AgentScriptResult>()
-                        : new List<AgentScriptResult>(final.ScriptsExecuted),
-                    ErrorMessage = final.ErrorMessage,
-                    PromptTokens = final.PromptTokens,
-                    CompletionTokens = final.CompletionTokens,
-                    Iterations = final.Iterations,
-                    IsPending = false,
-                    PendingRequestId = pending.RequestId,
-                    WasSteering = wasSteering,
-                    AcceptedMessageId = acceptedMessageId
-                };
+                var receipt = pending.FinalResponse.ShallowCopy();
+                receipt.ConversationId = pending.ConversationId;
+                receipt.ClientMessageId = pending.ClientMessageId;
+                receipt.ScriptsExecuted = receipt.ScriptsExecuted == null
+                    ? new List<AgentScriptResult>()
+                    : new List<AgentScriptResult>(receipt.ScriptsExecuted);
+                receipt.IsPending = false;
+                receipt.PendingRequestId = pending.RequestId;
+                receipt.WasSteering = wasSteering;
+                receipt.AcceptedMessageId = acceptedMessageId;
+                return receipt;
             }
 
             return new AgentChatResponse
@@ -1642,45 +1672,56 @@ namespace Omnipotent.Services.KliveAgent
             string deliveryStatus)
         {
             lock (ConversationSync(conversation.ConversationId))
-            {
-                conversation.Messages ??= new List<AgentMessage>();
-                foreach (var userMessage in conversation.Messages.Where(x =>
-                    x.Role == AgentMessageRole.User && x.RequestId == requestId
-                    && !string.Equals(x.DeliveryStatus, "rejected", StringComparison.OrdinalIgnoreCase)))
-                    userMessage.DeliveryStatus = deliveryStatus;
-
-                var agentMessage = conversation.Messages.FirstOrDefault(x =>
-                    x.Role == AgentMessageRole.Agent && x.RequestId == requestId);
-                if (agentMessage == null)
-                {
-                    conversation.Messages.Add(new AgentMessage
-                    {
-                        RequestId = requestId,
-                        Role = AgentMessageRole.Agent,
-                        Content = response?.Response ?? "KliveAgent ended without a response.",
-                        ScriptResults = response?.ScriptsExecuted?.Count > 0
-                            ? new List<AgentScriptResult>(response.ScriptsExecuted)
-                            : null,
-                        Timestamp = DateTime.UtcNow,
-                        DeliveryStatus = deliveryStatus,
-                        Outcome = response?.Outcome,
-                    });
-                }
-                else
-                {
-                    // The durable run is authoritative during restart reconciliation.
-                    agentMessage.Content = response?.Response
-                        ?? agentMessage.Content
-                        ?? "KliveAgent ended without a response.";
-                    agentMessage.ScriptResults = response?.ScriptsExecuted?.Count > 0
-                        ? new List<AgentScriptResult>(response.ScriptsExecuted)
-                        : agentMessage.ScriptResults;
-                    agentMessage.DeliveryStatus = deliveryStatus;
-                    agentMessage.Outcome = response?.Outcome ?? agentMessage.Outcome;
-                }
-                conversation.LastUpdated = DateTime.UtcNow;
-            }
+                ApplyTurnCompletionLocked(conversation, requestId, response, deliveryStatus, DateTime.UtcNow);
             await PersistConversationAsync(conversation);
+        }
+
+        /// <summary>Writes a turn's end into the conversation (caller holds its lock): the turn's user
+        /// messages take <paramref name="deliveryStatus"/>, and the agent reply is added or brought up to date.
+        /// <paramref name="at"/> stamps a new reply and the conversation.</summary>
+        private static void ApplyTurnCompletionLocked(
+            AgentConversation conversation,
+            string requestId,
+            AgentChatResponse response,
+            string deliveryStatus,
+            DateTime at)
+        {
+            conversation.Messages ??= new List<AgentMessage>();
+            foreach (var userMessage in conversation.Messages.Where(x =>
+                x.Role == AgentMessageRole.User && x.RequestId == requestId
+                && !string.Equals(x.DeliveryStatus, "rejected", StringComparison.OrdinalIgnoreCase)))
+                userMessage.DeliveryStatus = deliveryStatus;
+
+            var agentMessage = conversation.Messages.FirstOrDefault(x =>
+                x.Role == AgentMessageRole.Agent && x.RequestId == requestId);
+            if (agentMessage == null)
+            {
+                conversation.Messages.Add(new AgentMessage
+                {
+                    RequestId = requestId,
+                    Role = AgentMessageRole.Agent,
+                    Content = response?.Response ?? "KliveAgent ended without a response.",
+                    ScriptResults = response?.ScriptsExecuted?.Count > 0
+                        ? new List<AgentScriptResult>(response.ScriptsExecuted)
+                        : null,
+                    Timestamp = at,
+                    DeliveryStatus = deliveryStatus,
+                    Outcome = response?.Outcome,
+                });
+            }
+            else
+            {
+                // The durable run is authoritative during restart reconciliation.
+                agentMessage.Content = response?.Response
+                    ?? agentMessage.Content
+                    ?? "KliveAgent ended without a response.";
+                agentMessage.ScriptResults = response?.ScriptsExecuted?.Count > 0
+                    ? new List<AgentScriptResult>(response.ScriptsExecuted)
+                    : agentMessage.ScriptResults;
+                agentMessage.DeliveryStatus = deliveryStatus;
+                agentMessage.Outcome = response?.Outcome ?? agentMessage.Outcome;
+            }
+            if (conversation.LastUpdated < at) conversation.LastUpdated = at;
         }
 
         private static void TouchRunLocked(AgentPendingChatResponse pending)
@@ -1834,6 +1875,7 @@ namespace Omnipotent.Services.KliveAgent
 
             int loaded = 0;
             int interrupted = 0;
+            var changedConversations = new Dictionary<string, AgentConversation>(StringComparer.OrdinalIgnoreCase);
             foreach (var file in Directory.GetFiles(dir, "*.json"))
             {
                 try
@@ -1848,6 +1890,7 @@ namespace Omnipotent.Services.KliveAgent
                     run.ScriptsExecuted ??= new List<AgentScriptResult>();
                     run.SteeringMessages ??= new List<AgentSteeringMessage>();
                     run.LastProgressAt = run.UpdatedAt == default ? run.CreatedAt : run.UpdatedAt;
+                    DateTime lastActivity = run.LastProgressAt;
 
                     bool wasRunning = run.CompletedAt == null || run.Status == AgentTaskStatus.Running;
                     AgentMessage recoveredAgentMessage = null;
@@ -1912,7 +1955,10 @@ namespace Omnipotent.Services.KliveAgent
                                 : run.Response + "\n\n_(Interrupted by an Omnipotent restart.)_",
                             ErrorMessage = run.ErrorMessage
                         };
-                        run.AutoResumePending = true;
+                        // As decided when the run was accepted: Alpha Lab and the scheduler retry their own
+                        // work, so continuing it too would do it twice. A run saved before that decision was
+                        // kept follows whether anyone was waiting on it.
+                        run.AutoResumePending = run.AutoResumeAllowed ?? !run.Background;
                         await PersistRunAsync(run);
                         await AddNotificationAsync(new AgentNotification
                         {
@@ -1941,7 +1987,8 @@ namespace Omnipotent.Services.KliveAgent
                             : run.Response,
                         ErrorMessage = run.ErrorMessage
                     };
-                    await ReconcileConversationFromRunAsync(run);
+                    if (await ReconcileConversationFromRunAsync(run, lastActivity) is { } changedConversation)
+                        changedConversations[changedConversation.ConversationId] = changedConversation;
 
                     pendingApiResponses[run.RequestId] = run;
                     string originalKey = ClientMessageKey(run.ConversationId, run.ClientMessageId);
@@ -1960,11 +2007,23 @@ namespace Omnipotent.Services.KliveAgent
                 }
             }
 
+            // Each conversation a run changed is saved once, however many of its runs changed it.
+            foreach (var conversation in changedConversations.Values)
+                await PersistConversationAsync(conversation);
+
             if (loaded > 0)
-                await ServiceLog($"[KliveAgent] Loaded {loaded} durable chat run(s); {interrupted} interrupted by the previous shutdown.");
+                await ServiceLog($"[KliveAgent] Loaded {loaded} durable chat run(s); {interrupted} interrupted by the previous shutdown"
+                    + (changedConversations.Count > 0 ? $"; {changedConversations.Count} conversation(s) brought up to date." : "."));
         }
 
-        private async Task ReconcileConversationFromRunAsync(AgentPendingChatResponse run)
+        /// <summary>
+        /// Brings a conversation in line with a run loaded at start-up: the run's turn, its steering and its
+        /// end are written into the conversation where they are missing or out of date. Returns the
+        /// conversation when it changed (the caller saves each changed one once), else null. Every run of
+        /// the last 7 days used to rewrite its conversation at every start, stamped with the boot time.
+        /// <paramref name="lastActivity"/> is when the run last did anything, which dates what is added.
+        /// </summary>
+        private async Task<AgentConversation?> ReconcileConversationFromRunAsync(AgentPendingChatResponse run, DateTime lastActivity)
         {
             string deliveryStatus = run.Status switch
             {
@@ -1976,7 +2035,7 @@ namespace Omnipotent.Services.KliveAgent
             };
             // A run whose conversation is on disk but unreadable right now must not replace it.
             try { await EnsureConversationLoadedAsync(run.ConversationId); }
-            catch (IOException) { return; }
+            catch (IOException) { return null; }
             var conversation = conversations.GetOrAdd(run.ConversationId, _ => new AgentConversation
             {
                 ConversationId = run.ConversationId,
@@ -1989,6 +2048,7 @@ namespace Omnipotent.Services.KliveAgent
                 var steeringIds = run.SteeringMessages
                     .Select(x => x.MessageId)
                     .ToHashSet(StringComparer.Ordinal);
+                bool changed = false;
                 if (!conversation.Messages.Any(x =>
                     x.Role == AgentMessageRole.User && x.RequestId == run.RequestId
                     && !steeringIds.Contains(x.MessageId)))
@@ -2006,6 +2066,7 @@ namespace Omnipotent.Services.KliveAgent
                         Timestamp = run.CreatedAt,
                         DeliveryStatus = deliveryStatus
                     });
+                    changed = true;
                 }
                 foreach (var steering in run.SteeringMessages.OrderBy(x => x.CreatedAt))
                 {
@@ -2022,15 +2083,26 @@ namespace Omnipotent.Services.KliveAgent
                             ? "rejected"
                             : deliveryStatus
                     });
+                    changed = true;
                 }
+
+                // The conversation already says how the turn ended when its reply and every one of its
+                // messages carry the run's status.
+                var agentMessage = conversation.Messages.FirstOrDefault(x =>
+                    x.Role == AgentMessageRole.Agent && x.RequestId == run.RequestId);
+                bool turnRecorded = agentMessage != null
+                    && string.Equals(agentMessage.DeliveryStatus, deliveryStatus, StringComparison.OrdinalIgnoreCase)
+                    && conversation.Messages.All(x => x.Role != AgentMessageRole.User || x.RequestId != run.RequestId
+                        || string.Equals(x.DeliveryStatus, "rejected", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(x.DeliveryStatus, deliveryStatus, StringComparison.OrdinalIgnoreCase));
+                if (!changed && turnRecorded) return null;
+
+                ApplyTurnCompletionLocked(conversation, run.RequestId, run.FinalResponse, deliveryStatus, lastActivity);
                 conversation.Messages = conversation.Messages
                     .OrderBy(x => x.Timestamp)
                     .ToList();
-                if (conversation.LastUpdated < run.UpdatedAt)
-                    conversation.LastUpdated = run.UpdatedAt;
             }
-            await CompleteConversationTurnAsync(
-                conversation, run.RequestId, run.FinalResponse, deliveryStatus);
+            return conversation;
         }
 
         private Omnipotent.Services.Demiurge.Demiurge GetDemiurgeService() =>
@@ -2337,6 +2409,9 @@ namespace Omnipotent.Services.KliveAgent
                 {
                     foreach (var link in longTermJobs.Values)
                     {
+                        // A job that ended and was reported has nothing left to watch (its view is still built
+                        // when the job list is asked for). Every finished job used to be rebuilt every 10 s.
+                        if (link.CompletionNotifiedAt != null && IsTerminalJobStatus(link.LastObservedStatus)) continue;
                         try
                         {
                             var view = BuildLongTermJobView(link);
@@ -2367,7 +2442,7 @@ namespace Omnipotent.Services.KliveAgent
                                 linkChanged = true;
                             }
 
-                            bool terminal = view.Status is "Completed" or "Failed" or "Revoked" or "Archived";
+                            bool terminal = IsTerminalJobStatus(view.Status);
                             if (terminal && link.CompletionNotifiedAt == null)
                             {
                                 await AddNotificationAsync(new AgentNotification
@@ -2410,6 +2485,9 @@ namespace Omnipotent.Services.KliveAgent
                 }
             }
         }
+
+        private static bool IsTerminalJobStatus(string? status) =>
+            status is "Completed" or "Failed" or "Revoked" or "Archived";
 
         private async Task PersistLongTermJobAsync(AgentLongTermJobLink link)
         {
@@ -2474,6 +2552,7 @@ namespace Omnipotent.Services.KliveAgent
         internal static bool ShouldAutoResume(AgentPendingChatResponse run, DateTime nowUtc, int maxAgeHours) =>
             run != null
             && run.Status == AgentTaskStatus.Interrupted
+            && run.AutoResumeAllowed != false
             && run.ResumeCount < MaxAutoResumes
             && !string.IsNullOrWhiteSpace(run.UserMessage)
             && nowUtc - run.CreatedAt <= TimeSpan.FromHours(Math.Max(1, maxAgeHours));
@@ -2586,7 +2665,7 @@ namespace Omnipotent.Services.KliveAgent
                     if (resume)
                     {
                         var receipt = await QueueIncomingApiMessageAsync(BuildContinuationMessage(run), run.ConversationId,
-                            "System", "resume_" + run.RequestId, null, resumedFrom: run);
+                            "System", "resume_" + run.RequestId, null, resumedFrom: run, background: run.Background);
                         if (receipt.IsPending)
                         {
                             // The interruption is being handled; it no longer needs Klives' attention.
@@ -2648,23 +2727,9 @@ namespace Omnipotent.Services.KliveAgent
             run.Response = RevealForKlives(run.Response);
             if (run.FinalResponse != null)
             {
-                var final = run.FinalResponse;
-                run.FinalResponse = new AgentChatResponse
-                {
-                    Response = RevealForKlives(final.Response),
-                    ConversationId = final.ConversationId,
-                    ClientMessageId = final.ClientMessageId,
-                    ScriptsExecuted = final.ScriptsExecuted,
-                    Success = final.Success,
-                    ErrorMessage = final.ErrorMessage,
-                    PromptTokens = final.PromptTokens,
-                    CompletionTokens = final.CompletionTokens,
-                    Iterations = final.Iterations,
-                    IsPending = final.IsPending,
-                    PendingRequestId = final.PendingRequestId,
-                    WasSteering = final.WasSteering,
-                    AcceptedMessageId = final.AcceptedMessageId,
-                };
+                var copy = run.FinalResponse.ShallowCopy();
+                copy.Response = RevealForKlives(copy.Response);
+                run.FinalResponse = copy;
             }
             return run;
         }
@@ -2911,45 +2976,158 @@ namespace Omnipotent.Services.KliveAgent
         {
             string dir = OmniPaths.GetPath(OmniPaths.GlobalPaths.KliveAgentNotificationsDirectory);
             if (!Directory.Exists(dir)) return;
-            foreach (var file in Directory.GetFiles(dir, "*.json"))
-            {
-                try
+            // Straight from disk, a few at a time, as conversations are: one by one through the shared file
+            // queue, which is busiest at start-up, the load grew with every notification ever made.
+            await Parallel.ForEachAsync(Directory.GetFiles(dir, "*.json"),
+                new ParallelOptions { MaxDegreeOfParallelism = ConversationLoadParallelism },
+                async (file, _) =>
                 {
-                    var notification = await GetDataHandler()
-                        .ReadAndDeserialiseDataFromFile<AgentNotification>(file);
-                    if (notification != null && IsSafeIdentifier(notification.NotificationId))
-                        notifications[notification.NotificationId] = notification;
-                }
-                catch (Exception ex)
-                {
-                    await ServiceLogError(ex,
-                        $"[KliveAgent] Skipped unreadable notification {Path.GetFileName(file)}.", false);
-                }
-            }
+                    try
+                    {
+                        string json = await File.ReadAllTextAsync(file).ConfigureAwait(false);
+                        var notification = JsonConvert.DeserializeObject<AgentNotification>(json);
+                        if (notification != null && IsSafeIdentifier(notification.NotificationId))
+                            notifications[notification.NotificationId] = notification;
+                    }
+                    catch (Exception ex)
+                    {
+                        try
+                        {
+                            await ServiceLogError(ex,
+                                $"[KliveAgent] Skipped unreadable notification {Path.GetFileName(file)}.", false);
+                        }
+                        catch { }
+                    }
+                });
+            // Start-up does not wait for the expired files to go.
+            var expired = TakeExpiredNotifications(DateTime.UtcNow);
+            if (expired.Count > 0) _ = Task.Run(() => DeleteNotificationFilesAsync(expired));
         }
 
+        /// <summary>A notification Klives has read is kept this long.</summary>
+        internal static readonly TimeSpan ReadNotificationRetention = TimeSpan.FromDays(30);
+
+        /// <summary>At most this many notifications are kept, newest first, read or not.</summary>
+        internal const int NotificationCap = 1000;
+
+        /// <summary>How often notifications past their retention are cleared while running.</summary>
+        private static readonly TimeSpan NotificationPruneInterval = TimeSpan.FromHours(1);
+
+        /// <summary>The notifications past their retention: read ones older than
+        /// <see cref="ReadNotificationRetention"/>, and any beyond the newest <see cref="NotificationCap"/>.</summary>
+        internal static List<AgentNotification> SelectExpiredNotifications(IEnumerable<AgentNotification> source, DateTime nowUtc)
+        {
+            var expired = new List<AgentNotification>();
+            int kept = 0;
+            foreach (var notification in source.OrderByDescending(x => x.CreatedAt))
+            {
+                bool readAndOld = notification.ReadAt != null && nowUtc - notification.CreatedAt > ReadNotificationRetention;
+                if (readAndOld || kept >= NotificationCap) expired.Add(notification);
+                else kept++;
+            }
+            return expired;
+        }
+
+        /// <summary>Removes the expired notifications from memory and returns them (their files are still there).</summary>
+        private List<AgentNotification> TakeExpiredNotifications(DateTime nowUtc)
+        {
+            var taken = new List<AgentNotification>();
+            foreach (var notification in SelectExpiredNotifications(notifications.Values, nowUtc))
+                if (notifications.TryRemove(new KeyValuePair<string, AgentNotification>(notification.NotificationId, notification)))
+                    taken.Add(notification);
+            return taken;
+        }
+
+        private async Task DeleteNotificationFilesAsync(List<AgentNotification> expired)
+        {
+            string dir = OmniPaths.GetPath(OmniPaths.GlobalPaths.KliveAgentNotificationsDirectory);
+            int failed = 0;
+            foreach (var notification in expired)
+            {
+                try { await GetDataHandler().DeleteFile(Path.Combine(dir, notification.NotificationId + ".json")); }
+                catch { failed++; }
+            }
+            try
+            {
+                await ServiceLog($"[KliveAgent] Cleared {expired.Count - failed} expired notification(s)"
+                    + (failed > 0 ? $"; {failed} file(s) could not be deleted and go at the next clear-out." : "."));
+            }
+            catch { }
+        }
+
+        /// <summary>The conversation list. Reads each conversation's count and last message in place and
+        /// walks the runs once: it used to copy every conversation's messages and snapshot every run of
+        /// each, screenshots included, on every load of the list.</summary>
         public List<object> GetConversationSummaries()
         {
-            return conversations.Keys
-                .Select(GetConversation)
-                .Where(c => c != null)
-                .OrderByDescending(c => c.LastUpdated)
-                .Select(c => (object)new
+            // conversationId → (latest run, latest run still working), from one pass over the runs.
+            var runsByConversation = new Dictionary<string, (AgentPendingChatResponse Latest, AgentPendingChatResponse? Active)>(
+                StringComparer.OrdinalIgnoreCase);
+            foreach (var run in pendingApiResponses.Values)
+            {
+                if (string.IsNullOrEmpty(run.ConversationId)) continue;
+                runsByConversation.TryGetValue(run.ConversationId, out var seen);
+                var latest = seen.Latest == null || run.CreatedAt > seen.Latest.CreatedAt ? run : seen.Latest;
+                var active = run.CompletedAt == null && (seen.Active == null || run.CreatedAt > seen.Active.CreatedAt)
+                    ? run : seen.Active;
+                runsByConversation[run.ConversationId] = (latest, active);
+            }
+
+            var rows = new List<(DateTime LastUpdated, object Row)>();
+            foreach (var conversation in conversations.Values)
+            {
+                DateTime lastUpdated;
+                int messageCount;
+                string? lastMessage;
+                lock (ConversationSync(conversation.ConversationId))
                 {
-                    conversationId = c.ConversationId,
-                    sourceChannel = c.SourceChannel.ToString(),
-                    lastUpdated = c.LastUpdated,
-                    messageCount = c.Messages.Count,
-                    lastMessage = TruncateSummary(c.Messages.LastOrDefault()?.Content),
-                    activeRun = c.RecentRuns.FirstOrDefault(r => r.CompletedAt == null),
-                    latestRunStatus = c.RecentRuns.FirstOrDefault()?.Status.ToString()
-                })
-                .ToList();
+                    lastUpdated = conversation.LastUpdated;
+                    messageCount = conversation.Messages?.Count ?? 0;
+                    lastMessage = messageCount > 0 ? conversation.Messages![messageCount - 1]?.Content : null;
+                }
+                runsByConversation.TryGetValue(conversation.ConversationId, out var runs);
+                rows.Add((lastUpdated, new
+                {
+                    conversationId = conversation.ConversationId,
+                    sourceChannel = conversation.SourceChannel.ToString(),
+                    lastUpdated,
+                    messageCount,
+                    lastMessage = TruncateSummary(lastMessage),
+                    activeRun = runs.Active == null ? null : SummarizeActiveRun(runs.Active),
+                    latestRunStatus = runs.Latest?.Status.ToString()
+                }));
+            }
+            return rows.OrderByDescending(r => r.LastUpdated).Select(r => r.Row).ToList();
+        }
+
+        /// <summary>What the list says about a run still working: enough to show it and find it, not its
+        /// scripts, activity or screenshot (the conversation's own view carries those).</summary>
+        private static object SummarizeActiveRun(AgentPendingChatResponse run)
+        {
+            lock (run)
+            {
+                return new
+                {
+                    requestId = run.RequestId,
+                    conversationId = run.ConversationId,
+                    status = run.Status,
+                    phase = run.Phase,
+                    statusNote = run.StatusNote,
+                    iteration = run.Iteration,
+                    sequence = run.Sequence,
+                    createdAt = run.CreatedAt,
+                    updatedAt = run.UpdatedAt,
+                };
+            }
         }
 
         public AgentConversationView GetConversation(string conversationId)
         {
             if (!conversations.TryGetValue(conversationId, out var conversation)) return null;
+            // Outside the conversation's lock: a live run appending to it does not wait on this scan.
+            var recentRuns = GetPendingApiResponses(conversationId)
+                .Take(20)
+                .ToList();
             lock (ConversationSync(conversationId))
             {
                 return new AgentConversationView
@@ -2960,9 +3138,7 @@ namespace Omnipotent.Services.KliveAgent
                     Messages = (conversation.Messages ?? new List<AgentMessage>())
                         .Select(CloneMessage)
                         .ToList(),
-                    RecentRuns = GetPendingApiResponses(conversationId)
-                        .Take(20)
-                        .ToList(),
+                    RecentRuns = recentRuns,
                     Engine = conversation.Engine,
                 };
             }
@@ -3187,7 +3363,8 @@ namespace Omnipotent.Services.KliveAgent
                         LastUpdated = conversation.LastUpdated,
                         Messages = (conversation.Messages ?? new List<AgentMessage>())
                             .Select(CloneMessage)
-                            .ToList()
+                            .ToList(),
+                        Engine = conversation.Engine,
                     };
                 }
                 var path = Path.Combine(
