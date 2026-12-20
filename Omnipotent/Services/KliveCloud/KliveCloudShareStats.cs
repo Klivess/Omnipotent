@@ -29,11 +29,21 @@ namespace Omnipotent.Services.KliveCloud
             public DateTime? LastDownloadUtc;
         }
 
+        /// <summary>Visitors remembered for the open window (for tests).</summary>
+        internal int TrackedVisitors => recentVisitors.Count;
+
         /// <summary>Response-cache key: the link list reads these counts, and every count bumps it.</summary>
         internal const string CacheKey = "klivecloud:sharestats";
 
         internal static readonly TimeSpan OpenWindow = TimeSpan.FromMinutes(30);
         internal static readonly TimeSpan FlushEvery = TimeSpan.FromSeconds(60);
+
+        /// <summary>
+        /// Most visitors remembered at once. Anyone holding a public link can make up new visitors, so
+        /// the table must not grow with them; once full, a new visitor is counted but not remembered.
+        /// </summary>
+        internal const int MaxTrackedVisitors = 20_000;
+        private static readonly TimeSpan PruneEvery = TimeSpan.FromMinutes(1);
 
         private readonly ConcurrentDictionary<string, LinkUsage> usage = new(StringComparer.Ordinal);
         private readonly ConcurrentDictionary<string, DateTime> recentVisitors = new(StringComparer.Ordinal);
@@ -41,7 +51,7 @@ namespace Omnipotent.Services.KliveCloud
         private readonly byte[] salt = RandomNumberGenerator.GetBytes(16);
         private readonly string? filePath;
         private int dirty;
-        private DateTime lastPruneUtc = DateTime.MinValue;
+        private long lastPruneTicks;
 
         public KliveCloudShareStats(string? filePath) => this.filePath = filePath;
 
@@ -62,8 +72,8 @@ namespace Omnipotent.Services.KliveCloud
             {
                 string key = shareCode + "|" + Hash(visitor);
                 if (recentVisitors.TryGetValue(key, out var seen) && nowUtc - seen < OpenWindow) return;
-                recentVisitors[key] = nowUtc;
                 PruneVisitors(nowUtc);
+                if (recentVisitors.Count < MaxTrackedVisitors || recentVisitors.ContainsKey(key)) recentVisitors[key] = nowUtc;
             }
             var entry = usage.GetOrAdd(shareCode, _ => new LinkUsage());
             lock (gate)
@@ -110,10 +120,12 @@ namespace Omnipotent.Services.KliveCloud
             CacheDeps.Bump(CacheKey);
         }
 
+        /// <summary>Drops visitors older than the window, at most once a minute and by one caller at a time.</summary>
         private void PruneVisitors(DateTime nowUtc)
         {
-            if (nowUtc - lastPruneUtc < TimeSpan.FromMinutes(5) && recentVisitors.Count < 5_000) return;
-            lastPruneUtc = nowUtc;
+            long last = Interlocked.Read(ref lastPruneTicks);
+            if (nowUtc.Ticks - last < PruneEvery.Ticks && nowUtc.Ticks >= last) return;
+            if (Interlocked.CompareExchange(ref lastPruneTicks, nowUtc.Ticks, last) != last) return;
             foreach (var pair in recentVisitors)
             {
                 if (nowUtc - pair.Value >= OpenWindow) recentVisitors.TryRemove(pair.Key, out _);

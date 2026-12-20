@@ -1,5 +1,6 @@
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
+using Omnipotent.Data_Handling;
 using Omnipotent.Profiles;
 using Omnipotent.Profiles.Permissions;
 using Omnipotent.Services.KliveAPI;
@@ -31,6 +32,84 @@ namespace Omnipotent.Services.KliveCloud
         public KliveCloudRoutes(KliveCloud parent)
         {
             this.parent = parent;
+        }
+
+        // ───────────────────────────── share-link upload limits ─────────────────────────────
+
+        private const long Gib = 1024L * 1024 * 1024;
+        private const long ShareUploadCheckEvery = 64L * 1024 * 1024;
+
+        /// <summary>Bytes the share uploads still running have claimed, per link, so parallel uploads can't each pass the allowance.</summary>
+        private readonly Dictionary<string, long> shareUploadsInFlight = new(StringComparer.Ordinal);
+
+        private sealed class UploadClaim { public long Bytes; }
+
+        /// <summary>
+        /// What one writable link may hold, and the free space the storage drive keeps whatever share
+        /// uploads arrive (OmniSettings, in GB; an allowance of 0 means no per-link limit). Anyone holding
+        /// a writable link used to be able to upload until the drive was full.
+        /// </summary>
+        private async Task<(long QuotaBytes, long FloorBytes)> ShareUploadLimits()
+        {
+            int quotaGb = 50, floorGb = 20;
+            try { quotaGb = await parent.GetIntOmniSetting("KliveCloudShareLinkUploadQuotaGB", 50); } catch { }
+            try { floorGb = await parent.GetIntOmniSetting("KliveCloudMinimumFreeSpaceGB", 20); } catch { }
+            return (Math.Max(0, quotaGb) * Gib, Math.Max(0, floorGb) * Gib);
+        }
+
+        private static long StorageFreeBytes()
+        {
+            try
+            {
+                string storage = Path.GetFullPath(OmniPaths.GetPath(OmniPaths.GlobalPaths.KliveCloudStorageDirectory));
+                return new DriveInfo(Path.GetPathRoot(storage)!).AvailableFreeSpace;
+            }
+            catch { return long.MaxValue; }
+        }
+
+        /// <summary>
+        /// Raises this upload's claim to <paramref name="total"/> bytes if the link's allowance and the drive's
+        /// floor allow it; otherwise returns why not. <paramref name="notYetOnDisk"/> is what the claim adds
+        /// that free space doesn't show yet.
+        /// </summary>
+        private KliveCloudTransfer.UploadRefusedException? ClaimShareUpload(string shareCode, UploadClaim claim, long total, long notYetOnDisk, long quota, long floor)
+        {
+            if (StorageFreeBytes() - notYetOnDisk < floor)
+            {
+                return new KliveCloudTransfer.UploadRefusedException("StorageNearlyFull",
+                    "The server is nearly out of space, so this folder isn't taking uploads right now.");
+            }
+            lock (shareUploadsInFlight)
+            {
+                long want = Math.Max(total, claim.Bytes);
+                shareUploadsInFlight.TryGetValue(shareCode, out long inFlight);
+                long others = inFlight - claim.Bytes;
+                if (quota > 0)
+                {
+                    string by = "shared:" + shareCode;
+                    long stored = parent.CloudItems.Where(i => i.ItemType == CloudItemType.File && i.CreatedByUserID == by).Sum(i => i.FileSizeBytes);
+                    if (stored + others + want > quota)
+                    {
+                        return new KliveCloudTransfer.UploadRefusedException("ShareUploadQuotaReached",
+                            $"This link can hold {quota / Gib:N0} GB of uploads, and that would go over it.");
+                    }
+                }
+                shareUploadsInFlight[shareCode] = others + want;
+                claim.Bytes = want;
+                return null;
+            }
+        }
+
+        private void ReleaseShareUpload(string shareCode, UploadClaim claim)
+        {
+            lock (shareUploadsInFlight)
+            {
+                shareUploadsInFlight.TryGetValue(shareCode, out long inFlight);
+                long left = inFlight - claim.Bytes;
+                if (left > 0) shareUploadsInFlight[shareCode] = left;
+                else shareUploadsInFlight.Remove(shareCode);
+                claim.Bytes = 0;
+            }
         }
 
         private static bool TryParseSharePermissionMode(string? rawMode, out KliveCloud.SharePermissionMode mode)
@@ -308,6 +387,52 @@ namespace Omnipotent.Services.KliveCloud
             return false;
         }
 
+        private static bool IsWritable(KliveCloud.SharePermissionMode mode)
+            => mode == KliveCloud.SharePermissionMode.Write || mode == KliveCloud.SharePermissionMode.WriteDelete;
+
+        /// <summary>
+        /// Making a link writable lets anyone holding it change the folder, so it takes the reach creating
+        /// one does: the caller, and the profile the link acts for, must be Editors of all of it. Changing
+        /// the mode used to check only who made the link, so a maker since cut back to Viewer could turn
+        /// an old read-only link into a WriteDelete one.
+        /// </summary>
+        private async Task<bool> RequireWritableReach(UserRequest req, KliveCloud.ShareLink link, CloudItem item, bool all)
+        {
+            if (!await RequireLevel(req, item, CloudAccessLevel.Editor, all)) return false;
+            if (parent.FirstNonEditableDescendant(item, req.user, all) != null)
+            {
+                await Error(req, "ContainsProtectedItems", HttpStatusCode.Forbidden,
+                    $"“{item.Name}” contains items you can't edit, so its link can't let visitors change it.");
+                return false;
+            }
+            if (link.CreatedByUserID != req.user?.UserID)
+            {
+                var owner = parent.GetProfile(link.CreatedByUserID);
+                bool ownerAll = owner != null && AccessEvaluator.Can(owner, KliveCloudPerms.FilesAll);
+                if (owner == null || !parent.CanEdit(item, owner, ownerAll) || parent.FirstNonEditableDescendant(item, owner, ownerAll) != null)
+                {
+                    await Error(req, "OwnerCannotEdit", HttpStatusCode.Forbidden,
+                        $"This link acts for {owner?.Name ?? "nobody"}, who can't edit all of “{item.Name}”. Take it over first.");
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        /// <summary>
+        /// Whether a writable link may change <paramref name="item"/> (and, for a delete or move, everything
+        /// inside it): a link acts for its owner, so only where that owner is still an Editor. Seeing the
+        /// item, which is all a link needs to serve it, let a link made before its owner was cut back to
+        /// Viewer keep adding, moving and deleting.
+        /// </summary>
+        private bool LinkCanChange(KliveCloud.ShareLink link, CloudItem item, bool wholeTree)
+        {
+            var owner = parent.GetProfile(link.CreatedByUserID);
+            if (owner == null) return false;
+            bool allFiles = AccessEvaluator.Can(owner, KliveCloudPerms.FilesAll);
+            return parent.CanEdit(item, owner, allFiles) && (!wholeTree || parent.FirstNonEditableDescendant(item, owner, allFiles) == null);
+        }
+
         /// <summary>
         /// A folder (or a selection inside it) as one ZIP for a signed-in profile: the share route's
         /// archive, scoped to what that profile can see rather than to a link's creator.
@@ -341,18 +466,55 @@ namespace Omnipotent.Services.KliveCloud
             };
             using Stream output = req.PrepareStreamResponse("application/zip", -1, HttpStatusCode.OK, headers);
             if (string.Equals(req.req.HttpMethod, "HEAD", StringComparison.OrdinalIgnoreCase)) return;
+            await SendZip(req, output, plan, "KliveCloud folder ZIP");
+        }
+
+        /// <summary>
+        /// Streams a planned ZIP to a response that has started, and never throws. A file moved or deleted
+        /// after the plan was made is left out and logged. Any other failure to read a file cuts the
+        /// connection, so the download fails instead of finishing as a well-formed archive that silently
+        /// lacks the rest: closing the archive writes its directory over whatever was sent. Only a failed
+        /// write to the client means the client left; every IOException used to be taken for that, a
+        /// missing source file included, and nothing was logged. Returns the bytes sent.
+        /// </summary>
+        private async Task<long> SendZip(UserRequest req, Stream output, List<KliveCloud.ZipEntrySource> plan, string what)
+        {
+            var counted = new KliveCloudTransfer.CountingStream(output);
+            var skipped = new List<string>();
+            IEnumerable<KliveCloud.ZipEntrySource> StillOnDisk()
+            {
+                foreach (var entry in plan)
+                {
+                    if (entry.SourcePath != null && !File.Exists(entry.SourcePath))
+                    {
+                        skipped.Add(entry.EntryName);
+                        continue;
+                    }
+                    yield return entry;
+                }
+            }
+
             try
             {
-                await KliveCloud.WriteZipAsync(output, plan);
+                await KliveCloud.WriteZipAsync(counted, StillOnDisk());
             }
-            catch (Exception ex) when (KliveCloudTransfer.IsClientGone(ex))
+            catch (Exception) when (counted.WriteFailed)
             {
                 if (req.Trace != null) req.Trace.ClientDisconnected = true;
             }
             catch (Exception ex)
             {
-                await parent.ServiceLogError(ex, "KliveCloud folder ZIP failed partway");
+                // Without the chunked body's last chunk the client can't take this for a whole archive.
+                try { req.context.Response.Abort(); } catch { }
+                try { output.Dispose(); } catch { }
+                await parent.ServiceLogError(ex, $"{what} failed partway after {counted.BytesWritten:N0} bytes; the download was cut off");
             }
+
+            if (skipped.Count > 0)
+            {
+                await parent.ServiceLog($"{what}: left out {skipped.Count} file(s) moved or deleted while it was sent ({string.Join(", ", skipped.Take(5))}{(skipped.Count > 5 ? ", …" : "")}).");
+            }
+            return counted.BytesWritten;
         }
 
         private static readonly long ProcessStartTicks = Environment.TickCount64 ^ DateTime.UtcNow.Ticks;
@@ -370,7 +532,7 @@ namespace Omnipotent.Services.KliveCloud
         };
 
         /// <summary>One row of the link list: the link, what it shares, whether it opens and how much it is used.</summary>
-        private object ShareLinkDto(KliveCloud.ShareLink k, DateTime now)
+        private object ShareLinkDto(KliveCloud.ShareLink k, DateTime now, KMProfile? viewer, bool allFiles)
         {
             var item = parent.GetItemByID(k.ItemID);
             var problem = parent.DiagnoseShareLink(k, now);
@@ -386,7 +548,8 @@ namespace Omnipotent.Services.KliveCloud
                 PermissionMode = k.PermissionMode.ToString(),
                 ItemName = item?.Name,
                 ItemType = item?.ItemType.ToString(),
-                ItemPath = item == null ? null : Slash(item.RelativePath),
+                // Only the folders the caller can open: the full path would name private folders above it.
+                ItemPath = item == null ? null : string.Join("/", parent.VisibleAncestry(item, viewer, allFiles).Select(p => p.Name)),
                 ItemBytes = item?.ItemType == CloudItemType.File ? item.FileSizeBytes : (long?)null,
                 Servable = problem == KliveCloud.ShareLinkProblem.None,
                 Problem = problem == KliveCloud.ShareLinkProblem.None ? null : problem.ToString(),
@@ -403,9 +566,12 @@ namespace Omnipotent.Services.KliveCloud
             };
         }
 
-        /// <summary>Who is visiting a share, for counting an open once per visitor: hashed in memory, never stored.</summary>
+        /// <summary>
+        /// Who is visiting a share, for counting an open once per visitor: hashed in memory, never stored.
+        /// The address alone: the User-Agent is whatever the caller says, so it let one client be any number of visitors.
+        /// </summary>
         private static string Visitor(UserRequest req)
-            => Omnipotent.Services.OmniDefence.OmniDefence.ExtractClientIp(req.req) + "|" + (req.req.UserAgent ?? "");
+            => Omnipotent.Services.OmniDefence.OmniDefence.ExtractClientIp(req.req);
 
         /// <summary>A download of a share starting from its first byte (a resume or a seek isn't another download).</summary>
         private static bool IsFreshDownload(UserRequest req)
@@ -1215,6 +1381,7 @@ namespace Omnipotent.Services.KliveCloud
             {
                 try
                 {
+                    bool all = req.Can(KliveCloudPerms.FilesAll);
                     string shareCode = req.userParameters.Get("code") ?? string.Empty;
                     string permissionModeStr = req.userParameters.Get("permissionMode") ?? string.Empty;
                     var user = req.user;
@@ -1250,6 +1417,7 @@ namespace Omnipotent.Services.KliveCloud
                         await req.ReturnResponse("WritableShareLinksRequireFolder", code: HttpStatusCode.BadRequest);
                         return;
                     }
+                    if (IsWritable(permissionMode) && !await RequireWritableReach(req, link, item, all)) return;
 
                     await parent.UpdateShareLinkPermission(shareCode, permissionMode);
                     await Json(req, new
@@ -1273,12 +1441,18 @@ namespace Omnipotent.Services.KliveCloud
                 try
                 {
                     bool any = req.Can(KliveCloudPerms.SharingManageAny);
+                    bool all = req.Can(KliveCloudPerms.FilesAll);
                     DateTime now = DateTime.Now;
-                    var links = parent.ShareLinks
+                    // The list is read straight from the field, so note the key every link change bumps:
+                    // without it a cached list outlived the link made, changed or deleted after it.
+                    CacheDeps.NoteRead(KliveCloud.ShareLinksCacheKey);
+                    var mine = parent.ShareLinks
                         // A link with no creator is nobody's: only someone who manages every link sees it.
                         .Where(k => any || (!string.IsNullOrEmpty(k.CreatedByUserID) && k.CreatedByUserID == req.user.UserID))
-                        .Select(k => ShareLinkDto(k, now))
                         .ToList();
+                    // "Expired" turns on the clock, not on a write.
+                    if (mine.Any(k => k.ExpirationDate.HasValue)) CacheDeps.NoteTimeBucket(ShareExpiryPrecision);
+                    var links = mine.Select(k => ShareLinkDto(k, now, req.user, all)).ToList();
                     await Json(req, links);
                 }
                 catch (Exception ex)
@@ -1344,6 +1518,8 @@ namespace Omnipotent.Services.KliveCloud
                             await Error(req, "WritableShareLinksRequireFolder", HttpStatusCode.BadRequest, "Only a folder's link can let visitors add or delete files.");
                             return;
                         }
+                        // Adopting has already checked the caller's reach, and the caller then becomes the owner.
+                        if (IsWritable(parsed) && !adopt && !await RequireWritableReach(req, link, item, all)) return;
                         mode = parsed;
                     }
 
@@ -1372,7 +1548,7 @@ namespace Omnipotent.Services.KliveCloud
                         return;
                     }
                     if (adopt) await parent.ServiceLog($"{req.user?.Name} took over the share link for '{item.Name}' ({ShortCode(shareCode)}).");
-                    await Json(req, ShareLinkDto(updated, DateTime.Now));
+                    await Json(req, ShareLinkDto(updated, DateTime.Now, req.user, all));
                 }
                 catch (Exception ex)
                 {
@@ -1665,15 +1841,8 @@ namespace Omnipotent.Services.KliveCloud
                     using Stream output = req.PrepareStreamResponse("application/zip", -1, HttpStatusCode.OK, headers);
                     if (string.Equals(req.req.HttpMethod, "HEAD", StringComparison.OrdinalIgnoreCase)) return;
                     parent.ShareStats.NoteDownload(link.ShareCode, DateTime.UtcNow);
-                    var counted = new KliveCloudTransfer.CountingStream(output);
-                    try
-                    {
-                        await KliveCloud.WriteZipAsync(counted, plan);
-                    }
-                    finally
-                    {
-                        parent.ShareStats.NoteBytes(link.ShareCode, counted.BytesWritten);
-                    }
+                    long sent = await SendZip(req, output, plan, "Shared ZIP download");
+                    parent.ShareStats.NoteBytes(link.ShareCode, sent);
                 }
                 catch (Exception ex) when (streaming)
                 {
@@ -1702,6 +1871,9 @@ namespace Omnipotent.Services.KliveCloud
                     if (scope == null) return;
 
                     var (link, item) = scope.Value;
+                    // Every visit has to reach NoteOpen: a repeat visit bumps nothing, so a cached copy of
+                    // it was served to every later visitor and the link's opens stopped being counted.
+                    CacheDeps.MarkUncacheable("share open counting");
                     parent.ShareStats.NoteOpen(link.ShareCode, Visitor(req), DateTime.UtcNow);
 
                     // Pre-warm Discord-compatible MP4 cache (covers existing share links re-shared into Discord).
@@ -1935,6 +2107,11 @@ namespace Omnipotent.Services.KliveCloud
                         await req.ReturnResponse("SharedFolderNotFound", code: HttpStatusCode.NotFound);
                         return;
                     }
+                    if (!LinkCanChange(link, targetFolder, wholeTree: false))
+                    {
+                        await req.ReturnResponse("SharedFolderWriteNotAllowed", code: HttpStatusCode.Forbidden);
+                        return;
+                    }
 
                     var folder = await parent.CreateFolder(name, parentFolderID, $"shared:{link.ShareCode}");
                     await Json(req, new { folder.ItemID, folder.Name, folder.ParentFolderID, ItemType = folder.ItemType.ToString(), folder.CreatedDate });
@@ -1983,11 +2160,35 @@ namespace Omnipotent.Services.KliveCloud
                         await req.ReturnResponse("SharedFolderNotFound", code: HttpStatusCode.NotFound);
                         return;
                     }
+                    if (!LinkCanChange(link, targetFolder, wholeTree: false))
+                    {
+                        await req.ReturnResponse("SharedFolderWriteNotAllowed", code: HttpStatusCode.Forbidden);
+                        return;
+                    }
 
-                    var file = await parent.UploadFileFromStream(
-                        fileName, req.RequestBodyStream, req.req.ContentLength64,
-                        parentFolderID, $"shared:{link.ShareCode}");
-                    await Json(req, new { file.ItemID, file.Name, file.ParentFolderID, ItemType = file.ItemType.ToString(), file.FileSizeBytes, file.CreatedDate });
+                    var (quota, floor) = await ShareUploadLimits();
+                    long declared = req.req.ContentLength64;
+                    var claim = new UploadClaim();
+                    var refused = ClaimShareUpload(link.ShareCode, claim, Math.Max(0, declared), Math.Max(0, declared), quota, floor);
+                    if (refused != null) throw refused;
+                    try
+                    {
+                        // Checked again as the body arrives: a body of unknown length passes any check made before it.
+                        var guarded = new KliveCloudTransfer.GuardedReadStream(req.RequestBodyStream, ShareUploadCheckEvery,
+                            read => ClaimShareUpload(link.ShareCode, claim, Math.Max(declared, read), 0, quota, floor));
+                        var file = await parent.UploadFileFromStream(
+                            fileName, guarded, declared,
+                            parentFolderID, $"shared:{link.ShareCode}");
+                        await Json(req, new { file.ItemID, file.Name, file.ParentFolderID, ItemType = file.ItemType.ToString(), file.FileSizeBytes, file.CreatedDate });
+                    }
+                    finally
+                    {
+                        ReleaseShareUpload(link.ShareCode, claim);
+                    }
+                }
+                catch (KliveCloudTransfer.UploadRefusedException ex)
+                {
+                    await Error(req, ex.Code, HttpStatusCode.InsufficientStorage, ex.Message);
                 }
                 catch (InvalidDataException)
                 {
@@ -2029,8 +2230,13 @@ namespace Omnipotent.Services.KliveCloud
                         await req.ReturnResponse("SharedItemNotFound", code: HttpStatusCode.NotFound);
                         return;
                     }
-                    // Never delete what the link can't see.
+                    // Never delete what the link can't see, or what its owner can no longer change.
                     if (item.ItemType == CloudItemType.Folder && parent.GetDescendants(item.ItemID).Any(d => !parent.LinkCanServe(link, d)))
+                    {
+                        await req.ReturnResponse("SharedFolderDeleteNotAllowed", code: HttpStatusCode.Forbidden);
+                        return;
+                    }
+                    if (!LinkCanChange(link, item, wholeTree: true))
                     {
                         await req.ReturnResponse("SharedFolderDeleteNotAllowed", code: HttpStatusCode.Forbidden);
                         return;
@@ -2085,6 +2291,11 @@ namespace Omnipotent.Services.KliveCloud
                     if (newParent == null || newParent.ItemType != CloudItemType.Folder || !parent.LinkCanServe(link, newParent))
                     {
                         await req.ReturnResponse("NewParentFolderNotFound", code: HttpStatusCode.NotFound);
+                        return;
+                    }
+                    if (!LinkCanChange(link, item, wholeTree: true) || !LinkCanChange(link, newParent, wholeTree: false))
+                    {
+                        await req.ReturnResponse("SharedFolderWriteNotAllowed", code: HttpStatusCode.Forbidden);
                         return;
                     }
 
