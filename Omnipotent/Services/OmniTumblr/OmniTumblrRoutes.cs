@@ -420,17 +420,30 @@ namespace Omnipotent.Services.OmniTumblr
 
         /// <summary>How long a blog's content runway is reused: the page polls the blog every 30–60 s and the answer moves by a post a day.</summary>
         internal static readonly TimeSpan RunwayReuse = TimeSpan.FromSeconds(60);
-        private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (DateTime At, string Key, object Runway)> runways = new(StringComparer.Ordinal);
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (DateTime At, string Key, object Runway, IReadOnlyList<ContentCandidate> Next)> runways = new(StringComparer.Ordinal);
+
+        /// <summary>How long the runway's candidates answer content/thumb lookups by key (each Resolve re-lists the whole source).</summary>
+        internal static readonly TimeSpan RunwayCandidatesReuse = TimeSpan.FromMinutes(10);
+
+        private static string StrategyHash(OmniTumblrStrategy strategy) => OmniTumblrScheduleMath.Fnv1a(JsonConvert.SerializeObject(strategy)).ToString("x8");
+
+        /// <summary>A candidate the blog page's runway just showed, found without listing the source again; null when unknown.</summary>
+        private ContentCandidate? RunwayCandidate(string blogId, OmniTumblrStrategy strategy, string key, DateTime now) =>
+            runways.TryGetValue(blogId, out var known) && now - known.At < RunwayCandidatesReuse && known.Key.StartsWith(StrategyHash(strategy) + ":", StringComparison.Ordinal)
+                ? known.Next.FirstOrDefault(c => c.Key == key)
+                : null;
 
         private object RunwayFor(string blogId, OmniTumblrStrategy strategy, IReadOnlySet<string> excluded, DateTime now)
         {
             // Same strategy, same number of used keys: the same answer (an upload to the library shows within a minute).
-            string key = OmniTumblrScheduleMath.Fnv1a(JsonConvert.SerializeObject(strategy)).ToString("x8") + ":" + excluded.Count;
+            string key = StrategyHash(strategy) + ":" + excluded.Count;
             if (runways.TryGetValue(blogId, out var known) && known.Key == key && now - known.At < RunwayReuse) return known.Runway;
             object runway;
+            List<ContentCandidate> next;
             try
             {
-                var (eligible, next) = service.ContentSources!.Runway(strategy, blogId, excluded, now, 12);
+                int eligible;
+                (eligible, next) = service.ContentSources!.Runway(strategy, blogId, excluded, now, 12);
                 int perWeek = OmniTumblrScheduleMath.SlotsPerWeek(strategy);
                 runway = new
                 {
@@ -446,7 +459,7 @@ namespace Omnipotent.Services.OmniTumblr
             {
                 return new { Error = ex.Message };
             }
-            runways[blogId] = (now, key, runway);
+            runways[blogId] = (now, key, runway, next);
             return runway;
         }
 
@@ -488,10 +501,13 @@ namespace Omnipotent.Services.OmniTumblr
                 throw Conflict(service.EdgeGate?.IsBlocked == true
                     ? "Tumblr is refusing this server's requests right now, so tags cannot be looked up."
                     : "Tags cannot be looked up right now: the Tumblr app key is missing or today's API allowance is nearly used.");
-            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(90));
-            List<TagResearch> results;
-            try { results = await research.ResearchAsync(tags, cts.Token, force: OptBool(body, "force") ?? false); }
-            catch (OperationCanceledException) { throw new RouteException(HttpStatusCode.GatewayTimeout, "Tumblr took too long; try again."); }
+            bool force = OptBool(body, "force") ?? false;
+            // Up to two paced calls a tag: twenty stale tags take minutes, far past what a request can wait for.
+            var results = await RunBeyondRequestAsync(
+                "tags:" + (force ? "force:" : "") + string.Join(",", tags.OrderBy(t => t, StringComparer.Ordinal)),
+                TimeSpan.FromSeconds(90), PacedCallsTime(tags.Count * 2),
+                ct => research.ResearchAsync(tags, ct, force),
+                $"Tumblr calls go out one at a time, {CallSpacingText()} apart, so the tags are still being looked up in the background; check again in a few minutes.");
             await Respond(req, new { Tags = results.Select(r => OmniTumblrReach.TagHealth(r.Verdict == TagVerdict.Unknown && r.Error == null ? null : r, r.Tag, "checked")).ToList() });
         }
 
@@ -602,9 +618,21 @@ namespace Omnipotent.Services.OmniTumblr
             string blogId = RequiredQuery(req, "blogId");
             string key = RequiredQuery(req, "key");
             var strategy = Store.Read(s => OmniTumblrStore.Clone((s.Blog(blogId) ?? throw NotFound("No such blog.")).Strategy));
+            string cachePath = Path.Combine(Store.FramesCacheDirectory, $"cand-{OmniTumblrScheduleMath.Fnv1a(key):x8}-{key.Length}.jpg");
+
+            // A preview made before is served as it is: resolving a Folder or Library key lists and sorts the whole source.
+            // Reels ("ig:") resolve from the catalog in memory and may have MemeScraper's own frame.
+            if (!key.StartsWith("ig:", StringComparison.Ordinal) && File.Exists(cachePath))
+            {
+                await req.ReturnFileResponse(cachePath, "image/jpeg", ContentThumbCaching, new System.Collections.Specialized.NameValueCollection { { "X-OmniTumblr-Preview", "disk" } });
+                return;
+            }
+
+            DateTime now = DateTime.UtcNow;
             ContentCandidate candidate;
             using (Omnipotent.Services.KliveAPI.Telemetry.RequestTrace.AmbientSpan("tumblr-resolve"))
-                candidate = service.ContentSources!.Resolve(strategy, blogId, key, DateTime.UtcNow) ?? throw NotFound("No such content.");
+                candidate = RunwayCandidate(blogId, strategy, key, now)
+                    ?? service.ContentSources!.Resolve(strategy, blogId, key, now) ?? throw NotFound("No such content.");
 
             // MemeScraper keeps a frame of most reels already.
             if (service.ContentSources!.ExistingThumbnail(candidate) is string existing)
@@ -613,7 +641,6 @@ namespace Omnipotent.Services.OmniTumblr
                 return;
             }
 
-            string cachePath = Path.Combine(Store.FramesCacheDirectory, $"cand-{OmniTumblrScheduleMath.Fnv1a(key):x8}-{key.Length}.jpg");
             string origin = "disk";
             if (!File.Exists(cachePath))
             {
@@ -749,17 +776,24 @@ namespace Omnipotent.Services.OmniTumblr
             await req.ReturnResponse(CallbackPage(result), "text/html", code: result.Ok ? HttpStatusCode.OK : HttpStatusCode.BadRequest);
         }
 
-        private static string CallbackPage(AuthCallbackResult r)
+        /// <summary>The callback page's script data: '&lt;', '&gt;', '&amp;' and quotes escaped, so text from the query (Tumblr's error_description) cannot end the script.</summary>
+        private static readonly JsonSerializerSettings ScriptJson = new() { StringEscapeHandling = StringEscapeHandling.EscapeHtml };
+
+        /// <summary>The most of the callback's message the page shows; the message can carry text from the query.</summary>
+        internal const int CallbackMessageMax = 500;
+
+        internal static string CallbackPage(AuthCallbackResult r)
         {
             static string E(string? s) => System.Net.WebUtility.HtmlEncode(s ?? "");
             string accent = r.Ok ? "#4ec98a" : "#ff7b7b";
-            string payload = JsonConvert.SerializeObject(new { source = "omnitumblr", type = "oauth", ok = r.Ok, flowId = r.FlowId, message = r.Message });
+            string? message = r.Message is { Length: > CallbackMessageMax } text ? text[..CallbackMessageMax] + "…" : r.Message;
+            string payload = JsonConvert.SerializeObject(new { source = "omnitumblr", type = "oauth", ok = r.Ok, flowId = r.FlowId, message }, ScriptJson);
             return $@"<!doctype html><html lang=""en""><head><meta charset=""utf-8""><meta name=""viewport"" content=""width=device-width,initial-scale=1"">
 <title>OmniTumblr · {E(r.Title)}</title>
 <style>body{{margin:0;min-height:100vh;display:grid;place-items:center;background:#0b0d0a;color:#e9f1e5;font:15px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}}
 .card{{max-width:460px;margin:24px;padding:28px 30px;background:#12150f;border:1px solid rgba(146,196,130,.14);border-radius:14px}}
 h1{{margin:0 0 8px;font-size:20px;color:{accent}}}p{{margin:0;color:#b3c2ad}}small{{display:block;margin-top:16px;color:#93a48d}}</style></head>
-<body><div class=""card""><h1>{(r.Ok ? "✓" : "⚠")} {E(r.Title)}</h1><p>{E(r.Message)}</p><small id=""close"">{(r.Ok ? "This tab will close by itself." : "You can close this tab and try again from OmniTumblr.")}</small></div>
+<body><div class=""card""><h1>{(r.Ok ? "✓" : "⚠")} {E(r.Title)}</h1><p>{E(message)}</p><small id=""close"">{(r.Ok ? "This tab will close by itself." : "You can close this tab and try again from OmniTumblr.")}</small></div>
 <script>(function(){{var m={payload};try{{if(window.opener)window.opener.postMessage(m,'*');}}catch(e){{}}
 {(r.Ok ? "setTimeout(function(){try{window.close();}catch(e){}},2500);" : "")}}})();</script></body></html>";
         }
@@ -1027,12 +1061,66 @@ h1{{margin:0 0 8px;font-size:20px;color:{accent}}}p{{margin:0;color:#b3c2ad}}sma
         {
             string blogId = Required(Body(req), "blogId");
             if (Store.Read(s => s.Blog(blogId)) == null) throw NotFound("No such blog.");
-            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(75));
-            try { await service.Sync!.SyncBlogNowAsync(blogId, cts.Token); }
-            catch (OperationCanceledException) { throw new RouteException(HttpStatusCode.GatewayTimeout, "Tumblr took too long to answer; the refresh continues in the background."); }
+            if (service.EdgeGate?.IsBlocked == true)
+                throw Conflict("Tumblr is refusing this server's requests right now; the blog refreshes by itself once Tumblr answers again.");
+            // User and blog info, up to 10 pages of posts, 6 note reads, 4 activity pages and the blog's tags, all paced.
+            await RunBeyondRequestAsync("refresh:" + blogId, TimeSpan.FromSeconds(75), PacedCallsTime(40),
+                async ct => { await service.Sync!.SyncBlogNowAsync(blogId, ct); return true; },
+                $"Tumblr calls go out one at a time, {CallSpacingText()} apart, so the refresh is still running in the background; the numbers update when it finishes.");
             DateTime now = DateTime.UtcNow;
             var errors = service.Sync!.LastErrors.Where(kv => kv.Key.EndsWith(":" + blogId)).Select(kv => kv.Value).ToList();
             await Respond(req, new { Summary = Store.Read(s => OmniTumblrViews.BlogSummary(s, s.Blog(blogId)!, now)), Errors = errors });
+        }
+
+        /// <summary>Route work that outlives its request, by key: a repeat request while it runs waits on the same work.</summary>
+        private readonly Dictionary<string, Task> beyondRequest = new(StringComparer.Ordinal);
+
+        /// <summary>
+        /// Runs Tumblr work on its own time limit and waits up to <paramref name="wait"/> for it. Past that the request answers
+        /// 504 with <paramref name="stillRunning"/> and the work goes on: with calls paced seconds apart, a route's own time-out
+        /// used to cancel it half done while the answer said it continued.
+        /// </summary>
+        private async Task<T> RunBeyondRequestAsync<T>(string key, TimeSpan wait, TimeSpan limit, Func<CancellationToken, Task<T>> work, string stillRunning)
+        {
+            Task<T> task;
+            lock (beyondRequest)
+            {
+                if (beyondRequest.TryGetValue(key, out var running) && running is Task<T> same) task = same;
+                else
+                {
+                    task = Run();
+                    beyondRequest[key] = task;
+                    _ = task.ContinueWith(done =>
+                    {
+                        _ = done.Exception; // observed: the request that started it may have stopped waiting
+                        lock (beyondRequest)
+                            if (beyondRequest.TryGetValue(key, out var current) && current == done) beyondRequest.Remove(key);
+                    }, TaskScheduler.Default);
+                }
+            }
+            if (await Task.WhenAny(task, Task.Delay(wait)) != task) throw new RouteException(HttpStatusCode.GatewayTimeout, stillRunning);
+            try { return await task; }
+            catch (OperationCanceledException) { throw new RouteException(HttpStatusCode.GatewayTimeout, "Tumblr took too long; this was given up. Try again later."); }
+
+            async Task<T> Run()
+            {
+                await Task.Yield(); // out of the lock before any work starts
+                using var cts = new CancellationTokenSource(limit);
+                return await work(cts.Token);
+            }
+        }
+
+        /// <summary>Time for <paramref name="calls"/> Tumblr calls at the current spacing, with room for calls already queued.</summary>
+        private TimeSpan PacedCallsTime(int calls)
+        {
+            TimeSpan spacing = service.TumblrApi?.CallSpacing ?? TimeSpan.Zero;
+            return TimeSpan.FromMinutes(3) + spacing * (calls + 20);
+        }
+
+        private string CallSpacingText()
+        {
+            TimeSpan spacing = service.TumblrApi?.CallSpacing ?? TimeSpan.Zero;
+            return spacing > TimeSpan.Zero ? $"{spacing.TotalSeconds:0} s" : "a few seconds";
         }
 
         private async Task BlogsPlanNow(UserRequest req)
@@ -1097,9 +1185,11 @@ h1{{margin:0 0 8px;font-size:20px;color:{accent}}}p{{margin:0;color:#b3c2ad}}sma
             var created = Store.Mutate(s =>
             {
                 var result = new List<PostSummaryDto>();
-                foreach (string blogId in blogIds.Distinct())
+                // Every blog is found before any post is added: the store has no rollback, so a missing later blog
+                // used to answer 404 with the earlier blogs' posts already queued.
+                var targets = blogIds.Distinct().Select(id => (Id: id, Blog: s.Blog(id) ?? throw NotFound($"No such blog: {id}."))).ToList();
+                foreach (var (blogId, blog) in targets)
                 {
-                    var blog = s.Blog(blogId) ?? throw NotFound($"No such blog: {blogId}.");
                     var post = new OmniTumblrPost
                     {
                         BlogId = blogId,
@@ -1156,6 +1246,8 @@ h1{{margin:0 0 8px;font-size:20px;color:{accent}}}p{{margin:0;color:#b3c2ad}}sma
             string postId = Required(body, "postId");
             DateTime now = DateTime.UtcNow;
             DateTime? scheduled = OptDate(body, "scheduledUtc");
+            // Checked before anything changes: the store has no rollback, so a refusal after the edits left them live but unsaved.
+            if (scheduled.HasValue && scheduled.Value < now.AddMinutes(-5)) throw Bad("The scheduled time is in the past.");
             var summary = Store.Mutate(s =>
             {
                 var post = RequirePending(s, postId);
@@ -1175,7 +1267,6 @@ h1{{margin:0 0 8px;font-size:20px;color:{accent}}}p{{margin:0;color:#b3c2ad}}sma
                 if (Enum.TryParse<TumblrPostState>(OptString(body, "tumblrState"), true, out var state)) post.TumblrState = state;
                 if (scheduled.HasValue)
                 {
-                    if (scheduled.Value < now.AddMinutes(-5)) throw Bad("The scheduled time is in the past.");
                     post.ScheduledUtc = scheduled.Value;
                     post.NextAttemptUtc = null;
                     post.BlockedReason = null;
@@ -1365,6 +1456,7 @@ h1{{margin:0 0 8px;font-size:20px;color:{accent}}}p{{margin:0;color:#b3c2ad}}sma
                 var blog = s.Blog(post.BlogId) ?? throw NotFound("The post's blog is gone.");
                 return (Identifier: blog.Uuid ?? blog.Name, blog.ConnectionId, TumblrId: post.TumblrPostId, BlogName: blog.Name);
             });
+            bool alreadyGone = false; // Tumblr has no such post (deleted on tumblr.com, or an earlier delete whose answer was lost)
             try
             {
                 var creds = await service.Auth!.GetCredentialsAsync(target.ConnectionId, CancellationToken.None);
@@ -1381,15 +1473,20 @@ h1{{margin:0 0 8px;font-size:20px;color:{accent}}}p{{margin:0;color:#b3c2ad}}sma
                 }
             }
             catch (ConnectionUnavailableException ex) { throw Conflict(ex.Message); }
-            catch (TumblrApiException ex) when (ex.Kind != TumblrErrorKind.NotFound) { throw Bad($"Tumblr refused ({ex.Code}): {ex.Message}"); }
+            catch (TumblrApiException ex) when (ex.Kind == TumblrErrorKind.NotFound) { alreadyGone = true; }
+            catch (TumblrApiException ex) { throw Bad($"Tumblr refused ({ex.Code}): {ex.Message}"); }
             DateTime now = DateTime.UtcNow;
             var summary = Store.Mutate(s =>
             {
-                var post = s.FindPost(postId)!;
+                var post = s.FindPost(postId) ?? throw NotFound("No such post.");
                 post.Status = PostStatus.Removed;
-                post.LastError = $"Deleted from Tumblr on {now:yyyy-MM-dd HH:mm} UTC.";
+                post.LastError = alreadyGone
+                    ? $"Already gone from Tumblr when deleted on {now:yyyy-MM-dd HH:mm} UTC."
+                    : $"Deleted from Tumblr on {now:yyyy-MM-dd HH:mm} UTC.";
                 s.Touch(post, now);
-                s.AddEvent(EventLevel.Info, "post.deleted", $"@{target.BlogName}: deleted a post from Tumblr.", post.BlogId, post.PostId, now);
+                s.AddEvent(EventLevel.Info, "post.deleted", alreadyGone
+                    ? $"@{target.BlogName}: a post was already gone from Tumblr; marked removed."
+                    : $"@{target.BlogName}: deleted a post from Tumblr.", post.BlogId, post.PostId, now);
                 return OmniTumblrViews.Summary(post, s.Blog(post.BlogId));
             });
             await Respond(req, summary);
@@ -1454,13 +1551,30 @@ h1{{margin:0 0 8px;font-size:20px;color:{accent}}}p{{margin:0;color:#b3c2ad}}sma
         {
             var body = Body(req);
             string blogId = Required(body, "blogId");
-            string fileName = Path.GetFileName(Required(body, "fileName"));
-            string path = Path.Combine(service.ContentSources!.LibraryDirectoryFor(blogId), fileName);
+            string fileName = Required(body, "fileName");
+            if (Store.Read(s => s.Blog(blogId)) == null) throw NotFound("No such blog.");
+            string path = LibraryFilePath(Store.LibraryDirectory, service.ContentSources!.LibraryDirectoryFor(blogId), fileName)
+                ?? throw NotFound("No such library file.");
             if (!File.Exists(path)) throw NotFound("No such library file.");
             bool inUse = Store.Read(s => s.PostsOf(blogId).Any(p => p.IsPending && p.Media.Any(m => string.Equals(m.Path, path, StringComparison.OrdinalIgnoreCase))));
             if (inUse) throw Conflict("A pending post uses this file; cancel or swap that post first.");
             File.Delete(path);
             await Respond(req, new { deleted = true });
+        }
+
+        /// <summary>
+        /// The media file a library request names, inside the blog's own folder directly under the library root; null when
+        /// the blog folder or the name would reach anywhere else (a rooted or ".." id, a path in the name) or it is not media.
+        /// </summary>
+        internal static string? LibraryFilePath(string libraryRoot, string blogDirectory, string fileName)
+        {
+            string root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(libraryRoot));
+            string dir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(blogDirectory));
+            if (!string.Equals(Path.GetDirectoryName(dir), root, StringComparison.OrdinalIgnoreCase)) return null;
+            string name = Path.GetFileName(fileName ?? "");
+            if (name.Length == 0 || !OmniTumblrMediaTools.IsSupported(name)) return null;
+            string path = Path.GetFullPath(Path.Combine(dir, name));
+            return string.Equals(Path.GetDirectoryName(path), dir, StringComparison.OrdinalIgnoreCase) ? path : null;
         }
 
         // ─────────────────────────────── Caption preview ───────────────────────────────
