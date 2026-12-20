@@ -12,13 +12,17 @@ namespace Omnipotent.Profiles.Permissions
             "Read agent history", "Conversations, runs, tasks, jobs, notifications, tools and attachments.", ProfileRank.Klives,
             implies: new[] { "status.view" }, sensitive: true);
 
-        public static readonly PermissionDef ChatUse = G.Define("chat.use", "Chat", PermissionTier.Act,
-            "Chat with the agent", "Send messages, steer, cancel and approve runs, resolve handoffs and upload attachments.",
-            ProfileRank.Klives, implies: new[] { "history.read" });
+        // Every agent run can use the host shell and run code in-process, so starting one is as strong
+        // as system.terminal.use and hostcontrol.use: Critical and flagged, never a routine grant.
+        public static readonly PermissionDef ChatUse = G.Define("chat.use", "Chat", PermissionTier.Critical,
+            "Chat with the agent", "Send messages, steer, cancel and approve runs, resolve handoffs and upload attachments. "
+            + "Agent runs have the server's shell and code execution, so this is administrator access to the host.",
+            ProfileRank.Klives, implies: new[] { "history.read" }, sensitive: true);
 
-        public static readonly PermissionDef JobsManage = G.Define("jobs.manage", "Jobs", PermissionTier.Act,
-            "Manage agent jobs", "Create, steer, stop and resume background jobs and cancel tasks.", ProfileRank.Klives,
-            implies: new[] { "history.read" });
+        public static readonly PermissionDef JobsManage = G.Define("jobs.manage", "Jobs", PermissionTier.Critical,
+            "Manage agent jobs", "Create, steer, stop and resume background jobs and cancel tasks. "
+            + "Jobs are agent runs with the server's shell and code execution, so this is administrator access to the host.",
+            ProfileRank.Klives, implies: new[] { "history.read" }, sensitive: true);
 
         public static readonly PermissionDef MemoriesRead = G.Define("memories.read", "Memory", PermissionTier.Read,
             "Read agent memory", "Everything the agent remembers.", ProfileRank.Klives, sensitive: true);

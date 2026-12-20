@@ -142,7 +142,11 @@ namespace Omnipotent.Services.KliveAgent
                                  && (!untilUtc.HasValue || m.CreatedAt <= untilUtc.Value))
                         .ToList();
 
-                if (string.IsNullOrWhiteSpace(query))
+                var queryTerms = (query ?? "").ToLowerInvariant()
+                    .Split(new[] { ' ', ',', '.', ';', ':', '?' }, StringSplitOptions.RemoveEmptyEntries)
+                    .Where(t => t.Length >= 2).ToList();
+
+                if (queryTerms.Count == 0)
                 {
                     // Windowed browse orders by time (newest first) — the caller asked "what's from
                     // this period", not "what's most important overall".
@@ -153,9 +157,6 @@ namespace Omnipotent.Services.KliveAgent
                         .ToList();
                 }
 
-                var queryTerms = query.ToLowerInvariant()
-                    .Split(new[] { ' ', ',', '.', ';', ':', '?' }, StringSplitOptions.RemoveEmptyEntries)
-                    .Where(t => t.Length >= 2).ToList();
                 var corpus = candidates.Select(m =>
                     ((m.Content ?? "") + " " + string.Join(" ", m.Tags ?? new List<string>())).ToLowerInvariant()).ToList();
                 double avgLen = corpus.Count == 0 ? 1 : corpus.Average(c => c.Length);
@@ -167,9 +168,11 @@ namespace Omnipotent.Services.KliveAgent
                     {
                         var doc = corpus[i];
                         double bm25 = Bm25Score(queryTerms, doc, N, df, avgLen);
-                        return new { Memory = m, Score = bm25 + m.Importance * 0.5 + RecencyBoost(m.CreatedAt) };
+                        return new { Memory = m, Bm25 = bm25, Score = bm25 + m.Importance * 0.5 + RecencyBoost(m.CreatedAt) };
                     })
-                    .Where(x => x.Score > 0)
+                    // Importance and recency only rank memories the query matched; on their own they
+                    // would let every memory through as "recalled".
+                    .Where(x => x.Bm25 > 0)
                     .OrderByDescending(x => x.Score)
                     .ThenByDescending(x => x.Memory.CreatedAt)
                     .Take(maxResults)
@@ -227,9 +230,22 @@ namespace Omnipotent.Services.KliveAgent
 
         public async Task<bool> DeleteMemoryAsync(string id)
         {
-            var path = Path.Combine(
-                OmniPaths.GetPath(OmniPaths.GlobalPaths.KliveAgentMemoriesDirectory),
-                $"{id}.json");
+            if (string.IsNullOrWhiteSpace(id)) return false;
+            if (!cacheLoaded) await LoadCacheAsync();
+
+            // The id arrives from a route body: only a memory this store loaded may be deleted, and the
+            // resolved file must stay inside the memories folder (a '..' or rooted id would escape it).
+            await cacheLock.WaitAsync();
+            try
+            {
+                if (!cachedMemories.Any(m => m.Id == id)) return false;
+            }
+            finally { cacheLock.Release(); }
+
+            var dir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(
+                OmniPaths.GetPath(OmniPaths.GlobalPaths.KliveAgentMemoriesDirectory)));
+            var path = Path.GetFullPath(Path.Combine(dir, $"{id}.json"));
+            if (!string.Equals(Path.GetDirectoryName(path), dir, StringComparison.OrdinalIgnoreCase)) return false;
 
             if (!File.Exists(path)) return false;
 
@@ -259,7 +275,11 @@ namespace Omnipotent.Services.KliveAgent
                     .Where(m => m.MemoryType == "shortcut")
                     .ToList();
 
-                if (string.IsNullOrWhiteSpace(query))
+                var queryTerms = (query ?? "").ToLowerInvariant()
+                    .Split(new[] { ' ', ',', '.', ';', ':', '?' }, StringSplitOptions.RemoveEmptyEntries)
+                    .Where(t => t.Length >= 2).ToList();
+
+                if (queryTerms.Count == 0)
                 {
                     return shortcuts
                         .OrderByDescending(m => m.Importance)
@@ -268,9 +288,6 @@ namespace Omnipotent.Services.KliveAgent
                         .ToList();
                 }
 
-                var queryTerms = query.ToLowerInvariant()
-                    .Split(new[] { ' ', ',', '.', ';', ':', '?' }, StringSplitOptions.RemoveEmptyEntries)
-                    .Where(t => t.Length >= 2).ToList();
                 var corpus = shortcuts.Select(m =>
                     ((m.Title ?? "") + " " + (m.Content ?? "") + " " +
                      string.Join(" ", m.Tags ?? new List<string>())).ToLowerInvariant()).ToList();
@@ -283,9 +300,9 @@ namespace Omnipotent.Services.KliveAgent
                     {
                         var doc = corpus[i];
                         double bm25 = Bm25Score(queryTerms, doc, N, df, avgLen);
-                        return new { Memory = m, Score = bm25 + m.Importance * 0.5 };
+                        return new { Memory = m, Bm25 = bm25, Score = bm25 + m.Importance * 0.5 };
                     })
-                    .Where(x => x.Score > 0)
+                    .Where(x => x.Bm25 > 0)
                     .OrderByDescending(x => x.Score)
                     .ThenByDescending(x => x.Memory.CreatedAt)
                     .Take(maxResults)
