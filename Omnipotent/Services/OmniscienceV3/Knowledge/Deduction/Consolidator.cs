@@ -347,11 +347,17 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Deduction
             foreach (var p in past)
             {
                 var target = runs.Where(r => Key(r.Claims[0]) == Key(p) && r.Claims.Min(c => c.AssertedAtMs) <= p.AssertedAtMs).OrderByDescending(r => r.Claims.Max(c => c.AssertedAtMs)).FirstOrDefault();
-                var end = p.ValidTo ?? new TimeInterval(target?.Claims.Max(c => c.AssertedAtMs) ?? long.MinValue, p.AssertedAtMs);
+                // It ended after the run was last said to hold before p; claims after p (the value came back) are no bound,
+                // and taking them made the interval end before it started, which threw for the person's whole consolidation.
+                var end = p.ValidTo ?? new TimeInterval(
+                    target?.Claims.Where(c => !IsPast(c) && c.AssertedAtMs <= p.AssertedAtMs).Select(c => c.AssertedAtMs).DefaultIfEmpty(long.MinValue).Max() ?? long.MinValue,
+                    p.AssertedAtMs);
                 if (target != null)
                 {
                     target.Claims.Add(p);
-                    if (target.ValidTo == null || target.ValidTo.Value.LatestMs > end.LatestMs) target.ValidTo = end;
+                    // Said to hold again after p: the run is current, so p does not end it.
+                    bool resumed = target.Claims.Any(c => !IsPast(c) && c.AssertedAtMs > p.AssertedAtMs);
+                    if (!resumed && (target.ValidTo == null || target.ValidTo.Value.LatestMs > end.LatestMs)) target.ValidTo = end;
                 }
                 else
                 {

@@ -542,15 +542,46 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Api
             }
             args.Add(("$l", limit + 1));
             var plans = Module<PlansModule>();
-            List<(string Id, string Owner, long? Earliest)> rows;
+            // Rows are rendered from kn_plans, which the projection keeps whole: rebuilding every owner's plans from their facts
+            // on the request (a 5,000-fact query and a read per plan, for each of up to 500 owners) made the page take minutes.
+            List<(PlanRecord Plan, long? Earliest)> rows;
+            Dictionary<string, int> evidenceCounts;
             using (var c = Rt.Stores.Intel.OpenRead())
-                rows = c.Query(null, $"SELECT plan_id, owner_person_id, {PlanOrder} FROM kn_plans WHERE {string.Join(" AND ", where.Select(w => "(" + w + ")"))} ORDER BY {PlanOrder}, plan_id LIMIT $l",
-                    r => (r.GetString(0), r.GetString(1), r.GetInt64OrNull(2)), args.ToArray());
+            {
+                rows = c.Query(null, $"""
+                    SELECT plan_id, kind, subtype, owner_person_id, counterparty_person_id, involves_klives, klives_promised, title, scheduled_earliest_ms, scheduled_latest_ms,
+                           local_zone, all_day, firmness, status, recurrence, month, day, year, assertion_id, natural_key, evidence_json, conversation_id, guild_id, platform,
+                           said_at_ms, {PlanOrder}
+                    FROM kn_plans WHERE {string.Join(" AND ", where.Select(w => "(" + w + ")"))} ORDER BY {PlanOrder}, plan_id LIMIT $l
+                    """, r => (PlanRow(r), r.GetInt64OrNull(25)), args.ToArray());
+                var assertions = rows.Take(limit).Select(r => r.Plan.AssertionId).Where(a => a.Length > 0).Distinct(StringComparer.Ordinal).ToList();
+                evidenceCounts = c.QueryIn(null, "SELECT assertion_id, COUNT(*) FROM assertion_evidence WHERE assertion_id IN ({keys}) GROUP BY assertion_id", assertions,
+                    r => (r.GetString(0), r.GetInt32(1))).ToDictionary(x => x.Item1, x => x.Item2, StringComparer.Ordinal);
+            }
             long now = Rt.Clock.NowMs;
-            var built = rows.Select(r => r.Owner).Distinct().SelectMany(o => plans.Build(o, now)).ToDictionary(p => p.PlanId, StringComparer.Ordinal);
-            var items = rows.Take(limit).Where(r => built.ContainsKey(r.Id)).Select(r => plans.ToDto(built[r.Id], now)).ToList();
-            string? next = rows.Count > limit ? (rows[limit - 1].Earliest ?? 0).ToString(CultureInfo.InvariantCulture) + "|" + rows[limit - 1].Id : null;
+            var items = rows.Take(limit).Select(r => plans.ToDto(r.Plan, now) with
+            {
+                EvidenceCount = evidenceCounts.TryGetValue(r.Plan.AssertionId, out int n) ? n : r.Plan.Evidence.Count,
+            }).ToList();
+            string? next = rows.Count > limit ? (rows[limit - 1].Earliest ?? 0).ToString(CultureInfo.InvariantCulture) + "|" + rows[limit - 1].Plan.PlanId : null;
             return (items, next);
+        }
+
+        /// <summary>A stored plan as the projection wrote it. Cancelled and done are final, so they are read from the stored
+        /// status; everything time-dependent is recomputed from the schedule when it is shown.</summary>
+        private static PlanRecord PlanRow(Microsoft.Data.Sqlite.SqliteDataReader r)
+        {
+            long? earliest = r.GetInt64OrNull(8), latest = r.GetInt64OrNull(9);
+            Temporal.TimeInterval? scheduled = earliest == null && latest == null ? null : new Temporal.TimeInterval(earliest ?? long.MinValue, latest ?? long.MaxValue);
+            string status = r.GetString(13);
+            List<EvidenceRef> evidence;
+            try { evidence = JsonSerializer.Deserialize<List<EvidenceRef>>(r.GetString(20), KernelJson.Options) ?? new(); }
+            catch (JsonException) { evidence = new(); }
+            int? Int(int i) => r.IsDBNull(i) ? null : r.GetInt32(i);
+            return new PlanRecord(r.GetString(0), r.GetString(1), r.GetStringOrNull(2), r.GetString(3), r.GetStringOrNull(4), r.GetInt32(5) == 1, r.GetInt32(6) == 1, r.GetString(7),
+                scheduled, r.GetStringOrNull(10), r.GetInt32(11) == 1, r.GetString(12), Cancelled: status == PlanStatuses.Cancelled,
+                Done: status is PlanStatuses.Kept or PlanStatuses.Past, Rescheduled: false, r.GetStringOrNull(14), Int(15), Int(16), Int(17), r.GetStringOrNull(18) ?? "",
+                r.GetString(19), evidence, r.GetStringOrNull(21), r.GetStringOrNull(22), r.GetStringOrNull(23), r.GetInt64OrNull(24));
         }
 
         private IReadOnlyList<StandingQuestionDto> Standing()

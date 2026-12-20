@@ -42,6 +42,9 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Entities
     {
         public const int MinIndependentSignals = 2;
         public const string JudgeVersion = "identity.judge@1";
+        /// <summary>How many URLs two accounts both shared are looked up for how rare they are (each look reads the embeds).</summary>
+        internal const int MaxSharedUrlChecks = 20;
+        private const int SharersPage = 2_000;
         private static readonly Regex UrlPattern = new(@"https?://[^\s<>()""']+", RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
         private readonly KnowledgeKit kit;
@@ -122,7 +125,8 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Entities
 
                 var urlsA = UrlsOf(c, a);
                 var urlsB = UrlsOf(c, b);
-                var common = urlsA.Intersect(urlsB, StringComparer.Ordinal).Where(u => Sharers(c, u) <= 3).ToList();
+                var common = urlsA.Intersect(urlsB, StringComparer.Ordinal).OrderBy(u => u, StringComparer.Ordinal).Take(MaxSharedUrlChecks)
+                    .Where(u => Sharers(c, u) <= 3).ToList();
                 if (common.Count > 0) signals.Add(new LinkSignal("rare_urls", Math.Round(1 - 1.0 / (1 + common.Count), 3), $"{common.Count} rare URL(s) both shared, e.g. {common[0]}"));
 
                 // Activity periods: alts tend not to overlap, and one often takes over when the other stops.
@@ -184,14 +188,32 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Entities
                     .SelectMany(t => t == null ? Array.Empty<string?>() : UrlPattern.Matches(t).Select(m => NormalizeUrl(m.Value)).ToArray()))
                 .OfType<string>().ToHashSet(StringComparer.Ordinal);
 
-        private static long Sharers(Microsoft.Data.Sqlite.SqliteConnection c, string normalizedUrl)
+        /// <summary>
+        /// How many accounts shared the URL in an unfurled embed, counted up to four (more is not rare). Rows are looked for by
+        /// the URL's host and path, which the stored URL carries as they are, and every one of them is read: 500 arbitrary
+        /// rows of the host used to stand for the count, so a link shared by dozens on a busy host counted as rare.
+        /// </summary>
+        internal static long Sharers(Microsoft.Data.Sqlite.SqliteConnection c, string normalizedUrl)
         {
-            string host = normalizedUrl.Split('/')[0];
-            int authors = c.Query(null, "SELECT DISTINCT m.author_identity_id, e.url FROM message_embeds e JOIN messages m ON m.message_id=e.message_id WHERE e.url LIKE $p LIMIT 500",
-                    r => (r.GetString(0), NormalizeUrl(r.GetString(1))), ("$p", "%" + host + "%"))
-                .Where(x => x.Item2 == normalizedUrl).Select(x => x.Item1).Distinct(StringComparer.Ordinal).Count();
+            int query = normalizedUrl.IndexOf('?');
+            string pattern = "%" + (query < 0 ? normalizedUrl : normalizedUrl[..query]) + "%";
+            // The longest kept parameter narrows it further ("watch" is every video; "v=…" is one), whatever order they came in.
+            if (query >= 0 && normalizedUrl[(query + 1)..].Split('&').OrderByDescending(x => x.Length).FirstOrDefault() is { Length: > 0 } param) pattern += param + "%";
+            var authors = new HashSet<string>(StringComparer.Ordinal);
+            long after = 0;
+            while (true)
+            {
+                var page = c.Query(null, """
+                    SELECT e.rowid, m.author_identity_id, e.url FROM message_embeds e JOIN messages m ON m.message_id=e.message_id
+                    WHERE e.rowid > $after AND e.url LIKE $p ORDER BY e.rowid LIMIT $l
+                    """, r => (Row: r.GetInt64(0), Author: r.GetString(1), Url: r.GetString(2)), ("$after", after), ("$p", pattern), ("$l", SharersPage));
+                foreach (var row in page)
+                    if (NormalizeUrl(row.Url) == normalizedUrl) authors.Add(row.Author);
+                if (authors.Count > 3 || page.Count < SharersPage) break;
+                after = page[^1].Row;
+            }
             // A link that only appears in message text was never unfurled: the two accounts sharing it are the minimum.
-            return Math.Max(2, authors);
+            return Math.Max(2, authors.Count);
         }
 
         private static HashSet<int> Months(Microsoft.Data.Sqlite.SqliteConnection c, string identity) =>

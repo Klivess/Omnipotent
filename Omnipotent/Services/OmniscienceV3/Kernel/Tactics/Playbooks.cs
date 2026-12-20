@@ -45,8 +45,12 @@ namespace Omnipotent.Services.OmniscienceV3.Kernel.Tactics
     public sealed class PlaybookEngine
     {
         public static readonly TimeSpan DefaultMinInterval = TimeSpan.FromMinutes(1);
-        private static readonly string[] ForbiddenEventTopics = { "tactic.", "readmodel.", "stream." };
+        // Topics a playbook's own runs publish (or that flood the stream): a playbook listening to one triggers itself.
+        private static readonly string[] ForbiddenEventTopics = { "tactic.", "readmodel.", "stream.", "job." };
         private const string EventCursor = "playbook-events";
+        private const int EventBatch = 2000;
+        /// <summary>How long one tick may spend catching up on the stream before it leaves the rest to the next.</summary>
+        private static readonly TimeSpan EventBudget = TimeSpan.FromSeconds(20);
 
         private readonly TacticRunner runner;
 
@@ -97,12 +101,21 @@ namespace Omnipotent.Services.OmniscienceV3.Kernel.Tactics
                     break;
                 case PlaybookTriggerKind.Event:
                     if (string.IsNullOrWhiteSpace(trigger.Topic)) problems.Add("An event trigger needs a topic.");
-                    else if (ForbiddenEventTopics.Any(t => trigger.Topic.StartsWith(t, StringComparison.Ordinal)))
+                    else if (OverlapsForbidden(trigger.Topic))
                         problems.Add($"Event triggers cannot listen to '{trigger.Topic}': playbooks would trigger themselves.");
+                    if (trigger.MinIntervalMs is long min && min < (long)DefaultMinInterval.TotalMilliseconds)
+                        problems.Add("An event trigger cannot fire more often than once a minute.");
                     break;
             }
             return problems;
         }
+
+        /// <summary>True when a trigger topic (a prefix) would match a forbidden topic: one that extends it, or one it is
+        /// a prefix of ("tactic" and "t" match every tactic.* event just as "tactic.finished" does).</summary>
+        private static bool OverlapsForbidden(string topic) =>
+            ForbiddenEventTopics.Any(t => topic.StartsWith(t, StringComparison.Ordinal) || t.StartsWith(topic, StringComparison.Ordinal));
+
+        private static bool IsForbiddenEvent(string topic) => ForbiddenEventTopics.Any(t => topic.StartsWith(t, StringComparison.Ordinal));
 
         public async Task<Playbook> SaveAsync(string? id, string name, PlaybookDefinition definition, PlaybookTrigger trigger, bool enabled, string actor, CancellationToken ct = default)
         {
@@ -189,6 +202,26 @@ namespace Omnipotent.Services.OmniscienceV3.Kernel.Tactics
         internal async Task<string?> ExecuteRunAsync(JobContext job)
         {
             string runId = job.Job.SubjectId ?? throw new JobFailureException(ErrorClass.Permanent, "Playbook job without a run id.");
+            // A failure that dead-letters the job ends the run too, or its history shows it running forever. Stalls and
+            // reclaims, which end the job outside this handler, are closed by TacticRunner.ReconcileDeadJobsAsync.
+            try
+            {
+                return await ExecuteRunCoreAsync(job, runId).ConfigureAwait(false);
+            }
+            catch (JobFailureException ex) when (ex.Class == ErrorClass.Permanent || job.Job.Attempts >= job.Job.MaxAttempts)
+            {
+                await FinishAsync(runId, "failed", ex.Message, CancellationToken.None).ConfigureAwait(false);
+                throw;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException && job.Job.Attempts >= job.Job.MaxAttempts)
+            {
+                await FinishAsync(runId, "failed", $"{ex.GetType().Name}: {ex.Message}", CancellationToken.None).ConfigureAwait(false);
+                throw;
+            }
+        }
+
+        private async Task<string?> ExecuteRunCoreAsync(JobContext job, string runId)
+        {
             var run = GetRun(runId) ?? throw new JobFailureException(ErrorClass.Permanent, $"Playbook run {runId} no longer exists.");
             if (run.State is "succeeded" or "failed" or "cancelled") return null;
             var playbook = Get(run.PlaybookId);
@@ -306,6 +339,7 @@ namespace Omnipotent.Services.OmniscienceV3.Kernel.Tactics
         /// </summary>
         internal async Task<string?> TickAsync(JobContext job)
         {
+            await ReconcileDeadJobsAsync(job.Cancellation).ConfigureAwait(false);
             long now = Context.Clock.NowMs;
             var zone = Context.Settings.KlivesZone;
             var playbooks = List().Where(p => p.Enabled).ToList();
@@ -325,31 +359,75 @@ namespace Omnipotent.Services.OmniscienceV3.Kernel.Tactics
             long cursor;
             using (var c = Context.Stores.Intel.OpenRead())
                 cursor = c.Scalar<long?>(null, "SELECT value FROM tactics_cursors WHERE name=$n", ("$n", EventCursor)) ?? Context.Events.Bounds().LatestEver;
-            var events = Context.Events.Replay(cursor, 1000);
-            var lastRun = eventPlaybooks.ToDictionary(p => p.Id, p => p.LastRunMs ?? 0, StringComparer.Ordinal);
-            foreach (var ev in events)
+            if (eventPlaybooks.Count == 0)
             {
-                foreach (var p in eventPlaybooks)
-                {
-                    var t = p.Trigger;
-                    if (t.Topic == null || !ev.Topic.StartsWith(t.Topic, StringComparison.Ordinal)) continue;
-                    long minInterval = t.MinIntervalMs ?? (long)DefaultMinInterval.TotalMilliseconds;
-                    if (now - lastRun[p.Id] < minInterval) continue;
-                    using var doc = JsonDocument.Parse(ev.PayloadJson);
-                    if (!Matches(doc.RootElement, t.Match)) continue;
-                    await StartAsync(p.Id, $"event:{ev.EventId}", doc.RootElement.Clone(), job.Cancellation).ConfigureAwait(false);
-                    await MarkRunAsync(p.Id, now, job.Cancellation).ConfigureAwait(false);
-                    lastRun[p.Id] = now;
-                    started++;
-                }
-                cursor = ev.EventId;
+                // Nothing listens: skip to the head instead of reading the stream for nobody.
+                await SaveCursorAsync(Math.Max(cursor, Context.Events.Bounds().LatestEver), job.Cancellation).ConfigureAwait(false);
+                return JsonSerializer.Serialize(new { started }, KernelJson.Options);
             }
-            long newCursor = events.Count > 0 ? cursor : Math.Max(cursor, 0);
-            await Context.Stores.Intel.WriteAsync((c, tx) => c.Exec(tx,
-                "INSERT INTO tactics_cursors(name, value) VALUES($n,$v) ON CONFLICT(name) DO UPDATE SET value=MAX(value, excluded.value)",
-                ("$n", EventCursor), ("$v", newCursor)), job.Cancellation).ConfigureAwait(false);
-            return JsonSerializer.Serialize(new { started }, KernelJson.Options);
+            var bounds = Context.Events.Bounds();
+            if (!bounds.IsEmpty && cursor < bounds.Oldest - 1)
+                Context.Log($"[OmniscienceV3] event playbooks fell behind the stream's retention: events {cursor + 1}-{bounds.Oldest - 1} were pruned before they were read.");
+            var lastRun = eventPlaybooks.ToDictionary(p => p.Id, p => p.LastRunMs ?? 0, StringComparer.Ordinal);
+            // Read until caught up (within a budget): one fixed batch a minute fell ever further behind whenever more events
+            // than that were published, and past the stream's retention the ones it should have fired on were pruned unread.
+            var budget = System.Diagnostics.Stopwatch.StartNew();
+            int read = 0;
+            while (true)
+            {
+                var events = Context.Events.Replay(cursor, EventBatch);
+                foreach (var ev in events)
+                {
+                    cursor = ev.EventId;
+                    if (IsForbiddenEvent(ev.Topic)) continue; // a playbook's own runs (or saved before the guard) never trigger one
+                    foreach (var p in eventPlaybooks)
+                    {
+                        var t = p.Trigger;
+                        if (string.IsNullOrEmpty(t.Topic) || !ev.Topic.StartsWith(t.Topic, StringComparison.Ordinal)) continue;
+                        long minInterval = Math.Max(t.MinIntervalMs ?? 0, (long)DefaultMinInterval.TotalMilliseconds);
+                        if (now - lastRun[p.Id] < minInterval) continue;
+                        using var doc = JsonDocument.Parse(ev.PayloadJson);
+                        if (!Matches(doc.RootElement, t.Match)) continue;
+                        await StartAsync(p.Id, $"event:{ev.EventId}", doc.RootElement.Clone(), job.Cancellation).ConfigureAwait(false);
+                        await MarkRunAsync(p.Id, now, job.Cancellation).ConfigureAwait(false);
+                        lastRun[p.Id] = now;
+                        started++;
+                    }
+                }
+                read += events.Count;
+                await SaveCursorAsync(Math.Max(cursor, 0), job.Cancellation).ConfigureAwait(false);
+                if (events.Count < EventBatch || budget.Elapsed > EventBudget) break;
+                job.Cancellation.ThrowIfCancellationRequested();
+            }
+            return JsonSerializer.Serialize(new { started, eventsRead = read }, KernelJson.Options);
         }
+
+        /// <summary>Closes tactic runs and playbook runs whose job died outside their handler (stall stop, expired lease,
+        /// restart on the last attempt), so neither stands "running" for ever.</summary>
+        private async Task ReconcileDeadJobsAsync(CancellationToken ct)
+        {
+            try
+            {
+                await runner.ReconcileDeadJobsAsync(ct).ConfigureAwait(false);
+                List<(string RunId, string? Error)> orphans;
+                using (var c = Context.Stores.Intel.OpenRead())
+                    orphans = c.Query(null, """
+                        SELECT p.playbook_run_id, j.error_message FROM playbook_runs p JOIN jobs j ON j.job_id = p.job_id
+                        WHERE p.state IN ('queued','running') AND j.state='dead' LIMIT 200
+                        """, r => (r.GetString(0), r.GetStringOrNull(1)));
+                foreach (var (runId, error) in orphans)
+                    await FinishAsync(runId, "failed", $"Its job ended without finishing it: {error ?? "no error on record"}", ct).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                Context.LogError("[OmniscienceV3] closing runs whose job died failed; playbooks still fire.", ex);
+            }
+        }
+
+        private Task SaveCursorAsync(long value, CancellationToken ct) =>
+            Context.Stores.Intel.WriteAsync((c, tx) => c.Exec(tx,
+                "INSERT INTO tactics_cursors(name, value) VALUES($n,$v) ON CONFLICT(name) DO UPDATE SET value=MAX(value, excluded.value)",
+                ("$n", EventCursor), ("$v", value)), ct);
 
         private Task MarkRunAsync(string playbookId, long now, CancellationToken ct) =>
             Context.Stores.Operator.WriteAsync((c, tx) => c.Exec(tx, "UPDATE playbooks SET last_run_ms=$n WHERE playbook_id=$p", ("$n", now), ("$p", playbookId)), ct);

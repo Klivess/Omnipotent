@@ -24,19 +24,25 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Entities
         {
             string canonical = kit.Corpus.Canonical(personId);
             var withEntity = claims.Where(c => c.Entity?.Name is { Length: > 0 } && c.SubjectPersonId == canonical && c.Polarity == Polarity.Affirmed).ToList();
-            var clusters = new List<List<VerifiedClaim>>();
+            // Each cluster is compared by the distinct normalised names it holds, each normalised once: comparing every claim
+            // with every member of every earlier cluster, normalising both each time, was quadratic in the claims.
+            var clusters = new List<(List<VerifiedClaim> Claims, HashSet<string> Names)>();
             foreach (var c in withEntity.OrderBy(c => c.AssertedAtMs))
             {
                 string name = NaturalKeys.Normalize(c.Entity!.Name);
-                var target = clusters.FirstOrDefault(cl => cl.Any(x => NaturalKeys.Normalize(x.Entity!.Name) == name
-                                                                        || (name.Length >= 4 && TextMatch.BestSubstringSimilarity(name, NaturalKeys.Normalize(x.Entity!.Name)) >= 0.9
-                                                                            && Math.Abs(name.Length - NaturalKeys.Normalize(x.Entity!.Name).Length) <= 2)));
-                if (target == null) clusters.Add(new List<VerifiedClaim> { c });
-                else target.Add(c);
+                int target = clusters.FindIndex(cl => cl.Names.Contains(name)
+                                                      || (name.Length >= 4 && cl.Names.Any(x => Math.Abs(name.Length - x.Length) <= 2 && TextMatch.BestSubstringSimilarity(name, x) >= 0.9)));
+                if (target < 0) clusters.Add((new List<VerifiedClaim> { c }, new HashSet<string>(StringComparer.Ordinal) { name }));
+                else
+                {
+                    clusters[target].Claims.Add(c);
+                    clusters[target].Names.Add(name);
+                }
             }
             long now = kit.Context.Clock.NowMs;
             var liveIds = new List<string>();
-            foreach (var cluster in clusters)
+            var rows = new List<(string Id, string Kind, string Name, string Attributes, long First, long Last, int Mentions, string Evidence)>();
+            foreach (var (cluster, _) in clusters)
             {
                 var name = cluster.GroupBy(c => c.Entity!.Name!.Trim()).OrderByDescending(g => g.Count()).ThenBy(g => g.Key, StringComparer.Ordinal).First().Key;
                 string kind = cluster.Select(c => (c.Entity!.Kind ?? "other").Trim().ToLowerInvariant()).GroupBy(k => k).OrderByDescending(g => g.Count()).ThenBy(g => g.Key, StringComparer.Ordinal).First().Key;
@@ -48,20 +54,23 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Entities
                     .Select(e => new { e.MessageId, e.Version, e.Quote, e.SentAtMs }).OrderBy(e => e.SentAtMs).ToList();
                 string id = NaturalKeys.Id("en", canonical + "|" + NaturalKeys.Normalize(name), 20);
                 liveIds.Add(id);
-                await kit.Context.Stores.Intel.WriteAsync((c, tx) => c.Exec(tx, """
-                    INSERT INTO kn_entities(entity_id, owner_person_id, kind, name, name_norm, attributes_json, first_evidence_ms, last_evidence_ms, mentions, evidence_json,
-                        status, updated_at_ms, source_seq)
-                    VALUES($id,$o,$k,$n,$nn,$a,$f,$l,$m,$e,'active',$now,$seq)
-                    ON CONFLICT(entity_id) DO UPDATE SET kind=excluded.kind, name=excluded.name, attributes_json=excluded.attributes_json, first_evidence_ms=excluded.first_evidence_ms,
-                        last_evidence_ms=excluded.last_evidence_ms, mentions=excluded.mentions, evidence_json=excluded.evidence_json, status='active',
-                        updated_at_ms=excluded.updated_at_ms, source_seq=excluded.source_seq
-                    """, ("$id", id), ("$o", canonical), ("$k", kind), ("$n", name), ("$nn", NaturalKeys.Normalize(name)),
-                    ("$a", JsonSerializer.Serialize(descriptors, KernelJson.Options)), ("$f", evidence.Min(e => e.SentAtMs)), ("$l", evidence.Max(e => e.SentAtMs)),
-                    ("$m", evidence.Count), ("$e", JsonSerializer.Serialize(evidence.Take(50), KernelJson.Options)), ("$now", now), ("$seq", sourceSeq)), ct).ConfigureAwait(false);
+                rows.Add((id, kind, name, JsonSerializer.Serialize(descriptors, KernelJson.Options), evidence.Min(e => e.SentAtMs), evidence.Max(e => e.SentAtMs), evidence.Count,
+                    JsonSerializer.Serialize(evidence.Take(50), KernelJson.Options)));
             }
-            // Entities whose evidence is gone (edited, deleted, merged away) are retracted, not deleted.
+            // One write for the whole person (it was one per entity on the store's single writer, after every slice).
             await kit.Context.Stores.Intel.WriteAsync((c, tx) =>
             {
+                foreach (var r in rows)
+                    c.Exec(tx, """
+                        INSERT INTO kn_entities(entity_id, owner_person_id, kind, name, name_norm, attributes_json, first_evidence_ms, last_evidence_ms, mentions, evidence_json,
+                            status, updated_at_ms, source_seq)
+                        VALUES($id,$o,$k,$n,$nn,$a,$f,$l,$m,$e,'active',$now,$seq)
+                        ON CONFLICT(entity_id) DO UPDATE SET kind=excluded.kind, name=excluded.name, attributes_json=excluded.attributes_json, first_evidence_ms=excluded.first_evidence_ms,
+                            last_evidence_ms=excluded.last_evidence_ms, mentions=excluded.mentions, evidence_json=excluded.evidence_json, status='active',
+                            updated_at_ms=excluded.updated_at_ms, source_seq=excluded.source_seq
+                        """, ("$id", r.Id), ("$o", canonical), ("$k", r.Kind), ("$n", r.Name), ("$nn", NaturalKeys.Normalize(r.Name)),
+                        ("$a", r.Attributes), ("$f", r.First), ("$l", r.Last), ("$m", r.Mentions), ("$e", r.Evidence), ("$now", now), ("$seq", sourceSeq));
+                // Entities whose evidence is gone (edited, deleted, merged away) are retracted, not deleted.
                 var existing = c.Query(tx, "SELECT entity_id FROM kn_entities WHERE owner_person_id=$o AND status='active'", r => r.GetString(0), ("$o", canonical));
                 foreach (var stale in existing.Except(liveIds, StringComparer.Ordinal))
                     c.Exec(tx, "UPDATE kn_entities SET status='retracted', updated_at_ms=$n WHERE entity_id=$i", ("$n", now), ("$i", stale));

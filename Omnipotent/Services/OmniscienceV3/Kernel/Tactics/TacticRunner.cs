@@ -381,6 +381,24 @@ CREATE TABLE tactics_cursors(
             }
         }
 
+        /// <summary>
+        /// Fails the runs whose job is dead while the run still says queued or running. The handler finishes a run only when
+        /// its own code fails it; a stall stop, an expired lease or a restart during the last attempt dead-letters the job
+        /// without it, and the run (and any playbook step waiting on it) then stood "running" for ever. Returns how many.
+        /// </summary>
+        internal async Task<int> ReconcileDeadJobsAsync(CancellationToken ct)
+        {
+            List<(string RunId, string TacticKey, string? Error)> orphans;
+            using (var c = Context.Stores.Intel.OpenRead())
+                orphans = c.Query(null, """
+                    SELECT r.run_id, r.tactic_key, j.error_message FROM tactic_runs r JOIN jobs j ON j.job_id = r.job_id
+                    WHERE r.state IN ('queued','running') AND j.state='dead' LIMIT 200
+                    """, r => (r.GetString(0), r.GetString(1), r.GetStringOrNull(2)));
+            foreach (var (runId, tacticKey, error) in orphans)
+                await FinishAsync(runId, tacticKey, TacticRunStates.Failed, null, $"Its job ended without finishing it: {error ?? "no error on record"}", ct).ConfigureAwait(false);
+            return orphans.Count;
+        }
+
         private Task PublishAsync(string topic, string runId, string tacticKey, object detail, CancellationToken ct) =>
             Context.Events.PublishAsync(topic, new { runId, tactic = tacticKey, detail }, ct);
 
