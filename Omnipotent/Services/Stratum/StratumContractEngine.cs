@@ -74,6 +74,46 @@ namespace Omnipotent.Services.Stratum
             return new[] { x, y, z };
         }
 
+        /// <summary>
+        /// The rotation, as Euler XYZ degrees in the same convention, that takes a host's local frame
+        /// to an object whose world rotation is <paramref name="worldRotDeg"/>: R_host⁻¹ · R_world.
+        /// Subtracting the Euler triples is only right when both turn about one shared axis.
+        /// </summary>
+        public static double[] RelativeRotationDeg(double[] worldRotDeg, double[] hostRotDeg)
+        {
+            // Columns of the relative matrix are the world object's basis vectors seen from the host.
+            var cols = new double[3][];
+            for (int i = 0; i < 3; i++)
+            {
+                var e = new double[3];
+                e[i] = 1;
+                cols[i] = RotateEulerXyzInverseDeg(RotateEulerXyzDeg(e, worldRotDeg), hostRotDeg);
+            }
+            double M(int r, int c) => cols[c][r];
+
+            // M = Rz(c)·Ry(b)·Rx(a): M20 = -sin b, M21 = cos b sin a, M22 = cos b cos a, M10 = sin c cos b, M00 = cos c cos b.
+            double cb = Math.Sqrt(M(0, 0) * M(0, 0) + M(1, 0) * M(1, 0));
+            double a, b = Math.Atan2(-M(2, 0), cb), c;
+            if (cb > 1e-9)
+            {
+                a = Math.Atan2(M(2, 1), M(2, 2));
+                c = Math.Atan2(M(1, 0), M(0, 0));
+            }
+            else
+            {
+                // Gimbal lock: only a ± c is defined; put it all in a (c = 0, so M = Ry·Rx).
+                c = 0;
+                a = Math.Atan2(-M(1, 2), M(1, 1));
+            }
+            return new[] { Deg(a), Deg(b), Deg(c) };
+        }
+
+        private static double Deg(double rad)
+        {
+            double d = rad * 180.0 / Math.PI;
+            return Math.Abs(d) < 1e-9 ? 0 : d;
+        }
+
         /// <summary>A single placement pose (position + Euler XYZ rotation) of a slot instance.</summary>
         public sealed class Pose
         {
@@ -507,10 +547,11 @@ namespace Omnipotent.Services.Stratum
                     continue;
                 }
 
-                var hostPose = new StratumSpatialMath.Pose { PositionMm = slot.WorldPosition, RotationDeg = slot.WorldRotationDeg };
-                var localPos = StratumSpatialMath.WorldPointToLocal(hostPose, placement.WorldPositionMm);
-                var localRotDeg = StratumSpatialMath.Subtract(placement.WorldRotationDeg, slot.WorldRotationDeg);
-                var f = placement.Footprint;
+                // A replicated host carries the module on the instance nearest to it.
+                var hostPose = StratumSpatialMath.NearestPose(slot, placement.WorldPositionMm ?? new double[3]);
+                var localPos = StratumSpatialMath.WorldPointToLocal(hostPose, placement.WorldPositionMm ?? new double[3]);
+                var localRotDeg = StratumSpatialMath.RelativeRotationDeg(placement.WorldRotationDeg ?? new double[3], hostPose.RotationDeg);
+                var f = placement.Footprint ?? new ModuleFootprint();
 
                 // 1. Reservation: a "do-not-fill" volume the size of the module's footprint, centred at localPos.
                 slot.IntegrationFeatures.Add(new MechanicalIntegrationFeature
@@ -526,7 +567,7 @@ namespace Omnipotent.Services.Stratum
                 // 2. Bosses + thru-holes for every mount hole in the footprint.
                 if (string.Equals(f.MountStrategy, "screw-bosses", StringComparison.OrdinalIgnoreCase))
                 {
-                    foreach (var hole in f.MountHolesMm)
+                    foreach (var hole in f.MountHolesMm ?? new List<double[]>())
                     {
                         if (hole == null || hole.Length < 3) continue;
                         double hx = hole[0], hy = hole[1], holeDia = hole[2];
@@ -552,14 +593,16 @@ namespace Omnipotent.Services.Stratum
                 // 3. Wall cutouts for every connector that needs external access.
                 foreach (var conn in f.Connectors ?? new List<ConnectorAccess>())
                 {
-                    var moduleLocalConn = new[] { conn.LocalPositionMm[0], conn.LocalPositionMm[1], conn.LocalPositionMm.Length > 2 ? conn.LocalPositionMm[2] : 0.0 };
+                    var cp = conn.LocalPositionMm ?? new double[3];
+                    var moduleLocalConn = new[] { cp.Length > 0 ? cp[0] : 0.0, cp.Length > 1 ? cp[1] : 0.0, cp.Length > 2 ? cp[2] : 0.0 };
                     var worldConn = StratumSpatialMath.Add(
                         StratumSpatialMath.RotateEulerXyzDeg(moduleLocalConn, placement.WorldRotationDeg),
                         placement.WorldPositionMm);
                     var localConn = StratumSpatialMath.WorldPointToLocal(hostPose, worldConn);
 
-                    double cdx = conn.CutoutSizeMm.Length > 0 ? conn.CutoutSizeMm[0] : 8.0;
-                    double cdy = conn.CutoutSizeMm.Length > 1 ? conn.CutoutSizeMm[1] : 8.0;
+                    var cs = conn.CutoutSizeMm ?? Array.Empty<double>();
+                    double cdx = cs.Length > 0 ? cs[0] : 8.0;
+                    double cdy = cs.Length > 1 ? cs[1] : 8.0;
                     slot.IntegrationFeatures.Add(new MechanicalIntegrationFeature
                     {
                         FeatureKind = "wall-cutout",

@@ -82,6 +82,7 @@ namespace Omnipotent.Services.Stratum
                 }
                 catch (OperationCanceledException)
                 {
+                    CloseOpenGate(run, "Run cancelled before a decision.");
                     run.Status = StratumRunStatus.Rejected;
                     run.CompletedAt = DateTime.UtcNow;
                     run.ErrorMessage = "Run cancelled.";
@@ -90,6 +91,7 @@ namespace Omnipotent.Services.Stratum
                 }
                 catch (Exception ex)
                 {
+                    CloseOpenGate(run, "Run failed before a decision.");
                     run.Status = StratumRunStatus.Failed;
                     run.CompletedAt = DateTime.UtcNow;
                     run.ErrorMessage = ex.Message;
@@ -143,10 +145,46 @@ namespace Omnipotent.Services.Stratum
             return tcs.Task;
         }
 
+        /// <summary>Gate ids are the "N" form of a GUID; anything else never reaches the gate store's file paths.</summary>
+        public static bool IsValidGateID(string? gateID) =>
+            !string.IsNullOrEmpty(gateID) && Guid.TryParseExact(gateID, "N", out _);
+
+        /// <summary>
+        /// A run that ends while a gate is open closes it as rejected, so a late approve cannot
+        /// reopen the finished run, and drops its waiter.
+        /// </summary>
+        private void CloseOpenGate(StratumAgentRun run, string reason)
+        {
+            string? gateID = run.CurrentGateID;
+            if (string.IsNullOrEmpty(gateID)) return;
+            run.CurrentGateID = null;
+            gateWaiters.TryRemove(gateID, out _);
+            try
+            {
+                if (!IsValidGateID(gateID)) return;
+                var gate = runStore.LoadGate(run.ProjectID, gateID);
+                if (gate == null || gate.Status != StratumGateStatus.Awaiting) return;
+                gate.Status = StratumGateStatus.Rejected;
+                gate.Decision = StratumGateDecision.Reject;
+                gate.UserComment = reason;
+                gate.ResolvedAt = DateTime.UtcNow;
+                runStore.SaveGate(gate, run.ProjectID);
+            }
+            catch (Exception ex) { _ = parent.ServiceLog($"[Stratum] Failed to close gate {gateID}: {ex.Message}"); }
+        }
+
         public bool ResolveGate(string projectID, string gateID, GateResolution resolution)
         {
+            if (!IsValidGateID(gateID)) return false;
             var gate = runStore.LoadGate(projectID, gateID);
             if (gate == null || gate.Status != StratumGateStatus.Awaiting) return false;
+
+            // A live run only takes a decision for the gate it is waiting on.
+            liveRuns.TryGetValue(gate.RunID, out var live);
+            if (live != null && (!string.Equals(live.Run.ProjectID, projectID, StringComparison.Ordinal)
+                || live.Run.Status != StratumRunStatus.AwaitingApproval
+                || !string.Equals(live.Run.CurrentGateID, gateID, StringComparison.Ordinal)))
+                return false;
 
             gate.Status = resolution.Decision == StratumGateDecision.Approve
                 ? StratumGateStatus.Approved
@@ -158,7 +196,7 @@ namespace Omnipotent.Services.Stratum
             runStore.SaveGate(gate, projectID);
 
             // Update the run record (CurrentGateID + status).
-            if (liveRuns.TryGetValue(gate.RunID, out var live))
+            if (live != null)
             {
                 live.Run.CurrentGateID = null;
                 live.Run.Status = StratumRunStatus.Running;

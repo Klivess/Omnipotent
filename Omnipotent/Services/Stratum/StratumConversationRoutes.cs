@@ -121,6 +121,12 @@ namespace Omnipotent.Services.Stratum
                         await req.ReturnResponse("gateID and decision (Approve|Reject) required", code: HttpStatusCode.BadRequest);
                         return;
                     }
+                    // The id becomes a file name in the project's gate store.
+                    if (!StratumAgentManager.IsValidGateID(gateID))
+                    {
+                        await req.ReturnResponse("invalid gateID", code: HttpStatusCode.BadRequest);
+                        return;
+                    }
 
                     var gate = parent.RunStore.LoadGate(project.ProjectID, gateID);
                     if (gate == null)
