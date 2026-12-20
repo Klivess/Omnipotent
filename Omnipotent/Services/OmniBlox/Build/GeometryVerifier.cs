@@ -84,7 +84,7 @@ namespace Omnipotent.Services.OmniBlox.Build
 
             var boxes = parts.Select(Box.Of).ToList();
             var objects = parts.Select((p, i) => (p, i)).GroupBy(x => x.p.ObjectId)
-                .ToDictionary(g => g.Key, g => (Parts: g.Select(x => x.p).ToList(), Box: Box.Union(g.Select(x => boxes[x.i]))));
+                .ToDictionary(g => g.Key, g => (Parts: g.Select(x => x.p).ToList(), Box: Box.Union(g.Select(x => boxes[x.i])), Boxes: g.Select(x => boxes[x.i]).ToList()));
             // Library models made mostly of meshes (trees, bushes, rocks), and plants of any make, are organic shapes whose
             // boxes say little about where they really are: one tree's box covering another's trunk, or a bush under a
             // canopy, is not a fault.
@@ -125,11 +125,13 @@ namespace Omnipotent.Services.OmniBlox.Build
                 float? best = null;
                 foreach (var (otherId, other) in objects)
                 {
-                    if (otherId == id) continue;
-                    foreach (var p in other.Parts)
+                    // No part of an object reaches past its own box: most objects are ruled out without a look at their parts.
+                    if (otherId == id || !other.Box.FootprintContains(x, z) || other.Box.Bottom > box.Bottom + 0.75f) continue;
+                    for (int k = 0; k < other.Parts.Count; k++)
                     {
+                        var p = other.Parts[k];
                         if (!p.CanCollide && p.Transparency > 0.9f) continue;
-                        var b = Box.Of(p);
+                        var b = other.Boxes[k];
                         if (!b.FootprintContains(x, z)) continue;
                         if (b.Top <= box.Bottom + 0.75f && (best == null || b.Top > best)) best = b.Top;
                     }
@@ -169,9 +171,9 @@ namespace Omnipotent.Services.OmniBlox.Build
                 var centreProbe = new Box(new RbxVector3(o.Box.Center.X - 0.1f, o.Box.Bottom, o.Box.Center.Z - 0.1f), new RbxVector3(o.Box.Center.X + 0.1f, o.Box.Bottom + height * 0.35f, o.Box.Center.Z + 0.1f));
                 foreach (var (otherId, other) in objects)
                 {
-                    if (otherId == obj.Id || other.Box.Volume < o.Box.Volume || organic.Contains(otherId)) continue;
-                    if (other.Parts.Any(p => p.CanCollide && Box.Of(p).Intersect(centreProbe) != null && Box.Of(p).Top > o.Box.Bottom + height * 0.35f
-                        && ProbeInside(p, o.Box.Center.X, o.Box.Center.Z, o.Box.Bottom, o.Box.Bottom + height * 0.35f)))
+                    if (otherId == obj.Id || other.Box.Volume < o.Box.Volume || organic.Contains(otherId) || other.Box.Intersect(centreProbe) == null) continue;
+                    if (other.Parts.Where((p, k) => p.CanCollide && other.Boxes[k].Intersect(centreProbe) != null && other.Boxes[k].Top > o.Box.Bottom + height * 0.35f
+                        && ProbeInside(p, o.Box.Center.X, o.Box.Center.Z, o.Box.Bottom, o.Box.Bottom + height * 0.35f)).Any())
                     {
                         issues.Add(new("warning", obj.Id, $"\"{obj.Name}\" is sunk into \"{otherId}\" by more than a third of its height"));
                         break;

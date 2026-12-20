@@ -42,6 +42,8 @@ namespace Omnipotent.Services.OmniBlox.Assets
         public int SoundCount { get; set; }
         public int ParticleCount { get; set; }
         public int DecalCount { get; set; }
+        /// <summary>SurfaceAppearance looks stripped by the cleaner: the placed model shows plain part colours where they were.</summary>
+        public int SurfaceAppearancesRemoved { get; set; }
         public bool HasHumanoid { get; set; }
         public bool HasSeat { get; set; }
         public bool HasTool { get; set; }
@@ -71,8 +73,10 @@ namespace Omnipotent.Services.OmniBlox.Assets
     /// <summary>
     /// Cleans and measures a downloaded free model. Scripts are always removed — free models are a known
     /// source of hidden backdoors (remote require, obfuscated loaders) — and recorded with what they looked
-    /// like. Instances the publishing API cannot carry (unions, SurfaceAppearance, wraps, editables) make
-    /// a model not placeable; movers, explosions, packages and spawn points are stripped.
+    /// like. Unions, which the publishing API cannot carry, make a model not placeable. SurfaceAppearance,
+    /// wraps and editables, which it cannot carry either, are stripped with movers, explosions and packages,
+    /// and the model stays placeable: the count of stripped surface looks goes to the labeller, which scores
+    /// the model as it will look placed. Spawn points become plain parts.
     /// </summary>
     public static class AssetAnalyzer
     {
@@ -138,6 +142,7 @@ namespace Omnipotent.Services.OmniBlox.Assets
                 if (StripClasses.Contains(inst.ClassName))
                 {
                     analysis.RemovedOther.Add(inst.ClassName);
+                    if (inst.ClassName == "SurfaceAppearance") analysis.Measurements.SurfaceAppearancesRemoved++;
                     inst.RemoveFromParent();
                     continue;
                 }

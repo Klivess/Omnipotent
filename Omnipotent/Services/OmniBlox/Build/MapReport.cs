@@ -75,6 +75,24 @@ namespace Omnipotent.Services.OmniBlox.Build
         public const int BlockedCap = 45;
         public const float Cell = 8;
         public const float MinSide = 200;
+        /// <summary>
+        /// The most grid cells (or ground samples) one measurement takes: the terrain's largest map (4096 studs a
+        /// side) at <see cref="Cell"/>. A bigger play area is measured on coarser cells, not on more of them.
+        /// </summary>
+        internal const long MaxCells = 512 * 512;
+
+        /// <summary>The hub or plaza zone: designed open space, whatever case the plan wrote its id in.</summary>
+        private static bool IsHub(MapZone z) =>
+            string.Equals(z.Id, "hub", StringComparison.OrdinalIgnoreCase) || string.Equals(z.Id, "plaza", StringComparison.OrdinalIgnoreCase);
+
+        /// <summary>The cell size, from <paramref name="baseCell"/> up, that keeps an area within <see cref="MaxCells"/>.</summary>
+        internal static float GridCell(float width, float depth, float baseCell)
+        {
+            if (!float.IsFinite(width) || !float.IsFinite(depth)) return float.PositiveInfinity;
+            float cell = baseCell;
+            while (Math.Ceiling(width / cell) * Math.Ceiling(depth / cell) > MaxCells) cell *= 1.5f;
+            return cell;
+        }
 
         private sealed record Obj(string Id, string Name, string Kind, float MinX, float MinZ, float MaxX, float MaxZ, float MinY, float MaxY, bool IsAsset,
             long? AssetId, IReadOnlyList<string> Tags, SceneObject? Source, bool Plate)
@@ -183,8 +201,9 @@ namespace Omnipotent.Services.OmniBlox.Build
                     c.Warn("edges", $"The terrain reaches only {margin:0} studs past the play area on one side; 100+ hides the edge of the world from every hill.");
                 var heights = new List<float>();
                 var mats = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                for (float x = c.MinX + 6; x < c.MaxX; x += 12)
-                    for (float z = c.MinZ + 6; z < c.MaxZ; z += 12)
+                float step = GridCell(c.Width, c.Depth, 12);
+                for (float x = c.MinX + step / 2; x < c.MaxX; x += step)
+                    for (float z = c.MinZ + step / 2; z < c.MaxZ; z += step)
                     {
                         heights.Add(t.HeightAt(x, z));
                         mats.Add(t.MaterialAt(x, z));
@@ -213,7 +232,7 @@ namespace Omnipotent.Services.OmniBlox.Build
                 c.Warn("emptiness", $"{covered:P0} of the play area has something in it or near it; aim for 80%+ (woods, rocks and flowers between the places, props by every path).");
             if (hole.Area > 0)
             {
-                float share = hole.Area * Cell * Cell / MathF.Max(1, c.Width * c.Depth);
+                float share = (hole.X1 - hole.X0) * (hole.Z1 - hole.Z0) / MathF.Max(1, c.Width * c.Depth);
                 string at = $"x {hole.X0:0}…{hole.X1:0}, z {hole.Z0:0}…{hole.Z1:0}";
                 string poly = $"[[{hole.X0:0},{hole.Z0:0}],[{hole.X1:0},{hole.Z0:0}],[{hole.X1:0},{hole.Z1:0}],[{hole.X0:0},{hole.Z1:0}]]";
                 if (share > 0.15f) c.Error("emptiness", $"A barren patch of {hole.X1 - hole.X0:0}×{hole.Z1 - hole.Z0:0} studs ({share:P0} of the map) at {at}. Give it a purpose or dress it (dress_area kind forest polygon {poly}).");
@@ -222,7 +241,7 @@ namespace Omnipotent.Services.OmniBlox.Build
             c.Category("Coverage", (covered - 0.45) / (0.85 - 0.45), 18, $"{covered:P0} of the area dressed");
 
             // ── density and composition ──
-            var zones = scene.Layout.Zones.Where(z => !z.Id.Equals("hub", StringComparison.OrdinalIgnoreCase) && !z.Id.Equals("plaza", StringComparison.OrdinalIgnoreCase)).ToList();
+            var zones = scene.Layout.Zones.Where(z => !IsHub(z)).ToList();
             double zoneDensity = 1;
             if (zones.Count > 0)
             {
@@ -418,7 +437,7 @@ namespace Omnipotent.Services.OmniBlox.Build
             }
             int marked = 0, seen = 0;
             // Seen from the hub, or else from the spawn (where every player stands first).
-            var hub = c.Scene.Layout.Zones.FirstOrDefault(z => z.Id.Equals("hub", StringComparison.OrdinalIgnoreCase) || z.Id.Equals("plaza", StringComparison.OrdinalIgnoreCase));
+            var hub = c.Scene.Layout.Zones.FirstOrDefault(IsHub);
             var spawnAt = c.Scene.Objects.FirstOrDefault(o => o.Kind == SceneKinds.Spawn);
             var (hx, hz, _) = hub != null ? Circle(hub) : spawnAt != null ? (spawnAt.Position[0], spawnAt.Position[2], 0f) : (0f, 0f, 0f);
             bool viewpoint = hub != null || spawnAt != null;
@@ -487,7 +506,7 @@ namespace Omnipotent.Services.OmniBlox.Build
             if (overlaps > 0) c.Info("placement", $"{overlaps} overlapping pair(s) (geometry check lists them).");
             // Signs and stands face where people are.
             int facingAway = 0;
-            var hub = c.Scene.Layout.Zones.FirstOrDefault(z => z.Id is "hub" or "plaza");
+            var hub = c.Scene.Layout.Zones.FirstOrDefault(IsHub);
             foreach (var sign in c.Scene.Objects.Where(o => o.Kind == SceneKinds.Text && o.TwoSided != true))
             {
                 var target = NearestPathPoint(c.Scene, sign.Position[0], sign.Position[2]) ?? (hub != null ? (Circle(hub).X, Circle(hub).Z) : ((float, float)?)null);
@@ -556,17 +575,19 @@ namespace Omnipotent.Services.OmniBlox.Build
         /// <summary>The share of the play area with something in it or within 14 studs, and the largest empty rectangle (in cells, with its studs).</summary>
         private static (double Covered, (int Area, float X0, float Z0, float X1, float Z1) Hole) Coverage(Context c)
         {
-            int cols = Math.Max(1, (int)MathF.Ceiling(c.Width / Cell)), rows = Math.Max(1, (int)MathF.Ceiling(c.Depth / Cell));
+            float cell = GridCell(c.Width, c.Depth, Cell);
+            if (!float.IsFinite(cell)) return (0, (0, c.MinX, c.MinZ, c.MinX, c.MinZ));
+            int cols = Math.Max(1, (int)MathF.Ceiling(c.Width / cell)), rows = Math.Max(1, (int)MathF.Ceiling(c.Depth / cell));
             var occupied = new bool[cols * rows];
             void Mark(float x, float z, float radius)
             {
-                int c0 = (int)MathF.Floor((x - radius - c.MinX) / Cell), c1 = (int)MathF.Floor((x + radius - c.MinX) / Cell);
-                int r0 = (int)MathF.Floor((z - radius - c.MinZ) / Cell), r1 = (int)MathF.Floor((z + radius - c.MinZ) / Cell);
+                int c0 = (int)MathF.Floor((x - radius - c.MinX) / cell), c1 = (int)MathF.Floor((x + radius - c.MinX) / cell);
+                int r0 = (int)MathF.Floor((z - radius - c.MinZ) / cell), r1 = (int)MathF.Floor((z + radius - c.MinZ) / cell);
                 for (int r = Math.Max(0, r0); r <= Math.Min(rows - 1, r1); r++)
                     for (int col = Math.Max(0, c0); col <= Math.Min(cols - 1, c1); col++)
                     {
-                        float cx = c.MinX + (col + 0.5f) * Cell, cz = c.MinZ + (r + 0.5f) * Cell;
-                        if ((cx - x) * (cx - x) + (cz - z) * (cz - z) <= (radius + Cell * 0.5f) * (radius + Cell * 0.5f)) occupied[r * cols + col] = true;
+                        float cx = c.MinX + (col + 0.5f) * cell, cz = c.MinZ + (r + 0.5f) * cell;
+                        if ((cx - x) * (cx - x) + (cz - z) * (cz - z) <= (radius + cell * 0.5f) * (radius + cell * 0.5f)) occupied[r * cols + col] = true;
                     }
             }
             foreach (var o in c.Objects.Where(o => !o.Plate)) Mark(o.X, o.Z, MathF.Max(1.5f, o.Radius * (o.IsAsset ? 0.7f : 1f)));
@@ -576,9 +597,9 @@ namespace Omnipotent.Services.OmniBlox.Build
                 {
                     float ax = p.Points[i][0], az = p.Points[i][1], bx = p.Points[i + 1][0], bz = p.Points[i + 1][1];
                     float len = Dist(ax, az, bx, bz);
-                    for (float t = 0; t <= len; t += Cell / 2) Mark(ax + (bx - ax) * t / MathF.Max(1, len), az + (bz - az) * t / MathF.Max(1, len), p.Width / 2);
+                    for (float t = 0; t <= len; t += MathF.Max(cell / 2, len / 4096)) Mark(ax + (bx - ax) * t / MathF.Max(1, len), az + (bz - az) * t / MathF.Max(1, len), p.Width / 2);
                 }
-            foreach (var hub in c.Scene.Layout.Zones.Where(z => z.Id is "hub" or "plaza"))
+            foreach (var hub in c.Scene.Layout.Zones.Where(IsHub))
             {
                 var (x, z, r) = Circle(hub);
                 Mark(x, z, r * 0.85f);
@@ -586,9 +607,9 @@ namespace Omnipotent.Services.OmniBlox.Build
             if (c.Terrain?.WaterLevel != null)
                 for (int r = 0; r < rows; r++)
                     for (int col = 0; col < cols; col++)
-                        if (c.Terrain.InWater(c.MinX + (col + 0.5f) * Cell, c.MinZ + (r + 0.5f) * Cell)) occupied[r * cols + col] = true;
+                        if (c.Terrain.InWater(c.MinX + (col + 0.5f) * cell, c.MinZ + (r + 0.5f) * cell)) occupied[r * cols + col] = true;
             // Near something: within 14 studs of an occupied cell reads as dressed.
-            int reach = (int)MathF.Ceiling(14 / Cell);
+            int reach = (int)MathF.Ceiling(14 / cell);
             var near = new bool[cols * rows];
             for (int r = 0; r < rows; r++)
                 for (int col = 0; col < cols; col++)
@@ -604,7 +625,7 @@ namespace Omnipotent.Services.OmniBlox.Build
                 }
             double covered = near.Count(n => n) / (double)near.Length;
             var hole = LargestEmpty(near, cols, rows);
-            return (covered, (hole.Area, c.MinX + hole.C0 * Cell, c.MinZ + hole.R0 * Cell, c.MinX + (hole.C1 + 1) * Cell, c.MinZ + (hole.R1 + 1) * Cell));
+            return (covered, (hole.Area, c.MinX + hole.C0 * cell, c.MinZ + hole.R0 * cell, c.MinX + (hole.C1 + 1) * cell, c.MinZ + (hole.R1 + 1) * cell));
         }
 
         /// <summary>How much of the play area's edge is framed: the land rising beyond it, or tall scenery standing at it.</summary>

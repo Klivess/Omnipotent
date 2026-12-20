@@ -230,14 +230,29 @@ namespace Omnipotent.Services.OmniBlox.Build
             var stderr = process.StandardError.ReadToEndAsync(ct);
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeout.CancelAfter(Timeout);
+            bool exited = false;
             try
             {
                 await process.WaitForExitAsync(timeout.Token);
+                exited = true;
             }
             catch (OperationCanceledException) when (!ct.IsCancellationRequested)
             {
-                try { process.Kill(entireProcessTree: true); } catch { }
                 throw new TimeoutException($"the type checker took longer than {Timeout.TotalSeconds:0} s");
+            }
+            finally
+            {
+                // Timed out or cancelled by the caller: disposing the handle would leave luau-lsp running, holding the
+                // temp folder the caller then fails to delete.
+                if (!exited)
+                {
+                    try
+                    {
+                        process.Kill(entireProcessTree: true);
+                        process.WaitForExit(5000);
+                    }
+                    catch { }
+                }
             }
             _ = await stderr;
             return await stdout;

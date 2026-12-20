@@ -97,6 +97,10 @@ namespace Omnipotent.Services.OmniBlox.Assets
         private DateTime lastReferenceAttemptUtc = DateTime.MinValue;
         /// <summary>Re-rating failures per model this run; after two the model keeps its old label for now.</summary>
         private readonly Dictionary<long, int> relabelFailures = new();
+        /// <summary>Failed searches in a row per query: a refused page token is dropped, then the query itself.</summary>
+        private readonly Dictionary<string, int> discoveryFailures = new(StringComparer.Ordinal);
+        internal const int DropCursorAfterFailures = 2;
+        internal const int DropQueryAfterFailures = 4;
 
         /// <summary>Queue searches for what an upcoming game needs; they run before the general vocabulary.</summary>
         public void RequestAssets(IEnumerable<string> needs)
@@ -120,11 +124,23 @@ namespace Omnipotent.Services.OmniBlox.Assets
             var report = new HarvestStepReport();
             var now = clock();
 
-            await DiscoverAsync(report, now, ct);
-            await FetchThumbnailsAsync(report, ct);
-            if (cloud.HasKey) await DownloadAndAnalyzeAsync(report, ct);
+            // Each phase fails on its own: a search Roblox keeps refusing must not stop downloads or labelling.
+            var errors = new List<string>();
+            async Task Phase(string name, Func<Task> run)
+            {
+                try { await run(); }
+                catch (Exception ex) when (!(ex is OperationCanceledException && ct.IsCancellationRequested))
+                {
+                    errors.Add(name + ": " + ex.Message);
+                    report.Notes.Add(name + " failed: " + ex.Message);
+                    log($"[OmniBlox] harvester {name} failed: {ex.Message}");
+                }
+            }
+            await Phase("discovery", () => DiscoverAsync(report, now, ct));
+            await Phase("thumbnails", () => FetchThumbnailsAsync(report, ct));
+            if (cloud.HasKey) await Phase("downloads", () => DownloadAndAnalyzeAsync(report, ct));
             else report.Notes.Add("no API key: models are found and previewed but not downloaded");
-            await LabelAsync(report, ct);
+            await Phase("labelling", () => LabelAsync(report, ct));
 
             store.Mutate(s =>
             {
@@ -134,7 +150,7 @@ namespace Omnipotent.Services.OmniBlox.Assets
                 h.Labeled += report.Labeled;
                 h.Relabeled += report.Relabeled;
                 h.LastRunUtc = now;
-                h.LastError = null;
+                h.LastError = errors.Count > 0 ? string.Join("; ", errors) : null;
                 if (report.MadeProgress) h.LastProgressUtc = now;
                 h.Idle = report.MadeProgress ? null : string.Join("; ", report.Notes.DefaultIfEmpty("nothing to do"));
                 s.MarkStudio();
@@ -163,7 +179,17 @@ namespace Omnipotent.Services.OmniBlox.Assets
             }
             report.Query = query;
 
-            var page = await publicApi.SearchCreatorStoreAsync(new CreatorStoreQuery { Query = query, PageSize = 50, PageToken = cursor, FreeOnly = true }, ct);
+            CreatorStoreSearchPage page;
+            try
+            {
+                page = await publicApi.SearchCreatorStoreAsync(new CreatorStoreQuery { Query = query, PageSize = 50, PageToken = cursor, FreeOnly = true }, ct);
+            }
+            catch (Exception ex) when (!(ex is OperationCanceledException && ct.IsCancellationRequested))
+            {
+                NoteDiscoveryFailure(query, cursor, now, report);
+                throw;
+            }
+            discoveryFailures.Remove(query);
             report.Discovered = library.UpsertDiscovered(page.Assets, query, priority, now);
             if (priority > 0) library.Prioritize(query, priority);
 
@@ -187,6 +213,35 @@ namespace Omnipotent.Services.OmniBlox.Assets
                 }
                 s.MarkStudio();
             });
+        }
+
+        /// <summary>
+        /// A search that keeps failing would be picked again every step (priority needs and part-read queries come
+        /// first). After a few failures its stored page token is dropped, then the query is set aside: a priority
+        /// need leaves the queue and a vocabulary word waits its usual 14 days.
+        /// </summary>
+        private void NoteDiscoveryFailure(string query, string? cursor, DateTime now, HarvestStepReport report)
+        {
+            int failures = discoveryFailures[query] = discoveryFailures.GetValueOrDefault(query) + 1;
+            bool dropQuery = failures >= DropQueryAfterFailures;
+            bool dropCursor = cursor != null && failures >= DropCursorAfterFailures;
+            if (!dropQuery && !dropCursor) return;
+            store.Mutate(s =>
+            {
+                var h = s.Studio.Harvester;
+                h.QueryCursors.Remove(query);
+                h.QueryCursors.Remove(query + "#pages");
+                if (dropQuery)
+                {
+                    h.PriorityQueries.Remove(query);
+                    h.QueryLastRunUtc[query] = now;
+                }
+                s.MarkStudio();
+            });
+            if (dropQuery) discoveryFailures.Remove(query);
+            report.Notes.Add(dropQuery
+                ? $"search \"{query}\" failed {failures} times in a row; set aside"
+                : $"search \"{query}\" failed {failures} times in a row; it starts again from its first page");
         }
 
         /// <summary>Priority needs first; otherwise the least recently searched vocabulary word, unless the backlog is already deep.</summary>
@@ -262,8 +317,8 @@ namespace Omnipotent.Services.OmniBlox.Assets
             var fresh = library.NextForLabel(LabelsPerStep);
             // Labels made on an older quality scale are re-rated once nothing new is waiting.
             int room = LabelsPerStep - fresh.Count;
-            List<AssetRecord> Stale() => library.NextForRelabel(room + relabelFailures.Count, AssetLabeler.ScaleVersion)
-                .Where(r => relabelFailures.GetValueOrDefault(r.AssetId) < 2).Take(room).ToList();
+            List<AssetRecord> Stale() => library.NextForRelabel(room, AssetLabeler.ScaleVersion,
+                relabelFailures.Where(kv => kv.Value >= 2).Select(kv => kv.Key).ToList());
             var stale = Stale();
             if (fresh.Count + stale.Count == 0) return;
 
@@ -299,6 +354,13 @@ namespace Omnipotent.Services.OmniBlox.Assets
                     if (reference != null) lastReferenceCallUtc = clock();
                     RecordLabelerUsage(result.PromptTokens, result.CachedTokens, result.CompletionTokens);
                     SaveRating(rec.AssetId, result.Label, report, relabel);
+                    relabelFailures.Remove(rec.AssetId);
+                }
+                catch (LabelCallFailedException ex)
+                {
+                    // The provider failed, not the model: nothing is charged to it, and the rest of the burst waits.
+                    report.Notes.Add("labelling paused: " + ex.Message);
+                    return;
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {

@@ -244,6 +244,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS assets_fts USING fts5(asset_id UNINDEXED, nam
                 Exec(conn, "ALTER TABLE assets ADD COLUMN label_version INTEGER NOT NULL DEFAULT 0");
             EnsureReadIndexes(conn);
             RequeueCutOffLabels(conn);
+            RequeueOutageLabels(conn);
             lock (sync) db = conn;
         }
 
@@ -267,6 +268,28 @@ CREATE VIRTUAL TABLE IF NOT EXISTS assets_fts USING fts5(asset_id UNINDEXED, nam
             }
             Exec(conn, "PRAGMA user_version = 1");
             if (requeued > 0) AddOpenNote($"{requeued} model(s) failed by a cut-off label answer are queued to be labelled again");
+        }
+
+        /// <summary>
+        /// Once per library (PRAGMA user_version 1 → 2): models failed because the labelling call itself failed go
+        /// back to the labeller. A provider outage was charged to the models it hit, on the same three tries as
+        /// their download, and failed them for good; it no longer is.
+        /// </summary>
+        private void RequeueOutageLabels(SqliteConnection conn)
+        {
+            using (var get = conn.CreateCommand())
+            {
+                get.CommandText = "PRAGMA user_version";
+                if (Convert.ToInt64(get.ExecuteScalar() ?? 0L, CultureInfo.InvariantCulture) >= 2) return;
+            }
+            int requeued;
+            using (var cmd = conn.CreateCommand())
+            {
+                cmd.CommandText = "UPDATE assets SET status = 'analyzed', attempts = 0, status_reason = NULL WHERE status = 'failed' AND placeable = 1 AND status_reason LIKE 'label: Labelling call failed%'";
+                requeued = cmd.ExecuteNonQuery();
+            }
+            Exec(conn, "PRAGMA user_version = 2");
+            if (requeued > 0) AddOpenNote($"{requeued} model(s) failed by a labelling outage are queued to be labelled again");
         }
 
         private void AddOpenNote(string note) => OpenNote = OpenNote == null ? note : OpenNote + "; " + note;
@@ -449,13 +472,17 @@ LIMIT $n";
         /// Labelled models whose label was made on an older quality scale, the most used first: the
         /// labeller re-rates them when it has nothing new to do.
         /// </summary>
-        public List<AssetRecord> NextForRelabel(int limit, int scaleVersion)
+        /// <param name="exclude">Models to skip (re-rates that keep failing this run).</param>
+        public List<AssetRecord> NextForRelabel(int limit, int scaleVersion, IReadOnlyCollection<long>? exclude = null)
         {
             if (limit <= 0) return new List<AssetRecord>();
+            string notIn = exclude is { Count: > 0 }
+                ? " AND asset_id NOT IN (" + string.Join(",", exclude.Select(id => id.ToString(CultureInfo.InvariantCulture))) + ")"
+                : "";
             lock (sync)
             {
                 using var cmd = Db.CreateCommand();
-                cmd.CommandText = "SELECT * FROM assets WHERE status = 'labeled' AND label_version < $v AND has_thumbnail = 1 AND renders IS NOT NULL " +
+                cmd.CommandText = "SELECT * FROM assets WHERE status = 'labeled' AND label_version < $v AND has_thumbnail = 1 AND renders IS NOT NULL" + notIn + " " +
                                   "ORDER BY times_used DESC, priority DESC, up_votes DESC LIMIT $n";
                 cmd.Parameters.AddWithValue("$v", scaleVersion);
                 cmd.Parameters.AddWithValue("$n", limit);
@@ -505,7 +532,7 @@ LIMIT $n";
             {
                 using var cmd = Db.CreateCommand();
                 cmd.CommandText = @"
-UPDATE assets SET status = $status, status_reason = $reason, placeable = $placeable, size_x = $sx, size_y = $sy, size_z = $sz,
+UPDATE assets SET status = $status, status_reason = $reason, attempts = 0, placeable = $placeable, size_x = $sx, size_y = $sy, size_z = $sz,
   measurements = $m, script_flags = $flags, scripts_removed = $removed, renders = $renders, analyzed_utc = $now
 WHERE asset_id = $id";
                 cmd.Parameters.AddWithValue("$status", status);

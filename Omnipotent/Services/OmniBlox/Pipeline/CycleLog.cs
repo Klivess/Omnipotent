@@ -174,6 +174,8 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
 
         public void Finished(CycleReport report)
         {
+            // An interrupted cycle never reaches Orchestrator.Record; the tokens it spent still count.
+            if (report.Outcome == CycleReport.Interrupted) ctx.AddUsage(gameId, report);
             Append(new LiveEntry { Utc = ctx.Clock(), Kind = "note", Text = $"Cycle {report.Outcome}: {report.Done}" });
             ctx.Live.Update(gameId, c =>
             {
