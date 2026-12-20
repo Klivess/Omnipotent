@@ -13,6 +13,9 @@ namespace Omnipotent.Services.OmniTrader.Venues
     /// returns only a deal *reference*, and the platform must query <c>/confirms/{ref}</c> to learn
     /// whether the deal was ACCEPTED or REJECTED. A confirmation we cannot read is reported as
     /// <see cref="SubmissionOutcome.Unknown"/> — not retried.
+    ///
+    /// The deal reference, not IG's deal id, is the order's venue id: it is the key <c>/confirms</c>
+    /// takes, so it is the one reconciliation can look an order up by.
     /// </summary>
     public sealed class IGVenueAdapter : IVenueAdapter
     {
@@ -22,12 +25,20 @@ namespace Omnipotent.Services.OmniTrader.Venues
         // Lightstreamer is not implemented, so this channel is *unsupported*, not broken. Reporting a
         // feature the platform has never built as an outage is noise an operator can never clear.
         private readonly ChannelHealth streamHealth = new() { Channel = "ig-lightstreamer", Unsupported = true };
-        private readonly SemaphoreSlim instrumentLock = new(1, 1);
-        private readonly Dictionary<string, VenueInstrumentDescriptor> instrumentCache = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, (decimal Mid, DateTime AtUtc)> marks = new(StringComparer.OrdinalIgnoreCase);
+        private DateTime positionMarksAttemptUtc = DateTime.MinValue;
+
+        /// <summary>How long a mark is reused. A portfolio build asks for every held epic in turn, and
+        /// one <c>/positions</c> read prices all of them at once.</summary>
+        private static readonly TimeSpan MarkTtl = TimeSpan.FromSeconds(10);
 
         public VenueId Venue => VenueId.IG;
         public TradingEnvironment Environment { get; }
-        public bool IsConfigured { get; private set; }
+
+        /// <summary>True while an authenticated session exists. Read from the client rather than set by
+        /// <see cref="ConnectAsync"/>, because the client logs in again by itself on the next call
+        /// after a failed start-up login, and the order path must follow it back up.</summary>
+        public bool IsConfigured => client.HasSession;
         public string? AccountId => client.CurrentAccountId;
 
         public VenueCapabilities Capabilities { get; }
@@ -50,9 +61,14 @@ namespace Omnipotent.Services.OmniTrader.Venues
                 SupportsStreamingAccount = false,
                 SupportsHistoricalData = true,
                 SupportsDemoEnvironment = true,
-                OrderTypes = new[] { OrderType.Market, OrderType.Limit, OrderType.StopLoss, OrderType.TakeProfit },
+                // Stop and take-profit entries would be IG working orders, which this adapter does not
+                // place or track; attached stop/limit levels on a deal are supported.
+                OrderTypes = new[] { OrderType.Market, OrderType.Limit },
                 Limitations =
                 {
+                    ["StopLoss"] = "Stop entry orders are IG working orders, which are not implemented. Attach a stop level to a market or limit deal instead.",
+                    ["TakeProfit"] = "Take-profit entry orders are IG working orders, which are not implemented. Attach a limit level to a market or limit deal instead.",
+                    ["InstrumentDirectory"] = "IG has no full market list; epics are found by search, so the directory sync adds no IG instruments.",
                     ["SupportsStreamingPrices"] = "Lightstreamer subscriptions are not yet implemented; prices are polled over REST and freshness is reported per instrument.",
                     ["SupportsStreamingAccount"] = "Account and trade updates are reconciled over REST on a schedule rather than streamed.",
                     ["MaxLeverage"] = "Effective leverage is set by IG's per-instrument margin factor, not by this platform."
@@ -90,13 +106,11 @@ namespace Omnipotent.Services.OmniTrader.Venues
             {
                 bool ok = await client.LoginAsync(force: true, ct: ct);
                 Mark(sessionHealth, ok, ok ? null : "login returned no tokens");
-                IsConfigured = ok;
                 return ok;
             }
             catch (Exception ex)
             {
                 Mark(sessionHealth, false, ex.Message);
-                IsConfigured = false;
                 return false;
             }
         }
@@ -105,12 +119,10 @@ namespace Omnipotent.Services.OmniTrader.Venues
 
         public async Task<IReadOnlyList<VenueInstrumentDescriptor>> GetInstrumentsAsync(string? search = null, CancellationToken ct = default)
         {
-            if (string.IsNullOrWhiteSpace(search))
-            {
-                await instrumentLock.WaitAsync(ct);
-                try { return instrumentCache.Values.ToList(); }
-                finally { instrumentLock.Release(); }
-            }
+            // IG cannot list every market, and folding held epics into the instrument master would
+            // re-key positions the ledger already tracks by epic, so the unfiltered directory is empty
+            // by design (see Limitations["InstrumentDirectory"]).
+            if (string.IsNullOrWhiteSpace(search)) return Array.Empty<VenueInstrumentDescriptor>();
 
             try
             {
@@ -140,48 +152,6 @@ namespace Omnipotent.Services.OmniTrader.Venues
                 return list;
             }
             catch (Exception ex) { Mark(restHealth, false, ex.Message); throw; }
-        }
-
-        /// <summary>Full dealing rules for one epic — the data the order ticket and risk engine need to
-        /// validate size, precision and stop distances before anything is submitted.</summary>
-        public async Task<VenueInstrumentDescriptor?> GetInstrumentDetailAsync(string epic, CancellationToken ct = default)
-        {
-            try
-            {
-                var resp = await client.GetAsync($"/markets/{Uri.EscapeDataString(epic)}", "3", ct);
-                Mark(restHealth, true, null);
-
-                var instrument = resp["instrument"] as JObject;
-                var rules = resp["dealingRules"] as JObject;
-                var snapshot = resp["snapshot"] as JObject;
-                if (instrument == null) return null;
-
-                decimal minDeal = Dec(rules?["minDealSize"]?["value"]);
-                decimal step = Dec(rules?["minStepDistance"]?["value"]);
-                var descriptor = new VenueInstrumentDescriptor
-                {
-                    Venue = VenueId.IG,
-                    VenueSymbol = epic,
-                    DisplayName = (string?)instrument["name"] ?? epic,
-                    AssetClass = MapAssetClass((string?)instrument["type"]),
-                    BaseAsset = (string?)instrument["name"] ?? epic,
-                    QuoteCurrency = (string?)(instrument["currencies"] as JArray)?.OfType<JObject>().FirstOrDefault()?["code"] ?? "GBP",
-                    ContractMultiplier = Dec(instrument["contractSize"]) is var cs && cs > 0 ? cs : 1m,
-                    MinQuantity = minDeal,
-                    QuantityStep = step > 0 ? step : minDeal,
-                    TickSize = Dec(instrument["onePipMeans"]) is var pip && pip > 0 ? pip : 0m,
-                    MarginFactor = Dec(instrument["marginFactor"]) is var mf && mf > 0 ? mf : null,
-                    Tradeable = string.Equals((string?)snapshot?["marketStatus"], "TRADEABLE", StringComparison.OrdinalIgnoreCase),
-                    TradingStatus = (string?)snapshot?["marketStatus"],
-                    TradingHours = (instrument["openingHours"] ?? instrument["marketId"])?.ToString()
-                };
-
-                await instrumentLock.WaitAsync(ct);
-                try { instrumentCache[epic] = descriptor; }
-                finally { instrumentLock.Release(); }
-                return descriptor;
-            }
-            catch (Exception ex) { Mark(restHealth, false, ex.Message); return null; }
         }
 
         // ── account & positions ───────────────────────────────────────────────────
@@ -228,6 +198,7 @@ namespace Omnipotent.Services.OmniTrader.Venues
                 Mark(restHealth, true, null);
 
                 var list = new List<VenuePositionSnapshot>();
+                var mids = new Dictionary<string, decimal>(StringComparer.OrdinalIgnoreCase);
                 if (resp["positions"] is JArray positions)
                 {
                     foreach (var p in positions.OfType<JObject>())
@@ -235,6 +206,10 @@ namespace Omnipotent.Services.OmniTrader.Venues
                         var pos = p["position"] as JObject;
                         var market = p["market"] as JObject;
                         if (pos == null) continue;
+
+                        string epic = (string?)market?["epic"] ?? "";
+                        decimal bid = Dec(market?["bid"]), offer = Dec(market?["offer"]);
+                        if (epic.Length > 0 && (bid > 0 || offer > 0)) mids[epic] = MidOf(bid, offer);
 
                         decimal size = Dec(pos["size"]);
                         bool isSell = string.Equals((string?)pos["direction"], "SELL", StringComparison.OrdinalIgnoreCase);
@@ -257,6 +232,7 @@ namespace Omnipotent.Services.OmniTrader.Venues
                         });
                     }
                 }
+                RememberMarks(mids);
                 return list;
             }
             catch (Exception ex) { Mark(restHealth, false, ex.Message); throw; }
@@ -298,16 +274,75 @@ namespace Omnipotent.Services.OmniTrader.Venues
         }
 
         /// <summary>Resolve deal references (our idempotency keys) through IG's confirmation endpoint.
-        /// This is how an ambiguous submission is settled without ever re-sending it.</summary>
+        /// This is how an ambiguous submission is settled without ever re-sending it.
+        ///
+        /// IG keeps confirmations only briefly, and orders stored by earlier builds carry IG's deal id,
+        /// which <c>/confirms</c> does not accept. Either way a missing confirmation falls back to the
+        /// account's activity history, matched on the exact deal id or deal reference.</summary>
         public async Task<IReadOnlyList<VenueOrderSnapshot>> QueryOrdersAsync(IEnumerable<string> venueOrderIds, CancellationToken ct = default)
         {
             var list = new List<VenueOrderSnapshot>();
-            foreach (var reference in venueOrderIds.Where(s => !string.IsNullOrWhiteSpace(s)).Distinct())
+            foreach (var id in venueOrderIds.Where(s => !string.IsNullOrWhiteSpace(s)).Distinct())
             {
-                var snapshot = await GetConfirmationAsync(reference, ct);
+                var snapshot = await GetConfirmationAsync(SanitiseReference(id), ct)
+                               ?? await FindInActivityAsync(id, ct);
                 if (snapshot != null) list.Add(snapshot);
             }
             return list;
+        }
+
+        /// <summary>
+        /// Look a deal up in <c>/history/activity</c>. IG deal ids ("DI…") are queried directly; a
+        /// deal reference is matched within the last week of activity. Only an exact id or reference
+        /// match counts, and anything unreadable returns null so the order stays as it was.
+        /// </summary>
+        private async Task<VenueOrderSnapshot?> FindInActivityAsync(string id, CancellationToken ct)
+        {
+            bool isDealId = id.StartsWith("DI", StringComparison.Ordinal);
+            var from = DateTime.UtcNow.AddDays(isDealId ? -90 : -7);
+            string path = $"/history/activity?from={from:yyyy-MM-ddTHH:mm:ss}&detailed=true&pageSize=500"
+                          + (isDealId ? $"&dealId={Uri.EscapeDataString(id)}" : "");
+            try
+            {
+                var resp = await client.GetAsync(path, "3", ct);
+                Mark(restHealth, true, null);
+                if (resp["activities"] is not JArray activities) return null;
+
+                foreach (var a in activities.OfType<JObject>())
+                {
+                    var details = a["details"] as JObject;
+                    string? dealId = (string?)a["dealId"];
+                    string? reference = (string?)details?["dealReference"];
+                    bool match = string.Equals(dealId, id, StringComparison.Ordinal)
+                                 || string.Equals(reference, id, StringComparison.Ordinal);
+                    // Only the deal itself: amending a stop or a working order is not a fill.
+                    if (!match || !string.Equals((string?)a["type"], "POSITION", StringComparison.OrdinalIgnoreCase)) continue;
+
+                    string status = (string?)a["status"] ?? "";
+                    bool accepted = string.Equals(status, "ACCEPTED", StringComparison.OrdinalIgnoreCase);
+                    bool rejected = string.Equals(status, "REJECTED", StringComparison.OrdinalIgnoreCase);
+                    decimal size = Dec(details?["size"]);
+                    decimal level = Dec(details?["level"]);
+                    if (!rejected && (!accepted || size <= 0 || level <= 0)) return null;
+
+                    return new VenueOrderSnapshot
+                    {
+                        Venue = VenueId.IG,
+                        VenueOrderId = id,
+                        VenueSymbol = (string?)a["epic"] ?? "",
+                        Side = string.Equals((string?)details?["direction"], "SELL", StringComparison.OrdinalIgnoreCase) ? OrderSide.Sell : OrderSide.Buy,
+                        Quantity = size,
+                        FilledQuantity = accepted ? size : 0m,
+                        AverageFillPrice = accepted ? level : null,
+                        Status = accepted ? OrderStatus.Filled : OrderStatus.Rejected,
+                        ClientReference = reference,
+                        Reason = rejected ? (string?)a["description"] : null,
+                        CreatedUtc = ParseIgTime((string?)a["date"])
+                    };
+                }
+                return null;
+            }
+            catch (Exception ex) { Mark(restHealth, false, ex.Message); return null; }
         }
 
         public async Task<VenueOrderSnapshot?> GetConfirmationAsync(string dealReference, CancellationToken ct = default)
@@ -326,7 +361,8 @@ namespace Omnipotent.Services.OmniTrader.Venues
                 return new VenueOrderSnapshot
                 {
                     Venue = VenueId.IG,
-                    VenueOrderId = (string?)resp["dealId"] ?? dealReference,
+                    // The key this deal can be looked up by again; IG's deal id is not accepted here.
+                    VenueOrderId = dealReference,
                     VenueSymbol = (string?)resp["epic"] ?? "",
                     Side = isSell ? OrderSide.Sell : OrderSide.Buy,
                     Quantity = size,
@@ -356,6 +392,12 @@ namespace Omnipotent.Services.OmniTrader.Venues
             // our idempotency key so the same intent always maps to the same reference.
             string dealReference = SanitiseReference(clientReference);
 
+            // Stop and take-profit entries are working orders on IG; sending them as a deal would
+            // execute them at once at market, ignoring the stop level.
+            if (request.Type is not (OrderType.Market or OrderType.Limit))
+                return VenueSubmissionResult.Rejected(Capabilities.WhyNot(request.Type.ToString())
+                                                      ?? $"{request.Type} orders are not supported on IG");
+
             // `currencyCode` and `expiry` are both required, and both are properties of the
             // instrument rather than of the order. Guessing them is how you earn
             // CONTACT_SUPPORT_INSTRUMENT_ERROR, so ask the venue what this epic actually deals in.
@@ -368,12 +410,7 @@ namespace Omnipotent.Services.OmniTrader.Venues
                 ["currencyCode"] = detail.Currency,
                 ["direction"] = request.Side == OrderSide.Buy ? "BUY" : "SELL",
                 ["size"] = request.Qty.ToString(CultureInfo.InvariantCulture),
-                ["orderType"] = request.Type switch
-                {
-                    OrderType.Limit => "LIMIT",
-                    OrderType.Market => "MARKET",
-                    _ => "MARKET"
-                },
+                ["orderType"] = request.Type == OrderType.Limit ? "LIMIT" : "MARKET",
                 ["guaranteedStop"] = false,
                 // forceOpen is required by IG whenever a stop or limit is attached to the deal.
                 ["forceOpen"] = request.StopLossPrice.HasValue || request.TakeProfitPrice.HasValue,
@@ -397,13 +434,18 @@ namespace Omnipotent.Services.OmniTrader.Venues
             catch (Exception ex)
             {
                 Mark(restHealth, false, ex.Message);
-                // Transport or gateway failure: the deal may or may not exist. Try to resolve it by
-                // reference; if that fails too, the outcome stays Unknown and automation is blocked.
+                // Try to resolve the deal by reference first, whatever the failure was.
                 var probe = await GetConfirmationAsync(dealReference, ct);
-                if (probe == null) return VenueSubmissionResult.Unknown(ex.Message, dealReference);
-                return probe.Status == OrderStatus.Rejected
-                    ? VenueSubmissionResult.Rejected(probe.Reason ?? "rejected")
-                    : VenueSubmissionResult.Accepted(probe.VenueOrderId, dealReference);
+                if (probe != null)
+                    return probe.Status == OrderStatus.Rejected
+                        ? VenueSubmissionResult.Rejected(probe.Reason ?? "rejected")
+                        : VenueSubmissionResult.Accepted(dealReference, dealReference);
+                // IG answered and refused the request itself (validation, closed market, allowance):
+                // no deal was created. A transport, gateway or 5xx failure may have created one, so
+                // that outcome stays Unknown and automation is blocked until reconciliation settles it.
+                return ex is IGApiException api && IsDefiniteRefusal(api.StatusCode)
+                    ? VenueSubmissionResult.Rejected(ex.Message)
+                    : VenueSubmissionResult.Unknown(ex.Message, dealReference);
             }
 
             // A deal reference is not an accepted deal — confirm it.
@@ -412,7 +454,17 @@ namespace Omnipotent.Services.OmniTrader.Venues
                 return VenueSubmissionResult.Unknown("deal reference returned but confirmation unavailable", returnedReference);
             if (confirmation.Status == OrderStatus.Rejected)
                 return VenueSubmissionResult.Rejected(confirmation.Reason ?? "IG rejected the deal");
-            return VenueSubmissionResult.Accepted(confirmation.VenueOrderId, returnedReference);
+            // The reference, not the deal id, is what /confirms answers to, so it is what the order
+            // is stored and later reconciled under.
+            return VenueSubmissionResult.Accepted(returnedReference!, returnedReference);
+        }
+
+        /// <summary>A 4xx that proves IG refused the request before acting on it. 401 (the session
+        /// retry already failed), 408 and 429 are excluded: they do not prove nothing happened.</summary>
+        internal static bool IsDefiniteRefusal(System.Net.HttpStatusCode status)
+        {
+            int code = (int)status;
+            return code is >= 400 and < 500 and not (401 or 408 or 429);
         }
 
         /// <summary>
@@ -459,52 +511,68 @@ namespace Omnipotent.Services.OmniTrader.Venues
             catch (Exception ex) { Mark(restHealth, false, ex.Message); return false; }
         }
 
-        /// <summary>Close an open CFD position by deal id. Separate from cancellation because closing
-        /// changes exposure, while cancelling only removes an unfilled instruction.</summary>
-        public async Task<VenueSubmissionResult> ClosePositionAsync(string dealId, OrderSide closingSide, decimal size, CancellationToken ct = default)
-        {
-            var body = new JObject
-            {
-                ["dealId"] = dealId,
-                ["direction"] = closingSide == OrderSide.Buy ? "BUY" : "SELL",
-                ["size"] = size.ToString(CultureInfo.InvariantCulture),
-                ["orderType"] = "MARKET"
-            };
-            try
-            {
-                var resp = await client.DeleteAsync("/positions/otc", body, "1", ct);
-                Mark(restHealth, true, null);
-                string? reference = (string?)resp["dealReference"];
-                if (string.IsNullOrWhiteSpace(reference))
-                    return VenueSubmissionResult.Unknown("close accepted with no deal reference");
-                var confirmation = await GetConfirmationAsync(reference!, ct);
-                if (confirmation == null) return VenueSubmissionResult.Unknown("close confirmation unavailable", reference);
-                return confirmation.Status == OrderStatus.Rejected
-                    ? VenueSubmissionResult.Rejected(confirmation.Reason ?? "close rejected")
-                    : VenueSubmissionResult.Accepted(confirmation.VenueOrderId, reference);
-            }
-            catch (Exception ex)
-            {
-                Mark(restHealth, false, ex.Message);
-                return VenueSubmissionResult.Unknown(ex.Message);
-            }
-        }
-
         // ── market data ───────────────────────────────────────────────────────────
 
+        /// <summary>
+        /// Mid price for an epic. Held epics are priced from one <c>/positions</c> read shared by every
+        /// caller for <see cref="MarkTtl"/>, which already carries bid and offer, instead of one
+        /// <c>/markets</c> call per position per portfolio build; only epics the account does not hold
+        /// cost a <c>/markets</c> call, and that mark is reused for the same window.
+        /// </summary>
         public async Task<decimal> GetLatestPriceAsync(string venueSymbol, CancellationToken ct = default)
         {
+            if (TryFreshMark(venueSymbol, out var cached)) return cached;
+
+            bool refreshPositions;
+            lock (marks)
+            {
+                refreshPositions = DateTime.UtcNow - positionMarksAttemptUtc >= MarkTtl;
+                // Claimed before the call, so a failing /positions is tried once per window, not once per epic.
+                if (refreshPositions) positionMarksAttemptUtc = DateTime.UtcNow;
+            }
+
+            if (refreshPositions)
+            {
+                try { await GetPositionsAsync(ct); } catch { /* fall through to the market read */ }
+                if (TryFreshMark(venueSymbol, out cached)) return cached;
+            }
+
             try
             {
                 var resp = await client.GetAsync($"/markets/{Uri.EscapeDataString(venueSymbol)}", "3", ct);
                 Mark(restHealth, true, null);
                 var snapshot = resp["snapshot"] as JObject;
-                decimal bid = Dec(snapshot?["bid"]), offer = Dec(snapshot?["offer"]);
                 // Derived mid — kept distinct from the bid/ask the ledger uses for execution costs.
-                return bid > 0 && offer > 0 ? (bid + offer) / 2m : Math.Max(bid, offer);
+                decimal mid = MidOf(Dec(snapshot?["bid"]), Dec(snapshot?["offer"]));
+                if (mid > 0) RememberMarks(new Dictionary<string, decimal> { [venueSymbol] = mid });
+                return mid;
             }
             catch (Exception ex) { Mark(restHealth, false, ex.Message); return 0m; }
         }
+
+        private bool TryFreshMark(string epic, out decimal mid)
+        {
+            lock (marks)
+            {
+                if (marks.TryGetValue(epic, out var m) && DateTime.UtcNow - m.AtUtc < MarkTtl && m.Mid > 0)
+                {
+                    mid = m.Mid;
+                    return true;
+                }
+            }
+            mid = 0m;
+            return false;
+        }
+
+        private void RememberMarks(Dictionary<string, decimal> mids)
+        {
+            var now = DateTime.UtcNow;
+            lock (marks)
+                foreach (var (epic, mid) in mids) marks[epic] = (mid, now);
+        }
+
+        private static decimal MidOf(decimal bid, decimal offer)
+            => bid > 0 && offer > 0 ? (bid + offer) / 2m : Math.Max(bid, offer);
 
         public async Task<IReadOnlyList<OHLCCandle>> GetHistoricalCandlesAsync(string venueSymbol, TimeInterval interval, int count, CancellationToken ct = default)
         {
@@ -550,30 +618,6 @@ namespace Omnipotent.Services.OmniTrader.Venues
                 return candles;
             }
             catch (Exception ex) { Mark(restHealth, false, ex.Message); return Array.Empty<OHLCCandle>(); }
-        }
-
-        /// <summary>External/manual account activity, imported into the ledger with its origin marked.</summary>
-        public async Task<IReadOnlyList<(DateTime Ts, string Description, string? DealId, string? Epic)>> GetActivityAsync(DateTime fromUtc, CancellationToken ct = default)
-        {
-            var list = new List<(DateTime, string, string?, string?)>();
-            try
-            {
-                var resp = await client.GetAsync($"/history/activity?from={fromUtc:yyyy-MM-ddTHH:mm:ss}&detailed=true&pageSize=100", "3", ct);
-                Mark(restHealth, true, null);
-                if (resp["activities"] is JArray activities)
-                {
-                    foreach (var a in activities.OfType<JObject>())
-                    {
-                        var ts = ParseIgTime((string?)a["date"]);
-                        if (ts == null) continue;
-                        list.Add((ts.Value,
-                                  $"{(string?)a["type"]} {(string?)a["status"]} {(string?)a["description"]}".Trim(),
-                                  (string?)a["dealId"], (string?)a["epic"]));
-                    }
-                }
-            }
-            catch (Exception ex) { Mark(restHealth, false, ex.Message); }
-            return list;
         }
 
         // ── helpers ───────────────────────────────────────────────────────────────
