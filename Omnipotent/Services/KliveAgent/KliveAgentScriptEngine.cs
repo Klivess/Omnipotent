@@ -174,10 +174,14 @@ namespace Omnipotent.Services.KliveAgent
                 {
                     Name     = s.GetName(),
                     TypeName = s.GetType().Name,
-                    Uptime   = s.GetServiceUptime().ToString(@"hh\:mm\:ss")
+                    Uptime   = FormatUptime(s.GetServiceUptime())
                 })
                 .ToList();
         }
+
+        /// <summary>"3d 02:00:00" past a day: a bare hh:mm:ss drops the days, so a service up three days read as just restarted.</summary>
+        internal static string FormatUptime(TimeSpan uptime)
+            => uptime.Days > 0 ? $@"{uptime.Days}d {uptime:hh\:mm\:ss}" : uptime.ToString(@"hh\:mm\:ss");
 
         // ── Demiurge bridge (delegate long-running work to the autonomous task force) ──
         // Demiurge is part of KliveAgent (same shared memory). These let the interactive assistant
@@ -1099,10 +1103,24 @@ namespace Omnipotent.Services.KliveAgent
 
         // ── Output ──
 
+        // The output of the C# script running on this async flow (set by ScriptExecutionSession). A script the
+        // watchdog abandoned keeps its own sink, so its lines never reach the kept session's later results.
+        private static readonly AsyncLocal<StringBuilder?> runOutput = new();
+
+        internal static void BindRunOutput(StringBuilder sink) => runOutput.Value = sink;
+
+        private StringBuilder OutputSink => runOutput.Value ?? outputBuffer;
+
+        private void AppendOutput(string line)
+        {
+            var sink = OutputSink;
+            lock (sink) sink.AppendLine(line);
+        }
+
         /// <summary>Log a message to the script output buffer (returned to the LLM).</summary>
         public void Log(string message)
         {
-            outputBuffer.AppendLine(message);
+            AppendOutput(message);
         }
 
         /// <summary>Log any value: a collection prints one item per line, an object without a useful
@@ -1110,7 +1128,7 @@ namespace Omnipotent.Services.KliveAgent
         /// commonest compile errors.)</summary>
         public void Log(object? value)
         {
-            outputBuffer.AppendLine(KliveAgentDynamic.Describe(value));
+            AppendOutput(KliveAgentDynamic.Describe(value));
         }
 
         // ── Run-time member access ──
@@ -1158,13 +1176,22 @@ namespace Omnipotent.Services.KliveAgent
         }
 
         /// <summary>Get all logged output.</summary>
-        public string GetOutput() => outputBuffer.ToString();
+        public string GetOutput()
+        {
+            var sink = OutputSink;
+            lock (sink) return sink.ToString();
+        }
 
         /// <summary>Get the current script output and clear it for the next script block.</summary>
         public string TakeOutput()
         {
-            var output = outputBuffer.ToString();
-            outputBuffer.Clear();
+            var sink = OutputSink;
+            string output;
+            lock (sink)
+            {
+                output = sink.ToString();
+                sink.Clear();
+            }
             return output.TrimEnd();
         }
 
@@ -1362,7 +1389,7 @@ namespace Omnipotent.Services.KliveAgent
 
         /// <summary>
         /// Get the most recent error log entries from OmniLogging, newest last. Returns formatted lines:
-        /// "yyyy-MM-dd HH:mm:ss [ServiceName] message". Use this BEFORE reaching for reflection on logger internals.
+        /// "yyyy-MM-dd HH:mm:ss UTC [ServiceName] message". Use this BEFORE reaching for reflection on logger internals.
         /// </summary>
         public List<string> GetRecentErrors(int limit = 20)
         {
@@ -1389,7 +1416,8 @@ namespace Omnipotent.Services.KliveAgent
                 var svc = t.GetField("serviceName")?.GetValue(entry)?.ToString() ?? "?";
                 var msg = t.GetField("message")?.GetValue(entry)?.ToString() ?? "";
                 if (msg.Length > 240) msg = msg.Substring(0, 240) + "…";
-                result.Add($"{when:yyyy-MM-dd HH:mm:ss} [{svc}] {msg}");
+                // Logged in server-local time; shown in UTC like every other time the agent reads.
+                result.Add($"{TemporalFormat.Stamp(when)} [{svc}] {msg}");
             }
 
             if (limit > 0 && result.Count > limit)
@@ -1443,43 +1471,6 @@ namespace Omnipotent.Services.KliveAgent
         private static readonly Regex TypeDeclarationRegex = new(@"^\s*(?:public|internal|protected|private)?\s*(?:(?:abstract|sealed|static|partial|readonly|unsafe)\s+)*(class|interface|struct|record|enum)\s+([A-Za-z_][A-Za-z0-9_]*)", RegexOptions.Compiled);
         private static readonly object ProjectClassIndexLock = new();
         private static List<ProjectClassInfo>? projectClassIndexCache;
-
-        private static bool IsPromptNoiseLine(string line)
-        {
-            var trimmed = line.Trim();
-            if (string.IsNullOrEmpty(trimmed)) return true;
-            return trimmed.StartsWith("///", StringComparison.Ordinal)
-                || trimmed.StartsWith("//", StringComparison.Ordinal)
-                || trimmed.StartsWith("/*", StringComparison.Ordinal)
-                || trimmed.StartsWith("*", StringComparison.Ordinal)
-                || trimmed.StartsWith("*/", StringComparison.Ordinal);
-        }
-
-        private static List<(int LineNumber, string Text)> GetPromptFriendlyLines(string[] lines, int startLine, int endLine, int maxLines)
-        {
-            var result = new List<(int LineNumber, string Text)>();
-            for (int i = startLine - 1; i < endLine && result.Count < maxLines; i++)
-            {
-                if (IsPromptNoiseLine(lines[i]))
-                {
-                    continue;
-                }
-
-                result.Add((i + 1, lines[i]));
-            }
-
-            if (result.Count > 0)
-            {
-                return result;
-            }
-
-            for (int i = startLine - 1; i < endLine && result.Count < maxLines; i++)
-            {
-                result.Add((i + 1, lines[i]));
-            }
-
-            return result;
-        }
 
         private string? ResolvePath(string relativePath)
         {
@@ -1637,14 +1628,14 @@ namespace Omnipotent.Services.KliveAgent
             var totalLines = lines.Length;
             startLine = Math.Max(1, startLine);
             var endLine = Math.Min(totalLines, startLine + maxLines - 1);
-            var visibleLines = GetPromptFriendlyLines(lines, startLine, endLine, maxLines);
-            var visibleStartLine = visibleLines.Count > 0 ? visibleLines[0].LineNumber : startLine;
-            var visibleEndLine = visibleLines.Count > 0 ? visibleLines[^1].LineNumber : endLine;
+            // Verbatim: comment, blank and '*'-prefixed lines used to be dropped here, which hid markdown
+            // bullets and every XML doc comment without saying so.
+            var visibleEndLine = Math.Max(endLine, startLine - 1);
 
             var sb = new StringBuilder();
-            sb.AppendLine($"File: {relativePath} (lines {visibleStartLine}-{visibleEndLine} of {totalLines})");
-            foreach (var (lineNumber, text) in visibleLines)
-                sb.AppendLine($"{lineNumber,5} | {text}");
+            sb.AppendLine($"File: {relativePath} (lines {startLine}-{visibleEndLine} of {totalLines})");
+            for (int i = startLine - 1; i < endLine; i++)
+                sb.AppendLine($"{i + 1,5} | {lines[i]}");
 
             if (visibleEndLine < totalLines)
                 sb.AppendLine($"... {totalLines - visibleEndLine} more lines. Use ReadFile(\"{relativePath}\", startLine: {visibleEndLine + 1}) to continue.");
@@ -1867,56 +1858,14 @@ namespace Omnipotent.Services.KliveAgent
         }
 
         /// <summary>Regex-based search across .cs source files. subfolder may be a directory or a single .cs file path.</summary>
+        // Runs through the native grep's search: a pruned walk (no bin/obj/.claude/serverBuild copies), one
+        // regex built up front with a per-match timeout, a time budget and the run's token. It used to swallow
+        // a bad pattern's error per file and answer "No matches".
         public string SearchCodeRegex(string pattern, string subfolder = "", int maxResults = 30)
-        {
-            var root = ResolveCodebaseRoot();
-            IEnumerable<string> filesToScan;
-            if (string.IsNullOrEmpty(subfolder))
-            {
-                filesToScan = Directory.EnumerateFiles(root, "*.cs", SearchOption.AllDirectories);
-            }
-            else
-            {
-                var resolved = Path.Combine(root, subfolder.Replace('/', Path.DirectorySeparatorChar));
-                if (File.Exists(resolved))
-                {
-                    filesToScan = new[] { resolved };
-                }
-                else if (Directory.Exists(resolved))
-                {
-                    filesToScan = Directory.EnumerateFiles(resolved, "*.cs", SearchOption.AllDirectories);
-                }
-                else
-                {
-                    return $"Path not found: {subfolder}";
-                }
-            }
-
-            var sb = new StringBuilder();
-            int count = 0;
-            foreach (var file in filesToScan)
-            {
-                if (file.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}") ||
-                    file.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}")) continue;
-                try
-                {
-                    var lines = File.ReadAllLines(file);
-                    for (int i = 0; i < lines.Length; i++)
-                    {
-                        if (System.Text.RegularExpressions.Regex.IsMatch(lines[i], pattern))
-                        {
-                            sb.AppendLine($"{MakeRelative(root, file)}:{i + 1}: {lines[i].Trim()}");
-                            if (++count >= maxResults) goto done;
-                        }
-                    }
-                }
-                catch { }
-            }
-            done:
-            if (count == 0) return $"No matches for pattern '{pattern}'.";
-            if (count >= maxResults) sb.AppendLine($"[truncated at {maxResults} results]");
-            return sb.ToString().TrimEnd();
-        }
+            => KliveAgentCodeSearch.Grep(ResolveCodebaseRoot(),
+                new KliveAgentCodeSearch.GrepOptions(pattern, Path: string.IsNullOrWhiteSpace(subfolder) ? null : subfolder.Replace('\\', '/'),
+                    MaxResults: maxResults),
+                KliveAgentCodeSearch.DefaultBudget, CancellationToken);
 
         /// <summary>BM25-ranked search across .cs source files (best relevance for natural-language queries).</summary>
         public string SearchCodeHybrid(string query, int maxResults = 25)
@@ -1924,55 +1873,80 @@ namespace Omnipotent.Services.KliveAgent
             var root = ResolveCodebaseRoot();
             var queryTerms = query.ToLowerInvariant()
                 .Split(new[] { ' ', '_', '.', '(', ')', ',', ';' }, StringSplitOptions.RemoveEmptyEntries)
-                .Where(t => t.Length >= 2).ToList();
+                .Where(t => t.Length >= 2).Distinct().ToList();
             if (queryTerms.Count == 0) return "Query too short.";
 
-            var files = Directory.EnumerateFiles(root, "*.cs", SearchOption.AllDirectories)
-                .Where(f => !f.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}") &&
-                            !f.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}"))
-                .ToList();
-
-            // BM25 scoring at line level — k1=1.5, b=0.75
+            // BM25 scoring at line level — k1=1.5, b=0.75. One pass lowercases each line once, counts each
+            // term's document frequency and keeps only the lines that hold a term, so scoring is linear.
             const double k1 = 1.5, b = 0.75;
-            var allLines = new List<(string rel, int lineNo, string text)>();
-            foreach (var file in files)
+            var budget = KliveAgentCodeSearch.DefaultBudget;
+            var timer = Stopwatch.StartNew();
+            var df = queryTerms.ToDictionary(t => t, _ => 0);
+            var candidates = new List<(string rel, int lineNo, string text, int[] tf)>();
+            long totalLength = 0;
+            int N = 0;
+            bool outOfTime = false;
+            try
             {
-                try
+                foreach (var file in KliveAgentCodebaseIndex.EnumerateSourceFiles(root, CancellationToken))
                 {
+                    if (timer.Elapsed > budget) { outOfTime = true; break; }
+                    string[] lines;
+                    try
+                    {
+                        if (new FileInfo(file).Length > KliveAgentCodeSearch.MaxFileBytes) continue;
+                        lines = File.ReadAllLines(file);
+                    }
+                    catch { continue; }
+
                     var rel = MakeRelative(root, file);
-                    var lines = File.ReadAllLines(file);
                     for (int i = 0; i < lines.Length; i++)
-                        if (!string.IsNullOrWhiteSpace(lines[i]))
-                            allLines.Add((rel, i + 1, lines[i]));
+                    {
+                        if (string.IsNullOrWhiteSpace(lines[i])) continue;
+                        N++;
+                        totalLength += lines[i].Length;
+                        var lower = lines[i].ToLowerInvariant();
+                        int[]? tf = null;
+                        for (int t = 0; t < queryTerms.Count; t++)
+                        {
+                            int count = CountOccurrences(lower, queryTerms[t]);
+                            if (count == 0) continue;
+                            df[queryTerms[t]]++;
+                            (tf ??= new int[queryTerms.Count])[t] = count;
+                        }
+                        if (tf != null) candidates.Add((rel, i + 1, lines[i], tf));
+                    }
                 }
-                catch { }
+            }
+            catch (OperationCanceledException) when (CancellationToken.IsCancellationRequested)
+            {
+                return "SearchCodeHybrid was stopped.";
             }
 
-            double avgLen = allLines.Count == 0 ? 1 : allLines.Average(l => l.text.Length);
-            int N = allLines.Count;
+            double avgLen = N == 0 ? 1 : (double)totalLength / N;
+            var idf = queryTerms.Select(t => Math.Log((N - df[t] + 0.5) / (df[t] + 0.5) + 1)).ToArray();
 
-            var scored = new List<(double score, string rel, int lineNo, string text)>();
-            foreach (var (rel, lineNo, text) in allLines)
+            var scored = new List<(double score, string rel, int lineNo, string text)>(candidates.Count);
+            foreach (var (rel, lineNo, text, tf) in candidates)
             {
-                var lower = text.ToLowerInvariant();
                 double score = 0;
-                foreach (var term in queryTerms)
+                for (int t = 0; t < tf.Length; t++)
                 {
-                    int tf = CountOccurrences(lower, term);
-                    if (tf == 0) continue;
-                    int df = allLines.Count(l => l.text.ToLowerInvariant().Contains(term));
-                    double idf = Math.Log((N - df + 0.5) / (df + 0.5) + 1);
-                    score += idf * (tf * (k1 + 1)) / (tf + k1 * (1 - b + b * text.Length / avgLen));
+                    if (tf[t] == 0) continue;
+                    score += idf[t] * (tf[t] * (k1 + 1)) / (tf[t] + k1 * (1 - b + b * text.Length / avgLen));
                 }
                 if (score > 0) scored.Add((score, rel, lineNo, text));
             }
 
+            string tail = outOfTime
+                ? $"\n[stopped after {budget.TotalSeconds:0}s: ranked over the files read so far]"
+                : "";
             var top = scored.OrderByDescending(x => x.score).Take(maxResults).ToList();
-            if (top.Count == 0) return $"No matches for '{query}'.";
+            if (top.Count == 0) return $"No matches for '{query}'.{tail}";
             var sb = new StringBuilder();
             foreach (var (_, rel, lineNo, text) in top)
                 sb.AppendLine($"{rel}:{lineNo}: {text.Trim()}");
-            return sb.ToString().TrimEnd();
+            return sb.ToString().TrimEnd() + tail;
         }
 
         /// <summary>Returns the current token-budgeted repo map (personalised to the seed query if provided).</summary>

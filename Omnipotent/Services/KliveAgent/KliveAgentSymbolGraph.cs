@@ -12,15 +12,19 @@ namespace Omnipotent.Services.KliveAgent
         private readonly KliveAgentCodebaseIndex index;
         private readonly SemaphoreSlim graphLock = new(1, 1);
 
-        // adjacency: sourceFile → files it imports/references
-        private Dictionary<string, List<string>> outEdges = new(StringComparer.OrdinalIgnoreCase);
-        // reverse adjacency: file → files that import it
-        private Dictionary<string, List<string>> inEdges = new(StringComparer.OrdinalIgnoreCase);
+        /// <summary>One built graph, never changed after it is published. A rebuild makes a new one and swaps
+        /// the reference, so a reader that captured it never sees a half-built graph (GetRankedFiles used to
+        /// enumerate the live dictionaries while /reindex was filling them).</summary>
+        private sealed record Graph(
+            // adjacency: sourceFile → files it imports/references
+            Dictionary<string, List<string>> OutEdges,
+            // reverse adjacency: file → files that import it
+            Dictionary<string, List<string>> InEdges,
+            Dictionary<string, double> BaseScores);
 
-        private Dictionary<string, double> basePageRankScores = new(StringComparer.OrdinalIgnoreCase);
-        private bool isBuilt = false;
+        private volatile Graph? graph;
 
-        public bool IsBuilt => isBuilt;
+        public bool IsBuilt => graph != null;
 
         public KliveAgentSymbolGraph(KliveAgentCodebaseIndex index)
         {
@@ -35,10 +39,10 @@ namespace Omnipotent.Services.KliveAgent
             {
                 var edges = index.GetImportEdges(cancellationToken);
 
-                outEdges = new Dictionary<string, List<string>>(edges, StringComparer.OrdinalIgnoreCase);
+                var outEdges = new Dictionary<string, List<string>>(edges, StringComparer.OrdinalIgnoreCase);
 
                 // Build reverse edges
-                inEdges = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+                var inEdges = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
                 foreach (var (src, dests) in outEdges)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
@@ -61,8 +65,8 @@ namespace Omnipotent.Services.KliveAgent
                     if (!inEdges.ContainsKey(n)) inEdges[n] = new List<string>();
                 }
 
-                basePageRankScores = RunPageRank(allNodes, personalizationSeeds: null, cancellationToken: cancellationToken);
-                isBuilt = true;
+                var baseScores = RunPageRank(outEdges, inEdges, allNodes, personalizationSeeds: null, cancellationToken: cancellationToken);
+                graph = new Graph(outEdges, inEdges, baseScores);
             }
             finally
             {
@@ -79,7 +83,8 @@ namespace Omnipotent.Services.KliveAgent
             IEnumerable<string>? seedFiles = null,
             int topN = 60)
         {
-            if (!isBuilt) return new List<(string, double)>();
+            var current = graph;
+            if (current == null) return new List<(string, double)>();
 
             Dictionary<string, double> scores;
 
@@ -87,12 +92,12 @@ namespace Omnipotent.Services.KliveAgent
             {
                 var seedList = seedFiles.ToList();
                 scores = seedList.Count > 0
-                    ? RunPageRank(outEdges.Keys.ToList(), personalizationSeeds: seedList)
-                    : basePageRankScores;
+                    ? RunPageRank(current.OutEdges, current.InEdges, current.OutEdges.Keys.ToList(), personalizationSeeds: seedList)
+                    : current.BaseScores;
             }
             else
             {
-                scores = basePageRankScores;
+                scores = current.BaseScores;
             }
 
             return scores
@@ -104,7 +109,9 @@ namespace Omnipotent.Services.KliveAgent
 
         // ── PageRank ──
 
-        private Dictionary<string, double> RunPageRank(
+        private static Dictionary<string, double> RunPageRank(
+            Dictionary<string, List<string>> outEdges,
+            Dictionary<string, List<string>> inEdges,
             List<string> nodes,
             IEnumerable<string>? personalizationSeeds,
             double dampingFactor = 0.85,

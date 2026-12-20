@@ -1,5 +1,7 @@
 using Newtonsoft.Json.Linq;
+using Omnipotent.Profiles.Permissions;
 using Omnipotent.Services.HostControl;
+using Omnipotent.Services.KliveAgent.V2;
 using Omnipotent.Services.KliveLLM;
 using Omnipotent.Services.ServiceTools;
 
@@ -63,9 +65,10 @@ public sealed class KliveAgentServiceTools
     {
         if (string.IsNullOrEmpty(toolName)) return false;
 
-        // A route call is only safe to pre-launch when it is a GET.
+        // A route call is only safe to pre-launch when it is a GET that only reads (some GET routes delete).
         if (toolName == OmniToolCatalog.UniversalApiTool)
-            return string.Equals(ReadString(argumentsJson, "method"), "GET", StringComparison.OrdinalIgnoreCase);
+            return string.Equals(ReadString(argumentsJson, "method"), "GET", StringComparison.OrdinalIgnoreCase)
+                   && !RouteNeedsApproval("GET", RoutePathOf(ReadString(argumentsJson, "path")), PermissionTier.Read, "");
 
         if (toolName == OmniToolCatalog.UniversalServiceTool)
         {
@@ -100,7 +103,12 @@ public sealed class KliveAgentServiceTools
     public static bool MayAwaitApproval(string? toolName, string? argumentsJson)
     {
         if (string.IsNullOrEmpty(toolName) || !IsHandled(toolName)) return false;
-        if (toolName == OmniToolCatalog.UniversalApiTool) return false;   // routes have no approval gate
+        if (toolName == OmniToolCatalog.UniversalApiTool)
+        {
+            // Without the route table, judge as if the route were Critical: over-asking only lengthens the deadline.
+            var method = (ReadString(argumentsJson, "method") ?? "GET").Trim().ToUpperInvariant();
+            return RouteNeedsApproval(method, RoutePathOf(ReadString(argumentsJson, "path")), PermissionTier.Critical, "");
+        }
 
         if (toolName == OmniToolCatalog.UniversalServiceTool)
         {
@@ -142,6 +150,8 @@ public sealed class KliveAgentServiceTools
         {
             if (!await agent.GetBoolOmniSetting("KliveAgent_OmniApiEnabled", defaultValue: true))
                 return "omni_api is switched off (KliveAgent_OmniApiEnabled). Use omniservice, or a dedicated tool.";
+            var held = await GateRouteCallAsync(argumentsJson, ct);
+            if (held != null) return held;
             return (await Api.ExecuteAsync(argumentsJson, ct)).Text;
         }
 
@@ -196,6 +206,98 @@ public sealed class KliveAgentServiceTools
                     string.IsNullOrEmpty(op) ? "'op' is required." : $"'{op}' is not an operation of omniservice.",
                     "Use one of: list | describe | call.").ToToolResult());
         }
+    }
+
+    // -- Route calls --
+
+    /// <summary>The path part of a route argument, without query or trailing slash. Case is kept: the
+    /// classifier splits camelCase segments such as placeOrder into words.</summary>
+    private static string RoutePathOf(string? path)
+    {
+        var p = (path ?? "").Trim();
+        int cut = p.IndexOfAny(new[] { '?', '#' });
+        if (cut >= 0) p = p[..cut];
+        // Judge the path the router will see, not an escaped spelling of it ("/order/%61pprove").
+        try { p = Uri.UnescapeDataString(p); } catch { }
+        return p.Length > 1 ? p.TrimEnd('/') : p;
+    }
+
+    /// <summary>Routes that are Klives' own sign-off on something held for him (an order, a launch, a post,
+    /// this agent's own pending action). The agent answering one would approve itself.</summary>
+    private static bool IsSignOffRoute(string path)
+        => RouteCatalog.Words(path).Any(w => w.StartsWith("approv", StringComparison.Ordinal));
+
+    /// <summary>Sign-offs that stay with Klives entirely: OmniTrader's human order approval (the agent could
+    /// propose and then approve its own order) and KliveAgent's own pending-action approval.</summary>
+    internal static string? RouteRefusal(string method, string path)
+    {
+        if (method is "GET" or "HEAD" || !IsSignOffRoute(path)) return null;
+        if (path.Contains("omnitrader", StringComparison.OrdinalIgnoreCase))
+            return "Approving a held OmniTrader order is Klives' own step; the agent never does it. "
+                 + "Tell Klives the order is waiting for him on the OmniTrader page.";
+        if (path.StartsWith("/kliveagent/", StringComparison.OrdinalIgnoreCase))
+            return "KliveAgent cannot approve its own pending actions. Klives answers them himself.";
+        return null;
+    }
+
+    /// <summary>Whether a route call is one Klives must confirm first: it deletes, spends or moves money,
+    /// messages someone, or signs off something held for him. The same line omniservice holds for
+    /// irreversible operations, which a route reaching the same service used to step around.</summary>
+    internal static bool RouteNeedsApproval(string method, string path, PermissionTier tier, string permissionKey)
+    {
+        if (string.IsNullOrEmpty(path)) return false;
+        if (method is not ("GET" or "HEAD") && IsSignOffRoute(path)) return true;
+        return RouteCatalog.Classify(method, path, tier, permissionKey)
+            is ActionSafety.Destructive or ActionSafety.Money or ActionSafety.Messaging;
+    }
+
+    /// <summary>Null when the route call may go ahead; otherwise what to tell the model instead.</summary>
+    private async Task<string?> GateRouteCallAsync(string? argumentsJson, CancellationToken ct)
+    {
+        var method = (ReadString(argumentsJson, "method") ?? "GET").Trim().ToUpperInvariant();
+        var path = RoutePathOf(ReadString(argumentsJson, "path"));
+        if (path.Length == 0) return null;   // the client reports the missing path
+
+        if (RouteRefusal(method, path) is { } refusal) return refusal;
+
+        // The gating permission decides whether an "order"/"trade" route is money; an unknown route counts as Critical.
+        var tier = PermissionTier.Critical;
+        var key = "";
+        try
+        {
+            var api = agent.GetActiveServices().OfType<Services.KliveAPI.KliveAPI>().FirstOrDefault();
+            var route = api?.DescribeRoutes().FirstOrDefault(r =>
+                string.Equals(r.Method, method, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(r.Path.TrimEnd('/'), path, StringComparison.OrdinalIgnoreCase));
+            if (route?.Permission != null)
+            {
+                tier = route.Permission.Tier;
+                key = route.Permission.Key;
+            }
+        }
+        catch { }
+
+        if (!RouteNeedsApproval(method, path, tier, key)) return null;
+
+        var summary = $"omni_api {method} {path} - Arguments: "
+                      + OmniToolResultFormatter.RedactArguments(ParseObject(argumentsJson));
+        bool approved;
+        try
+        {
+            approved = await AskKlivesAsync($"omni_api {method} {path}", summary, ct);
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception ex)
+        {
+            return $"Could not ask Klives to approve {method} {path}: {ex.Message}. It was not performed.";
+        }
+        return approved ? null : $"Not approved by Klives - {method} {path} was not performed.";
+    }
+
+    private static JObject ParseObject(string? json)
+    {
+        try { return string.IsNullOrWhiteSpace(json) ? new JObject() : JObject.Parse(json); }
+        catch { return new JObject(); }
     }
 
     // -- Offered surface --
@@ -255,13 +357,16 @@ public sealed class KliveAgentServiceTools
     /// <summary>Blocks an irreversible operation on Klives, reusing the exact approval path the
     /// computer-use tools use (website + Discord). Nothing new is built here on purpose: one approval
     /// channel means one place for Klives to look.</summary>
-    private async Task<bool> RequestApprovalAsync(OmniOperation operation, string summary, CancellationToken ct)
+    private Task<bool> RequestApprovalAsync(OmniOperation operation, string summary, CancellationToken ct)
+        => AskKlivesAsync(operation.ToString(), summary, ct);
+
+    private async Task<bool> AskKlivesAsync(string what, string summary, CancellationToken ct)
     {
         if (preApproved.Value) return true;
         var host = agent.GetActiveServices().OfType<HostControlManager>().FirstOrDefault(s => s.IsServiceActive());
         if (host == null)
         {
-            await agent.ServiceLog($"[ServiceTools] refused {operation} - no approval channel available.");
+            await agent.ServiceLog($"[ServiceTools] refused {what} - no approval channel available.");
             return false;
         }
 

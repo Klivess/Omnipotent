@@ -45,6 +45,9 @@ internal sealed class KliveAgentVoiceSession : ITalkListener
     private static readonly TimeSpan ToolNoteEvery = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan UsageEvery = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan WarmEvery = TimeSpan.FromSeconds(10);
+    // Tries at attaching the sideband (at start, and again when it drops mid-call). Only the sideband hears
+    // GPT-Live's final usage, so giving up early books an estimate while the call keeps billing.
+    private const int AttachAttempts = 3;
     private static readonly Regex SafeSdp = new(@"^v=0\r?\n", RegexOptions.Compiled);
 
     private readonly ITalkBackend backend;
@@ -73,6 +76,10 @@ internal sealed class KliveAgentVoiceSession : ITalkListener
     private string? closedReason;
     private string? liveError;
     private int recorded;
+    // Attach in flight (the browser already has the answer), a close asked for meanwhile, and a close under way.
+    private bool attaching;
+    private string? deferredClose;
+    private bool closing;
     private readonly TaskCompletionSource closedSignal = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private long lastUsageSentTicks;
 
@@ -316,11 +323,16 @@ internal sealed class KliveAgentVoiceSession : ITalkListener
                 liveSessionId = created.SessionId;
                 liveVoice = chosen;
                 liveStarted = DateTimeOffset.UtcNow;
+                attaching = true;
             }
             Send(new { t = "answer", sdp = created.AnswerSdp, sessionId = created.SessionId, model = settings.LiveModel, voice = chosen, history = history.Count });
 
-            var attached = await voice.AttachAsync(created.SessionId, ct);
-            lock (gate) sideband = attached;
+            var attached = await AttachWithRetryAsync(created.SessionId, ct);
+            lock (gate)
+            {
+                sideband = attached;
+                attaching = false;
+            }
             RecordStage("talk.liveAttach", clock.ElapsedMilliseconds);
             _ = Task.Run(() => SidebandLoopAsync(attached));
         }
@@ -328,7 +340,11 @@ internal sealed class KliveAgentVoiceSession : ITalkListener
         catch (Exception ex)
         {
             bool started;
-            lock (gate) started = liveSessionId != null;
+            lock (gate)
+            {
+                started = liveSessionId != null;
+                attaching = false;
+            }
             string message = ex is OpenAILiveException ? ex.Message : "Could not start the voice: " + ex.Message;
             Send(new { t = "error", code = started ? "sideband" : "openai", message, fatal = true });
             if (!(ex is OpenAILiveException)) backend.LogError(ex, "[KliveAgent] Could not start a GPT-Live session.");
@@ -337,31 +353,98 @@ internal sealed class KliveAgentVoiceSession : ITalkListener
         }
         finally
         {
-            lock (gate) liveStarting = false;
+            string? deferred;
+            lock (gate)
+            {
+                liveStarting = false;
+                attaching = false;
+                deferred = deferredClose;
+                deferredClose = null;
+            }
+            // A hangup or close that came while the sideband was attaching: close the session now that it can be.
+            if (deferred != null) await CloseLiveAsync(deferred);
+        }
+    }
+
+    private async Task<IOpenAILiveSideband> AttachWithRetryAsync(string sessionId, CancellationToken ct)
+    {
+        for (int attempt = 1; ; attempt++)
+        {
+            try
+            {
+                return await voice.AttachAsync(sessionId, ct);
+            }
+            catch (Exception) when (attempt < AttachAttempts && !ct.IsCancellationRequested)
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(500 * attempt), ct);
+            }
         }
     }
 
     private async Task SidebandLoopAsync(IOpenAILiveSideband live)
     {
-        try
+        while (true)
         {
-            await foreach (var evt in live.ReadEventsAsync(lifetime.Token))
+            try
             {
-                try { HandleLiveEvent(evt); }
-                catch (Exception ex) { backend.LogError(ex, "[KliveAgent] Voice: a GPT-Live event could not be handled."); }
+                await foreach (var evt in live.ReadEventsAsync(lifetime.Token))
+                {
+                    try { HandleLiveEvent(evt); }
+                    catch (Exception ex) { backend.LogError(ex, "[KliveAgent] Voice: a GPT-Live event could not be handled."); }
+                }
             }
-        }
-        catch (OperationCanceledException) { }
-        catch (Exception ex) { backend.LogError(ex, "[KliveAgent] Voice: the GPT-Live sideband failed."); }
+            catch (OperationCanceledException) { }
+            catch (Exception ex) { backend.LogError(ex, "[KliveAgent] Voice: the GPT-Live sideband failed."); }
 
-        bool lost;
-        lock (gate) lost = closedReason == null && !lifetime.IsCancellationRequested;
-        if (lost)
-        {
-            lock (gate) closedReason = "connection_lost";
+            bool lost;
+            string? id;
+            lock (gate)
+            {
+                lost = closedReason == null && !closing && !lifetime.IsCancellationRequested && ReferenceEquals(sideband, live);
+                id = liveSessionId;
+            }
+            if (!lost) return;
+
+            // A dropped sideband is not the end of the call: the browser is still talking to GPT-Live and it
+            // is still billing. Attach again, so the final usage still arrives, before booking an estimate.
+            try { await live.DisposeAsync(); } catch { }
+            IOpenAILiveSideband? again = null;
+            if (id != null)
+            {
+                try { again = await AttachWithRetryAsync(id, lifetime.Token); }
+                catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+                catch (Exception ex)
+                {
+                    backend.LogError(ex, "[KliveAgent] Voice: could not attach to GPT-Live again after the sideband dropped.");
+                }
+            }
+            if (again != null)
+            {
+                bool keep;
+                lock (gate)
+                {
+                    keep = closedReason == null && !closing && ReferenceEquals(sideband, live);
+                    if (keep) sideband = again;
+                }
+                if (keep)
+                {
+                    live = again;
+                    continue;
+                }
+                try { await again.DisposeAsync(); } catch { }
+                return;
+            }
+
+            lock (gate)
+            {
+                if (closedReason != null || closing || lifetime.IsCancellationRequested) return;
+                closedReason = "connection_lost";
+                if (ReferenceEquals(sideband, live)) sideband = null;
+            }
             Send(new { t = "closed", reason = "connection_lost" });
             closedSignal.TrySetResult();
-            RecordUsageOnce("network", "The sideband closed before GPT-Live said the session ended.");
+            RecordUsageOnce("network", "The sideband closed before GPT-Live said the session ended, and could not be attached again.");
+            return;
         }
     }
 
@@ -650,7 +733,14 @@ internal sealed class KliveAgentVoiceSession : ITalkListener
 
     public void OnModelTurnAborted()
     {
-        lock (gate) segmenter.Reset();
+        // Drop what was not yet said, queued speech included: Tick would otherwise say it during the retry's
+        // backoff and the retry would say it again.
+        lock (gate)
+        {
+            segmenter.Reset();
+            pendingSpeech.Clear();
+            pendingSinceTicks = 0;
+        }
     }
 
     public void OnToolStarted(string label)
@@ -802,6 +892,14 @@ internal sealed class KliveAgentVoiceSession : ITalkListener
         bool closed;
         lock (gate)
         {
+            if (sideband == null && attaching)
+            {
+                // Nothing to close yet, and booking now would latch a one-second estimate for a call that
+                // goes on: StartLiveAsync closes it once the attach ends.
+                deferredClose ??= why;
+                return;
+            }
+            closing = true;
             live = sideband;
             closed = closedReason != null;
         }
