@@ -34,7 +34,7 @@ namespace Omnipotent.Profiles.Permissions
             implies: new[] { "deployments.manage" }, sensitive: true);
 
         public static readonly PermissionDef PortfolioRead = G.Define("portfolio.read", "Portfolio", PermissionTier.Read,
-            "View portfolio", "Holdings, account balances, value history, the ledger and performance.", ProfileRank.Guest,
+            "View portfolio", "Holdings, account balances, value history, the ledger and performance.", ProfileRank.Klives,
             sensitive: true);
 
         public static readonly PermissionDef OrdersRead = G.Define("orders.read", "Orders", PermissionTier.Read,
