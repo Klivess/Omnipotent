@@ -29,10 +29,53 @@ namespace Omnipotent.Services.KliveBot_Discord
         }
         protected override async void ServiceMain()
         {
+            // TerminateService resets the quit handlers on the next start, so hook ours each run.
+            ServiceQuitRequest += () =>
+            {
+                var client = Client;
+                if (client != null) client.MessageCreated -= Client_MessageCreated;
+            };
+
+            TimeSpan retryWait = TimeSpan.FromSeconds(30);
+            while (!cancellationToken.IsCancellationRequested)
+            {
+                try
+                {
+                    await StartClientAsync();
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    ServiceLogError(ex, $"KliveBot couldn't start; trying again in {retryWait.Humanize()}.");
+                    try { await Task.Delay(retryWait, cancellationToken.Token); }
+                    catch (OperationCanceledException) { return; }
+                    retryWait = TimeSpan.FromTicks(Math.Min(retryWait.Ticks * 2, TimeSpan.FromMinutes(10).Ticks));
+                }
+            }
+
             try
+            {
+                await LoadVariables();
+            }
+            catch (Exception ex)
+            {
+                // The gateway is up; SendMessageToKlives looks Klives up again when it next needs him.
+                ServiceLogError(ex, "KliveBot couldn't look Klives up yet; it will try again on the next message to him.");
+            }
+        }
+
+        // Whether Client has connected once. DSharpPlus keeps a connected client connected
+        // (ReconnectIndefinitely), so a restart reuses it rather than opening a second session.
+        private bool clientConnected;
+
+        private async Task StartClientAsync()
+        {
+            if (Client == null)
             {
                 string tokenPath = OmniPaths.GetPath(OmniPaths.GlobalPaths.KliveBotDiscordTokenText);
                 string token = await GetDataHandler().ReadDataFromFile(tokenPath, true);
+                if (string.IsNullOrWhiteSpace(token))
+                    throw new InvalidOperationException("KliveBot's Discord token file is empty or missing.");
                 // Privileged intents (message content, members, presences) let Omniscience use
                 // KliveBot as a full sensor. They must ALSO be enabled on the bot in the Discord
                 // developer portal; if they aren't, the gateway closes with code 4014 — flip
@@ -42,34 +85,38 @@ namespace Omnipotent.Services.KliveBot_Discord
                     ServiceLog("KliveBot requesting ALL intents (incl. privileged). Requires portal toggles; set KliveBotPrivilegedIntents=false if connection fails with code 4014.");
                 DiscordConfiguration connectionConfig = new DiscordConfiguration()
                 {
-                    Token = token,
+                    Token = token.Trim(),
                     ReconnectIndefinitely = true,
                     AutoReconnect = true,
                     MinimumLogLevel = LogLevel.None,
                     Intents = privilegedIntents ? DiscordIntents.All : DiscordIntents.AllUnprivileged,
                 };
-                Client = new DiscordClient(connectionConfig);
+                var client = new DiscordClient(connectionConfig);
                 var parent = this;
-                var slash = Client.UseSlashCommands(new SlashCommandsConfiguration
+                var slash = client.UseSlashCommands(new SlashCommandsConfiguration
                 {
                     Services = new ServiceCollection().AddSingleton(parent).BuildServiceProvider()
                 });
                 slash.RegisterCommands<KliveBotDiscordCommands>();
                 ServiceLog("Slash commands registered!");
-
-                Client.MessageCreated += Client_MessageCreated;
-
-                await Client.ConnectAsync(new DiscordActivity("Ran by Omnipotent!", ActivityType.ListeningTo));
-                ServiceLog("KliveBot connected to Discord!");
-
-                await LoadVariables();
-
-                await Task.Delay(-1);
+                Client = client;
             }
-            catch (Exception ex)
+            else
             {
-                ServiceLogError(ex, "Discord Bot Crashed!");
-                TerminateService();
+                // A restart keeps the one client (and the handlers other services attached to it);
+                // building another left two gateway sessions answering every DM and command.
+                // A new token or intents setting takes effect when Omnipotent restarts.
+                ServiceLog("KliveBot restarting on its existing Discord client.");
+            }
+
+            Client.MessageCreated -= Client_MessageCreated;
+            Client.MessageCreated += Client_MessageCreated;
+
+            if (!clientConnected)
+            {
+                await Client.ConnectAsync(new DiscordActivity("Ran by Omnipotent!", ActivityType.ListeningTo));
+                clientConnected = true;
+                ServiceLog("KliveBot connected to Discord!");
             }
         }
 
@@ -88,12 +135,36 @@ namespace Omnipotent.Services.KliveBot_Discord
             return $"discord-chat-{args.Channel.Id}";
         }
 
+        // DMs from anyone but Klives each cost a model call, so they are capped per hour (both
+        // settings; 0 answers no one) and their conversations keep only the latest messages.
+        private readonly StrangerDmLimiter strangerDmLimiter = new StrangerDmLimiter();
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<ulong, SemaphoreSlim> chatLocks = new();
+        private DateTime lastStrangerLimitLogUtc = DateTime.MinValue;
+        public const int MaxStrangerDmChars = 2000;
+        public const int StrangerChatHistoryMessages = 20;
+
         private async Task Client_MessageCreated(DiscordClient sender, DSharpPlus.EventArgs.MessageCreateEventArgs args)
         {
             try
             {
-                if (args.Channel.IsPrivate && args.Author.Id != Client.CurrentUser.Id)
+                if (args.Channel.IsPrivate && args.Author.Id != sender.CurrentUser.Id)
                 {
+                    bool fromKlives = args.Author.Id == OmniPaths.KlivesDiscordAccountID;
+                    if (!fromKlives)
+                    {
+                        int perUser = await GetIntOmniSetting("KliveBotStrangerDMsPerUserPerHour", 10);
+                        int total = await GetIntOmniSetting("KliveBotStrangerDMsPerHour", 40);
+                        if (!strangerDmLimiter.TryTake(args.Author.Id, DateTime.UtcNow, perUser, total))
+                        {
+                            if (DateTime.UtcNow - lastStrangerLimitLogUtc > TimeSpan.FromHours(1))
+                            {
+                                lastStrangerLimitLogUtc = DateTime.UtcNow;
+                                ServiceLog($"KliveBot is ignoring DMs from people other than Klives over the hourly limit (KliveBotStrangerDMsPerUserPerHour={perUser}, KliveBotStrangerDMsPerHour={total}); latest from {args.Author.Username}.");
+                            }
+                            return;
+                        }
+                    }
+
                     //
                     // I KNOW THIS PARTICULAR FUNCTION IS REALLY REALLY MESSY! I REALLY DO NOT CARE IN THE SLIGHTEST!!
                     //
@@ -108,7 +179,7 @@ namespace Omnipotent.Services.KliveBot_Discord
                                 : ""),
                             DiscordColor.Orange);
 
-                        if (args.Author.Id != OmniPaths.KlivesDiscordAccountID)
+                        if (!fromKlives)
                         {
                             message = await SendMessageToKlives(embed);
                         }
@@ -116,37 +187,59 @@ namespace Omnipotent.Services.KliveBot_Discord
                         // Try KliveAgent first if it's active — but ONLY for Klives. KliveAgent can
                         // read and control every Omnipotent service via C# scripts, so it is gated to
                         // the owner. Everyone else falls through to the plain KliveLLM chatbot below.
-                        bool handledByAgent = false;
+                        string agentResponse = null;
+                        Stopwatch agentStopwatch = Stopwatch.StartNew();
                         try
                         {
                             var agentServices = await GetServicesByType<Omnipotent.Services.KliveAgent.KliveAgent>();
-                            if (args.Author.Id == OmniPaths.KlivesDiscordAccountID
+                            if (fromKlives
                                 && agentServices != null && agentServices.Length > 0 && agentServices[0].IsServiceActive())
                             {
                                 var agent = (Omnipotent.Services.KliveAgent.KliveAgent)agentServices[0];
                                 if (agent.DiscordDMHandler != null)
                                 {
-                                    Stopwatch stopwatch = Stopwatch.StartNew();
-                                    string agentResponse = await agent.DiscordDMHandler(args.Message.Content, args.Channel.Id.ToString(), args.Author.Id);
-                                    stopwatch.Stop();
-                                    await args.Message.RespondAsync(agentResponse + "\n\nProcessing Time: " + stopwatch.Elapsed.Humanize());
-                                    handledByAgent = true;
+                                    agentResponse = await agent.DiscordDMHandler(args.Message.Content, args.Channel.Id.ToString(), args.Author.Id);
                                 }
                             }
                         }
-                        catch { }
+                        catch (Exception ex)
+                        {
+                            ServiceLogError(ex, "KliveAgent couldn't answer Klives's DM, so KliveLLM will.");
+                        }
+                        agentStopwatch.Stop();
 
-                        // Fall back to plain KliveLLM if agent didn't handle it
-                        if (!handledByAgent)
+                        // Once the agent has answered, a failed send must not hand the same DM to
+                        // KliveLLM as well: the outer catch logs it and tells Klives instead.
+                        if (agentResponse != null)
+                        {
+                            await RespondInPartsAsync(args.Message, agentResponse + "\n\nProcessing Time: " + agentStopwatch.Elapsed.Humanize());
+                        }
+                        else
                         {
                             var llmService = (KliveLLM.KliveLLM)(await GetServicesByType<KliveLLM.KliveLLM>())[0];
                             if (llmService.IsServiceActive())
                             {
+                                if (!fromKlives && (args.Message.Content?.Length ?? 0) > MaxStrangerDmChars)
+                                {
+                                    await args.Message.RespondAsync($"That message is too long for me; please keep it under {MaxStrangerDmChars} characters.");
+                                    return;
+                                }
                                 string sessionId = GetLlmSessionIdForChat(args);
-                                Stopwatch stopwatch = Stopwatch.StartNew();
-                                var llmResponse = await llmService.QueryLLM(args.Message.Content, sessionId);
-                                stopwatch.Stop();
-                                await args.Message.RespondAsync(llmResponse.Response + "\n\nProcessing Time: " + stopwatch.Elapsed.Humanize());
+                                var chatLock = chatLocks.GetOrAdd(args.Channel.Id, _ => new SemaphoreSlim(1, 1));
+                                await chatLock.WaitAsync();
+                                try
+                                {
+                                    Stopwatch stopwatch = Stopwatch.StartNew();
+                                    var llmResponse = await llmService.QueryLLM(args.Message.Content, sessionId);
+                                    stopwatch.Stop();
+                                    if (!fromKlives)
+                                        TrimChatHistory(llmResponse.Conversation, StrangerChatHistoryMessages);
+                                    await RespondInPartsAsync(args.Message, llmResponse.Response + "\n\nProcessing Time: " + stopwatch.Elapsed.Humanize());
+                                }
+                                finally
+                                {
+                                    chatLock.Release();
+                                }
                             }
                         }
                     }
@@ -170,6 +263,92 @@ namespace Omnipotent.Services.KliveBot_Discord
             catch (Exception ex)
             {
                 ServiceLogError(ex, "Error in MessageCreated event!");
+            }
+        }
+
+        public const int DiscordMessageLimit = 2000;
+
+        /// <summary>Replies with <paramref name="text"/>, split over as many messages as Discord's
+        /// 2,000-character limit needs.</summary>
+        private static async Task RespondInPartsAsync(DiscordMessage replyTo, string text)
+        {
+            var parts = SplitForDiscord(text);
+            await replyTo.RespondAsync(parts[0]);
+            for (int i = 1; i < parts.Count; i++)
+            {
+                await replyTo.Channel.SendMessageAsync(parts[i]);
+            }
+        }
+
+        /// <summary>Splits text into Discord-sized messages, preferring line then word breaks.
+        /// Never returns an empty list or an empty part, which Discord refuses.</summary>
+        public static List<string> SplitForDiscord(string text, int maxLength = DiscordMessageLimit)
+        {
+            var parts = new List<string>();
+            string remaining = (text ?? "").Trim();
+            while (remaining.Length > maxLength)
+            {
+                int cut = remaining.LastIndexOf('\n', maxLength - 1);
+                if (cut < maxLength / 2) cut = remaining.LastIndexOf(' ', maxLength - 1);
+                if (cut < maxLength / 2) cut = maxLength;
+                if (char.IsHighSurrogate(remaining[cut - 1])) cut--;
+                string part = remaining.Substring(0, cut).TrimEnd();
+                if (part.Length > 0) parts.Add(part);
+                remaining = remaining.Substring(cut).TrimStart();
+            }
+            if (remaining.Length > 0) parts.Add(remaining);
+            if (parts.Count == 0) parts.Add("(no reply)");
+            return parts;
+        }
+
+        /// <summary>Keeps the leading system prompt and the latest <paramref name="keepRecent"/>
+        /// messages, starting on a user turn, so a chat's history stops growing.</summary>
+        public static void TrimChatHistory(LLama.Common.ChatHistory history, int keepRecent)
+        {
+            var messages = history?.Messages;
+            if (messages == null) return;
+            int lead = 0;
+            while (lead < messages.Count && messages[lead].AuthorRole == LLama.Common.AuthorRole.System) lead++;
+            int excess = messages.Count - lead - keepRecent;
+            if (excess <= 0) return;
+            messages.RemoveRange(lead, excess);
+            while (messages.Count > lead && messages[lead].AuthorRole != LLama.Common.AuthorRole.User)
+                messages.RemoveAt(lead);
+        }
+
+        /// <summary>Sliding one-hour caps on DMs from people other than Klives: per person and in total.</summary>
+        public sealed class StrangerDmLimiter
+        {
+            private static readonly TimeSpan Window = TimeSpan.FromHours(1);
+            private readonly Dictionary<ulong, Queue<DateTime>> perUser = new();
+            private readonly Queue<DateTime> all = new();
+
+            public bool TryTake(ulong userId, DateTime nowUtc, int perUserLimit, int totalLimit)
+            {
+                lock (all)
+                {
+                    Prune(all, nowUtc);
+                    if (perUser.TryGetValue(userId, out var mine)) Prune(mine, nowUtc);
+                    if (perUserLimit <= 0 || totalLimit <= 0) return false;
+                    if (all.Count >= totalLimit || (mine?.Count ?? 0) >= perUserLimit) return false;
+                    if (mine == null)
+                    {
+                        if (perUser.Count >= 1000)
+                        {
+                            foreach (var stale in perUser.Where(kv => { Prune(kv.Value, nowUtc); return kv.Value.Count == 0; }).Select(kv => kv.Key).ToList())
+                                perUser.Remove(stale);
+                        }
+                        perUser[userId] = mine = new Queue<DateTime>();
+                    }
+                    mine.Enqueue(nowUtc);
+                    all.Enqueue(nowUtc);
+                    return true;
+                }
+            }
+
+            private static void Prune(Queue<DateTime> queue, DateTime nowUtc)
+            {
+                while (queue.Count > 0 && nowUtc - queue.Peek() >= Window) queue.Dequeue();
             }
         }
 

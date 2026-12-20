@@ -238,14 +238,20 @@ namespace Omnipotent.Services.KliveBot_Discord
         [SlashCommand("produceliquidityplan", "Produces a liquidity strategy for the CS2 Arbitrage Bot.")]
         public async Task ProduceAndDisplayLiquidityPlan(InteractionContext ctx)
         {
+            // The plan is the arbitrage bot's live buy and sell targets.
+            if (ctx.User.Id != OmniPaths.KlivesDiscordAccountID)
+            {
+                await ctx.CreateResponseAsync(DSharpPlus.InteractionResponseType.ChannelMessageWithSource, new DSharpPlus.Entities.DiscordInteractionResponseBuilder().WithContent("Only Klives can use this command.").AsEphemeral());
+                return;
+            }
             await ctx.CreateResponseAsync(DSharpPlus.InteractionResponseType.DeferredChannelMessageWithSource);
-            var cs2Service = (CS2ArbitrageBot.CS2ArbitrageBot)(await parent.GetServicesByType<CS2ArbitrageBot.CS2ArbitrageBot>())[0];
-            // Computed every 3 hours by the conversion model (Engine/ConversionModel.cs).
-            var liquidityPlan = cs2Service.CurrentLiquidityPlan;
-
 
             try
             {
+                var cs2Service = (CS2ArbitrageBot.CS2ArbitrageBot)(await parent.GetServicesByType<CS2ArbitrageBot.CS2ArbitrageBot>())[0];
+                // Computed every 3 hours by the conversion model (Engine/ConversionModel.cs).
+                var liquidityPlan = cs2Service.CurrentLiquidityPlan;
+
                 if (liquidityPlan == null || liquidityPlan.Top10Gaps == null || liquidityPlan.Top10Gaps.Count == 0)
                 {
                     await ctx.EditResponseAsync(new DiscordWebhookBuilder().WithContent("No gaps found in the latest liquidity plan."));
@@ -317,8 +323,8 @@ namespace Omnipotent.Services.KliveBot_Discord
             }
             catch (Exception ex)
             {
-                await ctx.EditResponseAsync(new DiscordWebhookBuilder().WithContent("An error occurred producing the liquidity plan embed."));
                 parent.ServiceLogError(ex);
+                await ctx.EditResponseAsync(new DiscordWebhookBuilder().WithContent("An error occurred producing the liquidity plan embed."));
             }
 
         }
@@ -327,9 +333,14 @@ namespace Omnipotent.Services.KliveBot_Discord
         [SlashCommand("GetCS2ArbitrageAnalytics", "Generates and returns the latest analytics for Klives's CS2 Arbitrage Strategy")]
         public async Task GetCS2ArbitrageAnalytics(InteractionContext ctx)
         {
+            if (ctx.User.Id != OmniPaths.KlivesDiscordAccountID)
+            {
+                await ctx.CreateResponseAsync(DSharpPlus.InteractionResponseType.ChannelMessageWithSource, new DSharpPlus.Entities.DiscordInteractionResponseBuilder().WithContent("Only Klives can use this command.").AsEphemeral());
+                return;
+            }
+            await ctx.CreateResponseAsync(DSharpPlus.InteractionResponseType.DeferredChannelMessageWithSource);
             try
             {
-                await ctx.CreateResponseAsync(DSharpPlus.InteractionResponseType.DeferredChannelMessageWithSource);
                 var cs2Service = (CS2ArbitrageBot.CS2ArbitrageBot)(await parent.GetServicesByType<CS2ArbitrageBot.CS2ArbitrageBot>())[0];
                 var scanalytics = cs2Service.scanalytics;
                 double currentExpectedReturnCoefficient = cs2Service.CurrentConversionCoefficient;
@@ -374,9 +385,9 @@ namespace Omnipotent.Services.KliveBot_Discord
             }
             catch (Exception ex)
             {
-                //Return apology message to 
-                await ctx.CreateResponseAsync(DSharpPlus.InteractionResponseType.ChannelMessageWithSource, new DSharpPlus.Entities.DiscordInteractionResponseBuilder().WithContent("Kinda awkward but an error just occurred so I can't do this, sorry."));
+                // The interaction is already deferred, so the apology edits that reply.
                 parent.ServiceLogError(ex);
+                await ctx.EditResponseAsync(new DiscordWebhookBuilder().WithContent("Kinda awkward but an error just occurred so I can't do this, sorry."));
             }
         }
     }

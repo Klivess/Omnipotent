@@ -36,6 +36,8 @@ namespace Omnipotent.Services.KliveBot_Discord.AutoGoat
                     await TerminateService();
                     return;
                 }
+                // A restart of AutoGoat finds the same client, so drop the earlier subscription first.
+                client.MessageCreated -= AutoGoat_MessageCreated;
                 client.MessageCreated += AutoGoat_MessageCreated;
                 ServiceLog(GetName() + " is now watching.");
             }
@@ -60,36 +62,43 @@ namespace Omnipotent.Services.KliveBot_Discord.AutoGoat
                 //if in hypixel
                 if (args.Guild.Id.ToString() == "802103827100467240")
                 {
-                    var task = Task.Run(async () =>
+                    // Task.Run has already started the task; the reactions run off the event thread.
+                    _ = Task.Run(async () =>
                     {
-                        //if its josue
-                        if (args.Author.Id.ToString() == josueID && rnd.Next(0, 100) < 2)
+                        try
                         {
-                            await args.Message.CreateReactionAsync(DiscordEmoji.FromName(sender, ":wacky:"));
-                            ServiceLog(GetName() + " reacted to Josue's message in Hypixel with a goat emoji.");
+                            //if its josue
+                            if (args.Author.Id.ToString() == josueID && rnd.Next(0, 100) < 2)
+                            {
+                                await args.Message.CreateReactionAsync(DiscordEmoji.FromName(sender, ":wacky:"));
+                                ServiceLog(GetName() + " reacted to Josue's message in Hypixel with a goat emoji.");
+                            }
+                            if (args.Author.Id.ToString() == nourdinID && rnd.Next(0, 100) < 1)
+                            {
+                                await args.Message.CreateReactionAsync(DiscordEmoji.FromName(sender, ":goat:"));
+                                ServiceLog(GetName() + " reacted to Nourdin's message in Hypixel with a goat emoji.");
+                            }
+                            if (args.Author.Id.ToString() == alexID && rnd.Next(0, 100) < 2)
+                            {
+                                await args.Message.CreateReactionAsync(DiscordEmoji.FromName(sender, ":EyeofQuok:"));
+                                ServiceLog(GetName() + " reacted to Alex's message in Hypixel with an eye of quok emoji.");
+                            }
+                            if (args.Author.Id.ToString() == victorID && rnd.Next(0, 100) < 2)
+                            {
+                                await args.Message.CreateReactionAsync(DiscordEmoji.FromName(sender, ":nerd:"));
+                                ServiceLog(GetName() + " reacted to Victor's message in Hypixel with a nerd emoji.");
+                            }
                         }
-                        if (args.Author.Id.ToString() == nourdinID && rnd.Next(0, 100) < 1)
+                        catch (Exception e)
                         {
-                            await args.Message.CreateReactionAsync(DiscordEmoji.FromName(sender, ":goat:"));
-                            ServiceLog(GetName() + " reacted to Nourdin's message in Hypixel with a goat emoji.");
-                        }
-                        if (args.Author.Id.ToString() == alexID && rnd.Next(0, 100) < 2)
-                        {
-                            await args.Message.CreateReactionAsync(DiscordEmoji.FromName(sender, ":EyeofQuok:"));
-                            ServiceLog(GetName() + " reacted to Alex's message in Hypixel with an eye of quok emoji.");
-                        }
-                        if (args.Author.Id.ToString() == victorID && rnd.Next(0, 100) < 2)
-                        {
-                            await args.Message.CreateReactionAsync(DiscordEmoji.FromName(sender, ":nerd:"));
-                            ServiceLog(GetName() + " reacted to Victor's message in Hypixel with a nerd emoji.");
+                            ServiceLogError(e, "AutoGoat failed to react to a message in Hypixel.");
                         }
                     });
-                    task.Start();
                 }
             }
             catch (Exception e)
             {
-
+                ServiceLogError(e, "AutoGoat failed handling a message.");
             }
         }
 
