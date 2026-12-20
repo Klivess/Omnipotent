@@ -135,8 +135,12 @@ end
 function Obby.Start()
 	Obby.Index()
 
+	-- false (and the purchase is not confirmed) when there is no next stage to skip to.
 	Shop.RegisterGrant("skipstage", function(player)
-		Obby.SkipStage(player)
+		return Obby.SkipStage(player)
+	end, function(player)
+		local profile = Data.Get(player)
+		return profile ~= nil and profile.Stage < Obby.StageCount
 	end)
 
 	Leaderboard.Title = "Most Stages"

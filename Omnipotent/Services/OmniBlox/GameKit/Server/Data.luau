@@ -28,6 +28,9 @@ local LOCK_WAIT_SECONDS = 20
 local profiles: { [number]: any } = {}
 local loadFailed: { [number]: boolean } = {}
 local dirtyAt: { [number]: number } = {}
+local loading: { [number]: boolean } = {}
+local saving: { [number]: boolean } = {}
+local releasing: { [number]: boolean } = {}
 local store: DataStore? = nil
 local memoryOnly = Config.Testing == true or (playtest ~= nil and playtest.MemoryData == true)
 
@@ -119,6 +122,11 @@ function Data.IsLoaded(player: any): boolean
 	return profiles[player.UserId] ~= nil
 end
 
+-- True when the saved profile could not be read: the player plays on defaults that are never saved.
+function Data.LoadFailed(player: any): boolean
+	return loadFailed[player.UserId] == true
+end
+
 -- Mutate a profile and tell listeners (UI sync, leaderstats) it changed.
 function Data.Update(player: any, mutator: (any) -> any): any
 	local profile = profiles[player.UserId]
@@ -166,11 +174,39 @@ local function getStore(): DataStore?
 	return store
 end
 
+-- Writes a snapshot under the session lock. True only when the DataStore took it: false when it failed three
+-- times, or when another server owns the profile now and the transform declined to write.
+local function write(ds: DataStore, userId: number, snapshot: any, release: boolean?): (boolean, any)
+	local wrote = false
+	local ok, err = attempt(function()
+		ds:UpdateAsync(keyFor(userId), function(old)
+			if old and old._Session and old._Session.Job ~= game.JobId and os.time() - (old._Session.Time or 0) < LOCK_STALE_SECONDS then
+				wrote = false
+				return nil -- another server owns this profile now; never clobber it
+			end
+			wrote = true
+			snapshot._Session = if release then nil else { Job = game.JobId, Time = os.time() }
+			return snapshot
+		end)
+		return true
+	end, 3)
+	if ok and not wrote then
+		return false, "another server holds the profile"
+	end
+	return ok, err
+end
+
 function Data.Load(player: any): any
 	local userId = player.UserId
+	-- One load per player at a time, and a rejoin into this server while the last session's leave-save is
+	-- still running waits for it: it then reads what that save wrote, not the profile about to be dropped.
+	while loading[userId] or releasing[userId] do
+		task.wait(0.2)
+	end
 	if profiles[userId] then
 		return profiles[userId]
 	end
+	loading[userId] = true
 	local ds = getStore()
 	local data = nil
 	if ds then
@@ -200,40 +236,56 @@ function Data.Load(player: any): any
 				break
 			end
 			if Util.IsRealPlayer(player) and not player.Parent then
+				loading[userId] = nil
 				return nil
 			end
 			task.wait(2)
 		end
 	end
+	if Util.IsRealPlayer(player) and not player.Parent then
+		-- They left while the load ran, so PlayerRemoving had nothing to release: let go of the lock claimed
+		-- above here, or their next server waits for it and this one keeps the profile for good.
+		if ds and data ~= nil then
+			local ok, err = write(ds :: DataStore, userId, data, true)
+			if not ok then
+				warn("[OmniKit] could not release data for", userId, err)
+			end
+		end
+		loadFailed[userId] = nil
+		loading[userId] = nil
+		return nil
+	end
 	data = reconcile(data or Data.Defaults(), Data.Defaults())
 	data._Session = nil
 	data.Sessions += 1
 	profiles[userId] = data
+	loading[userId] = nil
 	Data.Loaded:Fire(player, data)
 	return data
 end
 
+-- True only when the DataStore took the save: false when it failed three times, when the profile could not
+-- be read at join (it is never written back), or when another server holds the lock and the write was declined.
 function Data.Save(player: any, release: boolean?): boolean
 	local userId = player.UserId
+	-- One save per player at a time, so a retrying autosave can never land after the leave-save and put back
+	-- an older snapshot and a fresh lock.
+	while saving[userId] do
+		task.wait(0.1)
+	end
 	local profile = profiles[userId]
 	local ds = getStore()
 	if not profile or not ds or loadFailed[userId] then
 		return false
 	end
-	local snapshot = table.clone(profile)
-	local ok, err = attempt(function()
-		(ds :: DataStore):UpdateAsync(keyFor(userId), function(old)
-			if old and old._Session and old._Session.Job ~= game.JobId and os.time() - (old._Session.Time or 0) < LOCK_STALE_SECONDS then
-				return nil -- another server owns this profile now; never clobber it
-			end
-			snapshot._Session = if release then nil else { Job = game.JobId, Time = os.time() }
-			return snapshot
-		end)
-		return true
-	end, 3)
+	saving[userId] = true
+	local markedAt = dirtyAt[userId]
+	local ok, err = write(ds :: DataStore, userId, table.clone(profile), release)
+	saving[userId] = nil
 	if not ok then
 		warn("[OmniKit] save failed for", userId, err)
-	else
+	elseif dirtyAt[userId] == markedAt then
+		-- Changes made while the save was in flight stay marked for the next one.
 		dirtyAt[userId] = nil
 	end
 	return ok
@@ -246,12 +298,24 @@ end
 
 function Data.Release(player: any)
 	local userId = player.UserId
-	if profiles[userId] then
-		Data.Save(player, true)
+	if releasing[userId] then
+		-- Already leaving (PlayerRemoving and BindToClose both release): wait for that save to finish.
+		while releasing[userId] do
+			task.wait(0.1)
+		end
+		return
 	end
-	profiles[userId] = nil
-	loadFailed[userId] = nil
-	dirtyAt[userId] = nil
+	local profile = profiles[userId]
+	if profile then
+		releasing[userId] = true
+		Data.Save(player, true)
+		releasing[userId] = nil
+	end
+	if profiles[userId] == profile then
+		profiles[userId] = nil
+		loadFailed[userId] = nil
+		dirtyAt[userId] = nil
+	end
 end
 
 -- Drops a profile without saving it: tests clean up their stand-in players with this.

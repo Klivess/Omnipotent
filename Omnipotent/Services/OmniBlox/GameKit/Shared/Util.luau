@@ -72,11 +72,22 @@ function Util.Format(n: number): string
 	return formatted
 end
 
--- Per-key cooldowns ("touched this pad less than 1 s ago").
+-- Per-key cooldowns ("touched this pad less than 1 s ago"). Expired keys are swept out now and then, so a
+-- long-lived server does not keep every player who ever touched the pad.
 function Util.Debouncer(seconds: number): (any) -> boolean
 	local last: { [any]: number } = {}
+	local sweptAt = os.clock()
+	local sweepEvery = math.max(seconds, 30)
 	return function(key: any): boolean
 		local now = os.clock()
+		if now - sweptAt >= sweepEvery then
+			sweptAt = now
+			for k, t in pairs(last) do
+				if now - t >= seconds then
+					last[k] = nil
+				end
+			end
+		end
 		local previous = last[key]
 		if previous and now - previous < seconds then
 			return false

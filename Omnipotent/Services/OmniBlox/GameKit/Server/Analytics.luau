@@ -16,6 +16,10 @@ local Analytics = {}
 
 local FLUSH_SECONDS = 30
 local MAX_BUFFER = 500
+-- The last slots of the buffer are kept for the events the stats are built on, so a flood of anything
+-- else (a client spamming the shop) cannot push them out.
+local RESERVED = 100
+local KEY_EVENTS = { session_start = true, session_end = true, purchase = true, error = true }
 local MAX_ERROR_KINDS = 40
 
 local testing = Config.Testing == true
@@ -46,7 +50,7 @@ function Analytics.Event(name: string, player: any?, fields: { [string]: any }?)
 		end
 		return
 	end
-	if #buffer >= MAX_BUFFER then
+	if #buffer >= MAX_BUFFER or (#buffer >= MAX_BUFFER - RESERVED and not KEY_EVENTS[name]) then
 		return
 	end
 	table.insert(buffer, {

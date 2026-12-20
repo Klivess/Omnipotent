@@ -2,8 +2,9 @@
 -- Game passes (permanent perks) and developer products (repeatable purchases). Every product has a
 -- "grant" such as "currency:500", "currency:Gems:50", "multiplier:2", "speed:24", "item:GravityCoil",
 -- "skipstage" or "flag:vip"; handlers for each kind are registered here, by the template or by the game
--- (Shop.RegisterGrant). Receipts are recorded in the player's profile and saved before a purchase is
--- confirmed, so nothing is granted twice or lost.
+-- (Shop.RegisterGrant). A handler that cannot deliver returns false, and the purchase is then not confirmed.
+-- Receipts are recorded in the player's profile and saved before a purchase is confirmed, so nothing is
+-- granted twice or lost.
 -- In a playtest build (Config.Playtest) nothing is ever charged: buying grants the product at once.
 
 local HttpService = game:GetService("HttpService")
@@ -24,7 +25,11 @@ local Util = require(Kit:WaitForChild("Util"))
 local Shop = {}
 
 local playtest = Config.Playtest ~= nil
-local grants: { [string]: (any, string, any) -> () } = {}
+local grants: { [string]: (any, string, any) -> ...any } = {}
+local available: { [string]: ((any, string, any) -> boolean)? } = {}
+-- Passes bought in this server: Roblox's ownership answer is cached per server and can still say no.
+local boughtHere: { [number]: { [string]: boolean } } = {}
+local promptReady = Util.Debouncer(1)
 local byKey: { [string]: any } = {}
 local byPassId: { [number]: any } = {}
 local byProductId: { [number]: any } = {}
@@ -51,8 +56,11 @@ function Shop.Products(): { any }
 	return Config.Products or {}
 end
 
-function Shop.RegisterGrant(kind: string, handler: (player: any, argument: string, product: any) -> ())
+-- handler returns false when it could not deliver. canBuy (optional) says whether the player may buy it now
+-- (a skip-stage on the last stage cannot do anything); the shop does not prompt when it says no.
+function Shop.RegisterGrant(kind: string, handler: (player: any, argument: string, product: any) -> ...any, canBuy: ((player: any, argument: string, product: any) -> boolean)?)
 	grants[kind] = handler
+	available[kind] = canBuy
 end
 
 function Shop.HasGrant(kind: string): boolean
@@ -77,12 +85,27 @@ local function applyGrant(player: any, product: any): boolean
 		warn("[OmniKit] no handler for grant", grant)
 		return false
 	end
-	local ok, err = pcall(handler, player, argument or "", product)
+	local ok, result = pcall(handler, player, argument or "", product)
 	if not ok then
-		warn("[OmniKit] grant failed", grant, err)
+		warn("[OmniKit] grant failed", grant, result)
+		return false
+	end
+	if result == false then
+		warn("[OmniKit] grant could not be delivered", grant)
 		return false
 	end
 	return true
+end
+
+-- Whether the product can do anything for the player right now (its grant's canBuy check).
+local function canBuy(player: any, product: any): boolean
+	local kind, argument = string.match(product.Grant or "", "^([%w_]+):?(.*)$")
+	local check = if kind then available[kind] else nil
+	if not check then
+		return true
+	end
+	local ok, result = pcall(check, player, argument or "", product)
+	return not ok or result ~= false
 end
 
 -- Built-in grants. Templates and games add their own (e.g. the obby's "skipstage").
@@ -96,8 +119,9 @@ Shop.RegisterGrant("currency", function(player, argument)
 	end
 end)
 
-Shop.RegisterGrant("multiplier", function(player, argument)
-	Currency.SetMultiplier(player, "pass", tonumber(argument) or 2)
+-- One multiplier source per product, so owning two multiplier passes stacks them.
+Shop.RegisterGrant("multiplier", function(player, argument, product)
+	Currency.SetMultiplier(player, "pass:" .. tostring(if product then product.Key else argument), tonumber(argument) or 2)
 end)
 
 Shop.RegisterGrant("flag", function(player, argument)
@@ -134,29 +158,38 @@ Shop.RegisterGrant("item", function(player, argument)
 	local item = items and items:FindFirstChild(argument)
 	if not item then
 		warn("[OmniKit] missing item", argument)
-		return
+		return false
 	end
 	item:Clone().Parent = player:WaitForChild("Backpack")
 	item:Clone().Parent = player:WaitForChild("StarterGear")
 end)
 
--- Pass perks re-apply on every join (ownership is checked with Roblox, then cached in the profile).
+-- Pass perks re-apply on every join. Ownership is checked with Roblox each time (a refunded or revoked pass
+-- loses its perk); the profile's cached answer is used only when Roblox cannot be asked.
 local function applyOwnedPasses(player: any)
 	for _, product in ipairs(Config.Products or {}) do
 		if product.Kind == "GamePass" then
-			local owns = Shop.Owns(player, product.Key)
-			if not owns and not playtest and (product.Id or 0) > 0 and Util.IsRealPlayer(player) then
+			local cached = Shop.Owns(player, product.Key)
+			local owns = cached
+			if not playtest and (product.Id or 0) > 0 and Util.IsRealPlayer(player) then
 				local ok, result = pcall(function()
 					return MarketplaceService:UserOwnsGamePassAsync(player.UserId, product.Id)
 				end)
-				owns = ok and result == true
+				local boughtInThisServer = boughtHere[player.UserId] ~= nil and boughtHere[player.UserId][product.Key] == true
+				if ok and (result == true or not boughtInThisServer) then
+					owns = result == true
+				end
 			end
+			local profile = Data.Get(player)
 			if owns then
-				local profile = Data.Get(player)
-				if profile then
+				if profile and not cached then
 					profile.Owned[product.Key] = true
+					Data.MarkDirty(player)
 				end
 				applyGrant(player, product)
+			elseif cached and profile then
+				profile.Owned[product.Key] = nil
+				Data.MarkDirty(player)
 			end
 		end
 	end
@@ -204,7 +237,8 @@ end
 
 local function processReceipt(receipt)
 	local player = Players:GetPlayerByUserId(receipt.PlayerId)
-	if not player or not Data.IsLoaded(player) then
+	-- A profile that could not be read is never saved, so a grant into it would be lost: Roblox retries later.
+	if not player or not Data.IsLoaded(player) or Data.LoadFailed(player) then
 		return Enum.ProductPurchaseDecision.NotProcessedYet
 	end
 	local product = byProductId[receipt.ProductId]
@@ -215,7 +249,11 @@ local function processReceipt(receipt)
 	if not Shop.GrantPurchase(player, product, tostring(receipt.PurchaseId)) then
 		return Enum.ProductPurchaseDecision.NotProcessedYet
 	end
-	Data.Save(player, false)
+	-- Confirmed only once the receipt is saved; until then Roblox retries it and the recorded receipt stops a
+	-- second grant.
+	if not Data.IsMemoryOnly() and not Data.Save(player, false) then
+		return Enum.ProductPurchaseDecision.NotProcessedYet
+	end
 	Analytics.Event("purchase", player, { key = product.Key, kind = "product", robux = receipt.CurrencySpent })
 	Analytics.Custom(player, "Purchase_" .. product.Key, receipt.CurrencySpent)
 	notify(player, "Thanks for buying " .. product.Name .. "!", "purchase")
@@ -260,6 +298,14 @@ function Shop.Prompt(player: any, key: string)
 		notify(player, product.Name .. " is coming soon!", "info")
 		return
 	end
+	if Data.LoadFailed(player) then
+		notify(player, "Your progress could not be loaded, so the shop is closed until you rejoin.", "error")
+		return
+	end
+	if product.Kind ~= "GamePass" and not canBuy(player, product) then
+		notify(player, product.Name .. " cannot do anything for you right now.", "info")
+		return
+	end
 	Analytics.Event("shop_prompt", player, { key = key })
 	if product.Kind == "GamePass" then
 		if Shop.Owns(player, key) then
@@ -280,6 +326,8 @@ function Shop.Start()
 		if not purchased or not product then
 			return
 		end
+		boughtHere[player.UserId] = boughtHere[player.UserId] or {}
+		boughtHere[player.UserId][product.Key] = true
 		Shop.GrantPass(player, product)
 		Analytics.Event("purchase", player, { key = product.Key, kind = "pass", robux = product.Price })
 		Analytics.Custom(player, "Purchase_" .. product.Key, product.Price)
@@ -292,7 +340,7 @@ function Shop.Start()
 	end)
 
 	Net.Event("ShopPrompt").OnServerEvent:Connect(function(player, key)
-		if type(key) == "string" then
+		if type(key) == "string" and promptReady(player.UserId) then
 			Shop.Prompt(player, key)
 		end
 	end)
