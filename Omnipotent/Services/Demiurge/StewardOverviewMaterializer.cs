@@ -63,6 +63,7 @@ public sealed class StewardOverviewMaterializer
     {
         while (!ct.IsCancellationRequested)
         {
+            var pass = new StewardOverviewService.LivePass();
             foreach (string range in Ranges)
             {
                 if (ct.IsCancellationRequested) return;
@@ -70,7 +71,7 @@ public sealed class StewardOverviewMaterializer
                 {
                     // Existing overview logic can still queue historical builds, but it is never
                     // called by a request. Later passes publish the completed historical joins.
-                    string json = DemiurgeRoutes.Json(overview.Get(range));
+                    string json = DemiurgeRoutes.Json(overview.Get(range, pass));
                     var parsed = JObject.Parse(json);
                     if (!TryReadLiveAt(parsed, out DateTime liveAt))
                         throw new InvalidDataException("Overview response has no liveAt timestamp.");

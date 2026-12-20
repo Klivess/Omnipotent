@@ -97,8 +97,32 @@ public sealed class StewardOverviewService(Demiurge parent)
 {
     private readonly ConcurrentDictionary<string, DateTime> lastWarningLogs = new(StringComparer.Ordinal);
 
-    public StewardOverviewSnapshot Get(string rangeKey)
+    /// <summary>
+    /// The live per-Steward reads (budget, runtime state, approvals, current work, activity,
+    /// observables) do not depend on the range. One pass over several ranges shares them, so each
+    /// Steward's runtime state and observables are read once per pass rather than once per range.
+    /// A failed read is not kept, so the next range retries it.
+    /// </summary>
+    public sealed class LivePass
     {
+        private readonly Dictionary<string, object?> values = new(StringComparer.Ordinal);
+
+        internal T Read<T>(string stewardID, string what, Func<T> read)
+        {
+            string key = stewardID + "|" + what;
+            lock (values)
+                if (values.TryGetValue(key, out object? cached)) return (T)cached!;
+            T value = read();
+            lock (values) values[key] = value;
+            return value;
+        }
+    }
+
+    public StewardOverviewSnapshot Get(string rangeKey) => Get(rangeKey, null);
+
+    public StewardOverviewSnapshot Get(string rangeKey, LivePass? pass)
+    {
+        T Live<T>(string stewardID, string what, Func<T> read) => pass == null ? read() : pass.Read(stewardID, what, read);
         if (rangeKey is not ("1h" or "24h" or "7d")) throw new ArgumentException("Choose range 1h, 24h or 7d.");
         // The outer response cache must not freeze ephemeral agent state for five minutes.
         CacheDeps.MarkUncacheable("Steward overview contains live agent state");
@@ -138,7 +162,7 @@ public sealed class StewardOverviewService(Demiurge parent)
             result.Stewards.Add(row);
             try
             {
-                var spend = parent.Budget.GetSpend(row.StewardID);
+                var spend = Live(row.StewardID, "spend", () => parent.Budget.GetSpend(row.StewardID));
                 row.TokenSpendUsd = spend.TokenSpendUsd;
                 row.MoneySpendUsd = spend.MoneySpendUsd;
             }
@@ -146,7 +170,7 @@ public sealed class StewardOverviewService(Demiurge parent)
             if (p.Status == StewardStatus.Archived) continue;
             try
             {
-                var runtime = parent.RuntimeState.GetSummary(row.StewardID);
+                var runtime = Live(row.StewardID, "runtime", () => parent.RuntimeState.GetSummary(row.StewardID));
                 row.ExecutionDisposition = runtime.Disposition.ToString();
                 row.ExecutionHealth = runtime.HealthStatus.ToString();
                 row.Blocker = runtime.BlockerSummary ?? p.BlockedReason;
@@ -157,11 +181,11 @@ public sealed class StewardOverviewService(Demiurge parent)
                 row.Blocker = p.BlockedReason;
                 Warn(result, row.StewardID, "runtime state", ex);
             }
-            try { row.PendingApprovals = parent.Gates.CountPending(row.StewardID); }
+            try { row.PendingApprovals = Live(row.StewardID, "approvals", () => parent.Gates.CountPending(row.StewardID)); }
             catch (Exception ex) { Warn(result, row.StewardID, "approval gates", ex); }
             try
             {
-                var step = parent.RuntimeState.GetActiveStep(row.StewardID);
+                var step = Live(row.StewardID, "step", () => parent.RuntimeState.GetActiveStep(row.StewardID));
                 if (step != null)
                 {
                     row.CurrentWork = Clip(step.NextConcreteAction ?? step.Title, 220);
@@ -170,7 +194,7 @@ public sealed class StewardOverviewService(Demiurge parent)
                 }
                 else
                 {
-                    var digest = parent.Digests.GetDigest(row.StewardID);
+                    var digest = Live(row.StewardID, "digest", () => parent.Digests.GetDigest(row.StewardID));
                     if (!string.IsNullOrWhiteSpace(digest.CurrentFocus))
                     {
                         row.CurrentWork = Clip(digest.CurrentFocus, 220);
@@ -182,7 +206,7 @@ public sealed class StewardOverviewService(Demiurge parent)
             catch (Exception ex) { Warn(result, row.StewardID, "current work", ex); }
             try
             {
-                var activity = parent.Activity.ListForSteward(row.StewardID);
+                var activity = Live(row.StewardID, "activity", () => parent.Activity.ListForSteward(row.StewardID));
                 row.WorkingAgents = activity.Count;
                 row.ActivityPhase = activity.FirstOrDefault()?.Phase;
             }
@@ -209,7 +233,8 @@ public sealed class StewardOverviewService(Demiurge parent)
             }
             try
             {
-                var observables = parent.Observables.List(row.StewardID).Where(o => o != null).ToList();
+                var observables = Live(row.StewardID, "observables",
+                    () => parent.Observables.List(row.StewardID).Where(o => o != null).ToList());
                 row.ResultOptions = observables.Where(o => o.Type == ObservableType.Numeric)
                     .Select(o => new ResultOption(o.ObservableID ?? "", o.Name ?? "(unnamed)")).ToList();
                 row.Result = BuildResult(p, observables, row.CompletedSteps, range.FromUtc, now);

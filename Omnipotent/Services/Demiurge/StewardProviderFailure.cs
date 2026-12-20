@@ -101,19 +101,26 @@ namespace Omnipotent.Services.Demiurge
         {
             string message = Safe(detail, 2_000);
             string lower = message.ToLowerInvariant();
+            // Status codes only count as whole numbers that are not durations, ports or source line
+            // numbers: "timed out after 14020 ms" or ":line 4012" must not read as a 402 or 401.
+            int? code = null;
+            foreach (Match candidate in StatusCodePattern().Matches(lower))
+            {
+                code = int.Parse(candidate.Groups["status"].Value, System.Globalization.CultureInfo.InvariantCulture);
+                break;
+            }
             RemoteLLMFailureKind kind = lower switch
             {
-                _ when lower.Contains("402", StringComparison.Ordinal)
+                _ when code == 402
                     || lower.Contains("payment required", StringComparison.Ordinal)
                     || lower.Contains("insufficient credit", StringComparison.Ordinal)
                     || lower.Contains("can afford", StringComparison.Ordinal)
                     => RemoteLLMFailureKind.InsufficientProviderCredit,
-                _ when lower.Contains("429", StringComparison.Ordinal)
+                _ when code == 429
                     || lower.Contains("rate limit", StringComparison.Ordinal)
                     || lower.Contains("throttl", StringComparison.Ordinal)
                     => RemoteLLMFailureKind.RateLimited,
-                _ when lower.Contains("401", StringComparison.Ordinal)
-                    || lower.Contains("403", StringComparison.Ordinal)
+                _ when code is 401 or 403
                     || lower.Contains("unauthor", StringComparison.Ordinal)
                     || lower.Contains("authentication", StringComparison.Ordinal)
                     || lower.Contains("api key", StringComparison.Ordinal)
@@ -129,7 +136,7 @@ namespace Omnipotent.Services.Demiurge
                     || lower.Contains("model not found", StringComparison.Ordinal)
                     || lower.Contains("local model not available", StringComparison.Ordinal)
                     => RemoteLLMFailureKind.ModelUnavailable,
-                _ when lower.Contains("400", StringComparison.Ordinal)
+                _ when code == 400
                     || lower.Contains("bad request", StringComparison.Ordinal)
                     || lower.Contains("invalid request", StringComparison.Ordinal)
                     || lower.Contains("tool session not found", StringComparison.Ordinal)
@@ -140,11 +147,7 @@ namespace Omnipotent.Services.Demiurge
                     => RemoteLLMFailureKind.Network,
                 _ => RemoteLLMFailureKind.ProviderUnavailable,
             };
-            HttpStatusCode? status = null;
-            var statusMatch = Regex.Match(lower, @"(?<!\d)(?<status>[45]\d{2})(?!\d)",
-                RegexOptions.CultureInvariant);
-            if (statusMatch.Success && int.TryParse(statusMatch.Groups["status"].Value, out int parsed))
-                status = (HttpStatusCode)parsed;
+            HttpStatusCode? status = code.HasValue ? (HttpStatusCode)code.Value : null;
             string provider = lower.Contains("openrouter", StringComparison.Ordinal) ? "OpenRouter"
                 : lower.Contains("custom openai", StringComparison.Ordinal) ? "CustomOpenAI"
                 : lower.Contains("huggingface", StringComparison.Ordinal) ? "HuggingFace"
@@ -162,6 +165,11 @@ namespace Omnipotent.Services.Demiurge
             value = value.Replace('\r', ' ').Replace('\n', ' ').Trim();
             return value.Length <= max ? value : value[..Math.Max(0, max - 1)] + "…";
         }
+
+        // A 4xx/5xx that is not part of a longer number, a decimal, a "line N"/"port N" reference or a
+        // duration such as "500 ms".
+        [GeneratedRegex(@"(?<![\d.])(?<!line\s)(?<!port\s)(?<status>[45]\d{2})(?!\d|\.\d)(?!\s*(?:ms|milliseconds|s|sec|secs|seconds)\b)", RegexOptions.CultureInvariant)]
+        private static partial Regex StatusCodePattern();
 
         [GeneratedRegex(@"(?i)Bearer\s+[A-Za-z0-9._~+\-/=]+", RegexOptions.CultureInvariant)]
         private static partial Regex BearerPattern();

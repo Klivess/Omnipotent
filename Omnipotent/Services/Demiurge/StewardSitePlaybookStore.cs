@@ -103,16 +103,10 @@ namespace Omnipotent.Services.Demiurge
                 ?? throw new InvalidOperationException("Provide 'domain' as a site host such as example.com (or a URL on that site).");
             lock (gate)
             {
-                if (!playbooks.TryGetValue(domain, out var playbook))
-                {
-                    if (playbooks.Count >= MaxPlaybooks)
-                    {
-                        var stalest = playbooks.Values.OrderBy(p => p.UpdatedAt).First();
-                        playbooks.Remove(stalest.Domain);
-                    }
-                    playbook = new SitePlaybook { Domain = domain };
-                    playbooks[domain] = playbook;
-                }
+                // Build the update on a copy and validate it before the shared dictionary changes, so
+                // a rejected call neither empties the stored playbook nor evicts another one.
+                playbooks.TryGetValue(domain, out var existing);
+                var playbook = existing != null ? Clone(existing) : new SitePlaybook { Domain = domain };
                 if (summary != null) playbook.Summary = Clip(summary, MaxSummaryChars);
                 if (steps != null) playbook.Steps = CleanList(steps);
                 if (pitfalls != null) playbook.Pitfalls = CleanList(pitfalls);
@@ -129,7 +123,21 @@ namespace Omnipotent.Services.Demiurge
                 playbook.UpdatedAt = DateTime.UtcNow;
                 if (verified) playbook.VerifiedAt = DateTime.UtcNow;
                 playbook.Revisions++;
-                SaveLocked();
+
+                SitePlaybook? evicted = null;
+                if (existing == null && playbooks.Count >= MaxPlaybooks)
+                {
+                    evicted = playbooks.Values.OrderBy(p => p.UpdatedAt).First();
+                    playbooks.Remove(evicted.Domain);
+                }
+                playbooks[domain] = playbook;
+                try { SaveLocked(); }
+                catch
+                {
+                    if (existing != null) playbooks[domain] = existing; else playbooks.Remove(domain);
+                    if (evicted != null) playbooks[evicted.Domain] = evicted;
+                    throw;
+                }
                 return Clone(playbook);
             }
         }

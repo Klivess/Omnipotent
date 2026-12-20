@@ -1,5 +1,7 @@
+using System.Text;
 using System.Text.RegularExpressions;
 using Newtonsoft.Json.Linq;
+using Omnipotent.Data_Handling;
 
 namespace Omnipotent.Services.Demiurge;
 
@@ -35,28 +37,180 @@ public static class StewardHostInfrastructurePolicy
         (R(@"(?:Set-Content|Add-Content|Out-File|Copy-Item|Move-Item|Remove-Item|>\s*)[^\r\n]*(?:\.wslconfig|Docker\\settings\.json|Docker/settings\.json)"), "edit WSL or Docker Desktop configuration"),
     };
 
+    // In-process C# can name the program in a variable or build it from pieces, which a command-line
+    // pattern cannot follow. Code that starts processes or drives services may therefore not name
+    // the shared infrastructure at all; read-only diagnostics belong in run_powershell.
+    private static readonly Regex InProcessLaunch = R(@"\bProcess\s*\.\s*Start\b|\bProcessStartInfo\b|\bnew\s+Process\s*\(|\bServiceController\b|\bManagementObject\b|\bWin32_Service\b|\bHostShell\b|\bRun(?:PowerShell|Bash|Shell)\w*\b");
+    private static readonly Regex InfrastructureName = R(@"\b(?:wsl|docker|dockerd|com\.docker\.\w+|dism|msiexec|winget|bcdedit|shutdown|vmcompute|vmms|vmmem|LxssManager|WSLService|hns|Hyper-?V)\b|\.wslconfig");
+
+    // A shell script that keeps the program name in a variable ($t = 'wsl'; & $t --update) hides it
+    // from the command-line patterns: a quoted infrastructure name, a mutating flag and a call through
+    // a variable together are treated as the same change.
+    private static readonly Regex QuotedInfrastructureName = R(@"['""](?:wsl|docker|msiexec|dism|bcdedit|winget|sc)(?:\.exe)?['""]");
+    private static readonly Regex MutatingArgument = R(@"--(?:update|shutdown|unregister|install|uninstall|import|set-version|set-default-version|terminate|reset|factory-reset)\b|\b(?:prune|rmi?|kill|stop|restart|uninstall)\b|/(?:enable|disable)-feature");
+    private static readonly Regex VariableInvocation = R(@"(?:&|\bStart-Process\b|\bInvoke-Expression\b|\biex\b|\bInvoke-Command\b|\beval\b|\bexec\b)\s*[(""]?\s*\$|(?:^|[;|\n]|&&)\s*""?\$\{?\w+\}?""?\s+-");
+
+    // Any token naming a script file, e.g. `powershell -File repair.ps1`, `& .\fix.ps1`, `bash /project/x.sh`.
+    private static readonly Regex ScriptFileToken = R(@"(?<path>(?:[A-Za-z]:)?[^\s'""`;|&<>(){}=,]*\.(?:ps1|psm1|bat|cmd|sh|bash|py|js|mjs|cjs|csx|vbs))(?![\w.])");
+    private static readonly Regex Base64Token = R(@"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{16,}={0,2}(?![A-Za-z0-9+/=])");
+    private const int MaxScriptFiles = 16;
+    private const long MaxScriptFileBytes = 1024 * 1024;
+
     private static Regex R(string pattern) =>
         new(pattern, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
 
-    public static string? FindViolation(string toolName, string? argumentsJson)
+    /// <summary>
+    /// Checks the inline script plus everything it hands to the shell indirectly: script files it
+    /// names (read from the Steward's volume or the host path given), base64 payloads such as
+    /// -EncodedCommand, and names split into concatenated or escaped pieces. Relative script paths
+    /// resolve against <paramref name="stewardRoot"/>, or against every Steward volume when it is not given.
+    /// </summary>
+    public static string? FindViolation(string toolName, string? argumentsJson, string? stewardRoot = null)
     {
         if (!HostScriptTools.Contains(toolName)) return null;
         string script = ExtractScript(toolName, argumentsJson);
         if (string.IsNullOrWhiteSpace(script)) return null;
+        string material = Expand(script, ExtractWorkingDirectory(argumentsJson), stewardRoot);
+        if (toolName is "execute_csharp" or "run_script" && InProcessLaunch.IsMatch(material)
+            && InfrastructureName.Match(material) is { Success: true } named)
+        {
+            return Violation("start Docker, WSL, Hyper-V or Windows-feature tools from in-process code", named.Value);
+        }
         foreach (var (pattern, what) in Rules)
         {
-            var match = pattern.Match(script);
+            var match = pattern.Match(material);
             if (!match.Success) continue;
-            string snippet = match.Value.Length > 120 ? match.Value[..120] + "…" : match.Value;
-            return "HOST_INFRASTRUCTURE_PROTECTED: Steward agents may not " + what + " on the Omnipotent host " +
-                   $"(matched \"{snippet.Trim()}\"). Docker, WSL, Hyper-V, Windows features and reboots are shared by every " +
-                   "Steward and are owned by Omnipotent's supervised desktop recovery. An agent-run repair on 2026-09-18 " +
-                   "(wsl --update, a WSL package the host could not run, and a Docker Desktop reset) took every Steward's " +
-                   "computer offline for five days. Read-only diagnostics (docker ps/info/logs, wsl --status, wsl -l -v, " +
-                   "Get-Process) remain allowed. Use ensure_desktop_ready to run the supervised recovery, and report " +
-                   "anything it cannot fix to Klives.";
+            return Violation(what, match.Value);
+        }
+        if (QuotedInfrastructureName.Match(material) is { Success: true } quoted
+            && MutatingArgument.IsMatch(material) && VariableInvocation.IsMatch(material))
+        {
+            return Violation("run Docker, WSL or Windows-feature tools through a variable", quoted.Value);
         }
         return null;
+    }
+
+    private static string Violation(string what, string matched)
+    {
+        string snippet = matched.Length > 120 ? matched[..120] + "…" : matched;
+        return "HOST_INFRASTRUCTURE_PROTECTED: Steward agents may not " + what + " on the Omnipotent host " +
+               $"(matched \"{snippet.Trim()}\"). Docker, WSL, Hyper-V, Windows features and reboots are shared by every " +
+               "Steward and are owned by Omnipotent's supervised desktop recovery. An agent-run repair on 2026-09-18 " +
+               "(wsl --update, a WSL package the host could not run, and a Docker Desktop reset) took every Steward's " +
+               "computer offline for five days. Read-only diagnostics (docker ps/info/logs, wsl --status, wsl -l -v, " +
+               "Get-Process) remain allowed in run_powershell/run_bash. Use ensure_desktop_ready to run the supervised " +
+               "recovery, and report anything it cannot fix to Klives.";
+    }
+
+    private static string Expand(string script, string? workingDirectory, string? stewardRoot)
+    {
+        var parts = new List<string> { script };
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var queue = new Queue<(string Text, int Depth)>();
+        queue.Enqueue((script, 0));
+        List<string>? roots = null;
+        while (queue.Count > 0)
+        {
+            var (text, depth) = queue.Dequeue();
+            parts.Add(Deobfuscate(text));
+            parts.AddRange(DecodeBase64(text));
+            if (depth >= 2) continue;
+            foreach (Match token in ScriptFileToken.Matches(text))
+            {
+                if (seen.Count >= MaxScriptFiles) break;
+                roots ??= VolumeRoots(stewardRoot);
+                foreach (string candidate in CandidatePaths(token.Groups["path"].Value, workingDirectory, roots))
+                {
+                    try
+                    {
+                        string full = Path.GetFullPath(candidate);
+                        if (!seen.Add(full) || !File.Exists(full) || new FileInfo(full).Length > MaxScriptFileBytes) continue;
+                        string content = File.ReadAllText(full);
+                        parts.Add(content);
+                        queue.Enqueue((content, depth + 1));
+                    }
+                    catch { /* unreadable or invalid path: the inline text is still checked */ }
+                }
+            }
+        }
+        return string.Join("\n", parts);
+    }
+
+    /// <summary>Joins names split into quoted pieces ('ws'+'l', "ws","l") and drops shell escapes
+    /// (w`sl, w^sl, w''sl, w\sl). Checked alongside the original text, never instead of it.</summary>
+    private static string Deobfuscate(string text)
+    {
+        string joined = Regex.Replace(text, @"[""']\s*(?:\+|&|\.|,)\s*[""']", "");
+        joined = joined.Replace("''", "").Replace("\"\"", "");
+        joined = Regex.Replace(joined, @"[`^]", "");
+        return Regex.Replace(joined, @"\\(?=[A-Za-z])", "");
+    }
+
+    private static IEnumerable<string> DecodeBase64(string text)
+    {
+        int decoded = 0;
+        foreach (Match token in Base64Token.Matches(text))
+        {
+            if (decoded >= 32) yield break;
+            string value = token.Value;
+            if (value.Length % 4 != 0) continue;
+            byte[] bytes;
+            try { bytes = Convert.FromBase64String(value); }
+            catch { continue; }
+            decoded++;
+            // -EncodedCommand is UTF-16LE; other payloads are usually UTF-8.
+            foreach (string candidate in new[] { Encoding.Unicode.GetString(bytes), Encoding.UTF8.GetString(bytes) })
+            {
+                int printable = candidate.Count(c => c is >= ' ' and <= '~' or '\r' or '\n' or '\t');
+                if (candidate.Length > 0 && printable >= candidate.Length * 0.9) yield return candidate;
+            }
+        }
+    }
+
+    private static IEnumerable<string> CandidatePaths(string token, string? workingDirectory, List<string> roots)
+    {
+        string path = token.Trim().Replace('\\', '/');
+        if (path.Length == 0 || path[0] is '$' or '%' or '~') yield break;
+        var drive = Regex.Match(path, "^[A-Za-z]:/project(?:/(.*))?$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        if (drive.Success) path = "/project/" + drive.Groups[1].Value;
+        if (Regex.IsMatch(path, "^[A-Za-z]:/")) { yield return path; yield break; }
+        var mounted = Regex.Match(path, "^/mnt/(?<drive>[A-Za-z])/(?<rest>.*)$");
+        if (mounted.Success) { yield return mounted.Groups["drive"].Value + ":/" + mounted.Groups["rest"].Value; yield break; }
+        if (path.StartsWith("/project/", StringComparison.Ordinal))
+        {
+            foreach (string root in roots) yield return Path.Combine(root, path[9..]);
+            yield break;
+        }
+        if (path.StartsWith('/')) yield break;
+        foreach (string root in roots)
+        {
+            if (!string.IsNullOrWhiteSpace(workingDirectory)) yield return Path.Combine(root, workingDirectory, path);
+            yield return Path.Combine(root, path);
+        }
+    }
+
+    private static List<string> VolumeRoots(string? stewardRoot)
+    {
+        if (!string.IsNullOrWhiteSpace(stewardRoot)) return new() { stewardRoot! };
+        try
+        {
+            string volumes = OmniPaths.GetPath(OmniPaths.GlobalPaths.DemiurgeVolumesDirectory);
+            return Directory.Exists(volumes) ? Directory.GetDirectories(volumes).ToList() : new();
+        }
+        catch { return new(); }
+    }
+
+    private static string? ExtractWorkingDirectory(string? argumentsJson)
+    {
+        try
+        {
+            var args = JObject.Parse(string.IsNullOrWhiteSpace(argumentsJson) ? "{}" : argumentsJson);
+            string value = ((string?)args["workingDirectory"] ?? "").Trim().Replace('\\', '/');
+            if (value is "" or "/project") return null;
+            if (value.StartsWith("/project/", StringComparison.Ordinal)) value = value[9..];
+            return value.StartsWith('/') || value.Contains("..", StringComparison.Ordinal) ? null : value;
+        }
+        catch { return null; }
     }
 
     private static string ExtractScript(string toolName, string? argumentsJson)

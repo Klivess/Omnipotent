@@ -204,7 +204,7 @@ namespace Omnipotent.Services.Demiurge
                 throw new InvalidOperationException("Grand Plan must have a mission.");
             lock (LockFor(stewardID))
             {
-                var doc = LoadLocked(stewardID);
+                var doc = LoadLocked(stewardID, forWrite: true);
                 var previous = CurrentApprovedLocked(doc)?.Content;
                 AssignIds(content, previous);
                 ValidateDependencyGraph(content);
@@ -239,9 +239,12 @@ namespace Omnipotent.Services.Demiurge
         {
             lock (LockFor(stewardID))
             {
-                var doc = LoadLocked(stewardID);
+                var doc = LoadLocked(stewardID, forWrite: true);
                 var v = doc.Versions.FirstOrDefault(x => x.Version == version)
                     ?? throw new InvalidOperationException($"No Grand Plan version {version}.");
+                var live = CurrentApprovedLocked(doc);
+                if (live != null && !ReferenceEquals(live, v) && live.Content != null && v.Content != null)
+                    MergeLiveProgress(v.Content, live.Content, v.SubmittedAt);
                 foreach (var other in doc.Versions.Where(x => x.Status == GrandPlanVersionStatus.Approved))
                     other.Status = GrandPlanVersionStatus.Superseded;
                 v.Status = GrandPlanVersionStatus.Approved;
@@ -273,7 +276,7 @@ namespace Omnipotent.Services.Demiurge
         {
             lock (LockFor(stewardID))
             {
-                var doc = LoadLocked(stewardID);
+                var doc = LoadLocked(stewardID, forWrite: true);
                 var v = doc.Versions.FirstOrDefault(x => x.Version == version);
                 if (v == null) return;
                 v.Status = GrandPlanVersionStatus.Rejected;
@@ -294,7 +297,7 @@ namespace Omnipotent.Services.Demiurge
         {
             lock (LockFor(stewardID))
             {
-                var doc = LoadLocked(stewardID);
+                var doc = LoadLocked(stewardID, forWrite: true);
                 var v = CurrentApprovedLocked(doc);
                 var m = v?.Content?.Milestones.FirstOrDefault(x =>
                     string.Equals(x.ID, milestoneRef, StringComparison.OrdinalIgnoreCase)
@@ -337,7 +340,7 @@ namespace Omnipotent.Services.Demiurge
             if (string.IsNullOrWhiteSpace(agentID)) return new();
             lock (LockFor(stewardID))
             {
-                var doc = LoadLocked(stewardID);
+                var doc = LoadLocked(stewardID, forWrite: true);
                 var v = CurrentApprovedLocked(doc);
                 var owned = v?.Content?.Milestones
                     .Where(m => string.Equals(m.OwnerAgentID, agentID.Trim(), StringComparison.OrdinalIgnoreCase))
@@ -361,7 +364,7 @@ namespace Omnipotent.Services.Demiurge
         {
             lock (LockFor(stewardID))
             {
-                var doc = LoadLocked(stewardID);
+                var doc = LoadLocked(stewardID, forWrite: true);
                 var v = CurrentApprovedLocked(doc);
                 var c = v?.Content?.SuccessCriteria.FirstOrDefault(x =>
                     string.Equals(x.ID, criterionRef, StringComparison.OrdinalIgnoreCase)
@@ -384,7 +387,7 @@ namespace Omnipotent.Services.Demiurge
             EnsureEvidenceReference(evidence, "A precondition decision");
             lock (LockFor(stewardID))
             {
-                var doc = LoadLocked(stewardID);
+                var doc = LoadLocked(stewardID, forWrite: true);
                 var v = CurrentApprovedLocked(doc);
                 var p = v?.Content?.Preconditions.FirstOrDefault(x =>
                     string.Equals(x.ID, preconditionRef, StringComparison.OrdinalIgnoreCase)
@@ -408,7 +411,7 @@ namespace Omnipotent.Services.Demiurge
             EnsureEvidenceReference(evidence, "A mitigated risk");
             lock (LockFor(stewardID))
             {
-                var doc = LoadLocked(stewardID);
+                var doc = LoadLocked(stewardID, forWrite: true);
                 var v = CurrentApprovedLocked(doc);
                 var risk = v?.Content?.Risks.FirstOrDefault(x =>
                     string.Equals(x.ID, riskRef, StringComparison.OrdinalIgnoreCase)
@@ -516,6 +519,64 @@ namespace Omnipotent.Services.Demiurge
         }
 
         // ── internals ──
+
+        /// <summary>
+        /// A material version waits at its gate holding the state copied at submit time. Progress and
+        /// ownership changes made on the live version during that wait (a milestone finished, an owner
+        /// released when its agent retired) are carried onto the version being approved, so approval
+        /// does not roll them back.
+        /// </summary>
+        private static void MergeLiveProgress(GrandPlanContent target, GrandPlanContent live, DateTime submittedAt)
+        {
+            bool ChangedSince(DateTime? updatedAt) => updatedAt.HasValue && updatedAt.Value > submittedAt;
+            foreach (var m in live.Milestones.Where(x => ChangedSince(x.UpdatedAt)))
+            {
+                var t = target.Milestones.FirstOrDefault(x => string.Equals(x.ID, m.ID, StringComparison.OrdinalIgnoreCase));
+                if (t == null) continue;
+                t.Status = m.Status;
+                t.OwnerAgentID = m.OwnerAgentID;
+                t.BlockReason = m.BlockReason;
+                t.UpdatedAt = m.UpdatedAt;
+                MergeEvidence(t.Evidence, m.Evidence);
+            }
+            foreach (var c in live.SuccessCriteria.Where(x => ChangedSince(x.UpdatedAt)))
+            {
+                var t = target.SuccessCriteria.FirstOrDefault(x => string.Equals(x.ID, c.ID, StringComparison.OrdinalIgnoreCase));
+                if (t == null) continue;
+                t.Met = c.Met;
+                t.UpdatedAt = c.UpdatedAt;
+                MergeEvidence(t.Evidence, c.Evidence);
+            }
+            foreach (var p in live.Preconditions.Where(x => ChangedSince(x.UpdatedAt)))
+            {
+                var t = target.Preconditions.FirstOrDefault(x => string.Equals(x.ID, p.ID, StringComparison.OrdinalIgnoreCase));
+                if (t == null) continue;
+                t.Status = p.Status;
+                t.UpdatedAt = p.UpdatedAt;
+                MergeEvidence(t.Evidence, p.Evidence);
+            }
+            // A risk the new version accepts is Klives' decision at this gate; only an open one takes
+            // the mitigation recorded meanwhile.
+            foreach (var r in live.Risks.Where(x => ChangedSince(x.UpdatedAt)))
+            {
+                var t = target.Risks.FirstOrDefault(x => string.Equals(x.ID, r.ID, StringComparison.OrdinalIgnoreCase));
+                if (t == null || t.Status != PlanRiskStatus.Open) continue;
+                t.Status = r.Status;
+                t.UpdatedAt = r.UpdatedAt;
+                MergeEvidence(t.Evidence, r.Evidence);
+            }
+        }
+
+        private static void MergeEvidence(List<PlanEvidence> target, List<PlanEvidence> live)
+        {
+            foreach (var e in live)
+            {
+                bool present = target.Any(x => x.RecordedAt == e.RecordedAt
+                    && string.Equals(x.Summary, e.Summary, StringComparison.Ordinal)
+                    && x.EventSequence == e.EventSequence && x.GateID == e.GateID);
+                if (!present) target.Add(CloneJson(e));
+            }
+        }
 
         private static string Trim(string s, int max) => s.Length <= max ? s : s[..max];
 
@@ -739,7 +800,12 @@ namespace Omnipotent.Services.Demiurge
         private static GrandPlanVersion Clone(GrandPlanVersion v)
             => JsonConvert.DeserializeObject<GrandPlanVersion>(JsonConvert.SerializeObject(v))!;
 
-        private GrandPlanDocument LoadLocked(string stewardID)
+        /// <summary>
+        /// An unreadable plan reads as empty, but a writer is refused: saving that empty document
+        /// would erase every approved version and all milestone evidence. The file is re-read on
+        /// every call, so a repaired or restored file is picked up without a restart.
+        /// </summary>
+        private GrandPlanDocument LoadLocked(string stewardID, bool forWrite = false)
         {
             CacheDeps.NoteRead(CacheKey(stewardID)); // before the read, per the never-stale contract
             string path = PathFor(stewardID);
@@ -753,7 +819,14 @@ namespace Omnipotent.Services.Demiurge
             }
             catch (Exception ex)
             {
-                log($"StewardGrandPlanStore: failed to load {path} ({ex.Message}) — starting empty, file preserved.");
+                string? copy = StewardDurableFile.PreserveUnreadable(path, log, "StewardGrandPlanStore");
+                if (copy != null)
+                    log($"StewardGrandPlanStore: failed to load {path} ({ex.Message}). Plan changes are refused until it is " +
+                        $"repaired or restored from its .bak; a copy was kept as {copy}.");
+                if (forWrite)
+                    throw new InvalidOperationException(
+                        $"The Grand Plan for this Steward could not be read ({ex.Message}); it was preserved and nothing was changed. " +
+                        "Klives must repair or restore it before the plan can change.", ex);
                 return new GrandPlanDocument { StewardID = stewardID };
             }
         }
@@ -832,18 +905,7 @@ namespace Omnipotent.Services.Demiurge
         private void SaveLocked(string stewardID, GrandPlanDocument doc)
         {
             doc.StewardID = stewardID;
-            string path = PathFor(stewardID);
-            string tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-            File.WriteAllText(tmp, JsonConvert.SerializeObject(doc, Formatting.Indented));
-            for (int attempt = 0; ; attempt++)
-            {
-                try { File.Move(tmp, path, overwrite: true); break; }
-                catch (Exception ex) when (attempt < 5 &&
-                    (ex is IOException || ex is UnauthorizedAccessException))
-                {
-                    Thread.Sleep(15 * (attempt + 1));
-                }
-            }
+            StewardDurableFile.WriteAllText(PathFor(stewardID), JsonConvert.SerializeObject(doc, Formatting.Indented), keepBackup: true);
             CacheDeps.Bump(CacheKey(stewardID)); // after the move — the write is now visible
         }
     }

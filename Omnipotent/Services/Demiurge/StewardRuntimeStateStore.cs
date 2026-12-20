@@ -484,6 +484,10 @@ namespace Omnipotent.Services.Demiurge
     public sealed class StewardRuntimeStateStore
     {
         public const int MaxPendingTriggersPerSteward = 512;
+        /// <summary>Sub-agents get a new ID on every spawn and retirement does not remove their
+        /// per-actor success history, so it is bounded to the most recently active actors.</summary>
+        public const int MaxTrackedActors = 64;
+        public const int MaxVerifiedFacts = 256;
 
         private readonly string root;
         private readonly Action<string> log;
@@ -2119,6 +2123,27 @@ namespace Omnipotent.Services.Demiurge
             Checkpoint = new StewardRuntimeCheckpoint { UpdatedAt = DateTime.UtcNow },
         };
 
+        /// <summary>Keeps the per-actor success history of the most recently active actors only; the
+        /// Commander's is always kept.</summary>
+        private static void PruneRetiredActors(StewardRuntimeCheckpoint checkpoint)
+        {
+            var actors = checkpoint.RecentSuccessfulFingerprints.Keys
+                .Union(checkpoint.AgentLastSuccessfulActions.Keys, StringComparer.Ordinal).ToList();
+            if (actors.Count <= MaxTrackedActors) return;
+            DateTime LastActive(string actor) =>
+                checkpoint.AgentLastSuccessfulActions.TryGetValue(actor, out var last) && last != null
+                    ? last.RecordedAt : DateTime.MinValue;
+            var keep = actors
+                .OrderByDescending(a => string.Equals(a, "commander", StringComparison.Ordinal))
+                .ThenByDescending(LastActive)
+                .Take(MaxTrackedActors).ToHashSet(StringComparer.Ordinal);
+            foreach (string actor in actors.Where(a => !keep.Contains(a)))
+            {
+                checkpoint.RecentSuccessfulFingerprints.Remove(actor);
+                checkpoint.AgentLastSuccessfulActions.Remove(actor);
+            }
+        }
+
         private static void Normalize(StewardRuntimeState state, string stewardID)
         {
             state.StewardID = stewardID;
@@ -2144,6 +2169,15 @@ namespace Omnipotent.Services.Demiurge
                 var recent = state.Checkpoint.RecentSuccessfulFingerprints[actor] ?? new();
                 state.Checkpoint.RecentSuccessfulFingerprints[actor] = recent
                     .Where(x => !string.IsNullOrWhiteSpace(x)).Distinct(StringComparer.Ordinal).TakeLast(128).ToList();
+            }
+            PruneRetiredActors(state.Checkpoint);
+            if (state.Checkpoint.VerifiedFacts.Count > MaxVerifiedFacts)
+            {
+                DateTime now = DateTime.UtcNow;
+                state.Checkpoint.VerifiedFacts = state.Checkpoint.VerifiedFacts
+                    .OrderByDescending(f => f != null && f.IsFreshAt(now))
+                    .ThenByDescending(f => f?.VerifiedAt ?? DateTime.MinValue)
+                    .Take(MaxVerifiedFacts).ToList();
             }
             state.ActiveAgentWakeLeases ??= new(StringComparer.Ordinal);
             state.PendingTriggers ??= new();
