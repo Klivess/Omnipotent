@@ -52,6 +52,8 @@ namespace Omnipotent.Services.OmniBlox.Core
         public ExperienceSlot? Slot { get; set; }
         public StorePage Store { get; set; } = new();
         public List<ProductRecord> Products { get; set; } = new();
+        /// <summary>Products an agent left out after Roblox had them: kept, out of the game, until they are off sale (StorePageChores).</summary>
+        public List<ProductRecord> DroppedProducts { get; set; } = new();
         public PublishRecord Publish { get; set; } = new();
 
         /// <summary>The owner playing the game at any stage: builds sent to Roblox and what those sessions reported.</summary>

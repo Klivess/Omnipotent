@@ -8,8 +8,11 @@ using Omnipotent.Services.OmniBlox.Core;
 
 namespace Omnipotent.Services.OmniBlox.Pipeline
 {
-    /// <summary>What one run of the local engine printed, and whether it had to be stopped at its time limit.</summary>
-    public sealed record LocalEngineOutput(string Stdout, string Stderr, int ExitCode, bool TimedOut, TimeSpan Took);
+    /// <summary>
+    /// What one run of the local engine printed, and whether it had to be stopped (at its time limit, or with
+    /// <paramref name="StoppedBecause"/> when it was stopped for another reason).
+    /// </summary>
+    public sealed record LocalEngineOutput(string Stdout, string Stderr, int ExitCode, bool TimedOut, TimeSpan Took, string? StoppedBecause = null);
 
     /// <summary>Runs the local engine's script on a place file: <see cref="LuneEngine"/> in the studio, a stand-in in tests.</summary>
     public interface ILocalEngine
@@ -29,6 +32,14 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
     {
         /// <summary>The time Roblox gives the same task (<see cref="EngineTests"/> asks for 240 s).</summary>
         public static readonly TimeSpan DefaultTimeLimit = TimeSpan.FromSeconds(240);
+
+        /// <summary>
+        /// What is kept of each stream: the start (where the first errors are) and the end (where the result line is).
+        /// A game that prints in a loop must not grow the shared server by gigabytes, so the middle is dropped, and a
+        /// run that prints more than <see cref="MaxOutputChars"/> is stopped.
+        /// </summary>
+        internal const int HeadChars = 64 * 1024, TailChars = 512 * 1024;
+        internal const long MaxOutputChars = 16L * 1024 * 1024;
 
         private readonly LuneToolchain lune;
         private readonly TimeSpan timeLimit;
@@ -68,8 +79,14 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
 
                 var started = Stopwatch.StartNew();
                 using var process = Process.Start(psi) ?? throw new InvalidOperationException("could not start Lune");
-                var stdout = process.StandardOutput.ReadToEndAsync(CancellationToken.None);
-                var stderr = process.StandardError.ReadToEndAsync(CancellationToken.None);
+                int flooded = 0;
+                void Flood()
+                {
+                    if (Interlocked.Exchange(ref flooded, 1) != 0) return;
+                    try { process.Kill(entireProcessTree: true); } catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception) { /* it just ended */ }
+                }
+                var stdout = ReadBoundedAsync(process.StandardOutput, Flood);
+                var stderr = ReadBoundedAsync(process.StandardError, Flood);
                 bool timedOut = false;
                 using (var limit = CancellationTokenSource.CreateLinkedTokenSource(ct))
                 {
@@ -89,6 +106,11 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
                 }
                 startProblem = null;
                 string Printed(Task<string> read) => read.IsCompletedSuccessfully ? read.Result : "";
+                if (Volatile.Read(ref flooded) == 1 && !timedOut)
+                {
+                    await Task.WhenAny(Task.WhenAll(stdout, stderr), Task.Delay(TimeSpan.FromSeconds(10), CancellationToken.None));
+                    return new LocalEngineOutput(Printed(stdout), Printed(stderr), -1, true, started.Elapsed, $"it printed more than {MaxOutputChars / (1024 * 1024)}M characters");
+                }
                 if (!timedOut) await Task.WhenAll(stdout, stderr);
                 return new LocalEngineOutput(Printed(stdout), Printed(stderr), timedOut ? -1 : process.ExitCode, timedOut, timedOut ? timeLimit : started.Elapsed);
             }
@@ -101,6 +123,35 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
             {
                 try { Directory.Delete(root, recursive: true); } catch { /* a temp folder; cleaned by the OS */ }
             }
+        }
+
+        /// <summary>Reads a stream to its end keeping only its first <see cref="HeadChars"/> and last <see cref="TailChars"/>; calls <paramref name="flooded"/> past <see cref="MaxOutputChars"/>.</summary>
+        internal static async Task<string> ReadBoundedAsync(TextReader reader, Action flooded)
+        {
+            var head = new StringBuilder();
+            var tail = new StringBuilder();
+            var buffer = new char[8192];
+            long total = 0, dropped = 0;
+            int n;
+            while ((n = await reader.ReadAsync(buffer.AsMemory(), CancellationToken.None)) > 0)
+            {
+                total += n;
+                int toHead = Math.Min(n, HeadChars - head.Length);
+                if (toHead > 0) head.Append(buffer, 0, toHead);
+                if (n > toHead) tail.Append(buffer, toHead, n - toHead);
+                if (tail.Length > 2 * TailChars)
+                {
+                    dropped += tail.Length - TailChars;
+                    tail.Remove(0, tail.Length - TailChars);
+                }
+                if (total > MaxOutputChars) flooded();
+            }
+            if (tail.Length > TailChars)
+            {
+                dropped += tail.Length - TailChars;
+                tail.Remove(0, tail.Length - TailChars);
+            }
+            return dropped == 0 ? head.Append(tail).ToString() : head + $"\n… ({dropped} characters not kept) …\n" + tail;
         }
     }
 
@@ -177,6 +228,10 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
             if (output.TimedOut)
             {
                 string last = Tail(log, 700).Trim();
+                if (output.StoppedBecause is { } stopped)
+                    return (Failed("the run was stopped: " + stopped,
+                        "the local engine stopped it: something prints without pause (a print or warn inside a loop that never yields)." + (last.Length > 0 ? " Its last output: " + last : ""),
+                        output.Stderr, compiled), log);
                 return (Failed($"the run did not finish in {output.Took.TotalSeconds:0} s",
                     "the local engine stopped it: something never yields or waits forever (a loop without task.wait, a WaitForChild for something that is never made)." + (last.Length > 0 ? " Its last output: " + last : ""),
                     output.Stderr, compiled), log);

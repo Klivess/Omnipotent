@@ -51,6 +51,7 @@ namespace Omnipotent.Services.OmniBlox.Pipeline.Tools
                 args =>
                 {
                     bool pass = Args.Bool(args, "pass");
+                    string summary = Args.Required(args, "summary"); // checked before anything is recorded
                     var scores = Aspects.ToDictionary(a => a, a => args["scores"] is JObject sc && sc[a] != null ? Math.Clamp(Args.Int(sc, a, 0), 0, 10) : 0);
                     bool scored = scores.Values.All(v => v > 0);
                     if (pass && verdict.Issues.Any(i => i.Severity == "error"))
@@ -60,7 +61,7 @@ namespace Omnipotent.Services.OmniBlox.Pipeline.Tools
                     if (pass && (scores.Values.Min() < 6 || scores.Values.Average() < 7))
                         return ToolResult.Error($"your scores ({string.Join(", ", scores.Select(kv => $"{kv.Key} {kv.Value}"))}) are a fail: a pass needs every aspect at least 6 and an average of at least 7. Report what drags the low ones down and fail the build.");
                     verdict.Pass = pass;
-                    verdict.Summary = Args.Required(args, "summary") + (scored ? " Scores: " + string.Join(", ", scores.Select(kv => $"{kv.Key.Replace('_', ' ')} {kv.Value}")) + "." : "");
+                    verdict.Summary = summary + (scored ? " Scores: " + string.Join(", ", scores.Select(kv => $"{kv.Key.Replace('_', ' ')} {kv.Value}")) + "." : "");
                     return ToolResult.Ok("Verdict recorded. Now call finish_cycle.");
                 });
             return box;
@@ -227,16 +228,48 @@ namespace Omnipotent.Services.OmniBlox.Pipeline.Tools
                         });
                     }
                     if (list.Select(x => x.Key).Distinct().Count() != list.Count) problems.Add("keys must be unique");
+                    // A pass or product Roblox already has keeps its kind: Roblox cannot turn one into the other.
+                    foreach (var p in list)
+                        if (ctx.Game(gameId)!.Products.FirstOrDefault(x => x.Key == p.Key) is { RobloxId: not null } prev && prev.Kind != p.Kind)
+                            problems.Add($"{p.Key}: it is already on Roblox as a {prev.Kind}; give the new {p.Kind} a new key (leaving '{p.Key}' out takes it off sale)");
                     if (problems.Count > 0) return ToolResult.Error("products not saved:\n- " + string.Join("\n- ", problems));
-                    ctx.Update(gameId, g =>
+                    var dropped = new List<string>();
+                    ctx.Store.Mutate(s =>
                     {
+                        var g = s.Game(gameId) ?? throw new KeyNotFoundException("No game " + gameId);
+                        var now = ctx.Clock();
                         var old = g.Products.ToDictionary(x => x.Key);
                         foreach (var p in list)
+                        {
                             if (old.TryGetValue(p.Key, out var prev) && prev.Kind == p.Kind) { p.RobloxId = prev.RobloxId; p.SyncedUtc = null; }
+                            else if (g.DroppedProducts.FirstOrDefault(d => d.Key == p.Key && d.Kind == p.Kind) is { RobloxId: long back } returning)
+                            {
+                                // Brought back before (or after) it came off sale: the same Roblox item, put on sale again by the next sync.
+                                p.RobloxId = back;
+                                p.SyncedUtc = null;
+                                g.DroppedProducts.Remove(returning);
+                                if (s.Studio.Chores.Remove(StorePageChores.RetireKey(back))) s.MarkStudio();
+                                s.ResolveOwnerTasks(StorePageChores.RetireKey(back), now);
+                            }
+                        }
+                        // Left out after Roblox had it: it would stay on sale and grant nothing, so it is kept aside and taken off sale.
+                        foreach (var gone in g.Products.Where(x => x.RobloxId != null && !list.Any(p => p.RobloxId == x.RobloxId)))
+                        {
+                            g.DroppedProducts.RemoveAll(d => d.RobloxId == gone.RobloxId);
+                            g.DroppedProducts.Add(gone);
+                            dropped.Add(gone.Name.Length > 0 ? gone.Name : gone.Key);
+                            if (gone.RetiredUtc == null && !s.Studio.Chores.ContainsKey(StorePageChores.RetireKey(gone.RobloxId!.Value)))
+                            {
+                                s.Studio.Chores[StorePageChores.RetireKey(gone.RobloxId.Value)] = new ChoreState();
+                                s.MarkStudio();
+                            }
+                        }
                         g.Products = list;
                         g.Store.ComplianceOk = null;
+                        s.Touch(g, now);
                     });
-                    return ToolResult.Ok($"{list.Count} product(s) saved. Run compliance_check again.");
+                    return ToolResult.Ok($"{list.Count} product(s) saved. Run compliance_check again."
+                        + (dropped.Count > 0 ? $" Left out, so taken off sale on Roblox shortly: {string.Join(", ", dropped)} (players who bought a pass lose what it gave unless the game's code still grants it)." : ""));
                 });
 
         internal static void AddCompliance(AgentToolbox box, StudioContext ctx, string gameId) =>
@@ -247,22 +280,27 @@ namespace Omnipotent.Services.OmniBlox.Pipeline.Tools
                     var game = ctx.Game(gameId)!;
                     var report = ComplianceChecker.Check(game.Store, game.Products, game.Brief);
                     string review = "";
+                    bool reviewed = false;
                     if (report.Ok)
                     {
-                        try { review = await ReviewAsync(ctx, game, ct); }
+                        try { (reviewed, review) = await ReviewAsync(ctx, game, ct); }
                         catch (Exception ex) when (ex is not OperationCanceledException) { review = "(independent review unavailable: " + ex.Message + ")"; }
                         if (review.StartsWith("FAIL", StringComparison.Ordinal)) report.Errors.Add(review[5..].Trim());
                     }
+                    // A review that did not run is not a pass: the result stays "not run" until it does.
+                    bool? ok = !report.Ok ? false : reviewed ? true : null;
                     ctx.Update(gameId, g =>
                     {
-                        g.Store.ComplianceOk = report.Ok;
-                        g.Store.ComplianceNotes = report.Errors.Concat(report.Warnings).Concat(report.QuestionnaireNotes.Select(n => "questionnaire: " + n)).Take(30).ToList();
+                        g.Store.ComplianceOk = ok;
+                        g.Store.ComplianceNotes = report.Errors.Concat(report.Warnings).Concat(report.QuestionnaireNotes.Select(n => "questionnaire: " + n))
+                            .Concat(ok == null ? new[] { "the independent review did not run " + review + "; run compliance_check again" } : Array.Empty<string>()).Take(30).ToList();
                     });
-                    return ToolResult.Ok(report + (review.Length > 0 && !review.StartsWith("FAIL", StringComparison.Ordinal) ? "\nIndependent review: " + review : ""));
+                    return ToolResult.Ok(report + (review.Length > 0 && !review.StartsWith("FAIL", StringComparison.Ordinal) ? "\nIndependent review: " + review : "")
+                        + (ok == null ? "\nNot passed yet: the independent review did not run. Run compliance_check again (a pass needs it)." : ""));
                 });
 
-        /// <summary>One-shot LLM review of the store page; returns "FAIL: …" or a short OK note.</summary>
-        private static async Task<string> ReviewAsync(StudioContext ctx, GameDossier game, CancellationToken ct)
+        /// <summary>One-shot LLM review of the store page: "FAIL: …" or a short OK note, and whether the review ran at all.</summary>
+        private static async Task<(bool Ran, string Text)> ReviewAsync(StudioContext ctx, GameDossier game, CancellationToken ct)
         {
             string session = "omniblox-compliance-" + game.GameId + "-" + Guid.NewGuid().ToString("N")[..6];
             ctx.Llm.StartSession(session, AgentPrompts.ComplianceReviewer);
@@ -277,13 +315,13 @@ namespace Omnipotent.Services.OmniBlox.Pipeline.Tools
                 ctx.Llm.AppendUser(session, sb.ToString());
                 var turn = await ctx.Llm.QueryAsync(session, Array.Empty<ToolDefinition>(), new LlmCallOptions { MaxTokens = 600, Thinking = "low", WorkClass = AIRouterWorkClass.OneShot }, ct);
                 ctx.AddUsage(game.GameId, new CycleReport { Turns = 1, PromptTokens = turn.PromptTokens, CachedTokens = turn.CachedTokens, CompletionTokens = turn.CompletionTokens });
-                if (!turn.Success) return "(review unavailable)";
+                if (!turn.Success) return (false, "(review unavailable)");
                 int start = turn.Text.IndexOf('{'), end = turn.Text.LastIndexOf('}');
-                if (start < 0 || end <= start) return "(review unreadable)";
+                if (start < 0 || end <= start) return (false, "(review unreadable)");
                 var j = JObject.Parse(turn.Text[start..(end + 1)]);
                 var problems = Args.List(j, "problems");
                 bool ok = Args.Bool(j, "ok", true) || problems.Count == 0;
-                return ok ? "OK" + (Args.List(j, "suggestions") is { Count: > 0 } s ? " — suggestions: " + string.Join("; ", s) : "") : "FAIL: " + string.Join("; ", problems);
+                return (true, ok ? "OK" + (Args.List(j, "suggestions") is { Count: > 0 } s ? " — suggestions: " + string.Join("; ", s) : "") : "FAIL: " + string.Join("; ", problems));
             }
             finally
             {

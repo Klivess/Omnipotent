@@ -379,15 +379,17 @@ namespace Omnipotent.Services.OmniBlox.Pipeline.Tools
                     else if (Points(args["polygon"]) is { Count: >= 3 } polygon) request.Polygon = polygon;
                     string title = char.ToUpperInvariant(kind[0]) + kind[1..];
                     request.Folder = Args.Str(args, "folder") is { Length: > 0 } f ? f.Trim('/') : "Scenery/" + title + (zone != null ? "/" + Folder(zone.Id) : "");
-                    int removed = 0;
+                    // The old layer comes out of this copy of the scene only: it is saved once the new one is dressed, so a
+                    // request Dress refuses leaves the scene as it was.
+                    var replaced = new HashSet<string>(StringComparer.Ordinal);
                     if (Args.Bool(args, "replace"))
-                    {
-                        removed = scene.Objects.RemoveAll(o => o.Folder.Equals(request.Folder, StringComparison.OrdinalIgnoreCase) || o.Folder.StartsWith(request.Folder + "/", StringComparison.OrdinalIgnoreCase));
-                        ws.SaveScene(scene);
-                    }
-                    var compiled = ctx.Compile(gameId);
+                        foreach (var o in scene.Objects.Where(o => o.Folder.Equals(request.Folder, StringComparison.OrdinalIgnoreCase) || o.Folder.StartsWith(request.Folder + "/", StringComparison.OrdinalIgnoreCase)))
+                            replaced.Add(o.Id);
+                    int removed = scene.Objects.RemoveAll(o => replaced.Contains(o.Id));
+                    var compiled = ctx.Compile(gameId); // the saved scene, old layer included: its parts are left out below
+                    var standing = replaced.Count == 0 ? compiled.Parts : compiled.Parts.Where(p => !replaced.Contains(p.ObjectId)).ToList();
                     int seed = args["seed"] != null ? Args.Int(args, "seed", 1) : scene.Objects.Count * 7919 + kind.Length * 31 + 7;
-                    var l = new Landscaper(scene, terrain, ctx.Catalog(), WorldOps.Footprints(compiled.Parts), seed);
+                    var l = new Landscaper(scene, terrain, ctx.Catalog(), WorldOps.Footprints(standing), seed);
                     foreach (var zid2 in Args.List(args, "avoid_zones"))
                         if (scene.Layout.Zones.FirstOrDefault(z => z.Id.Equals(zid2, StringComparison.OrdinalIgnoreCase)) is { } avoid && avoid != zone)
                         {

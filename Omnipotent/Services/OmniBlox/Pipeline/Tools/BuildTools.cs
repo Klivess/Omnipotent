@@ -252,11 +252,12 @@ namespace Omnipotent.Services.OmniBlox.Pipeline.Tools
                 Object(Req("milestones", StrList("Milestone titles, in order"))),
                 args =>
                 {
-                    var titles = Args.Prose(args, "milestones").Take(20).ToList();
+                    var titles = Args.Prose(args, "milestones").Select(t => Clip(t, 160)).Distinct(StringComparer.OrdinalIgnoreCase).Take(20).ToList();
                     if (titles.Count == 0) return ToolResult.Error("give at least one milestone");
                     ctx.Update(gameId, g =>
                     {
-                        var old = g.Milestones.ToDictionary(m => m.Title, m => m, StringComparer.OrdinalIgnoreCase);
+                        // Lists saved before titles were de-duplicated may repeat one: the first keeps its state.
+                        var old = g.Milestones.GroupBy(m => m.Title, StringComparer.OrdinalIgnoreCase).ToDictionary(grp => grp.Key, grp => grp.First(), StringComparer.OrdinalIgnoreCase);
                         g.Milestones = titles.Select((t, i) => old.TryGetValue(t, out var keep) ? new Milestone { MilestoneId = "m" + (i + 1), Title = t, Done = keep.Done, Notes = keep.Notes } : new Milestone { MilestoneId = "m" + (i + 1), Title = Clip(t, 160) }).ToList();
                     });
                     return ToolResult.Ok(string.Join("\n", ctx.Game(gameId)!.Milestones.Select(m => $"{m.MilestoneId}: {m.Title}")));
@@ -362,8 +363,11 @@ namespace Omnipotent.Services.OmniBlox.Pipeline.Tools
                 g.Build.Economy = economy == null ? null : Clip(economy.Describe(), 3000);
                 g.Build.EconomyFindings = economy?.Findings.Select(f => f.ToString()).ToList() ?? new List<string>();
                 if (ok)
-                    foreach (var id in result.AssetsUsed.Keys)
-                        if (!g.Build.AssetsUsed.Contains(id)) { g.Build.AssetsUsed.Add(id); newAssets.Add(id); }
+                {
+                    // What this build places, not everything ever placed: the store art may only feature models players will find.
+                    newAssets.AddRange(result.AssetsUsed.Keys.Where(id => !g.Build.AssetsUsed.Contains(id)));
+                    g.Build.AssetsUsed = g.Build.AssetsUsed.Where(result.AssetsUsed.ContainsKey).Concat(newAssets).ToList();
+                }
             });
             if (ok)
             {

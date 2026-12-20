@@ -144,6 +144,9 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
                         sb.AppendLine($"Live since {game.Publish.WentPublicUtc:yyyy-MM-dd}; published version {game.Publish.LastPublishedVersion} (r{game.Publish.LastPublishedRevision}); experience {game.Slot}.");
                         if (PlayerReach.Describe(game) is { } reach) sb.AppendLine(reach);
                         if (game.Maintenance.Count > 0) sb.AppendLine("Recent maintenance:\n" + string.Join("\n", game.Maintenance.TakeLast(4).Select(m => $"- {m.Utc:yyyy-MM-dd}: {m.Summary}")));
+                        if (game.PendingUpdateNotes is { } pending)
+                            sb.AppendLine("An update is queued but not live yet (it ships again after this session): " + pending
+                                + (game.Maintenance.LastOrDefault()?.Actions.LastOrDefault(a => a.StartsWith("Update failed: ", StringComparison.Ordinal)) is { } failed ? "\nThe last attempt: " + failed : ""));
                     }
                     break;
                 case GameStage.Launch:

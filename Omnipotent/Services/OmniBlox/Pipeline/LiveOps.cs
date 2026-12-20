@@ -18,6 +18,14 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
     {
         public static readonly int[] PostMortemDays = { 7, 30 };
 
+        /// <summary>How long after a maintenance session the telemetry checks may not pull another one forward.</summary>
+        public static readonly TimeSpan UrgentCooldown = TimeSpan.FromHours(12);
+
+        /// <summary>When a queued update failed to ship, the next maintenance (which ships it again) comes this soon.</summary>
+        public static readonly TimeSpan ShipRetryDelay = TimeSpan.FromHours(6);
+
+        private const string UpdateFailedPrefix = "Update failed: ";
+
         public static bool MaintenanceDue(GameDossier g, DateTime now) =>
             g.Stage == GameStage.Live && !g.Paused && (g.UrgentMaintenance || g.NextMaintenanceUtc is DateTime due && due <= now);
 
@@ -65,19 +73,27 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
 
             game = ctx.Game(gameId)!;
             var record = new MaintenanceRecord { Utc = ctx.Clock(), Summary = Clip(outcome.Report.Done, 600), Urgent = game.UrgentMaintenance, Actions = outcome.Report.Decisions.Take(10).ToList() };
+            bool shipFailed = false;
             if (game.PendingUpdateNotes is string notes)
             {
                 var (ok, message) = await ShipUpdateAsync(ctx, gameId, notes, ct);
                 record.ShippedUpdate = ok;
-                record.Actions.Add((ok ? "Shipped update: " : "Update failed: ") + message);
+                record.Actions.Add((ok ? "Shipped update: " : UpdateFailedPrefix) + message);
+                shipFailed = !ok;
+                if (!ok) ctx.Event(EventLevel.Warning, "game.update_failed", $"The update to \"{game.DisplayTitle}\" did not ship: {Clip(message, 300)}", gameId);
             }
             int interval = game.Publish.WentPublicUtc is DateTime live && ctx.Clock() - live < TimeSpan.FromDays(14) ? 3 : Math.Max(1, ctx.Settings.MaintenanceIntervalDays);
+            // A failed ship keeps its notes and is tried again within hours; after a second failure in a row it waits for
+            // the normal schedule, so a ship that cannot succeed does not buy a maintainer session every few hours.
+            bool failedBefore = game.Maintenance.LastOrDefault()?.Actions.Any(a => a.StartsWith(UpdateFailedPrefix, StringComparison.Ordinal)) == true;
+            var next = shipFailed && !failedBefore ? ctx.Clock() + ShipRetryDelay
+                : ctx.Clock().AddDays(record.ShippedUpdate || outcome.Error == null ? interval : 1);
             ctx.Update(gameId, g =>
             {
                 g.Maintenance.Add(record);
                 if (g.Maintenance.Count > 60) g.Maintenance.RemoveRange(0, g.Maintenance.Count - 60);
                 g.UrgentMaintenance = false;
-                g.NextMaintenanceUtc = ctx.Clock().AddDays(record.ShippedUpdate || outcome.Error == null ? interval : 1);
+                g.NextMaintenanceUtc = next;
                 if (g.SunsetReason != null)
                 {
                     g.Stage = GameStage.Sunset;
@@ -90,17 +106,17 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
         }
 
         /// <summary>Rebuild → engine tests → publish → re-apply the store page. The live game is only touched when every check passes.</summary>
+        /// <remarks>The queued notes are cleared only once the publish succeeds, so a failed ship is tried again.</remarks>
         public static async Task<(bool Ok, string Message)> ShipUpdateAsync(StudioContext ctx, string gameId, string notes, CancellationToken ct)
         {
-            ctx.Update(gameId, g => g.PendingUpdateNotes = null);
             var game = ctx.Game(gameId)!;
             if (game.Slot is not { } slot) return (false, "the game has no experience");
             if (!ctx.Cloud.HasKey) return (false, "no API key");
-            var run = await BuildTools.RunBuildAsync(ctx, gameId, ct);
-            if (!run.Ok) return (false, "build failed: " + string.Join("; ", run.Compile.Errors.Concat(run.Types?.Errors.Select(d => d.ToString()) ?? Enumerable.Empty<string>()).Take(3)));
-            int revision = ctx.Game(gameId)!.Build.Revision;
             try
             {
+                var run = await BuildTools.RunBuildAsync(ctx, gameId, ct);
+                if (!run.Ok) return (false, "build failed: " + string.Join("; ", run.Compile.Errors.Concat(run.Types?.Errors.Select(d => d.ToString()) ?? Enumerable.Empty<string>()).Take(3)));
+                int revision = ctx.Game(gameId)!.Build.Revision;
                 if (!StageGates.EnginePassed(ctx.Game(gameId)!))
                 {
                     var (engine, message) = await BuildTools.RunEngineTestsAsync(ctx, gameId, ct, run, requireRoblox: true);
@@ -109,24 +125,35 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
                         return (false, "engine tests failed: " + EngineTests.Describe(engine).Split('\n').Skip(1).Take(3).Aggregate("", (a, b) => a + " " + b.Trim()));
                 }
                 var published = await ctx.Cloud.PublishPlaceAsync(slot.UniverseId, slot.PlaceId, run.Compile.PlaceXml, isXml: true, publish: true, ct);
-                if (!game.Store.Applied && game.Store.ComplianceOk == true)
-                {
-                    await ctx.Cloud.UpdatePlaceAsync(slot.UniverseId, slot.PlaceId, game.Store.Title, game.Store.Description, ct);
-                    ctx.Update(gameId, g => g.Store.Applied = true);
-                }
                 ctx.Update(gameId, g =>
                 {
                     g.Publish.LastPublishedVersion = published.VersionNumber;
                     g.Publish.LastPublishedRevision = revision;
                     g.Publish.LastPublishedUtc = ctx.Clock();
                     g.Publish.EngineTestedRevision = revision;
+                    if (g.Build.Revision == revision) g.PendingUpdateNotes = null; // whatever was queued is in what just went out
                 });
                 ctx.Event(EventLevel.Success, "game.updated", $"Shipped an update to \"{game.DisplayTitle}\": {Clip(notes, 200)}", gameId);
+                if (!game.Store.Applied && game.Store.ComplianceOk == true)
+                {
+                    // The build is out already: a failed store-page refresh is retried with the next ship, not counted against this one.
+                    try
+                    {
+                        await ctx.Cloud.UpdatePlaceAsync(slot.UniverseId, slot.PlaceId, game.Store.Title, game.Store.Description, ct);
+                        ctx.Update(gameId, g => g.Store.Applied = true);
+                    }
+                    catch (Exception ex) when (!(ex is OperationCanceledException && ct.IsCancellationRequested))
+                    {
+                        ctx.Log($"[OmniBlox] store page refresh for {gameId} failed: {ex.Message}");
+                    }
+                }
                 return (true, $"version {published.VersionNumber}: {Clip(notes, 200)}");
             }
-            catch (Exception ex) when (ex is RobloxApiException or TimeoutException or HttpRequestException)
+            catch (Exception ex) when (!(ex is OperationCanceledException && ct.IsCancellationRequested))
             {
-                return (false, ex.Message);
+                // Anything else (a client timeout on the last retry, an unreadable reply, an engine run that threw) is a
+                // failed ship: it must not escape and leave the game due, or the whole maintainer cycle re-runs in 5 minutes.
+                return (false, ex is TaskCanceledException ? "Roblox timed out" : ex.Message);
             }
         }
 
@@ -178,16 +205,27 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
             }
         }
 
-        /// <summary>Cheap, no-model checks that pull a game's maintenance forward when it looks broken.</summary>
+        /// <summary>
+        /// Cheap, no-model checks that pull a game's maintenance forward when it looks broken. Only what happened
+        /// since the last maintenance (and the last publish) counts, and a game just maintained is left alone for
+        /// <see cref="UrgentCooldown"/>: errors a session has already seen must not start session after session.
+        /// </summary>
         public static void FlagUrgent(StudioContext ctx, string gameId)
         {
             var game = ctx.Game(gameId);
             if (game == null || game.Stage != GameStage.Live || game.UrgentMaintenance) return;
-            var day = ctx.Telemetry.Summarize(gameId, ctx.Clock().AddDays(-1));
-            long errors = day.TopErrors.Sum(e => e.Count);
-            bool errorSpike = errors >= 50 && (day.Sessions == 0 || errors / (double)Math.Max(1, day.Sessions) > 0.5);
-            var week = ctx.Telemetry.Summarize(gameId, ctx.Clock().AddDays(-7));
-            bool wentSilent = week.Sessions >= 60 && day.Sessions == 0 && ctx.Clock() - (game.Publish.LastPublishedUtc ?? DateTime.MinValue) < TimeSpan.FromDays(3);
+            var now = ctx.Clock();
+            DateTime? lastMaintenance = game.Maintenance.Count > 0 ? game.Maintenance.Max(m => m.Utc) : null;
+            if (lastMaintenance is DateTime maintained && now - maintained < UrgentCooldown) return;
+            var day = ctx.Telemetry.Summarize(gameId, now.AddDays(-1));
+            var since = new[] { now.AddDays(-1), lastMaintenance ?? DateTime.MinValue, game.Publish.LastPublishedUtc ?? DateTime.MinValue }.Max();
+            var fresh = since > now.AddDays(-1) ? ctx.Telemetry.Summarize(gameId, since) : day;
+            long errors = fresh.TopErrors.Sum(e => e.Count);
+            bool errorSpike = errors >= 50 && (fresh.Sessions == 0 || errors / (double)Math.Max(1, fresh.Sessions) > 0.5);
+            var week = ctx.Telemetry.Summarize(gameId, now.AddDays(-7));
+            // Silence after a publish is worth one look, not one per housekeeping pass for three days.
+            bool lookedSincePublish = lastMaintenance is DateTime m && game.Publish.LastPublishedUtc is DateTime p && m >= p;
+            bool wentSilent = week.Sessions >= 60 && day.Sessions == 0 && !lookedSincePublish && now - (game.Publish.LastPublishedUtc ?? DateTime.MinValue) < TimeSpan.FromDays(3);
             if (!errorSpike && !wentSilent) return;
             ctx.Update(gameId, g => g.UrgentMaintenance = true);
             ctx.Event(EventLevel.Warning, "game.urgent", $"\"{game.DisplayTitle}\" needs attention: " + (errorSpike ? $"{errors} script errors in a day" : "players stopped arriving right after an update"), gameId);

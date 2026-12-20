@@ -277,6 +277,9 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
                 if (last != null && stillThere && last.UniverseId == slot.UniverseId && last.PlaceId == slot.PlaceId && last.Fingerprint == built.Fingerprint)
                     return new PlaytestPublishResult(last, true, JoinUrl(slot.PlaceId), built.Note != null ? new[] { built.Note } : Array.Empty<string>());
 
+                // The playtest build replaces whatever the launch published in the game's own experience: forget that
+                // publish first, so the launch puts its own build back before going public (it skips a revision it published).
+                if (access.OwnExperience) ctx.Update(gameId, g => g.Publish.LastPublishedRevision = null);
                 var published = await ctx.Cloud.PublishPlaceAsync(slot.UniverseId, slot.PlaceId, built.Compile.PlaceXml, isXml: true, publish: true, ct);
                 var warnings = new List<string>();
                 if (built.Note != null) warnings.Add(built.Note);

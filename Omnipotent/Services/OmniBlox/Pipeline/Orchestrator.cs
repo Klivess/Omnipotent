@@ -256,9 +256,11 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
             {
                 outcome = await LaunchSequence.RunAsync(ctx, gameId, ct);
             }
-            catch (Exception ex) when (ex is Roblox.RobloxApiException or TimeoutException or HttpRequestException or InvalidOperationException)
+            catch (Exception ex) when (ex is Roblox.RobloxApiException or TimeoutException or HttpRequestException or InvalidOperationException or Newtonsoft.Json.JsonException
+                || ex is OperationCanceledException && !ct.IsCancellationRequested)
             {
-                outcome = (LaunchResult.Failed, ex.Message);
+                // A client timeout on Roblox's last retry or an unreadable reply is a failed step too: it backs off and escalates.
+                outcome = (LaunchResult.Failed, ex is OperationCanceledException ? "Roblox timed out" : ex.Message);
             }
             var game = ctx.Game(gameId)!;
             if (outcome.result != LaunchResult.Failed && game.Publish.LaunchFailures > 0) ctx.Update(gameId, g => g.Publish.LaunchFailures = 0);
@@ -331,7 +333,7 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
             if (outcome.BlockedReason is string blocked)
             {
                 var now = ctx.Clock();
-                ctx.Store.Mutate(s => s.FileOwnerTask(OwnerTaskKind.Escalation, "blocked:" + gameId + ":" + Math.Abs(blocked.GetHashCode()), $"OmniBlox needs you for \"{game.DisplayTitle}\"", blocked, gameId, now));
+                ctx.Store.Mutate(s => s.FileOwnerTask(OwnerTaskKind.Escalation, "blocked:" + gameId + ":" + StableKey(blocked), $"OmniBlox needs you for \"{game.DisplayTitle}\"", blocked, gameId, now));
                 TryUpdate(gameId, g => { g.WaitingReason = blocked; g.NextAttemptUtc = now + TimeSpan.FromHours(1); });
                 await ctx.Alert($"OmniBlox is blocked on \"{game.DisplayTitle}\": {blocked}");
             }
@@ -597,5 +599,9 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
         }
 
         private static string Clip(string s, int max) => s.Length <= max ? s : s[..max];
+
+        /// <summary>A dedupe key that is the same in every process (string.GetHashCode is randomised per run).</summary>
+        internal static string StableKey(string text) =>
+            Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(text.Trim()))[..8]).ToLowerInvariant();
     }
 }

@@ -110,8 +110,8 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
                 foreach (var key in keys)
                 {
                     long id = long.TryParse(key["retire:".Length..], NumberStyles.Integer, CultureInfo.InvariantCulture, out long parsed) ? parsed : 0;
-                    var owner = s.Games.Values.FirstOrDefault(g => g.Products.Any(p => p.RobloxId == id));
-                    var product = owner?.Products.First(p => p.RobloxId == id);
+                    var owner = s.Games.Values.FirstOrDefault(g => g.Products.Any(p => p.RobloxId == id) || g.DroppedProducts.Any(p => p.RobloxId == id));
+                    var product = owner?.Products.FirstOrDefault(p => p.RobloxId == id) ?? owner?.DroppedProducts.First(p => p.RobloxId == id);
                     // The experience it sells in: its own game's, else the game that took the experience over (the task's).
                     long? universe = owner?.Slot?.UniverseId ?? s.Game(s.Studio.OwnerTasks.FirstOrDefault(t => t.DedupeKey == key)?.GameId)?.Slot?.UniverseId;
                     found.Add((key, owner?.GameId, product == null ? null : OmniBloxStore.Clone(product), universe));
@@ -133,6 +133,8 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
         {
             string key = RetireKey(product.RobloxId!.Value);
             string what = product.Kind == ProductKind.GamePass ? "game pass" : "developer product";
+            bool dropped = ctx.Game(oldGame)?.DroppedProducts.Any(p => p.RobloxId == product.RobloxId) == true;
+            string left = dropped ? "The game's agent left this " + what : "An abandoned game left this " + what;
             // Only "not for sale": the old name and description are not sent again.
             var spec = new ProductSpec { Name = product.Name, Description = "", PriceRobux = Math.Max(1, product.PriceRobux), IsForSale = false, OnlySaleState = true };
             try
@@ -150,16 +152,16 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
                 ctx.Event(EventLevel.Warning, "launch.retire", $"Could not take \"{product.Name}\" off sale yet ({ex.Message}); retrying {RetryIn(state, ctx.Clock())}.", oldGame);
                 if (Stuck(state, ctx.Clock()))
                     ctx.Store.Mutate(s => s.FileOwnerTask(OwnerTaskKind.Other, key, $"Take \"{product.Name}\" off sale",
-                        $"An abandoned game left this {what} (id {product.RobloxId}) on sale in experience {universeId}, and Roblox has refused to change it since {state.FirstFailureUtc:yyyy-MM-dd HH:mm} UTC ({ex.Message}). " +
+                        $"{left} (id {product.RobloxId}) on sale in experience {universeId}, and Roblox has refused to change it since {state.FirstFailureUtc:yyyy-MM-dd HH:mm} UTC ({ex.Message}). " +
                         "The studio keeps trying; if it is urgent, set it to not for sale in the Creator Dashboard.", oldGame, ctx.Clock()));
                 return;
             }
             ctx.Update(oldGame, g =>
             {
-                if (g.Products.FirstOrDefault(p => p.Key == product.Key) is { } p) { p.Retired = true; p.RetiredUtc = ctx.Clock(); }
+                if ((g.Products.FirstOrDefault(p => p.RobloxId == product.RobloxId) ?? g.DroppedProducts.FirstOrDefault(p => p.RobloxId == product.RobloxId)) is { } p) { p.Retired = true; p.RetiredUtc = ctx.Clock(); }
             });
             Succeeded(ctx, key);
-            ctx.Event(EventLevel.Info, "launch.retired", $"Took \"{product.Name}\" (from an abandoned game in experience {universeId}) off sale.", oldGame);
+            ctx.Event(EventLevel.Info, "launch.retired", $"Took \"{product.Name}\" ({(dropped ? "left out of the game's products" : "from an abandoned game")} in experience {universeId}) off sale.", oldGame);
         }
 
         // ─────────────── icon and store thumbnails ───────────────
