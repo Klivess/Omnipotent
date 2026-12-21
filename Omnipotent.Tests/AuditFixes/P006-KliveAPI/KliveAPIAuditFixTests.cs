@@ -123,7 +123,32 @@ public sealed class KliveAPIAuditFixTests
         Assert.True(truncatedRedacted);
     }
 
-    // ── I0896: tokens in the query string are masked ──
+    [Fact]
+    public void Router_Key_Body_Is_Dropped_Whole()
+    {
+        var (text, redacted) = ApiService.RedactRequestBodyForAudit("/klivellm/routers/key", "{\"id\":\"groq\",\"key\":\"gsk_abc\"}", "application/json");
+        Assert.Null(text);
+        Assert.True(redacted);
+    }
+
+    // ── I0896: tokens in the query string and in headers are masked ──
+
+    [Fact]
+    public void Hook_Token_Headers_Are_Masked()
+    {
+        string? json = ApiService.CaptureHeadersJson(new System.Collections.Specialized.NameValueCollection
+        {
+            { "X-Steward-Hook-Token", "hook-one" },
+            { "X-Project-Hook-Token", "hook-two" },
+            { "X-Api-Key", "key-three" },
+            { "Authorization", "kms_four" },
+            { "User-Agent", "curl/8" },
+        });
+
+        foreach (string secret in new[] { "hook-one", "hook-two", "key-three", "kms_four" }) Assert.DoesNotContain(secret, json);
+        Assert.Contains("X-Steward-Hook-Token", json);
+        Assert.Contains("curl/8", json);
+    }
 
     [Fact]
     public void Query_Secrets_Are_Masked()

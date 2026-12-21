@@ -131,6 +131,8 @@ namespace Omnipotent.Services.KliveAPI
         {
             public Func<HttpListenerContext, WebSocket, NameValueCollection, KMProfileManager.KMProfile?, Task> handler;
             public PermissionDef permission;
+            /// <summary>On a Public route: what a caller who came in with a profile must keep holding.</summary>
+            public PermissionDef? profilePermission;
             public bool agentAuth;
         }
 
@@ -865,35 +867,28 @@ namespace Omnipotent.Services.KliveAPI
             // with backoff until the listener is up or the service is stopped.
             for (int attempt = 1; ; attempt++)
             {
+                HttpListener? started = null;
                 try
                 {
-                    await StartListeningAsync();
+                    started = await StartListeningAsync(stopping);
+                    if (!TryPublishListener(started, stopping)) return;
                     break;
                 }
                 catch (Exception ex)
                 {
-                    try { listener?.Close(); } catch { }
+                    // Only this attempt's own listener: the field may hold the one of a newer start.
+                    try { started?.Close(); } catch { }
                     if (stopping.IsCancellationRequested) return;
                     TimeSpan wait = StartRetryDelay(attempt);
                     _ = ServiceLogError(ex, $"KliveAPI failed to start (attempt {attempt}); retrying in {wait.TotalSeconds:F0} s.");
                     if (attempt == 1 || attempt % 10 == 0)
-                    {
-                        try
-                        {
-                            await ExecuteServiceMethod<KliveBot_Discord.KliveBotDiscord>("SendMessageToKlives",
-                                $"KliveAPI failed to start (attempt {attempt}); retrying every few minutes until it does. Error Info: " + new ErrorInformation(ex).FullFormattedMessage);
-                        }
-                        catch { /* the notice must never stop the retries */ }
-                    }
+                        TellKlives($"KliveAPI failed to start (attempt {attempt}); retrying every few minutes until it does. Error Info: ", ex);
                     try { await Task.Delay(wait, stopping); }
                     catch (OperationCanceledException) { return; }
                     catch (ObjectDisposedException) { return; }
                 }
             }
 
-            // Set only once the new listener is up, so accept loops left from before a restart
-            // stop instead of spinning on a listener that is not started yet.
-            ContinueListenLoop = true;
             try
             {
                 StartServerListenLoops();
@@ -910,39 +905,74 @@ namespace Omnipotent.Services.KliveAPI
             catch (Exception ex)
             {
                 _ = ServiceLogError(ex, "KliveAPI Failed!");
-                try
-                {
-                    await ExecuteServiceMethod<KliveBot_Discord.KliveBotDiscord>("SendMessageToKlives", "KliveAPI Failed to start! Error Info: " + new ErrorInformation(ex).FullFormattedMessage);
-                }
-                catch { }
+                TellKlives("KliveAPI Failed to start! Error Info: ", ex);
             }
 
+            if (stopping.IsCancellationRequested) return;
             // The listener is up: keep it watched whatever the steps above did.
             StartWatchdog();
             StartResponseCacheConfigWatcher();
             StartHealthHeartbeat();
         }
 
+        /// <summary>
+        /// Sends Klives a Discord notice without waiting for it. The bot's send waits, with no limit, for
+        /// a client that may never connect, so awaiting it would stop the start retries and the watchdog.
+        /// </summary>
+        private void TellKlives(string message, Exception ex) => _ = Task.Run(async () =>
+        {
+            try { await ExecuteServiceMethod<KliveBot_Discord.KliveBotDiscord>("SendMessageToKlives", message + new ErrorInformation(ex).FullFormattedMessage); }
+            catch { }
+        });
+
+        // Held while the live listener is put in place or taken down, so a start that is being
+        // stopped can neither bring the API back nor touch the listener of the start that follows.
+        private readonly object listenerGate = new();
+
+        /// <summary>
+        /// Makes a started listener the live one and lets the accept loops run (only now, so loops left
+        /// from before a restart stop instead of spinning). If the service was stopped meanwhile, closes
+        /// it and returns false.
+        /// </summary>
+        internal bool TryPublishListener(HttpListener started, CancellationToken stopping)
+        {
+            lock (listenerGate)
+            {
+                if (!stopping.IsCancellationRequested)
+                {
+                    listener = started;
+                    ContinueListenLoop = true;
+                    return true;
+                }
+            }
+            try { started.Close(); } catch { }
+            return false;
+        }
+
         /// <summary>15 s, 30 s, 1, 2 and 4 minutes, then every 5 minutes.</summary>
         internal static TimeSpan StartRetryDelay(int attempt)
             => TimeSpan.FromSeconds(Math.Min(300, 15 * Math.Pow(2, Math.Clamp(attempt - 1, 0, 5))));
 
-        /// <summary>Everything a start needs before requests can be accepted. Safe to run again after a failure.</summary>
-        private async Task StartListeningAsync()
+        /// <summary>
+        /// Everything a start needs before requests can be accepted; returns the started listener, not yet
+        /// published. Safe to run again after a failure, and stops at the next step once the service is stopping.
+        /// </summary>
+        private async Task<HttpListener> StartListeningAsync(CancellationToken stopping)
         {
-            apiStatistics = new KliveApiStatisticsStore(OmniPaths.GetPath(OmniPaths.GlobalPaths.KliveAPIStatisticsFile));
-            await apiStatistics.InitializeAsync();
+            var statistics = new KliveApiStatisticsStore(OmniPaths.GetPath(OmniPaths.GlobalPaths.KliveAPIStatisticsFile));
+            await statistics.InitializeAsync();
+            stopping.ThrowIfCancellationRequested();
+            apiStatistics = statistics;
             StartTelemetry();
 
-            listener = CreateConfiguredListener();
-
             ServiceLog($"Checking SSL Certificates ");
-            await CheckForSSLCertificate();
+            await CheckForSSLCertificate(stopping);
+            stopping.ThrowIfCancellationRequested();
             await LinkSSLCertificate(certInstaller.rootAuthorityPfxPath);
 
-            await StartListenerWithRetry();
+            HttpListener started = await StartListenerWithRetry(CreateConfiguredListener, stopping);
 
-            ServiceLog($"Listening on: {string.Join(", ", listener.Prefixes)}");
+            ServiceLog($"Listening on: {string.Join(", ", started.Prefixes)}");
 
             // http.sys negotiates TLS 1.3 (saves 1 RTT on cold connections) only on
             // Windows 11 / Server 2022+ (build >= 20348). Log so a stuck-on-TLS-1.2
@@ -951,6 +981,7 @@ namespace Omnipotent.Services.KliveAPI
             ServiceLog(osBuild >= 20348
                 ? $"OS build {osBuild}: http.sys TLS 1.3 supported (verify with openssl s_client -tls1_3)."
                 : $"OS build {osBuild}: http.sys TLS 1.3 NOT supported — cold connections stay on TLS 1.2 (2-RTT handshake) until OS upgrade.");
+            return started;
         }
 
         /// <summary>
@@ -968,7 +999,7 @@ namespace Omnipotent.Services.KliveAPI
         }
 
         /// <summary>
-        /// Starts <see cref="listener"/>, tolerating the http.sys "conflicts with an existing
+        /// Starts a new listener from <paramref name="create"/>, tolerating the http.sys "conflicts with an existing
         /// registration on the machine" failure (Win32 ERROR_ALREADY_EXISTS / ERROR_SHARING_VIOLATION).
         /// That conflict is almost always a previous KliveAPI listener whose "https://+:443/" URL
         /// registration has not been released yet — after a crash-restart of this Critical service or
@@ -976,34 +1007,40 @@ namespace Omnipotent.Services.KliveAPI
         /// the http.sys URL group; a bare Stop() does not) and rebuilds a fresh one, with a short
         /// backoff to give http.sys time to drop the old registration. Non-conflict failures
         /// (e.g. ERROR_ACCESS_DENIED) are rethrown immediately since retrying cannot fix them.
+        /// Works only on listeners it created itself, and throws once <paramref name="stopping"/> is cancelled.
         /// </summary>
-        private async Task StartListenerWithRetry()
+        internal async Task<HttpListener> StartListenerWithRetry(Func<HttpListener> create, CancellationToken stopping)
         {
             const int maxAttempts = 6;
             const int backoffMs = 2500;
 
             for (int attempt = 1; ; attempt++)
             {
+                stopping.ThrowIfCancellationRequested();
+                HttpListener candidate = create();
                 try
                 {
-                    listener.Start();
-                    return;
+                    candidate.Start();
+                    return candidate;
                 }
                 catch (HttpListenerException ex) when (
                     ex.NativeErrorCode == 183 /* ERROR_ALREADY_EXISTS */ ||
                     ex.NativeErrorCode == 32  /* ERROR_SHARING_VIOLATION */)
                 {
-                    await ServiceLogError(ex, $"HttpListener.Start() failed — a prefix conflicts with an existing " +
+                    _ = ServiceLogError(ex, $"HttpListener.Start() failed — a prefix conflicts with an existing " +
                         $"registration (attempt {attempt}/{maxAttempts}). A previous listener has likely not released " +
                         $"the URL yet; disposing it and retrying in {backoffMs}ms.");
 
-                    try { listener.Close(); } catch { }
+                    try { candidate.Close(); } catch { }
 
                     if (attempt >= maxAttempts) throw;
-
-                    await Task.Delay(backoffMs);
-                    listener = CreateConfiguredListener();
                 }
+                catch
+                {
+                    try { candidate.Close(); } catch { }
+                    throw;
+                }
+                await Task.Delay(backoffMs, stopping);
             }
         }
 
@@ -1600,20 +1637,24 @@ namespace Omnipotent.Services.KliveAPI
         private void KliveAPI_ServiceQuitRequest()
         {
             ServiceLog("Stopping KliveAPI listener, as service is quitting.");
-            ContinueListenLoop = false;
+            lock (listenerGate)
+            {
+                ContinueListenLoop = false;
+                // Close() (not just Stop()) so http.sys fully releases the URL group. A bare Stop()
+                // can leave the "https://+:443/" registration lingering, which then makes the next
+                // start (e.g. a crash-restart of this Critical service) fail with
+                // "conflicts with an existing registration on the machine".
+                try { listener.Close(); } catch { }
+            }
             StopTelemetry();
             // The statistics file is only written every so often: save what the interval is still holding.
             try { _ = apiStatistics?.FlushAsync(); } catch { }
-            // Close() (not just Stop()) so http.sys fully releases the URL group. A bare Stop()
-            // can leave the "https://+:443/" registration lingering, which then makes the next
-            // start (e.g. a crash-restart of this Critical service) fail with
-            // "conflicts with an existing registration on the machine".
-            try { listener.Close(); } catch { }
         }
 
-        private async Task CheckForSSLCertificate()
+        private async Task CheckForSSLCertificate(CancellationToken stopping)
         {
             certInstaller = new(this);
+            await SetAsideUnusablePfxFilesAsync(certInstaller.rootAuthorityPfxPath, TimeSpan.FromSeconds(2), stopping);
             if (!(await certInstaller.IsCertificateCreated()))
             {
                 await certInstaller.CreateInstallCert(10, GetPfxPassword(), "KliveAPI");
@@ -1629,7 +1670,7 @@ namespace Omnipotent.Services.KliveAPI
         private string? pfxPassword;
 
         /// <summary>Holds the PFX password, DPAPI-protected for this machine, next to the certificates.</summary>
-        internal static string PfxPasswordFilePath => Path.Combine(CertificateInstaller.saveDir, "KliveAPI.pfx.key");
+        internal string pfxPasswordPath = Path.Combine(CertificateInstaller.saveDir, "KliveAPI.pfx.key");
 
         /// <summary>
         /// The password that protects KliveAPI's PFX files: random, made on first use and kept
@@ -1641,10 +1682,10 @@ namespace Omnipotent.Services.KliveAPI
             lock (pfxPasswordGate)
             {
                 if (pfxPassword != null) return pfxPassword;
-                string path = PfxPasswordFilePath;
+                string path = pfxPasswordPath;
                 if (File.Exists(path))
                 {
-                    // Never replaced when it cannot be read: the PFX it opens would be lost with it.
+                    // Never replaced here when it cannot be read: see SetAsideUnusablePfxFilesAsync.
                     byte[] stored = ProtectedData.Unprotect(File.ReadAllBytes(path), PfxPasswordEntropy, DataProtectionScope.LocalMachine);
                     return pfxPassword = Encoding.UTF8.GetString(stored);
                 }
@@ -1654,19 +1695,97 @@ namespace Omnipotent.Services.KliveAPI
             }
         }
 
-        /// <summary>Opens a PFX with the generated password, first re-protecting one still under the legacy password.</summary>
-        private X509Certificate2 OpenPfx(string path, X509KeyStorageFlags flags)
+        /// <summary>
+        /// Clears the way for a new certificate when the stored password is lost: DPAPI data cannot be read
+        /// after a Windows reinstall or on another machine, and every start would fail on it for good. The
+        /// key file is renamed, and so is the PFX unless the legacy password still opens it. Nothing is
+        /// deleted. A file that is only locked right now is left for a later start.
+        /// </summary>
+        internal async Task SetAsideUnusablePfxFilesAsync(string pfxPath, TimeSpan retryDelay, CancellationToken stopping = default)
         {
-            string password = GetPfxPassword();
-            try
+            if (pfxPassword != null) return;
+            Exception? keyFault = null;
+            if (File.Exists(pfxPasswordPath))
             {
-                return new X509Certificate2(path, password, flags);
+                // Read three times, so a passing DPAPI fault does not cost a working certificate.
+                for (int attempt = 1; ; attempt++)
+                {
+                    try
+                    {
+                        GetPfxPassword();
+                        return;
+                    }
+                    catch (CryptographicException ex) { keyFault = ex; }
+                    catch (Exception ex)
+                    {
+                        _ = ServiceLogError(ex, "The stored PFX password could not be read; trying again at the next start.");
+                        return;
+                    }
+                    if (attempt >= 3) break;
+                    await Task.Delay(retryDelay, stopping);
+                }
             }
-            catch (CryptographicException)
+
+            string suffix = ".unusable-" + DateTime.UtcNow.ToString("yyyyMMddHHmmss");
+            if (File.Exists(pfxPath))
             {
-                if (!ReprotectLegacyPfx(path, password)) throw;
+                byte[] pfx;
+                try { pfx = File.ReadAllBytes(pfxPath); }
+                catch (Exception ex)
+                {
+                    _ = ServiceLogError(ex, $"{Path.GetFileName(pfxPath)} could not be read; trying again at the next start.");
+                    return;
+                }
+                if (!OpensWith(pfx, LegacyPfxPassword))
+                {
+                    File.Move(pfxPath, pfxPath + suffix);
+                    _ = ServiceLogError($"{Path.GetFileName(pfxPath)} cannot be opened because its password is lost (key file missing, or from another Windows installation). " +
+                        $"It was renamed to {Path.GetFileName(pfxPath)}{suffix} and a new certificate will be created.");
+                }
             }
-            return new X509Certificate2(path, password, flags);
+            if (keyFault != null)
+            {
+                File.Move(pfxPasswordPath, pfxPasswordPath + suffix);
+                _ = ServiceLogError(keyFault, $"{Path.GetFileName(pfxPasswordPath)} cannot be decrypted on this machine. It was renamed to {Path.GetFileName(pfxPasswordPath)}{suffix} and a new password will be generated.");
+            }
+        }
+
+        private static bool OpensWith(byte[] pfx, string password)
+        {
+            if (pfx.Length == 0) return false;
+            foreach (var flags in new[] { X509KeyStorageFlags.EphemeralKeySet, X509KeyStorageFlags.UserKeySet })
+            {
+                try
+                {
+                    using var probe = new X509Certificate2(pfx, password, flags);
+                    return true;
+                }
+                catch (CryptographicException) { }
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// Opens a PFX with the generated password, first re-protecting one still under the legacy password.
+        /// Re-protecting is best effort: when it fails for any reason the legacy password still opens the file,
+        /// so a full disk or a locked file never keeps the API from starting.
+        /// </summary>
+        internal X509Certificate2 OpenPfx(string path, X509KeyStorageFlags flags)
+        {
+            string? password = null;
+            try { password = GetPfxPassword(); }
+            catch (Exception ex) { _ = ServiceLogError(ex, "The generated PFX password is unavailable; trying the old one."); }
+
+            if (password != null)
+            {
+                try { return new X509Certificate2(path, password, flags); }
+                catch (CryptographicException) { }
+                bool reprotected = false;
+                try { reprotected = ReprotectLegacyPfx(path, password); }
+                catch (Exception ex) { _ = ServiceLogError(ex, $"{Path.GetFileName(path)} could not be re-protected; it stays under the old password for now."); }
+                if (reprotected) return new X509Certificate2(path, password, flags);
+            }
+            return new X509Certificate2(path, LegacyPfxPassword, flags);
         }
 
         private bool ReprotectLegacyPfx(string path, string password)
@@ -1929,7 +2048,21 @@ namespace Omnipotent.Services.KliveAPI
             return maxBodyBytes;
         }
 
-        public async Task CreateWebSocketRoute(string route, Func<HttpListenerContext, WebSocket, NameValueCollection, KMProfileManager.KMProfile?, Task> handler, PermissionDef permission)
+        public Task CreateWebSocketRoute(string route, Func<HttpListenerContext, WebSocket, NameValueCollection, KMProfileManager.KMProfile?, Task> handler, PermissionDef permission)
+            => CreateWebSocketRouteCore(route, handler, permission, null);
+
+        /// <summary>
+        /// A <see cref="Perms.Public"/> WebSocket route whose handler also admits signed-in profiles holding
+        /// <paramref name="profilePermission"/>. The upgrade is not gated by it, but a socket opened with a
+        /// profile that holds it is closed once the profile no longer does (see <see cref="WatchSocketAccess"/>).
+        /// </summary>
+        public Task CreateWebSocketRoute(string route, Func<HttpListenerContext, WebSocket, NameValueCollection, KMProfileManager.KMProfile?, Task> handler, PermissionDef permission, PermissionDef profilePermission)
+        {
+            ArgumentNullException.ThrowIfNull(profilePermission);
+            return CreateWebSocketRouteCore(route, handler, permission, profilePermission);
+        }
+
+        private async Task CreateWebSocketRouteCore(string route, Func<HttpListenerContext, WebSocket, NameValueCollection, KMProfileManager.KMProfile?, Task> handler, PermissionDef permission, PermissionDef? profilePermission)
         {
             ArgumentNullException.ThrowIfNull(permission);
             route = NormalizeRoute(route);
@@ -1937,6 +2070,7 @@ namespace Omnipotent.Services.KliveAPI
             {
                 handler = handler,
                 permission = permission,
+                profilePermission = profilePermission,
                 agentAuth = false
             };
             if (WebSocketRouteLookup.TryAdd(route, info))
@@ -2230,12 +2364,13 @@ namespace Omnipotent.Services.KliveAPI
         }
 
         /// <summary>
-        /// Routes whose whole body is a credential in a form the field names cannot reveal (a bare JSON
-        /// string, a "value" field). Their bodies are never kept, nor hashed, in OmniDefence's request log.
+        /// Routes whose body carries a credential in a form the field names cannot reveal (a bare JSON
+        /// string, a "value" or "key" field). Their bodies are never kept, nor hashed, in OmniDefence's request log.
         /// </summary>
         private static readonly HashSet<string> CredentialBodyRoutes = new(StringComparer.OrdinalIgnoreCase)
         {
             "/KMProfiles/Login", "/KMProfiles/AttemptLogin", "/KMProfiles/password/change", "/KMProfiles/credentials/reset",
+            "/klivellm/routers/key",
         };
 
         // Words that mark text which could not be parsed as holding a secret somewhere.
@@ -2287,10 +2422,6 @@ namespace Omnipotent.Services.KliveAPI
             return (bodyText, false);
         }
 
-        /// <summary>
-        /// Resolves a session token or password to its profile (and session). In memory and O(1);
-        /// never waits on I/O. Before the profile manager has loaded, every credential is invalid.
-        /// </summary>
         /// <summary>A credential that is not a session token, i.e. a password sent as the bearer.</summary>
         internal static bool IsPasswordCredential(string? credential)
         {
@@ -2306,13 +2437,14 @@ namespace Omnipotent.Services.KliveAPI
         /// a socket kept its authority after "sign out everywhere", a suspension, a deleted profile or a
         /// removed grant until its holder hung up. The credential is resolved again every
         /// <see cref="SocketAccessRecheckInterval"/> (at once when its session is revoked) and the socket
-        /// is aborted as soon as the route's permission no longer passes. Dispose when the handler ends.
+        /// is aborted as soon as <see cref="WatchedSocketPermission"/> no longer passes. Dispose when the handler ends.
         /// </summary>
-        private IDisposable? WatchSocketAccess(WebSocket socket, string? credential, string ip, PermissionDef permission,
-            Omnipotent.Profiles.Sessions.KMSession? session, string route)
+        private IDisposable? WatchSocketAccess(WebSocket socket, string? credential, string ip, WebSocketRouteInfo routeInfo,
+            KMProfileManager.KMProfile? user, Omnipotent.Profiles.Sessions.KMSession? session, string route)
         {
             var manager = profileManager;
-            if (manager == null || permission.Kind == PermissionKind.Public || string.IsNullOrWhiteSpace(credential)) return null;
+            PermissionDef? permission = WatchedSocketPermission(routeInfo, user, route);
+            if (manager == null || permission == null || string.IsNullOrWhiteSpace(credential)) return null;
 
             var stop = new CancellationTokenSource();
             var wake = new SemaphoreSlim(0, 1);
@@ -2340,10 +2472,10 @@ namespace Omnipotent.Services.KliveAPI
                         if (stop.IsCancellationRequested) return;
 
                         var auth = (profileManager ?? manager).Authenticate(credential, ip, touch: false);
-                        var decision = AccessEvaluator.Evaluate(auth.Profile, permission, auth.Failure);
-                        if (decision.Allowed) continue;
+                        AccessDenyReason ended = SocketAccessEnded(auth.Profile, permission, auth.Failure);
+                        if (ended == AccessDenyReason.None) continue;
 
-                        _ = ServiceLog($"Closed the WebSocket on {route}: its access ended ({decision.Reason}).");
+                        _ = ServiceLog($"Closed the WebSocket on {route}: its access ended ({ended}).");
                         try { socket.Abort(); } catch { }
                         return;
                     }
@@ -2361,6 +2493,33 @@ namespace Omnipotent.Services.KliveAPI
             });
         }
 
+        /// <summary>Public socket routes that follow their caller's session themselves and must say why it ended before closing.</summary>
+        private static readonly HashSet<string> SelfWatchedSocketRoutes = new(StringComparer.OrdinalIgnoreCase) { "/KMProfiles/SessionWatch" };
+
+        /// <summary>
+        /// The permission an open socket must keep passing, or null when it is not watched. A Public socket
+        /// is watched only when it was opened with a profile: a handoff token, a hub or a chat guest has none.
+        /// It keeps the route's profile permission if the profile held it (otherwise something else let it in),
+        /// and in any case a credential that is still good.
+        /// </summary>
+        internal static PermissionDef? WatchedSocketPermission(WebSocketRouteInfo routeInfo, KMProfileManager.KMProfile? user, string route)
+        {
+            if (routeInfo.permission.Kind != PermissionKind.Public) return routeInfo.permission;
+            if (user == null || SelfWatchedSocketRoutes.Contains(route)) return null;
+            return routeInfo.profilePermission != null && AccessEvaluator.Can(user, routeInfo.profilePermission)
+                ? routeInfo.profilePermission
+                : routeInfo.permission;
+        }
+
+        /// <summary>Why a watched socket must close now, or None. For Public: the credential, the login or a suspension.</summary>
+        internal static AccessDenyReason SocketAccessEnded(KMProfileManager.KMProfile? profile, PermissionDef permission, AccessDenyReason credentialFailure)
+        {
+            if (permission.Kind != PermissionKind.Public) return AccessEvaluator.Evaluate(profile, permission, credentialFailure).Reason;
+            AccessDenyReason signedIn = AccessEvaluator.Evaluate(profile, Perms.SignedIn, credentialFailure).Reason;
+            if (signedIn != AccessDenyReason.None) return signedIn;
+            return !profile!.IsOwner && profile.IsSuspended(DateTime.UtcNow) ? AccessDenyReason.Suspended : AccessDenyReason.None;
+        }
+
         private sealed class SocketAccessWatch : IDisposable
         {
             private Action? onDispose;
@@ -2368,6 +2527,10 @@ namespace Omnipotent.Services.KliveAPI
             public void Dispose() => Interlocked.Exchange(ref onDispose, null)?.Invoke();
         }
 
+        /// <summary>
+        /// Resolves a session token or password to its profile (and session). In memory and O(1);
+        /// never waits on I/O. Before the profile manager has loaded, every credential is invalid.
+        /// </summary>
         private KMProfileManager.AuthResult ResolveCredential(string credential, string? ip)
         {
             var manager = profileManager;
@@ -2380,17 +2543,18 @@ namespace Omnipotent.Services.KliveAPI
             "Authorization", "Cookie", "Set-Cookie", "Proxy-Authorization"
         };
 
-        private static string? CaptureHeadersJson(HttpListenerRequest req)
+        /// <summary>The request headers as OmniDefence keeps them: credentials, and any header named like one (X-Steward-Hook-Token, X-Api-Key), masked.</summary>
+        internal static string? CaptureHeadersJson(NameValueCollection? headers)
         {
             try
             {
-                if (req?.Headers == null || req.Headers.Count == 0) return null;
+                if (headers == null || headers.Count == 0) return null;
                 var dict = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-                foreach (string key in req.Headers.AllKeys)
+                foreach (string? key in headers.AllKeys)
                 {
                     if (string.IsNullOrEmpty(key)) continue;
-                    string raw = req.Headers[key] ?? string.Empty;
-                    if (SensitiveHeaderNames.Contains(key))
+                    string raw = headers[key] ?? string.Empty;
+                    if (SensitiveHeaderNames.Contains(key) || IsSecretFieldName(key))
                     {
                         dict[key] = string.IsNullOrEmpty(raw) ? "[empty]" : "[REDACTED:" + raw.Length + "]";
                     }
@@ -3015,7 +3179,7 @@ namespace Omnipotent.Services.KliveAPI
                 defenceQueryString = sensitiveSettingsRequest ? null : RedactQueryForAudit(query);
                 defenceFromWebsite = IsWebsiteClientRequest(req);
                 defenceClientPage = sensitiveSettingsRequest ? null : RedactUrlForAudit(req.Headers["X-Klive-Page"] ?? req.Headers["Referer"]);
-                defenceHeadersJson = sensitiveSettingsRequest ? null : CaptureHeadersJson(req);
+                defenceHeadersJson = sensitiveSettingsRequest ? null : CaptureHeadersJson(req.Headers);
                 // Headers are copied now, while the request is live; the outcome is filled in the finally.
                 defenceSignals = sensitiveSettingsRequest ? null : RequestSignals.Capture(req, defenceIp);
                 string defenceAuthHeader = req.Headers["Authorization"] ?? string.Empty;
@@ -3177,7 +3341,7 @@ namespace Omnipotent.Services.KliveAPI
                     if (wsDecision.Allowed)
                     {
                         var wsContext = await context.AcceptWebSocketAsync(subProtocol: null);
-                        using var accessWatch = WatchSocketAccess(wsContext.WebSocket, credential, defenceIp, wsRouteData.permission, preResolvedSession, route);
+                        using var accessWatch = WatchSocketAccess(wsContext.WebSocket, credential, defenceIp, wsRouteData, preResolvedUser, preResolvedSession, route);
                         await wsRouteData.handler(context, wsContext.WebSocket, nameValueCollection, preResolvedUser);
                     }
                     else
