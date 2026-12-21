@@ -171,6 +171,53 @@ public sealed class KliveCloudAuditFixTests : IDisposable
     }
 
     [Fact]
+    public async Task ChunkedUpload_OnADriveAlreadyBelowTheFloor_IsRefusedHoweverSmall()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "kc-chunked-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        var original = CloudService.FreeBytesAt;
+        CloudService.FreeBytesAt = folder => folder.StartsWith(dir, StringComparison.OrdinalIgnoreCase)
+            ? CloudService.MinFreeBytesAfterUpload - 1 : original(folder);
+        try
+        {
+            using var body = new MemoryStream(new byte[10]);
+            await Assert.ThrowsAsync<CloudService.InsufficientStorageException>(() =>
+                CloudService.StreamToFileAtomically(Path.Combine(dir, "small.bin"), body, declaredLength: -1));
+            Assert.Equal(0, body.Position);
+            Assert.Empty(Directory.GetFiles(dir));
+        }
+        finally
+        {
+            CloudService.FreeBytesAt = original;
+            try { Directory.Delete(dir, true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task ChunkedUpload_ThatFillsTheDriveWhileRunning_IsStoppedAndLeavesNothing()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "kc-running-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        var original = CloudService.FreeBytesAt;
+        int looks = 0;
+        CloudService.FreeBytesAt = folder => folder.StartsWith(dir, StringComparison.OrdinalIgnoreCase)
+            ? CloudService.MinFreeBytesAfterUpload + (looks++ == 0 ? 1 : -1) : original(folder);
+        try
+        {
+            using var body = new MemoryStream(new byte[CloudService.FreeSpaceCheckEveryBytes * 2]);
+            await Assert.ThrowsAsync<CloudService.InsufficientStorageException>(() =>
+                CloudService.StreamToFileAtomically(Path.Combine(dir, "long.bin"), body, declaredLength: -1));
+            Assert.Equal(CloudService.FreeSpaceCheckEveryBytes, body.Position);
+            Assert.Empty(Directory.GetFiles(dir));
+        }
+        finally
+        {
+            CloudService.FreeBytesAt = original;
+            try { Directory.Delete(dir, true); } catch { }
+        }
+    }
+
+    [Fact]
     public async Task Upload_DeclaringMoreThanItSends_ReservesNothingAhead()
     {
         string dir = Path.Combine(Path.GetTempPath(), "kc-prealloc-" + Guid.NewGuid().ToString("N"));

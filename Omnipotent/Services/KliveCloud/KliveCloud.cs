@@ -977,8 +977,11 @@ namespace Omnipotent.Services.KliveCloud
         /// <summary>Free space an upload must leave on the drive, which the whole server writes to.</summary>
         internal const long MinFreeBytesAfterUpload = 2L * 1024 * 1024 * 1024;
 
-        /// <summary>How often a running upload looks at free space again.</summary>
-        internal const long FreeSpaceCheckEveryBytes = 256L * 1024 * 1024;
+        /// <summary>
+        /// How often a running upload looks at free space again. Small, because uploads running side
+        /// by side can each write this much past the floor before they notice.
+        /// </summary>
+        internal const long FreeSpaceCheckEveryBytes = 16L * 1024 * 1024;
 
         /// <summary>Free bytes on the drive holding a folder, or null when that can't be read (test seam).</summary>
         internal static Func<string, long?> FreeBytesAt = folder =>
@@ -1110,7 +1113,7 @@ namespace Omnipotent.Services.KliveCloud
             string tempPath = Path.Combine(
                 directory, "." + Path.GetFileName(destinationPath) + "." + Guid.NewGuid().ToString("N") + ".uploading");
 
-            if (declaredLength > 0) RequireFreeSpace(directory, declaredLength);
+            RequireFreeSpace(directory, Math.Max(0, declaredLength)); // a chunked upload declares -1
 
             long written = 0;
             try
