@@ -129,8 +129,11 @@ namespace Omnipotent.Services.Demiurge
                 }
 
                 string wakeID = Guid.NewGuid().ToString("N");
-                var lease = parent.RuntimeState.TryAcquireAgentWakeLease(steward.StewardID, agent.AgentID, wakeID);
-                if (!lease.Acquired || lease.Lease == null)
+                StewardWakeLeaseAcquireResult? lease = null;
+                // A failed write here is a lease not taken: thrown out of the gate it would strand the permit.
+                try { lease = parent.RuntimeState.TryAcquireAgentWakeLease(steward.StewardID, agent.AgentID, wakeID); }
+                catch (Exception ex) { _ = parent.ServiceLogError(ex, $"Demiurge: could not take the wake lease for {key}"); }
+                if (lease is not { Acquired: true, Lease: not null })
                 {
                     // No wake of this process holds the agent (checked above under this gate), so the
                     // lease is an orphan or the Steward is not running. Its wake ID is not a receipt:
@@ -199,23 +202,21 @@ namespace Omnipotent.Services.Demiurge
         /// the Commander to notice the worker went quiet).</summary>
         private void FinishWake(Steward steward, StewardAgentRecord agent, string key, ActiveWake active, bool continueAfterSlice)
         {
-            ConcurrentQueue<string>? pending = null;
+            var missed = new List<string>();
             IReadOnlyList<StewardWakeAdmission.DeferredWake> promoted = Array.Empty<StewardWakeAdmission.DeferredWake>();
             try
             {
                 Steward? refreshed;
-                List<string> missed;
                 bool rollsStraightOn;
                 lock (WakeGate(key))
                 {
                     activeWakes.TryRemove(new KeyValuePair<string, ActiveWake>(key, active));
-                    steerQueue.TryRemove(key, out pending);
+                    if (steerQueue.TryRemove(key, out var pending)) missed = pending.Distinct().ToList();
                     // Released inside the gate: a Wake arriving now must find either this wake (and queue
                     // its trigger) or no lease at all. Outside it, a Wake in between saw no active wake,
                     // failed on this lease, and was handed this dead wake's ID as its receipt.
                     parent.RuntimeState.ReleaseAgentWakeLease(steward.StewardID, agent.AgentID, active.WakeID, active.LeaseGeneration);
                     refreshed = parent.Store.GetSteward(steward.StewardID);
-                    missed = pending == null ? new List<string>() : pending.ToList().Distinct().ToList();
                     rollsStraightOn = refreshed != null && refreshed.Status == StewardStatus.Active
                         && (missed.Count > 0 || continueAfterSlice);
 
@@ -249,7 +250,24 @@ namespace Omnipotent.Services.Demiurge
                         if (!activeWakes.ContainsKey(key))
                             promoted = parent.WakeAdmission.Release(steward.StewardID, agent.AgentID);
             }
-            catch { /* never mask the wake outcome */ }
+            catch (Exception ex)
+            {
+                // Never mask the wake outcome, but the follow-up did not start (an unreadable roster throws
+                // before admission): its permit goes back as above, and the messages it was to carry, which
+                // left the queue and exist nowhere else, wait there for the next admitted wake.
+                _ = parent.ServiceLogError(ex, $"Demiurge: the follow-up wake for {key} did not start");
+                lock (WakeGate(key))
+                {
+                    if (missed.Count > 0)
+                    {
+                        steerQueue.TryGetValue(key, out var newer);
+                        steerQueue[key] = new ConcurrentQueue<string>(
+                            missed.Concat(newer ?? Enumerable.Empty<string>()).Distinct().Take(MaxPendingTriggers));
+                    }
+                    if (!activeWakes.ContainsKey(key))
+                        promoted = parent.WakeAdmission.Release(steward.StewardID, agent.AgentID);
+                }
+            }
             finally
             {
                 active.Cancellation.Dispose();
@@ -315,23 +333,39 @@ namespace Omnipotent.Services.Demiurge
             {
                 var leases = state.ActiveAgentWakeLeases.ToList();
                 if (leases.Count == 0) continue;
-                // One pass over this Steward's event log for all of its orphaned worker wakes.
-                StewardWakeRecovery.RecordInterruptions(parent.EventLog, state.StewardID,
-                    leases.Select(entry => (entry.Value.WakeID, (string?)entry.Key)).ToList());
-                foreach (var entry in leases)
+                // One Steward's unreadable file must not cost the others their recovery.
+                try
                 {
-                    string agentID = entry.Key;
-                    var lease = entry.Value;
-                    parent.RuntimeState.ReleaseAgentWakeLease(state.StewardID, agentID, lease.WakeID, lease.Generation);
+                    // One pass over this Steward's event log for all of its orphaned worker wakes.
+                    try
+                    {
+                        StewardWakeRecovery.RecordInterruptions(parent.EventLog, state.StewardID,
+                            leases.Select(entry => (entry.Value.WakeID, (string?)entry.Key)).ToList());
+                    }
+                    catch (Exception ex) { _ = parent.ServiceLogError(ex, $"Demiurge: could not record interrupted agent wakes for {state.StewardID}"); }
+                    // Nothing else releases an orphaned worker lease, and while one is held its worker
+                    // cannot wake: all of them go before anything that can fail on the roster.
+                    foreach (var (agentID, lease) in leases)
+                    {
+                        try { parent.RuntimeState.ReleaseAgentWakeLease(state.StewardID, agentID, lease.WakeID, lease.Generation); }
+                        catch (Exception ex) { _ = parent.ServiceLogError(ex, $"Demiurge: could not release the orphaned wake lease of {state.StewardID}/{agentID}"); }
+                    }
                     var steward = parent.Store.GetSteward(state.StewardID);
-                    var agent = parent.SubAgents.ListActive(state.StewardID).FirstOrDefault(x => x.AgentID == agentID);
-                    if (steward?.Status != StewardStatus.Active || agent == null) continue;
-                    var resumeAction = state.Checkpoint.AgentResumeActions.GetValueOrDefault(agentID);
-                    string resume = resumeAction?.Summary
-                        ?? "Resume the interrupted assignment from the latest durable Steward events.";
-                    if (!StewardLoopRecovery.DefersAutomaticWake(resumeAction, DateTime.UtcNow))
-                        Wake(steward, agent, $"Recovery after process restart. Exact resume action: {resume}", queueIfBusy: false);
+                    if (steward?.Status != StewardStatus.Active) continue;
+                    var roster = parent.SubAgents.ListActive(state.StewardID);
+                    foreach (var (agentID, _) in leases)
+                    {
+                        var agent = roster.FirstOrDefault(x => x.AgentID == agentID);
+                        if (agent == null) continue;
+                        var resumeAction = state.Checkpoint.AgentResumeActions.GetValueOrDefault(agentID);
+                        string resume = resumeAction?.Summary
+                            ?? "Resume the interrupted assignment from the latest durable Steward events.";
+                        if (StewardLoopRecovery.DefersAutomaticWake(resumeAction, DateTime.UtcNow)) continue;
+                        try { Wake(steward, agent, $"Recovery after process restart. Exact resume action: {resume}", queueIfBusy: false); }
+                        catch (Exception ex) { _ = parent.ServiceLogError(ex, $"Demiurge: could not resume interrupted agent {state.StewardID}/{agentID}"); }
+                    }
                 }
+                catch (Exception ex) { _ = parent.ServiceLogError(ex, $"Demiurge: failed to recover interrupted agent wakes for {state.StewardID}"); }
             }
         }
 
@@ -1044,12 +1078,17 @@ namespace Omnipotent.Services.Demiurge
                         modelResponses, providerRecovery.Retries, providerRecovery.WaitMs));
                 }
                 catch { }
-                parent.SubAgents.UpdateWorkState(stewardID, agent.AgentID,
-                    assignmentNeedsCommanderFollowup || assignmentStaysOpen ? StewardAgentWorkStatus.Assigned
-                    : outcome == StewardEventTypes.WakeCompleted
-                        ? (endedAtWorkSlice ? StewardAgentWorkStatus.Assigned : StewardAgentWorkStatus.Completed)
-                        : StewardAgentWorkStatus.Assigned,
-                    finalReport ?? outcomeText);
+                // An unreadable roster throws; the claimed stimuli and the backoff below must still settle.
+                try
+                {
+                    parent.SubAgents.UpdateWorkState(stewardID, agent.AgentID,
+                        assignmentNeedsCommanderFollowup || assignmentStaysOpen ? StewardAgentWorkStatus.Assigned
+                        : outcome == StewardEventTypes.WakeCompleted
+                            ? (endedAtWorkSlice ? StewardAgentWorkStatus.Assigned : StewardAgentWorkStatus.Completed)
+                            : StewardAgentWorkStatus.Assigned,
+                        finalReport ?? outcomeText);
+                }
+                catch (Exception ex) { _ = parent.ServiceLogError(ex, $"Demiurge: could not record the work state of {stewardID}/{agent.AgentID}"); }
                 parent.StimulusQueue.AcknowledgeWake(wakeID, outcome == StewardEventTypes.WakeCompleted);
                 // Feeds the heartbeat's backoff. Counted over all wakes, not just heartbeat ones: an
                 // agent that keeps waking and achieving nothing should be nudged less often no matter

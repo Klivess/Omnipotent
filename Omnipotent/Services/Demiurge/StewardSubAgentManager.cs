@@ -398,7 +398,7 @@ namespace Omnipotent.Services.Demiurge
 
         /// <summary>Last sign of life: the later of its last report and its last wake, else creation. A
         /// worker woken after a quiet spell is alive now, whatever its last report says.</summary>
-        private static DateTime LastActivity(StewardAgentRecord a) =>
+        internal static DateTime LastActivity(StewardAgentRecord a) =>
             a.LastReportAt is { } report && a.LastWakeAt is { } wake ? (report > wake ? report : wake)
             : a.LastReportAt ?? a.LastWakeAt ?? a.CreatedAt;
 
@@ -497,6 +497,7 @@ namespace Omnipotent.Services.Demiurge
         /// would save a Commander-only roster over it, erasing every worker and its assignment. A
         /// transient lock is retried; a torn or corrupt file falls back to the .bak of the previous
         /// save, after the bad copy is set aside. With neither readable this throws and nothing saves.
+        /// The same goes for a missing roster beside a .bak: an interrupted File.Replace leaves exactly that.
         /// </summary>
         private List<StewardAgentRecord> LoadLocked(string stewardID)
         {
@@ -506,7 +507,7 @@ namespace Omnipotent.Services.Demiurge
             if (!info.Exists)
             {
                 rosters.TryRemove(stewardID, out _);
-                return new();
+                return MissingRosterLocked(stewardID);
             }
             if (rosters.TryGetValue(stewardID, out var cached)
                 && cached.WrittenAtUtc == info.LastWriteTimeUtc && cached.Length == info.Length)
@@ -515,7 +516,7 @@ namespace Omnipotent.Services.Demiurge
             List<StewardAgentRecord>? agents;
             string? failure = null;
             try { agents = ParseRoster(ReadWithRetry(path)); }
-            catch (FileNotFoundException) { rosters.TryRemove(stewardID, out _); return new(); }
+            catch (FileNotFoundException) { rosters.TryRemove(stewardID, out _); return MissingRosterLocked(stewardID); }
             catch (IOException ex)
             {
                 throw new InvalidOperationException($"The agent roster for this Steward could not be read ({ex.Message}); it was left unchanged. Try again shortly.", ex);
@@ -533,21 +534,36 @@ namespace Omnipotent.Services.Demiurge
                         File.Copy(path, quarantine);
                 }
                 catch { }
-                try
-                {
-                    string backup = path + ".bak";
-                    agents = File.Exists(backup) ? ParseRoster(ReadWithRetry(backup)) : null;
-                }
-                catch (Exception ex) when (ex is IOException or JsonException) { agents = null; }
-                if (agents == null)
-                    throw new InvalidOperationException(
+                return AdoptBackupLocked(stewardID)
+                    ?? throw new InvalidOperationException(
                         $"The agent roster for this Steward is unreadable ({failure}) and has no readable backup; it was left unchanged. The bad copy is at {Path.GetFileName(quarantine)}.");
-                // Adopt the backup as the roster file, so later loads (and the cache stamp) agree.
-                SaveLocked(stewardID, agents);
-                return agents;
             }
 
             rosters[stewardID] = new CachedRoster(agents, info.LastWriteTimeUtc, info.Length);
+            return agents;
+        }
+
+        /// <summary>No roster file: a Steward that never had agents, unless a .bak says otherwise.</summary>
+        private List<StewardAgentRecord> MissingRosterLocked(string stewardID)
+        {
+            if (!File.Exists(AgentsPath(stewardID) + ".bak")) return new();
+            return AdoptBackupLocked(stewardID)
+                ?? throw new InvalidOperationException(
+                    "The agent roster for this Steward is missing and its backup could not be read; nothing was changed. Try again shortly.");
+        }
+
+        /// <summary>Makes the previous save the roster file again, so later loads (and the cache stamp)
+        /// agree. Null when there is no backup or it cannot be read.</summary>
+        private List<StewardAgentRecord>? AdoptBackupLocked(string stewardID)
+        {
+            List<StewardAgentRecord>? agents;
+            try
+            {
+                string backup = AgentsPath(stewardID) + ".bak";
+                agents = File.Exists(backup) ? ParseRoster(ReadWithRetry(backup)) : null;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException) { agents = null; }
+            if (agents != null) SaveLocked(stewardID, agents);
             return agents;
         }
 

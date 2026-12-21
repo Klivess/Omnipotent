@@ -1,5 +1,11 @@
+using System.Collections;
+using System.Collections.Concurrent;
+using System.Reflection;
+using Newtonsoft.Json;
 using Omnipotent.Data_Handling;
 using Omnipotent.Services.Demiurge;
+using Omnipotent.Services.Demiurge.Stimulus;
+using DemiurgeService = Omnipotent.Services.Demiurge.Demiurge;
 
 namespace Omnipotent.Tests.AuditFixes.P014_Demiurge
 {
@@ -166,6 +172,46 @@ namespace Omnipotent.Tests.AuditFixes.P014_Demiurge
         }
 
         [Fact]
+        public void MissingVaultBesideABackup_IsRecovered_NotTakenForEmpty()
+        {
+            string dir = TempDir();
+            try
+            {
+                var vault = new StewardVault(_ => { }, dir);
+                vault.Save("s1", "First", "one");
+                vault.Save("s1", "Second", "two"); // the .bak now holds First
+                // What an interrupted File.Replace leaves: the backup made, the new file not in place.
+                File.Delete(Path.Combine(dir, "s1.vault.json"));
+
+                Assert.Equal("one", vault.GetDecrypted("s1", "First"));
+                vault.Save("s1", "Third", "three");
+                vault.Save("s1", "Fourth", "four");
+                Assert.Equal(new[] { "First", "Fourth", "Third" }, vault.ListNames("s1"));
+                Assert.Equal("one", vault.GetDecrypted("s1", "First"));
+            }
+            finally { try { Directory.Delete(dir, true); } catch { } }
+        }
+
+        [Fact]
+        public void MissingVaultBesideAnUnreadableBackup_RefusesTheWrite()
+        {
+            string dir = TempDir();
+            try
+            {
+                var vault = new StewardVault(_ => { }, dir);
+                vault.Save("s1", "First", "one");
+                vault.Save("s1", "Second", "two");
+                string path = Path.Combine(dir, "s1.vault.json");
+                File.Delete(path);
+                File.WriteAllText(path + ".bak", "{\"Entries\":[{\"Na");
+
+                Assert.Throws<InvalidOperationException>(() => vault.Save("s1", "Third", "three"));
+                Assert.False(File.Exists(path));
+            }
+            finally { try { Directory.Delete(dir, true); } catch { } }
+        }
+
+        [Fact]
         public void LockedVault_RefusesTheWrite_AndKeepsEverySecret()
         {
             string dir = TempDir();
@@ -226,6 +272,39 @@ namespace Omnipotent.Tests.AuditFixes.P014_Demiurge
         }
 
         [Fact]
+        public void MissingRosterBesideABackup_KeepsTheWorkers()
+        {
+            var store = new StewardStore(_ => { });
+            var log = new StewardEventLogStore(_ => { });
+            var steward = store.CreateSteward("t", "goal", 100, 100, 10, subAgentCap: 4);
+            var mgr = new StewardSubAgentManager(store, log);
+            mgr.EnsureCommander(steward.StewardID);
+            var worker = mgr.Spawn(steward.StewardID, "commander", StewardAgentTier.Text, "scraper", "scrape");
+            mgr.UpdateWorkState(steward.StewardID, worker.AgentID, StewardAgentWorkStatus.Running, "page 3");
+            string path = RosterPath(steward.StewardID);
+            File.Delete(path); // what an interrupted File.Replace leaves: only the .bak
+
+            var restarted = new StewardSubAgentManager(store, log);
+            restarted.EnsureCommander(steward.StewardID);
+            Assert.Contains(restarted.ListActive(steward.StewardID), a => a.AgentID == worker.AgentID);
+            Assert.Contains(worker.AgentID, File.ReadAllText(path));
+        }
+
+        [Fact]
+        public void MissingRosterBesideAnUnreadableBackup_IsAnError()
+        {
+            var store = new StewardStore(_ => { });
+            var log = new StewardEventLogStore(_ => { });
+            var steward = store.CreateSteward("t", "goal", 100, 100, 10, subAgentCap: 4);
+            string path = RosterPath(steward.StewardID);
+            File.WriteAllText(path + ".bak", "[{\"AgentID\":\"comm");
+
+            var mgr = new StewardSubAgentManager(store, log);
+            Assert.Throws<InvalidOperationException>(() => mgr.EnsureCommander(steward.StewardID));
+            Assert.False(File.Exists(path));
+        }
+
+        [Fact]
         public void ReturnedRecords_AreCopies_AndWritesFromAnotherManagerAreSeen()
         {
             var store = new StewardStore(_ => { });
@@ -259,6 +338,171 @@ namespace Omnipotent.Tests.AuditFixes.P014_Demiurge
             Assert.Contains("SILENT", mgr.DescribeTaskForce(steward.StewardID, 4, nowUtc: later));
             mgr.MarkWakeStarted(steward.StewardID, worker.AgentID, later.AddMinutes(-1));
             Assert.DoesNotContain("SILENT", mgr.DescribeTaskForce(steward.StewardID, 4, nowUtc: later));
+        }
+    }
+
+    public class RetirementRankTests
+    {
+        [Fact]
+        public void WorkerMidWakeWithAnOldReport_IsNotRankedAsStalled()
+        {
+            DateTime now = new(2026, 9, 12, 12, 0, 0, DateTimeKind.Utc);
+            StewardAgentRecord Worker(int wokeMinutesAgo) => new()
+            {
+                AgentID = "w", Role = "scraper", ParentAgentID = "commander", Objective = "scrape",
+                MissionKind = StewardAgentMissionKind.Task, WorkStatus = StewardAgentWorkStatus.Running,
+                CreatedAt = now.AddHours(-3), LastReportAt = now.AddHours(-1), LastWakeAt = now.AddMinutes(-wokeMinutesAgo),
+            };
+            Assert.Equal(5, StewardAgentRetirementPolicy.DisruptionRank(Worker(2), now));
+            Assert.Equal(4, StewardAgentRetirementPolicy.DisruptionRank(Worker(90), now));
+        }
+    }
+
+    /// <summary>An unreadable roster is an error, so every path that reads one mid-wake must still settle
+    /// what it holds: leases, permits, queued messages and claimed stimuli.</summary>
+    [Collection("DemiurgeSerial")]
+    public class UnreadableRosterWakeTests : IDisposable
+    {
+        private const BindingFlags Private = BindingFlags.Instance | BindingFlags.NonPublic;
+        private readonly string tempDirectory = Path.Combine(Path.GetTempPath(), "p014-wake-" + Guid.NewGuid().ToString("N"));
+
+        public void Dispose()
+        {
+            try { if (Directory.Exists(tempDirectory)) Directory.Delete(tempDirectory, recursive: true); } catch { }
+        }
+
+        private DemiurgeService NewService(bool halted)
+        {
+            var svc = new DemiurgeService();
+            void Set(string name, object value) => typeof(DemiurgeService).GetProperty(name)!.SetValue(svc, value);
+            Set(nameof(DemiurgeService.Store), new StewardStore(_ => { }));
+            Set(nameof(DemiurgeService.EventLog), new StewardEventLogStore(_ => { }));
+            Set(nameof(DemiurgeService.Digests), new StewardDigestStore(_ => { }));
+            // Its own folder: restart recovery scans all of it, and must not free leases other tests hold.
+            Set(nameof(DemiurgeService.RuntimeState), new StewardRuntimeStateStore(_ => { }, Path.Combine(tempDirectory, "runtime")));
+            Set(nameof(DemiurgeService.Settings), new StewardSettingsStore());
+            Set(nameof(DemiurgeService.Activity), new StewardAgentActivityTracker());
+            // Its own folder too: acknowledging a wake reads every queue file in it.
+            var stimuli = new StimulusQueue(_ => { });
+            string stimulusDirectory = Path.Combine(tempDirectory, "stimulus");
+            Directory.CreateDirectory(stimulusDirectory);
+            typeof(StimulusQueue).GetField("dir", Private)!.SetValue(stimuli, stimulusDirectory);
+            Set(nameof(DemiurgeService.StimulusQueue), stimuli);
+            Set(nameof(DemiurgeService.SubAgents), new StewardSubAgentManager(svc.Store, svc.EventLog));
+            Set(nameof(DemiurgeService.WakeAdmission), new StewardWakeAdmission(() => 3));
+            Set(nameof(DemiurgeService.CommanderRunner), new StewardCommanderRunner(svc));
+            Set(nameof(DemiurgeService.SubAgentRunner), new StewardSubAgentRunner(svc));
+            Directory.CreateDirectory(tempDirectory);
+            File.WriteAllText(Path.Combine(tempDirectory, "cache-halt.json"), JsonConvert.SerializeObject(new StewardCacheHaltState
+            {
+                Engaged = halted, EngagedAt = DateTime.UtcNow, ObservedHitRatePct = 57, ThresholdPct = 80, WindowMinutes = 60,
+            }));
+            Set(nameof(DemiurgeService.CacheHealth), new StewardCacheHealthMonitor(tempDirectory));
+            return svc;
+        }
+
+        private static Steward NewSteward(DemiurgeService svc)
+        {
+            var steward = svc.Store.CreateSteward("t", "goal", 100, 100, 10, subAgentCap: 4);
+            steward.Status = StewardStatus.Active;
+            svc.Store.SaveSteward(steward);
+            svc.SubAgents.EnsureCommander(steward.StewardID);
+            return steward;
+        }
+
+        private static StewardAgentRecord NewWorker(DemiurgeService svc, Steward steward, string role = "scraper") =>
+            svc.SubAgents.Spawn(steward.StewardID, "commander", StewardAgentTier.Text, role, "work on " + role);
+
+        private static void BreakRoster(Steward steward)
+        {
+            string path = Path.Combine(OmniPaths.GetPath(OmniPaths.GlobalPaths.DemiurgeDirectory), "Agents", steward.StewardID + ".agents.json");
+            File.Delete(path + ".bak");
+            File.WriteAllText(path, "[{\"AgentID\":\"comm");
+        }
+
+        [Fact]
+        public void RestartRecovery_FreesEveryLease_AndReachesTheStewardsAfterABrokenOne()
+        {
+            var svc = NewService(halted: true); // a halted fleet holds the resumed wakes, leaving a note each
+            // The scan runs in file-name order, so the broken Steward is the one that comes first.
+            var pair = new[] { NewSteward(svc), NewSteward(svc) }.OrderBy(s => s.StewardID, StringComparer.OrdinalIgnoreCase).ToArray();
+            Steward broken = pair[0], healthy = pair[1];
+            var a = NewWorker(svc, broken, "one");
+            var b = NewWorker(svc, broken, "two");
+            var c = NewWorker(svc, healthy);
+            foreach (var (steward, agent) in new[] { (broken, a), (broken, b), (healthy, c) })
+                Assert.True(svc.RuntimeState.TryAcquireAgentWakeLease(steward.StewardID, agent.AgentID, "wake-" + agent.AgentID).Acquired);
+            BreakRoster(broken);
+
+            svc.SubAgentRunner.RecoverInterruptedWakes();
+
+            Assert.Empty(svc.RuntimeState.Get(broken.StewardID).ActiveAgentWakeLeases);
+            Assert.Empty(svc.RuntimeState.Get(healthy.StewardID).ActiveAgentWakeLeases);
+            Assert.Contains(svc.EventLog.ReadTail(healthy.StewardID, 20),
+                e => e.Type == StewardEventTypes.WakeWaiting && e.AgentID == c.AgentID); // its worker was resumed
+        }
+
+        [Fact]
+        public void FollowUpWakeThatThrows_GivesBackThePermit_AndKeepsTheMessages()
+        {
+            var svc = NewService(halted: false);
+            var steward = NewSteward(svc);
+            var agent = NewWorker(svc, steward);
+            var runner = svc.SubAgentRunner;
+            string key = StewardWakeAdmission.Key(steward.StewardID, agent.AgentID);
+
+            // A finishing wake: it holds the lease and the permit, and two messages missed its last turn.
+            var lease = svc.RuntimeState.TryAcquireAgentWakeLease(steward.StewardID, agent.AgentID, "finishing").Lease!;
+            Assert.True(svc.WakeAdmission.TryAdmit(steward.StewardID, agent.AgentID, "t", out _));
+            var activeType = typeof(StewardSubAgentRunner).GetNestedType("ActiveWake", BindingFlags.NonPublic)!;
+            object active = Activator.CreateInstance(activeType, "finishing", lease.Generation, new CancellationTokenSource())!;
+            var activeWakes = (IDictionary)typeof(StewardSubAgentRunner).GetField("activeWakes", Private)!.GetValue(runner)!;
+            var steerQueue = (ConcurrentDictionary<string, ConcurrentQueue<string>>)
+                typeof(StewardSubAgentRunner).GetField("steerQueue", Private)!.GetValue(runner)!;
+            activeWakes[key] = active;
+            steerQueue[key] = new ConcurrentQueue<string>(new[] { "first", "second" });
+            BreakRoster(steward);
+
+            typeof(StewardSubAgentRunner).GetMethod("FinishWake", Private)!
+                .Invoke(runner, new object[] { steward, agent, key, active, true });
+
+            Assert.Empty(svc.WakeAdmission.Describe().LiveKeys);
+            Assert.False(runner.IsAwake(steward.StewardID, agent.AgentID));
+            Assert.Equal(new[] { "first", "second" }, steerQueue[key]);
+        }
+
+        [Fact]
+        public async Task WakeEndingOnAnUnreadableRoster_StillSettlesItsStimuli_AndTheBackoff()
+        {
+            var svc = NewService(halted: false);
+            var steward = NewSteward(svc);
+            var agent = NewWorker(svc, steward);
+            var lease = svc.RuntimeState.TryAcquireAgentWakeLease(steward.StewardID, agent.AgentID, "w-fin").Lease!;
+
+            var claimed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var redelivered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            int deliveries = 0;
+            svc.StimulusQueue.OnClaim = _ =>
+            {
+                bool first = Interlocked.Increment(ref deliveries) == 1;
+                (first ? claimed : redelivered).TrySetResult();
+                return Task.FromResult<string?>(first ? "w-fin" : StimulusQueue.DiscardReceipt);
+            };
+            await svc.StimulusQueue.EnqueueAsync(new StimulusEnvelope
+            {
+                StewardID = steward.StewardID, HookID = "hook", SourceKind = "test",
+                Durability = StimulusDurability.Standard, Payload = "directed",
+            }, agent.AgentID);
+            await claimed.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            BreakRoster(steward);
+
+            // No KliveLLM here, so the wake fails at once and goes straight through its closing block.
+            var run = (Task)typeof(StewardSubAgentRunner).GetMethod("ExecuteWakeAsync", Private)!.Invoke(svc.SubAgentRunner,
+                new object[] { steward, agent, "w-fin", lease.Generation, "go", new CancellationTokenSource() })!;
+            await run.WaitAsync(TimeSpan.FromSeconds(30));
+
+            await redelivered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Equal(1, svc.SubAgentRunner.UnproductiveStreak(steward.StewardID, agent.AgentID));
         }
     }
 
