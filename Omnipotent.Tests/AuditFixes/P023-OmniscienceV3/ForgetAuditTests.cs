@@ -66,11 +66,17 @@ namespace Omnipotent.Tests.AuditFixes.P023_OmniscienceV3
                     """, ("$id", a2), ("$c", General), ("$a", Ana), ("$t", t0), ("$src", SourceKinds.Live));
                 Attach(a2, ShaShared);
                 Attach(b3, ShaShared);
+                // The picture she posted is also the picture of her account.
+                c.Exec(tx, "INSERT INTO identity_avatars(identity_id, avatar_hash, cas_sha256, valid_from_ms) VALUES($i,'h1',$s,$t)", ("$i", Ana), ("$s", ShaOwn), ("$t", t0));
             });
             await stores.Intel.WriteAsync((c, tx) =>
             {
                 c.Exec(tx, "CREATE TABLE IF NOT EXISTS media_text(sha256 TEXT NOT NULL, task TEXT NOT NULL, text TEXT NOT NULL)");
                 c.Exec(tx, "CREATE TABLE IF NOT EXISTS media_caption(sha256 TEXT NOT NULL, caption TEXT NOT NULL)");
+                // The media module's search index follows the labels; here one word only she wrote stands in for it.
+                c.Exec(tx, "CREATE VIRTUAL TABLE media_words USING fts5(item_id UNINDEXED, body)");
+                c.Exec(tx, "INSERT INTO media_words(rowid, item_id, body) VALUES(1,'discord:m1#0','zanzibar'), (2,'discord:m4#0','kitchen')");
+                c.Exec(tx, "CREATE TRIGGER p023_words AFTER DELETE ON labels WHEN OLD.item_kind='attachment' BEGIN DELETE FROM media_words WHERE item_id = OLD.item_id; END");
                 foreach (string sha in new[] { ShaOwn, ShaShared })
                 {
                     c.Exec(tx, "INSERT INTO media_text(sha256, task, text) VALUES($s,'ocr','handwritten secret')", ("$s", sha));
@@ -86,10 +92,17 @@ namespace Omnipotent.Tests.AuditFixes.P023_OmniscienceV3
             Assert.Equal(b3 + "#0", "discord:m4#0");
             await h.Runtime.Vectors.UpsertAsync(VectorSpaces.Image, "img-test", new[] { new VectorItem(a1 + "#0", h.Encoder.Embed("x"), 1), new VectorItem(b3 + "#0", h.Encoder.Embed("y"), 1) });
 
+            const string IndexedWord = "SELECT COUNT(*) FROM media_words_data WHERE instr(block, CAST('zanzibar' AS BLOB)) > 0";
+            Assert.True(Scalar(stores.Intel, IndexedWord) > 0);
+
             var preview = h.Data!.PreviewForget("p-ana");
             await h.Data.StartForgetAsync("p-ana", preview.ConfirmToken, "tester", default);
             await h.Driver.RunUntilIdleAsync(3_000);
             h.Driver.AssertNoFailures();
+
+            // The word is out of the index's own storage too, not only out of its answers.
+            Assert.Equal(0, Scalar(stores.Intel, IndexedWord));
+            Assert.Equal(1, Scalar(stores.Intel, "SELECT COUNT(*) FROM media_words WHERE media_words MATCH 'kitchen'"));
 
             // What was read from her media is gone; Ben's copy of the shared file keeps its own.
             Assert.Equal(0, Scalar(stores.Intel, "SELECT COUNT(*) FROM labels WHERE item_kind='attachment' AND item_id IN ('discord:m1#0','discord:m-a2#0')"));
@@ -148,6 +161,84 @@ namespace Omnipotent.Tests.AuditFixes.P023_OmniscienceV3
             }
             Assert.Equal("done", h.Data.ForgetRun(run.RunId)!.State);
             Assert.Equal(1, Scalar(stores.Corpus, "SELECT COUNT(*) FROM change_log WHERE kind=$k AND entity_id='p-ben'", ("$k", ChangeKinds.EvidenceRemoved)));
+        }
+
+        /// <summary>Retries (their back-off waited out) until the run has the state.</summary>
+        private static async Task RunUntilStateAsync(SignalsHarness h, string runId, string state)
+        {
+            for (int i = 0; i < 20 && h.Data!.ForgetRun(runId)!.State != state; i++)
+            {
+                h.Clock.Advance(TimeSpan.FromHours(2));
+                await h.Driver.RunUntilIdleAsync(3_000);
+            }
+            Assert.Equal(state, h.Data!.ForgetRun(runId)!.State);
+        }
+
+        [Fact]
+        public async Task ARunThatStopsAfterTheFactsWentStillTellsThePeopleTheyNamed()
+        {
+            await using var h = await SignalsHarness.StartAsync(datacontrols: true);
+            var stores = h.Runtime.Stores;
+            await h.PostAsync(General, Ana, "hello");
+            await stores.Intel.WriteAsync((c, tx) => c.Exec(tx, """
+                INSERT INTO assertions(assertion_id, natural_key, subject_kind, subject_id, attribute, attr_class, object_kind, object_id, value_json, value_text, recorded_at_ms, status, modality, source_kind, module_id, module_version, source_seq)
+                VALUES('as1','as1','person','p-ben','sibling_of','stable','person','p-ana','"Ana"','Ana',$t,'current','stated','message','test',1,1)
+                """, ("$t", h.Clock.NowMs)));
+            // The first attempt stops where it would tell the modules: the facts naming her are already gone.
+            await stores.Corpus.WriteAsync((c, tx) => c.Exec(tx, $"CREATE TRIGGER p023_stop BEFORE INSERT ON change_log WHEN NEW.kind='{ChangeKinds.PersonErase}' BEGIN SELECT RAISE(ABORT, 'stopped for the test'); END"));
+
+            var preview = h.Data!.PreviewForget("p-ana");
+            var run = await h.Data.StartForgetAsync("p-ana", preview.ConfirmToken, "tester", default);
+            await h.Driver.RunUntilIdleAsync(3_000);
+            Assert.Contains(h.Driver.Ran, r => r.Module == DataControlsModule.ModuleId && r.State == "failed");
+            Assert.Equal(0, Scalar(stores.Intel, "SELECT COUNT(*) FROM assertions"));
+            Assert.Equal(0, Scalar(stores.Corpus, "SELECT COUNT(*) FROM change_log WHERE kind=$k", ("$k", ChangeKinds.EvidenceRemoved)));
+
+            await stores.Corpus.WriteAsync((c, tx) => c.Exec(tx, "DROP TRIGGER p023_stop"));
+            await RunUntilStateAsync(h, run.RunId, "done");
+            Assert.Equal(1, Scalar(stores.Corpus, "SELECT COUNT(*) FROM change_log WHERE kind=$k AND entity_id='p-ben'", ("$k", ChangeKinds.EvidenceRemoved)));
+        }
+
+        [Theory]
+        [InlineData(false)] // the same run is tried again
+        [InlineData(true)]  // the run failed for good and a new one is started
+        public async Task KnowledgeQuotingAMessageAnEarlierAttemptRemoved_IsStillFound(bool newRun)
+        {
+            await using var h = await SignalsHarness.StartAsync(datacontrols: true);
+            var stores = h.Runtime.Stores;
+            string a1 = await h.PostAsync(General, Ana, "ben is moving to lisbon");
+            string b1 = await h.PostAsync(General, Ben, "I am");
+            await stores.Intel.WriteAsync((c, tx) =>
+            {
+                c.Exec(tx, "CREATE TABLE IF NOT EXISTS kn_life_events(event_id TEXT PRIMARY KEY, person_id TEXT NOT NULL, evidence_json TEXT)");
+                c.Exec(tx, "CREATE TABLE IF NOT EXISTS kn_claims(claim_id TEXT PRIMARY KEY, person_id TEXT NOT NULL, text TEXT)");
+                c.Exec(tx, "CREATE TABLE IF NOT EXISTS kn_claim_messages(claim_id TEXT NOT NULL, message_id TEXT NOT NULL)");
+                c.Exec(tx, "INSERT INTO kn_claims(claim_id, person_id, text) VALUES('cl1','p-ben','moves to Lisbon')");
+                c.Exec(tx, "INSERT INTO kn_claim_messages(claim_id, message_id) VALUES('cl1',$m)", ("$m", a1));
+            });
+            await stores.Corpus.WriteAsync((c, tx) => c.Exec(tx, "CREATE TRIGGER p023_stop BEFORE DELETE ON persons BEGIN SELECT RAISE(ABORT, 'stopped for the test'); END"));
+
+            var preview = h.Data!.PreviewForget("p-ana");
+            var run = await h.Data.StartForgetAsync("p-ana", preview.ConfirmToken, "tester", default);
+            await h.Driver.RunUntilIdleAsync(3_000);
+            if (newRun) await RunUntilStateAsync(h, run.RunId, "failed");
+            Assert.Equal(0, Scalar(stores.Corpus, "SELECT COUNT(*) FROM messages WHERE message_id=$m", ("$m", a1)));
+            Assert.Equal(1, Scalar(stores.Intel, "SELECT COUNT(*) FROM dc_forget_messages WHERE message_id=$m", ("$m", a1)));
+
+            // Read from her message before it went, written after: nothing in the corpus says any more whose message it was.
+            await stores.Intel.WriteAsync((c, tx) =>
+            {
+                foreach (var (id, message) in new[] { ("hers", a1), ("his", b1) })
+                    c.Exec(tx, "INSERT INTO kn_life_events(event_id, person_id, evidence_json) VALUES($i,'p-ben',$j)", ("$i", id),
+                        ("$j", JsonSerializer.Serialize(new[] { new { messageId = message, quote = "moving to lisbon" } })));
+            });
+            await stores.Corpus.WriteAsync((c, tx) => c.Exec(tx, "DROP TRIGGER p023_stop"));
+            if (newRun) run = await h.Data.StartForgetAsync("p-ana", h.Data.PreviewForget("p-ana").ConfirmToken, "tester", default);
+            await RunUntilStateAsync(h, run.RunId, "done");
+            Assert.Equal("his", Text(stores.Intel, "SELECT group_concat(event_id) FROM kn_life_events"));
+            Assert.Equal(1, Scalar(stores.Corpus, "SELECT COUNT(*) FROM change_log WHERE kind=$k AND entity_id='p-ben'", ("$k", ChangeKinds.EvidenceRemoved)));
+            // The list of removed messages is not kept once it is no longer needed.
+            Assert.Equal(0, Scalar(stores.Intel, "SELECT COUNT(*) FROM dc_forget_messages"));
         }
 
         [Fact]

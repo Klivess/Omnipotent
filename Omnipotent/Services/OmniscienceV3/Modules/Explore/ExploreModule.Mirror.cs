@@ -86,9 +86,11 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Explore
                     // labels and zone the mirror holds for them are the ones kept now (none while it is off). A prolific
                     // person takes many chunks: the rewrite keeps its own place and stops when the budget is used, and the
                     // step is then finished by the next job, which carries on with that person where this one stopped.
+                    // Each person goes by their latest change: the step may have grown since that job, and a newer change
+                    // starts an unfinished person again and brings back one who was already finished.
                     bool rewritten = true;
                     foreach (var (seq, person) in changes.Where(c => c.Kind is ChangeKinds.PersonErase or ChangeKinds.PersonReanalyse)
-                                 .GroupBy(c => c.Entity, StringComparer.Ordinal).Select(g => (g.First().Seq, g.Key)))
+                                 .GroupBy(c => c.Entity, StringComparer.Ordinal).Select(g => (Seq: g.Max(c => c.Seq), Person: g.Key)).OrderBy(x => x.Seq))
                     {
                         var (n, finished) = await RemirrorPersonAsync(job, seq, person, sw, copyBudget, cursor, maxSeq).ConfigureAwait(false);
                         messages += n;
@@ -449,6 +451,7 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Explore
         /// written), and stopping once <paramref name="budget"/> is used after one chunk at least: someone with a hundred
         /// thousand messages took hours, said nothing, and was stopped and started again from the beginning.
         /// </summary>
+        /// <param name="seq">Their latest change in the step; the step's people are rewritten in this order.</param>
         /// <returns>The rows written, and whether the person is finished.</returns>
         private async Task<(int Done, bool Finished)> RemirrorPersonAsync(JobContext job, long seq, string person, Stopwatch sw, TimeSpan budget, long cursor, long maxSeq)
         {

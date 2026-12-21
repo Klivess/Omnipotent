@@ -43,8 +43,8 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.DataControls
 
         private sealed record ForgetToken(string Person, bool IncludeDirectChats, string Level, long ExpiresAtMs);
 
-        /// <param name="LostEvidence">People whose knowledge lost evidence it rested on, saved with the claims' removal: a
-        /// retried run finds those claims gone and could not tell who they were about.</param>
+        /// <param name="LostEvidence">People whose knowledge lost evidence it rested on or named the forgotten, saved with the
+        /// removal of those rows: a retried run finds them gone and could not tell who they were about.</param>
         private sealed record ForgetTarget(List<string> Persons, List<string> Identities, List<string> DirectChats, string Level = LevelErase, List<string>? LostEvidence = null);
 
         private readonly ConcurrentDictionary<string, ForgetToken> forgetTokens = new(StringComparer.Ordinal);
@@ -267,11 +267,11 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.DataControls
         /// them ("sibling of …"), the other side of a plan or an identity link. Their rows naming the forgotten are removed by
         /// the sweep; what is projected from those rows (profile, timeline, plans) is rebuilt without them.
         /// </summary>
-        private static HashSet<string> NamedWith(SqliteConnection c, IReadOnlyList<string> persons, Dictionary<string, List<string>> tables)
+        private static HashSet<string> NamedWith(SqliteConnection c, SqliteTransaction tx, IReadOnlyList<string> persons, Dictionary<string, List<string>> tables)
         {
             var named = new HashSet<string>(StringComparer.Ordinal);
-            if (persons.Count == 0) return named;
-            named.UnionWith(c.QueryIn(null, "SELECT DISTINCT subject_id FROM assertions WHERE subject_kind='person' AND object_kind='person' AND object_id IN ({keys})", persons, r => r.GetString(0)));
+            if (persons.Count == 0 || !TableExists(c, tx, "assertions")) return named;
+            named.UnionWith(c.QueryIn(tx, "SELECT DISTINCT subject_id FROM assertions WHERE subject_kind='person' AND object_kind='person' AND object_id IN ({keys})", persons, r => r.GetString(0)));
             var columnsOf = new Dictionary<string, List<string>>(StringComparer.Ordinal);
             foreach (string column in PersonColumns)
                 foreach (string table in tables[column].Where(t => t.StartsWith("kn_", StringComparison.Ordinal)))
@@ -279,7 +279,7 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.DataControls
             foreach (var (table, columns) in columnsOf.Where(kv => kv.Value.Count > 1))
                 foreach (string theirs in columns)
                     foreach (string other in columns.Where(o => o != theirs))
-                        named.UnionWith(c.QueryIn(null, $"SELECT DISTINCT {other} FROM {table} WHERE {other} IS NOT NULL AND {theirs} IN ({{keys}})", persons, r => r.GetString(0)));
+                        named.UnionWith(c.QueryIn(tx, $"SELECT DISTINCT {other} FROM {table} WHERE {other} IS NOT NULL AND {theirs} IN ({{keys}})", persons, r => r.GetString(0)));
             named.ExceptWith(persons);
             return named;
         }
@@ -310,6 +310,8 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.DataControls
                 if (table.StartsWith("replica_", StringComparison.Ordinal)) continue;
                 // Jobs are handled on their own (finished ones only), never swept by subject.
                 if (table == "jobs") continue;
+                // What a run has removed is this module's own list: the run it belongs to clears it.
+                if (table == "dc_forget_messages") continue;
                 foreach (string column in c.Query(null, $"SELECT name FROM pragma_table_info('{table}')", r => r.GetString(0)))
                     if (result.TryGetValue(column, out var list)) list.Add(table);
             }
@@ -334,9 +336,18 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.DataControls
                 var references = OperatorReferences();
                 bool erase = target.Level != LevelDerived;
 
-                // People whose knowledge lost evidence it rested on (a claim from these messages): consolidated again at the end.
-                // Saved with the run as claims go, so a retry (which finds those claims already gone) still knows them.
+                // People whose knowledge lost evidence it rested on (a claim from these messages) or named the forgotten:
+                // consolidated again at the end. Saved with the run in the transaction that removes those rows, so a retry
+                // (which finds them already gone) still knows them.
                 var lostEvidence = new HashSet<string>(target.LostEvidence ?? new List<string>(), StringComparer.Ordinal);
+                void AddLostEvidence(SqliteConnection c, SqliteTransaction tx, Action<HashSet<string>> find)
+                {
+                    int before = lostEvidence.Count;
+                    find(lostEvidence);
+                    if (lostEvidence.Count > before)
+                        c.Exec(tx, "UPDATE dc_forget SET target_json=$t WHERE run_id=$r",
+                            ("$t", Json(target with { LostEvidence = lostEvidence.OrderBy(p => p, StringComparer.Ordinal).ToList() })), ("$r", runId));
+                }
 
                 // Everything derived from a batch of messages: vectors, and every derived row keyed by a message; for an erase
                 // also what was read from their media (text in pictures, voice transcripts, captions, image vectors).
@@ -351,11 +362,11 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.DataControls
                     {
                         Secure(c, tx);
                         // Before the column sweep: it would remove the claim-to-message links this needs.
-                        int before = lostEvidence.Count;
-                        int n = RemoveClaimsCiting(c, tx, ids, lostEvidence);
-                        if (lostEvidence.Count > before)
-                            c.Exec(tx, "UPDATE dc_forget SET target_json=$t WHERE run_id=$r",
-                                ("$t", Json(target with { LostEvidence = lostEvidence.OrderBy(p => p, StringComparer.Ordinal).ToList() })), ("$r", runId));
+                        int n = 0;
+                        AddLostEvidence(c, tx, lost => n = RemoveClaimsCiting(c, tx, ids, lost));
+                        // An erase removes the messages next: a retry could no longer find in the corpus which ones they were.
+                        if (erase)
+                            foreach (string id in ids) c.Exec(tx, "INSERT OR IGNORE INTO dc_forget_messages(run_id, message_id) VALUES($r,$m)", ("$r", runId), ("$m", id));
                         foreach (var chunk in ids.Chunk(400))
                         {
                             var (list, args) = SqlHelpers.InList(chunk, "$m");
@@ -367,8 +378,19 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.DataControls
                     }, ct).ConfigureAwait(false));
                 }
 
-                // Knowledge that quotes any of their messages, once for the whole run and before any message goes.
+                // Knowledge that quotes any of their messages, once for the whole run and before any message goes: those still
+                // in the corpus, and those already removed by an earlier attempt or by a run that failed for good.
                 var quoted = new HashSet<string>(StringComparer.Ordinal);
+                List<string> cleared;
+                using (var intel = Context.Stores.Intel.OpenRead())
+                {
+                    var failed = intel.Query(null, "SELECT run_id, target_json FROM dc_forget WHERE state='failed'", r => (Run: r.GetString(0), Target: r.GetStringOrNull(1)));
+                    cleared = failed.Select(f => f.Run).Append(runId).ToList();
+                    // A failed run for the same person also knew who had lost evidence to it.
+                    foreach (var earlier in failed.Where(f => f.Target != null).Select(f => JsonSerializer.Deserialize<ForgetTarget>(f.Target!, KernelJson.Options)!))
+                        if (earlier.Persons.Any(target.Persons.Contains)) lostEvidence.UnionWith(earlier.LostEvidence ?? new List<string>());
+                    quoted.UnionWith(intel.QueryIn(null, "SELECT message_id FROM dc_forget_messages WHERE run_id IN ({keys})", cleared, r => r.GetString(0)));
+                }
                 using (var corpus = Context.Stores.Corpus.OpenRead())
                 {
                     if (target.Identities.Count > 0)
@@ -379,6 +401,7 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.DataControls
                 Add("derived rows", await Context.Stores.Intel.WriteAsync((c, tx) =>
                 {
                     Secure(c, tx);
+                    AddLostEvidence(c, tx, lost => lost.UnionWith(NamedWith(c, tx, target.Persons, tables)));
                     return RemoveEvidenceQuoting(c, tx, quoted);
                 }, ct).ConfigureAwait(false));
 
@@ -387,6 +410,7 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.DataControls
                     // Their accounts as the platforms name them: other people's stored payloads that mention them or quote
                     // what they wrote are rewritten without them.
                     var userIds = target.Identities.Select(CorpusIds.Native).ToHashSet(StringComparer.Ordinal);
+                    var theirs = target.Identities.ToHashSet(StringComparer.Ordinal);
 
                     // 1. Messages, a batch at a time: first everything derived from a batch, then the batch itself. A crash in
                     //    between repeats the batch; it never leaves derived rows whose source is already gone.
@@ -401,7 +425,7 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.DataControls
                             {
                                 ids = keys.Count == 0 ? new List<string>() : corpus.QueryInWith($"SELECT message_id FROM messages WHERE {where} IN ({{keys}}) LIMIT $l", keys, r => r.GetString(0), ("$l", ForgetBatch))
                                     .Take(ForgetBatch).ToList();
-                                media = MediaOf(corpus, ids);
+                                media = MediaOf(corpus, ids, theirs);
                             }
                             if (ids.Count == 0) return;
                             await RemoveDerivedOfAsync(ids, media).ConfigureAwait(false);
@@ -447,11 +471,13 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.DataControls
 
                 // 3. What is keyed by the person or their identities, in any derived table, and in the kernel's own. First, who
                 //    else those rows name: the sweep removes the rows, and those people's projections are rebuilt without them.
-                using (var intel = Context.Stores.Intel.OpenRead())
-                    lostEvidence.UnionWith(TableExists(intel, null, "assertions") ? NamedWith(intel, target.Persons, tables) : new HashSet<string>(StringComparer.Ordinal));
                 if (Context.Vectors != null) Add("vectors", await Context.Vectors.DeleteEverywhereAsync(VectorSpaces.Person, target.Persons, ct).ConfigureAwait(false));
                 // The quotes once more: knowledge worked out from their messages while this run was removing them.
-                Add("derived rows", await Context.Stores.Intel.WriteAsync((c, tx) => DeleteDerived(c, tx, target, tables) + RemoveEvidenceQuoting(c, tx, quoted), ct).ConfigureAwait(false));
+                Add("derived rows", await Context.Stores.Intel.WriteAsync((c, tx) =>
+                {
+                    AddLostEvidence(c, tx, lost => lost.UnionWith(NamedWith(c, tx, target.Persons, tables)));
+                    return DeleteDerived(c, tx, target, tables) + RemoveEvidenceQuoting(c, tx, quoted);
+                }, ct).ConfigureAwait(false));
                 foreach (string p in target.Persons) await Context.ReadModels.DeleteAsync(Projections.ProjectionModule.Dossier, p, ct).ConfigureAwait(false);
 
                 // 4. Klives's own records: everything about them for an erase; otherwise only what drives or holds analysis of them.
@@ -482,12 +508,18 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.DataControls
                     if (remaining > 0) throw new JobFailureException(ErrorClass.Transient, $"{remaining} rows of the forgotten person were still there after the removal; it will be repeated.");
                     // 7. Their words leave the search index for good (a deleted row otherwise lingers in it until the index is next merged).
                     await Context.Stores.Corpus.WriteAsync((c, tx) => c.Exec(tx, "INSERT INTO messages_fts(messages_fts) VALUES('optimize')"), ct).ConfigureAwait(false);
+                    // The words read from their media, likewise (the index exists where the media module is installed).
+                    await Context.Stores.Intel.WriteAsync((c, tx) => TableExists(c, tx, "media_words") ? c.Exec(tx, "INSERT INTO media_words(media_words) VALUES('optimize')") : 0, ct).ConfigureAwait(false);
                 }
 
                 long now = Context.Clock.NowMs;
                 // Who it was is no longer needed: the run keeps only what was removed.
-                await Context.Stores.Intel.WriteAsync((c, tx) => c.Exec(tx, "UPDATE dc_forget SET state='done', target_json=NULL, counts_json=$c, error=NULL, finished_at_ms=$n WHERE run_id=$r",
-                    ("$c", Json(counts)), ("$n", now), ("$r", runId)), ct).ConfigureAwait(false);
+                await Context.Stores.Intel.WriteAsync((c, tx) =>
+                {
+                    foreach (string run in cleared) c.Exec(tx, "DELETE FROM dc_forget_messages WHERE run_id=$r", ("$r", run));
+                    return c.Exec(tx, "UPDATE dc_forget SET state='done', target_json=NULL, counts_json=$c, error=NULL, finished_at_ms=$n WHERE run_id=$r",
+                        ("$c", Json(counts)), ("$n", now), ("$r", runId));
+                }, ct).ConfigureAwait(false);
                 await Kernel.OperatorAudit.WriteAsync(Context.Stores.Operator, Context.Clock, "datacontrols", "person.forget.done", null, new { runId, level = target.Level, counts }, ct).ConfigureAwait(false);
                 await Context.Events.PublishAsync(ForgottenTopic, new { runId, level = target.Level, counts }, ct).ConfigureAwait(false);
                 return Json(new { runId, level = target.Level, counts });
@@ -530,10 +562,11 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.DataControls
             return (messages, attachments, files, left);
         }
 
-        /// <summary>A batch's attachments, and the stored files among them that nothing outside the batch refers to.</summary>
+        /// <summary>A batch's attachments, and the stored files among them that nothing outside the batch refers to (their
+        /// own avatars, <c>theirs</c>, do not count: those go with the person).</summary>
         private sealed record BatchMedia(List<string> Attachments, List<string> LastUses);
 
-        private static BatchMedia MediaOf(SqliteConnection corpus, IReadOnlyList<string> ids)
+        private static BatchMedia MediaOf(SqliteConnection corpus, IReadOnlyList<string> ids, IReadOnlySet<string> theirs)
         {
             if (ids.Count == 0) return new BatchMedia(new List<string>(), new List<string>());
             var rows = corpus.QueryIn(null, "SELECT attachment_id, cas_sha256 FROM attachments WHERE message_id IN ({keys})", ids, r => (Id: r.GetString(0), Sha: r.GetStringOrNull(1)));
@@ -541,7 +574,7 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.DataControls
             // The same file posted by someone else keeps its text, caption and the like: those belong to that copy too.
             var lastUses = rows.Select(a => a.Sha).OfType<string>().Distinct(StringComparer.Ordinal)
                 .Where(sha => corpus.Query(null, "SELECT message_id FROM attachments WHERE cas_sha256=$s", r => r.GetString(0), ("$s", sha)).All(batch.Contains)
-                              && corpus.Scalar<long>(null, "SELECT COUNT(*) FROM identity_avatars WHERE cas_sha256=$s", ("$s", sha)) == 0)
+                              && corpus.Query(null, "SELECT identity_id FROM identity_avatars WHERE cas_sha256=$s", r => r.GetString(0), ("$s", sha)).All(theirs.Contains))
                 .ToList();
             return new BatchMedia(rows.Select(a => a.Id).ToList(), lastUses);
         }

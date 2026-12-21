@@ -160,6 +160,38 @@ namespace Omnipotent.Tests.AuditFixes.P023_OmniscienceV3
                 var lines = File.ReadAllLines(csv);
                 Assert.Equal(groups + 1, lines.Length); // one header, then every group once
                 Assert.Equal(groups, lines.Skip(1).Distinct(StringComparer.Ordinal).LongCount());
+
+                // Rows that move from one end of the result to the other while it is exported (each move one commit, as the
+                // mirror's own copy commits while it works): every export holds one state, complete, never parts of two.
+                explore.Exec("UPDATE messages SET conversation = 'aa' || message_id WHERE message_id LIKE 'bulk:1__'");
+                using var stop = new CancellationTokenSource();
+                int moves = 0;
+                var writer = Task.Run(() =>
+                {
+                    using var conn = explore.OpenReader();
+                    using var cmd = conn.CreateCommand();
+                    for (bool up = true; !stop.IsCancellationRequested; up = !up, moves++)
+                    {
+                        cmd.CommandText = $"UPDATE messages SET conversation = '{(up ? "zz" : "aa")}' || message_id WHERE message_id LIKE 'bulk:1__'";
+                        cmd.ExecuteNonQuery();
+                    }
+                });
+                try
+                {
+                    for (int i = 0; i < 5; i++)
+                    {
+                        Assert.Equal(groups, await explore.ExportAsync(new ExploreExportRequest(ExportFormat.Csv, Query: query), All, csv, CancellationToken.None));
+                        var moved = File.ReadAllLines(csv).Where(l => l.StartsWith("aabulk:", StringComparison.Ordinal) || l.StartsWith("zzbulk:", StringComparison.Ordinal)).ToList();
+                        Assert.Equal(100, moved.Distinct(StringComparer.Ordinal).Count());
+                        Assert.Single(moved.Select(l => l[..2]).Distinct(StringComparer.Ordinal));
+                    }
+                }
+                finally
+                {
+                    stop.Cancel();
+                    await writer;
+                }
+                Assert.True(moves > 0);
             }
             finally
             {
@@ -294,6 +326,47 @@ namespace Omnipotent.Tests.AuditFixes.P023_OmniscienceV3
                 Assert.Equal(seen.OrderBy(s => s, StringComparer.Ordinal), seen);
                 Assert.Null(explore.ReadState("remirror.seq"));
                 Assert.Null(explore.ReadText("remirror.after"));
+            }
+            finally
+            {
+                (ExploreModule.ChangeBatch, ExploreModule.Budget) = before;
+            }
+        }
+
+        [Fact]
+        public async Task Reanalyse_ChangedAgainWhileTheRewriteIsUnfinished_IsRewrittenWhole_ForTheUnfinishedAndTheFinishedPerson()
+        {
+            var before = (ExploreModule.ChangeBatch, ExploreModule.Budget);
+            (ExploreModule.ChangeBatch, ExploreModule.Budget) = (4, TimeSpan.Zero); // seven messages each: two jobs a person
+            try
+            {
+                await using var h = await StartWithMessagesAsync();
+                var explore = h.Explore!;
+                Task Change(string person) => h.Runtime.Stores.Corpus.WriteAsync((c, tx) => ChangeLog.Append(c, tx, h.Clock.NowMs, ChangeKinds.PersonReanalyse, person, person, null, SourceKinds.Operator));
+                long Head() => Scalar(h.Runtime.Stores.Corpus, "SELECT MAX(seq) FROM change_log");
+                long Stale()
+                {
+                    using var c = explore.OpenReader();
+                    using var cmd = c.CreateCommand();
+                    cmd.CommandText = "SELECT COUNT(*) FROM messages WHERE s_zone = 'stale'";
+                    return Convert.ToInt64(cmd.ExecuteScalar(), CultureInfo.InvariantCulture);
+                }
+                Assert.True(await RoundsUntilAsync(h, () => explore.ReadState("changes") == Head()) >= 0);
+
+                await Change("p-ben");
+                await Change("p-ana");
+                long ana = Head();
+                Assert.True(await RoundsUntilAsync(h, () => explore.ReadState("remirror.seq") == ana) >= 0, "Ana's rewrite never stopped half way");
+                Assert.NotNull(explore.ReadText("remirror.after"));
+
+                // Ben is finished and Ana half written when both change again: every row of theirs is out of date now.
+                explore.Exec("UPDATE messages SET s_zone = 'stale' WHERE author IN ('p-ana', 'p-ben')");
+                Assert.Equal(14, Stale());
+                await Change("p-ana");
+                await Change("p-ben");
+                Assert.True(await RoundsUntilAsync(h, () => explore.ReadState("changes") == Head()) >= 0, "the step was never finished");
+                Assert.Equal(0, Stale());
+                Assert.Null(explore.ReadState("remirror.seq"));
             }
             finally
             {
