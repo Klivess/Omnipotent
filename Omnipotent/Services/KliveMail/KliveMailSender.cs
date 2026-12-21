@@ -17,9 +17,9 @@ namespace Omnipotent.Services.KliveMail
     /// </summary>
     public static class KliveMailSender
     {
-        public sealed record RelaySettings(string Host, int Port, string Username, string Password, string FromAddress, string ServiceKey, string AccountID = "");
+        public sealed record RelaySettings(string Host, int Port, string Username, string Password, string FromAddress, string ServiceKey, string AccountID = "", string IgnoredHost = "");
 
-        /// <summary>Registry services checked, in order, for relay credentials.</summary>
+        /// <summary>Registry services an outbound relay may be filed under.</summary>
         public static readonly IReadOnlyList<string> RelayServiceKeys =
             new[] { "smtp", "sendgrid", "mailgun", "brevo", "sendinblue", "resend", "mailjet", "postmark", "zoho", "gmail" };
 
@@ -36,6 +36,24 @@ namespace Omnipotent.Services.KliveMail
                 "zoho" => ("smtp.zoho.com", 587, ""),
                 "gmail" => ("smtp.gmail.com", 587, ""),
                 _ => null,
+            };
+
+        /// <summary>
+        /// The domains a provider's SMTP hosts live on; any host under one of them is its own. Zoho
+        /// runs one per data centre, and an account of one cannot log in at another.
+        /// </summary>
+        private static readonly IReadOnlyDictionary<string, string[]> ProviderDomains =
+            new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["sendgrid"] = new[] { "sendgrid.net", "sendgrid.com" },
+                ["mailgun"] = new[] { "mailgun.org", "mailgun.com" },
+                ["brevo"] = new[] { "brevo.com", "sendinblue.com" },
+                ["sendinblue"] = new[] { "brevo.com", "sendinblue.com" },
+                ["resend"] = new[] { "resend.com" },
+                ["mailjet"] = new[] { "mailjet.com" },
+                ["postmark"] = new[] { "postmarkapp.com" },
+                ["zoho"] = new[] { "zoho.com", "zoho.eu", "zoho.in", "zoho.com.au", "zoho.jp", "zoho.uk", "zoho.sa", "zoho.com.cn", "zohocloud.ca" },
+                ["gmail"] = new[] { "gmail.com", "googlemail.com" },
             };
 
         private static readonly Regex AddressPattern = new(
@@ -56,7 +74,7 @@ namespace Omnipotent.Services.KliveMail
         /// The accounts to try as the relay, best first. A pinned account is the only candidate. Otherwise
         /// Active accounts only (a Banned or Dead relay must give way to its replacement), the one that
         /// last sent first (an account registered later cannot take an established relay's place), then
-        /// provider order, then registration order.
+        /// Klives's own, then the oldest. The provider key says nothing about which one is the relay.
         /// </summary>
         public static List<RegisteredAccount> OrderRelayCandidates(IEnumerable<RegisteredAccount> accounts, string? pinnedAccountID, string? lastUsedAccountID)
         {
@@ -64,20 +82,11 @@ namespace Omnipotent.Services.KliveMail
             if (!string.IsNullOrWhiteSpace(pinnedAccountID))
                 return active.Where(a => a.AccountID == pinnedAccountID.Trim()).Take(1).ToList();
             return active
-                .Select((account, index) => (account, index, key: IndexOfKey(account.ServiceKey)))
-                .Where(x => x.key >= 0)
-                .OrderBy(x => !string.IsNullOrEmpty(lastUsedAccountID) && x.account.AccountID == lastUsedAccountID ? 0 : 1)
-                .ThenBy(x => x.key)
-                .ThenBy(x => x.index)
-                .Select(x => x.account)
+                .Where(a => RelayServiceKeys.Contains(a.ServiceKey, StringComparer.OrdinalIgnoreCase))
+                .OrderBy(a => !string.IsNullOrEmpty(lastUsedAccountID) && a.AccountID == lastUsedAccountID ? 0 : 1)
+                .ThenBy(a => string.Equals(a.CreatedBy, "klives", StringComparison.OrdinalIgnoreCase) ? 0 : 1)
+                .ThenBy(a => a.CreatedAt)
                 .ToList();
-        }
-
-        private static int IndexOfKey(string? serviceKey)
-        {
-            for (int i = 0; i < RelayServiceKeys.Count; i++)
-                if (string.Equals(RelayServiceKeys[i], serviceKey, StringComparison.OrdinalIgnoreCase)) return i;
-            return -1;
         }
 
         /// <summary>
@@ -85,13 +94,12 @@ namespace Omnipotent.Services.KliveMail
         /// a host somewhere else would hand every message and the provider's key to that host.
         /// "smtp" names no provider, so its host is whatever the account says.
         /// </summary>
-        internal static bool IsProviderHost(string host, (string Host, int Port, string Username) wellKnown)
+        internal static bool IsProviderHost(string serviceKey, string host)
         {
-            string[] labels = wellKnown.Host.Split('.');
-            string domain = labels.Length >= 2 ? labels[^2] + "." + labels[^1] : wellKnown.Host;
             string h = host.Trim().TrimEnd('.');
-            return h.Equals(domain, StringComparison.OrdinalIgnoreCase)
-                || h.EndsWith("." + domain, StringComparison.OrdinalIgnoreCase);
+            return ProviderDomains.TryGetValue(serviceKey, out var domains) && domains.Any(domain =>
+                h.Equals(domain, StringComparison.OrdinalIgnoreCase)
+                || h.EndsWith("." + domain, StringComparison.OrdinalIgnoreCase));
         }
 
         /// <summary>
@@ -103,11 +111,30 @@ namespace Omnipotent.Services.KliveMail
         public sealed class OutboundBudget
         {
             private readonly object gate = new();
-            private readonly List<(DateTime At, string Owner, int Count)> sent = new();
+            private readonly List<Reservation> sent = new();
+
+            /// <summary>One send's recipients, counted from before it is sent so parallel sends cannot pass the limit together.</summary>
+            public sealed class Reservation
+            {
+                internal DateTime At;
+                internal string Owner = "";
+                internal int Count;
+            }
+
+            /// <summary>Gives back a send that certainly reached nobody.</summary>
+            public void Release(Reservation? reservation)
+            {
+                if (reservation == null) return;
+                lock (gate) sent.Remove(reservation);
+            }
 
             /// <summary>Records the send and returns null, or returns why it is refused (nothing recorded).</summary>
             public string? TryReserve(string owner, int recipients, DateTime nowUtc, int perOwnerHour, int perOwnerDay, int perDay)
+                => TryReserve(owner, recipients, nowUtc, perOwnerHour, perOwnerDay, perDay, out _);
+
+            public string? TryReserve(string owner, int recipients, DateTime nowUtc, int perOwnerHour, int perOwnerDay, int perDay, out Reservation? reservation)
             {
+                reservation = null;
                 lock (gate)
                 {
                     sent.RemoveAll(s => nowUtc - s.At >= TimeSpan.FromDays(1));
@@ -120,7 +147,8 @@ namespace Omnipotent.Services.KliveMail
                         return $"Outbound mail limit: {ownerDay} recipient(s) already mailed in the last 24 hours by this sender, and at most {perOwnerDay} are allowed per day.";
                     if (perDay > 0 && all + recipients > perDay)
                         return $"Outbound mail limit: KliveMail has mailed {all} recipient(s) in the last 24 hours, and at most {perDay} are allowed per day across everyone sharing the relay.";
-                    sent.Add((nowUtc, owner, recipients));
+                    reservation = new Reservation { At = nowUtc, Owner = owner, Count = recipients };
+                    sent.Add(reservation);
                     return null;
                 }
             }
@@ -150,7 +178,8 @@ namespace Omnipotent.Services.KliveMail
 
             string host = FirstNonEmpty(readSecret("host"), readSecret("smtpHost"), readSecret("server"),
                 ValueFromNotes(account.Notes, "host"), wellKnown?.Host);
-            if (wellKnown is { } provider && !IsProviderHost(host, provider)) host = provider.Host;
+            string ignoredHost = "";
+            if (wellKnown is { } provider && !IsProviderHost(serviceKey, host)) (ignoredHost, host) = (host, provider.Host);
             string password = FirstNonEmpty(readSecret("password"), readSecret("apiKey"), readSecret("api_key"),
                 readSecret("key"), readSecret("token"), readSecret("smtpPassword"));
             string username = FirstNonEmpty(readSecret("username"), readSecret("user"), readSecret("login"),
@@ -162,7 +191,7 @@ namespace Omnipotent.Services.KliveMail
 
             if (host.Length == 0 || password.Length == 0 || !IsValidAddress(from)) return null;
             if (!int.TryParse(portText, out int port) || port <= 0 || port > 65535) port = 587;
-            return new RelaySettings(host, port, username, password, from.Trim(), serviceKey, account.AccountID ?? "");
+            return new RelaySettings(host, port, username, password, from.Trim(), serviceKey, account.AccountID ?? "", ignoredHost);
         }
 
         /// <summary>The message an agent gets when no relay is registered. It must be enough to fix
@@ -175,25 +204,83 @@ namespace Omnipotent.Services.KliveMail
             "SMTP login, email = the verified From address, and secrets { host, port, password }. Every project " +
             "shares it from then on. Until then, do not claim any email has been sent.";
 
+        /// <summary>
+        /// A send that certainly reached nobody: no relay accepted the message. Anything less certain
+        /// (a connection lost midway, a timeout, some recipients accepted) is never reported as this,
+        /// because sending again could then mail people twice.
+        /// </summary>
+        public sealed class NothingSentException : Exception
+        {
+            /// <summary>The relay refused or could not be reached, so another may do; false when the
+            /// message itself could not be put together (an attachment that does not open).</summary>
+            public bool RelayAtFault { get; }
+            public NothingSentException(string message, Exception inner, bool relayAtFault) : base(message, inner) => RelayAtFault = relayAtFault;
+        }
+
+        /// <summary>Whether a failed send is certain to have been accepted for none of its recipients.</summary>
+        internal static bool AcceptedNothing(Exception ex, int recipients)
+        {
+            // SmtpClient refuses to go on when every recipient was refused; with some refused it still
+            // sends to the others and then throws this.
+            if (ex is SmtpFailedRecipientsException several) return several.InnerExceptions.Length >= recipients;
+            if (ex is SmtpFailedRecipientException) return recipients <= 1;
+            if (ex is SmtpException smtp)
+            {
+                // A 4xx or 5xx reply at any step, the end of DATA included, means the message was not taken.
+                if ((int)smtp.StatusCode >= 400) return true;
+                // No reply code: a relay with no STARTTLS is given up on before anything is sent.
+                if (smtp.InnerException == null) return smtp.Message.Contains("secure connection", StringComparison.OrdinalIgnoreCase);
+                ex = smtp.InnerException;
+            }
+            // Only connecting throws a bare SocketException (a connection lost later is an IOException),
+            // and only the TLS handshake throws an AuthenticationException.
+            return ex is System.Net.Sockets.SocketException or System.Security.Authentication.AuthenticationException;
+        }
+
+        /// <summary>
+        /// Sends through the first relay that takes the message, moving on only when the one before it
+        /// certainly accepted nothing. If none took it the reserved recipients are given back: a relay
+        /// that refuses logins must not use up an agent's limit while it repairs the relay.
+        /// </summary>
+        internal static async Task<(RelaySettings Relay, string Outcome)> DeliverAsync(
+            IEnumerable<RelaySettings> relays, Func<RelaySettings, Task<string>> send,
+            OutboundBudget budget, OutboundBudget.Reservation? reservation, Func<string, Task> notice)
+        {
+            NothingSentException? last = null;
+            var failures = new List<string>();
+            foreach (var relay in relays)
+            {
+                if (last != null) await notice($"KliveMail: {last.Message} Trying the next registered relay, {relay.Host}.");
+                try { return (relay, await send(relay)); }
+                catch (NothingSentException ex)
+                {
+                    last = ex;
+                    failures.Add(ex.Message);
+                    if (!ex.RelayAtFault) break;
+                }
+            }
+            budget.Release(reservation);
+            throw new NothingSentException(string.Join(" ", failures) + " Nothing was sent.", last?.InnerException ?? new InvalidOperationException("No relay to try."), last?.RelayAtFault ?? true);
+        }
+
         public static async Task<string> SendAsync(
             RelaySettings relay, string from, IReadOnlyList<string> to, IReadOnlyList<string> cc,
             string subject, string body, bool isHtml, IReadOnlyList<string> attachments,
             string? replyTo, CancellationToken ct)
         {
-            using var message = new MailMessage
-            {
-                From = new MailAddress(from),
-                Subject = subject,
-                Body = body,
-                IsBodyHtml = isHtml,
-            };
-            foreach (string address in to) message.To.Add(address);
-            foreach (string address in cc) message.CC.Add(address);
-            if (IsValidAddress(replyTo)) message.ReplyToList.Add(new MailAddress(replyTo!.Trim()));
-
+            using var message = new MailMessage();
             var opened = new List<FileStream>();
+            bool handedOver = false;
             try
             {
+                message.From = new MailAddress(from);
+                message.Subject = subject;
+                message.Body = body;
+                message.IsBodyHtml = isHtml;
+                foreach (string address in to) message.To.Add(address);
+                foreach (string address in cc) message.CC.Add(address);
+                if (IsValidAddress(replyTo)) message.ReplyToList.Add(new MailAddress(replyTo!.Trim()));
+
                 foreach (string path in attachments)
                 {
                     var stream = File.OpenRead(path);
@@ -210,8 +297,20 @@ namespace Omnipotent.Services.KliveMail
                         ? new NetworkCredential(from, relay.Password)
                         : new NetworkCredential(relay.Username, relay.Password),
                 };
+                handedOver = true;
                 using (ct.Register(() => { try { client.SendAsyncCancel(); } catch { } }))
                     await client.SendMailAsync(message, ct);
+            }
+            catch (Exception ex) when (!handedOver)
+            {
+                throw new NothingSentException($"The message could not be put together: {ex.Message}", ex, relayAtFault: false);
+            }
+            catch (Exception ex) when (AcceptedNothing(ex, to.Count + cc.Count))
+            {
+                string reason = ex.InnerException is { } inner ? $"{ex.Message} {inner.Message}" : ex.Message;
+                string ignored = relay.IgnoredHost.Length == 0 ? ""
+                    : $" (the account names the host {relay.IgnoredHost}, which is not one of {relay.ServiceKey}'s, so {relay.Host} was used)";
+                throw new NothingSentException($"The {relay.ServiceKey} relay {relay.Host} did not take the message{ignored}: {reason}", ex, relayAtFault: true);
             }
             finally
             {

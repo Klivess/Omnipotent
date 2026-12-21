@@ -20,6 +20,21 @@ namespace Omnipotent.Services.KliveMail.Smtp
 
         private readonly string? attachmentsRoot;
 
+        /// <summary>At most this many attachments are kept per message; each costs a file and one row per recipient.</summary>
+        internal const int MaxAttachments = 100;
+        // Header text is repeated in every recipient's row and in the search index, and a header may be
+        // as long as the message, so what is stored of it is bounded (real ones are far shorter).
+        private const int MaxHeaderChars = 1000;
+        private const int MaxSubjectChars = 4000;
+        private const int MaxReferencesChars = 16_000;
+
+        /// <summary>Free space on the mail volume below which nothing is stored: anyone can mail port 25,
+        /// and that volume also holds every other service's data. Mail already stored is never deleted.</summary>
+        internal Func<Task<long>> MinFreeBytes { get; init; } = () => Task.FromResult(DefaultMinFreeBytes);
+        internal const long DefaultMinFreeBytes = 2L * 1024 * 1024 * 1024;
+        /// <summary>Free bytes on the volume that holds the given folder, or null when it cannot be read.</summary>
+        internal Func<string, long?> FreeBytes { get; init; } = ReadFreeBytes;
+
         public KliveMailMessageStore(KliveMail service, KliveMailRepository repo, string? attachmentsRoot = null)
         {
             this.service = service;
@@ -34,11 +49,32 @@ namespace Omnipotent.Services.KliveMail.Smtp
         /// </summary>
         internal static readonly SmtpResponse TryAgainLater = new((SmtpReplyCode)451, "Temporary local error, please try again later");
 
+        /// <summary>452: the volume is nearly full; the sender keeps the message and retries for days.</summary>
+        internal static readonly SmtpResponse StorageLow = new((SmtpReplyCode)452, "Insufficient system storage, please try again later");
+
+        private string AttachmentsRoot => attachmentsRoot ?? OmniPaths.GetPath(OmniPaths.GlobalPaths.KliveMailAttachmentsDirectory);
+
+        private static long? ReadFreeBytes(string folder)
+        {
+            try { return new DriveInfo(Path.GetPathRoot(Path.GetFullPath(folder)) ?? folder).AvailableFreeSpace; }
+            catch { return null; }
+        }
+
+        private async Task<bool> HasRoomAsync()
+        {
+            if (FreeBytes(AttachmentsRoot) is not long free) return true;
+            long floor = await MinFreeBytes();
+            if (free >= floor) return true;
+            await service.StorageLowAsync(free, floor);
+            return false;
+        }
+
         public override async Task<SmtpResponse> SaveAsync(ISessionContext context, IMessageTransaction transaction, ReadOnlySequence<byte> buffer, CancellationToken cancellationToken)
         {
             MimeMessage message;
             try
             {
+                if (!await HasRoomAsync()) return StorageLow;
                 // Parsed straight from the received buffer: no second copy of the whole message.
                 await using var raw = new SequenceStream(buffer);
                 message = await MimeMessage.LoadAsync(raw, cancellationToken);
@@ -85,14 +121,20 @@ namespace Omnipotent.Services.KliveMail.Smtp
                 var fromMb = message.From.Mailboxes.FirstOrDefault();
                 string fromAddress = (fromMb?.Address
                     ?? (transaction.From != null ? $"{transaction.From.User}@{transaction.From.Host}" : "unknown@unknown")).ToLowerInvariant();
-                string? fromName = fromMb?.Name;
+                fromAddress = Clip(fromAddress, MaxHeaderChars)!;
+                string? fromName = Clip(fromMb?.Name, MaxHeaderChars);
 
-                string threadId = DeriveThreadId(message);
+                string threadId = Clip(DeriveThreadId(message), MaxHeaderChars)!;
+                // MimeKit decodes these again on every read; the rows share one copy, stored once.
+                string? bodyText = message.TextBody;
+                string? bodyHtml = message.HtmlBody;
+                string? subject = Clip(message.Subject, MaxSubjectChars);
+                string? references = message.References is { Count: > 0 } refs ? Clip(string.Join(' ', refs), MaxReferencesChars) : null;
 
                 // Attachments are decoded and written once per message; every recipient's row points
                 // at the same files (they used to be written again for each recipient).
                 string firstId = Guid.NewGuid().ToString("N");
-                attachmentsDir = Path.Combine(attachmentsRoot ?? OmniPaths.GetPath(OmniPaths.GlobalPaths.KliveMailAttachmentsDirectory), firstId);
+                attachmentsDir = Path.Combine(AttachmentsRoot, firstId);
                 var files = await SaveAttachmentsAsync(message, attachmentsDir, cancellationToken);
 
                 var rows = new List<StoredMessage>(recipients.Count);
@@ -104,15 +146,15 @@ namespace Omnipotent.Services.KliveMail.Smtp
                         ToAddress = rcpt,
                         FromAddress = fromAddress,
                         FromName = fromName,
-                        Subject = message.Subject,
+                        Subject = subject,
                         DateUtc = message.Date != default ? message.Date.UtcDateTime : (DateTime?)null,
                         ReceivedUtc = DateTime.UtcNow,
-                        MessageId = message.MessageId,
-                        InReplyTo = message.InReplyTo,
-                        ReferencesRaw = (message.References != null && message.References.Count > 0) ? string.Join(' ', message.References) : null,
+                        MessageId = Clip(message.MessageId, MaxHeaderChars),
+                        InReplyTo = Clip(message.InReplyTo, MaxHeaderChars),
+                        ReferencesRaw = references,
                         ThreadId = threadId,
-                        BodyText = message.TextBody,
-                        BodyHtml = message.HtmlBody,
+                        BodyText = bodyText,
+                        BodyHtml = bodyHtml,
                         RawSize = rawSize
                     };
 
@@ -141,7 +183,7 @@ namespace Omnipotent.Services.KliveMail.Smtp
                 // stored now: nothing after this may turn the reply into a retry and a duplicate.
                 foreach (var stored in rows)
                     service.RaiseMailStored(stored);
-                try { await service.NotifyMailReceived(recipients, fromAddress, message.Subject ?? "(no subject)"); }
+                try { await service.NotifyMailReceived(recipients, fromAddress, subject ?? "(no subject)"); }
                 catch { }
                 return SmtpResponse.Ok;
             }
@@ -157,6 +199,8 @@ namespace Omnipotent.Services.KliveMail.Smtp
                     try { if (Directory.Exists(attachmentsDir)) Directory.Delete(attachmentsDir, recursive: true); } catch { }
             }
         }
+
+        private static string? Clip(string? text, int max) => text != null && text.Length > max ? text[..max] : text;
 
         private static string DeriveThreadId(MimeMessage message)
         {
@@ -175,26 +219,29 @@ namespace Omnipotent.Services.KliveMail.Smtp
         /// <summary>At most this many inline images are kept per message, each at most this size.</summary>
         internal const int MaxInlineImages = 30;
         internal const long MaxInlineImageBytes = 5 * 1024 * 1024;
+        /// <summary>Each image part is searched for in the whole HTML, so only this many are looked at.</summary>
+        private const int MaxInlineCandidates = 300;
 
         /// <summary>
-        /// The parts worth keeping: every attachment, plus the images the HTML body draws by Content-ID
+        /// The parts worth keeping: the attachments (the first <see cref="MaxAttachments"/>), plus the images the HTML body draws by Content-ID
         /// ("cid:"). MimeKit's <c>Attachments</c> lists only parts marked as attachments, so inline
         /// images were dropped on arrival and those mails rendered with broken pictures (one sampled
         /// live newsletter referenced 4 of them, 139 KB, none stored).
         /// </summary>
         internal static List<(MimeEntity Entity, bool Inline)> PartsToKeep(MimeMessage message)
         {
-            var parts = message.Attachments
+            var parts = message.Attachments.Take(MaxAttachments)
                 .Select(e => (Entity: e, Inline: e.ContentDisposition?.Disposition == ContentDisposition.Inline))
                 .ToList();
             string html = message.HtmlBody ?? "";
             if (html.IndexOf("cid:", StringComparison.OrdinalIgnoreCase) < 0) return parts;
-            int inline = 0;
+            int inline = 0, looked = 0;
             foreach (var part in message.BodyParts.OfType<MimePart>())
             {
-                if (inline >= MaxInlineImages) break;
+                if (inline >= MaxInlineImages || looked >= MaxInlineCandidates) break;
                 if (part.IsAttachment || string.IsNullOrEmpty(part.ContentId)) continue;
                 if (!part.ContentType.MediaType.Equals("image", StringComparison.OrdinalIgnoreCase)) continue;
+                looked++;
                 if (parts.Any(p => ReferenceEquals(p.Entity, part))) continue;
                 if (html.IndexOf("cid:" + part.ContentId, StringComparison.OrdinalIgnoreCase) < 0) continue;
                 parts.Add((part, true));
@@ -203,12 +250,21 @@ namespace Omnipotent.Services.KliveMail.Smtp
             return parts;
         }
 
-        private async Task<List<StoredAttachment>> SaveAttachmentsAsync(MimeMessage message, string attachmentsDir, CancellationToken ct)
+        /// <summary>
+        /// Writes the parts worth keeping into the message's folder. A storage failure (disk full, I/O,
+        /// cancelled) is thrown, so the sender is told to retry: skipping the part would store the
+        /// message without a file its sender thinks arrived. Only a part whose own content cannot be
+        /// decoded is skipped.
+        /// </summary>
+        internal async Task<List<StoredAttachment>> SaveAttachmentsAsync(MimeMessage message, string attachmentsDir, CancellationToken ct)
         {
             var result = new List<StoredAttachment>();
+            int offered = message.Attachments.Count();
+            if (offered > MaxAttachments) await service.LogAttachmentsDroppedAsync(offered, MaxAttachments);
 
             foreach (var (entity, isInline) in PartsToKeep(message))
             {
+                string? storagePath = null;
                 try
                 {
                     string? contentId = (entity as MimePart)?.ContentId ?? (entity as MessagePart)?.ContentId;
@@ -232,12 +288,13 @@ namespace Omnipotent.Services.KliveMail.Smtp
 
                     Directory.CreateDirectory(attachmentsDir);
                     var attId = Guid.NewGuid().ToString("N");
-                    var storagePath = Path.Combine(attachmentsDir, attId + "_" + fileName);
+                    storagePath = Path.Combine(attachmentsDir, attId + "_" + fileName);
 
                     await using (var fs = File.Create(storagePath))
                     {
+                        // A part with no content at all is an empty file.
                         if (entity is MimePart mimePart)
-                            await mimePart.Content.DecodeToAsync(fs, ct);
+                            await (mimePart.Content?.DecodeToAsync(fs, ct) ?? Task.CompletedTask);
                         else if (entity is MessagePart msgPart)
                             await msgPart.Message.WriteToAsync(fs, ct);
                     }
@@ -251,15 +308,16 @@ namespace Omnipotent.Services.KliveMail.Smtp
                     {
                         Id = attId,
                         FileName = fileName,
-                        ContentType = contentType ?? "application/octet-stream",
+                        ContentType = Clip(contentType, MaxHeaderChars) ?? "application/octet-stream",
                         SizeBytes = new FileInfo(storagePath).Length,
                         StoragePath = storagePath,
                         IsInline = isInline,
-                        ContentId = contentId
+                        ContentId = Clip(contentId, MaxHeaderChars)
                     });
                 }
-                catch (Exception ex)
+                catch (Exception ex) when (ex is not (IOException or UnauthorizedAccessException or OperationCanceledException))
                 {
+                    if (storagePath != null) File.Delete(storagePath);
                     await service.LogStoreError(ex);
                 }
             }

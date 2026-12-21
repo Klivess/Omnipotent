@@ -56,12 +56,13 @@ namespace Omnipotent.Services.KliveMail.Persistence
         /// Stores the rows of one delivery (one per envelope recipient) in one transaction: all of
         /// them or none, so a sender told to retry does not duplicate the ones already kept. The
         /// digest and search text are worked out before the write lock (once, when the rows share
-        /// a body), so a hostile body never holds up every other write.
+        /// a body), so a hostile body never holds up every other write. Rows that share a body store
+        /// it once (body_of).
         /// </summary>
         public async Task InsertMessagesAsync(IReadOnlyList<StoredMessage> messages, CancellationToken ct = default)
         {
             if (messages.Count == 0) return;
-            var prepared = new List<(StoredMessage Message, KliveMailDigest.Digest Digest, string HtmlText, string AttachText)>(messages.Count);
+            var prepared = new List<(StoredMessage Message, KliveMailDigest.Digest Digest, string HtmlText, string AttachText, string? BodyOf)>(messages.Count);
             var attachText = new Dictionary<string, string>(StringComparer.Ordinal);
             StoredMessage? previous = null;
             foreach (var m in messages)
@@ -69,10 +70,12 @@ namespace Omnipotent.Services.KliveMail.Persistence
                 ct.ThrowIfCancellationRequested();
                 KliveMailDigest.Digest digest;
                 string htmlText;
+                string? bodyOf = null;
                 if (previous != null && SameContent(previous, m))
                 {
                     digest = prepared[^1].Digest;
                     htmlText = prepared[^1].HtmlText;
+                    if (m.BodyText != null || m.BodyHtml != null) bodyOf = prepared[^1].BodyOf ?? previous.Id;
                 }
                 else
                 {
@@ -85,15 +88,15 @@ namespace Omnipotent.Services.KliveMail.Persistence
                     if (!attachText.TryGetValue(key, out var text)) attachText[key] = text = AttachmentSearchText(a);
                     return text;
                 }));
-                prepared.Add((m, digest, htmlText, attach));
+                prepared.Add((m, digest, htmlText, attach, bodyOf));
                 previous = m;
             }
 
             await db.WithWriteLockAsync(async conn =>
             {
                 await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct);
-                foreach (var (m, digest, htmlText, attach) in prepared)
-                    await InsertRowsAsync(conn, tx, m, digest, htmlText, attach, ct);
+                foreach (var (m, digest, htmlText, attach, bodyOf) in prepared)
+                    await InsertRowsAsync(conn, tx, m, digest, htmlText, attach, bodyOf, ct);
                 await tx.CommitAsync(ct);
                 return true;
             }, ct);
@@ -105,14 +108,14 @@ namespace Omnipotent.Services.KliveMail.Persistence
                && string.Equals(a.Subject, b.Subject, StringComparison.Ordinal);
 
         private static async Task InsertRowsAsync(SqliteConnection conn, SqliteTransaction tx, StoredMessage m,
-            KliveMailDigest.Digest digest, string htmlText, string attachText, CancellationToken ct)
+            KliveMailDigest.Digest digest, string htmlText, string attachText, string? bodyOf, CancellationToken ct)
         {
             await using (var cmd = conn.CreateCommand())
             {
                 cmd.Transaction = tx;
                 cmd.CommandText = @"INSERT INTO messages
-                    (id,to_address,from_address,from_name,subject,date_utc,received_utc,message_id,in_reply_to,references_raw,thread_id,body_text,body_html,has_attachments,raw_size,is_read,is_deleted)
-                    VALUES ($id,$to,$from,$fromName,$subject,$date,$received,$messageId,$inReplyTo,$references,$thread,$bodyText,$bodyHtml,$hasAtt,$rawSize,$read,0)";
+                    (id,to_address,from_address,from_name,subject,date_utc,received_utc,message_id,in_reply_to,references_raw,thread_id,body_text,body_html,has_attachments,raw_size,is_read,is_deleted,body_of)
+                    VALUES ($id,$to,$from,$fromName,$subject,$date,$received,$messageId,$inReplyTo,$references,$thread,$bodyText,$bodyHtml,$hasAtt,$rawSize,$read,0,$bodyOf)";
                 cmd.Parameters.AddWithValue("$id", m.Id);
                 cmd.Parameters.AddWithValue("$to", m.ToAddress ?? "");
                 cmd.Parameters.AddWithValue("$from", m.FromAddress ?? "");
@@ -124,8 +127,9 @@ namespace Omnipotent.Services.KliveMail.Persistence
                 cmd.Parameters.AddWithValue("$inReplyTo", (object?)m.InReplyTo ?? DBNull.Value);
                 cmd.Parameters.AddWithValue("$references", (object?)m.ReferencesRaw ?? DBNull.Value);
                 cmd.Parameters.AddWithValue("$thread", string.IsNullOrEmpty(m.ThreadId) ? m.Id : m.ThreadId);
-                cmd.Parameters.AddWithValue("$bodyText", (object?)m.BodyText ?? DBNull.Value);
-                cmd.Parameters.AddWithValue("$bodyHtml", (object?)m.BodyHtml ?? DBNull.Value);
+                cmd.Parameters.AddWithValue("$bodyText", bodyOf == null && m.BodyText != null ? m.BodyText : DBNull.Value);
+                cmd.Parameters.AddWithValue("$bodyHtml", bodyOf == null && m.BodyHtml != null ? m.BodyHtml : DBNull.Value);
+                cmd.Parameters.AddWithValue("$bodyOf", (object?)bodyOf ?? DBNull.Value);
                 cmd.Parameters.AddWithValue("$hasAtt", m.HasAttachments ? 1 : 0);
                 cmd.Parameters.AddWithValue("$rawSize", m.RawSize);
                 // A sent copy is filed read; inbound mail always arrives unread.
@@ -160,7 +164,7 @@ namespace Omnipotent.Services.KliveMail.Persistence
                 fcmd.Parameters.AddWithValue("$from", m.FromAddress ?? "");
                 fcmd.Parameters.AddWithValue("$fromName", (object?)m.FromName ?? DBNull.Value);
                 fcmd.Parameters.AddWithValue("$subject", (object?)m.Subject ?? DBNull.Value);
-                fcmd.Parameters.AddWithValue("$bodyText", (object?)m.BodyText ?? DBNull.Value);
+                fcmd.Parameters.AddWithValue("$bodyText", (object?)SearchableText(m.BodyText) ?? DBNull.Value);
                 fcmd.Parameters.AddWithValue("$bodyHtml", htmlText);
                 fcmd.Parameters.AddWithValue("$attach", attachText);
                 await fcmd.ExecuteNonQueryAsync(ct);
@@ -285,8 +289,9 @@ namespace Omnipotent.Services.KliveMail.Persistence
             StoredMessage? msg = null;
             await using (var cmd = conn.CreateCommand())
             {
-                cmd.CommandText = @"SELECT id,to_address,from_address,from_name,subject,date_utc,received_utc,message_id,in_reply_to,references_raw,thread_id,body_text,body_html,has_attachments,raw_size,is_read,is_deleted
-                    FROM messages WHERE id = $id";
+                cmd.CommandText = @"SELECT m.id,m.to_address,m.from_address,m.from_name,m.subject,m.date_utc,m.received_utc,m.message_id,m.in_reply_to,m.references_raw,m.thread_id,
+                        coalesce(m.body_text,b.body_text),coalesce(m.body_html,b.body_html),m.has_attachments,m.raw_size,m.is_read,m.is_deleted
+                    FROM messages m LEFT JOIN messages b ON b.id = m.body_of WHERE m.id = $id";
                 cmd.Parameters.AddWithValue("$id", id);
                 await using var reader = await cmd.ExecuteReaderAsync(ct);
                 if (await reader.ReadAsync(ct)) msg = MapMessage(reader);
@@ -603,7 +608,8 @@ namespace Omnipotent.Services.KliveMail.Persistence
                 await using (var conn = await db.OpenAsync(ct))
                 await using (var cmd = conn.CreateCommand())
                 {
-                    cmd.CommandText = @"SELECT m.id, m.subject, m.body_text, m.body_html FROM messages m
+                    cmd.CommandText = @"SELECT m.id, m.subject, coalesce(m.body_text,b.body_text), coalesce(m.body_html,b.body_html) FROM messages m
+                        LEFT JOIN messages b ON b.id = m.body_of
                         LEFT JOIN message_digest d ON d.message_id = m.id
                         WHERE d.message_id IS NULL OR d.version < $v LIMIT $n";
                     cmd.Parameters.AddWithValue("$v", KliveMailDigest.Version);
@@ -645,8 +651,11 @@ namespace Omnipotent.Services.KliveMail.Persistence
             return address;
         }
 
-        /// <summary>Only this much of an HTML body is turned into search text (and previews).</summary>
+        /// <summary>Only this much of an HTML body is turned into search text (and previews), and only
+        /// this much of a text body is indexed for search. The stored body itself is never cut.</summary>
         internal const int MaxHtmlTextInput = 1024 * 1024;
+        private static string? SearchableText(string? text)
+            => text != null && text.Length > MaxHtmlTextInput ? text[..MaxHtmlTextInput] : text;
         /// <summary>How much of a text-like attachment is read for search; 4,000 chars of it are kept.</summary>
         private const int AttachmentReadChars = 16 * 1024;
 
@@ -798,7 +807,7 @@ namespace Omnipotent.Services.KliveMail.Persistence
                             ins.Parameters.AddWithValue("$from", r.GetString(1));
                             ins.Parameters.AddWithValue("$fromName", r.GetString(2));
                             ins.Parameters.AddWithValue("$subject", r.GetString(3));
-                            ins.Parameters.AddWithValue("$bodyText", r.GetString(4));
+                            ins.Parameters.AddWithValue("$bodyText", SearchableText(r.GetString(4)));
                             ins.Parameters.AddWithValue("$bodyHtml", HtmlToText(r.GetString(5)));
                             ins.Parameters.AddWithValue("$attach", AttachmentSearchTextForMessage(conn, r.GetString(0)));
                             await ins.ExecuteNonQueryAsync(ct);

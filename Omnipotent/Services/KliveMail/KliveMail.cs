@@ -19,6 +19,10 @@ namespace Omnipotent.Services.KliveMail
         /// <summary>The largest message port 25 takes (the SIZE it advertises; DATA past it ends the
         /// session). Without it anyone could stream gigabytes into this process's memory.</summary>
         public const int MaxMessageBytes = 25 * 1024 * 1024;
+        /// <summary>Refused commands in a row before the session is closed (the library's default is 5).
+        /// Every recipient past the per-message cap is a refused command, and a session closed there
+        /// delivers to nobody, so this is above any recipient count a real sender uses.</summary>
+        internal const int MaxRefusedCommands = 1000;
         /// <summary>A listener that ran this long before failing was healthy: the restart wait starts again at 15 s.</summary>
         private static readonly TimeSpan HealthyRun = TimeSpan.FromMinutes(10);
 
@@ -132,7 +136,7 @@ namespace Omnipotent.Services.KliveMail
                 var startedUtc = DateTime.UtcNow;
                 try
                 {
-                    var server = CreateSmtpServer(SmtpPort, cert, new KliveMailMessageStore(this, Repo));
+                    var server = CreateSmtpServer(SmtpPort, cert, new KliveMailMessageStore(this, Repo) { MinFreeBytes = MinFreeDiskBytesAsync });
                     server.SessionCreated += (_, _) => Health.SessionStarted();
                     server.SessionFaulted += (_, _) => Health.SessionFaulted();
                     smtpServer = server;
@@ -150,7 +154,7 @@ namespace Omnipotent.Services.KliveMail
                     if (DateTime.UtcNow - startedUtc >= HealthyRun) delay = firstDelay;
                     Health.SmtpFailed(ex.GetType().Name + ": " + ex.Message);
                     await ServiceLogError(ex, $"KliveMail SMTP listener failed; restarting in {delay.TotalSeconds:0} s.");
-                    await AlertSmtpDownAsync(ex.Message);
+                    await AlertNotReceivingAsync($"the SMTP listener on port {SmtpPort} failed ({ex.Message}). It retries on its own, up to every 10 minutes; /klivemail shows its state.");
                 }
 
                 try { await Task.Delay(delay, ct); } catch (OperationCanceledException) { break; }
@@ -171,6 +175,7 @@ namespace Omnipotent.Services.KliveMail
                 .ServerName(KliveMailRepository.MailDomain)
                 // Strict: past the limit the session is closed, not just the SIZE advertised.
                 .MaxMessageSize(MaxMessageBytes, MaxMessageSizeHandling.Strict)
+                .MaxRetryCount(MaxRefusedCommands)
                 .Endpoint(builder =>
                 {
                     // Every interface in production; tests bind loopback only.
@@ -190,19 +195,39 @@ namespace Omnipotent.Services.KliveMail
             return new SmtpServer.SmtpServer(options, serviceProvider);
         }
 
-        private async Task AlertSmtpDownAsync(string reason)
+        private async Task<long> MinFreeDiskBytesAsync()
+            => Math.Max(0, await GetIntOmniSetting("KliveMailMinFreeDiskGB", (int)(KliveMailMessageStore.DefaultMinFreeBytes >> 30))) * (1L << 30);
+
+        /// <summary>Called by the message store when it refuses mail because the volume is nearly full.</summary>
+        internal async Task StorageLowAsync(long freeBytes, long minFreeBytes)
         {
-            if (DateTime.UtcNow - lastSmtpAlertUtc < TimeSpan.FromHours(6)) return;
+            string reason = $"its disk has {freeBytes / (double)(1L << 30):0.#} GB free, under the {minFreeBytes / (double)(1L << 30):0.#} GB it keeps clear (KliveMailMinFreeDiskGB in OmniSettings).";
+            Health.StoreFailed("Mail refused: " + reason);
+            QueueStatsRefresh();
+            // Logging must not change what the sender is told.
+            try
+            {
+                if (await AlertNotReceivingAsync(reason + " Senders are told to retry, which most do for a few days."))
+                    await ServiceLogError("KliveMail is not receiving mail: " + reason, false);
+            }
+            catch { }
+        }
+
+        /// <summary>Tells Klives that mail is not arriving, at most every 6 hours; false when it was too soon to say it again.</summary>
+        private async Task<bool> AlertNotReceivingAsync(string reason)
+        {
+            if (DateTime.UtcNow - lastSmtpAlertUtc < TimeSpan.FromHours(6)) return false;
             lastSmtpAlertUtc = DateTime.UtcNow;
             try
             {
                 await ExecuteServiceMethod<KliveBot_Discord.KliveBotDiscord>("SendMessageToKlives",
-                    $"KliveMail is not receiving mail: the SMTP listener on port {SmtpPort} failed ({reason}). It retries on its own, up to every 10 minutes; /klivemail shows its state.");
+                    "KliveMail is not receiving mail: " + reason);
             }
             catch (Exception ex)
             {
-                await ServiceLogError(ex, "KliveMail couldn't send the SMTP-down alert.", false);
+                await ServiceLogError(ex, "KliveMail couldn't send the not-receiving alert.", false);
             }
+            return true;
         }
 
         private async Task BackfillDigestsAsync(CancellationToken ct)
@@ -291,10 +316,11 @@ namespace Omnipotent.Services.KliveMail
             if (string.IsNullOrWhiteSpace(body))
                 throw new ArgumentException("Provide a 'body'.");
 
-            var relay = await ResolveRelayAsync(from, owner)
-                ?? throw new InvalidOperationException(KliveMailSender.NoRelayConfiguredMessage);
+            var (first, others) = await ResolveRelaysAsync(from, owner);
+            var relay = first ?? throw new InvalidOperationException(KliveMailSender.NoRelayConfiguredMessage);
 
-            string sender = KliveMailSender.IsValidAddress(from) ? from!.Trim() : relay.FromAddress;
+            string SenderFor(KliveMailSender.RelaySettings r) => KliveMailSender.IsValidAddress(from) ? from!.Trim() : r.FromAddress;
+            string sender = SenderFor(relay);
             // The relay sends as whatever From it is handed: only our own domain or the relay's
             // verified sender may be claimed, and the sent copy is filed under that address.
             if (!KliveMailSender.IsAllowedSender(sender, relay))
@@ -310,12 +336,22 @@ namespace Omnipotent.Services.KliveMail
             string? refused = outbound.TryReserve(owner ?? "host", to.Count + cc.Count, DateTime.UtcNow,
                 await GetIntOmniSetting("KliveMailMaxRecipientsPerOwnerPerHour", 30),
                 await GetIntOmniSetting("KliveMailMaxRecipientsPerOwnerPerDay", 100),
-                await GetIntOmniSetting("KliveMailMaxRecipientsPerDay", 300));
+                await GetIntOmniSetting("KliveMailMaxRecipientsPerDay", 300), out var reservation);
             if (refused != null) throw new InvalidOperationException(refused);
 
-            string outcome = await KliveMailSender.SendAsync(
-                relay, sender, to, cc, subject, body, isHtml, files, replyTo, ct);
-            RememberRelay(relay.AccountID);
+            // A later relay is used only if it may claim the same addresses.
+            var relays = others
+                .Where(r => KliveMailSender.IsAllowedSender(SenderFor(r), r)
+                    && (!KliveMailSender.IsValidAddress(replyTo) || KliveMailSender.IsAllowedSender(replyTo!.Trim(), r)))
+                .Prepend(relay);
+            (relay, string outcome) = await KliveMailSender.DeliverAsync(relays, async r =>
+            {
+                if (r.IgnoredHost.Length > 0)
+                    await ServiceLog($"KliveMail: the {r.ServiceKey} relay account ({r.FromAddress}) names the host {r.IgnoredHost}, which is not one of {r.ServiceKey}'s; {r.Host} is used instead.");
+                return await KliveMailSender.SendAsync(r, SenderFor(r), to, cc, subject, body, isHtml, files, replyTo, ct);
+            }, outbound, reservation, message => ServiceLog(message));
+            sender = SenderFor(relay);
+            await RememberRelayAsync(relay);
             await ServiceLog($"KliveMail sent mail from {sender} to [{string.Join(", ", to)}] via {relay.Host}: {subject}");
             await FileSentCopyAsync(sender, to, cc, subject, body, isHtml, files.Count > 0, ct);
             return outcome;
@@ -330,15 +366,17 @@ namespace Omnipotent.Services.KliveMail
 
         /// <summary>
         /// The relay is the account Klives pinned in OmniSettings (KliveMailRelayAccountID), else the
-        /// one that last sent successfully while it stays Active, else the first usable Active account
-        /// in provider order. It used to be the first account under any provider key, so an account
-        /// registered later under an earlier key took over every Steward's mail, and a Banned relay
-        /// kept being used ahead of its replacement.
+        /// one that last sent successfully while it stays Active, else the oldest usable Active account.
+        /// It used to be the first account under any provider key, so an account registered later under
+        /// an earlier key took over every Steward's mail, and a Banned relay kept being used ahead of
+        /// its replacement. Others are the relays to fall back to, read from the registry only when one
+        /// is needed (reading an account's secrets marks it as used).
         /// </summary>
-        private async Task<KliveMailSender.RelaySettings?> ResolveRelayAsync(string? preferredFrom, string? owner)
+        private async Task<(KliveMailSender.RelaySettings? First, IEnumerable<KliveMailSender.RelaySettings> Others)> ResolveRelaysAsync(string? preferredFrom, string? owner)
         {
+            var none = Enumerable.Empty<KliveMailSender.RelaySettings>();
             var registry = GetAccountRegistry();
-            if (registry == null) return null;
+            if (registry == null) return (null, none);
             string pinned = (await GetStringOmniSetting("KliveMailRelayAccountID", "") ?? "").Trim();
             var accounts = KliveMailSender.RelayServiceKeys.SelectMany(key => registry.List(key)).ToList();
             if (pinned.Length > 0 && registry.Get(pinned) is { } pinnedAccount && !accounts.Any(a => a.AccountID == pinned))
@@ -349,7 +387,7 @@ namespace Omnipotent.Services.KliveMail
 
             // Only our own address may stand in for a relay account that names no sender.
             string? fallbackFrom = KliveMailSender.IsOwnDomain(preferredFrom) ? preferredFrom!.Trim() : null;
-            foreach (var account in candidates)
+            KliveMailSender.RelaySettings? Settings(Omnipotent.Services.AccountRegistry.RegisteredAccount account)
             {
                 string? ReadSecret(string field)
                 {
@@ -361,10 +399,12 @@ namespace Omnipotent.Services.KliveMail
                     return result.Text.Contains("{account:", StringComparison.OrdinalIgnoreCase)
                         ? null : result.Text;
                 }
-                var settings = KliveMailSender.FromAccount(account, ReadSecret, fallbackFrom);
-                if (settings != null) return settings;
+                return KliveMailSender.FromAccount(account, ReadSecret, fallbackFrom);
             }
-            return null;
+            for (int i = 0; i < candidates.Count; i++)
+                if (Settings(candidates[i]) is { } first)
+                    return (first, candidates.Skip(i + 1).Select(Settings).OfType<KliveMailSender.RelaySettings>());
+            return (null, none);
         }
 
         private string? LastRelayAccountID()
@@ -372,23 +412,29 @@ namespace Omnipotent.Services.KliveMail
             if (!lastRelayLoaded)
             {
                 try { if (File.Exists(LastRelayPath)) lastRelayAccountID = File.ReadAllText(LastRelayPath).Trim(); }
-                catch { /* only a preference: without it the order falls back to provider order */ }
+                catch { /* only a preference: without it the order falls back to the oldest account */ }
                 lastRelayLoaded = true;
             }
             return string.IsNullOrEmpty(lastRelayAccountID) ? null : lastRelayAccountID;
         }
 
-        private void RememberRelay(string accountID)
+        private async Task RememberRelayAsync(KliveMailSender.RelaySettings relay)
         {
-            if (string.IsNullOrEmpty(accountID) || accountID == LastRelayAccountID()) return;
+            string accountID = relay.AccountID;
+            string? previousID = LastRelayAccountID();
+            if (string.IsNullOrEmpty(accountID) || accountID == previousID) return;
             lastRelayAccountID = accountID;
+            var previous = previousID == null ? null : GetAccountRegistry()?.Get(previousID);
+            await ServiceLog($"KliveMail: outbound mail now goes through the {relay.ServiceKey} account sending as {relay.FromAddress} ({relay.Host})"
+                + (previous != null ? $"; before, it went through the {previous.ServiceKey} account {previous.Username}" : "")
+                + ". Pin another in OmniSettings (KliveMailRelayAccountID) if that is not the one you want.");
             string temporary = LastRelayPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
             try
             {
                 File.WriteAllText(temporary, accountID);
                 File.Move(temporary, LastRelayPath, overwrite: true);
             }
-            catch (Exception ex) { _ = ServiceLogError(ex, "KliveMail: could not save which relay sent last.", false); }
+            catch (Exception ex) { await ServiceLogError(ex, "KliveMail: could not save which relay sent last.", false); }
             finally { try { if (File.Exists(temporary)) File.Delete(temporary); } catch { } }
         }
 
@@ -429,6 +475,12 @@ namespace Omnipotent.Services.KliveMail
             }
         }
 
+        internal async Task LogAttachmentsDroppedAsync(int offered, int kept)
+        {
+            try { await ServiceLog($"KliveMail: a message came with {offered} attachments; the first {kept} were kept."); }
+            catch { }
+        }
+
         // Called by the message store once a message is persisted.
         public async Task NotifyMailReceived(IEnumerable<string> recipients, string from, string subject)
             => await ServiceLog($"KliveMail received mail for [{string.Join(", ", recipients)}] from {from}: {subject}");
@@ -437,7 +489,9 @@ namespace Omnipotent.Services.KliveMail
         {
             Health.StoreFailed(ex.GetType().Name + ": " + ex.Message);
             QueueStatsRefresh();
-            await ServiceLogError(ex, "KliveMail: error storing inbound message.");
+            // Called on the way to an SMTP reply: a logging failure must not replace that reply.
+            try { await ServiceLogError(ex, "KliveMail: error storing inbound message."); }
+            catch { }
         }
 
         internal void QueueStatsRefresh()

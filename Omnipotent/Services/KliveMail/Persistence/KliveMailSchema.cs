@@ -109,6 +109,12 @@ namespace Omnipotent.Services.KliveMail.Persistence
                     code TEXT,
                     version INTEGER NOT NULL
                 );
+            "),
+            (4, @"
+                -- A message to several of our addresses stores its body once: the first recipient's row
+                -- holds it, the others name that row here and leave body_text/body_html NULL. Anything
+                -- that ever hard-deletes a message must move its body to a row that names it first.
+                ALTER TABLE messages ADD COLUMN body_of TEXT;
             ")
         };
     }
