@@ -56,8 +56,9 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Entities
             // survivor's now.
             var merged = ids.ToHashSet(StringComparer.Ordinal);
             string Current(string person) => merged.Contains(person) ? canonical : person;
-            var gold = kit.Gold.Active(GoldKinds.Alias).Values.GroupBy(g => GoldLabelStore.Recanonicalize(g.NaturalKey, Current), StringComparer.Ordinal)
+            Dictionary<string, GoldLabel> Decisions() => kit.Gold.Active(GoldKinds.Alias).Values.GroupBy(g => GoldLabelStore.Recanonicalize(g.NaturalKey, Current), StringComparer.Ordinal)
                 .ToDictionary(g => g.Key, g => g.OrderBy(x => x.DecidedAtMs).ThenBy(x => x.LabelId).Last(), StringComparer.Ordinal);
+            var gold = Decisions();
             var rows = new List<(AliasRow Row, IReadOnlyList<object> Evidence)>();
             foreach (var claim in claims.Where(c => NameAttributes.Contains(c.Attribute) && c.Polarity == Polarity.Affirmed && merged.Contains(c.SubjectPersonId)))
             {
@@ -131,11 +132,22 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Entities
             }
             // Aliases no live claim supports any more are retracted and closed, or they routed messages and inquiries to the
             // person for good; so are the rows of ids merged into this person, whose names were written again under it above.
-            // Klives's own confirmations and rejections stand.
+            // Klives's own confirmations and rejections stand. A confirmed row with no decision of his behind it was only
+            // confirmed through a merge that has since been undone, and goes too.
             await kit.Context.Stores.Intel.WriteAsync((c, tx) =>
             {
-                var existing = ids.SelectMany(p => c.Query(tx, "SELECT alias_id FROM kn_aliases WHERE person_id=$p AND status IN ('accepted','candidate')", r => r.GetString(0), ("$p", p))).ToList();
-                foreach (var stale in existing.Where(id => !liveIds.Contains(id)))
+                var existing = ids.SelectMany(p => c.Query(tx, "SELECT alias_id FROM kn_aliases WHERE person_id=$p AND status IN ('accepted','candidate')", r => r.GetString(0), ("$p", p)))
+                    .Where(id => !liveIds.Contains(id)).ToList();
+                var confirmed = ids.SelectMany(p => c.Query(tx, "SELECT alias_id, alias_norm, person_id, scope_kind, scope_id FROM kn_aliases WHERE person_id=$p AND status='confirmed'",
+                        r => (Id: r.GetString(0), Key: NaturalKeys.Canonical(("a", r.GetString(1)), ("s", "person:" + Current(r.GetString(2))), ("scope", r.GetString(3) + ":" + r.GetStringOrNull(4)))), ("$p", p)))
+                    .Where(row => !liveIds.Contains(row.Id)).ToList();
+                if (confirmed.Count > 0)
+                {
+                    // Read again here: he may have confirmed one since the rebuild began (the label is recorded before the status).
+                    var decided = Decisions();
+                    existing.AddRange(confirmed.Where(row => !decided.TryGetValue(row.Key, out var label) || label.Verdict == GoldVerdicts.Reject).Select(row => row.Id));
+                }
+                foreach (var stale in existing)
                     c.Exec(tx, "UPDATE kn_aliases SET status='retracted', valid_to_ms=COALESCE(valid_to_ms, last_seen_ms), updated_at_ms=$n, source_seq=$seq WHERE alias_id=$i",
                         ("$n", now), ("$seq", sourceSeq), ("$i", stale));
             }, ct).ConfigureAwait(false);

@@ -310,6 +310,12 @@ namespace Omnipotent.Tests.AuditFixes.P021_OmniscienceV3
             await engine.RebuildAsync("p-old", claims, 4, CancellationToken.None);
             Assert.Equal("accepted", Status("p-old", "Ace"));
             Assert.Equal(ReviewStates.Open, review.Get(AliasReviewItem("p-old", "Ace"))!.State);
+            // The survivor does not keep a name it was only confirmed under through the merge; the one he confirmed stays.
+            await engine.RebuildAsync("p-new", Array.Empty<VerifiedClaim>(), 5, CancellationToken.None);
+            Assert.Equal(("retracted", "confirmed"), (Status("p-new", "Kit"), Status("p-old", "Kit")));
+            // His own confirmation also stands when no claim supports it any more.
+            await engine.RebuildAsync("p-old", Array.Empty<VerifiedClaim>(), 6, CancellationToken.None);
+            Assert.Equal(("retracted", "confirmed"), (Status("p-old", "Ace"), Status("p-old", "Kit")));
         }
 
         [Fact]
