@@ -70,6 +70,7 @@ namespace Omnipotent.Services.KliveRAG.Connectors
             {
                 subscribedLog = demiurge.EventLog;
                 demiurge.EventLog.EventAppended += OnEventAppended;
+                if (detached) Detach(); // stopped just now
             }
 
             foreach (var pid in demiurge.EventLog.AllStewardIDsWithLogs())

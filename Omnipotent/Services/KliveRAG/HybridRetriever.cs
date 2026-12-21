@@ -38,11 +38,14 @@ namespace Omnipotent.Services.KliveRAG
 
         private readonly KliveRAGDb db;
         private readonly RagEmbedQueue embed;
+        private readonly RagEmbedGate gate;
 
-        public HybridRetriever(KliveRAGDb db, RagEmbedQueue embed)
+        /// <param name="gate">Holds the embedder open while a query is being embedded (the service closes it on a stop).</param>
+        public HybridRetriever(KliveRAGDb db, RagEmbedQueue embed, RagEmbedGate? gate = null)
         {
             this.db = db;
             this.embed = embed;
+            this.gate = gate ?? new RagEmbedGate();
         }
 
         public async Task<List<RagHit>> SearchAsync(string query, RagSearchOptions opts, CancellationToken ct = default)
@@ -156,7 +159,7 @@ namespace Omnipotent.Services.KliveRAG
         private async Task<List<Candidate>> VectorLegAsync(string query, int window, HashSet<string>? sourceFilter, HashSet<string>? excludeSources, CancellationToken ct)
         {
             float[] qv;
-            try { qv = await embed.EmbedQueryAsync(query, ct).ConfigureAwait(false); }
+            try { qv = await gate.RunAsync(() => embed.EmbedQueryAsync(query, ct)).ConfigureAwait(false); }
             catch { return new List<Candidate>(); }
 
             int poolLimit = sourceFilter == null ? VectorPoolLimit : LegLimit;
@@ -465,7 +468,7 @@ JOIN rag_documents d ON d.doc_id = c.doc_id WHERE c.chunk_id=$c";
             Tokenize(query).Where(t => !StopWords.Contains(t)).Distinct(StringComparer.Ordinal)
                 .OrderByDescending(t => t.Length).Take(MaxQueryTerms).ToList();
 
-        private static readonly HashSet<string> StopWords = new(StringComparer.Ordinal)
+        internal static readonly HashSet<string> StopWords = new(StringComparer.Ordinal)
         {
             "about", "above", "after", "again", "against", "all", "also", "and", "any", "are", "because", "been",
             "before", "being", "below", "between", "both", "but", "can", "cannot", "could", "did", "does", "doing",

@@ -42,30 +42,11 @@ namespace Omnipotent.Services.KliveRAG
         /// <summary>Whether Omniscience v3 feeds the "omniscience" source (its switch; v2 is then not read).</summary>
         private Func<Task<bool>> v3Feeds = () => Task.FromResult(false);
 
-        /// <summary>Sources kept OUT of the auto-injected prompt block (too noisy to inject), but still
-        /// reachable via the explicit search_knowledge tool.</summary>
-        private static readonly string[] InjectionExcludedSources = { RagSource.OmniLogs };
-        /// <summary>The same, with fetched web pages left out too (the default: see <see cref="AutoInjectWebSetting"/>).</summary>
-        private static readonly string[] InjectionExcludedSourcesAndWeb = { RagSource.OmniLogs, RagSource.Web };
-
-        /// <summary>
-        /// OmniSetting: whether cached web pages may be put into prompts automatically (KliveAgent's system prompt,
-        /// Steward wake seeds). Off by default: any page an agent fetched once would otherwise reach a model that can run
-        /// host commands for a week, whenever a later message touched its topic. search_knowledge still finds them.
-        /// </summary>
-        public const string AutoInjectWebSetting = "KliveRAG_AutoInjectWebPages";
-
-        /// <summary>
-        /// OmniSetting: whether a Steward's search_knowledge also searches Omniscience's raw messages (other people's
-        /// private chats, with their names). Off by default: Stewards read untrusted web content, so a page could steer
-        /// one into searching for a person. KliveAgent's own search, which Klives drives, is not affected.
-        /// </summary>
-        public const string StewardSearchMessagesSetting = "KliveRAG_StewardSearchIncludesRawMessages";
-
-        /// <summary>How long a switch read for the injection path is trusted before it is read again.</summary>
-        private const long SettingRefreshMs = 30_000;
-        private long injectWebReadTick = long.MinValue / 2;
-        private volatile bool injectWebLast;
+        /// <summary>Sources kept OUT of the auto-injected prompt block (KliveAgent's system prompt, Steward wake
+        /// seeds), but still reachable via the explicit search_knowledge tool. Logs are too noisy. A web page any agent
+        /// fetched once would otherwise reach models that can run host commands, for a week, whenever a later message
+        /// touched its topic.</summary>
+        private static readonly string[] InjectionExcludedSources = { RagSource.OmniLogs, RagSource.Web };
 
         // Web stack (SearXNG container + fetch/extract/cache pipeline).
         public SearxngContainerManager Searxng { get; private set; } = null!;
@@ -77,6 +58,9 @@ namespace Omnipotent.Services.KliveRAG
         private KliveRAGScheduler? scheduler;
         private Omnipotent.Services.KliveAgent.KliveAgentSecretGuard? secretGuard;
         private volatile bool ready;
+        /// <summary>A stop, and the steps of a start that a stop must undo, happen one at a time.</summary>
+        private readonly object runLock = new();
+        private RagEmbedGate? embedGate;
 
         /// <summary>True once the store is migrated and queryable (embeddings may still be warming).</summary>
         public bool IsReady => ready;
@@ -97,15 +81,22 @@ namespace Omnipotent.Services.KliveRAG
 
             await ServiceLog("[KliveRAG] Bringing up knowledge index...");
 
-            Http = new HttpClient { Timeout = TimeSpan.FromMinutes(2) };
-            Db = new KliveRAGDb();
-            Db.Migrate();
-            Counters = new RagCounters(Db);
+            var db = new KliveRAGDb();
+            if (run.IsCancellationRequested) return;
+            db.Migrate();
             // Secrets (sensitive OmniSettings, registry logins, anything shaped like a key) never enter the index.
-            secretGuard = Omnipotent.Services.KliveAgent.KliveAgentSecretGuard.ForService(this);
+            var guard = Omnipotent.Services.KliveAgent.KliveAgentSecretGuard.ForService(this);
+            // Stopped meanwhile: the fields below may already belong to the run that followed.
+            if (run.IsCancellationRequested) return;
+
+            Http = new HttpClient { Timeout = TimeSpan.FromMinutes(2) };
+            Db = db;
+            Counters = new RagCounters(Db);
+            secretGuard = guard;
             Writer = new RagIndexWriter(Db, MaskSecrets);
             Embed = new RagEmbedQueue(Db, Http, msg => _ = ServiceLog(msg));
-            Retriever = new HybridRetriever(Db, Embed);
+            var embedding = embedGate = new RagEmbedGate();
+            Retriever = new HybridRetriever(Db, Embed, embedding);
 
             // Connectors. Demiurge/Omniscience are resolved lazily (they may start after us).
             Func<Task<Demiurge.Demiurge?>> resolveDemiurge = async () =>
@@ -115,7 +106,11 @@ namespace Omnipotent.Services.KliveRAG
             Func<Task<Omniscience.Omniscience?>> resolveOmni = async () => await v3Feeds() ? null :
                 (await GetServicesByType<Omniscience.Omniscience>()).FirstOrDefault() as Omniscience.Omniscience;
             Func<Task<Omnipotent.Services.OmniscienceV3.V3Runtime?>> resolveV3 = async () =>
-                (await GetServicesByType<Omnipotent.Services.OmniscienceV3.OmniscienceV3>()).FirstOrDefault() is Omnipotent.Services.OmniscienceV3.OmniscienceV3 v3 ? v3.Host.Runtime : null;
+            {
+                var runtime = (await GetServicesByType<Omnipotent.Services.OmniscienceV3.OmniscienceV3>()).FirstOrDefault() is Omnipotent.Services.OmniscienceV3.OmniscienceV3 v3 ? v3.Host.Runtime : null;
+                if (runtime != null) WatchForgetting(runtime); // only asked for while v3 feeds the index
+                return runtime;
+            };
             Func<Task<Omnipotent.Logging.OmniLogging?>> resolveLogs = async () =>
                 (await GetServicesByType<Omnipotent.Logging.OmniLogging>()).FirstOrDefault() as Omnipotent.Logging.OmniLogging;
 
@@ -123,7 +118,7 @@ namespace Omnipotent.Services.KliveRAG
             demiurgeEvents = new DemiurgeEventConnector(Writer, msg => _ = ServiceLog(msg), resolveDemiurge);
             agentFiles = new KliveAgentConnector(Writer, msg => _ = ServiceLog(msg));
             omniscience = new OmniscienceConnector(Writer, msg => _ = ServiceLog(msg), resolveOmni);
-            omniscienceV3 = new OmniscienceV3Connector(Writer, msg => _ = ServiceLog(msg), resolveV3, v3Feeds);
+            omniscienceV3 = new OmniscienceV3Connector(Writer, msg => _ = ServiceLog(msg), resolveV3, v3Feeds, CatchUpOwnRecordsAsync);
             omniLogs = new OmniLogConnector(Writer, msg => _ = ServiceLog(msg), resolveLogs);
             federation = new OmniscienceFederation(resolveOmni, msg => _ = ServiceLog(msg));
             federationV3 = new OmniscienceV3Federation(resolveV3, msg => _ = ServiceLog(msg));
@@ -133,20 +128,32 @@ namespace Omnipotent.Services.KliveRAG
             searxngClient = new SearxngClient(Searxng, Http, msg => _ = ServiceLog(msg));
             webIngest = new WebIngestPipeline(Db, Writer, new WebFetcher(Http), msg => _ = ServiceLog(msg));
 
-            ready = true;
-            await ServiceLog($"[KliveRAG] Store ready (FTS5={(Db.FtsAvailable ? "on" : "off, BM25 fallback")}).");
+            lock (runLock)
+            {
+                if (run.IsCancellationRequested) return;
+                ready = true;
+            }
+            await ServiceLog($"[KliveRAG] Store ready (FTS5={(db.FtsAvailable ? "on" : "off, BM25 fallback")}).");
+            if (run.IsCancellationRequested) return;
 
             // Warm the embedder off the critical path (first ever call downloads ~25 MB), then start
             // the background embed loop so pending chunks get vectors.
+            var embed = Embed;
             _ = Task.Run(async () =>
             {
-                try { await Embed.EnsureReadyAsync(run); await ServiceLog("[KliveRAG] Embedder warm."); }
+                try
+                {
+                    await embedding.RunAsync(async () => { await embed.EnsureReadyAsync(run); return true; });
+                    await ServiceLog("[KliveRAG] Embedder warm.");
+                }
+                catch (OperationCanceledException) when (run.IsCancellationRequested) { }
                 catch (Exception ex) { _ = ServiceLogError(ex, "[KliveRAG] Embedder warm-up failed"); }
             });
-            Embed.StartBackgroundEmbedding();
+            _ = Task.Run(() => EmbedLoopAsync(embed, embedding, run));
 
             // Routes up early so the UI/tools can query as soon as the store exists.
             await new KliveRAGRoutes(this).RegisterRoutes();
+            if (run.IsCancellationRequested) return;
 
             // Once per store, after the upgrade that added the counters: count what was already indexed.
             // Never on the start path, and the stats route does not wait for it.
@@ -175,17 +182,24 @@ namespace Omnipotent.Services.KliveRAG
             _ = Task.Run(() => Searxng.ReconcileAsync(run));
 
             // Nightly maintenance (connector reconcile + web TTL eviction) at 04:15.
-            scheduler = new KliveRAGScheduler(this);
-            scheduler.HookSchedule();
+            lock (runLock)
+            {
+                if (run.IsCancellationRequested) return; // a stop has already been: nobody would unhook it
+                scheduler = new KliveRAGScheduler(this);
+                scheduler.HookSchedule();
+            }
         }
 
         /// <summary>Stops this run's loops, live subscriptions, embedder and HTTP client (service stop or restart).</summary>
         private void StopEverything()
         {
-            ready = false;
-            try { cts.Cancel(); } catch { }
-            try { scheduler?.Unhook(); } catch { }
-            scheduler = null;
+            lock (runLock)
+            {
+                ready = false;
+                try { cts.Cancel(); } catch { }
+                try { scheduler?.Unhook(); } catch { }
+                scheduler = null;
+            }
             try { demiurgeEvents?.Detach(); } catch { }
             lock (v3WatchGate)
             {
@@ -193,8 +207,31 @@ namespace Omnipotent.Services.KliveRAG
                 v3Watch = null;
                 v3Watched = null;
             }
-            try { Embed?.Dispose(); } catch { }
+            // The model session goes when the last embedding using it has returned, not under it.
+            var embed = Embed;
+            embedGate?.Close(() => { try { embed?.Dispose(); } catch { } });
             try { Http?.Dispose(); } catch { }
+        }
+
+        /// <summary>How many chunks <see cref="RagEmbedQueue.EmbedNextBatchAsync"/> embeds when more are waiting.</summary>
+        private const int FullEmbedBatch = 128;
+
+        /// <summary>Embeds pending chunks until this run ends: fast while catching up, slow while idle. The queue's own
+        /// loop ends only when the queue is disposed, which would release the model under a batch in progress.</summary>
+        private async Task EmbedLoopAsync(RagEmbedQueue queue, RagEmbedGate gate, CancellationToken run)
+        {
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(30), run);
+                while (!run.IsCancellationRequested)
+                {
+                    int embedded = 0;
+                    try { embedded = await gate.RunAsync(() => queue.EmbedNextBatchAsync(run)); }
+                    catch (Exception ex) when (!run.IsCancellationRequested) { _ = ServiceLog($"[KliveRAG] embed batch failed: {ex.Message}"); }
+                    await Task.Delay(embedded >= FullEmbedBatch ? TimeSpan.FromSeconds(2) : TimeSpan.FromMinutes(5), run);
+                }
+            }
+            catch (OperationCanceledException) { /* the service stopped */ }
         }
 
         /// <summary>Text with its secrets replaced (the same text when it held none).</summary>
@@ -241,6 +278,26 @@ namespace Omnipotent.Services.KliveRAG
                     }
                 }
                 finally { connector.RunGate.Release(); }
+            }
+        }
+
+        /// <summary>
+        /// Indexes what KliveAgent has written up to now, waiting for a pass already running rather than leaving it to
+        /// that one (which may have gone past the newest file). False when a file could not be read yet.
+        /// </summary>
+        private async Task<bool> CatchUpOwnRecordsAsync(CancellationToken ct)
+        {
+            await agentFiles.RunGate.WaitAsync(ct);
+            try
+            {
+                Interlocked.Exchange(ref agentFiles.RunPending, 0); // this pass is the one that was asked for
+                await agentFiles.RunIncrementalAsync(ct);
+                return !agentFiles.LeftUnread;
+            }
+            finally
+            {
+                agentFiles.RunGate.Release();
+                if (Volatile.Read(ref agentFiles.RunPending) == 1) _ = RunConnectorSafe(agentFiles, ct);
             }
         }
 
@@ -306,7 +363,7 @@ namespace Omnipotent.Services.KliveRAG
         private async Task<List<RagHit>> SearchForInjectionAsync(string query, int maxResults, TimeSpan timeout, string? excludeStewardId)
         {
             var token = cts.Token;
-            // The whole of it inside the deadline, the withholding checks and the switch read included: a busy
+            // The whole of it inside the deadline, the withholding checks included: a busy
             // Omniscience store must not hold a prompt build up either.
             var search = Task.Run(async () =>
             {
@@ -314,7 +371,7 @@ namespace Omnipotent.Services.KliveRAG
                 {
                     MaxResults = maxResults,
                     ExcludeStewardId = excludeStewardId,
-                    ExcludeSources = await InjectionExclusionsAsync().ConfigureAwait(false),
+                    ExcludeSources = InjectionExcludedSources,
                     Deadline = timeout,
                     RecentWindow = InjectionRecentWindow,
                 };
@@ -328,19 +385,6 @@ namespace Omnipotent.Services.KliveRAG
             }
         }
 
-        /// <summary>The sources auto-injection leaves out: logs always, web pages unless <see cref="AutoInjectWebSetting"/> is on.</summary>
-        private async Task<string[]> InjectionExclusionsAsync()
-        {
-            long tick = Environment.TickCount64;
-            if (tick - Interlocked.Read(ref injectWebReadTick) >= SettingRefreshMs)
-            {
-                try { injectWebLast = await GetBoolOmniSetting(AutoInjectWebSetting, false).ConfigureAwait(false); }
-                catch { injectWebLast = false; }
-                Interlocked.Exchange(ref injectWebReadTick, tick);
-            }
-            return injectWebLast ? InjectionExcludedSources : InjectionExcludedSourcesAndWeb;
-        }
-
         /// <summary>search_knowledge tool: formatted, citation-tagged result list.</summary>
         public async Task<string> FormatSearchForToolAsync(string query, int maxResults, IReadOnlyCollection<string>? sources, bool includeMessages, int maxTokens)
         {
@@ -350,15 +394,11 @@ namespace Omnipotent.Services.KliveRAG
             return HybridRetriever.FormatForTool(hits, maxTokens);
         }
 
-        /// <summary>search_knowledge for a Demiurge Steward: Omniscience's raw messages are searched only when
-        /// <see cref="StewardSearchMessagesSetting"/> is on (see there).</summary>
-        public async Task<string> FormatSearchForStewardToolAsync(string query, int maxResults, int maxTokens)
-        {
-            bool includeMessages;
-            try { includeMessages = await GetBoolOmniSetting(StewardSearchMessagesSetting, false); }
-            catch { includeMessages = false; }
-            return await FormatSearchForToolAsync(query, maxResults, null, includeMessages, maxTokens);
-        }
+        /// <summary>search_knowledge for a Demiurge Steward: everything in the index, but not Omniscience's raw messages
+        /// (other people's private chats, with their names). Stewards read untrusted pages, and one could steer a Steward
+        /// into searching for a person. KliveAgent's own search, which Klives drives, still covers them.</summary>
+        public Task<string> FormatSearchForStewardToolAsync(string query, int maxResults, int maxTokens) =>
+            FormatSearchForToolAsync(query, maxResults, null, includeMessages: false, maxTokens);
 
         /// <summary>read_knowledge_doc tool: full document text (token-capped).</summary>
         public string? GetDoc(string docId, int maxTokens)

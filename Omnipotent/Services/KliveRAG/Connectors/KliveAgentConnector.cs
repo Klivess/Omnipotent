@@ -27,8 +27,12 @@ namespace Omnipotent.Services.KliveRAG.Connectors
 
         public KliveAgentConnector(RagIndexWriter writer, Action<string> log) : base(writer, log) { }
 
+        /// <summary>Whether the last pass left a file for the next one because it was locked.</summary>
+        internal bool LeftUnread { get; private set; }
+
         public override async Task RunIncrementalAsync(CancellationToken ct)
         {
+            LeftUnread = false;
             await ScanConversationsAsync(ct);
             await ScanMemoriesAsync(ct);
         }
@@ -49,7 +53,11 @@ namespace Omnipotent.Services.KliveRAG.Connectors
                 if (mtime <= watermark) continue;
 
                 var read = TryRead<AgentConversation>(file, out var conv);
-                if (read == ReadResult.Locked) failedBelow = Math.Min(failedBelow, mtime);
+                if (read == ReadResult.Locked)
+                {
+                    failedBelow = Math.Min(failedBelow, mtime);
+                    LeftUnread = true;
+                }
                 if (read != ReadResult.Ok) continue; // gone, or unparsable until it is written again
 
                 newWatermark = Math.Max(newWatermark, mtime);
@@ -94,7 +102,11 @@ namespace Omnipotent.Services.KliveRAG.Connectors
                 {
                     // Not read is not deleted: its document (memories are saved as <id>.json) stays.
                     presentDocIds.Add($"agentmem:{Path.GetFileNameWithoutExtension(file)}");
-                    if (read == ReadResult.Locked) failedBelow = Math.Min(failedBelow, mtime);
+                    if (read == ReadResult.Locked)
+                    {
+                        failedBelow = Math.Min(failedBelow, mtime);
+                        LeftUnread = true;
+                    }
                     continue;
                 }
                 if (read == ReadResult.Missing) continue;

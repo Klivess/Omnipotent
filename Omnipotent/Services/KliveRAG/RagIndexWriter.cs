@@ -250,68 +250,140 @@ VALUES($cid,$did,$seq,$src,$created,$text,$hash,$tok,NULL)";
         //
         // A chunk of Klives' own records (a KliveAgent conversation turn, a memory) that names someone he has since
         // had Omniscience forget. The chunk stays in the index (its file is KliveAgent's, and is re-read whenever it
-        // changes) but is never served again. Only chunk ids are kept, never whom they named.
+        // changes) but is not served. For someone erased only chunk ids are kept, never whom they named. Someone whose
+        // analysis is switched off can be switched back on, so their id is kept with the chunks to release them then.
 
-        /// <summary>Marks every chunk of <paramref name="sources"/> whose text names one of <paramref name="names"/> as
-        /// withheld. Returns how many were newly marked.</summary>
-        public async Task<int> WithholdChunksNamingAsync(IEnumerable<string> names, IReadOnlyCollection<string> sources, CancellationToken ct = default)
+        /// <summary>Marks every chunk of <paramref name="sources"/> that names one of <paramref name="people"/>
+        /// (<see cref="PersonNames"/>) as withheld. With <paramref name="settled"/>, those who can be switched back on are
+        /// noted as dealt with (<see cref="WithheldPeople"/>). Returns how many marks are new.</summary>
+        public async Task<int> WithholdChunksNamingAsync(IReadOnlyCollection<NamedPerson> people, IReadOnlyCollection<string> sources, bool settled = true, CancellationToken ct = default)
         {
-            var found = new Dictionary<string, string>(StringComparer.Ordinal);
+            var found = new HashSet<(string ChunkId, string PersonId, string DocId)>();
             using (var conn = db.Open())
             {
-                foreach (var name in names.Select(n => (n ?? "").Trim()).Where(n => n.Length >= 3).Distinct(StringComparer.OrdinalIgnoreCase))
-                {
-                    ct.ThrowIfCancellationRequested();
-                    using var cmd = conn.CreateCommand();
-                    var srcNames = new List<string>();
-                    foreach (var s in sources)
-                    {
-                        srcNames.Add("$s" + srcNames.Count);
-                        cmd.Parameters.AddWithValue(srcNames[^1], s);
-                    }
-                    if (db.FtsAvailable)
-                    {
-                        // A phrase: the name's words in order, as whole words ("Sam" is not "Samuel").
-                        cmd.CommandText = $@"SELECT c.chunk_id, c.doc_id FROM rag_chunks_fts f JOIN rag_chunks c ON c.rowid = f.rowid
-WHERE rag_chunks_fts MATCH $q AND c.source IN ({string.Join(",", srcNames)})";
-                        cmd.Parameters.AddWithValue("$q", "\"" + name.Replace("\"", "\"\"") + "\"");
-                    }
-                    else
-                    {
-                        cmd.CommandText = $"SELECT chunk_id, doc_id FROM rag_chunks WHERE source IN ({string.Join(",", srcNames)}) AND text LIKE $q ESCAPE '\\'";
-                        cmd.Parameters.AddWithValue("$q", "%" + name.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_") + "%");
-                    }
-                    try
-                    {
-                        using var r = cmd.ExecuteReader();
-                        while (r.Read()) found[r.GetString(0)] = r.GetString(1);
-                    }
-                    catch (SqliteException) { /* a name FTS cannot parse as a phrase: nothing to match on */ }
-                }
+                foreach (var person in people)
+                    foreach (var clue in PersonNames.CluesFor(person, word => ReadTexts(conn, word, null, new[] { RagSource.RepoDocs }, 500, ct).Any(t => PersonNames.UsesAsWord(t.Text, word))))
+                        foreach (var (chunkId, docId, text) in ReadTexts(conn, clue.Name, clue.NeedsBeside ? clue.Beside.Select(x => x.Name).ToList() : null, sources, 0, ct))
+                            if (PersonNames.Names(clue, text)) found.Add((chunkId, person.PersonId ?? "", docId));
             }
-            if (found.Count == 0) return 0;
+            var handled = settled ? people.Select(p => p.PersonId).OfType<string>().ToList() : new List<string>();
+            if (found.Count == 0 && handled.Count == 0) return 0;
 
+            return await WriteAsync((conn, tx) =>
+            {
+                long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                int added = 0;
+                foreach (var (chunkId, personId, docId) in found)
+                    added += Exec(conn, tx, "INSERT OR IGNORE INTO rag_withheld_chunks(chunk_id, person_id, doc_id, withheld_at) VALUES($c,$p,$d,$t)",
+                        ("$c", chunkId), ("$p", personId), ("$d", docId), ("$t", now));
+                foreach (var personId in handled)
+                    Exec(conn, tx, "INSERT OR IGNORE INTO rag_withheld_people(person_id, withheld_at) VALUES($p,$t)", ("$p", personId), ("$t", now));
+                return added;
+            }, ct);
+        }
+
+        /// <summary>The chunks of <paramref name="sources"/> that hold these words (and one of <paramref name="beside"/>), in
+        /// any casing: candidates, for the caller to check. <paramref name="limit"/> 0 reads them all.</summary>
+        private IEnumerable<(string ChunkId, string DocId, string Text)> ReadTexts(SqliteConnection conn, string words, IReadOnlyCollection<string>? beside,
+            IReadOnlyCollection<string> sources, int limit, CancellationToken ct)
+        {
+            using var cmd = conn.CreateCommand();
+            var srcNames = new List<string>();
+            foreach (var s in sources)
+            {
+                srcNames.Add("$s" + srcNames.Count);
+                cmd.Parameters.AddWithValue(srcNames[^1], s);
+            }
+            string from;
+            if (db.FtsAvailable)
+            {
+                static string Phrase(string text) => "\"" + text.Replace("\"", "\"\"") + "\"";
+                from = "rag_chunks_fts f JOIN rag_chunks c ON c.rowid = f.rowid WHERE rag_chunks_fts MATCH $q";
+                cmd.Parameters.AddWithValue("$q", Phrase(words) + (beside is { Count: > 0 } ? " AND (" + string.Join(" OR ", beside.Select(Phrase)) + ")" : ""));
+            }
+            else
+            {
+                // The longest word: the spacing between a name's words may differ in the text.
+                string word = words.Split(' ').OrderByDescending(w => w.Length).First();
+                from = "rag_chunks c WHERE c.text LIKE $q ESCAPE '\\'";
+                cmd.Parameters.AddWithValue("$q", "%" + word.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_") + "%");
+            }
+            cmd.CommandText = $"SELECT c.chunk_id, c.doc_id, c.text FROM {from} AND c.source IN ({string.Join(",", srcNames)})" + (limit > 0 ? $" LIMIT {limit}" : "");
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                ct.ThrowIfCancellationRequested();
+                yield return (r.GetString(0), r.GetString(1), r.GetString(2));
+            }
+        }
+
+        /// <summary>The people chunks are withheld for who can be switched back on.</summary>
+        public HashSet<string> WithheldPeople()
+        {
+            var people = new HashSet<string>(StringComparer.Ordinal);
+            using var conn = db.Open();
+            using var cmd = conn.CreateCommand();
+            // The chunks too: someone whose withholding was cut short is not in the list of people yet.
+            cmd.CommandText = "SELECT person_id FROM rag_withheld_people UNION SELECT DISTINCT person_id FROM rag_withheld_chunks WHERE person_id <> ''";
+            using var r = cmd.ExecuteReader();
+            while (r.Read()) people.Add(r.GetString(0));
+            return people;
+        }
+
+        /// <summary>Whether everything that named this person has been withheld already.</summary>
+        public bool WithheldFor(string personId)
+        {
+            using var conn = db.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT 1 FROM rag_withheld_people WHERE person_id=$p";
+            cmd.Parameters.AddWithValue("$p", personId);
+            return cmd.ExecuteScalar() != null;
+        }
+
+        /// <summary>Serves again what was withheld for these people alone (their analysis is back on).</summary>
+        public Task ReleaseWithheldAsync(IReadOnlyCollection<string> personIds, CancellationToken ct = default) => WriteAsync((conn, tx) =>
+        {
+            foreach (var p in personIds)
+            {
+                Exec(conn, tx, "DELETE FROM rag_withheld_chunks WHERE person_id=$p", ("$p", p));
+                Exec(conn, tx, "DELETE FROM rag_withheld_people WHERE person_id=$p", ("$p", p));
+            }
+            return 0;
+        }, ct);
+
+        /// <summary>Keeps what is withheld for these people for good, without saying for whom (they have been erased).</summary>
+        public Task WithholdForGoodAsync(IReadOnlyCollection<string> personIds, CancellationToken ct = default) => WriteAsync((conn, tx) =>
+        {
+            foreach (var p in personIds)
+            {
+                Exec(conn, tx, "INSERT OR IGNORE INTO rag_withheld_chunks(chunk_id, person_id, doc_id, withheld_at) SELECT chunk_id, '', doc_id, withheld_at FROM rag_withheld_chunks WHERE person_id=$p", ("$p", p));
+                Exec(conn, tx, "DELETE FROM rag_withheld_chunks WHERE person_id=$p", ("$p", p));
+                Exec(conn, tx, "DELETE FROM rag_withheld_people WHERE person_id=$p", ("$p", p));
+            }
+            return 0;
+        }, ct);
+
+        private async Task<int> WriteAsync(Func<SqliteConnection, SqliteTransaction, int> write, CancellationToken ct)
+        {
             await db.WriteLock.WaitAsync(ct);
             try
             {
                 using var conn = db.Open();
                 using var tx = conn.BeginTransaction();
-                int added = 0;
-                long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-                foreach (var (chunkId, docId) in found)
-                {
-                    using var ins = conn.CreateCommand();
-                    ins.Transaction = tx;
-                    ins.CommandText = "INSERT OR IGNORE INTO rag_withheld_chunks(chunk_id, doc_id, withheld_at) VALUES($c,$d,$t)";
-                    ins.Parameters.AddWithValue("$c", chunkId);
-                    ins.Parameters.AddWithValue("$d", docId);
-                    ins.Parameters.AddWithValue("$t", now);
-                    added += ins.ExecuteNonQuery();
-                }
+                int result = write(conn, tx);
                 tx.Commit();
-                return added;
+                return result;
             }
             finally { db.WriteLock.Release(); }
+        }
+
+        private static int Exec(SqliteConnection conn, SqliteTransaction tx, string sql, params (string Name, object Value)[] args)
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = sql;
+            foreach (var (name, value) in args) cmd.Parameters.AddWithValue(name, value);
+            return cmd.ExecuteNonQuery();
         }
 
         /// <summary>The withheld chunks among <paramref name="chunkIds"/>.</summary>

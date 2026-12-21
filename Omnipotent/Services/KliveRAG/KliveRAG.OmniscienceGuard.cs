@@ -52,13 +52,18 @@ namespace Omnipotent.Services.KliveRAG
             if (ReferenceEquals(Volatile.Read(ref v3Watched), runtime)) return;
             lock (v3WatchGate)
             {
-                if (ReferenceEquals(v3Watched, runtime)) return;
+                if (ReferenceEquals(v3Watched, runtime) || !ready) return; // not ready: a stop has let go of the last one
                 v3Watch?.Dispose(); // the engine was restarted: the old hub is gone
                 v3Watch = runtime.Host.Events.Subscribe(e =>
                 {
                     // Quick, and nothing is published from here: the pass runs on its own.
                     if (e.Topic is DataControlsModule.ForgettingTopic or DataControlsModule.ForgottenTopic)
+                    {
+                        // The removal starts only once this returns, so what they were called can still be read.
+                        try { omniscienceV3.NoteForgotten(runtime); }
+                        catch (Exception ex) { _ = ServiceLogError(ex, "[KliveRAG] could not read what someone being forgotten was called"); }
                         _ = RunConnectorSafe(omniscienceV3, cts.Token);
+                    }
                     return ValueTask.CompletedTask;
                 });
                 Volatile.Write(ref v3Watched, runtime);

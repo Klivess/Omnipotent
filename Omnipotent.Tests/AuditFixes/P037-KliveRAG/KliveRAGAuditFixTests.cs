@@ -140,8 +140,7 @@ namespace Omnipotent.Tests.AuditFixes.P037KliveRAG
             });
             await writer.UpsertAsync(Doc("repodoc:jane", "Jane Doe appears in a repo doc too.", RagSource.RepoDocs));
 
-            int withheld = await writer.WithholdChunksNamingAsync(new[] { "Jane Doe" },
-                new[] { RagSource.AgentConversations, RagSource.AgentMemories });
+            int withheld = await writer.WithholdChunksNamingAsync(new[] { Erased("Jane Doe") }, OwnRecords);
             Assert.Equal(1, withheld);
 
             var marked = writer.WithheldChunks(new[] { "agentconv:c1#0", "agentconv:c1#1", "agentconv:c1#2", "repodoc:jane#0" });
@@ -152,6 +151,84 @@ namespace Omnipotent.Tests.AuditFixes.P037KliveRAG
             Assert.DoesNotContain("Jane", kept);
             Assert.Contains("Any time.", kept);
             Assert.Null(writer.TextWithoutWithheld("repodoc:jane"));
+        }
+
+        private static readonly string[] OwnRecords = { RagSource.AgentConversations, RagSource.AgentMemories };
+
+        private static NamedPerson Erased(string name, params string[] others) => new(null, new[] { name }, others);
+
+        [Fact]
+        public async Task ANameThatIsAlsoAWord_WithholdsOnlyBesideAnotherOfTheirNames()
+        {
+            var writer = new RagIndexWriter(db);
+            await writer.UpsertAsync(Doc("agentmem:deploy", "I will deploy it tonight.", RagSource.AgentMemories));
+            await writer.UpsertAsync(Doc("agentmem:do", "Will do. Will that be all?", RagSource.AgentMemories));
+            await writer.UpsertAsync(Doc("agentmem:him", "Will (will_h92 on Discord) moved to Leeds.", RagSource.AgentMemories));
+
+            // Nothing tells Will from the word: nothing is withheld.
+            Assert.Equal(0, await writer.WithholdChunksNamingAsync(new[] { Erased("Will") }, OwnRecords));
+            Assert.Equal(1, await writer.WithholdChunksNamingAsync(new[] { Erased("Will", "will_h92") }, OwnRecords));
+            Assert.Equal(new[] { "agentmem:him#0" }, writer.WithheldChunks(new[] { "agentmem:deploy#0", "agentmem:do#0", "agentmem:him#0" }).ToArray());
+        }
+
+        [Fact]
+        public async Task ASingleWordName_MatchesWholeWordsInItsOwnCasing_UnlessTheDocsUseItAsAWord()
+        {
+            var writer = new RagIndexWriter(db);
+            await writer.UpsertAsync(Doc("agentmem:1", "Priya's trip is off.", RagSource.AgentMemories));
+            await writer.UpsertAsync(Doc("agentmem:2", "Priyanka is someone else; so is priya.example.", RagSource.AgentMemories));
+            await writer.UpsertAsync(Doc("agentmem:3", "Quartz is the scheduler here.", RagSource.AgentMemories));
+            await writer.UpsertAsync(Doc("repodoc:1", "Jobs run on the quartz scheduler.", RagSource.RepoDocs));
+
+            Assert.Equal(1, await writer.WithholdChunksNamingAsync(new[] { Erased("Priya \U0001F338"), Erased("Quartz") }, OwnRecords));
+            Assert.Equal(new[] { "agentmem:1#0" }, writer.WithheldChunks(new[] { "agentmem:1#0", "agentmem:2#0", "agentmem:3#0" }).ToArray());
+        }
+
+        [Fact]
+        public async Task WhatIsWithheldForSomeone_IsReleasedForThemAlone_OrKeptForGoodWithoutTheirId()
+        {
+            var writer = new RagIndexWriter(db);
+            await writer.UpsertAsync(Doc("agentmem:1", "Jane Doe is away.", RagSource.AgentMemories));
+            await writer.UpsertAsync(Doc("agentmem:2", "Jane Doe met Sam Poe.", RagSource.AgentMemories));
+            var chunks = new[] { "agentmem:1#0", "agentmem:2#0" };
+            await writer.WithholdChunksNamingAsync(new[]
+            {
+                new NamedPerson("p-jane", new[] { "Jane Doe" }, Array.Empty<string>()), new NamedPerson("p-sam", new[] { "Sam Poe" }, Array.Empty<string>()),
+            }, OwnRecords);
+            Assert.Equal(new[] { "p-jane", "p-sam" }, writer.WithheldPeople().OrderBy(p => p));
+            Assert.Equal(2, writer.WithheldChunks(chunks).Count);
+
+            await writer.ReleaseWithheldAsync(new[] { "p-jane" });
+            Assert.Equal(new[] { "agentmem:2#0" }, writer.WithheldChunks(chunks).ToArray()); // it names Sam too
+
+            await writer.WithholdForGoodAsync(new[] { "p-sam" });
+            Assert.Empty(writer.WithheldPeople());
+            Assert.Equal(new[] { "agentmem:2#0" }, writer.WithheldChunks(chunks).ToArray());
+        }
+
+        [Fact]
+        public async Task TheEmbedder_IsReleasedOnlyWhenTheLastCallUsingItHasReturned()
+        {
+            var gate = new RagEmbedGate();
+            var first = new TaskCompletionSource<int>();
+            var second = new TaskCompletionSource<int>();
+            var a = gate.RunAsync(() => first.Task);
+            var b = gate.RunAsync(() => second.Task);
+            int released = 0;
+            gate.Close(() => released++);
+            gate.Close(() => released++); // stopped twice
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => gate.RunAsync(() => Task.FromResult(1)));
+            first.SetResult(1);
+            await a;
+            Assert.Equal(0, released);
+            second.SetException(new InvalidOperationException());
+            await Assert.ThrowsAsync<InvalidOperationException>(() => b);
+            Assert.Equal(1, released);
+
+            var idle = new RagEmbedGate();
+            idle.Close(() => released++);
+            Assert.Equal(2, released);
         }
     }
 }

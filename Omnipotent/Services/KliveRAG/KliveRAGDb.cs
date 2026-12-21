@@ -284,14 +284,23 @@ END;
 ";
 
         // Chunks of Klives' own records (KliveAgent conversations, memories) that name someone Omniscience has
-        // since forgotten: kept in the index, never served (RagIndexWriter.WithholdChunksNamingAsync). Ids only.
+        // since forgotten: kept in the index, never served (RagIndexWriter.WithholdChunksNamingAsync). person_id is
+        // '' for someone erased, whose id may not be kept either. For someone whose analysis is only switched off it
+        // is theirs, so that switching it back on can release the chunks; rag_withheld_people lists those people.
         private const string SchemaV3 = @"
 CREATE TABLE IF NOT EXISTS rag_withheld_chunks (
-    chunk_id    TEXT PRIMARY KEY,
+    chunk_id    TEXT NOT NULL,
+    person_id   TEXT NOT NULL DEFAULT '',
     doc_id      TEXT NOT NULL,
-    withheld_at INTEGER NOT NULL
+    withheld_at INTEGER NOT NULL,
+    PRIMARY KEY (chunk_id, person_id)
 );
 CREATE INDEX IF NOT EXISTS idx_ragwithheld_doc ON rag_withheld_chunks(doc_id);
+CREATE INDEX IF NOT EXISTS idx_ragwithheld_person ON rag_withheld_chunks(person_id);
+CREATE TABLE IF NOT EXISTS rag_withheld_people (
+    person_id   TEXT PRIMARY KEY,
+    withheld_at INTEGER NOT NULL
+);
 ";
 
         // External-content FTS5 mirror over rag_chunks.text, kept in sync by triggers. The
