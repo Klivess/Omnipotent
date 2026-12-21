@@ -72,21 +72,70 @@ namespace Omnipotent.Services.KliveMail
 
         /// <summary>
         /// The accounts to try as the relay, best first. A pinned account is the only candidate. Otherwise
-        /// Active accounts only (a Banned or Dead relay must give way to its replacement), the one that
-        /// last sent first (an account registered later cannot take an established relay's place), then
-        /// Klives's own, then the oldest. The provider key says nothing about which one is the relay.
+        /// Active accounts only (a Banned or Dead relay must give way to its replacement), the established
+        /// relay first (an account registered later cannot take its place), then Klives's own, then the
+        /// ones KliveAgent registered for him, then the Stewards', each oldest first. The provider key
+        /// says nothing about which one is the relay.
         /// </summary>
-        public static List<RegisteredAccount> OrderRelayCandidates(IEnumerable<RegisteredAccount> accounts, string? pinnedAccountID, string? lastUsedAccountID)
+        public static List<RegisteredAccount> OrderRelayCandidates(IEnumerable<RegisteredAccount> accounts, string? pinnedAccountID, string? establishedAccountID)
         {
             var active = accounts.Where(a => a.Status == AccountStatus.Active).ToList();
             if (!string.IsNullOrWhiteSpace(pinnedAccountID))
                 return active.Where(a => a.AccountID == pinnedAccountID.Trim()).Take(1).ToList();
             return active
-                .Where(a => RelayServiceKeys.Contains(a.ServiceKey, StringComparer.OrdinalIgnoreCase))
-                .OrderBy(a => !string.IsNullOrEmpty(lastUsedAccountID) && a.AccountID == lastUsedAccountID ? 0 : 1)
-                .ThenBy(a => string.Equals(a.CreatedBy, "klives", StringComparison.OrdinalIgnoreCase) ? 0 : 1)
+                .Where(MayRelay)
+                .OrderBy(a => !string.IsNullOrEmpty(establishedAccountID) && a.AccountID == establishedAccountID ? 0 : 1)
+                .ThenBy(a => string.Equals(a.CreatedBy, "klives", StringComparison.OrdinalIgnoreCase) ? 0
+                    : string.Equals(a.CreatedBy, "KliveAgent", StringComparison.OrdinalIgnoreCase) ? 1 : 2)
                 .ThenBy(a => a.CreatedAt)
                 .ToList();
+        }
+
+        private static bool MayRelay(RegisteredAccount account) =>
+            account.Status == AccountStatus.Active && RelayServiceKeys.Contains(account.ServiceKey, StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>
+        /// The account ID to keep as the established relay after <paramref name="sentThrough"/> took a
+        /// message. An established relay that may still be used keeps its place: it can refuse one
+        /// message for that message's own sake (a bad recipient, its content, a daily quota), and the
+        /// account that then took it must not get everyone's later mail.
+        /// </summary>
+        public static string? EstablishedRelay(string? establishedAccountID, RegisteredAccount? established, RelaySettings sentThrough) =>
+            string.IsNullOrEmpty(sentThrough.AccountID) || (established != null && MayRelay(established))
+                ? establishedAccountID : sentThrough.AccountID;
+
+        /// <summary>
+        /// The relay to send through and the ones to fall back to, with their credentials. Others are
+        /// read only when one is needed, because reading an account marks it as used by the owner.
+        /// </summary>
+        public static (RelaySettings? First, IEnumerable<RelaySettings> Others) ResolveRelays(
+            AccountRegistryStore store, string? pinnedAccountID, string? establishedAccountID, string? preferredFrom, string? owner)
+        {
+            string pinned = (pinnedAccountID ?? "").Trim();
+            var candidates = OrderRelayCandidates(store.List(), pinned, establishedAccountID);
+            if (pinned.Length > 0 && candidates.Count == 0)
+                throw new InvalidOperationException("The outbound relay pinned in OmniSettings (KliveMailRelayAccountID) is missing from the account registry or not Active. Klives must pin another account or clear the setting.");
+
+            // Only our own address may stand in for a relay account that names no sender.
+            string? fallbackFrom = IsOwnDomain(preferredFrom) ? preferredFrom!.Trim() : null;
+            RelaySettings? Settings(RegisteredAccount account)
+            {
+                // By account ID: a replacement often has the service and the login ("apikey") of the
+                // Banned account it replaces, so an {account:service/username/field} reference is ambiguous.
+                var settings = FromAccount(account, field => store.GetDecryptedSecret(account.AccountID, field), fallbackFrom);
+                if (settings == null) return null;
+                try
+                {
+                    store.TouchUsed(account.AccountID);
+                    if (!string.IsNullOrWhiteSpace(owner)) store.AddOwner(account.AccountID, owner);
+                }
+                catch { /* only a record of the use: a registry file that is busy must not stop the send */ }
+                return settings;
+            }
+            for (int i = 0; i < candidates.Count; i++)
+                if (Settings(candidates[i]) is { } first)
+                    return (first, candidates.Skip(i + 1).Select(Settings).OfType<RelaySettings>());
+            return (null, Enumerable.Empty<RelaySettings>());
         }
 
         /// <summary>

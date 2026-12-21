@@ -575,9 +575,82 @@ namespace Omnipotent.Tests.AuditFixes.P018_KliveMail
             // One Klives registered himself comes before an older one an agent registered.
             lateSmtp.CreatedBy = "klives";
             Assert.Equal("late-smtp", KliveMailSender.OrderRelayCandidates(all, null, null)[0].AccountID);
+            // One KliveAgent registered (for Klives) comes before an older Steward's, and after Klives's own.
+            resend.CreatedBy = "steward:a";
+            lateSmtp.CreatedBy = "KliveAgent";
+            Assert.Equal(new[] { "late-smtp", "resend" }, KliveMailSender.OrderRelayCandidates(all, null, null).Select(a => a.AccountID));
+            resend.CreatedAt = lateSmtp.CreatedAt.AddMonths(1);
+            resend.CreatedBy = "klives";
+            Assert.Equal(new[] { "resend", "late-smtp" }, KliveMailSender.OrderRelayCandidates(all, null, null).Select(a => a.AccountID));
             // A pin is the only candidate, and only while Active.
             Assert.Equal(new[] { "resend" }, KliveMailSender.OrderRelayCandidates(all, "resend", "late-smtp").Select(a => a.AccountID));
             Assert.Empty(KliveMailSender.OrderRelayCandidates(all, "old-brevo", null));
+        }
+
+        private AccountRegistryStore NewRegistry()
+            => new(_ => { }, Path.Combine(dir, "accounts.json"), Path.Combine(dir, "root.key"));
+
+        private static string Register(AccountRegistryStore store, string service, string username, string password, string createdBy = "KliveAgent")
+            => store.Register(service, username, "stewards@klive.dev", new() { ["password"] = password, ["host"] = "mail.relay.example" },
+                null, createdBy, null, allowDuplicate: true, "replacement").Account!.AccountID;
+
+        [Fact]
+        public void Relay_ReplacingABannedOneWithTheSameLogin_IsUsedWithItsOwnPassword()
+        {
+            var store = NewRegistry();
+            string old = Register(store, "sendgrid", "apikey", "OLD-KEY");
+            store.UpdateStatus(old, AccountStatus.Banned);
+            string replacement = Register(store, "sendgrid", "apikey", "NEW-KEY");
+
+            foreach (string pinned in new[] { "", replacement })
+            {
+                var (first, others) = KliveMailSender.ResolveRelays(store, pinned, old, null, "steward:a");
+                Assert.Equal(replacement, first!.AccountID);
+                Assert.Equal("NEW-KEY", first.Password);
+                Assert.Empty(others);
+            }
+            var used = store.Get(replacement)!;
+            Assert.NotNull(used.LastUsedAt);
+            Assert.Contains("steward:a", used.Owners);
+            Assert.Null(store.Get(old)!.LastUsedAt);
+            Assert.Throws<InvalidOperationException>(() => KliveMailSender.ResolveRelays(store, old, null, null, null));
+        }
+
+        [Fact]
+        public async Task Relay_ThatRefusesOneMessage_StaysTheRelay_UntilItIsNoLongerActive()
+        {
+            var store = NewRegistry();
+            string stewards = Register(store, "smtp", "steward-login", "pw-steward", "steward:b");
+            string brevo = Register(store, "brevo", "brevo-login", "pw-brevo");
+            string? established = null;
+
+            async Task<List<string>> SendAsync(params string[] refusing)
+            {
+                var tried = new List<string>();
+                var (first, others) = KliveMailSender.ResolveRelays(store, "", established, null, null);
+                var (used, _) = await KliveMailSender.DeliverAsync(others.Prepend(first!), r =>
+                {
+                    tried.Add(r.AccountID);
+                    return refusing.Contains(r.AccountID) ? Task.FromException<string>(Refused("554 content refused")) : Task.FromResult("sent");
+                }, new KliveMailSender.OutboundBudget(), null, _ => Task.CompletedTask);
+                established = KliveMailSender.EstablishedRelay(established, established == null ? null : store.Get(established), used);
+                return tried;
+            }
+
+            Assert.Equal(new[] { brevo }, await SendAsync());
+            Assert.Equal(brevo, established);
+            Assert.Equal(new[] { brevo, stewards }, await SendAsync(refusing: brevo));   // that one message only
+            Assert.Equal(new[] { brevo }, await SendAsync());
+
+            store.UpdateStatus(brevo, AccountStatus.Banned);
+            Assert.Equal(new[] { stewards }, await SendAsync());
+            Assert.Equal(stewards, established);
+            store.UpdateStatus(brevo, AccountStatus.Active);
+            Assert.Equal(new[] { stewards }, await SendAsync());
+
+            store.Delete(stewards);
+            Assert.Equal(new[] { brevo }, await SendAsync());
+            Assert.Equal(brevo, established);
         }
 
         [Fact]

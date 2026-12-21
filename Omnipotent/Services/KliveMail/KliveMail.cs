@@ -351,90 +351,73 @@ namespace Omnipotent.Services.KliveMail
                 return await KliveMailSender.SendAsync(r, SenderFor(r), to, cc, subject, body, isHtml, files, replyTo, ct);
             }, outbound, reservation, message => ServiceLog(message));
             sender = SenderFor(relay);
-            await RememberRelayAsync(relay);
+            await RememberRelayAsync(relay, first);
             await ServiceLog($"KliveMail sent mail from {sender} to [{string.Join(", ", to)}] via {relay.Host}: {subject}");
             await FileSentCopyAsync(sender, to, cc, subject, body, isHtml, files.Count > 0, ct);
             return outcome;
         }
 
         private readonly KliveMailSender.OutboundBudget outbound = new();
-        private string? lastRelayAccountID;
-        private bool lastRelayLoaded;
+        private string? establishedRelayAccountID;
+        private bool establishedRelayLoaded;
 
-        private string LastRelayPath => Path.Combine(
+        private string EstablishedRelayPath => Path.Combine(
             OmniPaths.GetPath(OmniPaths.GlobalPaths.KliveMailDirectory), "relay-account.txt");
 
         /// <summary>
         /// The relay is the account Klives pinned in OmniSettings (KliveMailRelayAccountID), else the
-        /// one that last sent successfully while it stays Active, else the oldest usable Active account.
-        /// It used to be the first account under any provider key, so an account registered later under
-        /// an earlier key took over every Steward's mail, and a Banned relay kept being used ahead of
-        /// its replacement. Others are the relays to fall back to, read from the registry only when one
-        /// is needed (reading an account's secrets marks it as used).
+        /// established one while it stays Active (see <see cref="KliveMailSender.EstablishedRelay"/>),
+        /// else the best of the Active accounts. It used to be the first account under any provider
+        /// key, so an account registered later under an earlier key took over every Steward's mail.
         /// </summary>
         private async Task<(KliveMailSender.RelaySettings? First, IEnumerable<KliveMailSender.RelaySettings> Others)> ResolveRelaysAsync(string? preferredFrom, string? owner)
         {
-            var none = Enumerable.Empty<KliveMailSender.RelaySettings>();
             var registry = GetAccountRegistry();
-            if (registry == null) return (null, none);
+            if (registry == null) return (null, Enumerable.Empty<KliveMailSender.RelaySettings>());
             string pinned = (await GetStringOmniSetting("KliveMailRelayAccountID", "") ?? "").Trim();
-            var accounts = KliveMailSender.RelayServiceKeys.SelectMany(key => registry.List(key)).ToList();
-            if (pinned.Length > 0 && registry.Get(pinned) is { } pinnedAccount && !accounts.Any(a => a.AccountID == pinned))
-                accounts.Add(pinnedAccount);
-            var candidates = KliveMailSender.OrderRelayCandidates(accounts, pinned, LastRelayAccountID());
-            if (pinned.Length > 0 && candidates.Count == 0)
-                throw new InvalidOperationException("The outbound relay pinned in OmniSettings (KliveMailRelayAccountID) is missing from the account registry or not Active. Klives must pin another account or clear the setting.");
+            return KliveMailSender.ResolveRelays(registry.Store, pinned, EstablishedRelayAccountID(), preferredFrom, owner);
+        }
 
-            // Only our own address may stand in for a relay account that names no sender.
-            string? fallbackFrom = KliveMailSender.IsOwnDomain(preferredFrom) ? preferredFrom!.Trim() : null;
-            KliveMailSender.RelaySettings? Settings(Omnipotent.Services.AccountRegistry.RegisteredAccount account)
+        private string? EstablishedRelayAccountID()
+        {
+            if (!establishedRelayLoaded)
             {
-                string? ReadSecret(string field)
+                try
                 {
-                    // The username-qualified form is unambiguous even with several accounts on
-                    // the same provider, and keeps decryption on the host side.
-                    var result = registry.TryResolveForTyping(
-                        "{account:" + account.ServiceKey + "/" + account.Username + "/" + field + "}", owner);
-                    if (result.Error != null) return null;
-                    return result.Text.Contains("{account:", StringComparison.OrdinalIgnoreCase)
-                        ? null : result.Text;
+                    if (File.Exists(EstablishedRelayPath)) establishedRelayAccountID = File.ReadAllText(EstablishedRelayPath).Trim();
+                    establishedRelayLoaded = true;
                 }
-                return KliveMailSender.FromAccount(account, ReadSecret, fallbackFrom);
+                catch { /* this send goes by the usual order; the file is read again at the next, and not written before */ }
             }
-            for (int i = 0; i < candidates.Count; i++)
-                if (Settings(candidates[i]) is { } first)
-                    return (first, candidates.Skip(i + 1).Select(Settings).OfType<KliveMailSender.RelaySettings>());
-            return (null, none);
+            return string.IsNullOrEmpty(establishedRelayAccountID) ? null : establishedRelayAccountID;
         }
 
-        private string? LastRelayAccountID()
+        private async Task RememberRelayAsync(KliveMailSender.RelaySettings relay, KliveMailSender.RelaySettings first)
         {
-            if (!lastRelayLoaded)
+            string? previousID = EstablishedRelayAccountID();
+            if (!establishedRelayLoaded) return;
+            // A registry that cannot show the account just used was not read, so it cannot say the established one is gone.
+            var registry = GetAccountRegistry();
+            if (registry?.Get(relay.AccountID) == null) return;
+            var previous = previousID == null ? null : registry.Get(previousID);
+            string? accountID = KliveMailSender.EstablishedRelay(previousID, previous, relay);
+            if (accountID == previousID)
             {
-                try { if (File.Exists(LastRelayPath)) lastRelayAccountID = File.ReadAllText(LastRelayPath).Trim(); }
-                catch { /* only a preference: without it the order falls back to the oldest account */ }
-                lastRelayLoaded = true;
+                if (relay.AccountID != first.AccountID)
+                    await ServiceLog($"KliveMail: only this message went through the {relay.ServiceKey} account sending as {relay.FromAddress} ({relay.Host}); the {first.ServiceKey} account ({first.Host}) is still tried first.");
+                return;
             }
-            return string.IsNullOrEmpty(lastRelayAccountID) ? null : lastRelayAccountID;
-        }
-
-        private async Task RememberRelayAsync(KliveMailSender.RelaySettings relay)
-        {
-            string accountID = relay.AccountID;
-            string? previousID = LastRelayAccountID();
-            if (string.IsNullOrEmpty(accountID) || accountID == previousID) return;
-            lastRelayAccountID = accountID;
-            var previous = previousID == null ? null : GetAccountRegistry()?.Get(previousID);
+            establishedRelayAccountID = accountID;
             await ServiceLog($"KliveMail: outbound mail now goes through the {relay.ServiceKey} account sending as {relay.FromAddress} ({relay.Host})"
                 + (previous != null ? $"; before, it went through the {previous.ServiceKey} account {previous.Username}" : "")
                 + ". Pin another in OmniSettings (KliveMailRelayAccountID) if that is not the one you want.");
-            string temporary = LastRelayPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            string temporary = EstablishedRelayPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
             try
             {
                 File.WriteAllText(temporary, accountID);
-                File.Move(temporary, LastRelayPath, overwrite: true);
+                File.Move(temporary, EstablishedRelayPath, overwrite: true);
             }
-            catch (Exception ex) { await ServiceLogError(ex, "KliveMail: could not save which relay sent last.", false); }
+            catch (Exception ex) { await ServiceLogError(ex, "KliveMail: could not save which relay is the established one.", false); }
             finally { try { if (File.Exists(temporary)) File.Delete(temporary); } catch { } }
         }
 
