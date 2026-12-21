@@ -69,8 +69,10 @@ namespace Omnipotent.Services.KliveCloud
             });
 
             EmptyTrash();
-            DeleteUnfinishedMedia(thumbnailsPath);
-            DeleteUnfinishedMedia(OmniPaths.GetPath(OmniPaths.GlobalPaths.KliveCloudVideoEmbedsDirectory));
+            string embedsPath = OmniPaths.GetPath(OmniPaths.GlobalPaths.KliveCloudVideoEmbedsDirectory);
+            DeleteMedia(thumbnailsPath, UnfinishedMedia);
+            DeleteMedia(embedsPath, UnfinishedMedia);
+            DeleteMedia(embedsPath, LegacyVideoEmbeds);
 
             await LoadMetadata();
             await LoadShareLinks();
@@ -768,7 +770,8 @@ namespace Omnipotent.Services.KliveCloud
                 entry.LastWriteTime = ZipTimestamp(source.Modified);
                 await using var target = entry.Open();
                 if (source.SourcePath == null) continue;
-                // FileShare.Delete: a ZIP being streamed never stops a delete (the delete renames into the trash).
+                // FileShare.Delete: the file being zipped can still be deleted (renamed into the trash) by itself.
+                // Windows still refuses to rename a folder while any file inside it is open.
                 await using var file = new FileStream(source.SourcePath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete,
                     TransferBufferBytes, FileOptions.Asynchronous | FileOptions.SequentialScan);
                 await file.CopyToAsync(target, TransferBufferBytes, cancellationToken);
@@ -1638,8 +1641,15 @@ namespace Omnipotent.Services.KliveCloud
         {
             string embedsDir = OmniPaths.GetPath(OmniPaths.GlobalPaths.KliveCloudVideoEmbedsDirectory);
             Directory.CreateDirectory(embedsDir);
-            return Path.Combine(embedsDir, $"{itemID}_discord.mp4");
+            return Path.Combine(embedsDir, $"{itemID}_discord2.mp4");
         }
+
+        /// <summary>
+        /// Conversions from before they were written aside (see <see cref="UnfinishedPath"/>). Some are
+        /// what a failed run left behind and nothing tells those apart, so all are deleted at start and
+        /// made again when next asked for.
+        /// </summary>
+        internal const string LegacyVideoEmbeds = "*_discord.mp4";
 
         /// <summary>
         /// The only demuxers ffmpeg may pick for an uploaded file. Left to guess, ffmpeg reads a file
@@ -1650,7 +1660,7 @@ namespace Omnipotent.Services.KliveCloud
         /// </summary>
         internal const string MediaInputFormats =
             "mov,matroska,avi,flv,asf,mpeg,mpegts,mpegvideo,m4v,h264,hevc,ogg,mxf,dv," +
-            "image2,jpeg_pipe,png_pipe,gif,webp_pipe,bmp_pipe,tiff_pipe,ico,svg_pipe";
+            "image2,jpeg_pipe,png_pipe,apng,gif,webp_pipe,bmp_pipe,tiff_pipe,ico,svg_pipe";
 
         /// <summary>
         /// ffmpeg input options for an uploaded file. A "%d" in a path makes the image reader open a
@@ -1664,7 +1674,7 @@ namespace Omnipotent.Services.KliveCloud
         }
 
         /// <summary>
-        /// Video conversions running at once, across every item. Each is a full ffmpeg run that can
+        /// Video transcodes running at once, across every item. Each is a full ffmpeg run that can
         /// take many minutes, and a public share link can ask for one per video in its folder.
         /// </summary>
         private readonly SemaphoreSlim videoEmbedSlots = new(1, 1);
@@ -1673,11 +1683,22 @@ namespace Omnipotent.Services.KliveCloud
         internal static readonly TimeSpan VideoEmbedQueueWait = TimeSpan.FromMinutes(10);
         internal static readonly TimeSpan VideoEmbedTimeout = TimeSpan.FromMinutes(90);
 
+        /// <summary>
+        /// MP4s are only copied into a new container, which normally takes seconds, so they have slots of
+        /// their own and never wait for a transcode. The limit leaves room for the largest uploads.
+        /// </summary>
+        private readonly SemaphoreSlim videoRemuxSlots = new(2, 2);
+        internal static readonly TimeSpan VideoRemuxTimeout = TimeSpan.FromMinutes(20);
+
+        /// <summary>Test seams: stand in for the two ffmpeg runs (source, output, cancellation).</summary>
+        internal Func<string, string, CancellationToken, Task>? RemuxForTests, TranscodeForTests;
+
         /// <summary>Half the cores at most, so a conversion never starves the rest of the server.</summary>
         private static readonly int VideoEmbedThreads = Math.Max(1, Environment.ProcessorCount / 2);
 
         private Task RemuxDiscordOptimizedMp4(string sourcePath, string outputPath, CancellationToken cancellationToken)
         {
+            if (RemuxForTests != null) return RemuxForTests(sourcePath, outputPath, cancellationToken);
             return FFMpegArguments
                 .FromFileInput(sourcePath, true, options => options.WithCustomArgument(MediaInputArguments(sourcePath, image: false)))
                 .OutputToFile(outputPath, true, options => options
@@ -1689,6 +1710,7 @@ namespace Omnipotent.Services.KliveCloud
 
         private Task TranscodeDiscordOptimizedMp4(string sourcePath, string outputPath, CancellationToken cancellationToken)
         {
+            if (TranscodeForTests != null) return TranscodeForTests(sourcePath, outputPath, cancellationToken);
             return FFMpegArguments
                 .FromFileInput(sourcePath, true, options => options.WithCustomArgument(MediaInputArguments(sourcePath, image: false)))
                 .OutputToFile(outputPath, true, options => options
@@ -1708,6 +1730,9 @@ namespace Omnipotent.Services.KliveCloud
                 Path.GetFileNameWithoutExtension(finalPath) + "." + Guid.NewGuid().ToString("N") + UnfinishedMarker + Path.GetExtension(finalPath));
 
         private const string UnfinishedMarker = ".unfinished";
+
+        /// <summary>Outputs a previous run was still writing when it stopped.</summary>
+        private const string UnfinishedMedia = "*" + UnfinishedMarker + ".*";
 
         /// <summary>Moves a finished output into place; false (and the output removed) when that fails.</summary>
         private bool Promote(string unfinishedPath, string finalPath)
@@ -1729,20 +1754,20 @@ namespace Omnipotent.Services.KliveCloud
             }
         }
 
-        /// <summary>At start: outputs a previous run was still writing when it stopped.</summary>
-        private void DeleteUnfinishedMedia(string folder)
+        /// <summary>At start: clears derived files that must not be served.</summary>
+        internal void DeleteMedia(string folder, string pattern)
         {
             try
             {
                 if (!Directory.Exists(folder)) return;
-                foreach (string file in Directory.EnumerateFiles(folder, "*" + UnfinishedMarker + ".*"))
+                foreach (string file in Directory.EnumerateFiles(folder, pattern))
                 {
                     try { File.Delete(file); } catch { }
                 }
             }
             catch (Exception ex)
             {
-                ServiceLogError(ex, $"Could not clear unfinished previews in {folder}.");
+                ServiceLogError(ex, $"Could not clear old previews in {folder}.");
             }
         }
 
@@ -1764,8 +1789,6 @@ namespace Omnipotent.Services.KliveCloud
 
             var transcodeLock = videoEmbedTranscodeLocks.GetOrAdd(item.ItemID, _ => new SemaphoreSlim(1, 1));
             await transcodeLock.WaitAsync();
-            bool haveSlot = false;
-            bool queued = false;
             string? unfinished = null;
             try
             {
@@ -1775,49 +1798,12 @@ namespace Omnipotent.Services.KliveCloud
                     return cachePath;
                 }
 
-                if (Interlocked.Increment(ref videoEmbedWaiting) > VideoEmbedQueueLimit)
-                {
-                    Interlocked.Decrement(ref videoEmbedWaiting);
-                    ServiceLog($"Video conversion for '{item.Name}' refused: {VideoEmbedQueueLimit} are already waiting.");
-                    return null;
-                }
-                queued = true;
-                haveSlot = await videoEmbedSlots.WaitAsync(VideoEmbedQueueWait);
-                Interlocked.Decrement(ref videoEmbedWaiting);
-                queued = false;
-                if (!haveSlot)
-                {
-                    ServiceLog($"Video conversion for '{item.Name}' gave up after waiting {VideoEmbedQueueWait.TotalMinutes:0} minutes for another to finish.");
-                    return null;
-                }
-
-                using var timeout = new CancellationTokenSource(VideoEmbedTimeout);
                 unfinished = UnfinishedPath(cachePath);
-                if (string.Equals(sourceExtension, ".mp4", StringComparison.OrdinalIgnoreCase))
+                bool isMp4 = string.Equals(sourceExtension, ".mp4", StringComparison.OrdinalIgnoreCase);
+                if (!(isMp4 && await TryRemuxInSlot(sourcePath, unfinished)))
                 {
-                    try
-                    {
-                        await RemuxDiscordOptimizedMp4(sourcePath, unfinished, timeout.Token);
-                        timeout.Token.ThrowIfCancellationRequested();
-                    }
-                    catch (Exception ex) when (!timeout.IsCancellationRequested)
-                    {
-                        ServiceLogError(ex, $"Failed to remux Discord MP4 for {sourcePath}; retrying with full transcode");
-                        if (File.Exists(unfinished))
-                        {
-                            File.Delete(unfinished);
-                        }
-
-                        await TranscodeDiscordOptimizedMp4(sourcePath, unfinished, timeout.Token);
-                    }
+                    if (!await TranscodeInSlot(item, sourcePath, unfinished)) return null;
                 }
-                else
-                {
-                    await TranscodeDiscordOptimizedMp4(sourcePath, unfinished, timeout.Token);
-                }
-
-                if (timeout.IsCancellationRequested)
-                    throw new TimeoutException($"Video conversion stopped after {VideoEmbedTimeout.TotalMinutes:0} minutes.");
                 return Promote(unfinished, cachePath) ? cachePath : null;
             }
             catch (Exception ex)
@@ -1827,14 +1813,68 @@ namespace Omnipotent.Services.KliveCloud
             }
             finally
             {
-                if (queued) Interlocked.Decrement(ref videoEmbedWaiting);
                 if (unfinished != null)
                 {
                     try { if (File.Exists(unfinished)) File.Delete(unfinished); } catch { }
                 }
-                if (haveSlot) videoEmbedSlots.Release();
                 transcodeLock.Release();
             }
+        }
+
+        /// <summary>False when the video can't simply be copied and needs a transcode. Throws when it took too long.</summary>
+        private async Task<bool> TryRemuxInSlot(string sourcePath, string outputPath)
+        {
+            if (!await videoRemuxSlots.WaitAsync(VideoRemuxTimeout))
+                throw new TimeoutException($"Video remux gave up after waiting {VideoRemuxTimeout.TotalMinutes:0} minutes for others to finish.");
+            try
+            {
+                using var timeout = new CancellationTokenSource(VideoRemuxTimeout);
+                try
+                {
+                    await RemuxDiscordOptimizedMp4(sourcePath, outputPath, timeout.Token);
+                }
+                catch (Exception ex) when (!timeout.IsCancellationRequested)
+                {
+                    ServiceLogError(ex, $"Failed to remux Discord MP4 for {sourcePath}; retrying with full transcode");
+                    if (File.Exists(outputPath)) File.Delete(outputPath);
+                    return false;
+                }
+                if (timeout.IsCancellationRequested)
+                    throw new TimeoutException($"Video remux stopped after {VideoRemuxTimeout.TotalMinutes:0} minutes.");
+                return true;
+            }
+            finally { videoRemuxSlots.Release(); }
+        }
+
+        /// <summary>False when too many transcodes are already waiting, or the wait for one was too long.</summary>
+        private async Task<bool> TranscodeInSlot(CloudItem item, string sourcePath, string outputPath)
+        {
+            bool haveSlot;
+            try
+            {
+                if (Interlocked.Increment(ref videoEmbedWaiting) > VideoEmbedQueueLimit)
+                {
+                    ServiceLog($"Video conversion for '{item.Name}' refused: {VideoEmbedQueueLimit} are already waiting.");
+                    return false;
+                }
+                haveSlot = await videoEmbedSlots.WaitAsync(VideoEmbedQueueWait);
+            }
+            finally { Interlocked.Decrement(ref videoEmbedWaiting); }
+            if (!haveSlot)
+            {
+                ServiceLog($"Video conversion for '{item.Name}' gave up after waiting {VideoEmbedQueueWait.TotalMinutes:0} minutes for another to finish.");
+                return false;
+            }
+
+            try
+            {
+                using var timeout = new CancellationTokenSource(VideoEmbedTimeout);
+                await TranscodeDiscordOptimizedMp4(sourcePath, outputPath, timeout.Token);
+                if (timeout.IsCancellationRequested)
+                    throw new TimeoutException($"Video conversion stopped after {VideoEmbedTimeout.TotalMinutes:0} minutes.");
+                return true;
+            }
+            finally { videoEmbedSlots.Release(); }
         }
 
         /// <summary>

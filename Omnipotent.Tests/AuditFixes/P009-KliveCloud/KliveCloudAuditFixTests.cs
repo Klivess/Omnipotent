@@ -276,6 +276,7 @@ public sealed class KliveCloudAuditFixTests : IDisposable
         Assert.Contains("-format_whitelist", args);
         foreach (string playlist in new[] { "concat", "hls", "dash", "ffmetadata", "tee" })
             Assert.DoesNotContain(playlist, CloudService.MediaInputFormats.Split(','));
+        Assert.Contains("apng", CloudService.MediaInputFormats.Split(',')); // how ffmpeg reads an animated .png
         Assert.DoesNotContain("pattern_type", args);
     }
 
@@ -285,6 +286,90 @@ public sealed class KliveCloudAuditFixTests : IDisposable
         string args = CloudService.MediaInputArguments(@"C:\cloud\x%d.jpg", image: true);
         Assert.StartsWith("-f image2 -pattern_type none", args);
         Assert.DoesNotContain("pattern_type", CloudService.MediaInputArguments(@"C:\cloud\x%d.mp4", image: false));
+    }
+
+    // ───────────────────────────── video embeds ─────────────────────────────
+
+    private static readonly string Embeds = Path.GetFullPath(OmniPaths.GetPath(OmniPaths.GlobalPaths.KliveCloudVideoEmbedsDirectory));
+
+    private CloudItem Video(string name) => OnDisk("v" + Guid.NewGuid().ToString("N"), name, null, CloudItem.CloudItemType.File);
+
+    private static void ForgetEmbeds(params CloudItem[] videos)
+    {
+        foreach (var video in videos)
+            foreach (string file in Directory.GetFiles(Embeds, video.ItemID + "*")) File.Delete(file);
+    }
+
+    [Fact]
+    public async Task AnMp4_IsMadeReadyAtOnce_WhileTranscodesRunAndTheQueueIsFull()
+    {
+        var release = new TaskCompletionSource();
+        int transcodes = 0;
+        cloud.TranscodeForTests = async (_, output, _) =>
+        {
+            Interlocked.Increment(ref transcodes);
+            await release.Task;
+            File.WriteAllText(output, "transcoded");
+        };
+        cloud.RemuxForTests = (_, output, _) => { File.WriteAllText(output, "remuxed"); return Task.CompletedTask; };
+
+        var mkvs = Enumerable.Range(0, CloudService.VideoEmbedQueueLimit + 1).Select(i => Video($"{i}.mkv")).ToArray();
+        var extra = Video("extra.mkv");
+        var mp4 = Video("clip.mp4");
+        try
+        {
+            var running = mkvs.Select(cloud.GetDiscordCompatibleVideoPath).ToArray(); // one runs, six wait
+            Assert.Null(await cloud.GetDiscordCompatibleVideoPath(extra).WaitAsync(TimeSpan.FromSeconds(10)));
+
+            string? path = await cloud.GetDiscordCompatibleVideoPath(mp4).WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Equal("remuxed", File.ReadAllText(path!));
+            Assert.Equal(1, transcodes);
+
+            release.SetResult();
+            foreach (string? made in await Task.WhenAll(running)) Assert.Equal("transcoded", File.ReadAllText(made!));
+        }
+        finally
+        {
+            release.TrySetResult();
+            ForgetEmbeds(mkvs.Append(extra).Append(mp4).ToArray());
+        }
+    }
+
+    [Fact]
+    public async Task AnMp4_ThatCantBeRemuxed_IsTranscoded_AndAFailedTranscodeLeavesNothing()
+    {
+        cloud.RemuxForTests = (_, output, _) => { File.WriteAllText(output, "half"); throw new InvalidOperationException("remux failed"); };
+        cloud.TranscodeForTests = (_, output, _) => { File.WriteAllText(output, "half"); throw new InvalidOperationException("transcode failed"); };
+        var mp4 = Video("clip.mp4");
+        try
+        {
+            Assert.Null(await cloud.GetDiscordCompatibleVideoPath(mp4));
+            Assert.Empty(Directory.GetFiles(Embeds, mp4.ItemID + "*"));
+
+            cloud.TranscodeForTests = (_, output, _) => { File.WriteAllText(output, "transcoded"); return Task.CompletedTask; };
+            Assert.Equal("transcoded", File.ReadAllText((await cloud.GetDiscordCompatibleVideoPath(mp4))!));
+        }
+        finally { ForgetEmbeds(mp4); }
+    }
+
+    [Fact]
+    public async Task AnEmbedFromBeforeConversionsWereWrittenAside_IsNotServed_AndIsClearedAtStart()
+    {
+        cloud.RemuxForTests = (_, output, _) => { File.WriteAllText(output, "remuxed"); return Task.CompletedTask; };
+        var mp4 = Video("clip.mp4");
+        Directory.CreateDirectory(Embeds);
+        string old = Path.Combine(Embeds, mp4.ItemID + "_discord.mp4");
+        File.WriteAllText(old, "partial, and newer than its source");
+        try
+        {
+            string? path = await cloud.GetDiscordCompatibleVideoPath(mp4);
+            Assert.Equal("remuxed", File.ReadAllText(path!));
+
+            cloud.DeleteMedia(Embeds, CloudService.LegacyVideoEmbeds);
+            Assert.False(File.Exists(old));
+            Assert.True(File.Exists(path));
+        }
+        finally { ForgetEmbeds(mp4); }
     }
 
     // ───────────────────────────── thumbnail sizes ─────────────────────────────
