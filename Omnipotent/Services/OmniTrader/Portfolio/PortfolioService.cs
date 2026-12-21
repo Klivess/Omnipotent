@@ -81,6 +81,11 @@ namespace Omnipotent.Services.OmniTrader.Portfolio
         internal Dictionary<IVenueAdapter, VenueAccountSnapshot> AccountSnapshots { get; } = new();
         /// <summary>The real-money holdings these totals were built from.</summary>
         internal FirmBookMark Book { get; } = new();
+        /// <summary>True when money the stored peak was measured with has not been read since the start, so
+        /// the gap between the two is not a loss.</summary>
+        internal bool DrawdownUnmeasured { get; set; }
+        /// <summary>True when all that is missing is holdings at a venue that is no longer registered.</summary>
+        internal bool MissingOnlyRemovedVenues { get; set; }
     }
 
     public sealed class PortfolioLine
@@ -135,10 +140,19 @@ namespace Omnipotent.Services.OmniTrader.Portfolio
         private FirmPeakEquity? storedPeak;
         /// <summary>The book as the last tracked valuation read it; what moved since is a trade or a transfer.</summary>
         private FirmBookMark? trackedBook;
+        /// <summary>False while <see cref="trackedBook"/> is still the one an earlier process stored: the
+        /// ledger starts without positions, so what it lacks then may only not have been read again yet.</summary>
+        private bool bookTrackedThisRun;
+        /// <summary>When the first book tracked since the start was read.</summary>
+        private DateTime firstTrackedUtc;
         private DateTime? bookUnsettledSinceUtc;
         /// <summary>How long the book may disagree with the ledger (an entry still being written) before the
         /// peak is measured from the book as it stands.</summary>
-        private static readonly TimeSpan BookSettleLimit = TimeSpan.FromMinutes(30);
+        internal TimeSpan BookSettleLimit { get; set; } = TimeSpan.FromMinutes(30);
+        /// <summary>What a venue last answered about holdings missing after a start; null when it did not.</summary>
+        private readonly Dictionary<VenueId, (DateTime AtUtc, IReadOnlyList<VenuePositionSnapshot>? Positions)> venueAnswers = new();
+        /// <summary>Valuations run every few seconds; a venue is not asked that often.</summary>
+        internal TimeSpan VenueAskEvery { get; set; } = TimeSpan.FromMinutes(1);
         private static readonly TimeSpan PeakStoreEvery = TimeSpan.FromHours(1);
 
         /// <summary>Prices the pairs a currency rate is built from.</summary>
@@ -190,12 +204,18 @@ namespace Omnipotent.Services.OmniTrader.Portfolio
                 decimal notionalReporting = notionalNative * rate;
                 var totals = IsRealMoney(position.Environment) ? view.Real : view.Simulated;
                 if (IsRealMoney(position.Environment) && position.Exposure == ExposureKind.Inventory)
-                    view.Book.Holdings[FirmBookMark.Key(position.AccountId, position.InstrumentId)] = new FirmHolding
+                {
+                    string key = FirmBookMark.Key(position.Venue, position.InstrumentId);
+                    if (view.Book.Holdings.TryGetValue(key, out var holding)) holding.Quantity += position.Quantity;
+                    else view.Book.Holdings[key] = new FirmHolding
                     {
+                        Venue = position.Venue,
+                        InstrumentId = position.InstrumentId,
                         Quantity = position.Quantity,
                         UnitValue = (position.MarkPrice ?? position.AveragePrice) * rate,
                         AtUtc = DateTime.UtcNow
                     };
+                }
 
                 view.Lines.Add(new PortfolioLine
                 {
@@ -318,7 +338,11 @@ namespace Omnipotent.Services.OmniTrader.Portfolio
                     catch (Exception ex) when (ex is not OperationCanceledException) { view.Warnings.Add($"stored peak equity unreadable: {ex.Message}"); }
                 }
 
-                if (!view.ValuationComplete) return;
+                if (!view.ValuationComplete)
+                {
+                    view.DrawdownUnmeasured = !bookTrackedThisRun;
+                    return;
+                }
                 if (!peakLoaded)
                 {
                     PeakEquity = Math.Max(PeakEquity, view.TotalValue);
@@ -328,13 +352,34 @@ namespace Omnipotent.Services.OmniTrader.Portfolio
                 if (trackedBook != null)
                 {
                     // Valuations overlap; one that started before the last tracked one says nothing new.
-                    if (view.Book.PositionsUtc < trackedBook.PositionsUtc) return;
-                    var flow = await ExternalFlowAsync(view, trackedBook, ct);
-                    if (flow == null && DateTime.UtcNow - (bookUnsettledSinceUtc ??= DateTime.UtcNow) < BookSettleLimit) return;
-                    if (flow is { } moved && moved != 0m) PeakEquity = PeakAfterFlow(PeakEquity, view.TotalValue, moved);
+                    if (view.Book.PositionsUtc < trackedBook.PositionsUtc)
+                    {
+                        // Unless it ran while the start was still reading holdings into the book: then it lacks them.
+                        if (view.Book.PositionsUtc < firstTrackedUtc && trackedBook.Holdings.Any(h => h.Value.Quantity > (view.Book.Holdings.GetValueOrDefault(h.Key)?.Quantity ?? 0m)))
+                        {
+                            view.ValuationComplete = false;
+                            view.DrawdownUnmeasured = true;
+                        }
+                        return;
+                    }
+                    var (flow, settled, unread) = await ExternalFlowAsync(view, trackedBook, ct);
+                    if (unread.Count > 0)
+                    {
+                        // However long it takes: taking the book without them would store a loss that never
+                        // happened, and count the same holdings as a deposit once they are read.
+                        view.ValuationComplete = false;
+                        view.DrawdownUnmeasured = true;
+                        view.MissingOnlyRemovedVenues = unread.All(h => venues.Resolve(h.Venue, TradingEnvironment.Live) == null);
+                        foreach (var h in unread)
+                            view.Warnings.Add($"{h.InstrumentId}: {h.Quantity} held at {h.Venue} before the last start is not in the book yet"
+                                + (venues.Resolve(h.Venue, TradingEnvironment.Live) == null ? $" and {h.Venue} is not connected" : "")
+                                + ", so it is missing from the total and drawdown is not measured.");
+                        return;
+                    }
+                    if (!settled && DateTime.UtcNow - (bookUnsettledSinceUtc ??= DateTime.UtcNow) < BookSettleLimit) return;
+                    if (flow != 0m) PeakEquity = PeakAfterFlow(PeakEquity, view.TotalValue, flow);
                 }
-                bookUnsettledSinceUtc = null;
-                trackedBook = view.Book;
+                TrackBook(view);
                 PeakEquity = Math.Max(PeakEquity, view.TotalValue);
 
                 if (storedPeak?.Book == null || storedPeak.Value != PeakEquity || view.AsOfUtc - storedPeak.AtUtc >= PeakStoreEvery
@@ -343,6 +388,15 @@ namespace Omnipotent.Services.OmniTrader.Portfolio
                     catch (Exception ex) when (ex is not OperationCanceledException) { view.Warnings.Add($"storing peak equity failed: {ex.Message}"); }
             }
             finally { peakGate.Release(); }
+        }
+
+        private void TrackBook(FirmPortfolioView view)
+        {
+            if (!bookTrackedThisRun) firstTrackedUtc = view.Book.PositionsUtc;
+            trackedBook = view.Book;
+            bookTrackedThisRun = true;
+            bookUnsettledSinceUtc = null;
+            venueAnswers.Clear();
         }
 
         private async Task StorePeakAsync(FirmPortfolioView view, CancellationToken ct)
@@ -355,20 +409,20 @@ namespace Omnipotent.Services.OmniTrader.Portfolio
         /// <summary>
         /// Start measuring drawdown from the firm's value now. For money moved where the ledger cannot see
         /// it, such as a withdrawal from an IG account, which arrives only as a smaller broker equity.
-        /// Returns the new peak; throws when the firm cannot be valued completely.
+        /// Returns the new peak; throws when the firm cannot be valued completely, unless all that is missing
+        /// is holdings at a venue that was removed, which nothing else would ever settle.
         /// </summary>
         public async Task<decimal> ResetPeakAsync(CancellationToken ct = default)
         {
             var view = await BuildAsync(ct);
-            if (!view.ValuationComplete)
+            if (!view.ValuationComplete && !view.MissingOnlyRemovedVenues)
                 throw new InvalidOperationException("The firm cannot be fully valued right now, so the peak was not reset: "
                     + string.Join(" ", view.Warnings));
             await peakGate.WaitAsync(ct);
             try
             {
                 PeakEquity = Math.Max(0m, view.TotalValue);
-                trackedBook = view.Book;
-                bookUnsettledSinceUtc = null;
+                TrackBook(view);
                 peakLoaded = true;
                 await StorePeakAsync(view, ct);
                 return PeakEquity;
@@ -391,20 +445,24 @@ namespace Omnipotent.Services.OmniTrader.Portfolio
         /// Value (reporting currency) that entered or left the live accounts other than by a platform trade
         /// since <paramref name="then"/>. Each holding's change in quantity, less what the platform traded,
         /// is what moved outside; the ledger's external entries are not summed, because a restart can adopt
-        /// the same holding again. Null when a quantity changed and no entry explains it yet.
+        /// the same holding again. Not settled when a quantity changed and no entry explains it yet. After a
+        /// start, a holding the ledger lacks counts as moved out only once its venue has answered without
+        /// it; until then it is returned as unread.
         /// </summary>
-        private async Task<decimal?> ExternalFlowAsync(FirmPortfolioView view, FirmBookMark then, CancellationToken ct)
+        private async Task<(decimal Flow, bool Settled, List<FirmHolding> Unread)> ExternalFlowAsync(FirmPortfolioView view, FirmBookMark then, CancellationToken ct)
         {
             var since = then.PositionsUtc < then.CashUtc ? then.PositionsUtc : then.CashUtc;
             var entries = (await ledgerRepo.ListAsync(fromUtc: since, limit: int.MaxValue, ct: ct))
                 .Where(e => IsRealMoney(e.Environment)).ToList();
 
             decimal flow = 0m;
+            bool settled = true;
+            var unread = new List<FirmHolding>();
             foreach (var e in entries.Where(e => e.Kind == LedgerEntryKind.Cash && e.Origin == EntryOrigin.ExternalManual && e.Ts > then.CashUtc))
                 flow += e.Amount * await RateForAsync(view, e.Asset, true, ct);
 
-            var moves = entries.Where(e => e.Kind == LedgerEntryKind.Inventory).ToLookup(e => FirmBookMark.Key(e.AccountId, e.InstrumentId));
-            foreach (var key in then.Holdings.Keys.Union(view.Book.Holdings.Keys).ToList())
+            var moves = entries.Where(e => e.Kind == LedgerEntryKind.Inventory).ToLookup(e => FirmBookMark.Key(e.Venue, e.InstrumentId));
+            foreach (var key in then.Holdings.Keys.Union(view.Book.Holdings.Keys).Union(moves.Select(m => m.Key)).ToList())
             {
                 var before = then.Holdings.GetValueOrDefault(key);
                 var after = view.Book.Holdings.GetValueOrDefault(key);
@@ -412,10 +470,60 @@ namespace Omnipotent.Services.OmniTrader.Portfolio
                 decimal outside = (after?.Quantity ?? 0m) - (before?.Quantity ?? 0m)
                     - moved.Where(e => e.Origin != EntryOrigin.ExternalManual).Sum(e => e.Quantity);
                 if (Math.Abs(outside) < 0.00000001m) continue;
-                if (!moved.Any(e => e.Origin == EntryOrigin.ExternalManual)) return null;
-                flow += outside * (after?.UnitValue ?? before?.UnitValue ?? 0m);
+                decimal unitValue = after?.UnitValue ?? before?.UnitValue ?? 0m;
+
+                decimal inBook = after?.Quantity ?? 0m, expected = inBook - outside;
+                if (!bookTrackedThisRun && outside < 0m && expected > 0m)
+                {
+                    // An entry does not explain this: it may be from before the start. A holding first bought
+                    // after the stored book was read is known only from its entries.
+                    var bought = before == null ? moved.First() : null;
+                    var missing = new FirmHolding
+                    {
+                        Venue = before?.Venue ?? bought!.Venue,
+                        InstrumentId = before?.InstrumentId ?? bought!.InstrumentId ?? "",
+                        Quantity = expected
+                    };
+                    if (bought != null && after == null)
+                        unitValue = (bought.Price ?? 0m) * await RateForAsync(view, instruments.Get(missing.InstrumentId)?.QuoteCurrency ?? "USD", true, ct);
+                    decimal? atVenue = await VenueQuantityAsync(missing, ct);
+                    if (atVenue == null || (atVenue > inBook && !await IsDustAsync(missing, atVenue.Value - inBook, ct)))
+                        unread.Add(missing);
+                    else flow += Math.Min(0m, Math.Max(atVenue.Value, inBook) - expected) * unitValue;
+                }
+                else if (moved.Any(e => e.Origin == EntryOrigin.ExternalManual)) flow += outside * unitValue;
+                else settled = false;
             }
-            return flow;
+            return (flow, settled, unread);
+        }
+
+        /// <summary>What the holding's venue says it holds now; null when it is not connected or did not answer.</summary>
+        private async Task<decimal?> VenueQuantityAsync(FirmHolding holding, CancellationToken ct)
+        {
+            if (venues.Resolve(holding.Venue, TradingEnvironment.Live) is not { } adapter) return null;
+            if (!venueAnswers.TryGetValue(holding.Venue, out var answer) || DateTime.UtcNow - answer.AtUtc >= VenueAskEvery)
+            {
+                IReadOnlyList<VenuePositionSnapshot>? positions = null;
+                try { positions = await adapter.GetPositionsAsync(ct); }
+                catch (Exception) when (!ct.IsCancellationRequested) { }
+                venueAnswers[holding.Venue] = answer = (DateTime.UtcNow, positions);
+            }
+            return answer.Positions?
+                .Where(p => string.Equals(instruments.Resolve(p.VenueSymbol, holding.Venue)?.Id ?? p.VenueSymbol, holding.InstrumentId, StringComparison.OrdinalIgnoreCase))
+                .Sum(p => p.Quantity);
+        }
+
+        /// <summary>The same test reconciliation leaves a remainder unadopted by; waiting for one would never end.</summary>
+        private async Task<bool> IsDustAsync(FirmHolding holding, decimal quantity, CancellationToken ct)
+        {
+            decimal mark = 0m;
+            try
+            {
+                if (venues.Resolve(holding.Venue, TradingEnvironment.Live) is { } adapter)
+                    mark = await adapter.GetLatestPriceAsync(instruments.VenueSymbolFor(holding.InstrumentId, holding.Venue), ct);
+            }
+            catch (Exception) when (!ct.IsCancellationRequested) { }
+            return mark > 0m && Math.Abs(quantity * mark) < ReconciliationService.DustThreshold;
         }
 
         private static bool SameQuantities(FirmBookMark a, FirmBookMark b)
@@ -523,7 +631,7 @@ namespace Omnipotent.Services.OmniTrader.Portfolio
                 GrossExposure = view.GrossExposure,
                 NetExposure = view.NetExposure,
                 Equity = view.TotalValue,
-                PeakEquity = Math.Max(PeakEquity, view.TotalValue),
+                PeakEquity = view.DrawdownUnmeasured ? view.TotalValue : Math.Max(PeakEquity, view.TotalValue),
                 DailyRealizedPnL = view.RealizedPnLToday + view.CostsToday,
                 ExposureByInstrument = exposureByInstrument,
                 ExposureByVenue = byVenue,
@@ -606,7 +714,8 @@ namespace Omnipotent.Services.OmniTrader.Portfolio
                         instruments.NoteDataUpdate(position.InstrumentId, venue.ToString());
                     }
                 }
-                catch (Exception ex) when (ex is not OperationCanceledException) { }
+                // An HTTP timeout is an OperationCanceledException too; only the caller's own cancellation leaves here.
+                catch (Exception) when (!ct.IsCancellationRequested) { }
             }
             return marks;
         }

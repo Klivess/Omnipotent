@@ -239,14 +239,17 @@ namespace Omnipotent.Services.OmniTrader.Persistence
     {
         public DateTime PositionsUtc { get; set; }
         public DateTime CashUtc { get; set; }
-        /// <summary>Owned inventory by "account|instrument", lower case.</summary>
+        /// <summary>Owned inventory by "venue|instrument", lower case. Not by account: an order ticket and a
+        /// reconciliation name the same live account differently.</summary>
         public Dictionary<string, FirmHolding> Holdings { get; set; } = new(StringComparer.Ordinal);
 
-        public static string Key(string accountId, string? instrumentId) => $"{accountId}|{instrumentId}".ToLowerInvariant();
+        public static string Key(VenueId venue, string? instrumentId) => $"{venue}|{instrumentId}".ToLowerInvariant();
     }
 
     public sealed class FirmHolding
     {
+        public VenueId Venue { get; set; }
+        public string InstrumentId { get; set; } = "";
         public decimal Quantity { get; set; }
         /// <summary>What one unit was worth, in the reporting currency.</summary>
         public decimal UnitValue { get; set; }
