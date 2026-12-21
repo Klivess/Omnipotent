@@ -9,6 +9,10 @@ namespace Omnipotent.Services.Stratum
     /// </summary>
     public static class StratumElectronicsOps
     {
+        // Instance ids end up as names inside generated Python scripts and in 3D node names.
+        private static readonly System.Text.RegularExpressions.Regex InstanceIdRx = new(@"^[A-Za-z0-9_-]{1,64}\z");
+        private const string InstanceIdRule = "Use 1-64 letters, digits, '_' or '-' (e.g. drv_left).";
+
         /// <summary>
         /// Validates a deserialized design against the curated module library: every moduleId
         /// must exist, instanceIds unique, every wire endpoint must reference a declared
@@ -23,6 +27,7 @@ namespace Omnipotent.Services.Stratum
             foreach (var inst in design.Modules ?? new List<ElectronicsModuleInstance>())
             {
                 if (string.IsNullOrWhiteSpace(inst.InstanceId)) { errors.Add("Module entry missing instanceId."); continue; }
+                if (!InstanceIdRx.IsMatch(inst.InstanceId)) errors.Add($"instanceId '{inst.InstanceId}' is not allowed. {InstanceIdRule}");
                 if (!instanceIds.Add(inst.InstanceId)) { errors.Add($"Duplicate instanceId '{inst.InstanceId}'."); continue; }
                 var mod = StratumModuleLibrary.Find(inst.ModuleId);
                 if (mod == null) { errors.Add($"Instance '{inst.InstanceId}' references unknown moduleId '{inst.ModuleId}'. Use search_module_library to find valid ids."); continue; }
@@ -50,8 +55,9 @@ namespace Omnipotent.Services.Stratum
 
         /// <summary>
         /// Power and ground checks over the wire nets (pins joined by wires; a module's own ground
-        /// pins count as one node). Every power input of a non-MCU module must share a net with a
-        /// supply (any power output, or an MCU power pin, since an MCU may run from USB); no net may
+        /// pins count as one node, and so do its series sense pins, which pass the supply through).
+        /// Every power input of a non-MCU module must share a net with a supply (any power output,
+        /// or an MCU power pin, since an MCU may run from USB); no net may
         /// join ground to a power pin; and in a multi-module design every module with a ground pin
         /// must have it wired, all on one common ground.
         /// </summary>
@@ -76,13 +82,19 @@ namespace Omnipotent.Services.Stratum
             static bool Is(PinSpec p, string kind) => string.Equals(p.Kind, kind, StringComparison.OrdinalIgnoreCase);
             static bool IsMcu(ModuleSpec m) => string.Equals(m.Category, "MCU", StringComparison.OrdinalIgnoreCase);
 
-            // Every pin of every instance is a node; ground pins of one module are joined internally.
+            // Every pin of every instance is a node; ground pins of one module are joined internally,
+            // and so are its sense pins: a shunt sensor's VIN+ and VIN- sit in series with the load.
             foreach (var (inst, mod) in instanceModules)
             {
-                string? firstGnd = null;
+                string? firstGnd = null, firstSense = null;
                 foreach (var pin in mod.Pins)
                 {
                     Find(Key(inst, pin.Name));
+                    if (Is(pin, "sense_in"))
+                    {
+                        if (firstSense == null) firstSense = Key(inst, pin.Name);
+                        else Union(firstSense, Key(inst, pin.Name));
+                    }
                     if (!Is(pin, "gnd")) continue;
                     if (firstGnd == null) firstGnd = Key(inst, pin.Name);
                     else Union(firstGnd, Key(inst, pin.Name));
@@ -168,6 +180,8 @@ namespace Omnipotent.Services.Stratum
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var p in layout.Placements ?? new List<ElectronicsModulePlacement>())
             {
+                if (!InstanceIdRx.IsMatch(p.InstanceId ?? ""))
+                    errors.Add($"Placement instanceId '{p.InstanceId}' is not allowed. {InstanceIdRule} Rename it in the design with update_electronics_design first.");
                 if (!designInstances.TryGetValue(p.InstanceId ?? "", out var inst))
                     errors.Add($"Placement '{p.InstanceId}' is not an instance of the electronics design. Design instances: {string.Join(", ", designInstances.Keys)}.");
                 else

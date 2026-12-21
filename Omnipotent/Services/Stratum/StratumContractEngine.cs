@@ -750,12 +750,20 @@ def stratum_apply_contract_features(body):
             foreach (var c in bp.Contracts ?? new List<AssemblyContract>())
             {
                 if (string.IsNullOrWhiteSpace(c.PartA) || string.IsNullOrWhiteSpace(c.PartB)) continue;
-                var a = c.PartA.Trim().ToLowerInvariant();
-                var b = c.PartB.Trim().ToLowerInvariant();
+                var a = ScriptText(c.PartA).Trim().ToLowerInvariant();
+                var b = ScriptText(c.PartB).Trim().ToLowerInvariant();
                 set.Add(string.CompareOrdinal(a, b) <= 0 ? (a, b) : (b, a));
             }
             return set;
         }
+
+        /// <summary>
+        /// A title or instance id as it may enter a generated Python script: without the characters
+        /// that can end a quoted literal. <see cref="ContractPairs"/> applies it too, so a collision
+        /// report still matches its contracts.
+        /// </summary>
+        public static string ScriptText(string? s) =>
+            new string((s ?? "").Select(c => c == '\'' ? '\u2019' : c == '\\' || char.IsControl(c) ? '_' : c).ToArray());
 
         private static MechanicalBlueprintSlot? FindSlot(MechanicalBlueprint bp, string title) =>
             bp.Slots?.FirstOrDefault(s => string.Equals(s.SubtaskTitle, title, StringComparison.OrdinalIgnoreCase));

@@ -210,6 +210,25 @@ namespace Omnipotent.Tests.AuditFixes.P055_Stratum
         }
 
         [Fact]
+        public void Design_SupplyPassesThroughAHighSideCurrentSensor()
+        {
+            StratumElectronicsDesign Sensed(params ElectronicsWire[] extra)
+            {
+                var d = Design(("u1", "mcu.esp32_devkit"), ("b1", "power.battery_lipo_3s"), ("i1", "sensor.ina219"), ("m1", "driver.l298n"));
+                d.Wires = new List<ElectronicsWire>
+                {
+                    W("u1", "3V3", "i1", "VCC"), W("i1", "VIN-", "m1", "VCC"),
+                    W("u1", "GND", "i1", "GND"), W("u1", "GND", "m1", "GND"), W("u1", "GND", "b1", "V-"),
+                };
+                d.Wires.AddRange(extra);
+                return d;
+            }
+            Assert.Empty(StratumElectronicsOps.ValidateDesign(Sensed(W("b1", "V+", "i1", "VIN+"))));
+            Assert.Contains(StratumElectronicsOps.ValidateDesign(Sensed()), e => e.Contains("m1.VCC") && e.Contains("reaches no supply"));
+            Assert.Contains(StratumElectronicsOps.ValidateDesign(Sensed(W("b1", "V+", "i1", "VIN+"), W("i1", "VIN-", "u1", "GND"))), e => e.Contains("short"));
+        }
+
+        [Fact]
         public void Design_PowerToGround_IsAShort_AndSplitGroundsAreRejected()
         {
             var shorted = Design(("u1", "mcu.esp32_devkit"), ("s1", "sensor.mpu6050"));
@@ -223,6 +242,172 @@ namespace Omnipotent.Tests.AuditFixes.P055_Stratum
                 W("b1", "V+", "u1", "5V"),   // battery ground never joined
             };
             Assert.Contains(StratumElectronicsOps.ValidateDesign(split), e => e.Contains("Ground of b1"));
+        }
+    }
+
+    public class StratumScriptInjectionTests
+    {
+        private const string Evil = "x'+str(__import__('os').system('calc'))+'";
+
+        /// <summary>What a Python line-by-line reader sees outside its string literals and comments.</summary>
+        private static string CodeOutsideLiterals(string script)
+        {
+            var sb = new System.Text.StringBuilder();
+            foreach (var line in script.Replace("\r\n", "\n").Split('\n', '\r'))
+            {
+                char quote = '\0';
+                for (int i = 0; i < line.Length; i++)
+                {
+                    char c = line[i];
+                    if (quote != '\0')
+                    {
+                        if (c == '\\') i++;
+                        else if (c == quote) quote = '\0';
+                    }
+                    else if (c is '\'' or '"') quote = c;
+                    else if (c == '#') break;
+                    else sb.Append(c);
+                }
+                Assert.True(quote == '\0', "Unterminated literal: " + line);
+                sb.Append('\n');
+            }
+            return sb.ToString();
+        }
+
+        private static void AssertInert(string script)
+        {
+            Assert.Contains("__import__", script); // the text is there, as data
+            Assert.DoesNotContain("__import__", CodeOutsideLiterals(script));
+        }
+
+        [Fact]
+        public void Reader_SeesCodeThatLeftItsLiteral()
+            => Assert.Contains("__import__", CodeOutsideLiterals($"_placed.append(('{Evil}_1', 1))"));
+
+        [Theory]
+        [InlineData(Evil)]
+        [InlineData("a\\'+__import__('os').system('calc')+'")]
+        [InlineData("a\n__import__('os').system('calc')\r#")]
+        public void SubtaskTitle_CannotAddPythonToAnyGeometryScript(string title)
+        {
+            var part = StratumEngineerTools.PlacedPart("a.step", title, new MechanicalBlueprintSlot { SubtaskTitle = title });
+            var other = StratumEngineerTools.PlacedPart("b.step", title + "2", null);
+            var both = new List<StratumCompositionEntry> { part, other };
+            AssertInert(StratumGeometryOps.BuildRenderScript(both, "render.png", title));
+            AssertInert(StratumGeometryOps.BuildCompositionScript(both, new MechanicalBlueprint(), null));
+            AssertInert(StratumGeometryOps.BuildCollisionScript(part, new List<StratumCompositionEntry> { other }));
+            AssertInert(StratumGeometryOps.BuildMeasureDistanceScript(part, other));
+        }
+
+        [Fact]
+        public void InstanceIdOfAnOldSavedLayout_CannotAddPythonToTheCompositionScript()
+        {
+            var layout = new StratumElectronicsLayout
+            {
+                Placements = new List<ElectronicsModulePlacement>
+                {
+                    new() { InstanceId = Evil, ModuleId = "sensor.mpu6050", Footprint = new ModuleFootprint { DxMm = 1, DyMm = 1, DzMm = 1 } },
+                },
+            };
+            AssertInert(StratumGeometryOps.BuildCompositionScript(
+                new List<StratumCompositionEntry> { StratumEngineerTools.PlacedPart("a.step", "Base", null) },
+                new MechanicalBlueprint(), StratumEngineerTools.ScriptSafeLayout(layout)));
+        }
+
+        [Theory]
+        [InlineData(Evil)]
+        [InlineData("a b")]
+        [InlineData("u1\n")]
+        public void DesignAndLayout_RejectUnsafeInstanceIds(string id)
+        {
+            var design = new StratumElectronicsDesign
+            {
+                Modules = new List<ElectronicsModuleInstance> { new() { InstanceId = id, ModuleId = "mcu.esp32_devkit", Role = "x" } },
+            };
+            var layout = new StratumElectronicsLayout
+            {
+                Placements = new List<ElectronicsModulePlacement> { new() { InstanceId = id, ModuleId = "mcu.esp32_devkit", HostingPart = "Base" } },
+            };
+            Assert.Contains(StratumElectronicsOps.ValidateDesign(design), e => e.Contains("not allowed"));
+            Assert.Contains(StratumElectronicsOps.ValidateAndBackfillLayout(layout, design, new List<string> { "Base" }), e => e.Contains("not allowed"));
+        }
+
+        [Fact]
+        public void ContractOfATitleWithAnApostrophe_StillExemptsThePair()
+        {
+            var bp = new MechanicalBlueprint
+            {
+                Contracts = new List<AssemblyContract> { new() { ContractId = "c1", PartA = "Driver's seat", PartB = "Base" } },
+            };
+            var pair = new StratumCollisionPair
+            {
+                A = "a_1", B = "b_1", MinClearanceMm = 0,
+                ATask = StratumEngineerTools.PlacedPart("a.step", "Driver's seat", null).SubtaskTitle,
+                BTask = "Base",
+            };
+            Assert.Empty(StratumGeometryOps.EvaluateCollisions(new List<StratumCollisionPair> { pair }, bp, StratumDimensionRegistry.CreateDefault()));
+        }
+    }
+
+    public class StratumSolveStorageTests
+    {
+        [Fact]
+        public void OneSolvesFiles_StayCurrentTogether_AcrossRestarts()
+        {
+            string dir = Path.Combine(Path.GetTempPath(), "stratum_solve_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dir);
+            var storage = new StratumStorage(_ => { });
+            storage.Load();
+            string userID = "test_" + Guid.NewGuid().ToString("N");
+            var project = storage.CreateProject(userID, "solve", "");
+            string projectID = project.ProjectID, revisionID = project.Revisions[0].RevisionID;
+
+            // As the .frd bucket is ordered by CreatedAt, keep consecutive solves apart.
+            void Solve(int n, params string[] extensions)
+            {
+                Thread.Sleep(30);
+                StratumEngineerTools.StoreSolveOutputs(storage, projectID, revisionID, extensions.Select(e =>
+                {
+                    string path = Path.Combine(dir, "job_v1" + e);
+                    File.WriteAllText(path, $"solve {n} {e}");
+                    return new FileInfo(path);
+                }).ToList(), () => new Dictionary<string, string> { ["solve"] = n.ToString() });
+                storage.AddArtifact(projectID, revisionID, StratumArtifactKind.Document, "fea_deck.inp", "text/plain", new byte[] { (byte)n },
+                    null, role: StratumArtifactRoles.SimulationResult, subtaskTitle: null);
+            }
+            void Reload() { storage = new StratumStorage(_ => { }); storage.Load(); }
+            string[] Current() => storage.GetProject(projectID)!.Revisions.SelectMany(r => r.Artifacts)
+                .Where(a => a.Kind == StratumArtifactKind.SimulationResult && string.IsNullOrEmpty(a.SupersededByArtifactID))
+                .Select(a => a.Metadata.GetValueOrDefault("solve", "old") + Path.GetExtension(a.FileName)).OrderBy(s => s, StringComparer.Ordinal).ToArray();
+
+            try
+            {
+                // A result stored before each file type had its own bucket.
+                storage.AddArtifact(projectID, revisionID, StratumArtifactKind.SimulationResult, "job_v1.sta", "text/plain", new byte[] { 9 },
+                    null, role: StratumArtifactRoles.SimulationResult, subtaskTitle: null);
+
+                Solve(1, ".cvg", ".12d", ".dat", ".frd", ".sta");
+                var first = new[] { "1.12d", "1.cvg", "1.dat", "1.frd", "1.sta" };
+                Assert.Equal(first, Current());
+                Reload();
+                Assert.Equal(first, Current());
+
+                // The second solve has no .12d and no .cvg: the old ones must not come back as current.
+                Solve(2, ".dat", ".frd", ".sta");
+                var second = new[] { "2.dat", "2.frd", "2.sta" };
+                Assert.Equal(second, Current());
+                Reload();
+                Assert.Equal(second, Current());
+                Reload();
+                Assert.Equal(second, Current());
+            }
+            finally
+            {
+                storage.DeleteProject(projectID, userID);
+                Directory.Delete(dir, recursive: true);
+                string blobs = Path.Combine(OmniPaths.GetPath(OmniPaths.GlobalPaths.StratumArtifactsDirectory), userID);
+                if (Directory.Exists(blobs)) Directory.Delete(blobs, recursive: true);
+            }
         }
     }
 

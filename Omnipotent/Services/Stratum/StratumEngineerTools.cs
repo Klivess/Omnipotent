@@ -179,7 +179,7 @@ namespace Omnipotent.Services.Stratum
                             design = new
                             {
                                 type = "object",
-                                description = "{ Summary, Modules:[{InstanceId,ModuleId,Role}], Wires:[{FromInstance,FromPin,ToInstance,ToPin,Signal}], Assumptions[], OpenQuestions[] }",
+                                description = "{ Summary, Modules:[{InstanceId,ModuleId,Role}], Wires:[{FromInstance,FromPin,ToInstance,ToPin,Signal}], Assumptions[], OpenQuestions[] } — InstanceId uses only letters, digits, _ and -.",
                             }
                         },
                         required = new[] { "design" }
@@ -616,12 +616,12 @@ namespace Omnipotent.Services.Stratum
                 if (resolved == null || !File.Exists(resolved.Value.blobPath)) continue;
                 string staged = $"neighbor_{ni++:D3}.step";
                 File.Copy(resolved.Value.blobPath, Path.Combine(collideDir, staged), overwrite: true);
-                neighbors.Add(new StratumCompositionEntry { StagedFileName = staged, SubtaskTitle = kv.Key, Slot = nslot });
+                neighbors.Add(PlacedPart(staged, kv.Key, nslot));
             }
             string collisionCheck = "not-run";
             if (geometryPassed && (neighbors.Count > 0 || (slot.Instances?.Count ?? slot.Quantity) > 1))
             {
-                var candidate = new StratumCompositionEntry { StagedFileName = "candidate.step", SubtaskTitle = subtaskTitle, Slot = slot };
+                var candidate = PlacedPart("candidate.step", subtaskTitle, slot);
                 var colScript = StratumGeometryOps.BuildCollisionScript(candidate, neighbors);
                 var colResult = await tc.Parent.PythonRunner.RunScriptAsync(colScript, collideDir, ScriptTimeout, _ => { }, tc.Ctx.Cancellation);
                 if (colResult.Success)
@@ -743,8 +743,8 @@ namespace Omnipotent.Services.Stratum
             File.Copy(resolved.blobPath, Path.Combine(workDir, "a.step"), overwrite: true);
             File.Copy(otherResolved.blobPath, Path.Combine(workDir, "b.step"), overwrite: true);
             var distScript = StratumGeometryOps.BuildMeasureDistanceScript(
-                new StratumCompositionEntry { StagedFileName = "a.step", SubtaskTitle = resolved.artifact.SubtaskTitle ?? "a", Slot = aSlot },
-                new StratumCompositionEntry { StagedFileName = "b.step", SubtaskTitle = otherSubtask, Slot = bSlot });
+                PlacedPart("a.step", resolved.artifact.SubtaskTitle ?? "a", aSlot),
+                PlacedPart("b.step", otherSubtask, bSlot));
             var dr = await tc.Parent.PythonRunner.RunScriptAsync(distScript, workDir, ScriptTimeout, _ => { }, tc.Ctx.Cancellation);
             string dline = FindLine(dr.Stdout, "STRATUM_MEASURE:");
             return new StratumEngineerToolOutcome { ResultText = dline ?? $"Measure failed (exit {dr.ExitCode}): {Tail(dr.Stderr, 800)}" };
@@ -768,11 +768,11 @@ namespace Omnipotent.Services.Stratum
                 if (resolved == null || !File.Exists(resolved.Value.blobPath)) continue;
                 string staged = $"part_{i++:D3}.step";
                 File.Copy(resolved.Value.blobPath, Path.Combine(workDir, staged), overwrite: true);
-                entries.Add(new StratumCompositionEntry { StagedFileName = staged, SubtaskTitle = kv.Key, Slot = slot });
+                entries.Add(PlacedPart(staged, kv.Key, slot));
             }
             if (entries.Count == 0) throw new InvalidOperationException("No placeable parts (all virtual or blobs missing).");
 
-            var layout = LoadElectronicsLayout(tc);
+            var layout = ScriptSafeLayout(LoadElectronicsLayout(tc));
             EmitStatus(tc, $"Composing assembly from {entries.Count} part(s)…");
             string script = StratumGeometryOps.BuildCompositionScript(entries, bp, layout);
             var result = await tc.Parent.PythonRunner.RunScriptAsync(script, workDir, ScriptTimeout, _ => { }, tc.Ctx.Cancellation);
@@ -1080,17 +1080,10 @@ namespace Omnipotent.Services.Stratum
                 return new StratumEngineerToolOutcome { ResultText = $"✗ Solve FAILED. Fix the deck and call run_fea again.\nCCX LOG (tail):\n{Tail(log, 3000)}" };
 
             var outcome = new StratumEngineerToolOutcome();
-            // One solve's files are one result: the .frd goes first and retires the previous solve's
-            // files; its siblings join it instead of superseding it.
-            bool first = true;
-            foreach (var f in outputs.OrderByDescending(IsFrd).ThenBy(f => f.Name, StringComparer.OrdinalIgnoreCase))
+            var stored = StoreSolveOutputs(tc.Parent.Storage, tc.ProjectID, tc.RevisionID, outputs,
+                () => new Dictionary<string, string> { ["runID"] = tc.Ctx.Run.RunID, ["sourceStep"] = stepArt.ArtifactID, ["loadCase"] = Truncate(description, 200) });
+            foreach (var art in stored)
             {
-                string ct = IsFrd(f) ? "application/octet-stream" : "text/plain";
-                var art = tc.Parent.Storage.AddArtifact(tc.ProjectID, tc.RevisionID, StratumArtifactKind.SimulationResult,
-                    f.Name, ct, File.ReadAllBytes(f.FullName),
-                    new Dictionary<string, string> { ["runID"] = tc.Ctx.Run.RunID, ["sourceStep"] = stepArt.ArtifactID, ["loadCase"] = Truncate(description, 200) },
-                    role: StratumArtifactRoles.SimulationResult, subtaskTitle: null, autoSupersedePeers: first);
-                first = false;
                 outcome.ArtifactIDs.Add(art.ArtifactID);
                 EmitArtifact(tc, art);
             }
@@ -1101,6 +1094,41 @@ namespace Omnipotent.Services.Stratum
             outcome.ArtifactIDs.Add(deckArt.ArtifactID);
             outcome.ResultText = $"✓ FEA solved on {stepArt.FileName}.\n{summary}";
             return outcome;
+        }
+
+        /// <summary>
+        /// Stores one solve's files, the .frd first. Each file type has its own subtask bucket, so
+        /// siblings stay current together, also after a restart, when StratumStorage rebuilds the
+        /// supersede chain of every (role, subtask, kind) bucket by date. For the same reason the
+        /// previous solves' files are moved into the .frd bucket: there they stay behind the new
+        /// .frd even when the new solve has no file of their type.
+        /// </summary>
+        public static List<StratumArtifact> StoreSolveOutputs(
+            StratumStorage storage, string projectID, string revisionID, IEnumerable<FileInfo> outputs, Func<Dictionary<string, string>> metadata)
+        {
+            var previous = (storage.GetProject(projectID)?.Revisions ?? new List<StratumRevision>()).SelectMany(r => r.Artifacts)
+                .Where(a => a.Kind == StratumArtifactKind.SimulationResult
+                            && string.Equals(a.Role, StratumArtifactRoles.SimulationResult, StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            var stored = new List<StratumArtifact>();
+            foreach (var f in outputs.OrderByDescending(IsFrd).ThenBy(f => f.Name, StringComparer.OrdinalIgnoreCase))
+            {
+                string bucket = "FEA " + f.Extension.ToLowerInvariant();
+                var art = storage.AddArtifact(projectID, revisionID, StratumArtifactKind.SimulationResult,
+                    f.Name, IsFrd(f) ? "application/octet-stream" : "text/plain", File.ReadAllBytes(f.FullName), metadata(),
+                    role: StratumArtifactRoles.SimulationResult, subtaskTitle: bucket);
+                if (stored.Count == 0)
+                {
+                    // Saved with the next AddArtifact: a sibling, or the deck.
+                    foreach (var old in previous)
+                    {
+                        old.SubtaskTitle = bucket;
+                        if (string.IsNullOrEmpty(old.SupersededByArtifactID)) old.SupersededByArtifactID = art.ArtifactID;
+                    }
+                }
+                stored.Add(art);
+            }
+            return stored;
         }
 
         // ───────────────────────── artifacts + gate ─────────────────────────
@@ -1179,7 +1207,7 @@ namespace Omnipotent.Services.Stratum
             {
                 string workDir = NewWorkDir(tc, "render");
                 File.Copy(stepPath, Path.Combine(workDir, "part.step"), overwrite: true);
-                var entry = new StratumCompositionEntry { StagedFileName = "part.step", SubtaskTitle = subtaskTitle ?? "part", Slot = null };
+                var entry = PlacedPart("part.step", subtaskTitle ?? "part", null);
                 string script = StratumGeometryOps.BuildRenderScript(new List<StratumCompositionEntry> { entry }, "render.png", title);
                 var result = await tc.Parent.PythonRunner.RunScriptAsync(script, workDir, ScriptTimeout, _ => { }, tc.Ctx.Cancellation);
                 var png = result.ProducedFiles.FirstOrDefault(f => f.Name.Equals("render.png", StringComparison.OrdinalIgnoreCase));
@@ -1195,6 +1223,22 @@ namespace Omnipotent.Services.Stratum
             }
             catch (OperationCanceledException) { throw; }
             catch { return (null, null); }
+        }
+
+        /// <summary>
+        /// The only way a part enters a generated geometry script. Those scripts also run for profiles
+        /// without the host-code permission, and a title can come from an uploaded file's name, so it
+        /// must not be able to leave its Python literal.
+        /// </summary>
+        public static StratumCompositionEntry PlacedPart(string stagedFileName, string title, MechanicalBlueprintSlot? slot) =>
+            new() { StagedFileName = stagedFileName, SubtaskTitle = StratumContractEngine.ScriptText(title), Slot = slot };
+
+        /// <summary>Same for the instance ids of a layout, which may have been saved before ids were validated.</summary>
+        public static StratumElectronicsLayout? ScriptSafeLayout(StratumElectronicsLayout? layout)
+        {
+            foreach (var p in layout?.Placements ?? new List<ElectronicsModulePlacement>())
+                p.InstanceId = StratumContractEngine.ScriptText(p.InstanceId);
+            return layout;
         }
 
         /// <summary>Latest non-superseded Part STEP per subtask title.</summary>
