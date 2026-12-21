@@ -51,6 +51,15 @@ namespace Omnipotent.Services.Stratum
             threadAnteriority = ThreadAnteriority.Standard;
         }
 
+        // Firmware libraries ("owner/name", comma separated) allowed beyond the built-in list.
+        private const string FirmwareLibrariesSetting = "StratumFirmwareExtraLibraries";
+
+        private async Task RefreshFirmwareLibraries()
+        {
+            try { StratumFirmwareOps.SetExtraLibraries(await GetStringOmniSetting(FirmwareLibrariesSetting, "")); }
+            catch (Exception ex) { _ = ServiceLogError(ex, "Stratum: failed to read the extra firmware libraries"); }
+        }
+
         protected override async void ServiceMain()
         {
             Storage = new StratumStorage(msg => ServiceLog(msg));
@@ -58,11 +67,7 @@ namespace Omnipotent.Services.Stratum
 
             RunStore = new StratumRunStore(msg => ServiceLog(msg));
             AgentManager = new StratumAgentManager(this, RunStore);
-            PythonRunner = new StratumPythonRunner
-            {
-                // Off by default: a registry library's install/build scripts run as the server account.
-                FirmwareLibraryDepsAllowed = () => GetBoolOmniSetting("StratumFirmwareAllowLibDeps", false),
-            };
+            PythonRunner = new StratumPythonRunner();
             ToolManager = new StratumToolManager();
             Timeline = new StratumTimelineStore(msg => ServiceLog(msg));
             EngineerTurnRunner = new StratumEngineerTurnRunner(this, Timeline);
@@ -81,6 +86,13 @@ namespace Omnipotent.Services.Stratum
             await routes.RegisterRoutes();
             conversationRoutes = new StratumConversationRoutes(this, Timeline, EngineerTurnRunner);
             await conversationRoutes.RegisterRoutes();
+
+            OnOmniSettingsChanged += (_, change) =>
+            {
+                if (string.Equals(change?.Setting?.Name, FirmwareLibrariesSetting, StringComparison.OrdinalIgnoreCase))
+                    _ = RefreshFirmwareLibraries();
+            };
+            await RefreshFirmwareLibraries();
 
             ServiceLog("Stratum service started.");
         }

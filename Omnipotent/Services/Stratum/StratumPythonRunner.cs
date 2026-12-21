@@ -24,10 +24,6 @@ namespace Omnipotent.Services.Stratum
         private readonly SemaphoreSlim bootstrapLock = new(1, 1);
         private bool bootstrapped;
 
-        /// <summary>Whether firmware compiles may install lib_deps from the PlatformIO registry
-        /// (their install/build scripts run on this host). Set by the service from OmniSettings.</summary>
-        public Func<Task<bool>> FirmwareLibraryDepsAllowed { get; set; } = () => Task.FromResult(false);
-
         public string VenvRoot => venvRoot;
         public string VenvPython => venvPython;
         public bool IsBootstrapped => bootstrapped;

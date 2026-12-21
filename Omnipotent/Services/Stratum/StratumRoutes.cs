@@ -1,4 +1,5 @@
 using Newtonsoft.Json;
+using Omnipotent.Data_Handling;
 using Omnipotent.Services.KliveAPI;
 using System.Net;
 using static Omnipotent.Profiles.KMProfileManager;
@@ -512,30 +513,30 @@ namespace Omnipotent.Services.Stratum
         }
 
         /// <summary>
-        /// Resolves and authorises a project from query param `projectID`. Owner-only.
-        /// Returns false (and writes a response) on any failure — caller should just return.
-        /// </summary>
-        /// <summary>
         /// Per-user disk quota for uploads (OmniSetting StratumUserStorageQuotaMB, 0 = unlimited).
-        /// Counts the sizes recorded for every artifact and attachment across the user's projects;
-        /// blobs shared by hash are counted once per use, so this errs on the high side.
+        /// Counts what the user's blob folders hold on disk, because a blob can outlive the
+        /// attachment or project that referenced it.
         /// </summary>
         private async Task<string?> StorageQuotaExceeded(string userID, long incomingBytes)
         {
             int quotaMb = await parent.GetIntOmniSetting("StratumUserStorageQuotaMB", 5120);
             if (quotaMb <= 0) return null;
-            long used = 0;
-            foreach (var p in parent.Storage.ListProjectsForUser(userID))
-            {
-                used += p.Attachments.ToList().Sum(a => a?.SizeBytes ?? 0);
-                foreach (var r in p.Revisions.ToList())
-                    used += r?.Artifacts.ToList().Sum(a => a?.SizeBytes ?? 0) ?? 0;
-            }
-            long quota = quotaMb * 1024L * 1024L;
-            if (used + incomingBytes <= quota) return null;
-            return $"Stratum storage quota reached ({used / (1024 * 1024)} MB used of {quotaMb} MB). Delete attachments or projects first.";
+            long used = BytesOnDisk(Path.Combine(OmniPaths.GetPath(OmniPaths.GlobalPaths.StratumArtifactsDirectory), userID))
+                + BytesOnDisk(Path.Combine(OmniPaths.GetPath(OmniPaths.GlobalPaths.StratumAttachmentsDirectory), userID));
+            if (used + incomingBytes <= quotaMb * 1024L * 1024L) return null;
+            return $"Stratum storage quota reached ({used / (1024 * 1024)} MB on disk of {quotaMb} MB). Ask the administrator to raise StratumUserStorageQuotaMB or clear old files.";
         }
 
+        public static long BytesOnDisk(string folder)
+        {
+            var dir = new DirectoryInfo(folder);
+            return dir.Exists ? dir.EnumerateFiles("*", SearchOption.AllDirectories).Sum(f => f.Length) : 0;
+        }
+
+        /// <summary>
+        /// Resolves and authorises a project from query param `projectID`. Owner-only.
+        /// Returns false (and writes a response) on any failure — caller should just return.
+        /// </summary>
         private bool RequireProject(KliveAPI.KliveAPI.UserRequest req, out KMProfile user, out StratumProject project)
         {
             project = null!;

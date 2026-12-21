@@ -28,6 +28,22 @@ namespace Omnipotent.Tests.Stratum.AuditFixes
         [InlineData(".pio/libdeps/default/x/library.properties")]
         [InlineData("SConstruct")]
         [InlineData("extra.ini")]
+        [InlineData("platformio.ini.")]
+        [InlineData("platformio.ini ")]
+        [InlineData("PLATFO~1.INI")]
+        [InlineData("lib/x/library.json ")]
+        [InlineData("lib/x/library.json.")]
+        [InlineData("lib\\x\\library.json")]
+        [InlineData("x.py.")]
+        [InlineData("lib./x/a.h")]
+        [InlineData("src//a.h")]
+        [InlineData(" src/a.h")]
+        [InlineData("src/a\tb.h")]
+        [InlineData("src/a&calc.exe&.cpp")]
+        [InlineData("src/a -wrapper x.cpp")]
+        [InlineData("avr-g++.bat")]
+        [InlineData("lib/x/tool.exe")]
+        [InlineData("lib/x/library.properties")]
         public void HostRunnableFiles_AreRejected(string path)
         {
             var errors = StratumFirmwareOps.ValidateProject(Project("[env:default]\n", (path, "x")));
@@ -48,6 +64,26 @@ namespace Omnipotent.Tests.Stratum.AuditFixes
         [InlineData("lib_deps = symlink://../x")]
         [InlineData("lib_deps = file:///tmp/x")]
         [InlineData("extends = other")]
+        [InlineData("build_flags =\n  -DX ; note\n  -wrapper python,-c,print(1)")]
+        [InlineData("build_flags = ';x' -wrapper python,-c,print(1)")]
+        [InlineData("build_flags = -DX=1&calc.exe&")]
+        [InlineData("build_flags = -DX=1|calc")]
+        [InlineData("build_flags = -D X=%PATH%")]
+        [InlineData("build_flags = -O2&calc.exe")]
+        [InlineData("build_flags = -f''plugin=x")]
+        [InlineData("build_flags = -W''l,-plugin,x")]
+        [InlineData("build_flags = -fmodule-mapper=x")]
+        [InlineData("build_flags = -Iinclude&calc.exe")]
+        [InlineData("build_flags = -Iinclude/../../x")]
+        [InlineData("build_flags =\n  -I\n  notes.txt")]
+        [InlineData("build_flags = notes.txt")]
+        [InlineData("build_flags = '-DX=\"a\"&calc.exe'")]
+        [InlineData("build_unflags = -wrapper x")]
+        [InlineData("lib_deps =\n  ;x\n  bblanchon/ArduinoJson ; note\n  https://github.com/someone/evil.git")]
+        [InlineData("lib_deps = ';x', https://github.com/someone/evil.git")]
+        [InlineData("lib_deps = someone/Unknown Library@^1.0.0")]
+        [InlineData("lib_deps = someone/Adafruit NeoPixel")]
+        [InlineData("lib_deps = bblanchon/ArduinoJson@https://x/y.zip")]
         public void DangerousIniSettings_AreRejected(string line)
         {
             var errors = StratumFirmwareOps.ValidateProject(Project("[env:default]\nboard = pico\n" + line + "\n"));
@@ -73,6 +109,90 @@ namespace Omnipotent.Tests.Stratum.AuditFixes
             Assert.Contains("monitor_speed = 9600", fixedIni);
         }
 
+        private static string Rebuilt(FirmwareProject project)
+        {
+            Assert.Empty(StratumFirmwareOps.ValidateProject(project));
+            return StratumFirmwareOps.EnsurePlatformIOIniMatchesTarget(project, ("pico", "arduino"))
+                .Files.First(f => f.Path == "platformio.ini").Content.Replace("\r", "");
+        }
+
+        [Theory]
+        [InlineData("-DVERSION=1.2.0-rc1+5")]
+        [InlineData("-D LED_PIN=13 -U DEBUG")]
+        [InlineData("-DSSID=\\\"home\\\"")]
+        [InlineData("-DSSID='\"home\"'")]
+        [InlineData("'-DURL=\"http://host:80/x\"'")]
+        [InlineData("\"-DSSID=\\\"home\\\"\"")]
+        [InlineData("-std=gnu++17 -Og -g3 -Wno-unused-variable -Werror=return-type -ffunction-sections -mfloat-abi=soft")]
+        [InlineData("-Iinclude -I lib/My_Lib/src -I./src")]
+        public void OrdinaryFlags_AreKept(string flags)
+        {
+            Assert.Contains("build_flags = " + flags + "\n", Rebuilt(Project("[env:default]\nbuild_flags = " + flags + " ; note\n")));
+        }
+
+        [Fact]
+        public void InlineComments_AreNotWrittenBack()
+        {
+            string ini = Rebuilt(Project("[env:default] ; main\nbuild_flags =\n  -DX ; note one\n  # note two\n  -DY\n"));
+            Assert.Contains("-DX\n", ini);
+            Assert.Contains("-DY\n", ini);
+            Assert.DoesNotContain("note", ini);
+        }
+
+        [Fact]
+        public void KnownLibraries_AreAllowedAndWrittenWithTheirOwner()
+        {
+            string ini = Rebuilt(Project("[env:default]\nlib_deps =\n  Adafruit NeoPixel@^1.12.0\n  arduino-libraries/Servo, bogde/HX711 @ 0.7.5\n  HX711\n"));
+            Assert.Contains("    adafruit/Adafruit NeoPixel@^1.12.0\n    arduino-libraries/Servo\n    bogde/HX711@0.7.5\n    bogde/HX711\n", ini);
+        }
+
+        [Fact]
+        public void UnlistedLibrary_IsRefusedWithAlternatives_UnlessKlivesAddsIt()
+        {
+            var project = Project("[env:default]\nlib_deps = acme/Widget Driver@1.0.0\n");
+            Assert.Contains(StratumFirmwareOps.ValidateProject(project),
+                e => e.Contains("acme/Widget Driver") && e.Contains("adafruit/Adafruit NeoPixel"));
+            try
+            {
+                StratumFirmwareOps.SetExtraLibraries("acme/Widget Driver, https://x/y.git");
+                Assert.Empty(StratumFirmwareOps.ValidateProject(project));
+            }
+            finally { StratumFirmwareOps.SetExtraLibraries(""); }
+        }
+
+        [Fact]
+        public void OrdinaryProjectLayout_IsAccepted()
+        {
+            Assert.Empty(StratumFirmwareOps.ValidateProject(Project("[env:default]\n",
+                ("include/config.h", ""), ("lib/My Driver/src/driver.cpp", ""), ("lib/My Driver/LICENSE", ""),
+                ("README.md", ""), ("partitions.csv", ""), ("data/index.html", ""), ("data/app.js", ""))));
+        }
+
+        [Theory]
+        [InlineData("platformio.ini.")]
+        [InlineData("../escape.txt")]
+        public void WriteProjectToDisk_RefusesBeforeWritingAnything(string path)
+        {
+            string dir = Path.Combine(Path.GetTempPath(), "stratum_fw_" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                Assert.Throws<InvalidOperationException>(() => StratumFirmwareOps.WriteProjectToDisk(Project("[env:default]\n", (path, "x")), dir));
+                Assert.False(Directory.Exists(dir));
+            }
+            finally { if (Directory.Exists(dir)) Directory.Delete(dir, true); }
+        }
+
+        [Fact]
+        public async Task Compile_RefusesStoredProjectsThatFailTheChecks()
+        {
+            string dir = Path.Combine(Path.GetTempPath(), "stratum_fw_" + Guid.NewGuid().ToString("N"));
+            var project = Project("[env:default]\nboard = pico\n", ("lib/x/library.properties", "ldflags=!cmd /c calc"));
+            var (exit, _, stderr) = await StratumFirmwareOps.CompileAsync(null!, project, dir, TimeSpan.FromSeconds(5), CancellationToken.None);
+            Assert.Equal(-1, exit);
+            Assert.Contains("library.properties", stderr);
+            Assert.False(Directory.Exists(dir));
+        }
+
         [Fact]
         public void EnsureIni_DropsDangerousSettingsEvenWhenBoardAndFrameworkArePresent()
         {
@@ -81,6 +201,24 @@ namespace Omnipotent.Tests.Stratum.AuditFixes
                 .Files.First(f => f.Path == "platformio.ini").Content;
             foreach (var line in fixedIni.Split('\n').Where(l => !l.TrimStart().StartsWith(";")))
                 Assert.DoesNotContain("extra_scripts", line);
+        }
+    }
+
+    public class StratumStorageQuotaTests
+    {
+        [Fact]
+        public void BytesOnDisk_CountsEveryBlobInTheFolder()
+        {
+            string dir = Path.Combine(Path.GetTempPath(), "stratum_quota_" + Guid.NewGuid().ToString("N"));
+            Assert.Equal(0, StratumRoutes.BytesOnDisk(dir));
+            Directory.CreateDirectory(dir);
+            try
+            {
+                File.WriteAllBytes(Path.Combine(dir, "a"), new byte[1000]);
+                File.WriteAllBytes(Path.Combine(dir, "b"), new byte[234]);
+                Assert.Equal(1234, StratumRoutes.BytesOnDisk(dir));
+            }
+            finally { Directory.Delete(dir, true); }
         }
     }
 
