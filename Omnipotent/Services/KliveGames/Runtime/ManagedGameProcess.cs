@@ -112,11 +112,8 @@ namespace Omnipotent.Services.KliveGames.Runtime
             string exeName = Path.GetFileNameWithoutExtension(_spec.Executable);
             if (exeName.Equals("java", StringComparison.OrdinalIgnoreCase) || exeName.Equals("javaw", StringComparison.OrdinalIgnoreCase))
             {
-                foreach (var a in _spec.Arguments)
-                {
-                    string? risk = JvmArgsPolicy.HostCodeRisk(a, _spec.WorkingDirectory);
-                    if (risk != null) throw new InvalidOperationException($"Refused to start: {risk}. Remove it from the server's JVM args.");
-                }
+                string? risk = JvmArgsPolicy.LaunchRisk(_spec.Arguments, _spec.WorkingDirectory);
+                if (risk != null) throw new InvalidOperationException($"Refused to start: {risk}. Check the server's JVM args.");
             }
 
             _stopRequested = false;
