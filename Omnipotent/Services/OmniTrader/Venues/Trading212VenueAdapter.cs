@@ -24,7 +24,10 @@ namespace Omnipotent.Services.OmniTrader.Venues
         public const string LiveBase = "https://live.trading212.com/api/v0";
         public const string DemoBase = "https://demo.trading212.com/api/v0";
 
-        private readonly HttpClient http = new() { Timeout = TimeSpan.FromSeconds(30) };
+        private readonly HttpClient http;
+        // Replaced only by tests, which cannot sit through the venue's rate limits.
+        private readonly Func<DateTime> clock;
+        private readonly Func<TimeSpan, CancellationToken, Task> delay;
         private readonly string authorization;
         private readonly string baseUrl;
         private readonly MarketDataRouter marketData;
@@ -48,14 +51,40 @@ namespace Omnipotent.Services.OmniTrader.Venues
         private readonly SemaphoreSlim positionsRefresh = new(1, 1);
 
         // An order that filled or was cancelled leaves the pending book and is only in history, which
-        // cannot be read by id. The ticker narrows the search; finished rows never change, so they are kept.
-        private const int MaxHistoryPages = 3;
-        private readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> tickerByOrderId = new();
-        private readonly System.Collections.Concurrent.ConcurrentDictionary<string, VenueOrderSnapshot> finishedOrders = new();
+        // cannot be read by id and allows one page per ten seconds. So every order looked for shares
+        // one walk: the newest page is re-read once per pass, and older pages continue from where the
+        // last pass stopped. The state below is only touched while holding historyLock.
+        private const string NewestHistoryPage = "/equity/history/orders?limit=50";
+        private const int HistoryPagesPerPass = 3;
+        private static readonly TimeSpan HistoryPass = TimeSpan.FromMinutes(2);
+        private static readonly TimeSpan HistoryRefusalHold = TimeSpan.FromHours(1);
+        private readonly SemaphoreSlim historyLock = new(1, 1);
+        private DateTime passStartedUtc;
+        private int passPages;
+        private HistoryCursor newestPage = new(null, DateTime.MaxValue, DateTime.MinValue);
+        private HistoryCursor walk = new(null, DateTime.MaxValue, DateTime.MinValue);
+        private DateTime historyRefusedUntilUtc;
+
+        /// <summary>How far a read of history has got: the page that comes next (null at the end), the
+        /// age of the last row read, and when the newest page it started from was read.</summary>
+        private sealed record HistoryCursor(string? NextPage, DateTime OldestUtc, DateTime StartedUtc);
+
+        /// <summary>Every history row read so far, by order id. Locked on itself.</summary>
+        private readonly Dictionary<string, HistoryOrder> historyOrders = new();
+
+        // The filled quantity an order last showed on the book (or LeftBook), and since when. Pages
+        // read before that change prove nothing about it. An order first asked about after a restart
+        // counts as unchanged since before the first page.
+        private const decimal LeftBook = -1m;
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (decimal Filled, DateTime SinceUtc)> bookStates = new();
 
         // T212 takes no client reference, so a submission whose outcome is unknown can only be found
         // again by what it asked for. Held from just before the POST until it is proven either way.
-        internal sealed record PendingSubmission(string Ticker, OrderSide Side, decimal Quantity, DateTime SubmittedUtc);
+        internal sealed record PendingSubmission(string Ticker, OrderSide Side, decimal Quantity, DateTime SubmittedUtc)
+        {
+            /// <summary>When the book was first read without this order on it.</summary>
+            public DateTime? NotOnBookSinceUtc { get; set; }
+        }
         private readonly System.Collections.Concurrent.ConcurrentDictionary<string, PendingSubmission> unresolvedSubmissions = new();
         private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> platformOrderIds = new();
 
@@ -123,7 +152,16 @@ namespace Omnipotent.Services.OmniTrader.Venues
         /// documentation describes and what new keys are issued as.
         /// </summary>
         public Trading212VenueAdapter(string apiKey, string? apiSecret, TradingEnvironment environment, MarketDataRouter marketData)
+            : this(apiKey, apiSecret, environment, marketData, new HttpClientHandler(), () => DateTime.UtcNow, Task.Delay)
         {
+        }
+
+        internal Trading212VenueAdapter(string apiKey, string? apiSecret, TradingEnvironment environment, MarketDataRouter marketData,
+            HttpMessageHandler transport, Func<DateTime> clock, Func<TimeSpan, CancellationToken, Task> delay)
+        {
+            http = new HttpClient(transport) { Timeout = TimeSpan.FromSeconds(30) };
+            this.clock = clock;
+            this.delay = delay;
             authorization = BuildAuthorization(apiKey, apiSecret);
             this.marketData = marketData;
             Environment = environment;
@@ -136,7 +174,8 @@ namespace Omnipotent.Services.OmniTrader.Venues
                 Channels =
                 {
                     new ChannelHealth { Channel = "t212-rest" },
-                    new ChannelHealth { Channel = "t212-orders" }
+                    new ChannelHealth { Channel = "t212-orders" },
+                    new ChannelHealth { Channel = "t212-history" }
                 }
             };
         }
@@ -172,6 +211,7 @@ namespace Omnipotent.Services.OmniTrader.Venues
         {
             if (string.IsNullOrWhiteSpace(authorization)) { IsConfigured = false; return false; }
             Auth.Reset();
+            historyRefusedUntilUtc = default;
             try
             {
                 // The account summary is the documented identity call: it is the cheapest endpoint
@@ -182,6 +222,7 @@ namespace Omnipotent.Services.OmniTrader.Venues
                 IsConfigured = true;
                 MarkOk("t212-rest");
                 MarkOk("t212-orders");
+                MarkOk("t212-history");
                 return true;
             }
             catch (Exception ex)
@@ -330,7 +371,9 @@ namespace Omnipotent.Services.OmniTrader.Venues
         {
             var array = await GetArrayAsync("/equity/orders", ct);
             var orders = array.Select(ToOrderSnapshot).Where(o => o != null).Select(o => o!).ToList();
-            foreach (var order in orders) RememberTicker(order);
+            // These say which orders are on the book, not what they filled at; fills are only taken
+            // from QueryOrdersAsync, which finds the price first.
+            foreach (var order in orders) NoteBookState(order.VenueOrderId, order.FilledQuantity);
             return orders;
         }
 
@@ -352,56 +395,174 @@ namespace Omnipotent.Services.OmniTrader.Venues
                 // T212 order ids are numbers; anything else is a reference it cannot know.
                 if (!long.TryParse(id, out _)) continue;
 
-                if (finishedOrders.TryGetValue(id, out var finished)) { results.Add(finished); continue; }
+                if (KnownFinished(id) is { } finished) { results.Add(finished); continue; }
+
+                VenueOrderSnapshot? snapshot = null;
+                bool leftBook = false;
                 try
                 {
                     var item = await GetAsync($"/equity/orders/{Uri.EscapeDataString(id)}", ct);
-                    var snapshot = item == null ? null : ToOrderSnapshot(item);
-                    if (snapshot != null) { RememberTicker(snapshot); results.Add(snapshot); }
+                    snapshot = item == null ? null : ToOrderSnapshot(item);
                 }
-                catch (Trading212ApiException ex) when (ex.Status == HttpStatusCode.NotFound)
-                {
-                    // A working order that has left the book has either filled or been cancelled,
-                    // and only the history can say which and at what price. If history cannot find
-                    // it either, nothing is returned: the caller treats absence as "still unproven".
-                    var historical = await FindInHistoryAsync(id, ct);
-                    if (historical != null) results.Add(historical);
-                }
+                catch (Trading212ApiException ex) when (ex.Status == HttpStatusCode.NotFound) { leftBook = true; }
+
+                // A working order that has left the book has either filled or been cancelled, and only
+                // the history can say which and at what price. If history cannot say yet, nothing is
+                // returned: the caller treats absence as "still unproven".
+                if (leftBook) snapshot = await FindInHistoryAsync(id, NoteBookState(id, LeftBook), 0m, ct);
+                else if (snapshot != null) snapshot = await WithFillPriceAsync(snapshot, ct);
+                if (snapshot != null) results.Add(snapshot);
             }
             return results;
         }
 
-        private void RememberTicker(VenueOrderSnapshot order)
+        /// <summary>Record what the book says about an order; returns when it last changed.</summary>
+        private DateTime NoteBookState(string id, decimal filled)
+            => bookStates.AddOrUpdate(id, _ => (filled, DateTime.MinValue),
+                (_, known) => known.Filled == filled ? known : (filled, clock())).SinceUtc;
+
+        /// <summary>
+        /// The book reports filled quantities but not always a price. A fill passed on without one is
+        /// recorded as done and never booked, so its price comes from history, and until history has it
+        /// nothing is returned for the order.
+        /// </summary>
+        private async Task<VenueOrderSnapshot?> WithFillPriceAsync(VenueOrderSnapshot order, CancellationToken ct)
         {
-            if (!string.IsNullOrWhiteSpace(order.VenueSymbol)) tickerByOrderId[order.VenueOrderId] = order.VenueSymbol;
+            var since = NoteBookState(order.VenueOrderId, order.FilledQuantity);
+            bool unpriced = order.AverageFillPrice is not > 0m
+                            && (order.FilledQuantity > 0m || order.Status == OrderStatus.Filled);
+            return unpriced ? await FindInHistoryAsync(order.VenueOrderId, since, order.FilledQuantity, ct) : order;
         }
 
-        private void RememberFinished(VenueOrderSnapshot order)
+        private static bool IsFinal(OrderStatus status) => status is OrderStatus.Filled or OrderStatus.Cancelled or OrderStatus.Rejected;
+
+        private VenueOrderSnapshot? KnownFinished(string id)
         {
-            if (order.Status is not (OrderStatus.Filled or OrderStatus.Cancelled or OrderStatus.Rejected)) return;
-            if (finishedOrders.Count > 2000) finishedOrders.Clear();
-            finishedOrders[order.VenueOrderId] = order;
+            lock (historyOrders)
+                return historyOrders.TryGetValue(id, out var known) && IsFinal(known.Row.Status) ? known.Resolve() : null;
         }
 
-        /// <summary>Walk the newest history pages for one order id. With the ticker known, the newest
-        /// page for that ticker holds any recent order; without it (after a restart) a few are walked.</summary>
-        private async Task<VenueOrderSnapshot?> FindInHistoryAsync(string id, CancellationToken ct)
+        private bool InHistory(string id) { lock (historyOrders) return historyOrders.ContainsKey(id); }
+
+        /// <summary>What the pages read so far prove about an order: its final outcome, or a fill of at
+        /// least the quantity the book reported, or the row as it stood after the order left the book.</summary>
+        private VenueOrderSnapshot? KnownFromHistory(string id, DateTime sinceUtc, decimal minFilled)
         {
-            bool tickerKnown = tickerByOrderId.TryGetValue(id, out var ticker);
-            int pages = tickerKnown ? 1 : MaxHistoryPages;
-            VenueOrderSnapshot? found = null;
-            string? path = HistoryPath(ticker);
-            for (int page = 0; page < pages && path != null && found == null; page++)
+            lock (historyOrders)
             {
-                var response = await GetAsync(path, ct);
-                foreach (var order in ReadHistoryPage(response))
-                {
-                    RememberFinished(order);
-                    if (order.VenueOrderId == id) found = order;
-                }
-                path = NextHistoryPath(response);
+                if (!historyOrders.TryGetValue(id, out var known) || known.Resolve() is not { } order) return null;
+                if (order.FilledQuantity < minFilled) return null;
+                return IsFinal(order.Status) || minFilled > 0m || known.ReadUtc >= sinceUtc ? order : null;
             }
-            return found;
+        }
+
+        /// <summary>
+        /// Look for one order in history, reading on only while a page could still hold it and this pass
+        /// has pages left. Null means not proven yet; the next pass carries on from there.
+        /// </summary>
+        private async Task<VenueOrderSnapshot?> FindInHistoryAsync(string id, DateTime sinceUtc, decimal minFilled, CancellationToken ct)
+        {
+            await historyLock.WaitAsync(ct);
+            try
+            {
+                while (true)
+                {
+                    if (KnownFromHistory(id, sinceUtc, minFilled) is { } found) return found;
+                    string? page = NewestHistoryPage;
+                    if (NewestPageIsCurrent(sinceUtc))
+                    {
+                        // An order that changed a moment ago belongs on the newest page. If it is not
+                        // there yet, older pages will not have it; the next pass reads the newest again.
+                        if (clock() - sinceUtc < HistoryPass && !InHistory(id)) return null;
+                        page = NextWalkPage(sinceUtc);
+                    }
+                    if (page == null || !await TryReadHistoryPageAsync(page, ct)) return null;
+                }
+            }
+            finally { historyLock.Release(); }
+        }
+
+        /// <summary>Read history back to a point in time. False while pages are still missing; true once
+        /// they are read, or when this key cannot read history and the book is all there is.</summary>
+        private async Task<bool> ReadHistoryBackToAsync(DateTime oldestUtc, DateTime sinceUtc, CancellationToken ct)
+        {
+            await historyLock.WaitAsync(ct);
+            try
+            {
+                while (true)
+                {
+                    string? page = NewestHistoryPage;
+                    if (NewestPageIsCurrent(sinceUtc))
+                    {
+                        if (newestPage.OldestUtc < oldestUtc) return true;
+                        page = NextWalkPage(sinceUtc);
+                        if (page == null || walk.OldestUtc < oldestUtc) return true;
+                    }
+                    if (!await TryReadHistoryPageAsync(page, ct)) return HistoryRefused;
+                }
+            }
+            finally { historyLock.Release(); }
+        }
+
+        private bool HistoryRefused => clock() < historyRefusedUntilUtc;
+
+        private bool NewestPageIsCurrent(DateTime sinceUtc)
+            => newestPage.StartedUtc >= sinceUtc && newestPage.StartedUtc != default && clock() - newestPage.StartedUtc <= HistoryPass;
+
+        /// <summary>The next older page, or null when all of them are read. If the order changed after the
+        /// walk began, the pages behind it prove nothing and the walk starts over, once per change.</summary>
+        private string? NextWalkPage(DateTime sinceUtc)
+        {
+            if (walk.StartedUtc < sinceUtc) walk = newestPage;
+            return walk.NextPage;
+        }
+
+        /// <summary>Read one page of history into <see cref="historyOrders"/>. False when this pass has
+        /// used its pages or the key may not read history.</summary>
+        private async Task<bool> TryReadHistoryPageAsync(string path, CancellationToken ct)
+        {
+            if (HistoryRefused) return false;
+            if (clock() - passStartedUtc > HistoryPass) { passStartedUtc = clock(); passPages = 0; }
+            if (passPages >= HistoryPagesPerPass) return false;
+            passPages++;
+
+            await PaceAsync(path, ct);
+            var readUtc = clock();
+            using var request = Build(HttpMethod.Get, path);
+            using var response = await http.SendAsync(request, ct);
+            string text = await response.Content.ReadAsStringAsync(ct);
+            string described = Describe(response.StatusCode, text);
+            if (response.StatusCode == HttpStatusCode.Forbidden)
+            {
+                // History has a scope of its own. A key without it is still good for everything else,
+                // so this must not count towards the credential breaker.
+                historyRefusedUntilUtc = clock() + HistoryRefusalHold;
+                MarkFailed("t212-history", "This Trading 212 key cannot read order history (403), so orders that have left the "
+                    + "book cannot be confirmed or booked. Give the key the history:orders scope, then use Reconnect venues.");
+                return false;
+            }
+            NoteOutcome(response, described);
+            if (!response.IsSuccessStatusCode)
+            {
+                MarkFailed("t212-history", described);
+                if (response.StatusCode == HttpStatusCode.Unauthorized) MarkFailed("t212-rest", described);
+                throw new Trading212ApiException(described, response.StatusCode);
+            }
+            MarkOk("t212-history");
+
+            var body = string.IsNullOrWhiteSpace(text) ? null : JObject.Parse(text);
+            bool meetsKnown;
+            DateTime oldest;
+            lock (historyOrders) (meetsKnown, oldest) = ReadHistoryPage(body, historyOrders, readUtc);
+            var cursor = new HistoryCursor(NextHistoryPath(body), oldest, readUtc);
+            if (path == NewestHistoryPage)
+            {
+                newestPage = cursor;
+                // More new rows than one page holds: walk down again rather than leave a gap.
+                if (walk.StartedUtc == default || (!meetsKnown && cursor.NextPage != null)) walk = cursor;
+            }
+            else walk = cursor with { StartedUtc = walk.StartedUtc };
+            return true;
         }
 
         /// <summary>
@@ -412,22 +573,30 @@ namespace Omnipotent.Services.OmniTrader.Venues
         /// </summary>
         private async Task<VenueOrderSnapshot?> FindSubmittedOrderAsync(string clientReference, PendingSubmission submission, CancellationToken ct)
         {
-            var candidates = new List<VenueOrderSnapshot>(await GetWorkingOrdersAsync(ct));
-            var response = await GetAsync(HistoryPath(submission.Ticker), ct);
-            foreach (var order in ReadHistoryPage(response))
-            {
-                RememberFinished(order);
-                candidates.Add(order);
-            }
+            bool OtherPlatformOrder(string id) => platformOrderIds.ContainsKey(id);
 
-            var match = MatchSubmission(submission, candidates, id => platformOrderIds.ContainsKey(id));
+            var book = await GetWorkingOrdersAsync(ct);
+            if (MatchSubmission(submission, book, OtherPlatformOrder) == null) submission.NotOnBookSinceUtc ??= clock();
+            var since = submission.NotOnBookSinceUtc ?? submission.SubmittedUtc;
+
+            if (!await ReadHistoryBackToAsync(submission.SubmittedUtc - SubmissionMatchBefore, since, ct)) return null;
+            var candidates = new List<VenueOrderSnapshot>(book);
+            lock (historyOrders) candidates.AddRange(historyOrders.Values.Select(o => o.Row));
+
+            var match = MatchSubmission(submission, candidates, OtherPlatformOrder);
+            if (match == null) return null;
+            // A history row matches on what was ordered; its fills are added up separately.
+            match = book.Contains(match)
+                ? await WithFillPriceAsync(match, ct)
+                : await FindInHistoryAsync(match.VenueOrderId, since, 0m, ct);
             if (match == null) return null;
 
             platformOrderIds[match.VenueOrderId] = 0;
-            tickerByOrderId[match.VenueOrderId] = submission.Ticker;
             unresolvedSubmissions.TryRemove(clientReference, out _);
             return match;
         }
+
+        private static readonly TimeSpan SubmissionMatchBefore = TimeSpan.FromMinutes(2);
 
         internal static VenueOrderSnapshot? MatchSubmission(PendingSubmission submission, IEnumerable<VenueOrderSnapshot> candidates, Func<string, bool> isOtherPlatformOrder)
         {
@@ -436,18 +605,15 @@ namespace Omnipotent.Services.OmniTrader.Venues
                             && o.Side == submission.Side
                             && Math.Abs(o.Quantity - submission.Quantity) < 0.00000001m
                             && o.CreatedUtc is { } created
-                            && created >= submission.SubmittedUtc.AddMinutes(-2)
+                            && created >= submission.SubmittedUtc - SubmissionMatchBefore
                             && created <= submission.SubmittedUtc.AddMinutes(5)
                             && !isOtherPlatformOrder(o.VenueOrderId))
                 .GroupBy(o => o.VenueOrderId)
                 // The same order can be on the book and in history mid-transition; history is final.
-                .Select(g => g.OrderByDescending(o => o.Status is OrderStatus.Filled or OrderStatus.Cancelled or OrderStatus.Rejected).First())
+                .Select(g => g.OrderByDescending(o => IsFinal(o.Status)).First())
                 .ToList();
             return matches.Count == 1 ? matches[0] : null;
         }
-
-        private static string HistoryPath(string? ticker)
-            => "/equity/history/orders?limit=50" + (string.IsNullOrWhiteSpace(ticker) ? "" : "&ticker=" + Uri.EscapeDataString(ticker));
 
         /// <summary>T212 returns the next page as a path from the API root (`/api/v0/equity/…`).</summary>
         internal static string? NextHistoryPath(JObject? response)
@@ -455,56 +621,116 @@ namespace Omnipotent.Services.OmniTrader.Venues
             string? next = response?["nextPagePath"]?.Value<string>();
             if (string.IsNullOrWhiteSpace(next)) return null;
             int at = next.IndexOf("/equity/", StringComparison.OrdinalIgnoreCase);
-            return at < 0 ? null : next[at..];
-        }
-
-        internal static IEnumerable<VenueOrderSnapshot> ReadHistoryPage(JObject? response)
-        {
-            if (response?["items"] is not JArray items) yield break;
-            foreach (var item in items)
-            {
-                var snapshot = ToHistoricalOrderSnapshot(item);
-                if (snapshot != null) yield return snapshot;
-            }
+            // Taking an unfamiliar form for the last page would wrongly prove older orders absent.
+            return at >= 0 ? next[at..] : "/equity/history/orders?" + next.TrimStart('?');
         }
 
         /// <summary>
-        /// One row of order history. The current API nests it as <c>{ order, fill }</c>; the older
-        /// flat form (<c>orderedQuantity</c>, <c>fillPrice</c>, <c>dateCreated</c>) is still read so a
-        /// response in either shape resolves the order.
+        /// Fold one page of history into the orders already read. T212 returns a row per fill, so an
+        /// order filled in parts spans several rows and possibly several pages. Returns whether the page
+        /// reached rows that were known before it, and the age of its last row.
         /// </summary>
-        internal static VenueOrderSnapshot? ToHistoricalOrderSnapshot(JToken item)
+        internal static (bool MeetsKnown, DateTime OldestUtc) ReadHistoryPage(JObject? response, Dictionary<string, HistoryOrder> orders, DateTime readUtc)
         {
-            var order = item["order"] as JObject ?? item as JObject;
-            if (order == null) return null;
-            var fill = item["fill"] as JObject;
+            bool meetsKnown = false;
+            var oldest = DateTime.MinValue;
+            foreach (var item in response?["items"] as JArray ?? new JArray())
+            {
+                if ((item["order"] as JObject ?? item as JObject) is not { } order) continue;
+                string? id = order["id"]?.Value<string>();
+                if (string.IsNullOrWhiteSpace(id)) continue;
 
-            string? id = order["id"]?.Value<string>();
-            if (string.IsNullOrWhiteSpace(id)) return null;
+                var row = ToHistoryRow(id!, order);
+                if (!orders.TryGetValue(id!, out var known)) orders[id!] = known = new HistoryOrder(row);
+                meetsKnown |= known.Add(row, order, item["fill"] as JObject, readUtc);
+                oldest = row.CreatedUtc ?? DateTime.MaxValue;
+            }
+            return (meetsKnown, oldest);
+        }
+
+        /// <summary>
+        /// The order part of a history row, without its fill. The current API nests it as
+        /// <c>{ order, fill }</c>; the older flat form (<c>orderedQuantity</c>, <c>fillPrice</c>,
+        /// <c>dateCreated</c>) is still read so a response in either shape resolves the order.
+        /// </summary>
+        private static VenueOrderSnapshot ToHistoryRow(string id, JObject order)
+        {
             decimal quantity = order["quantity"]?.Value<decimal?>() ?? order["orderedQuantity"]?.Value<decimal?>() ?? 0m;
-            decimal filled = order["filledQuantity"]?.Value<decimal?>() ?? fill?["quantity"]?.Value<decimal?>() ?? 0m;
-            decimal filledValue = order["filledValue"]?.Value<decimal?>() ?? 0m;
-            decimal? fillPrice = fill?["price"]?.Value<decimal?>() ?? order["fillPrice"]?.Value<decimal?>();
             string status = order["status"]?.Value<string>() ?? "";
             string? side = order["side"]?.Value<string>();
-            var created = order["createdAt"]?.Value<DateTime?>() ?? order["dateCreated"]?.Value<DateTime?>();
-
             return new VenueOrderSnapshot
             {
                 Venue = VenueId.Trading212,
-                VenueOrderId = id!,
+                VenueOrderId = id,
                 VenueSymbol = order["instrument"]?["ticker"]?.Value<string>()
                               ?? order["ticker"]?.Value<string>() ?? "",
                 Side = side != null
                     ? (side.Equals("SELL", StringComparison.OrdinalIgnoreCase) ? OrderSide.Sell : OrderSide.Buy)
                     : (quantity >= 0m ? OrderSide.Buy : OrderSide.Sell),
                 Quantity = Math.Abs(quantity),
-                FilledQuantity = Math.Abs(filled),
-                AverageFillPrice = fillPrice is > 0m ? fillPrice
-                    : filled != 0m && filledValue != 0m ? Math.Abs(filledValue / filled) : null,
                 Status = MapStatus(status),
-                CreatedUtc = AsUtc(created),
+                CreatedUtc = AsUtc(order["createdAt"]?.Value<DateTime?>() ?? order["dateCreated"]?.Value<DateTime?>()),
                 Reason = status
+            };
+        }
+
+        /// <summary>One order as history tells it: its latest row and every fill seen for it.</summary>
+        internal sealed class HistoryOrder(VenueOrderSnapshot row)
+        {
+            private readonly Dictionary<string, (decimal? Quantity, decimal Price)> fills = new();
+            private readonly HashSet<string> rows = new();
+            private decimal? filledQuantity;
+            private decimal filledValue;
+
+            public VenueOrderSnapshot Row { get; private set; } = row;
+            public DateTime ReadUtc { get; private set; }
+
+            /// <summary>Fold in one row. True when that row had been read before.</summary>
+            public bool Add(VenueOrderSnapshot latest, JObject order, JObject? fill, DateTime readUtc)
+            {
+                ReadUtc = readUtc;
+                if (!IsFinal(Row.Status) || IsFinal(latest.Status)) Row = latest;
+                if (order["filledQuantity"]?.Value<decimal?>() is { } filled)
+                    filledQuantity = Math.Max(filledQuantity ?? 0m, Math.Abs(filled));
+                if (order["filledValue"]?.Value<decimal?>() is { } value && value != 0m) filledValue = Math.Abs(value);
+
+                decimal? price = fill?["price"]?.Value<decimal?>() ?? order["fillPrice"]?.Value<decimal?>();
+                string fillId = fill?["id"]?.Value<string>() ?? order["fillId"]?.Value<string>() ?? "";
+                decimal? quantity = fill?["quantity"]?.Value<decimal?>();
+                if (price is > 0m) fills[fillId] = (quantity is { } q ? Math.Abs(q) : null, price.Value);
+                return !rows.Add(fillId);
+            }
+
+            /// <summary>The order with its whole filled quantity at the weighted average price of its
+            /// fills, or null while part of that quantity still has no price.</summary>
+            public VenueOrderSnapshot? Resolve()
+            {
+                bool weighed = fills.Count > 0 && fills.Values.All(f => f.Quantity.HasValue);
+                decimal found = weighed ? fills.Values.Sum(f => f.Quantity!.Value) : 0m;
+                decimal filled = filledQuantity is > 0m ? filledQuantity.Value
+                    : Row.Status == OrderStatus.Filled ? Row.Quantity : found;
+                if (filled <= 0m) return Row.Status == OrderStatus.Filled || fills.Count > 0 ? null : Snapshot(0m, null);
+
+                decimal? price = null;
+                if (weighed && found > 0m && found >= filled - 0.000001m)
+                    price = fills.Values.Sum(f => f.Quantity!.Value * f.Price) / found;
+                else if (!weighed && fills.Count == 1) price = fills.Values.First().Price;
+                else if (fills.Count == 0 && filledValue > 0m) price = filledValue / filled;
+                return price is > 0m ? Snapshot(filled, price) : null;
+            }
+
+            private VenueOrderSnapshot Snapshot(decimal filled, decimal? price) => new()
+            {
+                Venue = Row.Venue,
+                VenueOrderId = Row.VenueOrderId,
+                VenueSymbol = Row.VenueSymbol,
+                Side = Row.Side,
+                Quantity = Row.Quantity,
+                FilledQuantity = filled,
+                AverageFillPrice = price,
+                Status = Row.Status,
+                CreatedUtc = Row.CreatedUtc,
+                Reason = Row.Reason
             };
         }
 
@@ -535,7 +761,7 @@ namespace Omnipotent.Services.OmniTrader.Venues
 
             // Recorded before the request goes out, so a timeout or 5xx can still be traced to the
             // order it may have placed; dropped again the moment the outcome is proven.
-            unresolvedSubmissions[clientReference] = new PendingSubmission(request.Symbol, request.Side, request.Qty, DateTime.UtcNow);
+            unresolvedSubmissions[clientReference] = new PendingSubmission(request.Symbol, request.Side, request.Qty, clock());
             try
             {
                 var response = await PostAsync(path, body, ct);
@@ -545,7 +771,7 @@ namespace Omnipotent.Services.OmniTrader.Venues
                     return VenueSubmissionResult.Unknown("Trading 212 accepted the request but returned no order id.", clientReference);
                 unresolvedSubmissions.TryRemove(clientReference, out _);
                 platformOrderIds[id!] = 0;
-                tickerByOrderId[id!] = request.Symbol;
+                NoteBookState(id!, 0m);
                 return VenueSubmissionResult.Accepted(id!, clientReference);
             }
             catch (Trading212ApiException ex) when (ex.Status is HttpStatusCode.BadRequest or HttpStatusCode.Unauthorized
@@ -636,7 +862,10 @@ namespace Omnipotent.Services.OmniTrader.Venues
             NoteOutcome(response, Describe(response.StatusCode, text));
             if (!response.IsSuccessStatusCode)
             {
-                MarkFailed("t212-rest", Describe(response.StatusCode, text));
+                // "No such order" is a proper answer, given for every order that has left the book.
+                // Marking the channel down for it would block new orders.
+                if (response.StatusCode == HttpStatusCode.NotFound) MarkOk("t212-rest");
+                else MarkFailed("t212-rest", Describe(response.StatusCode, text));
                 throw new Trading212ApiException(Describe(response.StatusCode, text), response.StatusCode);
             }
             MarkOk("t212-rest");
@@ -738,7 +967,7 @@ namespace Omnipotent.Services.OmniTrader.Venues
             await paceLock.WaitAsync(ct);
             try
             {
-                var now = DateTime.UtcNow;
+                var now = clock();
                 wait = lastCallUtc.TryGetValue(limit.Bucket, out var last)
                     ? limit.MinInterval - (now - last)
                     : TimeSpan.Zero;
@@ -748,7 +977,7 @@ namespace Omnipotent.Services.OmniTrader.Venues
             }
             finally { paceLock.Release(); }
 
-            if (wait > TimeSpan.Zero) await Task.Delay(wait, ct);
+            if (wait > TimeSpan.Zero) await delay(wait, ct);
         }
 
         private void MarkOk(string channel)

@@ -7,6 +7,13 @@ namespace Omnipotent.Tests.OmniTrader.AuditFixes.P049
 {
     public class Trading212AdapterAuditTests
     {
+        private static VenueOrderSnapshot Single(params JObject[] rows)
+        {
+            var orders = new Dictionary<string, Trading212VenueAdapter.HistoryOrder>();
+            Trading212VenueAdapter.ReadHistoryPage(new JObject { ["items"] = new JArray(rows) }, orders, DateTime.UtcNow);
+            return Assert.Single(orders).Value.Resolve()!;
+        }
+
         private static JObject Json(string text) => JObject.Parse(text.Replace('\'', '"'));
 
         [Fact]
@@ -19,7 +26,7 @@ namespace Omnipotent.Tests.OmniTrader.AuditFixes.P049
                 'fill': { 'id': 1, 'price': 190.5, 'quantity': 3, 'filledAt': '2026-12-01T10:00:01Z' } } ],
                 'nextPagePath': '/api/v0/equity/history/orders?limit=50&cursor=99' }");
 
-            var order = Assert.Single(Trading212VenueAdapter.ReadHistoryPage(page));
+            var order = Single((JObject)page["items"]![0]!);
 
             Assert.Equal("4242", order.VenueOrderId);
             Assert.Equal("AAPL_US_EQ", order.VenueSymbol);
@@ -37,7 +44,7 @@ namespace Omnipotent.Tests.OmniTrader.AuditFixes.P049
             var row = Json(@"{ 'id': 77, 'ticker': 'VUSAl_EQ', 'orderedQuantity': -2, 'filledQuantity': -2,
                                'fillPrice': 80.25, 'status': 'FILLED', 'dateCreated': '2026-12-01T10:00:00Z' }");
 
-            var order = Trading212VenueAdapter.ToHistoricalOrderSnapshot(row)!;
+            var order = Single(row);
 
             Assert.Equal(OrderSide.Sell, order.Side);
             Assert.Equal(2m, order.Quantity);
