@@ -102,6 +102,67 @@ namespace Omnipotent.Tests.AuditFixes.P035KliveAgent
             Assert.False(Assert.Single(call.Voice.Recorded).Final);
         }
 
+        [Fact]
+        public async Task ReattachedSidebandsThatDropAtOnce_EndTheCallAfterAFewTries()
+        {
+            // OpenAI accepts every attach and closes it at once, even after a replayed or new event.
+            var first = new FakeSideband();
+            await using var call = await Call.StartAsync(async (attempt, _) =>
+            {
+                if (attempt == 1) return first;
+                var dead = new FakeSideband();
+                dead.Push(new JObject { ["type"] = "session.started", ["event_id"] = "evt_started_" + attempt });
+                await dead.DisposeAsync();
+                return dead;
+            });
+            await UntilAsync(() => call.Voice.Attaches == 1);
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            await first.DisposeAsync();
+            await UntilAsync(() => call.Browser.Closed.Count > 0);
+
+            Assert.True(clock.ElapsedMilliseconds >= 1400, $"No growing wait between the attaches: {clock.ElapsedMilliseconds} ms.");
+            await Task.Delay(500);        // nothing goes on attaching afterwards
+            Assert.Equal(4, call.Voice.Attaches);
+            Assert.Equal(new[] { "connection_lost" }, call.Browser.Closed);
+            Assert.False(Assert.Single(call.Voice.Recorded).Final);
+            await call.DisposeAsync();    // the page leaving does not book it again
+            Assert.Single(call.Voice.Recorded);
+        }
+
+        [Fact]
+        public async Task HangingUpBetweenQuickDrops_StillBooksTheFinalUsage()
+        {
+            FakeSideband first = new(), dead = new(), working = new();
+            await dead.DisposeAsync();
+            var call = await Call.StartAsync((attempt, _) => Task.FromResult(attempt switch { 1 => first, 2 => dead, _ => working }));
+            await UntilAsync(() => call.Voice.Attaches == 1);
+            await first.DisposeAsync();
+            await UntilAsync(() => call.Voice.Attaches == 2);
+            await Task.Delay(100);        // now waiting to attach a third time
+            await call.DisposeAsync();
+
+            Assert.Equal(3, call.Voice.Attaches);
+            Assert.Contains(working.Commands, c => c.Type == "session.close");
+            Assert.True(Assert.Single(call.Voice.Recorded).Final);
+        }
+
+        [Fact]
+        public async Task ReattachedSidebandsThatStayUp_DoNotCountTowardsGivingUp()
+        {
+            var sidebands = Enumerable.Range(0, 7).Select(_ => new FakeSideband()).ToArray();
+            await using var call = await Call.StartAsync((attempt, _) => Task.FromResult(sidebands[attempt - 1]),
+                steadyAfter: TimeSpan.FromMilliseconds(100));
+            for (int i = 0; i < 6; i++)
+            {
+                await UntilAsync(() => call.Voice.Attaches == i + 1);
+                await Task.Delay(250);
+                await sidebands[i].DisposeAsync();
+            }
+            await UntilAsync(() => call.Voice.Attaches == 7);
+            Assert.Empty(call.Browser.Closed);
+            Assert.Empty(call.Voice.Recorded);
+        }
+
         private static async Task UntilAsync(Func<bool> condition, int timeoutMs = 8000)
         {
             var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
@@ -120,11 +181,11 @@ namespace Omnipotent.Tests.AuditFixes.P035KliveAgent
             internal KliveAgentVoiceSession Session { get; private set; } = null!;
             private Task run = Task.CompletedTask;
 
-            internal static Task<Call> StartAsync(Func<int, CancellationToken, Task<FakeSideband>> attach)
+            internal static Task<Call> StartAsync(Func<int, CancellationToken, Task<FakeSideband>> attach, TimeSpan? steadyAfter = null)
             {
                 var call = new Call { Voice = new ScriptedVoice(attach) };
                 call.Session = new KliveAgentVoiceSession(call.Backend, call.Voice, call.Browser, "conv-" + Guid.NewGuid().ToString("N"),
-                    KliveAgentVoiceSessionTests.Settings());
+                    KliveAgentVoiceSessionTests.Settings()) { SteadyAfter = steadyAfter ?? TimeSpan.FromSeconds(10) };
                 call.run = Task.Run(call.Session.RunAsync);
                 call.Browser.FromPage(new { t = "offer", sdp = "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\n" });
                 return Task.FromResult(call);
@@ -167,7 +228,11 @@ namespace Omnipotent.Tests.AuditFixes.P035KliveAgent
         private sealed class PageSocket : WebSocket
         {
             private readonly Channel<byte[]?> incoming = Channel.CreateUnbounded<byte[]?>();
+            private readonly List<string> closed = new();
             private WebSocketState state = WebSocketState.Open;
+
+            /// <summary>The reasons of the "closed" messages the page was sent.</summary>
+            internal IReadOnlyList<string> Closed { get { lock (closed) return closed.ToList(); } }
 
             internal void FromPage(object message) => incoming.Writer.TryWrite(Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(message)));
             internal void Leave() => incoming.Writer.TryWrite(null);
@@ -186,7 +251,11 @@ namespace Omnipotent.Tests.AuditFixes.P035KliveAgent
             public override Task CloseOutputAsync(WebSocketCloseStatus status, string? description, CancellationToken cancellationToken)
                 => CloseAsync(status, description, cancellationToken);
             public override Task SendAsync(ArraySegment<byte> buffer, WebSocketMessageType type, bool end, CancellationToken cancellationToken)
-                => Task.CompletedTask;
+            {
+                var message = JObject.Parse(Encoding.UTF8.GetString(buffer));
+                if ((string?)message["t"] == "closed") lock (closed) closed.Add((string?)message["reason"] ?? "");
+                return Task.CompletedTask;
+            }
             public override async Task<WebSocketReceiveResult> ReceiveAsync(ArraySegment<byte> buffer, CancellationToken cancellationToken)
             {
                 var message = await incoming.Reader.ReadAsync(cancellationToken);

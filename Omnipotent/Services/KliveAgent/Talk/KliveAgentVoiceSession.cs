@@ -48,6 +48,9 @@ internal sealed class KliveAgentVoiceSession : ITalkListener
     // Tries at attaching the sideband (at start, and again when it drops mid-call). Only the sideband hears
     // GPT-Live's final usage, so giving up early books an estimate while the call keeps billing.
     private const int AttachAttempts = 3;
+    /// <summary>A re-attached sideband that stays up this long is working again; one that drops sooner counts
+    /// towards giving up. Time decides, not events: an attach replays the call, so a dead one can deliver some.</summary>
+    internal TimeSpan SteadyAfter { get; init; } = TimeSpan.FromSeconds(10);
     /// <summary>How long a close waits for a start or attach in progress, so the session can be told to close.</summary>
     internal static readonly TimeSpan CloseWaitsForAttach = TimeSpan.FromSeconds(5);
     /// <summary>GPT-Live events remembered across attaches; an attach replays what the last one already gave.</summary>
@@ -392,6 +395,8 @@ internal sealed class KliveAgentVoiceSession : ITalkListener
 
     private async Task SidebandLoopAsync(IOpenAILiveSideband live)
     {
+        int quickDrops = 0;           // re-attached sidebands in a row that dropped before SteadyAfter
+        long reattachedTicks = 0;     // 0 while on the call's first sideband
         while (true)
         {
             try
@@ -404,6 +409,8 @@ internal sealed class KliveAgentVoiceSession : ITalkListener
             }
             catch (OperationCanceledException) { }
             catch (Exception ex) { backend.LogError(ex, "[KliveAgent] Voice: the GPT-Live sideband failed."); }
+            if (reattachedTicks != 0)
+                quickDrops = Stopwatch.GetElapsedTime(reattachedTicks) >= SteadyAfter ? 0 : quickDrops + 1;
 
             string id;
             var attach = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -421,11 +428,17 @@ internal sealed class KliveAgentVoiceSession : ITalkListener
             {
                 try { await live.DisposeAsync(); } catch { }
                 IOpenAILiveSideband? again = null;
-                try { again = await AttachWithRetryAsync(id, liveLifetime.Token); }
+                try
+                {
+                    if (quickDrops >= AttachAttempts)
+                        throw new OpenAILiveException($"GPT-Live accepted the sideband {quickDrops} times and dropped it again each time.");
+                    if (quickDrops > 0) await Task.Delay(TimeSpan.FromMilliseconds(500 * quickDrops), liveLifetime.Token);
+                    again = await AttachWithRetryAsync(id, liveLifetime.Token);
+                }
                 catch (OperationCanceledException) when (liveLifetime.IsCancellationRequested) { }
                 catch (Exception ex)
                 {
-                    backend.LogError(ex, "[KliveAgent] Voice: could not attach to GPT-Live again after the sideband dropped.");
+                    backend.LogError(ex, "[KliveAgent] Voice: could not stay attached to GPT-Live after the sideband dropped.");
                 }
                 if (again != null)
                 {
@@ -442,6 +455,7 @@ internal sealed class KliveAgentVoiceSession : ITalkListener
                         return;
                     }
                     live = again;
+                    reattachedTicks = Stopwatch.GetTimestamp();
                     continue;
                 }
 
