@@ -121,7 +121,8 @@ namespace Omnipotent.Services.KliveAgent
                     if (socket.State != System.Net.WebSockets.WebSocketState.Open) return;
                     var profiles = service.GetActiveServices().OfType<Omnipotent.Profiles.KMProfileManager>().FirstOrDefault();
                     if (profiles == null || !profiles.IsLoaded) continue; // can't judge right now; never drop on that
-                    var auth = profiles.Authenticate(credential);
+                    // touch: false, or the check would itself keep extending the session it is checking.
+                    var auth = profiles.Authenticate(credential, touch: false);
                     if (auth.Profile != null && AccessEvaluator.Can(auth.Profile, KliveAgentPerms.ChatUse)) continue;
 
                     await service.ServiceLog($"[KliveAgent] Talk session closed: {(auth.Profile == null ? "its sign-in is no longer valid" : auth.Profile.Name + " no longer has chat access")}.");
