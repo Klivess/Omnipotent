@@ -28,11 +28,10 @@ namespace Omnipotent.Services.Tripwires
         // Link index and overview loads are numbered as they start, so one that read before a change can't land after it.
         private long refreshTicket, linksApplied, overviewApplied;
         private readonly object refreshGate = new();
-        private List<TripwireIpCount>? ipCounts;
-        private DateTimeOffset ipCountsUtc;
-        // A public link can be scripted: per-address and per-tripwire budgets keep a flood out of the queue and the DMs.
-        private readonly TripwireRateLimiter addressLimiter = new(limit: 20, window: TimeSpan.FromMinutes(1), maxKeys: 50_000);
-        private readonly TripwireRateLimiter tripwireLimiter = new(limit: 300, window: TimeSpan.FromMinutes(1), maxKeys: 10_000);
+        // Per-address counts group every retained event, so a dirty 5 s tick reuses the last read for up to a minute.
+        private readonly TripwireIpCountCache ipCounts;
+        // A public link can be scripted: these budgets keep a flood out of the queue and the DMs.
+        private readonly TripwireVisitBudget visitBudget = new();
         private readonly TripwireRateLimiter alertLimiter = new(limit: 60, window: TimeSpan.FromHours(1), maxKeys: 10_000);
         private readonly SemaphoreSlim enrichGate = new(8, 8);
         private int enrichPending;
@@ -49,6 +48,7 @@ namespace Omnipotent.Services.Tripwires
             name = "Tripwires";
             threadAnteriority = ThreadAnteriority.Standard;
             geoResolver = new TripwireGeoResolver(Health);
+            ipCounts = new TripwireIpCountCache(ct => Store.GetIpCountsAsync(ct));
         }
 
         protected override async void ServiceMain()
@@ -117,9 +117,14 @@ namespace Omnipotent.Services.Tripwires
             var settings = tripwire.Settings;
             string ip = OmniDefenceService.ExtractClientIp(req.req);
             // Over budget: the visitor is still sent on, but nothing is queued, looked up or alerted.
-            bool record = addressLimiter.TryTake(tripwire.Id + "|" + TripwireRateLimiter.AddressKey(ip), now)
-                && tripwireLimiter.TryTake(tripwire.Id, now);
-            if (!record) Health.RateLimited();
+            string? spent = visitBudget.TryTake(tripwire.Id, ip, now);
+            bool record = spent == null;
+            if (!record)
+            {
+                Health.RateLimited();
+                if (visitBudget.ShouldReport(tripwire.Id, now))
+                    _ = ServiceLog($"Visits to tripwire {tripwire.Name} are being sent on without being recorded: its budget of {spent} is spent.");
+            }
             // Two visitors racing for the last trip: the one that loses is a visit to a closed tripwire.
             else if (verdict.Count == TripwireCount.Trip && !Links.TryReserve(tripwire))
                 verdict = verdict with { ClosedReason = "limit", Count = TripwireCount.Closed };
@@ -561,7 +566,9 @@ namespace Omnipotent.Services.Tripwires
             }
             await ReloadLinksAsync(ct);
             Interlocked.Exchange(ref overviewDirty, 1);
-            await RebuildOverviewAsync(ct, refreshIpCounts: true);
+            // Before the overview takes its ticket, so no overview numbered after this one can be built from older counts.
+            await ipCounts.GetAsync(refresh: true, ct);
+            await RebuildOverviewAsync(ct);
         }
 
         /// <summary>Reloads the redirect's link index; a load that started before a newer one finished is dropped.</summary>
@@ -578,9 +585,9 @@ namespace Omnipotent.Services.Tripwires
         }
 
         internal async Task<TripwireOverviewModel> GetOverviewAsync(CancellationToken ct = default)
-            => overview ?? await RebuildOverviewAsync(ct, refreshIpCounts: true);
+            => overview ?? await RebuildOverviewAsync(ct);
 
-        private async Task<TripwireOverviewModel> RebuildOverviewAsync(CancellationToken ct, bool refreshIpCounts = false)
+        private async Task<TripwireOverviewModel> RebuildOverviewAsync(CancellationToken ct)
         {
             long ticket = Interlocked.Increment(ref refreshTicket);
             Interlocked.Exchange(ref overviewDirty, 0);
@@ -597,7 +604,7 @@ namespace Omnipotent.Services.Tripwires
                 Tripwires = tripwires,
                 Summaries = summaries,
                 Recent = await Store.GetRecentEventsAsync(TripwireOverviewModel.RecentLimit, ct),
-                IpCounts = await GetIpCountsAsync(refreshIpCounts, ct),
+                IpCounts = await ipCounts.GetAsync(refresh: false, ct),
                 DiscordAvailable = await DiscordAvailableAsync(),
             };
             lock (refreshGate)
@@ -607,20 +614,6 @@ namespace Omnipotent.Services.Tripwires
                 overview = model;
             }
             return model;
-        }
-
-        /// <summary>
-        /// Per-address counts group every retained event, so they are re-read at most once a minute or after a
-        /// change from the page, not on every 5 s tick that a trip marked dirty.
-        /// </summary>
-        private async Task<List<TripwireIpCount>> GetIpCountsAsync(bool refresh, CancellationToken ct)
-        {
-            var current = ipCounts;
-            if (!refresh && current != null && DateTimeOffset.UtcNow - ipCountsUtc < TimeSpan.FromMinutes(1)) return current;
-            var fresh = await Store.GetIpCountsAsync(ct);
-            ipCounts = fresh;
-            ipCountsUtc = DateTimeOffset.UtcNow;
-            return fresh;
         }
 
         private async Task SummaryRefreshLoopAsync(CancellationToken ct)
@@ -657,9 +650,10 @@ namespace Omnipotent.Services.Tripwires
                             await ResolveDefenceAsync();
                             geoResolver.PruneCache();
                             var now = DateTimeOffset.UtcNow;
-                            addressLimiter.Prune(now); tripwireLimiter.Prune(now); alertLimiter.Prune(now);
+                            visitBudget.Prune(now); alertLimiter.Prune(now);
+                            await ipCounts.GetAsync(refresh: true, ct);
                         }
-                        if (full || Volatile.Read(ref overviewDirty) == 1) await RebuildOverviewAsync(ct, refreshIpCounts: full);
+                        if (full || Volatile.Read(ref overviewDirty) == 1) await RebuildOverviewAsync(ct);
                     }
                     catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
                     catch (Exception ex) { _ = ServiceLogError(ex, "Tripwire summary scheduler failed.", false); }
@@ -746,6 +740,13 @@ namespace Omnipotent.Services.Tripwires
             }
         }
 
+        /// <summary>Whether the key has budget left, without taking any or adding the key.</summary>
+        public bool HasRoom(string key, DateTimeOffset now)
+        {
+            if (!windows.TryGetValue(key, out var current)) return true;
+            lock (current) return now - current.Start >= window || current.Count < limit;
+        }
+
         public void Prune(DateTimeOffset now)
         {
             foreach (var pair in windows)
@@ -763,6 +764,85 @@ namespace Omnipotent.Services.Tripwires
             if (address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6 && !address.IsIPv4MappedToIPv6)
                 return Convert.ToHexString(address.GetAddressBytes(), 0, 8) + "/64";
             return (address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address).ToString();
+        }
+
+        /// <summary>The wider block one network can send from: IPv6 /48, IPv4 /24.</summary>
+        public static string NetworkKey(string? ip)
+        {
+            if (string.IsNullOrWhiteSpace(ip) || !IPAddress.TryParse(ip, out var address)) return "?";
+            if (address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6 && !address.IsIPv4MappedToIPv6)
+                return Convert.ToHexString(address.GetAddressBytes(), 0, 6) + "/48";
+            return Convert.ToHexString((address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address).GetAddressBytes(), 0, 3) + "/24";
+        }
+    }
+
+    /// <summary>
+    /// How many visits to one tripwire are recorded a minute: per address, per network and in all. The network budget
+    /// is a fifth of the whole, so one network rotating through its addresses can't crowd out everyone else.
+    /// </summary>
+    internal sealed class TripwireVisitBudget
+    {
+        public const int PerAddress = 20, PerNetwork = 60, PerTripwire = 300;
+        private static readonly TimeSpan Window = TimeSpan.FromMinutes(1);
+        private readonly TripwireRateLimiter addresses = new(PerAddress, Window, maxKeys: 50_000);
+        private readonly TripwireRateLimiter networks = new(PerNetwork, Window, maxKeys: 50_000);
+        private readonly TripwireRateLimiter tripwires = new(PerTripwire, Window, maxKeys: 10_000);
+        private readonly TripwireRateLimiter reports = new(1, Window, maxKeys: 10_000);
+
+        /// <summary>Takes one visit; null when it may be recorded, otherwise the budget that refused it.</summary>
+        public string? TryTake(string tripwireId, string? ip, DateTimeOffset now)
+        {
+            string network = tripwireId + "|" + TripwireRateLimiter.NetworkKey(ip);
+            string networkSpent = $"{PerNetwork} visits a minute from one network";
+            // Looked at before the address is counted: a spent network can't go on filling the address table.
+            if (!networks.HasRoom(network, now)) return networkSpent;
+            if (!addresses.TryTake(tripwireId + "|" + TripwireRateLimiter.AddressKey(ip), now)) return $"{PerAddress} visits a minute from one address";
+            if (!networks.TryTake(network, now)) return networkSpent;
+            return tripwires.TryTake(tripwireId, now) ? null : $"{PerTripwire} visits a minute in all";
+        }
+
+        /// <summary>True for the first refused visit to a tripwire in a minute, so a flood writes one log line and not thousands.</summary>
+        public bool ShouldReport(string tripwireId, DateTimeOffset now) => reports.TryTake(tripwireId, now);
+
+        public void Prune(DateTimeOffset now)
+        {
+            addresses.Prune(now); networks.Prune(now); tripwires.Prune(now); reports.Prune(now);
+        }
+    }
+
+    /// <summary>
+    /// The last read of the per-address counts. Reads are numbered as they start, so one that began before a change
+    /// can't replace the counts read after it.
+    /// </summary>
+    internal sealed class TripwireIpCountCache
+    {
+        private static readonly TimeSpan MaxAge = TimeSpan.FromMinutes(1);
+        private readonly Func<CancellationToken, Task<List<TripwireIpCount>>> read;
+        private readonly object gate = new();
+        private long started, applied;
+        private List<TripwireIpCount>? counts;
+        private DateTimeOffset readUtc;
+
+        public TripwireIpCountCache(Func<CancellationToken, Task<List<TripwireIpCount>>> read) => this.read = read;
+
+        public async Task<List<TripwireIpCount>> GetAsync(bool refresh, CancellationToken ct)
+        {
+            var now = DateTimeOffset.UtcNow;
+            long ticket;
+            lock (gate)
+            {
+                if (!refresh && counts != null && now - readUtc < MaxAge) return counts;
+                ticket = ++started;
+            }
+            var fresh = await read(ct);
+            lock (gate)
+            {
+                if (ticket < applied) return counts!;
+                applied = ticket;
+                counts = fresh;
+                readUtc = now;
+                return fresh;
+            }
         }
     }
 

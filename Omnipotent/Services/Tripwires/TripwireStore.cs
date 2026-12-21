@@ -10,6 +10,7 @@ namespace Omnipotent.Services.Tripwires
     {
         private readonly string connectionString;
         private readonly SemaphoreSlim writeLock = new(1, 1);
+        private readonly SemaphoreSlim snapshotGate = new(1, 1);
         private static readonly JsonSerializerSettings SummaryJsonSettings = new()
         {
             ContractResolver = new CamelCasePropertyNamesContractResolver(),
@@ -827,21 +828,27 @@ CREATE TABLE IF NOT EXISTS tripwire_summary_snapshots (
 
         public async Task RefreshSummarySnapshotAsync(string tripwireId, CancellationToken ct = default)
         {
-            // All aggregation happens in the background caller, never in the summary route.
-            var summary = await GetSummaryAsync(tripwireId, ct);
-            await WithWriteLockAsync(async conn =>
+            // One read-and-save at a time: a summary read before a change can't be saved over the one read after it.
+            await snapshotGate.WaitAsync(ct);
+            try
             {
-                await using var cmd = conn.CreateCommand();
-                cmd.CommandText = @"INSERT INTO tripwire_summary_snapshots
+                // All aggregation happens in the background caller, never in the summary route.
+                var summary = await GetSummaryAsync(tripwireId, ct);
+                await WithWriteLockAsync(async conn =>
+                {
+                    await using var cmd = conn.CreateCommand();
+                    cmd.CommandText = @"INSERT INTO tripwire_summary_snapshots
                     (tripwire_id,generated_utc,summary_json)
                     SELECT id,$generated,$summary FROM tripwires WHERE id=$id
                     ON CONFLICT(tripwire_id) DO UPDATE SET
                         generated_utc=excluded.generated_utc,summary_json=excluded.summary_json";
-                cmd.Parameters.AddWithValue("$id", tripwireId);
-                cmd.Parameters.AddWithValue("$generated", Iso(DateTimeOffset.UtcNow));
-                cmd.Parameters.AddWithValue("$summary", JsonConvert.SerializeObject(summary, SummaryJsonSettings));
-                await cmd.ExecuteNonQueryAsync(ct);
-            }, ct);
+                    cmd.Parameters.AddWithValue("$id", tripwireId);
+                    cmd.Parameters.AddWithValue("$generated", Iso(DateTimeOffset.UtcNow));
+                    cmd.Parameters.AddWithValue("$summary", JsonConvert.SerializeObject(summary, SummaryJsonSettings));
+                    await cmd.ExecuteNonQueryAsync(ct);
+                }, ct);
+            }
+            finally { snapshotGate.Release(); }
         }
 
         public async Task<List<string>> ListTripwireIdsAsync(CancellationToken ct = default)

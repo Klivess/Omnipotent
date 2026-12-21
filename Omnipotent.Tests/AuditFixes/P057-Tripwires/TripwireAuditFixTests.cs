@@ -125,6 +125,73 @@ public sealed class TripwireAuditFixTests : IDisposable
         Assert.Equal("203.0.113.5", TripwireRateLimiter.AddressKey("::ffff:203.0.113.5"));
     }
 
+    [Theory]
+    [InlineData("2001:db8:7:{0:x}::1", "2001:db8:8::1")]
+    [InlineData("198.51.100.{0}", "203.0.113.5")]
+    public void OneNetwork_CannotSpendTheWholeTripwireBudget(string floodAddress, string visitor)
+    {
+        var budget = new TripwireVisitBudget();
+        var now = DateTimeOffset.UtcNow;
+        int recorded = 0;
+        for (int i = 0; i < 10_000; i++)
+            if (budget.TryTake("t1", string.Format(floodAddress, i % 250), now) == null) recorded++;
+
+        Assert.Equal(TripwireVisitBudget.PerNetwork, recorded);
+        Assert.Contains("one network", budget.TryTake("t1", string.Format(floodAddress, 251), now));
+        for (int i = 0; i < TripwireVisitBudget.PerAddress; i++) Assert.Null(budget.TryTake("t1", visitor, now));
+        Assert.Contains("one address", budget.TryTake("t1", visitor, now));
+        // Another tripwire has its own budget.
+        Assert.Null(budget.TryTake("t2", string.Format(floodAddress, 1), now));
+    }
+
+    [Fact]
+    public void ManySubnetsOfOneNetwork_CannotFillTheAddressTable()
+    {
+        var budget = new TripwireVisitBudget();
+        var now = DateTimeOffset.UtcNow;
+        for (int i = 0; i < 65_536; i++) budget.TryTake("t1", $"2001:db8:7:{i:x}::1", now);
+        Assert.Null(budget.TryTake("t1", "2001:db8:8::1", now));
+    }
+
+    [Fact]
+    public void ManyNetworks_StopAtTheTripwireTotal_AndRefusalsAreReportedOnceAMinute()
+    {
+        var budget = new TripwireVisitBudget();
+        var now = DateTimeOffset.UtcNow;
+        for (int i = 0; i < TripwireVisitBudget.PerTripwire; i++) Assert.Null(budget.TryTake("t1", $"10.{i / 250}.{i % 250}.1", now));
+        Assert.Contains("in all", budget.TryTake("t1", "203.0.113.5", now));
+
+        Assert.True(budget.ShouldReport("t1", now));
+        Assert.False(budget.ShouldReport("t1", now.AddSeconds(59)));
+        Assert.True(budget.ShouldReport("t2", now));
+        Assert.True(budget.ShouldReport("t1", now.AddMinutes(1)));
+        Assert.Null(budget.TryTake("t1", "203.0.113.5", now.AddMinutes(1)));
+    }
+
+    [Fact]
+    public async Task IpCounts_ReadStartedBeforeAChange_CannotReplaceTheCountsReadAfterIt()
+    {
+        var reads = new List<TaskCompletionSource<List<TripwireIpCount>>>();
+        var cache = new TripwireIpCountCache(_ =>
+        {
+            var read = new TaskCompletionSource<List<TripwireIpCount>>();
+            reads.Add(read);
+            return read.Task;
+        });
+        var before = new List<TripwireIpCount> { new() { TripwireId = "t1", Ip = "203.0.113.5", Count = 9 } };
+        var after = new List<TripwireIpCount>();
+
+        var minuteLoop = cache.GetAsync(refresh: true, default);
+        var change = cache.GetAsync(refresh: true, default);
+        reads[1].SetResult(after);
+        Assert.Same(after, await change);
+        reads[0].SetResult(before);
+        Assert.Same(after, await minuteLoop);
+
+        Assert.Same(after, await cache.GetAsync(refresh: false, default));
+        Assert.Equal(2, reads.Count);
+    }
+
     private static TripwireRecord Tripwire(TripwireSettings settings)
     {
         settings.Normalize();
