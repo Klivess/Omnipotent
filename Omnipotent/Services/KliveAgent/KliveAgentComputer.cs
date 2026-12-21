@@ -250,12 +250,13 @@ public sealed class KliveAgentComputer
         return AfterAutomaticTakeover(gated, takeover);
     }
 
-    /// <summary>The gated call's own text, which may quote the page, and apart from it how the takeover went and
-    /// what to do now, which the model must act on while the solved token lasts.</summary>
+    /// <summary>The gated call's own text, which may quote the page, then how the takeover went and what to do now,
+    /// which the model must act on while the solved token lasts. Text carries both, and the parts travel beside it.</summary>
     internal static ComputerToolResult AfterAutomaticTakeover(ComputerToolResult gated, ComputerToolResult takeover)
     {
+        takeover.ToolText = gated.Text ?? "";
         takeover.HarnessText = "The desktop was handed to Klives automatically. " + takeover.Text;
-        takeover.Text = gated.Text;
+        takeover.Text = takeover.ToolText + "\n\n" + takeover.HarnessText;
         return takeover;
     }
 

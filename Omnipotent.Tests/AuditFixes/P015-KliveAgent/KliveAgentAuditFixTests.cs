@@ -121,11 +121,27 @@ public sealed class OutsideContentTests
     private const string TakenOver = "Klives took over your desktop and handed it back. If he cleared a CAPTCHA or verification, submit the form NOW — "
         + "a solved token expires about two minutes after he solved it, so do that before any long inspection." + Grid;
 
-    private static string AfterTakeover(string tool, string gatedText, bool solved = true)
-    {
-        var result = KliveAgentComputer.AfterAutomaticTakeover(ComputerToolResult.Fail(gatedText),
+    private static ComputerToolResult Takeover(string gatedText, bool solved) =>
+        KliveAgentComputer.AfterAutomaticTakeover(ComputerToolResult.Fail(gatedText),
             new ComputerToolResult { Success = solved, Text = solved ? TakenOver : "Nobody took over within 20 min; the obstacle may still be there." });
-        return KliveAgentOutsideContent.FenceDesktop(tool, result.Success, result.Text, result.HarnessText);
+
+    private static string AfterTakeover(string tool, string gatedText, bool solved = true) =>
+        KliveAgentOutsideContent.FenceDesktop(tool, Takeover(gatedText, solved));
+
+    // The v2 engine hands the model Text alone, so the outcome has to be in it.
+    [Theory]
+    [InlineData(true, "submit the form NOW")]
+    [InlineData(false, "Nobody took over within 20 min")]
+    public void TheResultsTextAlone_SaysHowAnAutomaticTakeoverWent(bool solved, string outcome)
+    {
+        string directive = HumanGateRegistry.Directive("turnstile", null);
+        var result = Takeover(directive, solved);
+        Assert.Equal(solved, result.Success);
+        Assert.StartsWith(directive, result.Text);
+        int handed = result.Text.IndexOf("The desktop was handed to Klives automatically.", StringComparison.Ordinal);
+        Assert.True(handed > 0 && result.Text.IndexOf(outcome, StringComparison.Ordinal) > handed);
+        string fenced = AfterTakeover("computer_click_text", directive, solved);
+        Assert.Equal(fenced.IndexOf(outcome, StringComparison.Ordinal), fenced.LastIndexOf(outcome, StringComparison.Ordinal));
     }
 
     [Theory]

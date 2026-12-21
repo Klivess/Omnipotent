@@ -3320,7 +3320,7 @@ namespace Omnipotent.Services.KliveAgent
 
                                 if (!cr.Success) errorCountThisIter++;
 
-                                var crText = KliveAgentOutsideContent.FenceDesktop(segment.ToolName, cr.Success, cr.Text, cr.HarnessText);
+                                var crText = KliveAgentOutsideContent.FenceDesktop(segment.ToolName, cr);
                                 observationSb.AppendLine($"[{(cr.Success ? "OK" : "ERROR")} | {segment.ToolName}]");
                                 if (!string.IsNullOrWhiteSpace(crText)) observationSb.AppendLine(crText);
                                 observationSb.AppendLine();
