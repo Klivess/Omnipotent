@@ -109,6 +109,57 @@ namespace Omnipotent.Tests.AuditFixes.P017_KliveLLM
             Assert.Equal(2, requests);
         }
 
+        [Theory]
+        // OpenRouter's documented shape, the error alone, and finish_reason "error" alone.
+        [InlineData("{\"error\":{\"code\":502,\"message\":\"Provider disconnected\"},\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\"},\"finish_reason\":\"error\"}]}")]
+        [InlineData("{\"error\":{\"code\":502,\"message\":\"Provider disconnected\"}}")]
+        [InlineData("{\"error\":null,\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"ERROR\"}]}")]
+        public async Task AStreamThatReportsAnUpstreamError_IsRetried_AndItsHalfWrittenToolCallIsNeverDispatched(string errorChunk)
+        {
+            string failed =
+                "data: {\"error\":null,\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"run_code\",\"arguments\":\"{\\\"code\\\":\\\"del\"}}]}}]}\n\n" +
+                "data: " + errorChunk + "\n\n" +
+                "data: [DONE]\n\n";
+            int requests = 0;
+            var service = Service(new Handler((_, body) =>
+            {
+                Interlocked.Increment(ref requests);
+                bool streamed = Newtonsoft.Json.Linq.JObject.Parse(body).Value<bool?>("stream") == true;
+                if (!streamed) return Json(Reply);
+                var content = new StreamContent(new DroppingStream(failed, endsNormally: true));
+                content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("text/event-stream");
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = content };
+            }));
+
+            service.StartToolSession("agent-4", "SYSTEM");
+            service.AppendUserMessageToToolSession("agent-4", "do it");
+            var dispatched = new List<HFWrapper.HFToolCall>();
+            var response = await service.QueryToolSessionAsync("agent-4", new List<HFWrapper.HFTool>(),
+                onToken: _ => { }, onToolCallComplete: tc => { lock (dispatched) dispatched.Add(tc); });
+
+            Assert.Empty(dispatched);
+            Assert.True(response.Success);
+            Assert.Equal("ok", response.Response);
+            Assert.Equal("stop", response.FinishReason);
+            Assert.True(response.ToolCalls == null || response.ToolCalls.Count == 0);
+            Assert.Equal(2, requests);
+        }
+
+        [Fact]
+        public async Task ABufferedReplyThatReportsAnUpstreamError_IsRetried()
+        {
+            const string cutOff = "{\"id\":\"gen-0\",\"choices\":[{\"index\":0,\"finish_reason\":\"error\",\"error\":{\"code\":502,\"message\":\"Provider disconnected\"},"
+                + "\"message\":{\"role\":\"assistant\",\"content\":\"Half an ans\"}}]}";
+            int requests = 0;
+            var service = Service(new Handler((_, _) => Json(Interlocked.Increment(ref requests) == 1 ? cutOff : Reply)));
+
+            var response = await service.QueryLLM("hello");
+
+            Assert.True(response.Success);
+            Assert.Equal("ok", response.Response);
+            Assert.Equal(2, requests);
+        }
+
         [Fact]
         public async Task AStreamThatDropsAfterItsFinishReason_IsKept()
         {

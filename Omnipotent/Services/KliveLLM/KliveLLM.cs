@@ -3182,6 +3182,7 @@ namespace Omnipotent.Services.KliveLLM
             HFWrapper.HFLLMInferenceResponse.UsageDetails usage = null;
             string finishReason = null;
             bool sawDone = false;
+            string streamError = null;
             Exception streamDrop = null;
             // The generation id and the model that actually served the request (which may be an
             // OpenRouter fallback, not the one we asked for). Callers meter cost and pin routes on
@@ -3254,6 +3255,8 @@ namespace Omnipotent.Services.KliveLLM
                     if (chunk.openrouter_metadata != null) openRouterMetadata = chunk.openrouter_metadata;
 
                     var choice = chunk.choices != null && chunk.choices.Count > 0 ? chunk.choices[0] : null;
+                    streamError = DescribeReplyError(chunk.error, choice?.finish_reason);
+                    if (streamError != null) break;
                     if (choice == null) continue;
                     if (!string.IsNullOrEmpty(choice.finish_reason)) finishReason = choice.finish_reason;
 
@@ -3320,12 +3323,16 @@ namespace Omnipotent.Services.KliveLLM
             // trailing usage chunk was lost. Before that the text is cut off and the last tool call's
             // arguments may be half-written, so it must neither be run nor stored as a finished turn:
             // fail the attempt as a network error, which the caller retries as a fresh request. A gateway
-            // whose upstream died often closes the body normally, so a plain end of stream counts too.
-            if (finishReason == null && !sawDone)
+            // whose upstream died often closes the body normally, so a plain end of stream counts too, and
+            // OpenRouter says so in the stream itself, with an error and finish_reason "error".
+            if (streamError != null || (finishReason == null && !sawDone))
             {
-                trace?.NoteAttempt(Telemetry.LlmOutcome.Of(RemoteLLMFailureKind.Network), (int)response.StatusCode, attemptQueueMs, providerStopwatch.ElapsedMilliseconds);
-                throw new RemoteLLMException(RemoteLLMFailureKind.Network,
-                    $"{remoteProvider.DisplayName} stream dropped before the reply finished ({streamDrop?.Message ?? "the body ended early"}).",
+                var kind = streamError != null ? RemoteLLMFailureKind.ProviderUnavailable : RemoteLLMFailureKind.Network;
+                trace?.NoteAttempt(Telemetry.LlmOutcome.Of(kind), (int)response.StatusCode, attemptQueueMs, providerStopwatch.ElapsedMilliseconds);
+                throw new RemoteLLMException(kind,
+                    streamError != null
+                        ? $"{remoteProvider.DisplayName} failed mid-stream: {streamError}"
+                        : $"{remoteProvider.DisplayName} stream dropped before the reply finished ({streamDrop?.Message ?? "the body ended early"}).",
                     remoteProvider.DisplayName, payload.model ?? remoteProvider.Model,
                     requestedMaxTokens: payload.max_tokens, innerException: streamDrop);
             }
@@ -3604,6 +3611,28 @@ namespace Omnipotent.Services.KliveLLM
                         throw emptyEx;
                     }
 
+                    // The buffered form of a mid-reply upstream failure: a 200 whose text or tool call is cut off.
+                    string? replyError = DescribeReplyError(null, hfResponse.choices[0]?.finish_reason);
+                    if (replyError != null)
+                    {
+                        trace?.NoteAttempt(Telemetry.LlmOutcome.Unavailable, (int)response.StatusCode, attemptQueueMs, providerStopwatch?.ElapsedMilliseconds ?? 0);
+                        var body = JObject.Parse(responseContent);
+                        replyError = DescribeReplyError(body.SelectToken("choices[0].error") ?? body["error"], "error");
+                        var cutOffEx = new RemoteLLMException(
+                            RemoteLLMFailureKind.ProviderUnavailable,
+                            $"{remoteProvider.DisplayName} failed mid-reply: {replyError}",
+                            remoteProvider.DisplayName,
+                            payload.model ?? remoteProvider.Model,
+                            requestedMaxTokens: payload.max_tokens);
+                        if (attempt < RemoteInferenceMaxAttempts)
+                        {
+                            lastError = cutOffEx;
+                            await DelayBeforeRetryAsync(attempt, null, cancellationToken);
+                            continue;
+                        }
+                        throw cutOffEx;
+                    }
+
                     // Swap our pessimistic reservation for what the router actually counted, releasing
                     // the difference to the callers queued behind us.
                     hfResponse.request_provider = remoteProvider.Provider.ToString();
@@ -3757,6 +3786,17 @@ namespace Omnipotent.Services.KliveLLM
                         StringComparison.OrdinalIgnoreCase) ?? false);
             }
             catch (JsonException) { return false; }
+        }
+
+        /// <summary>The provider's own words when it reports, inside a 200, that the reply failed part-way
+        /// (an error object, or finish_reason "error"); null when it reports no failure.</summary>
+        private static string? DescribeReplyError(JToken? error, string? finishReason)
+        {
+            bool reported = error != null && error.Type != JTokenType.Null;
+            if (!reported)
+                return string.Equals(finishReason, "error", StringComparison.OrdinalIgnoreCase) ? "finish_reason \"error\"" : null;
+            string? message = (error as JObject)?["message"]?.ToString();
+            return string.IsNullOrWhiteSpace(message) ? error!.ToString(Formatting.None) : message;
         }
 
         private static bool IsTransientNetworkError(Exception ex)
