@@ -109,6 +109,51 @@ public sealed class KliveCloudShareAuditTests : IDisposable
         Assert.Equal(payload, File.ReadAllBytes(target));
     }
 
+    private const long Gib = 1024L * 1024 * 1024;
+
+    private static CloudItem SharedFile(string id, long bytes) => new()
+    {
+        ItemID = id, Name = id, RelativePath = id, ItemType = CloudItem.CloudItemType.File,
+        CreatedByUserID = "shared:abc", FileSizeBytes = bytes,
+    };
+
+    [Fact]
+    public void ShareAllowance_DoesNotCutOffAGrantedUpload_WhileASiblingIsBothStoredAndClaimed()
+    {
+        var cloud = new CloudService { CloudItems = new() { SharedFile("old", 10 * Gib) } };
+        var routes = new KliveCloudRoutes(cloud);
+        KliveCloudRoutes.UploadClaim a = new(), b = new();
+        Assert.Null(routes.ClaimShareUpload("abc", a, 15 * Gib, 0, 50 * Gib, 0));
+        Assert.Null(routes.ClaimShareUpload("abc", b, 15 * Gib, 0, 50 * Gib, 0));
+
+        cloud.CloudItems = cloud.CloudItems.Append(SharedFile("a", 15 * Gib)).ToList(); // a is stored, its claim not yet released
+
+        Assert.Null(routes.ClaimShareUpload("abc", b, 15 * Gib, 0, 50 * Gib, 0));
+        // The free-space floor still applies to a granted upload.
+        Assert.Equal("StorageNearlyFull", routes.ClaimShareUpload("abc", b, 15 * Gib, 0, 50 * Gib, long.MaxValue)!.Code);
+
+        routes.ReleaseShareUpload("abc", a);
+        routes.ReleaseShareUpload("abc", a); // harmless twice
+        KliveCloudRoutes.UploadClaim c = new(), d = new();
+        Assert.Equal("ShareUploadQuotaReached", routes.ClaimShareUpload("abc", c, 11 * Gib, 0, 50 * Gib, 0)!.Code);
+        Assert.Null(routes.ClaimShareUpload("abc", d, 10 * Gib, 0, 50 * Gib, 0));
+    }
+
+    [Fact]
+    public void ShareAllowance_StillStopsAnUploadOfUnknownLength()
+    {
+        var cloud = new CloudService { CloudItems = new() { SharedFile("old", 49 * Gib) } };
+        var routes = new KliveCloudRoutes(cloud);
+        var claim = new KliveCloudRoutes.UploadClaim();
+        Assert.Null(routes.ClaimShareUpload("abc", claim, 0, 0, 50 * Gib, 0));
+        Assert.Null(routes.ClaimShareUpload("abc", claim, Gib, 0, 50 * Gib, 0));
+        Assert.Equal("ShareUploadQuotaReached", routes.ClaimShareUpload("abc", claim, Gib + 1, 0, 50 * Gib, 0)!.Code);
+
+        // A link already over its allowance refuses before any byte is read.
+        cloud.CloudItems = new() { SharedFile("old", 51 * Gib) };
+        Assert.Equal("ShareUploadQuotaReached", routes.ClaimShareUpload("abc", new(), 0, 0, 50 * Gib, 0)!.Code);
+    }
+
     private sealed class ClosedStream : Stream
     {
         public override bool CanRead => false;

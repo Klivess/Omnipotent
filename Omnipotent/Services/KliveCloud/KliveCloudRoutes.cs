@@ -42,7 +42,7 @@ namespace Omnipotent.Services.KliveCloud
         /// <summary>Bytes the share uploads still running have claimed, per link, so parallel uploads can't each pass the allowance.</summary>
         private readonly Dictionary<string, long> shareUploadsInFlight = new(StringComparer.Ordinal);
 
-        private sealed class UploadClaim { public long Bytes; }
+        internal sealed class UploadClaim { public long Bytes; public bool Granted; }
 
         /// <summary>
         /// What one writable link may hold, and the free space the storage drive keeps whatever share
@@ -70,9 +70,10 @@ namespace Omnipotent.Services.KliveCloud
         /// <summary>
         /// Raises this upload's claim to <paramref name="total"/> bytes if the link's allowance and the drive's
         /// floor allow it; otherwise returns why not. <paramref name="notYetOnDisk"/> is what the claim adds
-        /// that free space doesn't show yet.
+        /// that free space doesn't show yet. Bytes already granted are not held to the allowance again: a
+        /// sibling that has just finished is briefly both stored and claimed, and would cut this one off.
         /// </summary>
-        private KliveCloudTransfer.UploadRefusedException? ClaimShareUpload(string shareCode, UploadClaim claim, long total, long notYetOnDisk, long quota, long floor)
+        internal KliveCloudTransfer.UploadRefusedException? ClaimShareUpload(string shareCode, UploadClaim claim, long total, long notYetOnDisk, long quota, long floor)
         {
             if (StorageFreeBytes() - notYetOnDisk < floor)
             {
@@ -84,7 +85,7 @@ namespace Omnipotent.Services.KliveCloud
                 long want = Math.Max(total, claim.Bytes);
                 shareUploadsInFlight.TryGetValue(shareCode, out long inFlight);
                 long others = inFlight - claim.Bytes;
-                if (quota > 0)
+                if (quota > 0 && (!claim.Granted || want > claim.Bytes))
                 {
                     string by = "shared:" + shareCode;
                     long stored = parent.CloudItems.Where(i => i.ItemType == CloudItemType.File && i.CreatedByUserID == by).Sum(i => i.FileSizeBytes);
@@ -96,11 +97,12 @@ namespace Omnipotent.Services.KliveCloud
                 }
                 shareUploadsInFlight[shareCode] = others + want;
                 claim.Bytes = want;
+                claim.Granted = true;
                 return null;
             }
         }
 
-        private void ReleaseShareUpload(string shareCode, UploadClaim claim)
+        internal void ReleaseShareUpload(string shareCode, UploadClaim claim)
         {
             lock (shareUploadsInFlight)
             {
@@ -2171,20 +2173,22 @@ namespace Omnipotent.Services.KliveCloud
                     var claim = new UploadClaim();
                     var refused = ClaimShareUpload(link.ShareCode, claim, Math.Max(0, declared), Math.Max(0, declared), quota, floor);
                     if (refused != null) throw refused;
+                    CloudItem file;
                     try
                     {
                         // Checked again as the body arrives: a body of unknown length passes any check made before it.
                         var guarded = new KliveCloudTransfer.GuardedReadStream(req.RequestBodyStream, ShareUploadCheckEvery,
                             read => ClaimShareUpload(link.ShareCode, claim, Math.Max(declared, read), 0, quota, floor));
-                        var file = await parent.UploadFileFromStream(
+                        file = await parent.UploadFileFromStream(
                             fileName, guarded, declared,
                             parentFolderID, $"shared:{link.ShareCode}");
-                        await Json(req, new { file.ItemID, file.Name, file.ParentFolderID, ItemType = file.ItemType.ToString(), file.FileSizeBytes, file.CreatedDate });
                     }
                     finally
                     {
+                        // Before the reply: the file is stored now, and a slow client must not keep it counted twice.
                         ReleaseShareUpload(link.ShareCode, claim);
                     }
+                    await Json(req, new { file.ItemID, file.Name, file.ParentFolderID, ItemType = file.ItemType.ToString(), file.FileSizeBytes, file.CreatedDate });
                 }
                 catch (KliveCloudTransfer.UploadRefusedException ex)
                 {
