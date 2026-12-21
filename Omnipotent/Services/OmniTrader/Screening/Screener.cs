@@ -67,6 +67,12 @@ namespace Omnipotent.Services.OmniTrader.Screening
         public List<ScreenColumn> Columns { get; init; } = new();
     }
 
+    /// <summary>A run refused because its caller already has one, or because no slot came free.</summary>
+    public sealed class ScreenerBusyException : Exception
+    {
+        public ScreenerBusyException(string message) : base(message) { }
+    }
+
     /// <summary>
     /// Runs a screen: resolve the universe, fetch bars per symbol (cache-first, bounded parallelism),
     /// compute the built-in fields, apply formula filters on the latest bar and compute the columns.
@@ -85,6 +91,9 @@ namespace Omnipotent.Services.OmniTrader.Screening
         // limits are protected here rather than trusting each caller to be polite.
         private const int MaxConcurrentRuns = 3;
         private readonly SemaphoreSlim runGate = new(MaxConcurrentRuns, MaxConcurrentRuns);
+        private static readonly TimeSpan MaxQueueWait = TimeSpan.FromMinutes(2);
+        // Callers with a run queued or going: one each, so nobody can hold every slot.
+        private readonly HashSet<string> callersRunning = new(StringComparer.Ordinal);
 
         public ScreenerEngine(MarketDataRouter marketData, DataHub hub, Func<string, CancellationToken, Task<List<string>>>? watchlistResolver = null)
         {
@@ -182,11 +191,21 @@ namespace Omnipotent.Services.OmniTrader.Screening
             return await hub.Universes.GetAsync(def.Universe, ct);
         }
 
-        public async Task<ScreenResult> RunAsync(ScreenDefinition def, CancellationToken ct = default)
+        /// <summary><paramref name="caller"/> names who asks (a profile id): each may have one run at a time, and a
+        /// second throws <see cref="ScreenerBusyException"/>, as does a run no slot came free for.</summary>
+        public async Task<ScreenResult> RunAsync(ScreenDefinition def, CancellationToken ct = default, string? caller = null)
         {
-            await runGate.WaitAsync(ct);
-            try { return await RunGatedAsync(def, ct); }
-            finally { runGate.Release(); }
+            if (caller != null)
+                lock (callersRunning)
+                    if (!callersRunning.Add(caller)) throw new ScreenerBusyException("A screen of yours is already running; wait for it to finish.");
+            try
+            {
+                if (!await runGate.WaitAsync(MaxQueueWait, ct))
+                    throw new ScreenerBusyException($"{MaxConcurrentRuns} screens are already running; try again in a minute.");
+                try { return await RunGatedAsync(def, ct); }
+                finally { runGate.Release(); }
+            }
+            finally { if (caller != null) lock (callersRunning) callersRunning.Remove(caller); }
         }
 
         private async Task<ScreenResult> RunGatedAsync(ScreenDefinition def, CancellationToken ct)

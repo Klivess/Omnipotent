@@ -326,17 +326,12 @@ namespace Omnipotent.Services.OmniTrader.Sessions
             try
             {
                 await desk.ManageBracketsAsync(sym => histories.TryGetValue(sym, out var h) && h.Count > 0 ? (OHLCCandle?)h[^1] : null,
-                    sym => livePositions.TryGetValue(sym, out var q) ? q : 0m, WithLeverage, BookLiveFillAsync, ct);
+                    Config.Interval, sym => livePositions.TryGetValue(sym, out var q) ? q : 0m, WithLeverage, BookLiveFillAsync, ct);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch (Exception ex) { err($"[{DeploymentId}] bracket management failed", ex); }
 
-            if (IsArmed && LiveOrderGate.BlockReason(DeploymentId, Config.StrategyClass) is { } blocked)
-            {
-                Disarm();
-                err($"[{DeploymentId}] disarmed: {blocked}", null);
-                try { await deploymentRepo.SetPausedAsync(DeploymentId, DateTime.UtcNow, ct); } catch (Exception ex) { err($"[{DeploymentId}] could not record the pause", ex); }
-            }
+            await HonourFirmBlockAsync();
 
             if (risk.Tripped && IsArmed)
             {
@@ -354,6 +349,18 @@ namespace Omnipotent.Services.OmniTrader.Sessions
                 }
                 catch (Exception ex) { err($"[{DeploymentId}] could not record the trip", ex); }
             }
+        }
+
+        // The firm's safe mode or a covering kill switch stops this deployment: disarm, say so and record the
+        // pause. Asked before every live order and on every step; returns the reason when it blocks.
+        private async Task<string?> HonourFirmBlockAsync()
+        {
+            string? reason = LiveOrderGate.BlockReason(DeploymentId, Config.StrategyClass);
+            if (reason == null || !IsArmed) return reason;
+            Disarm();
+            err($"[{DeploymentId}] disarmed: {reason}", null);
+            try { await deploymentRepo.SetPausedAsync(DeploymentId, DateTime.UtcNow, CancellationToken.None); } catch (Exception ex) { err($"[{DeploymentId}] could not record the pause", ex); }
+            return reason;
         }
 
         /// <summary>Live only: cancel everything resting and close every held symbol at market. Throws
@@ -471,12 +478,7 @@ namespace Omnipotent.Services.OmniTrader.Sessions
 
             // Live.
             if (!IsArmed || desk == null) return Reject(req, "Deployment not armed for live trading");
-            if (LiveOrderGate.BlockReason(DeploymentId, Config.StrategyClass) is { } blocked)
-            {
-                Disarm();
-                err($"[{DeploymentId}] disarmed: {blocked}", null);
-                return Reject(req, $"Blocked by the firm's emergency controls: {blocked}");
-            }
+            if (await HonourFirmBlockAsync() is { } blocked) return Reject(req, $"Blocked by the firm's emergency controls: {blocked}");
             if (await orderRepo.ExistsByIntentAsync(DeploymentId, req.IntentId, ct)) return Reject(req, "duplicate intent_id");
             var outcome = risk.Check(req, Mark(req.Symbol), out string? reason);
             if (outcome != RiskCheckOutcome.Allow)

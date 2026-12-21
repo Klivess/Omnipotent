@@ -249,6 +249,15 @@ global using Omnipotent.Services.OmniTrader.Scripting;
                     case ConstructorDeclarationSyntax ctor when ctor.Modifiers.Any(SyntaxKind.StaticKeyword): Deny(node, "Static constructors are not allowed."); continue;
                     case MethodDeclarationSyntax m when m.Modifiers.Any(SyntaxKind.ExternKeyword): Deny(node, "extern methods are not allowed."); continue;
                     case AttributeSyntax attr when attr.Name.ToString().Contains("DllImport") || attr.Name.ToString().Contains("LibraryImport"): Deny(node, "Native interop is not allowed."); continue;
+                    // These build a script object with no `new` for the guard to sit on, so one inside a
+                    // constructor initializer could recurse unchecked (see GuardRewriter).
+                    case CollectionExpressionSyntax or InterpolatedStringExpressionSyntax or WithExpressionSyntax
+                        when InConstructorInitializer(node) && IsScriptType(model.GetTypeInfo(node).ConvertedType, model):
+                        Deny(node, "Build this object with new inside a constructor's this(...) or base(...) arguments.");
+                        continue;
+                    case ParameterSyntax p when p.Modifiers.Any(SyntaxKind.ParamsKeyword) && IsScriptType(model.GetDeclaredSymbol(p)?.Type, model):
+                        Deny(node, "A params parameter must be an array or a framework collection, not a type the script declares.");
+                        continue;
                     case UsingDirectiveSyntax u:
                     {
                         string ns = u.NamespaceOrType?.ToString() ?? "";
@@ -277,6 +286,12 @@ global using Omnipotent.Services.OmniTrader.Scripting;
                 if (reason != null) Deny(node, reason);
             }
         }
+
+        private static bool InConstructorInitializer(SyntaxNode node)
+            => node.Ancestors().Any(a => a is ConstructorInitializerSyntax or PrimaryConstructorBaseTypeSyntax);
+
+        private static bool IsScriptType(ITypeSymbol? type, SemanticModel model)
+            => type is INamedTypeSymbol { ContainingAssembly: { } asm } && SymbolEqualityComparer.Default.Equals(asm, model.Compilation.Assembly);
 
         private static string? Check(ISymbol symbol)
         {
@@ -352,13 +367,17 @@ global using Omnipotent.Services.OmniTrader.Scripting;
         /// Bounds every loop and every way script code can call itself. A StackOverflowException cannot be
         /// caught and ends the whole process, so every body the script declares starts with a check:
         /// methods, local functions, constructors, accessors, operators and lambdas take a depth scope;
-        /// async and iterator bodies (which resume later, maybe on another thread) and field initializers
-        /// (which run before any constructor body) take the stateless stack probe.
+        /// async and iterator bodies (which resume later, maybe on another thread), field initializers and
+        /// the objects built in `: this(...)` and `: base(...)` arguments (both run before any constructor
+        /// body) take the stateless stack probe.
         /// </summary>
         private sealed class GuardRewriter : CSharpSyntaxRewriter
         {
             private const string Guard = "global::Omnipotent.Services.OmniTrader.Scripting.ScriptGuard";
             private readonly SemanticModel model;
+
+            /// <summary>Inside the arguments of a constructor initializer, outside any lambda in them.</summary>
+            private bool inConstructorInitializer;
 
             public GuardRewriter(SemanticModel model) => this.model = model;
 
@@ -448,6 +467,40 @@ global using Omnipotent.Services.OmniTrader.Scripting;
                 return visited.WithExpressionBody(null).WithSemicolonToken(default).WithBody(Guarded(visited.ExpressionBody.Expression, false, Enter()));
             }
 
+            // `: this(new Node())` runs before the body's guard, so a constructor could build its own type
+            // for ever there. Everything else those arguments can call is guarded in its own body.
+            public override SyntaxNode? VisitConstructorInitializer(ConstructorInitializerSyntax node)
+                => InInitializer(true, () => base.VisitConstructorInitializer(node));
+
+            public override SyntaxNode? VisitPrimaryConstructorBaseType(PrimaryConstructorBaseTypeSyntax node)
+                => InInitializer(true, () => base.VisitPrimaryConstructorBaseType(node));
+
+            private T InInitializer<T>(bool inside, Func<T> visit)
+            {
+                bool outer = inConstructorInitializer;
+                inConstructorInitializer = inside;
+                try { return visit(); }
+                finally { inConstructorInitializer = outer; }
+            }
+
+            public override SyntaxNode? VisitObjectCreationExpression(ObjectCreationExpressionSyntax node)
+                => ProbedCreation((ExpressionSyntax)base.VisitObjectCreationExpression(node)!);
+
+            public override SyntaxNode? VisitImplicitObjectCreationExpression(ImplicitObjectCreationExpressionSyntax node)
+            {
+                var visited = (ImplicitObjectCreationExpressionSyntax)base.VisitImplicitObjectCreationExpression(node)!;
+                if (!inConstructorInitializer || model.GetTypeInfo(node).Type is not { } type) return visited;
+                // `new()` takes its type from the argument it fills, which the conditional would hide.
+                return ProbedCreation(SyntaxFactory.ObjectCreationExpression(
+                    SyntaxFactory.ParseTypeName(type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat)).WithLeadingTrivia(SyntaxFactory.Space),
+                    visited.ArgumentList, visited.Initializer));
+            }
+
+            private ExpressionSyntax ProbedCreation(ExpressionSyntax creation)
+                => !inConstructorInitializer ? creation
+                    : SyntaxFactory.ParenthesizedExpression(SyntaxFactory.ConditionalExpression(
+                        SyntaxFactory.ParseExpression($"{Guard}.Probe() "), creation, SyntaxFactory.ParseExpression(" throw null")));
+
             public override SyntaxNode? VisitOperatorDeclaration(OperatorDeclarationSyntax node)
             {
                 var visited = (OperatorDeclarationSyntax)base.VisitOperatorDeclaration(node)!;
@@ -496,13 +549,13 @@ global using Omnipotent.Services.OmniTrader.Scripting;
                     SyntaxFactory.AccessorDeclaration(SyntaxKind.GetAccessorDeclaration, Guarded(expr, true, Enter()))));
 
             public override SyntaxNode? VisitParenthesizedLambdaExpression(ParenthesizedLambdaExpressionSyntax node)
-                => GuardFunction(node, (AnonymousFunctionExpressionSyntax)base.VisitParenthesizedLambdaExpression(node)!);
+                => GuardFunction(node, (AnonymousFunctionExpressionSyntax)InInitializer(false, () => base.VisitParenthesizedLambdaExpression(node))!);
 
             public override SyntaxNode? VisitSimpleLambdaExpression(SimpleLambdaExpressionSyntax node)
-                => GuardFunction(node, (AnonymousFunctionExpressionSyntax)base.VisitSimpleLambdaExpression(node)!);
+                => GuardFunction(node, (AnonymousFunctionExpressionSyntax)InInitializer(false, () => base.VisitSimpleLambdaExpression(node))!);
 
             public override SyntaxNode? VisitAnonymousMethodExpression(AnonymousMethodExpressionSyntax node)
-                => GuardFunction(node, (AnonymousFunctionExpressionSyntax)base.VisitAnonymousMethodExpression(node)!);
+                => GuardFunction(node, (AnonymousFunctionExpressionSyntax)InInitializer(false, () => base.VisitAnonymousMethodExpression(node))!);
 
             private SyntaxNode GuardFunction(AnonymousFunctionExpressionSyntax original, AnonymousFunctionExpressionSyntax visited)
             {

@@ -67,6 +67,27 @@ namespace Omnipotent.Tests.AuditFixes.P004OmniTrader
         public Task A_recursive_constructor_is_stopped()
             => AssertRecursionStopped("var n = new Node();", extraTypes: "public class Node { public Node Next; public Node() { Next = new Node(); } }");
 
+        [Theory]
+        [InlineData("public class Node { public Node(Node n) { } public Node() : this(new Node()) { } }")]
+        [InlineData("public class Node { public Node(Node n) { } public Node() : this(new()) { } }")]
+        [InlineData("public class Base { public Base(Node n) { } } public class Node : Base { public Node() : base(new Node()) { } }")]
+        [InlineData("public class Base(Node n) { public Node N => n; } public class Node() : Base(new Node());")]
+        [InlineData("public class Node { public int F; public Node(ref int f, int b) { } public Node() : this(ref new Node().F, 1) { } }")]
+        [InlineData("public class Node { public Node(int a, long b) { } public Node() : this(1, new Node().GetHashCode()) { } }")]
+        public Task Recursion_through_constructor_initializer_arguments_is_stopped(string types)
+            => AssertRecursionStopped("var n = new Node();", extraTypes: types);
+
+        [Theory]
+        [InlineData("public class Node : List<int> { public Node(Node n) { } public Node() : this([]) { } }")]
+        [InlineData("public record Root(int A); public record Node(int A) : Root(A) { protected Node(Node n) : base(n with { A = 1 }) { } }")]
+        [InlineData("public class Node : List<int> { public Node() { } public Node(params Node n) { } }")]
+        public void A_constructor_initializer_cannot_build_script_objects_without_new(string types)
+        {
+            var result = ScriptCompiler.Compile("public class Bad : ScriptStrategy { public override void OnBar() { } }\n" + types, "t_ctor_" + Guid.NewGuid().ToString("N"));
+            Assert.False(result.Success);
+            Assert.Contains(result.Diagnostics, d => d.Code == "SANDBOX");
+        }
+
         [Fact]
         public Task Recursion_through_field_initializers_is_stopped()
             => AssertRecursionStopped("var a = new A();", extraTypes: "public class A { public B Other = new B(); } public class B { public A Other = new A(); }");
@@ -83,6 +104,13 @@ namespace Omnipotent.Tests.AuditFixes.P004OmniTrader
         public async Task Ordinary_lambdas_properties_and_nested_functions_still_run()
         {
             string source = """
+                public class Range
+                {
+                    public readonly double Low; public readonly List<double> Seen; public readonly Func<List<double>> Make;
+                    public Range(byte low, List<double> seen, Func<List<double>> make, Action touch, string label) { Low = low; Seen = seen; Make = make; touch(); }
+                    public Range() : this(5, new() { 1, 2 }, () => new List<double>(), () => new List<double>(), $"r{1}") { }
+                }
+                public class Wide(List<double> seen) : Range(7, new List<double>(seen) { 3 }, () => new(), delegate { }, null);
                 public class Fine : ScriptStrategy
                 {
                     double Half => Close * 0.5;
@@ -93,6 +121,7 @@ namespace Omnipotent.Tests.AuditFixes.P004OmniTrader
                         Func<double, double> add = x => x + Half;
                         Action log = () => { int y = Twice(Count); };
                         log();
+                        if (new Range().Seen.Count != 2 || new Wide([1, 2]).Seen.Count != 3 || new Range().Low != 5) return;
                         var items = new List<int> { 1, 2, 3 }.Where(i => i > 1).Select(i => { int Local(int v) => v + 1; return Local(i); }).ToList();
                         Func<Task<int>> later = async () => await Task.FromResult(items.Count);
                         if (add(1) > 0 && IsFlat) BuyPercent(10);

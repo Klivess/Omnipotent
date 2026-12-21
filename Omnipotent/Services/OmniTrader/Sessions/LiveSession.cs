@@ -188,6 +188,28 @@ namespace Omnipotent.Services.OmniTrader.Sessions
         // Poll the exchange and book any incremental fills, including the venue's bracket close orders.
         internal Task ReconcileFillsAsync(CancellationToken ct) => desk.ReconcileAsync(BookFillAsync, ct);
 
+        // Keep the bracket legs in step with the position; a bar also has the take-profits judged on it.
+        private async Task TendBracketsAsync(OHLCCandle? bar, CancellationToken ct)
+        {
+            try { await desk.ManageBracketsAsync(_ => bar, Config.Interval, _ => ledger.Position?.Qty ?? 0m, WithLeverage, BookFillAsync, ct); }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception ex) { err($"[{DeploymentId}] bracket management failed", ex); }
+        }
+
+        /// <summary>Book what the strategy's orders just did and take the legs of a position it closed or
+        /// reduced off the venue now: left for the next bar, a stop could sell coins that are already gone.</summary>
+        internal async Task SettleAfterStrategyAsync(CancellationToken ct)
+        {
+            await ReconcileFillsAsync(ct);
+            // A market order's fill can take a moment to show.
+            for (int i = 0; i < 3 && desk.HasOpenMarketOrder; i++)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(1), ct);
+                await ReconcileFillsAsync(ct);
+            }
+            await TendBracketsAsync(null, ct);
+        }
+
         // Inject the deployment's leverage so the exchange opens/closes on margin. No-op at 1x.
         private OrderRequest WithLeverage(OrderRequest req)
         {
@@ -210,16 +232,16 @@ namespace Omnipotent.Services.OmniTrader.Sessions
             };
         }
 
-        // The firm's safe mode or a covering kill switch stops this deployment: disarm and say so.
-        private async Task<bool> HonourFirmBlockAsync(CancellationToken ct)
+        // The firm's safe mode or a covering kill switch stops this deployment: disarm, say so and record the
+        // pause. Asked before every order and on every bar; returns the reason when it blocks.
+        private async Task<string?> HonourFirmBlockAsync()
         {
-            if (!IsArmed) return false;
             string? reason = LiveOrderGate.BlockReason(DeploymentId, Config.StrategyClass);
-            if (reason == null) return false;
+            if (reason == null || !IsArmed) return reason;
             Disarm();
             err($"[{DeploymentId}] disarmed: {reason}", null);
-            try { await deploymentRepo.SetPausedAsync(DeploymentId, DateTime.UtcNow, ct); } catch (Exception ex) { err($"[{DeploymentId}] could not record the pause", ex); }
-            return true;
+            try { await deploymentRepo.SetPausedAsync(DeploymentId, DateTime.UtcNow, CancellationToken.None); } catch (Exception ex) { err($"[{DeploymentId}] could not record the pause", ex); }
+            return reason;
         }
 
         private async Task RunLoopAsync(CancellationToken ct)
@@ -239,13 +261,8 @@ namespace Omnipotent.Services.OmniTrader.Sessions
                     // Book any fills from orders placed on previous bars before the strategy acts,
                     // so it sees an accurate position/balance; then run the bracket's second leg.
                     await ReconcileFillsAsync(ct);
-                    try
-                    {
-                        await desk.ManageBracketsAsync(sym => candle, _ => ledger.Position?.Qty ?? 0m, WithLeverage, BookFillAsync, ct);
-                    }
-                    catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-                    catch (Exception ex) { err($"[{DeploymentId}] bracket management failed", ex); }
-                    await HonourFirmBlockAsync(ct);
+                    await TendBracketsAsync(candle, ct);
+                    await HonourFirmBlockAsync();
 
                     using var stratCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                     stratCts.CancelAfter(TimeSpan.FromSeconds(10));
@@ -254,7 +271,7 @@ namespace Omnipotent.Services.OmniTrader.Sessions
                     catch (Exception ex) { err($"[{DeploymentId}] strategy OnCandleClose failed", ex); }
 
                     // And again after, to catch fills from orders the strategy just placed.
-                    await ReconcileFillsAsync(ct);
+                    await SettleAfterStrategyAsync(ct);
 
                     decimal equity = GetEquity();
                     try
@@ -301,13 +318,7 @@ namespace Omnipotent.Services.OmniTrader.Sessions
         private async Task<OrderIntent> SubmitOrderAsync(OrderRequest req, CancellationToken ct)
         {
             if (!IsArmed) return Reject(req, "Deployment not armed for live trading");
-            string? blocked = LiveOrderGate.BlockReason(DeploymentId, Config.StrategyClass);
-            if (blocked != null)
-            {
-                Disarm();
-                err($"[{DeploymentId}] disarmed: {blocked}", null);
-                return Reject(req, $"Blocked by the firm's emergency controls: {blocked}");
-            }
+            if (await HonourFirmBlockAsync() is { } blocked) return Reject(req, $"Blocked by the firm's emergency controls: {blocked}");
             if (await orderRepo.ExistsByIntentAsync(DeploymentId, req.IntentId, ct)) return Reject(req, "duplicate intent_id");
             var outcome = Risk.Check(req, lastMarkPrice, out string? reason);
             if (outcome != RiskCheckOutcome.Allow)

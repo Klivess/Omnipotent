@@ -40,6 +40,22 @@ namespace Omnipotent.Tests.AuditFixes.P004OmniTrader
             Assert.Contains(ScreenerEngine.Validate(def), e => e.Contains("at most"));
         }
 
+        [Fact]
+        public async Task One_caller_cannot_hold_every_screen_slot()
+        {
+            var release = new TaskCompletionSource<List<string>>();
+            var engine = new ScreenerEngine(null!, null!, (_, _) => release.Task);
+            ScreenDefinition Def() => ScreenerEngine.Normalise(new ScreenDefinition { Universe = "watchlist:any" });
+
+            var first = engine.RunAsync(Def(), caller: "guest");
+            await Assert.ThrowsAsync<ScreenerBusyException>(() => engine.RunAsync(Def(), caller: "guest"));
+            var other = engine.RunAsync(Def(), caller: "klives");
+            release.SetResult(new());
+            Assert.Empty((await first).Rows);
+            Assert.Empty((await other).Rows);
+            Assert.Empty((await engine.RunAsync(Def(), caller: "guest")).Rows);
+        }
+
         private static BarSeries Daily(int n)
         {
             var t0 = new DateTime(2024, 1, 1, 0, 0, 0, DateTimeKind.Utc);

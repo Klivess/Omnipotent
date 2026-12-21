@@ -18,10 +18,15 @@ namespace Omnipotent.Services.OmniTrader.Sessions
         public LiveFlattenException(string message) : base(message) { }
     }
 
-    /// <summary>Finds the conditional close orders a venue opened for an executed entry.</summary>
+    /// <summary>What the desk has to look up at a venue beyond an order's own state.</summary>
     public interface ICloseLegLookup
     {
+        /// <summary>The conditional close orders the venue opened for an executed entry.</summary>
         Task<IReadOnlyList<string>> FindCloseLegsAsync(string parentExchangeOrderId, DateTime placedUtc, CancellationToken ct);
+
+        /// <summary>The exchange id of an order sent with this client id; null when the venue has none.
+        /// Throws when the venue could not be asked.</summary>
+        Task<string?> FindByClientIdAsync(string clientOrderId, CancellationToken ct);
     }
 
     /// <summary>
@@ -43,15 +48,27 @@ namespace Omnipotent.Services.OmniTrader.Sessions
             return Parse(open, "open", parentExchangeOrderId).Concat(Parse(closed, "closed", parentExchangeOrderId)).Distinct().ToList();
         }
 
+        public async Task<string?> FindByClientIdAsync(string clientOrderId, CancellationToken ct)
+        {
+            static string Bare(string? id) => (id ?? "").Replace("-", "").ToLowerInvariant();
+            foreach (var (path, container) in new[] { ("/0/private/OpenOrders", "open"), ("/0/private/ClosedOrders", "closed") })
+            {
+                var response = await router.QueryPrivateAsync(path, new Dictionary<string, string> { ["cl_ord_id"] = clientOrderId }, ct);
+                var id = Select(response, container, o => Bare((string?)o["cl_ord_id"]) == Bare(clientOrderId)).FirstOrDefault();
+                if (id != null) return id;
+            }
+            return null;
+        }
+
         /// <summary>Txids in an OpenOrders/ClosedOrders response whose refid is the parent. Pure, for tests.</summary>
         public static IReadOnlyList<string> Parse(JObject response, string container, string parentExchangeOrderId)
+            => Select(response, container, o => string.Equals((string?)o["refid"], parentExchangeOrderId, StringComparison.Ordinal));
+
+        private static IReadOnlyList<string> Select(JObject response, string container, Func<JObject, bool> matches)
         {
             if (response["error"] is JArray { Count: > 0 } errors) throw new InvalidOperationException("Kraken: " + string.Join(", ", errors));
             if (response["result"]?[container] is not JObject orders) return Array.Empty<string>();
-            return orders.Properties()
-                .Where(p => p.Value is JObject o && string.Equals((string?)o["refid"], parentExchangeOrderId, StringComparison.Ordinal))
-                .Select(p => p.Name)
-                .ToList();
+            return orders.Properties().Where(p => p.Value is JObject o && matches(o)).Select(p => p.Name).ToList();
         }
     }
 
@@ -65,8 +82,10 @@ namespace Omnipotent.Services.OmniTrader.Sessions
     /// <item>an entry's attached close (one leg; Kraken holds one per entry, the stop when both are set) is
     /// found once the entry executes and tracked like any order, so a stop-out reaches the ledger;</item>
     /// <item>the other leg is the desk's: when a bar touches the take-profit the stop is cancelled first and
-    /// the rest closed at market, and when the position is closed another way the legs are cancelled, so two
-    /// exits can never both execute.</item>
+    /// the rest closed at market, retried until it goes through; when the position is closed or reduced another
+    /// way the legs are cancelled or cut down to it, so exits can never sell more than is held;</item>
+    /// <item>an order whose outcome the venue could not tell is looked up by its client id until it is found
+    /// or shown absent, and is never sent again before that.</item>
     /// </list>
     /// Every operation that walks the tracked orders runs under one gate; placing only takes the lock, so a
     /// strategy may place or cancel from its fill callback.
@@ -79,6 +98,7 @@ namespace Omnipotent.Services.OmniTrader.Sessions
             public required string IntentId { get; init; }
             public required string Symbol { get; init; }
             public required OrderSide Side { get; init; }
+            public OrderType Type { get; init; }
             public decimal SeenQty { get; set; }
             public decimal SeenFee { get; set; }
             public Bracket? Bracket { get; init; }
@@ -96,8 +116,26 @@ namespace Omnipotent.Services.OmniTrader.Sessions
             public decimal? StopLoss { get; init; }
             public decimal? TakeProfit { get; init; }
             public required DateTime PlacedUtc { get; init; }
+            /// <summary>When the entry went on: a market order when it was placed, any other when its first
+            /// fill was seen. Prices printed before it say nothing about the take-profit.</summary>
+            public DateTime? EnteredUtc { get; set; }
             public decimal FilledQty { get; set; }
+            /// <summary>Closed by this bracket's own orders: venue legs, replaced stops, take-profit exits.</summary>
             public decimal LegFilledQty { get; set; }
+            /// <summary>Closed by other orders (a strategy exit, a rebalance), so no longer this bracket's to close.</summary>
+            public decimal ReducedBy { get; set; }
+            /// <summary>The <see cref="ReducedBy"/> the resting legs were sized for.</summary>
+            public decimal LegReducedBy { get; set; }
+            public decimal Remaining => Math.Max(0m, FilledQty - LegFilledQty - ReducedBy);
+            /// <summary>The take-profit was reached: the stop comes off and the rest is closed, however many passes it takes.</summary>
+            public bool ExitPending { get; set; }
+            public string? ExitId { get; set; }
+            /// <summary>The leg came off to be cut down and its smaller replacement has not been accepted yet.</summary>
+            public bool StopPending { get; set; }
+            /// <summary>Passes in a row whose replacement was refused; from the third on, retries are spaced out
+            /// (a rest below the venue's minimum size is refused every time).</summary>
+            public int Refusals { get; set; }
+            public DateTime RetryUtc { get; set; }
             public bool ParentClosed { get; set; }
             public bool CheckedAfterClose { get; set; }
             public List<string> LegIds { get; } = new();
@@ -106,6 +144,19 @@ namespace Omnipotent.Services.OmniTrader.Sessions
             public bool Done { get; set; }
             public OrderSide ExitSide => EntrySide == OrderSide.Buy ? OrderSide.Sell : OrderSide.Buy;
         }
+
+        /// <summary>An order sent whose outcome is unknown: the venue gave neither a refusal nor an id.</summary>
+        private sealed class Unresolved
+        {
+            public required OrderIntent Order { get; init; }
+            public Bracket? Closes { get; init; }
+            public int Misses { get; set; }
+        }
+
+        /// <summary>Kraken's QueryOrders takes at most 50 ids and refuses the whole call above that.</summary>
+        private const int QueryBatch = 50;
+        // Venue quantities have 8 decimals; anything smaller is arithmetic residue.
+        private const decimal Dust = 1e-9m;
 
         private readonly string deploymentId;
         private readonly IOrderRouter exchange;
@@ -118,6 +169,8 @@ namespace Omnipotent.Services.OmniTrader.Sessions
         private readonly object sync = new();
         private readonly Dictionary<string, Tracked> tracked = new(StringComparer.Ordinal);
         private readonly List<Bracket> brackets = new();
+        private readonly List<Unresolved> unresolved = new();
+        private readonly HashSet<string> unanswered = new(StringComparer.Ordinal);
         private readonly SemaphoreSlim gate = new(1, 1);
 
         public LiveOrderDesk(string deploymentId, IOrderRouter exchange, OrderRepository orderRepo, FillRepository fillRepo,
@@ -133,13 +186,18 @@ namespace Omnipotent.Services.OmniTrader.Sessions
         }
 
         /// <summary>Orders or brackets still being followed at the venue.</summary>
-        public bool HasWork { get { lock (sync) return tracked.Count > 0 || brackets.Count > 0; } }
+        public bool HasWork { get { lock (sync) return tracked.Count > 0 || brackets.Count > 0 || unresolved.Count > 0; } }
+
+        /// <summary>A market order is out whose fill has not been seen; it should settle within seconds.</summary>
+        public bool HasOpenMarketOrder { get { lock (sync) return tracked.Values.Any(t => t.Type == OrderType.Market); } }
 
         public int TrackedCount { get { lock (sync) return tracked.Count; } }
 
         // ── placing ──────────────────────────────────────────────────────────────
 
-        public async Task<OrderIntent> PlaceAsync(OrderRequest req, CancellationToken ct)
+        public Task<OrderIntent> PlaceAsync(OrderRequest req, CancellationToken ct) => PlaceAsync(req, null, ct);
+
+        private async Task<OrderIntent> PlaceAsync(OrderRequest req, Bracket? closes, CancellationToken ct)
         {
             var row = new OrderIntent
             {
@@ -169,33 +227,43 @@ namespace Omnipotent.Services.OmniTrader.Sessions
             if (result.Status != OrderStatus.Rejected)
             {
                 if (string.IsNullOrEmpty(result.ExchangeOrderId))
-                    err($"[{deploymentId}] order {req.IntentId} was accepted without an exchange id; its fills cannot be followed", null);
-                else Track(result, req);
+                {
+                    lock (sync) unresolved.Add(new Unresolved { Order = result, Closes = closes });
+                    err($"[{deploymentId}] the outcome of order {req.IntentId} ({req.Side} {req.Qty} {req.Symbol}) is unknown: {result.Error ?? "no exchange id"}; looking it up by its client id", null);
+                }
+                else Track(result, req, closes);
             }
             try { await orderRepo.UpdateStatusAsync(row.Id, result.Status, result.ExchangeOrderId, result.Error, CancellationToken.None); }
             catch (Exception ex) { err($"[{deploymentId}] order {req.IntentId} ({result.ExchangeOrderId}) was sent but its row could not be updated; the session still follows it", ex); }
             return result;
         }
 
-        private void Track(OrderIntent placed, OrderRequest req)
+        private void Track(OrderIntent placed, OrderRequest req, Bracket? closes)
         {
-            Bracket? bracket = null;
-            if (req.StopLossPrice.HasValue || req.TakeProfitPrice.HasValue)
+            Bracket? bracket = closes;
+            if (closes == null && (req.StopLossPrice.HasValue || req.TakeProfitPrice.HasValue))
             {
                 bracket = new Bracket
                 {
                     ParentId = placed.ExchangeOrderId!, ParentIntentId = req.IntentId, Symbol = req.Symbol, EntrySide = req.Side,
                     LegType = req.StopLossPrice.HasValue ? OrderType.StopLoss : OrderType.TakeProfit,
                     StopLoss = req.StopLossPrice, TakeProfit = req.TakeProfitPrice, PlacedUtc = placed.PlacedUtc,
+                    EnteredUtc = req.Type == OrderType.Market ? placed.PlacedUtc : null,
                 };
             }
             lock (sync)
             {
                 tracked[placed.ExchangeOrderId!] = new Tracked
                 {
-                    InternalId = placed.Id, IntentId = req.IntentId, Symbol = req.Symbol, Side = req.Side, Bracket = bracket,
+                    InternalId = placed.Id, IntentId = req.IntentId, Symbol = req.Symbol, Side = req.Side, Type = req.Type,
+                    Bracket = bracket, IsCloseLeg = closes != null,
                 };
-                if (bracket != null) brackets.Add(bracket);
+                if (closes != null)
+                {
+                    closes.LegIds.Add(placed.ExchangeOrderId!);
+                    if (req.Type == OrderType.Market) closes.ExitId = placed.ExchangeOrderId;
+                }
+                else if (bracket != null) brackets.Add(bracket);
             }
         }
 
@@ -217,10 +285,36 @@ namespace Omnipotent.Services.OmniTrader.Sessions
             await gate.WaitAsync(ct);
             try
             {
+                await ResolveUnknownAsync(ct);
                 await ProcessFillsAsync(null, book, ct);
                 if (await DiscoverLegsAsync(ct)) await ProcessFillsAsync(null, book, ct);
             }
             finally { gate.Release(); }
+        }
+
+        /// <summary>Look up orders whose outcome is unknown. One the venue holds is followed from here on; one it
+        /// has repeatedly answered it does not have was never placed.</summary>
+        private async Task ResolveUnknownAsync(CancellationToken ct)
+        {
+            if (legLookup == null) return;
+            List<Unresolved> waiting;
+            lock (sync) waiting = unresolved.ToList();
+            foreach (var u in waiting)
+            {
+                string? id;
+                try { id = await legLookup.FindByClientIdAsync(u.Order.IntentId, ct); }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+                catch (Exception ex) { err($"[{deploymentId}] looking up order {u.Order.IntentId} failed; its outcome is still unknown", ex); continue; }
+
+                if (id == null && (++u.Misses < 3 || DateTime.UtcNow - u.Order.PlacedUtc < TimeSpan.FromMinutes(2))) continue;
+                u.Order.ExchangeOrderId = id;
+                u.Order.Status = id == null ? OrderStatus.Rejected : OrderStatus.Open;
+                if (id != null) Track(u.Order, u.Order.Request, u.Closes);
+                lock (sync) unresolved.Remove(u);
+                err($"[{deploymentId}] order {u.Order.IntentId} " + (id == null ? "is not at the venue: it was never placed" : $"was placed as {id}; following it"), null);
+                try { await orderRepo.UpdateStatusAsync(u.Order.Id, u.Order.Status, id, id == null ? "Never reached the venue" : null, CancellationToken.None); }
+                catch (Exception ex) { err($"[{deploymentId}] status of {u.Order.IntentId} could not be recorded", ex); }
+            }
         }
 
         private async Task ProcessFillsAsync(IReadOnlyCollection<string>? only, Func<LiveFill, Task> book, CancellationToken ct)
@@ -229,10 +323,26 @@ namespace Omnipotent.Services.OmniTrader.Sessions
             lock (sync) ids = (only ?? (IEnumerable<string>)tracked.Keys).Where(tracked.ContainsKey).ToList();
             if (ids.Count == 0) return;
 
-            IReadOnlyList<ExchangeFill> fills;
-            try { fills = await exchange.QueryFillsAsync(ids, ct); }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-            catch (Exception ex) { err($"[{deploymentId}] fill reconciliation failed", ex); return; }
+            var fills = new List<ExchangeFill>();
+            foreach (var batch in ids.Chunk(QueryBatch))
+            {
+                IReadOnlyList<ExchangeFill> answer;
+                try { answer = await exchange.QueryFillsAsync(batch, ct); }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+                catch (Exception ex) { err($"[{deploymentId}] fill reconciliation failed for {batch.Length} order(s)", ex); continue; }
+                fills.AddRange(answer);
+
+                // A refused query comes back as an empty list, so silence about an order is reported (once).
+                var answered = answer.Select(a => a.ExchangeOrderId).ToHashSet(StringComparer.Ordinal);
+                List<string> silent;
+                lock (sync)
+                {
+                    unanswered.ExceptWith(answered);
+                    silent = batch.Where(id => !answered.Contains(id) && unanswered.Add(id)).ToList();
+                }
+                if (silent.Count > 0)
+                    err($"[{deploymentId}] the venue's reply left out {silent.Count} of the {batch.Length} order(s) asked about, so their fills are not known: {string.Join(", ", silent.Take(5))}{(silent.Count > 5 ? ", ..." : "")}", null);
+            }
 
             foreach (var ef in fills)
             {
@@ -251,7 +361,12 @@ namespace Omnipotent.Services.OmniTrader.Sessions
                     if (order.Bracket is { } b)
                     {
                         if (order.IsCloseLeg) { if (incQty > 1e-12m) b.LegFilledQty += incQty; }
-                        else { b.FilledQty = ef.CumulativeQty; if (ef.Closed) b.ParentClosed = true; }
+                        else
+                        {
+                            b.FilledQty = ef.CumulativeQty;
+                            if (b.FilledQty > 0m) b.EnteredUtc ??= DateTime.UtcNow;
+                            if (ef.Closed) b.ParentClosed = true;
+                        }
                     }
                     if (ef.Closed) tracked.Remove(ef.ExchangeOrderId);
                 }
@@ -307,14 +422,15 @@ namespace Omnipotent.Services.OmniTrader.Sessions
                 }
                 foreach (var leg in fresh) { await AdoptLegAsync(b, leg); found = true; }
 
-                bool missing;
+                bool missing, exposed;
                 lock (sync)
                 {
                     // Kraken opens the close as the entry executes; a few passes after the entry is done is enough.
                     missing = b.LegIds.Count == 0 && parentClosed && b.Lookups >= 3;
                     if (missing) b.LegMissing = true;
+                    exposed = b.Remaining > Dust;
                 }
-                if (missing)
+                if (missing && exposed)
                 {
                     string msg = $"No {(b.LegType == OrderType.StopLoss ? "stop-loss" : "take-profit")} close order was found at the venue for {b.ParentIntentId} ({b.Symbol}); the position has no venue-held exit.";
                     err($"[{deploymentId}] {msg}", null);
@@ -344,7 +460,7 @@ namespace Omnipotent.Services.OmniTrader.Sessions
                 b.LegIds.Add(legId);
                 tracked[legId] = new Tracked
                 {
-                    InternalId = row.Id, IntentId = req.IntentId, Symbol = b.Symbol, Side = req.Side, Bracket = b, IsCloseLeg = true,
+                    InternalId = row.Id, IntentId = req.IntentId, Symbol = b.Symbol, Side = req.Side, Type = req.Type, Bracket = b, IsCloseLeg = true,
                 };
             }
             log($"[{deploymentId}] following the venue's {req.Type} close order {legId} for {b.ParentIntentId}");
@@ -353,11 +469,13 @@ namespace Omnipotent.Services.OmniTrader.Sessions
         // ── the second leg ───────────────────────────────────────────────────────
 
         /// <summary>
-        /// Once per bar, after reconciling: cancel the legs of a position that was closed another way, and
-        /// when the bar reached a bracket's take-profit while the venue holds its stop, cancel the stop and
-        /// close the rest at market. The exit only goes out once the stop's cancel is confirmed.
+        /// After reconciling: cut the exits down to what is still held (oldest entry first), and when a bar
+        /// since the entry reached a bracket's take-profit while the venue holds its stop, cancel the stop and
+        /// close the rest at market. A replacement only goes out once the old leg's cancel is confirmed, and one
+        /// that is refused is tried again on the next pass. <paramref name="lastBar"/> returns null to leave
+        /// take-profits alone on this pass.
         /// </summary>
-        public async Task ManageBracketsAsync(Func<string, OHLCCandle?> lastBar, Func<string, decimal> positionOf,
+        public async Task ManageBracketsAsync(Func<string, OHLCCandle?> lastBar, TimeInterval interval, Func<string, decimal> positionOf,
             Func<OrderRequest, OrderRequest> prepare, Func<LiveFill, Task> book, CancellationToken ct)
         {
             await gate.WaitAsync(ct);
@@ -365,58 +483,169 @@ namespace Omnipotent.Services.OmniTrader.Sessions
             {
                 List<Bracket> active;
                 lock (sync) { brackets.RemoveAll(b => b.Done); active = brackets.ToList(); }
-                foreach (var b in active)
-                {
-                    List<string> openLegs;
-                    bool parentOpen;
-                    decimal filled;
-                    lock (sync)
-                    {
-                        openLegs = b.LegIds.Where(tracked.ContainsKey).ToList();
-                        parentOpen = tracked.ContainsKey(b.ParentId);
-                        filled = b.FilledQty;
-                    }
-                    if (filled <= 0m) { if (!parentOpen) Finish(b); continue; }          // the entry never executed
-                    if (openLegs.Count == 0) { if (b.LegIds.Count > 0 && !parentOpen) Finish(b); continue; } // exited, or not found yet
-
-                    decimal pos = positionOf(b.Symbol);
-                    bool held = b.EntrySide == OrderSide.Buy ? pos > 0m : pos < 0m;
-                    bool takeProfit = held && b.TakeProfit is decimal tp && b.LegType == OrderType.StopLoss
-                        && lastBar(b.Symbol) is { } bar && (b.EntrySide == OrderSide.Buy ? bar.High >= tp : bar.Low <= tp);
-                    if (held && !takeProfit) continue;
-
-                    bool cancelled = true;
-                    foreach (var leg in openLegs) cancelled &= await CancelTrackedAsync(leg);
-                    await ProcessFillsAsync(openLegs, book, ct);
-                    bool stillOpen;
-                    lock (sync) stillOpen = openLegs.Any(tracked.ContainsKey);
-                    if (!cancelled && stillOpen)
-                    {
-                        err($"[{deploymentId}] the close order for {b.ParentIntentId} could not be cancelled; trying again next bar", null);
-                        continue;
-                    }
-                    Finish(b);
-                    if (!takeProfit) { log($"[{deploymentId}] {b.ParentIntentId} closed; its venue close order is cancelled"); continue; }
-
-                    decimal legFilled;
-                    lock (sync) legFilled = b.LegFilledQty;
-                    decimal remaining = Math.Min(filled - legFilled, Math.Abs(positionOf(b.Symbol)));
-                    if (remaining <= 0m) continue;
-                    var exit = prepare(new OrderRequest
-                    {
-                        IntentId = "tp-" + Guid.NewGuid().ToString("N"), Side = b.ExitSide, Type = OrderType.Market, Symbol = b.Symbol, Qty = remaining,
-                    });
-                    var placed = await PlaceAsync(exit, CancellationToken.None);
-                    if (placed.Status == OrderStatus.Rejected)
-                    {
-                        string msg = $"The take-profit exit for {b.ParentIntentId} ({remaining} {b.Symbol}) was refused after its stop was cancelled: {placed.Error}. The position is open with no stop.";
-                        err($"[{deploymentId}] {msg}", null);
-                        await LiveOrderGate.AlertAsync("Live position left without a stop", $"{deploymentId}: {msg}", $"tp-exit-refused:{b.ParentId}");
-                    }
-                    else log($"[{deploymentId}] take-profit {b.TakeProfit} reached for {b.ParentIntentId}: stop cancelled, closing {remaining} {b.Symbol}");
-                }
+                CutToPosition(active, positionOf);
+                foreach (var b in active) await TendAsync(b, lastBar, interval, positionOf, prepare, book, ct);
             }
             finally { gate.Release(); }
+        }
+
+        /// <summary>What is held in the direction of an entry on that side.</summary>
+        private static decimal Held(decimal position, OrderSide entrySide) => Math.Max(0m, entrySide == OrderSide.Buy ? position : -position);
+
+        // Exits that together exceed the position would sell coins this deployment no longer holds, so
+        // whatever other orders closed comes off the oldest entries first.
+        private void CutToPosition(List<Bracket> active, Func<string, decimal> positionOf)
+        {
+            foreach (var group in active.GroupBy(b => (Symbol: b.Symbol.ToUpperInvariant(), b.EntrySide)))
+            {
+                decimal held = Held(positionOf(group.First().Symbol), group.Key.EntrySide);
+                lock (sync)
+                {
+                    decimal excess = group.Sum(b => b.Remaining) - held;
+                    foreach (var b in group.OrderBy(b => b.PlacedUtc))
+                    {
+                        if (excess <= Dust) break;
+                        decimal cut = Math.Min(b.Remaining, excess);
+                        b.ReducedBy += cut;
+                        excess -= cut;
+                    }
+                }
+            }
+        }
+
+        private async Task TendAsync(Bracket b, Func<string, OHLCCandle?> lastBar, TimeInterval interval, Func<string, decimal> positionOf,
+            Func<OrderRequest, OrderRequest> prepare, Func<LiveFill, Task> book, CancellationToken ct)
+        {
+            List<string> openLegs;
+            bool parentOpen, resize, exiting;
+            lock (sync)
+            {
+                parentOpen = tracked.ContainsKey(b.ParentId);
+                if (b.FilledQty <= 0m) { if (!parentOpen) b.Done = true; return; }   // the entry never executed
+                if (unresolved.Any(u => u.Closes == b)) return;                       // its last exit may be live
+                openLegs = b.LegIds.Where(tracked.ContainsKey).ToList();
+                if (b.LegIds.Count == 0)
+                {
+                    // The venue's leg is not known yet, so it can be neither cancelled nor replaced.
+                    if (b.LegMissing && !parentOpen && b.Remaining <= Dust) b.Done = true;
+                    return;
+                }
+                if (b.Remaining <= Dust && openLegs.Count == 0) { if (!parentOpen) b.Done = true; return; }   // exited
+
+                resize = b.ReducedBy > b.LegReducedBy;
+                if (b.Remaining > Dust && TakeProfitReached(b, lastBar(b.Symbol), interval)) b.ExitPending = true;
+                exiting = b.ExitPending && b.Remaining > Dust;
+                if (!resize && b.Refusals > 2 && DateTime.UtcNow < b.RetryUtc) return;
+                if (exiting && !resize && openLegs.Count > 0 && openLegs.All(id => id == b.ExitId)) return;   // on its way
+                // The strategy's own closing market order is still settling: what is left to close is not known yet.
+                if (exiting && tracked.Values.Any(t => !t.IsCloseLeg && t.Type == OrderType.Market && t.Side == b.ExitSide
+                        && string.Equals(t.Symbol, b.Symbol, StringComparison.OrdinalIgnoreCase))) return;
+                if (!exiting && !resize && !b.StopPending && (openLegs.Count > 0 || parentOpen)) return;      // protected
+            }
+
+            if (!exiting && !resize && !b.StopPending)
+            {
+                Finish(b);
+                await WarnAsync(b, "Live position left without its exit", "leg-gone",
+                    $"The close order for {b.ParentIntentId} ({b.Symbol}) ended at the venue without closing the position, which has no venue-held exit now.");
+                return;
+            }
+
+            if (openLegs.Count > 0)
+            {
+                bool cancelled = true;
+                foreach (var leg in openLegs) cancelled &= await CancelTrackedAsync(leg);
+                bool stillOpen = true;
+                for (int attempt = 0; stillOpen && attempt < 3; attempt++)
+                {
+                    if (attempt > 0) await Task.Delay(500, ct);
+                    await ProcessFillsAsync(openLegs, book, ct);
+                    lock (sync) stillOpen = openLegs.Any(tracked.ContainsKey);
+                    if (!cancelled) break;
+                }
+                if (!cancelled && stillOpen)
+                {
+                    err($"[{deploymentId}] the close order for {b.ParentIntentId} could not be cancelled; trying again next pass", null);
+                    return;
+                }
+            }
+
+            decimal qty;
+            lock (sync)
+            {
+                b.LegReducedBy = b.ReducedBy;
+                qty = Math.Min(b.Remaining, Held(positionOf(b.Symbol), b.EntrySide));
+                if (qty <= Dust)
+                {
+                    b.StopPending = false;
+                    if (!parentOpen) b.Done = true;
+                }
+                else if (!exiting) b.StopPending = true;
+            }
+            if (qty <= Dust) { log($"[{deploymentId}] {b.ParentIntentId} closed; its venue close order is cancelled"); return; }
+            if (!exiting) { NoteAttempt(b, await PlaceStopAsync(b, qty, prepare)); return; }
+
+            var placed = await PlaceAsync(prepare(new OrderRequest
+            {
+                // Sent as Kraken's cl_ord_id, which is a UUID or at most 18 characters: no prefix.
+                IntentId = Guid.NewGuid().ToString("N"), Side = b.ExitSide, Type = OrderType.Market, Symbol = b.Symbol, Qty = qty,
+            }), b, CancellationToken.None);
+            NoteAttempt(b, placed.Status != OrderStatus.Rejected);
+            if (placed.Status != OrderStatus.Rejected)
+            {
+                log($"[{deploymentId}] take-profit {b.TakeProfit} reached for {b.ParentIntentId}: stop cancelled, closing {qty} {b.Symbol}");
+                return;
+            }
+            // Refused: the stop goes back until the next pass tries the exit again.
+            bool protectedAgain = await PlaceStopAsync(b, qty, prepare);
+            await WarnAsync(b, protectedAgain ? "Live take-profit exit refused" : "Live position left without a stop", "tp-exit-refused",
+                $"The take-profit exit for {b.ParentIntentId} ({qty} {b.Symbol}) was refused: {placed.Error}. "
+                + (protectedAgain ? "Its stop is back in place" : "The position is open with no stop") + "; the exit is tried again on the next pass.");
+        }
+
+        private void NoteAttempt(Bracket b, bool accepted)
+        {
+            lock (sync)
+            {
+                b.Refusals = accepted ? 0 : b.Refusals + 1;
+                b.RetryUtc = DateTime.UtcNow.AddMinutes(Math.Min(60, Math.Pow(2, Math.Min(b.Refusals, 10) - 2)));
+            }
+        }
+
+        /// <summary>Whether the bar shows the price at the take-profit after the entry went on.</summary>
+        private static bool TakeProfitReached(Bracket b, OHLCCandle? lastBar, TimeInterval interval)
+        {
+            if (b.TakeProfit is not decimal tp || b.LegType != OrderType.StopLoss || lastBar is not { } bar || b.EnteredUtc is not DateTime entered) return false;
+            if (MarketData.CandleClock.NextOpen(bar.Timestamp, interval) <= entered) return false;
+            bool buy = b.EntrySide == OrderSide.Buy;
+            // The high and low of a bar already under way may predate the entry; its close does not. The first
+            // tenth is let through: an entry sent on the previous bar's close lands there.
+            bool underWay = entered - bar.Timestamp > MarketData.CandleClock.Span(interval) / 10;
+            decimal reached = underWay ? bar.Close : buy ? bar.High : bar.Low;
+            return buy ? reached >= tp : reached <= tp;
+        }
+
+        /// <summary>Rest the bracket's leg again for <paramref name="qty"/>; true unless the venue refused it.</summary>
+        private async Task<bool> PlaceStopAsync(Bracket b, decimal qty, Func<OrderRequest, OrderRequest> prepare)
+        {
+            var placed = await PlaceAsync(prepare(new OrderRequest
+            {
+                IntentId = Guid.NewGuid().ToString("N"), Side = b.ExitSide, Type = b.LegType, Symbol = b.Symbol, Qty = qty,
+                StopPrice = b.LegType == OrderType.StopLoss ? b.StopLoss : null,
+                LimitPrice = b.LegType == OrderType.TakeProfit ? b.TakeProfit : null,
+            }), b, CancellationToken.None);
+            bool accepted = placed.Status != OrderStatus.Rejected;
+            lock (sync) b.StopPending = !accepted;
+            if (accepted) log($"[{deploymentId}] the close order for {b.ParentIntentId} now covers {qty} {b.Symbol}");
+            else await WarnAsync(b, "Live position left without its exit", "stop-refused",
+                $"The {b.LegType} order for {b.ParentIntentId} ({qty} {b.Symbol}) was refused: {placed.Error}. The position has no venue-held exit; trying again on the next pass.");
+            return accepted;
+        }
+
+        private async Task WarnAsync(Bracket b, string title, string kind, string message)
+        {
+            err($"[{deploymentId}] {message}", null);
+            await LiveOrderGate.AlertAsync(title, $"{deploymentId}: {message}", $"{kind}:{b.ParentId}");
         }
 
         private void Finish(Bracket b) { lock (sync) b.Done = true; }
@@ -434,7 +663,7 @@ namespace Omnipotent.Services.OmniTrader.Sessions
             };
             try { await exchange.CancelOrderAsync(stub, CancellationToken.None); }
             catch (Exception ex) { stub.Error = ex.Message; }
-            if (stub.Status == OrderStatus.Cancelled) return true;
+            if (stub.Status is OrderStatus.Cancelled or OrderStatus.Filled) return true;
             err($"[{deploymentId}] cancel of {t.IntentId} ({exchangeOrderId}) was not confirmed: {stub.Error}", null);
             return false;
         }
@@ -453,6 +682,7 @@ namespace Omnipotent.Services.OmniTrader.Sessions
             await gate.WaitAsync(ct);
             try
             {
+                await ResolveUnknownAsync(ct);
                 await ProcessFillsAsync(null, book, ct);
                 if (await DiscoverLegsAsync(ct)) await ProcessFillsAsync(null, book, ct);
 
@@ -462,8 +692,11 @@ namespace Omnipotent.Services.OmniTrader.Sessions
                 await ProcessFillsAsync(null, book, ct);
 
                 var problems = new List<string>();
+                List<OrderRequest> unknown;
                 lock (sync)
                 {
+                    unknown = unresolved.Select(u => u.Order.Request).ToList();
+                    problems.AddRange(unknown.Select(r => $"the outcome of {r.IntentId} ({r.Side} {r.Qty} {r.Symbol}) is unknown and it may be working at the venue"));
                     problems.AddRange(tracked.Select(kv => $"{kv.Value.IntentId} ({kv.Key}) is still open at the venue"));
                     problems.AddRange(brackets.Where(b => !b.Done && !b.LegMissing && b.FilledQty > 0m && b.LegIds.Count == 0)
                         .Select(b => $"the close order for {b.ParentIntentId} was not found and may still rest at the venue"));
@@ -473,14 +706,21 @@ namespace Omnipotent.Services.OmniTrader.Sessions
                 foreach (var (symbol, qty) in positions())
                 {
                     if (qty == 0m) continue;
+                    var side = qty > 0m ? OrderSide.Sell : OrderSide.Buy;
+                    if (unknown.Any(r => r.Side == side && string.Equals(r.Symbol, symbol, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        problems.Add($"{Math.Abs(qty)} {symbol} was not closed, because an earlier closing order may already have executed");
+                        continue;
+                    }
                     var req = prepare(new OrderRequest
                     {
-                        IntentId = "flatten-" + Guid.NewGuid().ToString("N"), Side = qty > 0m ? OrderSide.Sell : OrderSide.Buy,
-                        Type = OrderType.Market, Symbol = symbol, Qty = Math.Abs(qty),
+                        IntentId = Guid.NewGuid().ToString("N"), Side = side, Type = OrderType.Market, Symbol = symbol, Qty = Math.Abs(qty),
                     });
                     var placed = await PlaceAsync(req, CancellationToken.None);
                     if (placed.Status == OrderStatus.Rejected)
                         problems.Add($"closing {Math.Abs(qty)} {symbol} was refused: {placed.Error}");
+                    else if (string.IsNullOrEmpty(placed.ExchangeOrderId))
+                        problems.Add($"the outcome of closing {Math.Abs(qty)} {symbol} is unknown: {placed.Error}");
                 }
                 if (problems.Count > 0) throw new LiveFlattenException(string.Join("; ", problems));
             }

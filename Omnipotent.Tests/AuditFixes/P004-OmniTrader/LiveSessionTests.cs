@@ -18,21 +18,35 @@ namespace Omnipotent.Tests.AuditFixes.P004OmniTrader
         public readonly Dictionary<string, List<string>> Legs = new();
         public Func<OrderRequest, Task>? BeforePlace;
         public Func<OrderRequest, bool> Refuse = _ => false;
+        public Func<OrderRequest, bool> LoseReply = _ => false;
+        /// <summary>Orders the venue has although its reply was lost, by client id.</summary>
+        public readonly Dictionary<string, string> ByClientId = new();
         public bool RefuseCancel;
+        public int LargestQuery = 50;
         private int next;
+
+        // Kraken's cl_ord_id: a UUID with or without dashes, or free text of at most 18 characters.
+        private static bool ValidClientId(string id) => id.Length <= 18 || Guid.TryParseExact(id, "N", out _) || Guid.TryParseExact(id, "D", out _);
 
         public async Task<OrderIntent> PlaceOrderAsync(string deploymentId, OrderRequest request, CancellationToken ct = default)
         {
             if (BeforePlace != null) await BeforePlace(request);
             Placed.Add(request);
-            bool refused = Refuse(request);
+            bool badId = !ValidClientId(request.IntentId);
+            bool refused = badId || Refuse(request);
             string id = "O" + (++next);
+            if (!refused && LoseReply(request))
+                return new OrderIntent
+                {
+                    Id = Guid.NewGuid().ToString("N"), IntentId = request.IntentId, DeploymentId = deploymentId, Request = request,
+                    Status = OrderStatus.Pending, PlacedUtc = DateTime.UtcNow, Error = "timeout",
+                };
             if (!refused) Orders[id] = Report(id, request.Side, 0m, 0m, closed: false, request.Symbol);
             return new OrderIntent
             {
                 Id = Guid.NewGuid().ToString("N"), IntentId = request.IntentId, DeploymentId = deploymentId, Request = request,
                 Status = refused ? OrderStatus.Rejected : OrderStatus.Open, PlacedUtc = DateTime.UtcNow,
-                ExchangeOrderId = refused ? null : id, Error = refused ? "EOrder:Insufficient funds" : null,
+                ExchangeOrderId = refused ? null : id, Error = badId ? "EGeneral:Invalid arguments:cl_ord_id" : refused ? "EOrder:Insufficient funds" : null,
             };
         }
 
@@ -47,7 +61,14 @@ namespace Omnipotent.Tests.AuditFixes.P004OmniTrader
         }
 
         public Task<IReadOnlyList<ExchangeFill>> QueryFillsAsync(IEnumerable<string> exchangeOrderIds, CancellationToken ct = default)
-            => Task.FromResult<IReadOnlyList<ExchangeFill>>(exchangeOrderIds.Where(Orders.ContainsKey).Select(id => Orders[id]).ToList());
+        {
+            var ids = exchangeOrderIds.ToList();
+            if (ids.Count > LargestQuery) return Task.FromResult<IReadOnlyList<ExchangeFill>>(Array.Empty<ExchangeFill>());
+            return Task.FromResult<IReadOnlyList<ExchangeFill>>(ids.Where(Orders.ContainsKey).Select(id => Orders[id]).ToList());
+        }
+
+        public Task<string?> FindByClientIdAsync(string clientOrderId, CancellationToken ct)
+            => Task.FromResult(ByClientId.TryGetValue(clientOrderId, out var id) ? id : null);
 
         public Task<IReadOnlyList<string>> FindCloseLegsAsync(string parentExchangeOrderId, DateTime placedUtc, CancellationToken ct)
             => Task.FromResult<IReadOnlyList<string>>(Legs.TryGetValue(parentExchangeOrderId, out var l) ? l : new List<string>());
@@ -64,6 +85,8 @@ namespace Omnipotent.Tests.AuditFixes.P004OmniTrader
             Orders[leg] = Report(leg, side, 0m, 0m, closed: false, symbol);
         }
 
+        public void Open(string id, OrderSide side, string symbol) => Orders[id] = Report(id, side, 0m, 0m, closed: false, symbol);
+
         private static ExchangeFill Report(string id, OrderSide side, decimal qty, decimal price, bool closed, string symbol) => new()
         {
             ExchangeOrderId = id, Side = side, CumulativeQty = qty, AvgPrice = price, CumulativeFee = 0m, Closed = closed, Symbol = symbol,
@@ -75,7 +98,9 @@ namespace Omnipotent.Tests.AuditFixes.P004OmniTrader
     {
         public IStrategyHost Host => Ctx.Host;
         public readonly List<FillEvent> Fills = new();
+        public Func<PortfolioBar, Task>? OnBar;
         public override StrategySymbols DeclareSymbols() => StrategySymbols.Of("BTCUSDT");
+        public override Task OnUniverseBar(PortfolioBar bar, CancellationToken ct) => OnBar?.Invoke(bar) ?? Task.CompletedTask;
         public override Task OnOrderFilled(FillEvent fill, CancellationToken ct) { Fills.Add(fill); return Task.CompletedTask; }
     }
 
@@ -141,7 +166,7 @@ namespace Omnipotent.Tests.AuditFixes.P004OmniTrader
 
         private static OrderRequest Entry(decimal? sl = 90m, decimal? tp = 120m) => new()
         {
-            IntentId = "e-" + Guid.NewGuid().ToString("N"), Side = OrderSide.Buy, Type = OrderType.Market, Symbol = "BTCUSDT", Qty = 1m,
+            IntentId = Guid.NewGuid().ToString("N"), Side = OrderSide.Buy, Type = OrderType.Market, Symbol = "BTCUSDT", Qty = 1m,
             StopLossPrice = sl, TakeProfitPrice = tp,
         };
 
@@ -226,16 +251,230 @@ namespace Omnipotent.Tests.AuditFixes.P004OmniTrader
             Assert.Equal(1m, position);
 
             var quiet = new OHLCCandle(DateTime.UtcNow, 100, 110, 95, 105, 1);
-            await desk.ManageBracketsAsync(_ => quiet, _ => position, r => r, Book, CancellationToken.None);
+            await desk.ManageBracketsAsync(_ => quiet, TimeInterval.OneHour, _ => position, r => r, Book, CancellationToken.None);
             Assert.Empty(venue.Cancelled);
 
             var touched = new OHLCCandle(DateTime.UtcNow, 105, 121, 104, 118, 1);
-            await desk.ManageBracketsAsync(_ => touched, _ => position, r => r, Book, CancellationToken.None);
+            await desk.ManageBracketsAsync(_ => touched, TimeInterval.OneHour, _ => position, r => r, Book, CancellationToken.None);
             Assert.Equal(new[] { "C1" }, venue.Cancelled);
             var exit = venue.Placed[^1];
             Assert.Equal(OrderSide.Sell, exit.Side);
             Assert.Equal(OrderType.Market, exit.Type);
             Assert.Equal(1m, exit.Qty);
+            Assert.Equal(OrderStatus.Open.ToString(), (await orders.ListByDeploymentAsync(id)).Single(r => r.IntentId == exit.IntentId).Status);
+        }
+
+        /// <summary>A desk whose entry of 1 at 100 has filled, with its stop resting at the venue as C1.</summary>
+        private async Task<DeskRig> EnteredAsync(decimal? tp = 120m)
+        {
+            var rig = new DeskRig { Venue = new FakeVenue() };
+            string id = await InsertRowAsync(new DeploymentConfig { StrategyClass = "x", Symbol = "BTCUSDT", Interval = TimeInterval.OneHour, Mode = SessionMode.Live });
+            rig.Desk = new LiveOrderDesk(id, rig.Venue, orders, fills, Log, Err);
+            await rig.Desk.PlaceAsync(Entry(sl: 90m, tp: tp), CancellationToken.None);
+            rig.Venue.Fill("O1", 1m, 100m);
+            rig.Venue.OpenLeg("O1", "C1", OrderSide.Sell, "BTCUSDT");
+            await rig.ReconcileAsync();
+            return rig;
+        }
+
+        private sealed class DeskRig
+        {
+            public FakeVenue Venue = null!;
+            public LiveOrderDesk Desk = null!;
+            public decimal Position;
+            private Task Book(LiveFill f) { Position += f.Side == OrderSide.Buy ? f.Fill.Qty : -f.Fill.Qty; return Task.CompletedTask; }
+            public Task ReconcileAsync() => Desk.ReconcileAsync(Book, CancellationToken.None);
+            public Task TendAsync(OHLCCandle? bar = null) => Desk.ManageBracketsAsync(_ => bar, TimeInterval.OneHour, _ => Position, r => r, Book, CancellationToken.None);
+            public Task FlattenAsync() => Desk.FlattenAsync(() => new Dictionary<string, decimal> { ["BTCUSDT"] = Position }, r => r, Book, CancellationToken.None);
+            public string LastId => Venue.Orders.Keys.Last();
+            public List<OrderRequest> Exits => Venue.Placed.Where(r => r.Side == OrderSide.Sell && r.Type == OrderType.Market).ToList();
+        }
+
+        private static OHLCCandle Touching(DateTime? open = null) => new(open ?? DateTime.UtcNow, 105, 121, 104, 118, 1);
+
+        [Fact]
+        public async Task A_refused_target_exit_puts_the_stop_back_and_is_tried_again()
+        {
+            var rig = await EnteredAsync();
+            rig.Venue.Refuse = r => r.Type == OrderType.Market;
+            await rig.TendAsync(Touching());
+            Assert.Single(rig.Exits);
+            var stop = rig.Venue.Placed[^1];
+            Assert.Equal((OrderType.StopLoss, 90m, 1m), (stop.Type, stop.StopPrice, stop.Qty));
+            string stopId = rig.LastId;
+
+            // The bar no longer matters: the target was reached, so the position is due to be closed.
+            rig.Venue.Refuse = _ => false;
+            await rig.TendAsync();
+            Assert.Contains(stopId, rig.Venue.Cancelled);
+            Assert.Equal(2, rig.Exits.Count);
+
+            rig.Venue.Fill(rig.LastId, 1m, 118m);
+            await rig.ReconcileAsync();
+            Assert.Equal(0m, rig.Position);
+            await rig.TendAsync(Touching());
+            await rig.TendAsync(Touching());
+            Assert.Equal(2, rig.Exits.Count);
+            Assert.False(rig.Desk.HasWork);
+        }
+
+        [Fact]
+        public async Task An_exit_refused_again_and_again_leaves_the_stop_resting_between_tries()
+        {
+            var rig = await EnteredAsync();
+            rig.Venue.Refuse = r => r.Type == OrderType.Market;
+            for (int i = 0; i < 10; i++) await rig.TendAsync(Touching());
+            Assert.Equal(3, rig.Exits.Count);
+            Assert.False(rig.Venue.Orders[rig.LastId].Closed);
+        }
+
+        [Fact]
+        public async Task An_exit_whose_outcome_is_unknown_is_looked_up_and_never_sent_twice()
+        {
+            var rig = await EnteredAsync();
+            rig.Venue.LoseReply = r => r.Type == OrderType.Market;
+            await rig.TendAsync(Touching());
+            var exit = Assert.Single(rig.Exits);
+            for (int i = 0; i < 4; i++) { await rig.ReconcileAsync(); await rig.TendAsync(Touching()); }
+            Assert.Single(rig.Exits);
+            var ex = await Assert.ThrowsAsync<LiveFlattenException>(() => rig.FlattenAsync());
+            Assert.Contains("unknown", ex.Message);
+            Assert.Single(rig.Exits);
+
+            rig.Venue.Open("LATE", OrderSide.Sell, "BTCUSDT");
+            rig.Venue.Fill("LATE", 1m, 119m);
+            rig.Venue.ByClientId[exit.IntentId] = "LATE";
+            await rig.ReconcileAsync();
+            Assert.Equal(0m, rig.Position);
+        }
+
+        [Fact]
+        public async Task A_target_is_only_judged_on_prices_after_the_entry()
+        {
+            var rig = await EnteredAsync();
+            var now = DateTime.UtcNow;
+            await rig.TendAsync(Touching(now.AddMinutes(-61)));                          // ended before the entry
+            Assert.Empty(rig.Venue.Cancelled);
+            await rig.TendAsync(Touching(now.AddMinutes(-30)));                          // under way: closed at 118, under 120
+            Assert.Empty(rig.Venue.Cancelled);
+            await rig.TendAsync(new OHLCCandle(now.AddMinutes(-30), 105, 125, 104, 122, 1)); // closed above the target
+            Assert.Equal(new[] { "C1" }, rig.Venue.Cancelled);
+            Assert.Single(rig.Exits);
+        }
+
+        [Fact]
+        public async Task A_reduced_position_has_its_stop_cut_down()
+        {
+            var rig = await EnteredAsync();
+            await rig.Desk.PlaceAsync(new OrderRequest { IntentId = "reduce", Side = OrderSide.Sell, Type = OrderType.Market, Symbol = "BTCUSDT", Qty = 0.4m }, CancellationToken.None);
+            rig.Venue.Fill("O2", 0.4m, 105m);
+            await rig.ReconcileAsync();
+            rig.Venue.Refuse = r => r.Type == OrderType.StopLoss;
+            await rig.TendAsync();
+            Assert.Equal(new[] { "C1" }, rig.Venue.Cancelled);
+
+            rig.Venue.Refuse = _ => false;                                               // the refused stop is tried again
+            await rig.TendAsync();
+            var stop = rig.Venue.Placed[^1];
+            Assert.Equal((OrderType.StopLoss, OrderSide.Sell, 90m, 0.6m), (stop.Type, stop.Side, stop.StopPrice, stop.Qty));
+            int placed = rig.Venue.Placed.Count;
+            await rig.TendAsync();
+            Assert.Equal(placed, rig.Venue.Placed.Count);
+
+            rig.Venue.Fill(rig.LastId, 0.6m, 90m);
+            await rig.ReconcileAsync();
+            await rig.TendAsync();
+            await rig.TendAsync();
+            Assert.Equal(0m, rig.Position);
+            Assert.False(rig.Desk.HasWork);
+        }
+
+        [Fact]
+        public async Task An_exit_and_reentry_drops_the_older_stop_only()
+        {
+            var rig = await EnteredAsync();
+            await rig.Desk.PlaceAsync(new OrderRequest { IntentId = "out", Side = OrderSide.Sell, Type = OrderType.Market, Symbol = "BTCUSDT", Qty = 1m }, CancellationToken.None);
+            await rig.Desk.PlaceAsync(Entry(sl: 95m, tp: 130m), CancellationToken.None);
+            rig.Venue.Fill("O2", 1m, 105m);
+            rig.Venue.Fill("O3", 1m, 105m);
+            rig.Venue.OpenLeg("O3", "C3", OrderSide.Sell, "BTCUSDT");
+            await rig.ReconcileAsync();
+            await rig.TendAsync();
+            Assert.Equal(1m, rig.Position);
+            Assert.Equal(new[] { "C1" }, rig.Venue.Cancelled);
+            Assert.Equal(3, rig.Venue.Placed.Count);
+        }
+
+        [Fact]
+        public async Task More_than_fifty_orders_are_asked_about_in_batches()
+        {
+            var venue = new FakeVenue();
+            string id = await InsertRowAsync(new DeploymentConfig { StrategyClass = "x", Symbol = "BTCUSDT", Interval = TimeInterval.OneHour, Mode = SessionMode.Live });
+            var desk = new LiveOrderDesk(id, venue, orders, fills, Log, Err);
+            decimal position = 0m;
+            Task Book(LiveFill f) { position += f.Fill.Qty; return Task.CompletedTask; }
+            for (int i = 0; i < 120; i++) await desk.PlaceAsync(Entry(null, null), CancellationToken.None);
+            foreach (var order in venue.Orders.Keys.ToList()) venue.Fill(order, 1m, 100m);
+
+            venue.LargestQuery = 0;
+            await desk.ReconcileAsync(Book, CancellationToken.None);
+            Assert.Equal(0m, position);
+            Assert.Equal(3, errors.Count(e => e.Contains("left out")));
+
+            venue.LargestQuery = 50;
+            await desk.ReconcileAsync(Book, CancellationToken.None);
+            Assert.Equal(120m, position);
+            Assert.Equal(0, desk.TrackedCount);
+        }
+
+        [Fact]
+        public async Task A_strategy_exit_takes_the_stop_off_the_venue_at_once()
+        {
+            var (session, strategy, venue, _) = await LiveAsync();
+            session.Arm();
+            await strategy.Host.SubmitOrderAsync(Entry());
+            venue.Fill("O1", 1m, 100m);
+            venue.OpenLeg("O1", "C1", OrderSide.Sell, "BTCUSDT");
+            await Reconcile(session);
+
+            await strategy.Host.SubmitOrderAsync(new OrderRequest { IntentId = "exit", Side = OrderSide.Sell, Type = OrderType.Market, Symbol = "BTCUSDT", Qty = 1m });
+            venue.Fill("O2", 1m, 104m);
+            await session.SettleAfterStrategyAsync(CancellationToken.None);
+            Assert.Null(session.GetPosition());
+            Assert.Equal(new[] { "C1" }, venue.Cancelled);
+            Assert.Equal(2, venue.Placed.Count);
+        }
+
+        [Fact]
+        public async Task A_basket_entry_is_not_closed_by_the_bar_that_signalled_it()
+        {
+            var (session, strategy, venue, _) = await BasketAsync();
+            session.Arm();
+            var open = CandleClock.LastClosedOpen(DateTime.UtcNow, TimeInterval.OneHour);
+            static Dictionary<string, IReadOnlyList<OHLCCandle>> Bar(OHLCCandle c) => new() { ["ETHUSDT"] = new[] { c } };
+            session.Seed(Bar(new OHLCCandle(open.AddHours(-1), 100, 101, 99, 100, 1)));
+            strategy.OnBar = async _ =>
+            {
+                strategy.OnBar = null;
+                await strategy.Host.SubmitOrderAsync(new OrderRequest
+                {
+                    IntentId = "in", Side = OrderSide.Buy, Type = OrderType.Market, Symbol = "ETHUSDT", Qty = 1m, StopLossPrice = 95m, TakeProfitPrice = 103m,
+                });
+                venue.Fill("O1", 1m, 100m);
+                venue.OpenLeg("O1", "C1", OrderSide.Sell, "ETHUSDT");
+            };
+
+            Assert.True(await session.IngestAsync(Bar(new OHLCCandle(open, 100, 104, 99, 100, 1)), CancellationToken.None)); // high above the target
+            await session.TendLiveAsync(CancellationToken.None);
+            await session.TendLiveAsync(CancellationToken.None);
+            Assert.Equal(1m, session.PortfolioPositions()["ETHUSDT"]);
+            Assert.Empty(venue.Cancelled);
+            Assert.Single(venue.Placed);
+
+            await session.IngestAsync(Bar(new OHLCCandle(open.AddHours(1), 100, 104, 99, 103.5m, 1)), CancellationToken.None);
+            await session.TendLiveAsync(CancellationToken.None);
+            Assert.Equal(new[] { "C1" }, venue.Cancelled);
+            Assert.Equal(2, venue.Placed.Count);
         }
 
         [Fact]
@@ -253,7 +492,7 @@ namespace Omnipotent.Tests.AuditFixes.P004OmniTrader
 
             venue.RefuseCancel = true;
             var touched = new OHLCCandle(DateTime.UtcNow, 105, 121, 104, 118, 1);
-            await desk.ManageBracketsAsync(_ => touched, _ => position, r => r, Book, CancellationToken.None);
+            await desk.ManageBracketsAsync(_ => touched, TimeInterval.OneHour, _ => position, r => r, Book, CancellationToken.None);
             Assert.Single(venue.Placed);   // only the entry: no second sell while the stop may still execute
         }
 
@@ -282,7 +521,7 @@ namespace Omnipotent.Tests.AuditFixes.P004OmniTrader
             session.Arm();
             await strategy.Host.SubmitOrderAsync(Entry(null, null));
             venue.Fill("O1", 1m, 100m);
-            venue.Refuse = r => r.IntentId.StartsWith("flatten-");
+            venue.Refuse = r => r.Side == OrderSide.Sell;
 
             session.Disarm();
             await Assert.ThrowsAsync<LiveFlattenException>(() => session.FlattenAsync());
@@ -290,13 +529,23 @@ namespace Omnipotent.Tests.AuditFixes.P004OmniTrader
             Assert.Contains(errors, e => e.Contains("flatten failed"));
         }
 
-        [Fact]
-        public async Task A_firm_kill_switch_stops_an_armed_deployment()
+        [Theory]
+        [InlineData(KillScopeKind.Venue, "Kraken", false)]
+        [InlineData(KillScopeKind.Account, "kraken-live", false)]
+        [InlineData(KillScopeKind.Account, "kraken-live", true)]
+        public async Task A_firm_kill_switch_stops_an_armed_deployment(KillScopeKind kind, string scope, bool basket)
         {
-            var (session, strategy, venue, _) = await LiveAsync();
-            session.Arm();
+            LiveSession? single = null;
+            MultiAssetSession? multi = null;
+            HostProbe strategy; FakeVenue venue; string id;
+            if (basket) (multi, strategy, venue, id) = await BasketAsync();
+            else (single, strategy, venue, id) = await LiveAsync();
+            single?.Arm();
+            multi?.Arm();
+            await deployments.SetArmedLiveAsync(id, DateTime.UtcNow);
+            Assert.Equal(DeploymentStatus.Running, (await deployments.GetAsync(id))!.Status);
             var controls = new EmergencyControls();
-            controls.Engage(new KillSwitch { Kind = KillScopeKind.Venue, Scope = "Kraken", Reason = "stop everything", TriggeredBy = "test" });
+            controls.Engage(new KillSwitch { Kind = kind, Scope = scope, Reason = "stop everything", TriggeredBy = "test" });
             LiveOrderGate.Attach(controls);
             try
             {
@@ -304,13 +553,13 @@ namespace Omnipotent.Tests.AuditFixes.P004OmniTrader
                 Assert.Equal(OrderStatus.Rejected, placed.Status);
                 Assert.Contains("stop everything", placed.Error);
                 Assert.Empty(venue.Placed);
-                Assert.False(session.IsArmed);
+                Assert.False(single?.IsArmed ?? multi!.IsArmed);
+                Assert.Equal(DeploymentStatus.Paused, (await deployments.GetAsync(id))!.Status);
             }
             finally { LiveOrderGate.Detach(); }
         }
 
-        [Fact]
-        public async Task A_live_basket_books_only_fills_and_trips_on_its_daily_loss()
+        private async Task<(MultiAssetSession Session, HostProbe Strategy, FakeVenue Venue, string Id)> BasketAsync()
         {
             var config = new DeploymentConfig
             {
@@ -321,7 +570,14 @@ namespace Omnipotent.Tests.AuditFixes.P004OmniTrader
             var venue = new FakeVenue();
             var strategy = new HostProbe();
             var session = new MultiAssetSession(id, config, strategy, SessionMode.Live, router, new BinanceUniverseProvider(), venue,
-                orders, fills, equity, deployments, Log, Err, basket: new[] { "BTCUSDT", "ETHUSDT" });
+                orders, fills, equity, deployments, Log, Err, basket: new[] { "ETHUSDT", "BTCUSDT" });
+            return (session, strategy, venue, id);
+        }
+
+        [Fact]
+        public async Task A_live_basket_books_only_fills_and_trips_on_its_daily_loss()
+        {
+            var (session, strategy, venue, id) = await BasketAsync();
             session.Arm();
 
             await strategy.Host.SubmitOrderAsync(new OrderRequest { IntentId = "b1", Side = OrderSide.Buy, Type = OrderType.Limit, Symbol = "ETHUSDT", Qty = 1m, LimitPrice = 100m });
