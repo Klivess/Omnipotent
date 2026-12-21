@@ -3246,6 +3246,7 @@ namespace Omnipotent.Services.KliveAPI
                 KMProfileManager.KMProfile? preResolvedUser = null;
                 Omnipotent.Profiles.Sessions.KMSession? preResolvedSession = null;
                 AccessDenyReason credentialFailure = AccessDenyReason.NoCredential;
+                string originWithoutProfile = defenceRequestOrigin;
                 string? credential = string.IsNullOrWhiteSpace(defenceAuthHeader) ? null : defenceAuthHeader;
                 if (credential == null && req.IsWebSocketRequest) credential = nameValueCollection["authorization"];
                 if (!string.IsNullOrWhiteSpace(credential))
@@ -3282,6 +3283,16 @@ namespace Omnipotent.Services.KliveAPI
                     var decision = EvaluateDefenceGate(defence, defenceIp, route);
                     trace?.Enter(TelemetryStage.Prologue);
                     if (decision != IpThreatTracker.GateDecision.Allow && trace != null) trace.Denied = true;
+                    if (decision != IpThreatTracker.GateDecision.Allow && preResolvedSession == null)
+                    {
+                        // Recorded as a wrong guess is: a row naming the owner would link this IP to
+                        // him, and the gate lets every request from a linked IP through.
+                        defenceProfileId = null;
+                        defenceProfileName = null;
+                        defenceProfileRank = null;
+                        defenceRequestOrigin = originWithoutProfile;
+                        activityProfile = null;
+                    }
                     if (decision == IpThreatTracker.GateDecision.Block)
                     {
                         defenceOutcome = RequestOutcome.PreBlocked;
