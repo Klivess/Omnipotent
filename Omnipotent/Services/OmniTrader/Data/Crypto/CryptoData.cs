@@ -112,6 +112,9 @@ namespace Omnipotent.Services.OmniTrader.Data.Crypto
         private const string Fapi = "https://fapi.binance.com";
         private const string Spot = "https://api.binance.com/api/v3";
 
+        /// <summary>Client for the spot ticker call; null uses the shared one. Set by tests.</summary>
+        internal HttpClient? TickerClient { get; init; }
+
         private static double D(JToken? t) => DataHttp.Num(t) ?? 0;
         private static DateTime Ms(JToken? t) => DateTimeOffset.FromUnixTimeMilliseconds((long)(DataHttp.Num(t) ?? 0)).UtcDateTime;
 
@@ -137,7 +140,8 @@ namespace Omnipotent.Services.OmniTrader.Data.Crypto
             string url = $"{Spot}/ticker/24hr";
             var list = symbols?.Select(s => s.ToUpperInvariant().Replace("/", "").Replace("-", "")).Distinct().ToList();
             if (list is { Count: > 0 }) url += "?symbols=" + Uri.EscapeDataString("[" + string.Join(",", list.Select(s => $"\"{s}\"")) + "]");
-            var json = await DataHttp.GetJsonAsync("binance-spot", "crypto", url, ct: ct);
+            // Binance answers 400 when any symbol in the list is unknown.
+            var json = await DataHttp.GetJsonAsync("binance-spot", "crypto", url, TickerClient, ct, badRequestIsAnswer: true);
             var arr = json as JArray ?? new JArray(json);
             return arr.Select(t => new CryptoTicker
             {

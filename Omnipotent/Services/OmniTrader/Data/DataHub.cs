@@ -61,7 +61,7 @@ namespace Omnipotent.Services.OmniTrader.Data
 
         public YahooData Yahoo { get; }
         public SecEdgar Sec { get; } = new();
-        public CryptoData Crypto { get; } = new();
+        public CryptoData Crypto { get; internal init; } = new();
         public MacroData Macro { get; } = new();
         public NewsData News { get; } = new();
         public UniverseCatalog Universes { get; }
@@ -90,7 +90,7 @@ namespace Omnipotent.Services.OmniTrader.Data
             if (crypto.Count > 0)
             {
                 string key = "q:c:" + string.Join(",", crypto.OrderBy(s => s));
-                var tickers = await Cached(key, TimeSpan.FromSeconds(8), () => FetchCryptoTickersAsync(crypto, ct)) ?? new List<CryptoTicker>();
+                var tickers = await Cached(key, TimeSpan.FromSeconds(8), () => FetchCryptoTickersAsync(key, crypto, ct)) ?? new List<CryptoTicker>();
                 rows.AddRange(tickers.Select(t => new QuoteRow
                 {
                     Symbol = t.Symbol, Name = t.Symbol, QuoteType = "CRYPTOCURRENCY", Exchange = "Binance", Currency = QuoteOf(t.Symbol),
@@ -116,7 +116,7 @@ namespace Omnipotent.Services.OmniTrader.Data
         private static readonly TimeSpan UnknownCryptoHold = TimeSpan.FromHours(1);
 
         // Null on failure, so the cache keeps serving the last good answer.
-        private async Task<List<CryptoTicker>?> FetchCryptoTickersAsync(List<string> crypto, CancellationToken ct)
+        private async Task<List<CryptoTicker>?> FetchCryptoTickersAsync(string cacheKey, List<string> crypto, CancellationToken ct)
         {
             var now = DateTime.UtcNow;
             var wanted = crypto.Where(s => !(unknownCrypto.TryGetValue(s, out var until) && until > now)).ToList();
@@ -131,14 +131,17 @@ namespace Omnipotent.Services.OmniTrader.Data
                 foreach (var s in wanted)
                 {
                     if (wanted.Count == 1) { unknownCrypto[s] = DateTime.UtcNow + UnknownCryptoHold; break; }
-                    if (SourceHealth.IsBackingOff(BinanceSource)) break;
                     try { single.AddRange(await Crypto.GetTickersAsync(new[] { s }, ct)); }
                     catch (HttpRequestException one) when (one.StatusCode == System.Net.HttpStatusCode.BadRequest)
                     {
                         unknownCrypto[s] = DateTime.UtcNow + UnknownCryptoHold;
                     }
                     catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-                    catch { break; }
+                    catch
+                    {
+                        // Cut short: a partial list must not replace an earlier full one.
+                        return cache.TryGetStale<List<CryptoTicker>>(cacheKey, out _) ? null : single;
+                    }
                 }
                 return single;
             }

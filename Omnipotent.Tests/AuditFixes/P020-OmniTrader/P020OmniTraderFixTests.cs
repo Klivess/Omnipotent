@@ -17,16 +17,16 @@ namespace Omnipotent.Tests.AuditFixes.P020OmniTrader
         public void StopAndTakeProfitOrders_AreSizedAgainstTheCap()
         {
             var gate = Gate();
-            Assert.Equal(RiskCheckOutcome.Block, gate.Check(Req(OrderSide.Buy, OrderType.StopLoss, 50m, stop: 110m), 100m, out _));
-            Assert.Equal(RiskCheckOutcome.Block, gate.Check(Req(OrderSide.Buy, OrderType.TakeProfit, 50m, limit: 90m), 100m, out _));
-            Assert.Equal(RiskCheckOutcome.Allow, gate.Check(Req(OrderSide.Buy, OrderType.StopLoss, 0.5m, stop: 110m), 100m, out _));
+            Assert.Equal(RiskCheckOutcome.Block, gate.Check(Req(OrderSide.Buy, OrderType.StopLoss, 50m, stop: 110m), 100m, 0m, out _));
+            Assert.Equal(RiskCheckOutcome.Block, gate.Check(Req(OrderSide.Buy, OrderType.TakeProfit, 50m, limit: 90m), 100m, 0m, out _));
+            Assert.Equal(RiskCheckOutcome.Allow, gate.Check(Req(OrderSide.Buy, OrderType.StopLoss, 0.5m, stop: 110m), 100m, 0m, out _));
         }
 
         [Fact]
         public void StopIsPricedAtTheWorseOfTriggerAndMark()
         {
             // 0.95 at the mark of 100 is under the cap, but at the 110 trigger it is not.
-            Assert.Equal(RiskCheckOutcome.Block, Gate().Check(Req(OrderSide.Buy, OrderType.StopLoss, 0.95m, stop: 110m), 100m, out _));
+            Assert.Equal(RiskCheckOutcome.Block, Gate().Check(Req(OrderSide.Buy, OrderType.StopLoss, 0.95m, stop: 110m), 100m, 0m, out _));
         }
 
         [Fact]
@@ -50,9 +50,19 @@ namespace Omnipotent.Tests.AuditFixes.P020OmniTrader
         }
 
         [Fact]
+        public void CallerThatDoesNotSayWhatItHolds_KeepsItsProtectiveStops()
+        {
+#pragma warning disable CS0618 // the overload under test
+            // A long worth more than the cap after a rally: its StopSell must not be refused.
+            Assert.Equal(RiskCheckOutcome.Allow, Gate().Check(Req(OrderSide.Sell, OrderType.StopLoss, 1.1m, stop: 95m), 100m, out _));
+            Assert.Equal(RiskCheckOutcome.Block, Gate().Check(Req(OrderSide.Buy, OrderType.Market, 1.1m), 100m, out _));
+#pragma warning restore CS0618
+        }
+
+        [Fact]
         public void OpeningOrderWithNoPriceIsBlocked()
         {
-            Assert.Equal(RiskCheckOutcome.Block, Gate().Check(Req(OrderSide.Buy, OrderType.Market, 1m), 0m, out var reason));
+            Assert.Equal(RiskCheckOutcome.Block, Gate().Check(Req(OrderSide.Buy, OrderType.Market, 1m), 0m, 0m, out var reason));
             Assert.NotNull(reason);
         }
     }

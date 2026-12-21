@@ -100,7 +100,15 @@ namespace Omnipotent.Services.OmniTrader.Backtesting
                 // an earlier queue still runs), and only one worker may run it.
                 bool claimed;
                 try { claimed = await jobRepo.TryStartAsync(row.Id, DateTime.UtcNow, ct); }
-                catch (Exception ex) when (!ct.IsCancellationRequested) { err($"Failed to start backtest job {jobId}", ex); continue; }
+                catch (Exception ex) when (!ct.IsCancellationRequested)
+                {
+                    // The id has left the channel: finish the job as failed rather than leave it queued for good.
+                    err($"Failed to start backtest job {jobId}", ex);
+                    try { await jobRepo.CompleteAsync(row.Id, BacktestJobStatus.Failed, null, ex.Message, DateTime.UtcNow, ct); }
+                    catch (Exception ex2) { err($"Failed to mark backtest job {jobId} failed", ex2); }
+                    await RaiseCompletedAsync(row.Id);
+                    continue;
+                }
                 if (!claimed) continue;
 
                 Interlocked.Increment(ref running);
@@ -183,7 +191,9 @@ namespace Omnipotent.Services.OmniTrader.Backtesting
 
             // The point-in-time momentum research suite is an explicit opt-in; it does not drive dispatch.
             if (declaration.IsUniverse && config.Momentum != null)
-                return await new MomentumBacktestRunner(universeRepo, log).RunAsync(config, onProgress, cancellationCheck, ct);
+                return await RunCancellableAsync(
+                    token => new MomentumBacktestRunner(universeRepo, log).RunAsync(config, onProgress, cancellationCheck, token),
+                    cancellationCheck, TimeSpan.FromSeconds(2), ct);
 
             // Spans for request-driven runs (the Studio's quick test hit its 90 s cap at p95): fetching the
             // bars versus running the strategy. Background jobs have no request trace, so these cost nothing there.
@@ -191,6 +201,33 @@ namespace Omnipotent.Services.OmniTrader.Backtesting
             using (Omnipotent.Services.KliveAPI.Telemetry.RequestTrace.AmbientSpan("bt-data")) data = await PrepareAsync(config, strategy, ct);
             using (Omnipotent.Services.KliveAPI.Telemetry.RequestTrace.AmbientSpan("bt-run"))
                 return await RunPreparedAsync(config, data, strategy, onProgress, cancellationCheck, ct);
+        }
+
+        /// <summary>Runs work under a token that is also cancelled once the job's cancel flag is set, for
+        /// runs with long stretches that only watch their token (the momentum validation suite).</summary>
+        internal static async Task<T> RunCancellableAsync<T>(Func<CancellationToken, Task<T>> work, Func<Task<bool>>? cancellationCheck,
+            TimeSpan poll, CancellationToken ct)
+        {
+            if (cancellationCheck == null) return await work(ct);
+            using var jobCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            var watch = Task.Run(async () =>
+            {
+                while (!jobCts.IsCancellationRequested)
+                {
+                    try
+                    {
+                        await Task.Delay(poll, jobCts.Token);
+                        if (await cancellationCheck()) jobCts.Cancel();
+                    }
+                    catch { /* finished, or the flag could not be read this time */ }
+                }
+            });
+            try { return await work(jobCts.Token); }
+            finally
+            {
+                jobCts.Cancel();
+                await watch;
+            }
         }
 
         /// <summary>Fetch the bars a config needs. Universe strategies resolve their universe here.</summary>

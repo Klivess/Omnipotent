@@ -12,13 +12,17 @@ namespace Omnipotent.Services.OmniTrader.Execution
     public sealed class KrakenOrderRouter : IOrderRouter
     {
         private const string ApiBase = "https://api.kraken.com";
-        private readonly HttpClient httpClient = new();
+        private readonly HttpClient httpClient;
         private readonly string apiKey;
         private readonly byte[] apiSecret;
         private readonly KrakenNonceStore nonceStore;
 
         public KrakenOrderRouter(string apiKey, string apiSecretBase64, KrakenNonceStore nonceStore)
+            : this(apiKey, apiSecretBase64, nonceStore, new HttpClientHandler()) { }
+
+        internal KrakenOrderRouter(string apiKey, string apiSecretBase64, KrakenNonceStore nonceStore, HttpMessageHandler handler)
         {
+            httpClient = new HttpClient(handler);
             this.apiKey = apiKey;
             this.apiSecret = Convert.FromBase64String(apiSecretBase64);
             this.nonceStore = nonceStore;
@@ -198,8 +202,15 @@ namespace Omnipotent.Services.OmniTrader.Execution
         {
             if (string.IsNullOrEmpty(intent.ExchangeOrderId))
             {
-                intent.Status = OrderStatus.Cancelled;
-                return;
+                // No txid means the submit's outcome was unknown, not that nothing was placed.
+                string why = "not found by cl_ord_id";
+                try { intent.ExchangeOrderId = (await FindByClientOrderIdAsync(intent.IntentId, ct))?.Name; }
+                catch (Exception ex) { why = "lookup failed: " + ex.Message; }
+                if (string.IsNullOrEmpty(intent.ExchangeOrderId))
+                {
+                    intent.Error = why;
+                    throw new InvalidOperationException($"Kraken cancel of {intent.IntentId} not confirmed ({why}); the order may still be working");
+                }
             }
             string failure;
             try
