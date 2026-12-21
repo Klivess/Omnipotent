@@ -256,6 +256,59 @@ def run_x11(args, timeout=5):
         return ""
 
 
+# xdotool resolves X keysym names, which are case-sensitive ("Return", not "enter").
+XDO_KEY_NAMES = {
+    "enter": "Return", "return": "Return", "tab": "Tab", "escape": "Escape", "esc": "Escape",
+    "backspace": "BackSpace", "delete": "Delete", "del": "Delete", "insert": "Insert",
+    "home": "Home", "end": "End", "pageup": "Prior", "page_up": "Prior", "pagedown": "Next",
+    "page_down": "Next", "left": "Left", "right": "Right", "up": "Up", "down": "Down",
+    "arrowleft": "Left", "arrowright": "Right", "arrowup": "Up", "arrowdown": "Down",
+    "shift": "shift", "ctrl": "ctrl", "control": "ctrl", "alt": "alt", "option": "alt",
+    "super": "super", "win": "super", "meta": "super",
+    "cmd": "ctrl", "command": "ctrl",  # an agent thinking in Mac chords means Ctrl in a GTK dialog
+    "space": "space", "spacebar": "space",
+}
+XDO_CHAR_KEYSYMS = {
+    " ": "space", "/": "slash", ".": "period", ",": "comma", "-": "minus", "=": "equal",
+    ";": "semicolon", "'": "apostrophe", "[": "bracketleft", "]": "bracketright",
+    "\\": "backslash", "`": "grave", "+": "plus",
+}
+
+
+def xdo_chord(chord):
+    parts = [part.strip() for part in re.split(r"\+(?!$)", (chord or "").strip()) if part.strip()]
+    if not parts:
+        raise ValueError("press requires key (for example Enter, Escape, Tab, or ctrl+a).")
+    names = []
+    for part in parts:
+        lowered = part.lower()
+        if lowered in XDO_KEY_NAMES:
+            names.append(XDO_KEY_NAMES[lowered])
+        elif re.match(r"^f([1-9]|1[0-2])$", lowered):
+            names.append(lowered.upper())
+        elif len(part) == 1:
+            # In a chord "A" would add Shift by itself: Ctrl+A means ctrl+a.
+            names.append(XDO_CHAR_KEYSYMS.get(part, part.lower() if len(parts) > 1 else part))
+        else:
+            raise ValueError("Unknown key '%s' for the native dialog." % part[:40])
+    return "+".join(names)
+
+
+def run_x11_checked(args, timeout=5):
+    """Like run_x11, but reports failure. xdotool can exit 0 after printing "No such key name"
+    for a key it ignored, and that must not be reported as a completed press."""
+    environment = dict(os.environ)
+    environment.setdefault("DISPLAY", ":1")
+    try:
+        finished = subprocess.run(args, capture_output=True, text=True, timeout=timeout, env=environment)
+    except Exception as ex:
+        return False, str(ex)
+    error = (finished.stderr or "").strip()
+    if finished.returncode != 0 or "no such key" in error.lower():
+        return False, error or "exit code %d" % finished.returncode
+    return True, (finished.stdout or "").strip()
+
+
 def detect_native_dialog():
     """Any mapped Chromium-owned toplevel that is not the browser window itself is a native
     dialog. wmctrl gives class+title in one call; xdotool is the fallback."""
@@ -856,14 +909,15 @@ const __match = (el, q) => {
     try { if (!el.matches(q.css)) return false; }
     catch (error) { __cssError = String(error && error.message || error); return false; }
   }
-  const role = __role(el), tag = el.tagName.toLowerCase(), name = __name(el), text = __text(el);
-  if (q.role && __norm(role) !== __norm(q.role)) return false;
-  if (q.tag && __norm(tag) !== __norm(q.tag)) return false;
-  if (q.name && !__matchText(name, q.name, exact)) return false;
-  if (q.text && !__matchText(text || name, q.text, exact)) return false;
-  if (q.label && !__matchText(__label(el), q.label, exact)) return false;
-  if (q.placeholder && !__matchText(el.getAttribute('placeholder') || '', q.placeholder, exact)) return false;
+  // Cheap filters first; name and text read innerText, which costs the whole subtree.
+  if (q.tag && __norm(el.tagName.toLowerCase()) !== __norm(q.tag)) return false;
+  if (q.role && __norm(__role(el)) !== __norm(q.role)) return false;
   if (q.testId && !__matchText(__testId(el), q.testId, exact)) return false;
+  if (q.placeholder && !__matchText(el.getAttribute('placeholder') || '', q.placeholder, exact)) return false;
+  const name = q.name || q.text ? __name(el) : '';
+  if (q.name && !__matchText(name, q.name, exact)) return false;
+  if (q.text && !__matchText(__text(el) || name, q.text, exact)) return false;
+  if (q.label && !__matchText(__label(el), q.label, exact)) return false;
   return true;
 };
 const __meta = (el, path) => {
@@ -923,12 +977,10 @@ const __collect = (query, limit, onlyMatches) => {
     for (let index = 0; index < children.length; index++) {
       if (visited++ > 50000) return;
       const el = children[index], next = path.concat(index);
-      const matches = __match(el, query || {});
-      if ((!onlyMatches && __candidate(el)) || (onlyMatches && matches)) {
-        if (!onlyMatches || matches) {
-          total++;
-          if (items.length < limit) items.push(__meta(el, next));
-        }
+      // An unfiltered scan only needs the candidate test; matching is skipped entirely.
+      if (onlyMatches ? __match(el, query || {}) : __candidate(el)) {
+        total++;
+        if (items.length < limit) items.push(__meta(el, next));
       }
       if (el.shadowRoot) walk(el.shadowRoot, next.concat(-1), depth + 1);
       walk(el, next, depth + 1);
@@ -1475,9 +1527,10 @@ def type_and_verify(session, world, text, payload):
         "if(!(el.matches('input,textarea')||el.isContentEditable))"
         "return {error:'The target is not editable.'};"
         "if(el.disabled||el.readOnly)return {error:'The field is disabled or read-only.'};"
-        "el.focus({preventScroll:true});"
+        "el.focus({preventScroll:true});let sel=null;"
+        "try{if(typeof el.selectionStart==='number')sel=[el.selectionStart,el.selectionEnd];}catch(_){}"
         "return {focused:document.activeElement===el,before:String(el.isContentEditable?el.textContent:el.value||''),"
-        "type:(el.getAttribute('type')||'').toLowerCase()};")
+        "sel,type:(el.getAttribute('type')||'').toLowerCase()};")
     if focused.get("error") or focused.get("missing"):
         return focused
     before = focused.get("before") if isinstance(focused.get("before"), str) else ""
@@ -1486,8 +1539,9 @@ def type_and_verify(session, world, text, payload):
     readback = selected_eval(world, FILL_READBACK_JS)
     actual = readback.get("actual") if isinstance(readback.get("actual"), str) else ""
     field_type = str(readback.get("type") or focused.get("type") or "")
-    # type() appends at the caret rather than replacing, so growth by the typed text is the check.
-    verified = text in actual and len(actual) >= len(before)
+    # type() inserts at the caret (replacing any selection). Text the field already held does not
+    # count: the typed text must be there exactly, or occur more often than before.
+    verified = bool(typed_landed(before, actual, focused.get("sel"), expected=text)["landed"])
     data = {"typed": verified, "verified": verified,
             "expectedLength": len(text), "actualLength": len(actual)}
     if not entry_is_secret(payload, field_type):
@@ -1550,6 +1604,9 @@ def dispatch_key(session, chord, repeats=1):
         key, code, virtual = key_name.upper(), key_name.upper(), 111 + number
     else:
         key, code, virtual = key_name, key_name, 0
+    # Enter produces the text "\r": Blink's implicit form submit and button activation run on
+    # that char event, not on the raw keydown.
+    text = "\r" if key == "Enter" else (key if len(key) == 1 else "")
     method = "Input." + "dispatchKeyEvent"
     for _ in range(max(1, min(50, int(repeats)))):
         common = {
@@ -1557,9 +1614,9 @@ def dispatch_key(session, chord, repeats=1):
             "nativeVirtualKeyCode": virtual, "modifiers": modifiers,
         }
         session.call(method, dict(common, type="rawKeyDown"), timeout=10)
-        if len(key) == 1 and not (modifiers & (1 | 2 | 4)):
-            session.call(method, dict(common, type="char", text=key,
-                                      unmodifiedText=key), timeout=10)
+        if text and not (modifiers & (1 | 2 | 4)):
+            session.call(method, dict(common, type="char", text=text,
+                                      unmodifiedText=text), timeout=10)
         session.call(method, dict(common, type="keyUp"), timeout=10)
 
 
@@ -1635,6 +1692,17 @@ def control_state_matches(item, state):
                      "checked, unchecked, focused, editable, filled, or empty.")
 
 
+def any_match_visible(tab, worlds, payload):
+    locator = locator_from_payload(payload)
+    for world in worlds:
+        found = collect_world(world["session"], tab, world, locator, MAX_CONTROL_SCAN, True)
+        if found["total"] > len(found["items"]):
+            return True  # more than the scan can vouch for
+        if any(not control_state_matches(item, "hidden") for item in found["items"]):
+            return True
+    return False
+
+
 def wait_for_control(payload, tab, index, session, decoded_ref, before_tabs):
     # Compatibility vocabulary used by ContainerToolAdapter's public action schema.
     condition = str(payload.get("condition") or "").strip().lower()
@@ -1696,16 +1764,26 @@ def wait_for_control(payload, tab, index, session, decoded_ref, before_tabs):
         try:
             worlds, warnings = isolated_worlds(session, tab)
             item = None
+            selection_unresolved = False
             if state_name:
                 world, item, selection_error = select_control(tab, worlds, payload, decoded_ref)
                 if selection_error:
                     code = selection_error.get("error", {}).get("code")
+                    if code == "invalid-selector":
+                        # A bad selector never starts matching; waiting it out only hides the typo.
+                        return selection_error
                     if state_name in ("detached", "hidden") and code in (
-                            "not-found", "stale-ref", "stale-target"):
+                            "not-found", "stale-ref", "stale-target", "occurrence-out-of-range"):
+                        item = None
+                    elif state_name == "hidden" and code == "ambiguous" and \
+                            not any_match_visible(tab, worlds, payload):
+                        # Several matches, none of them showing: that is hidden.
                         item = None
                     else:
+                        # Ambiguous or uninspectable is not "absent": the control may still be there.
                         last_error = selection_error
                         item = None
+                        selection_unresolved = True
                 else:
                     last_error = None
             last_item = item
@@ -1729,7 +1807,7 @@ def wait_for_control(payload, tab, index, session, decoded_ref, before_tabs):
                          if candidate.get("id") not in before_tabs]
             conditions = []
             if state_name:
-                conditions.append(control_state_matches(item, state_name))
+                conditions.append(not selection_unresolved and control_state_matches(item, state_name))
             if url_contains:
                 conditions.append(url_contains.lower() in str(probe.get("url") or "").lower())
             if url_regex:
@@ -1933,22 +2011,65 @@ DISMISS_LABELS_JS = r"""
 INTERCEPTOR_DISMISS_JS = DISMISS_LABELS_JS + r"""
   const rect = el.getBoundingClientRect();
   const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
+  // elementFromPoint and contains() stop at shadow boundaries, so a target inside a web component
+  // looked "covered" by its own host and the climb reached the app root. Walk the composed tree.
+  const composedParent = node => {
+    if (node.assignedSlot || node.parentElement) return node.assignedSlot || node.parentElement;
+    const root = node.getRootNode && node.getRootNode();
+    return root && root.host ? root.host : null;
+  };
+  const composedContains = (ancestor, node) => {
+    for (let at = node, depth = 0; at && depth < 200; depth++, at = composedParent(at))
+      if (at === ancestor) return true;
+    return false;
+  };
   let hit = document.elementFromPoint(x, y);
-  if (!hit || el === hit || el.contains(hit) || hit.contains(el)) return {needed: false};
+  for (let depth = 0; hit && hit.shadowRoot && hit.shadowRoot.elementFromPoint && depth < 30; depth++) {
+    const inner = hit.shadowRoot.elementFromPoint(x, y);
+    if (!inner || inner === hit) break;
+    hit = inner;
+  }
+  if (!hit || composedContains(el, hit) || composedContains(hit, el)) return {needed: false};
+  const isModal = node => node.getAttribute('role') === 'dialog' || node.getAttribute('aria-modal') === 'true';
+  const NOTICE = /cookie|consent|gdpr|privacy|subscribe|newsletter|notification|open in app|paywall|survey/i;
+  const namedNotice = node => NOTICE.test((node.id || '') + ' '
+    + (typeof node.className === 'string' ? node.className : ''));
+  // A large part of the page itself (an app root, a route's screen) is never an overlay to clear.
+  const isPage = node => {
+    if (isModal(node) || namedNotice(node)) return false;
+    const position = getComputedStyle(node).position, box = node.getBoundingClientRect();
+    if (position === 'fixed' || box.width * box.height < innerWidth * innerHeight * 0.5) return false;
+    return position !== 'absolute' || !node.querySelector('[role="dialog"],[aria-modal="true"]');
+  };
+  const floats = node => isModal(node) || /^(fixed|absolute|sticky)$/.test(getComputedStyle(node).position);
   // Climb to the outermost wrapper that still does not contain the target: hiding a mid-level
   // child of a cookie wall usually leaves its backdrop in place.
-  let blocker = hit;
-  while (blocker.parentElement && blocker.parentElement !== document.body
-         && blocker.parentElement !== document.documentElement
-         && !blocker.parentElement.contains(el)) {
-    blocker = blocker.parentElement;
+  let blocker = hit, overlay = floats(hit) ? hit : null;
+  for (let parent = composedParent(blocker); parent && parent !== document.body
+       && parent !== document.documentElement && !composedContains(parent, el) && !isPage(parent);
+       parent = composedParent(blocker)) {
+    blocker = parent;
+    if (floats(blocker)) overlay = blocker;
   }
-  if (blocker.contains(el) || blocker === document.body || blocker === document.documentElement)
+  if (composedContains(blocker, el) || blocker === document.body || blocker === document.documentElement)
     return {needed: true, dismissed: false, reason: 'The blocker could not be isolated from the target.'};
   const describe = node => (node.tagName || '').toLowerCase()
     + (node.id ? '#' + node.id : '')
     + (typeof node.className === 'string' && node.className ? '.' + node.className.trim().split(/\s+/)[0] : '');
   const description = describe(blocker);
+  if (!overlay || isPage(blocker))
+    return {needed: true, dismissed: false, blocker: description,
+      reason: 'The covering element is part of the page, not an overlay; close or leave it through its own controls.'};
+  // A sticky header or bottom bar over the target is page chrome, not an overlay: bring the target
+  // out from under it instead of clicking one of its buttons or hiding it.
+  const position = getComputedStyle(overlay).position;
+  const notice = [hit, overlay, blocker].some(node => isModal(node) || namedNotice(node))
+    || NOTICE.test(String(blocker.textContent || '').slice(0, 400));
+  if (!notice && (position === 'sticky' || position === 'fixed')
+      && overlay.getBoundingClientRect().height < innerHeight * 0.3) {
+    el.scrollIntoView({block: 'center', inline: 'nearest'});
+    return {needed: true, dismissed: true, method: 'scrolled', blocker: description};
+  }
   const button = clickableIn(blocker);
   if (button) {
     button.node.click();
@@ -2509,8 +2630,12 @@ def do_control(payload):
                 const raw=String(needle==null?'':needle), normal=norm(raw);
                 const byValue=options.filter(x=>String(x.value)===raw);
                 if(byValue.length===1)return byValue[0];
-                const byText=options.filter(x=>{const t=norm(x.textContent||x.label||'');
-                  return wanted.exact?t===normal:t.includes(normal);});
+                // A label equal to the needle wins over labels that merely contain it ("Male" vs "Female").
+                const label=x=>norm(x.textContent||x.label||'');
+                const byExact=options.filter(x=>label(x)===normal);
+                if(byExact.length>1)return {ambiguous:true,count:byExact.length};
+                if(byExact.length===1||wanted.exact)return byExact[0]||null;
+                const byText=options.filter(x=>label(x).includes(normal));
                 if(byText.length>1)return {ambiguous:true,count:byText.length};
                 return byText[0]||null;
               };
@@ -2519,7 +2644,7 @@ def do_control(payload):
                 if(!el.multiple)return {error:'The selected control is not a multi-select.'};
                 for(const requested of wanted.values){
                   const match=findOne(requested);
-                  if(match&&match.ambiguous)return {error:'An option label is ambiguous.',matchCount:match.count};
+                  if(match&&match.ambiguous)return {error:'An option label is ambiguous: give the full label, or use optionIndex.',matchCount:match.count};
                   if(!match)return {error:'No select option matched one of the requested values/labels.'};
                   if(match.disabled)return {error:'A matched select option is disabled.'};
                   chosen.push(match);
@@ -2530,7 +2655,7 @@ def do_control(payload):
                 if(wanted.index!==null&&wanted.index!==undefined)match=options[Number(wanted.index)]||null;
                 else if(wanted.value!==null&&wanted.value!==undefined)match=findOne(wanted.value);
                 else if(wanted.text!==null&&wanted.text!==undefined)match=findOne(wanted.text);
-                if(match&&match.ambiguous)return {error:'The option label is ambiguous.',matchCount:match.count};
+                if(match&&match.ambiguous)return {error:'The option label is ambiguous: give the full label, or use optionIndex.',matchCount:match.count};
                 if(!match)return {error:'No select option matched by value or visible label.'};
                 if(match.disabled)return {error:'The matched select option is disabled.'};
                 chosen=[match]; el.selectedIndex=match.index;
@@ -2542,18 +2667,54 @@ def do_control(payload):
             """ % request)
         elif op in ("check", "uncheck"):
             wanted = "true" if op == "check" else "false"
+            read_checked = r"""
+              const tag=el.tagName.toLowerCase(), type=(el.getAttribute('type')||'').toLowerCase();
+              if(tag==='input'&&(type==='checkbox'||type==='radio'))return {checked:!!el.checked};
+              const aria=el.getAttribute('aria-checked');
+              return aria===null?{}:{checked:aria==='true'};
+            """
             action_data = selected_eval(world, r"""
               const wanted=%s, tag=el.tagName.toLowerCase(), type=(el.getAttribute('type')||'').toLowerCase();
               if(tag==='input'&&(type==='checkbox'||type==='radio')){
                 if(type==='radio'&&!wanted)return {error:'A radio button cannot be unchecked directly; check another radio in its group.'};
-                if(!!el.checked!==wanted)el.click();
-                return {changed:true,checked:!!el.checked};
+                const before=!!el.checked;
+                if(before!==wanted)el.click();
+                return {before,checked:!!el.checked};
               }
               const aria=el.getAttribute('aria-checked');
               if(aria===null)return {error:'The target is not a checkbox/radio/switch.'};
-              if((aria==='true')!==wanted)el.click();
-              return {changed:true,checked:el.getAttribute('aria-checked')==='true'};
+              const before=aria==='true';
+              if(before!==wanted)el.click();
+              return {before,checked:el.getAttribute('aria-checked')==='true'};
             """ % wanted)
+            wanted_state = op == "check"
+            if "before" in action_data and action_data.get("checked") is not wanted_state:
+                # Frameworks often apply the toggle a tick later; then some custom switches only
+                # react to real pointer input. Re-read, try one real click, and never claim a
+                # state the control does not show.
+                for _ in range(5):
+                    time.sleep(0.2)
+                    state = selected_eval(world, read_checked)
+                    if state.get("checked") is wanted_state:
+                        break
+                if state.get("checked") is not wanted_state:
+                    geometry = selected_geometry(session, world)
+                    if geometry and not geometry.get("intercepted"):
+                        click_geometry(session, geometry)
+                        time.sleep(0.25)
+                        state = selected_eval(world, read_checked)
+                if "checked" in state:
+                    action_data["checked"] = state["checked"]
+                if action_data.get("checked") is not wanted_state:
+                    action_data["verified"] = False
+                    action_data["error"] = (
+                        "The page replaced the control after the click, so its state could not be "
+                        "confirmed. Inspect it again." if state.get("missing") else
+                        "The control still reads %s after clicking it; the page did not apply the "
+                        "change. Inspect it again, or click its visible label." %
+                        ("checked" if action_data.get("checked") else "unchecked"))
+            if "before" in action_data:
+                action_data["changed"] = action_data.get("checked") != action_data.pop("before")
         elif op == "focus":
             action_data = selected_eval(
                 world, "el.focus({preventScroll:true});return {focused:document.activeElement===el};")
@@ -2637,10 +2798,19 @@ def do_control(payload):
                 action_data = {"dialogHandled": True, "accepted": accept}
             elif native.get("open"):
                 do_dialog({"activate": True})
-                key = chord.strip().lower().replace("control", "ctrl").replace("command", "ctrl")
-                output = run_x11(["xdotool", "key", "--clearmodifiers", key], timeout=5)
-                action_data = {"pressed": True, "nativeDialog": True,
-                               "xdotoolOutput": bounded_text(output, 200) if output else None}
+                try:
+                    key = xdo_chord(chord)
+                except ValueError as ex:
+                    action_data = {"error": str(ex), "nativeDialog": True}
+                else:
+                    pressed, output = run_x11_checked(
+                        ["xdotool", "key", "--clearmodifiers"] + [key] * repeats, timeout=10)
+                    if pressed:
+                        action_data = {"pressed": True, "nativeDialog": True}
+                    else:
+                        action_data = {"error": "The native dialog did not take the key '%s': %s" %
+                                       (key, bounded_text(output, 200)),
+                                       "pressed": False, "nativeDialog": True}
             else:
                 dispatch_key(session, chord, repeats)
                 action_data = {"pressed": True}
@@ -3351,20 +3521,29 @@ def typed_landed(before, after, selection, expected=None, expected_hash=None, ex
     phone masks). A secret is compared by hash, so its value never leaves the container."""
     before, after = before or "", after or ""
     start, end = (list(selection if isinstance(selection, list) else []) + [None, None])[:2]
+    selected = isinstance(start, int) and isinstance(end, int) and 0 <= start < end <= len(before)
+    # Text the field already held proves nothing: "1" typed into "10" and lost still leaves a "1".
+    # Short of an exact result, the typed text must occur more often than before (or replace a
+    # selection), so a lost keystroke is never reported as landed.
+    def added(old, new, needle):
+        return bool(needle) and new != old and needle in new and (
+            new.count(needle) > old.count(needle) or selected)
     if expected is not None:
         candidates = [before + expected]
         if isinstance(start, int) and isinstance(end, int) and 0 <= start <= end <= len(before):
             candidates.insert(0, before[:start] + expected + before[end:])
         exact = after in candidates
-        contained = bool(expected) and expected in after
+        contained = added(before, after, expected)
         strip = lambda value: re.sub(r"[\s\-().]", "", value)
-        reformatted = not (exact or contained) and bool(strip(expected)) and strip(expected) in strip(after)
+        reformatted = not (exact or contained) and added(strip(before), strip(after), strip(expected))
         return {"landed": exact or contained or reformatted, "exact": exact, "reformatted": reformatted}
     length = int(expected_length or 0)
     if not expected_hash or length <= 0:
         return {"landed": False, "exact": False, "reformatted": False}
-    found = any(hashlib.sha256(after[i:i + length].encode("utf-8")).hexdigest() == expected_hash
-                for i in range(0, max(0, len(after) - length) + 1))
+    def occurrences(value):
+        return sum(1 for i in range(0, max(0, len(value) - length) + 1)
+                   if hashlib.sha256(value[i:i + length].encode("utf-8")).hexdigest() == expected_hash)
+    found = after != before and (occurrences(after) > occurrences(before) or (selected and occurrences(after) > 0))
     return {"landed": found, "exact": found and len(after) == len(before) + length, "reformatted": False}
 
 

@@ -143,9 +143,17 @@ namespace Omnipotent.Services.Demiurge.Containers
             if (string.IsNullOrEmpty(text)) return;
             if (!Enabled) { await transport.TypeTextAsync(text, 18, ct); return; }
             var plan = Plan(r => HumanInputPlanner.PlanTyping(text, profile, r));
-            foreach (var step in plan)
+            for (int i = 0; i < plan.Count; i++)
             {
+                var step = plan[i];
                 if (step.PreDelayMs > 0) await Task.Delay(step.PreDelayMs, ct);
+                // A character outside the BMP (an emoji) is planned as two surrogate steps; it is one
+                // keystroke and must reach the display whole.
+                if (char.IsHighSurrogate(step.Char) && i + 1 < plan.Count && char.IsLowSurrogate(plan[i + 1].Char))
+                {
+                    await transport.TypeTextAsync(new string(new[] { step.Char, plan[++i].Char }), 0, ct);
+                    continue;
+                }
                 await transport.TypeCharAsync(step.Char, step.HoldMs, ct);
                 if (step.ThenBackspace)
                 {

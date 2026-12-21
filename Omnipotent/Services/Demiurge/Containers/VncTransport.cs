@@ -43,6 +43,9 @@ namespace Omnipotent.Services.Demiurge.Containers
         private bool frameRequestIsFull;
         private bool hasCompleteFrame;
         private long frameVersion;
+        // Read-only copy of the framebuffer as it stands now; dropped by any write. A static desktop
+        // is served from it instead of cloning ~8 MB per live-view tick.
+        private byte[]? frameSnapshot;
         private static readonly TimeSpan IncrementalFreshnessWait = TimeSpan.FromMilliseconds(120);
         private static readonly TimeSpan InitialFramebufferTimeout = TimeSpan.FromSeconds(5);
 
@@ -55,6 +58,9 @@ namespace Omnipotent.Services.Demiurge.Containers
         // Pointer state: RFB PointerEvent always carries the full button mask.
         private byte buttonMask;
         private int pointerX, pointerY;
+        // Every keysym sent down and not yet up (key_down, or a chord/keystroke cut off by
+        // cancellation), so wake cleanup can release it and not just the modifiers.
+        private readonly HashSet<uint> heldKeysyms = new();
         private string clipboardText = string.Empty;
 
         /// <summary>Last pointer position the transport sent, so a humanised movement layer can plan
@@ -169,6 +175,7 @@ namespace Omnipotent.Services.Demiurge.Containers
                     frameRequestIsFull = false;
                     hasCompleteFrame = false;
                     frameVersion = 0;
+                    frameSnapshot = null;
                 }
                 lock (connectionLock)
                 {
@@ -214,6 +221,7 @@ namespace Omnipotent.Services.Demiurge.Containers
         /// requests a complete frame. Later captures use one outstanding incremental request and
         /// briefly wait for changed rectangles; a static desktop returns the known-complete cached
         /// frame instead of transferring four megabytes on every live-view tick.
+        /// The returned buffer is shared by every caller until the screen changes: read it, never write to it.
         /// </summary>
         public async Task<(byte[] bgra, int width, int height)> CaptureFrameAsync(CancellationToken ct = default)
         {
@@ -293,7 +301,8 @@ namespace Omnipotent.Services.Demiurge.Containers
                 {
                     if (!hasCompleteFrame)
                         throw new IOException("VNC update did not produce a complete framebuffer.");
-                    return ((byte[])framebuffer.Clone(), Width, Height, frameVersion);
+                    frameSnapshot ??= (byte[])framebuffer.Clone();
+                    return (frameSnapshot, Width, Height, frameVersion);
                 }
             }
             finally
@@ -405,10 +414,10 @@ namespace Omnipotent.Services.Demiurge.Containers
 
         public async Task TypeTextAsync(string text, int charDelayMs = 18, CancellationToken ct = default)
         {
-            foreach (char c in text)
+            foreach (System.Text.Rune r in text.EnumerateRunes())
             {
-                bool shift = char.IsUpper(c) || "~!@#$%^&*()_+{}|:\"<>?".Contains(c);
-                uint keysym = VncKeysyms.FromChar(c);
+                bool shift = NeedsShift(r);
+                uint keysym = VncKeysyms.FromRune(r);
                 if (shift) await SendKeyAsync(VncKeysyms.ShiftL, true, ct);
                 await SendKeyAsync(keysym, true, ct);
                 await SendKeyAsync(keysym, false, ct);
@@ -423,7 +432,9 @@ namespace Omnipotent.Services.Demiurge.Containers
         /// millisecond.</summary>
         public async Task TypeCharAsync(char c, int holdMs = 45, CancellationToken ct = default)
         {
-            bool shift = char.IsUpper(c) || "~!@#$%^&*()_+{}|:\"<>?".Contains(c);
+            if (char.IsSurrogate(c))
+                throw new ArgumentException("A lone UTF-16 surrogate is not a typeable character; type the whole text instead.", nameof(c));
+            bool shift = NeedsShift(new System.Text.Rune(c));
             uint keysym = VncKeysyms.FromChar(c);
             if (shift) { await SendKeyAsync(VncKeysyms.ShiftL, true, ct); await Task.Delay(8, ct); }
             await SendKeyAsync(keysym, true, ct);
@@ -431,6 +442,9 @@ namespace Omnipotent.Services.Demiurge.Containers
             await SendKeyAsync(keysym, false, ct);
             if (shift) { await Task.Delay(9, ct); await SendKeyAsync(VncKeysyms.ShiftL, false, ct); }
         }
+
+        private static bool NeedsShift(System.Text.Rune r)
+            => System.Text.Rune.IsUpper(r) || (r.IsAscii && "~!@#$%^&*()_+{}|:\"<>?".Contains((char)r.Value));
 
         /// <summary>Presses a chord like "ctrl+l" or a single named key like "enter".</summary>
         public async Task KeyChordAsync(string chord, int holdMs = 55, int repeats = 1, CancellationToken ct = default)
@@ -457,15 +471,18 @@ namespace Omnipotent.Services.Demiurge.Containers
         public Task KeyUpAsync(string key, CancellationToken ct = default)
             => SendKeyAsync(VncKeysyms.FromName(key) ?? throw new ArgumentException($"Unknown key '{key}'."), false, ct);
 
-        /// <summary>Releases every held button/modifier — the container analog of computer_release_all.</summary>
+        /// <summary>Releases every held button, every key this transport pressed and not released,
+        /// and the modifiers — the container analog of computer_release_all.</summary>
         public async Task ReleaseAllAsync(CancellationToken ct = default)
         {
             // A disconnected RFB session cannot retain input, and reconnecting solely to release
             // keys would make terminal-only wakes depend on a healthy framebuffer server.
             if (!Connected) { buttonMask = 0; return; }
             await SendPointerAsync(pointerX, pointerY, 0, ct);
-            foreach (var mod in new[] { VncKeysyms.ShiftL, VncKeysyms.ControlL, VncKeysyms.AltL, VncKeysyms.SuperL })
-                await SendKeyAsync(mod, false, ct);
+            uint[] held;
+            lock (heldKeysyms) held = heldKeysyms.ToArray();
+            foreach (var keysym in held.Concat(new[] { VncKeysyms.ShiftL, VncKeysyms.ControlL, VncKeysyms.AltL, VncKeysyms.SuperL }).Distinct())
+                await SendKeyAsync(keysym, false, ct);
         }
 
         /// <summary>RFB ClientCutText. The VNC server mirrors it into the container X selection;
@@ -519,7 +536,10 @@ namespace Omnipotent.Services.Demiurge.Containers
             msg[0] = 4;
             msg[1] = (byte)(down ? 1 : 0);
             BinaryPrimitives.WriteUInt32BigEndian(msg.AsSpan(4), keysym);
+            // Recorded before the send: a cancelled write may still have reached the server.
+            if (down) lock (heldKeysyms) heldKeysyms.Add(keysym);
             await SendAsync(msg, ct);
+            if (!down) lock (heldKeysyms) heldKeysyms.Remove(keysym);
         }
 
         private async Task SendFramebufferUpdateRequestAsync(bool incremental, CancellationToken ct)
@@ -602,6 +622,7 @@ namespace Omnipotent.Services.Demiurge.Containers
                                 lock (fbLock)
                                 {
                                     if (framebufferGeneration != generation) return;
+                                    frameSnapshot = null;
                                     for (int row = 0; row < rh; row++)
                                     {
                                         int src = row * rw * 4;

@@ -442,6 +442,9 @@ class BrowserWatch(object):
         self.restarts = 0
         self.last_oom = None
         self.killed_at = None
+        # Chromium pids seen while the debugger answered. A browser that never exposed CDP (opened
+        # from the menu, or its port was taken) is usable visually and is not "hung".
+        self.cdp_pids = set()
 
     def snapshot(self):
         with self.lock:
@@ -471,6 +474,7 @@ class BrowserWatch(object):
                                  lastKnownTabs=list(self.last_tabs))
                 self.was_running = False
                 self.cdp_failures = 0
+                self.cdp_pids = set()
                 return
             self.was_running = True
         up = browser_is_up(timeout=4)
@@ -483,10 +487,14 @@ class BrowserWatch(object):
         with self.lock:
             if up:
                 self.cdp_failures = 0
+                self.cdp_pids = set(chromium)
                 self.last_up = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
                 if tabs is not None:
                     self.last_tabs = tabs[:12]
                     self.last_tabs_at = self.last_up
+                return
+            if not self.cdp_pids.intersection(chromium):
+                self.cdp_failures = 0
                 return
             self.cdp_failures += 1
             failures = self.cdp_failures
@@ -500,6 +508,7 @@ class BrowserWatch(object):
                 pass
         with self.lock:
             self.cdp_failures = 0
+            self.cdp_pids = set()
             self.restarts += 1
             self.killed_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
             self.was_running = False

@@ -1,0 +1,148 @@
+"""Tests for the in-container browser helpers that need no browser and no X display.
+
+    python -I Omnipotent.Tests/AuditFixes/P060-Demiurge/browser_helpers_test.py
+"""
+import hashlib
+import importlib.util
+import os
+import sys
+import types
+import unittest
+
+sys.dont_write_bytecode = True
+HERE = os.path.dirname(os.path.abspath(__file__))
+CONTAINERS = os.path.normpath(os.path.join(HERE, "..", "..", "..", "Omnipotent", "Services", "Demiurge", "Containers"))
+
+
+def load(name, filename):
+    sys.modules.setdefault("websocket", types.ModuleType("websocket"))
+    spec = importlib.util.spec_from_file_location(name, os.path.join(CONTAINERS, filename))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+inspect = load("browser_inspect", "browser-inspect.py")
+service = load("browser_service", "browser-service.py")
+
+
+class TypedText(unittest.TestCase):
+    def landed(self, before, after, selection, expected):
+        return inspect.typed_landed(before, after, selection, expected=expected)["landed"]
+
+    def test_text_the_field_already_held_is_not_proof(self):
+        self.assertFalse(self.landed("10", "10", [2, 2], "1"))
+        self.assertFalse(self.landed("10", "10", None, "0"))
+        digest = hashlib.sha256(b"1").hexdigest()
+        self.assertFalse(inspect.typed_landed("10", "10", None, expected_hash=digest, expected_length=1)["landed"])
+
+    def test_real_insertions_land(self):
+        self.assertTrue(self.landed("10", "101", [2, 2], "1"))
+        self.assertTrue(self.landed("10", "110", [0, 0], "1"))
+        self.assertTrue(self.landed("abc", "abc", [0, 3], "abc"))
+        self.assertTrue(self.landed("", "(555) 123", None, "555123"))
+        self.assertTrue(self.landed("New", "New York, NY", None, " York"))
+        digest = hashlib.sha256(b"pw").hexdigest()
+        self.assertTrue(inspect.typed_landed("", "pw", None, expected_hash=digest, expected_length=2)["landed"])
+
+
+class Keys(unittest.TestCase):
+    def events(self, chord):
+        calls = []
+
+        class Session(object):
+            def call(self, method, params=None, timeout=15):
+                calls.append(params)
+        inspect.dispatch_key(Session(), chord)
+        return [(call["type"], call.get("text")) for call in calls]
+
+    def test_enter_sends_the_carriage_return_a_form_submits_on(self):
+        self.assertEqual([("rawKeyDown", None), ("char", "\r"), ("keyUp", None)], self.events("Enter"))
+        self.assertEqual([("rawKeyDown", None), ("char", " "), ("keyUp", None)], self.events("space"))
+        self.assertEqual([("rawKeyDown", None), ("keyUp", None)], self.events("ctrl+a"))
+        self.assertEqual([("rawKeyDown", None), ("keyUp", None)], self.events("Escape"))
+
+    def test_native_dialog_chords_use_real_keysyms(self):
+        for chord, keysym in (("Enter", "Return"), ("escape", "Escape"), ("TAB", "Tab"), ("Ctrl+A", "ctrl+a"),
+                              ("command+l", "ctrl+l"), ("ctrl++", "ctrl+plus"), ("f5", "F5"), ("alt+Down", "alt+Down")):
+            self.assertEqual(keysym, inspect.xdo_chord(chord))
+        with self.assertRaises(ValueError):
+            inspect.xdo_chord("nosuchkey")
+
+    def test_a_key_xdotool_ignored_is_a_failure(self):
+        script = "import sys; sys.stderr.write(\"(symbol) No such key name 'enter'. Ignoring it.\")"
+        self.assertFalse(inspect.run_x11_checked([sys.executable, "-c", script], timeout=20)[0])
+        self.assertFalse(inspect.run_x11_checked([sys.executable, "-c", "raise SystemExit(1)"], timeout=20)[0])
+        self.assertTrue(inspect.run_x11_checked([sys.executable, "-c", "pass"], timeout=20)[0])
+
+
+class WaitGone(unittest.TestCase):
+    def wait(self, code, visible=()):
+        class Session(object):
+            def evaluate(self, *args, **kwargs):
+                return {"readyState": "complete", "pageText": True}
+        replaced = {
+            "isolated_worlds": lambda session, tab: ([{"session": None}], []),
+            "select_control": lambda *args: (None, None, inspect.error_result(code, "x")),
+            "collect_world": lambda *args: {"total": len(visible), "cssError": "", "items": [
+                {"visible": shown, "inViewport": shown} for shown in visible]},
+            "detect_native_dialog": lambda: {"open": False},
+            "list_tabs": lambda: [],
+            "close_owned_worlds": lambda worlds: None,
+        }
+        saved = {name: getattr(inspect, name) for name in replaced}
+        for name, value in replaced.items():
+            setattr(inspect, name, value)
+        try:
+            return inspect.wait_for_control(
+                {"condition": "gone", "waitFor": ".spinner", "timeoutMs": 60, "pollMs": 50}, {}, 0, Session(), None, [])
+        finally:
+            for name, value in saved.items():
+                setattr(inspect, name, value)
+
+    def test_only_absent_or_hidden_counts_as_gone(self):
+        self.assertTrue(self.wait("not-found").get("ok"))
+        self.assertTrue(self.wait("ambiguous", (False, False)).get("ok"))
+        self.assertFalse(self.wait("ambiguous", (True, False)).get("ok"))
+        self.assertFalse(self.wait("inspection-failed").get("ok"))
+
+    def test_a_bad_selector_is_reported_at_once(self):
+        self.assertEqual("invalid-selector", self.wait("invalid-selector")["error"]["code"])
+
+
+class Watchdog(unittest.TestCase):
+    def setUp(self):
+        self.up = False
+        self.killed = []
+        self.saved = {name: getattr(service, name) for name in
+                      ("process_table", "memory_status", "browser_is_up", "page_targets", "record_event", "os", "signal")}
+        service.process_table = lambda: {"chromium": [4242]}
+        service.memory_status = lambda: {}
+        service.browser_is_up = lambda timeout=4: self.up
+        service.page_targets = lambda timeout=4: []
+        service.record_event = lambda *args, **kwargs: None
+        service.os = types.SimpleNamespace(kill=lambda pid, sig: self.killed.append(pid))
+        service.signal = types.SimpleNamespace(SIGKILL=9)
+
+    def tearDown(self):
+        for name, value in self.saved.items():
+            setattr(service, name, value)
+
+    def test_a_browser_that_never_had_a_debugger_is_left_alone(self):
+        watch = service.BrowserWatch()
+        for _ in range(service.WATCHDOG_HUNG_CHECKS * 3):
+            watch.tick()
+        self.assertEqual([], self.killed)
+
+    def test_a_browser_whose_debugger_went_silent_is_killed(self):
+        watch = service.BrowserWatch()
+        self.up = True
+        watch.tick()
+        self.up = False
+        for _ in range(service.WATCHDOG_HUNG_CHECKS):
+            watch.tick()
+        self.assertEqual([4242], self.killed)
+
+
+if __name__ == "__main__":
+    unittest.main()
