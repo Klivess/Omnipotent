@@ -1,7 +1,9 @@
 using Newtonsoft.Json.Linq;
 using Omnipotent.Services.OmniTrader.Api;
 using Omnipotent.Services.OmniTrader.Contracts;
+using Omnipotent.Services.OmniTrader.Instruments;
 using Omnipotent.Services.OmniTrader.Ledger;
+using Omnipotent.Services.OmniTrader.OrderFlow;
 using Omnipotent.Services.OmniTrader.Persistence;
 using Omnipotent.Services.OmniTrader.Risk;
 using Omnipotent.Services.OmniTrader.Venues;
@@ -103,6 +105,122 @@ namespace Omnipotent.Tests.AuditFixes.P047_OmniTrader
             Assert.Null(FirmRoutes.PriceRefusal(Proposal(OrderSide.Buy, OrderType.Limit, 50000m), 90000m));
             Assert.NotNull(FirmRoutes.PriceRefusal(Proposal(OrderSide.Buy, OrderType.Limit, 200000m), 90000m));
             Assert.Null(FirmRoutes.PriceRefusal(Proposal(OrderSide.Buy, OrderType.Limit, 50000m), 0m));
+            // With no mark, only a buy limit bounds the order.
+            Assert.NotNull(FirmRoutes.PriceRefusal(Proposal(OrderSide.Buy, OrderType.Market, 50000m), 0m));
+            Assert.NotNull(FirmRoutes.PriceRefusal(Proposal(OrderSide.Sell, OrderType.Limit, 0.01m), 0m));
+            Assert.NotNull(FirmRoutes.PriceRefusal(Proposal(OrderSide.Sell, OrderType.Market), 0m));
+        }
+
+        private static ProposeOrderDto Ticket(string type, decimal? limit, string venue = "Kraken") => new()
+        {
+            InstrumentId = "crypto:BTC/USD",
+            Venue = venue,
+            Environment = "Live",
+            AccountId = $"{venue}-live",
+            Side = "Buy",
+            Type = type,
+            Quantity = 1m,
+            LimitPrice = limit
+        };
+
+        // I0313: a limit price left on a market ticket must not size the order.
+        [Fact]
+        public void AMarketOrderWithALimitPrice_IsSizedAtTheMark()
+        {
+            var proposal = Ticket("Market", 0.01m).ToProposal(90000m, ExecutionAuthority.Automated);
+            Assert.Null(proposal.LimitPrice);
+
+            var instrument = new Instrument
+            {
+                Id = "crypto:BTC/USD",
+                DisplayName = "BTC/USD",
+                AssetClass = AssetClass.Crypto,
+                BaseAsset = "BTC",
+                QuoteCurrency = "USD",
+                Exposure = ExposureKind.Inventory,
+                Venues = { new VenueMapping { Venue = VenueId.Kraken, VenueSymbol = "XBTUSD", Tradeable = true } }
+            };
+            var capabilities = new VenueCapabilities
+            {
+                Venue = VenueId.Kraken,
+                DisplayName = "Kraken",
+                Exposure = ExposureKind.Inventory,
+                AssetClasses = new[] { AssetClass.Crypto },
+                OrderTypes = new[] { OrderType.Market, OrderType.Limit }
+            };
+            var decision = new RiskEngine(() => new RiskLimits { MaxOrderNotional = 500m }).Evaluate(proposal, instrument,
+                capabilities, new DataFreshness { InstrumentId = instrument.Id, Age = TimeSpan.Zero, Stale = false, LastUpdateUtc = DateTime.UtcNow },
+                new RiskPortfolioState(), new RiskOperationalState { VenueOrderPathHealthy = true });
+            Assert.Equal(RiskVerdict.Rejected, decision.Verdict);
+            Assert.Contains(decision.Rules, r => r.Rule == "order.notional" && r.Observed == 90000m);
+
+            Assert.Null(Ticket("StopLoss", 0.01m).ToProposal().LimitPrice);
+            Assert.Equal(50000m, Ticket("Limit", 50000m).ToProposal().LimitPrice);
+            // Kraken reads a take-profit order's trigger from the limit price; IG ignores it.
+            Assert.Equal(95000m, Ticket("TakeProfit", 95000m).ToProposal().LimitPrice);
+            Assert.Null(Ticket("TakeProfit", 0.01m, "IG").ToProposal().LimitPrice);
+        }
+
+        // I0314: a request that names no account books to the venue's real one.
+        [Fact]
+        public void AnUnnamedAccount_ResolvesToTheRealOne()
+        {
+            var defaults = new ProposeOrderDto { InstrumentId = "crypto:BTC/USD", Quantity = 1m }.ToProposal();
+            Assert.Equal("internal-paper", defaults.AccountId);
+            var paper = new TradingAccount
+            {
+                Id = "internal-paper",
+                Venue = VenueId.Internal,
+                Environment = TradingEnvironment.Paper,
+                DisplayName = "Paper",
+                Authority = ExecutionAuthority.Paper
+            };
+            Assert.Null(FirmRoutes.TradingRefusal(paper, defaults.AccountId, defaults.Venue, defaults.Environment));
+
+            Assert.Equal("internal-paper", new ProposeOrderDto { AccountId = "paper" }.ToProposal().AccountId);
+            Assert.Equal("kraken-live", new ProposeOrderDto { Venue = "Kraken", Environment = "Live", AccountId = "kraken" }.ToProposal().AccountId);
+            Assert.Equal("kraken-live", new ProposeOrderDto { Venue = "Kraken", Environment = "Live", AccountId = "Kraken-Live" }.ToProposal().AccountId);
+            Assert.Equal("ig-demo", new ProposeOrderDto { Venue = "Kraken", Environment = "Live", AccountId = "ig-demo" }.ToProposal().AccountId);
+        }
+
+        // I0352: coins a session holds and has reserved under its own stop are counted once.
+        [Fact]
+        public void FirmFreeToSell_CountsSessionCoinsOnce()
+        {
+            // 1 BTC held, 0.5 of it a session's and resting under that session's stop.
+            Assert.Equal(0.5m, FirmRoutes.FirmFreeToSell(1m, 0.5m, 0m));
+            // The firm's own resting sell does count.
+            Assert.Equal(0.3m, FirmRoutes.FirmFreeToSell(1m, 0.5m, 0.2m));
+            Assert.Equal(0m, FirmRoutes.FirmFreeToSell(0.4m, 0.5m, 0m));
+        }
+
+        // I0308: a position the reduction leaves open is named, never shown as an empty book.
+        [Fact]
+        public void ReduceWarning_NamesWhatStaysOpen()
+        {
+            FirmRoutes.ReducePlanLine Planned(string instrument, decimal held, string? skip) => new()
+            {
+                Position = Position("kraken-live", instrument, 1m),
+                DisplayName = instrument,
+                Quantity = 1m - held,
+                Price = 100m,
+                SessionHeld = held,
+                Skip = skip
+            };
+            string allSkipped = FirmRoutes.ReduceWarning(new[]
+            {
+                Planned("BTC/USD", 0m, "Kraken is set to Observe: nothing is submitted to it."),
+                Planned("ETH/USD", 1m, "Held by a live engine session.")
+            });
+            Assert.StartsWith("2 position(s) will stay open: BTC/USD on kraken-live - Kraken is set to Observe", allSkipped);
+            Assert.Contains("ETH/USD on kraken-live - Held by a live engine session", allSkipped);
+            Assert.Contains("Nothing can be closed", allSkipped);
+
+            string partial = FirmRoutes.ReduceWarning(new[] { Planned("BTC/USD", 0.4m, null) });
+            Assert.Contains("0.4 of BTC/USD on kraken-live", partial);
+            Assert.Contains("Review each line", partial);
+            Assert.DoesNotContain("stay open", FirmRoutes.ReduceWarning(new[] { Planned("BTC/USD", 0m, null) }));
+            Assert.DoesNotContain("stay open", FirmRoutes.ReduceWarning(Array.Empty<FirmRoutes.ReducePlanLine>()));
         }
 
         // I0355: the same key gives the same proposal id, so the same client reference.
@@ -117,6 +235,19 @@ namespace Omnipotent.Tests.AuditFixes.P047_OmniTrader
             Assert.Null(none);
             Assert.False(FirmRoutes.TryIdempotentProposalId("bad key!", "Klives", out _));
             Assert.False(FirmRoutes.TryIdempotentProposalId("short", "Klives", out _));
+        }
+
+        // I0355: the replay lookup runs before the mark and the account are read, so neither may
+        // change the reference it looks up.
+        [Fact]
+        public void ReplayReference_DoesNotDependOnMarkOrAuthority()
+        {
+            var ticket = Ticket("Market", 0.01m);
+            string early = OrderService.BuildClientReference(ticket.ToProposal(id: "ticket"));
+            ticket.LimitPrice = null;
+            Assert.Equal(early, OrderService.BuildClientReference(ticket.ToProposal(90000m, ExecutionAuthority.Automated, "ticket")));
+            ticket.Quantity = 2m;
+            Assert.NotEqual(early, OrderService.BuildClientReference(ticket.ToProposal(id: "ticket")));
         }
 
         // I0353: a 1-day window still finds the point from a day ago.
@@ -177,7 +308,27 @@ namespace Omnipotent.Tests.AuditFixes.P047_OmniTrader
                     ["Warnings"] = new JArray("crypto:BTC/USD: internal 1 vs venue 2.")
                 },
                 ["Simulated"] = new JObject { ["TotalValue"] = 500m },
-                ["Health"] = new JObject { ["TradingPermitted"] = true },
+                ["Health"] = new JObject
+                {
+                    ["TradingPermitted"] = false,
+                    ["Summary"] = "Trading blocked: safe mode: Daily loss -523.10 breached the 500.00 firm limit; 1 order(s) with an unproven outcome",
+                    ["Blockers"] = new JArray("safe mode: Daily loss -523.10 breached the 500.00 firm limit",
+                        "kill switch venue:kraken: lost 523.10 today", "1 order(s) with an unproven outcome")
+                },
+                ["Controls"] = new JObject
+                {
+                    ["SafeModeActive"] = true,
+                    ["SafeModeReason"] = "Daily loss -523.10 breached the 500.00 firm limit",
+                    ["SafeModeSinceUtc"] = DateTime.UtcNow,
+                    ["KillSwitches"] = new JArray(new JObject { ["Key"] = "venue:kraken", ["Reason"] = "lost 523.10 today" })
+                },
+                ["Alerts"] = new JArray(new JObject
+                {
+                    ["Severity"] = "Medium",
+                    ["Title"] = "Order awaiting approval",
+                    ["Message"] = "Buy 0.517 crypto:BTC/USD on Kraken needs a decision: notional 46530",
+                    ["RecoveryHint"] = "sell 0.517"
+                }),
                 ["Trend"] = new JObject { ["WindowDays"] = 30, ["Points"] = new JArray(new JObject { ["Value"] = 12000m }) }
             }.ToString();
 
@@ -187,7 +338,14 @@ namespace Omnipotent.Tests.AuditFixes.P047_OmniTrader
             Assert.Empty((JArray)hidden["Portfolio"]!["Warnings"]!);
             Assert.Empty((JArray)hidden["Trend"]!["Points"]!);
             Assert.Equal("GBP", (string?)hidden["Portfolio"]!["ReportingCurrency"]);
-            Assert.True((bool)hidden["Health"]!["TradingPermitted"]!);
+            Assert.False((bool)hidden["Health"]!["TradingPermitted"]!);
+            Assert.Equal(3, ((JArray)hidden["Health"]!["Blockers"]!).Count);
+            Assert.Contains("1 order(s) with an unproven outcome", (string?)hidden["Health"]!["Summary"]);
+            Assert.True((bool)hidden["Controls"]!["SafeModeActive"]!);
+            Assert.Equal("venue:kraken", (string?)hidden["Controls"]!["KillSwitches"]![0]!["Key"]);
+            Assert.Equal("Order awaiting approval", (string?)hidden["Alerts"]![0]!["Title"]);
+            foreach (string figure in new[] { "523.10", "500.00", "0.517", "46530" })
+                Assert.DoesNotContain(figure, hidden.ToString());
             Assert.True((bool)hidden["MoneyHidden"]!);
             Assert.DoesNotContain("12345", hidden.ToString());
         }
