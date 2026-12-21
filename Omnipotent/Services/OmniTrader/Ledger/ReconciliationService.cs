@@ -40,6 +40,9 @@ namespace Omnipotent.Services.OmniTrader.Ledger
         /// venue's holding of it (a close leg can rest for days before it fills).</summary>
         public static readonly TimeSpan EngineAttributionWindow = TimeSpan.FromDays(30);
 
+        /// <summary>How long after a fill or submission a difference is put down to timing.</summary>
+        private static readonly TimeSpan TimingWindow = TimeSpan.FromMinutes(5);
+
         public ReconciliationService(
             VenueRegistry venues, InstrumentMaster instruments, FirmLedger ledger,
             FirmOrderRepository orderRepo, ReconciliationRepository repo, AccountRepository accountRepo,
@@ -107,6 +110,19 @@ namespace Omnipotent.Services.OmniTrader.Ledger
             var openHere = (await repo.ListOpenBreaksAsync(ct))
                 .Where(b => b.Venue == adapter.Venue && b.Environment == adapter.Environment)
                 .ToList();
+
+            // A difference first seen just after a fill is recorded as timing. If it is still there once
+            // timing no longer explains it, it is a new, material finding and not a repeat of that row.
+            foreach (var identity in run.Breaks.Where(b => b.Material).Select(BreakIdentity).ToList())
+            {
+                var same = openHere.Where(o => BreakIdentity(o).Equals(identity, StringComparison.OrdinalIgnoreCase)).ToList();
+                if (same.Any(o => o.Material)) continue;
+                foreach (var timing in same)
+                {
+                    await repo.ResolveBreakAsync(timing.Id, "no longer explained by timing (by reconciliation)", ct);
+                    openHere.Remove(timing);
+                }
+            }
 
             int duplicates = run.Breaks.RemoveAll(b =>
                 openHere.Any(o => BreakIdentity(o).Equals(BreakIdentity(b), StringComparison.OrdinalIgnoreCase)));
@@ -226,6 +242,9 @@ namespace Omnipotent.Services.OmniTrader.Ledger
 
         private async Task ReconcilePositionsAsync(IVenueAdapter adapter, ReconciliationRun run, CancellationToken ct)
         {
+            // Taken before the venue is read: see CheckPendingOrdersAsync.
+            var pendingBefore = await PendingFirmOrdersAsync(adapter, null, ct);
+
             Dictionary<string, decimal> venueByInstrument, venueMarks;
             try { (venueByInstrument, venueMarks) = await ReadVenuePositionsAsync(adapter, ct); }
             catch (Exception ex) { run.Error = ex.Message; return; }
@@ -245,8 +264,12 @@ namespace Omnipotent.Services.OmniTrader.Ledger
                 if (Math.Abs(difference) <= Tolerance(position.Quantity)) continue;
 
                 var classification = await ClassifyPositionBreakAsync(adapter, position.InstrumentId, ct);
-                if (classification != BreakClassification.Timing
-                    && await ExternalExplanationAsync(adapter, position, ct) is { } explanation)
+                string? explanation = classification == BreakClassification.Timing
+                    ? null : await ExternalExplanationAsync(adapter, position, ct);
+                var pending = explanation == null
+                    ? PendingOrders.Unproven : await CheckPendingOrdersAsync(adapter, position.InstrumentId, pendingBefore, ct);
+                if (pending == PendingOrders.Settling) classification = BreakClassification.Timing;
+                if (pending == PendingOrders.Accounted)
                 {
                     decimal before = position.Quantity;
                     decimal? price = await MarkForAsync(adapter, position, venueMarks, ct);
@@ -271,6 +294,8 @@ namespace Omnipotent.Services.OmniTrader.Ledger
                     VenueValue = venueQty,
                     Detail = $"Internal position {position.Quantity} vs {adapter.Venue} {venueQty} "
                            + $"(difference {difference})."
+                           + (pending == PendingOrders.Settling
+                               ? $" Not aligned yet, a firm order on it is still being settled: {explanation}." : "")
                 });
             }
 
@@ -387,7 +412,7 @@ namespace Omnipotent.Services.OmniTrader.Ledger
         /// settlement timing; anything older needs a human's attention.</summary>
         private async Task<BreakClassification> ClassifyPositionBreakAsync(IVenueAdapter adapter, string instrumentId, CancellationToken ct)
         {
-            var recent = await orderRepo.ListFilledSinceAsync(DateTime.UtcNow.AddMinutes(-5), ct);
+            var recent = await orderRepo.ListFilledSinceAsync(DateTime.UtcNow - TimingWindow, ct);
             bool recentlyTraded = recent.Any(o => string.Equals(o.InstrumentId, instrumentId, StringComparison.OrdinalIgnoreCase)
                                                && o.Venue == adapter.Venue);
             return recentlyTraded ? BreakClassification.Timing : BreakClassification.Unexplained;
@@ -406,10 +431,6 @@ namespace Omnipotent.Services.OmniTrader.Ledger
             if (adapter.Venue == VenueId.Internal)
                 return "the paper simulator no longer holds what the ledger recorded";
 
-            // A firm order still working or of unproven outcome may be the cause, and its fill is
-            // booked by order reconciliation; aligning now would count it twice.
-            if ((await PendingFirmOrdersAsync(adapter, position.InstrumentId, ct)).Count > 0) return null;
-
             if (!ledger.HasPlatformFills(position.AccountId, position.InstrumentId))
                 return "an adopted holding the platform never traded, changed at the venue";
             if (Engine != null && await Engine.TradedSinceAsync(adapter.Venue, position.InstrumentId,
@@ -418,11 +439,66 @@ namespace Omnipotent.Services.OmniTrader.Ledger
             return null;
         }
 
-        /// <summary>Firm orders on an instrument that are still working or have an unproven outcome.</summary>
-        private async Task<List<FirmOrder>> PendingFirmOrdersAsync(IVenueAdapter adapter, string instrumentId, CancellationToken ct)
+        private enum PendingOrders
+        {
+            /// <summary>Every fill in the venue's reported quantity is booked, so the position can be aligned.</summary>
+            Accounted,
+            /// <summary>A fill or submission is in progress. Look again on the next sweep.</summary>
+            Settling,
+            /// <summary>The venue cannot say what became of an order, so its fill may be the difference.</summary>
+            Unproven
+        }
+
+        /// <summary>
+        /// Whether the firm's own open orders on an instrument could be behind a position difference.
+        /// Aligning to a quantity that contains a fill we have not booked would count that fill twice.
+        /// <paramref name="before"/> was listed before the venue's positions were read, so an order the
+        /// venue still reports at the same filled quantity cannot have moved them in between: a limit
+        /// order that only rests holds nothing up.
+        /// </summary>
+        private async Task<PendingOrders> CheckPendingOrdersAsync(IVenueAdapter adapter, string instrumentId,
+            IReadOnlyCollection<FirmOrder> before, CancellationToken ct)
+        {
+            if (adapter.Venue == VenueId.Internal) return PendingOrders.Accounted;
+
+            var pending = before.Where(o => string.Equals(o.InstrumentId, instrumentId, StringComparison.OrdinalIgnoreCase)).ToList();
+            var now = await PendingFirmOrdersAsync(adapter, instrumentId, ct);
+            if (now.Any(o => o.State == FirmOrderState.Unknown)) return PendingOrders.Unproven;
+
+            var result = now.All(o => pending.Any(p => p.Id == o.Id)) ? PendingOrders.Accounted : PendingOrders.Settling;
+            IReadOnlyList<VenueOrderSnapshot>? working = null;
+            foreach (var order in pending)
+            {
+                VenueOrderSnapshot? snapshot;
+                try
+                {
+                    snapshot = (await adapter.QueryOrdersAsync(new[] { order.VenueOrderId ?? order.ClientReference }, ct)).FirstOrDefault();
+                    // Some venues answer by reference only for a short while, but still list the order.
+                    snapshot ??= (working ??= await adapter.GetWorkingOrdersAsync(ct)).FirstOrDefault(w =>
+                        w.VenueOrderId == order.VenueOrderId || w.ClientReference == order.ClientReference);
+                }
+                catch (Exception ex) when (!ct.IsCancellationRequested)
+                {
+                    log?.Invoke($"{adapter.Venue} could not be asked about {order.ClientReference}: {ex.Message}");
+                    result = PendingOrders.Settling;
+                    continue;
+                }
+
+                if (snapshot == null)
+                {
+                    if ((order.SubmittedUtc ?? order.CreatedUtc) < DateTime.UtcNow - TimingWindow) return PendingOrders.Unproven;
+                    result = PendingOrders.Settling;
+                }
+                else if (snapshot.FilledQuantity != order.FilledQuantity) result = PendingOrders.Settling;
+            }
+            return result;
+        }
+
+        /// <summary>Firm orders on an instrument (null = any) that are still working or have an unproven outcome.</summary>
+        private async Task<List<FirmOrder>> PendingFirmOrdersAsync(IVenueAdapter adapter, string? instrumentId, CancellationToken ct)
             => (await orderRepo.ListOpenAsync(ct)).Concat(await orderRepo.ListUnknownAsync(ct))
                 .Where(o => o.Venue == adapter.Venue && o.Environment == adapter.Environment
-                         && string.Equals(o.InstrumentId, instrumentId, StringComparison.OrdinalIgnoreCase))
+                         && (instrumentId == null || string.Equals(o.InstrumentId, instrumentId, StringComparison.OrdinalIgnoreCase)))
                 .DistinctBy(o => o.Id)
                 .ToList();
 

@@ -187,6 +187,46 @@ namespace Omnipotent.Tests.OmniTrader.AuditFixes
             Assert.Single(await recon.ListOpenBreaksAsync());
         }
 
+        [Fact]
+        public async Task TimingBreakThatOutlivesTiming_BecomesOneMaterialBreak()
+        {
+            var ledger = NewLedger();
+            var order = Order(OrderSide.Buy, 1m);
+            order.State = FirmOrderState.Filled;
+            order.FilledQuantity = 1m;
+            order.CompletedUtc = DateTime.UtcNow;
+            await firmOrders.UpsertAsync(order);
+            await ledger.BookFillAsync(order, 1m, 100m, 0m);
+            kraken.Positions[Coin] = 0.4m;
+            var (recon, _) = NewRecon(ledger);
+
+            var first = await recon.ReconcileVenueAsync(kraken, "scheduled");
+            Assert.Equal(0, first.MaterialBreaks);
+            Assert.Equal(BreakClassification.Timing, Assert.Single(await recon.ListOpenBreaksAsync()).Classification);
+            Assert.False(emergency.SafeModeActive);
+
+            // The same difference once the fill is no longer recent.
+            order.CompletedUtc = DateTime.UtcNow.AddMinutes(-10);
+            await firmOrders.UpsertAsync(order);
+            var second = await recon.ReconcileVenueAsync(kraken, "scheduled");
+            Assert.Equal(1, second.MaterialBreaks);
+            Assert.Equal(0, second.SuppressedDuplicates);
+            var open = Assert.Single(await recon.ListOpenBreaksAsync());
+            Assert.Equal(BreakClassification.Unexplained, open.Classification);
+            Assert.NotNull(await alertRepo.FindOpenByDedupeAsync("recon-break:Kraken:Live"));
+            Assert.True(emergency.SafeModeActive);
+
+            var third = await recon.ReconcileVenueAsync(kraken, "scheduled");
+            Assert.Empty(third.Breaks);
+            Assert.Equal(1, third.CarriedMaterialBreaks);
+
+            // Another recent fill makes it look like timing again; the material row stands.
+            order.CompletedUtc = DateTime.UtcNow;
+            await firmOrders.UpsertAsync(order);
+            Assert.Equal(1, (await recon.ReconcileVenueAsync(kraken, "scheduled")).MaterialBreaks);
+            Assert.Equal(open.Id, Assert.Single(await recon.ListOpenBreaksAsync()).Id);
+        }
+
         // ── I0312: engine sessions and adopted holdings ───────────────────────────
 
         [Fact]
@@ -251,6 +291,110 @@ namespace Omnipotent.Tests.OmniTrader.AuditFixes
             Assert.Equal(0, run.MaterialBreaks);
             Assert.Equal(1, run.AutoResolved);
             Assert.Equal(0m, ledger.GetPosition(Account, Coin)?.Quantity ?? 0m);
+        }
+
+        /// <summary>A firm limit order resting at the venue for hours, stored and known to it.</summary>
+        private async Task<FirmOrder> RestingOrder(FirmOrderState state = FirmOrderState.Working, bool venueKnowsIt = true)
+        {
+            var order = Order(OrderSide.Buy, 1m);
+            order.State = state;
+            order.VenueOrderId = "TX-REST";
+            order.SubmittedUtc = DateTime.UtcNow.AddHours(-3);
+            await firmOrders.UpsertAsync(order);
+            if (venueKnowsIt) kraken.Orders["TX-REST"] = Resting(0m);
+            return order;
+        }
+
+        private static VenueOrderSnapshot Resting(decimal filled, OrderStatus status = OrderStatus.Open) => new()
+        {
+            Venue = VenueId.Kraken, VenueOrderId = "TX-REST", VenueSymbol = Coin, Side = OrderSide.Buy,
+            Quantity = 1m, FilledQuantity = filled, AverageFillPrice = filled > 0m ? 100m : null, Status = status
+        };
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task RestingFirmOrder_DoesNotTurnAnExplainedChangeIntoABreak(bool engineTraded)
+        {
+            var ledger = NewLedger();
+            if (engineTraded) await ledger.BookFillAsync(Order(OrderSide.Buy, 1m), 1m, 100m, 0m);
+            else await ledger.AdoptExternalHoldingAsync(VenueId.Kraken, TradingEnvironment.Live, Coin, ExposureKind.Inventory, 1m, 100m);
+            await RestingOrder();
+            var (recon, _) = NewRecon(ledger, new FakeEngine { Traded = engineTraded });
+
+            foreach (decimal quantity in new[] { 0.6m, 1.3m })
+            {
+                kraken.Positions[Coin] = quantity;
+                var run = await recon.ReconcileVenueAsync(kraken, "scheduled");
+                Assert.Empty(run.Breaks);
+                Assert.Equal(1, run.Aligned);
+                Assert.Equal(quantity, ledger.GetPosition(Account, Coin)!.Quantity);
+            }
+
+            // When the order does fill, the fill is booked once on top of the aligned quantity.
+            kraken.Orders["TX-REST"] = Resting(1m, OrderStatus.Filled);
+            kraken.Positions[Coin] = 2.3m;
+            var filled = await recon.ReconcileVenueAsync(kraken, "scheduled");
+            Assert.Empty(filled.Breaks);
+            Assert.Equal(0, filled.Aligned);
+            Assert.Equal(2.3m, ledger.GetPosition(Account, Coin)!.Quantity);
+            Assert.False(emergency.SafeModeActive);
+        }
+
+        [Fact]
+        public async Task FillLandingDuringTheSweep_WaitsAsTimingAndIsNotCountedTwice()
+        {
+            var ledger = NewLedger();
+            await ledger.BookFillAsync(Order(OrderSide.Buy, 1m), 1m, 100m, 0m);
+            await RestingOrder();
+            kraken.Positions[Coin] = 1.2m;
+            // 0.2 of the order fills after the sweep reconciled it and before it reads the positions.
+            kraken.OnPositionsRead = () => kraken.Orders["TX-REST"] = Resting(0.2m);
+            var (recon, _) = NewRecon(ledger, new FakeEngine { Traded = true });
+
+            var run = await recon.ReconcileVenueAsync(kraken, "scheduled");
+            Assert.Equal(BreakClassification.Timing, Assert.Single(run.Breaks).Classification);
+            Assert.Equal(0, run.Aligned);
+            Assert.Equal(1m, ledger.GetPosition(Account, Coin)!.Quantity);
+            Assert.False(emergency.SafeModeActive);
+
+            var next = await recon.ReconcileVenueAsync(kraken, "scheduled");
+            Assert.Empty(next.Breaks);
+            Assert.Equal(1, next.AutoResolved);
+            Assert.Equal(1.2m, ledger.GetPosition(Account, Coin)!.Quantity);
+            Assert.DoesNotContain(await ledgerRepo.ListAsync(), e => e.SourceType == "reconciliation");
+        }
+
+        [Theory]
+        [InlineData(FirmOrderState.Unknown)]
+        [InlineData(FirmOrderState.Working)]
+        public async Task OrderTheVenueCannotAccountFor_BlocksTheAlignment(FirmOrderState state)
+        {
+            var ledger = NewLedger();
+            await ledger.AdoptExternalHoldingAsync(VenueId.Kraken, TradingEnvironment.Live, Coin, ExposureKind.Inventory, 1m, 100m);
+            await RestingOrder(state, venueKnowsIt: false);
+            kraken.Positions[Coin] = 2m; // what a fill of that order would look like
+            var (recon, _) = NewRecon(ledger);
+
+            var run = await recon.ReconcileVenueAsync(kraken, "scheduled");
+            Assert.Equal(0, run.Aligned);
+            Assert.Equal(BreakClassification.Unexplained, run.Breaks.Single(b => b.Kind == BreakKind.Position).Classification);
+            Assert.Equal(1m, ledger.GetPosition(Account, Coin)!.Quantity);
+            Assert.True(emergency.SafeModeActive);
+        }
+
+        [Fact]
+        public async Task RestingFirmOrder_OnAFirmTradedHoldingWithoutEngineActivity_StillBreaks()
+        {
+            var ledger = NewLedger();
+            await ledger.BookFillAsync(Order(OrderSide.Buy, 1m), 1m, 100m, 0m);
+            await RestingOrder();
+            kraken.Positions[Coin] = 0.6m;
+            var (recon, _) = NewRecon(ledger, new FakeEngine { Traded = false });
+
+            var run = await recon.ReconcileVenueAsync(kraken, "scheduled");
+            Assert.Equal(BreakClassification.Unexplained, Assert.Single(run.Breaks).Classification);
+            Assert.True(emergency.SafeModeActive);
         }
 
         // ── I0311: engine orders resting at the venue ─────────────────────────────
@@ -618,6 +762,9 @@ namespace Omnipotent.Tests.OmniTrader.AuditFixes
             public Dictionary<string, decimal> Positions { get; } = new();
             public Dictionary<string, decimal> Marks { get; } = new();
             public List<VenueOrderSnapshot> Working { get; } = new();
+            /// <summary>What the venue answers when asked about an order, by its id.</summary>
+            public Dictionary<string, VenueOrderSnapshot> Orders { get; } = new();
+            public Action? OnPositionsRead { get; set; }
             public decimal LatestPrice { get; set; } = 100m;
             public decimal? Cash { get; init; }
             public bool Offline { get; set; }
@@ -638,15 +785,19 @@ namespace Omnipotent.Tests.OmniTrader.AuditFixes
             public Task<VenueAccountSnapshot> GetAccountAsync(CancellationToken ct = default)
                 => Task.FromResult(new VenueAccountSnapshot { Venue = venue, AccountId = accountId, Environment = environment, BaseCurrency = "USD", Balance = Cash, AsOfUtc = DateTime.UtcNow });
             public Task<IReadOnlyList<VenuePositionSnapshot>> GetPositionsAsync(CancellationToken ct = default)
-                => Offline ? throw new HttpRequestException("offline") : Task.FromResult<IReadOnlyList<VenuePositionSnapshot>>(Positions.Select(p => new VenuePositionSnapshot
+            {
+                if (Offline) throw new HttpRequestException("offline");
+                OnPositionsRead?.Invoke();
+                return Task.FromResult<IReadOnlyList<VenuePositionSnapshot>>(Positions.Select(p => new VenuePositionSnapshot
                 {
                     Venue = venue, VenueSymbol = p.Key, Quantity = p.Value, Exposure = ExposureKind.Inventory,
                     MarkPrice = Marks.TryGetValue(p.Key, out var mark) ? mark : null
                 }).ToList());
+            }
             public Task<IReadOnlyList<VenueOrderSnapshot>> GetWorkingOrdersAsync(CancellationToken ct = default)
                 => Task.FromResult<IReadOnlyList<VenueOrderSnapshot>>(Working.ToList());
             public Task<IReadOnlyList<VenueOrderSnapshot>> QueryOrdersAsync(IEnumerable<string> venueOrderIds, CancellationToken ct = default)
-                => Task.FromResult<IReadOnlyList<VenueOrderSnapshot>>(Array.Empty<VenueOrderSnapshot>());
+                => Task.FromResult<IReadOnlyList<VenueOrderSnapshot>>(venueOrderIds.Where(Orders.ContainsKey).Select(id => Orders[id]).ToList());
             public Task<VenueSubmissionResult> SubmitOrderAsync(OrderRequest request, string clientReference, CancellationToken ct = default)
                 => throw new NotSupportedException();
             public Task<bool> CancelOrderAsync(string venueOrderId, CancellationToken ct = default) => Task.FromResult(false);

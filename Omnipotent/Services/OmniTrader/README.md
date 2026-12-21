@@ -794,13 +794,17 @@ Every difference becomes a classified `ReconciliationBreak`:
 | `ExternalManualActivity` | someone traded this account outside the platform | yes |
 | `Unexplained` | needs a human | yes |
 
-Material breaks block new automated exposure and trip safe mode. Resolving a position break accepts the
+A `Timing` row that is found again once timing no longer explains it is closed and replaced by a
+material break. Material breaks block new automated exposure and trip safe mode. Resolving a position break accepts the
 venue's quantity: it is booked as a new entry that carries the explanation and who gave it, so the next
 sweep finds no difference. Existing entries are never edited.
 
 Three position differences are aligned the same way without a break, each with an entry and a log line: a
 holding the firm only ever adopted, an instrument a live engine session trades on the same account, and
-anything at the internal paper simulator (the simulator losing its own book is not a discrepancy).
+anything at the internal paper simulator (the simulator losing its own book is not a discrepancy). A
+firm order resting on the instrument does not prevent this as long as the venue confirms its filled
+quantity is the one already booked. While a fill or submission is still being settled the difference is
+recorded as `Timing` and aligned on a later sweep; an order of unproven outcome blocks the alignment.
 
 Each venue and environment is one real account, so positions are held under `{venue}-{environment}`
 whatever account name an order carried.
