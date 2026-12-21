@@ -37,6 +37,7 @@ namespace Omnipotent.Klives_Management.General_Analytics
             CacheStaticHardwareInfo();
             routes = new GeneralBotStatisticsServiceRoutes(this);
             _ = GetGeneralBotStatistics();
+            _ = DeployHandshake.WatchAsync(this, cancellationToken.Token);
         }
 
         private void CacheStaticHardwareInfo()
@@ -73,6 +74,7 @@ namespace Omnipotent.Klives_Management.General_Analytics
 
                     stats.Build = BuildIdentity.Current;
                     stats.Updater = OmniUpdater.LatestStatus;
+                    stats.LastDeploy = DeployHandshake.LastStatus;
 
                     // --- Logging ---
                     var logger = GetLoggerService();
@@ -345,6 +347,8 @@ namespace Omnipotent.Klives_Management.General_Analytics
             public BuildIdentity.Info Build;
             /// <summary>Null until the updater's first poll of this process has finished.</summary>
             public OmniUpdater.UpdaterStatus? Updater;
+            /// <summary>How the last run of the update script ended; null until one has been recorded.</summary>
+            public DeployHandshake.DeployStatus? LastDeploy;
 
             // Logging. The three counts describe the retained buffer (it is capped), so they fall as old
             // entries are evicted; ErrorsLoggedTotal only ever rises while the process lives.

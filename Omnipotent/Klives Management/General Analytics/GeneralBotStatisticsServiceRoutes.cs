@@ -232,7 +232,9 @@ namespace Omnipotent.Klives_Management.General_Analytics
                 }
             }, HttpMethod.Get, SystemPerms.ResourcesRead);
 
-            // Trigger bot update – launches SyncAndStartOmnipotent.bat which kills the process, pulls, rebuilds and restarts
+            // Trigger bot update – launches SyncAndStartOmnipotent.bat, which pulls origin/master, asks this process
+            // for a clean stop, rebuilds and restarts. It runs on after this process ends, so its outcome is only
+            // known later: it is recorded as LastDeploy in the statistics and a failure is sent to Discord.
             await g.CreateAPIRoute("/GeneralBotStatistics/UpdateBot", async (req) =>
             {
                 try
@@ -248,11 +250,21 @@ namespace Omnipotent.Klives_Management.General_Analytics
                         return;
                     }
 
+                    if (!DeployHandshake.TryBeginLaunch(DateTime.UtcNow))
+                    {
+                        await req.ReturnResponse(JsonConvert.SerializeObject(new { Success = false, Error = "An update is already under way." }), code: System.Net.HttpStatusCode.Conflict);
+                        return;
+                    }
+
                     g.ServiceLog($"Bot update requested by {req.user.Name}. Launching update script...");
 
-                    ExistentialBotUtilities.LaunchUpdateBotProcess(scriptPath);
+                    if (ExistentialBotUtilities.LaunchUpdateBotProcess(scriptPath) == null)
+                    {
+                        await req.ReturnResponse(JsonConvert.SerializeObject(new { Success = false, Error = "The update script could not be started." }), code: System.Net.HttpStatusCode.InternalServerError);
+                        return;
+                    }
 
-                    await req.ReturnResponse(JsonConvert.SerializeObject(new { Success = true, Message = "Update script launched. The bot will restart shortly." }));
+                    await req.ReturnResponse(JsonConvert.SerializeObject(new { Success = true, Message = "Update script launched. If the pull fails the server keeps running, and if the build fails it starts again on the build it has; either way the reason is sent to Discord." }));
                 }
                 catch (Exception ex)
                 {

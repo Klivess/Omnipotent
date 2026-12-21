@@ -55,6 +55,13 @@ public partial class KliveLLM
             };
             ledger.Start();
             Ledger = ledger;
+            // A quit (a deploy's clean stop, or a restart of this service) writes what is still queued and
+            // stops this writer, so a restart's new ledger is the only one on the file.
+            ServiceQuitRequest += () =>
+            {
+                try { monitorStop?.Cancel(); } catch { }
+                try { ledger.DisposeAsync().AsTask().Wait(TimeSpan.FromSeconds(15)); } catch { }
+            };
             Queries = new LlmQueryEngine(ledger.Db, () => Prices, BillingOf, RouterNameOf);
             await ServiceLog($"KliveLLM ledger started ({ledger.Db.FileBytes / 1_048_576.0:0.0} MB, routing revision {Routing.Revision}).");
         }
