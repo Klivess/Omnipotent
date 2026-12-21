@@ -526,6 +526,17 @@ namespace Omnipotent.Services.OmniTrader.OrderFlow
             if (!OrderStateMachine.Apply(order, target, $"reconcile:{order.Venue}"))
                 log?.Invoke($"order {order.Id}: refused illegal transition {order.State} → {target}");
 
+            // Reconciliation adopts an untracked holding whole, so a fill that finished without us hearing of
+            // it is already in the book if that happened since the order was acknowledged: an IG deal is
+            // done by then, and a Trading 212 order is only found in the history after it leaves the book.
+            bool adoptedSince = newlyFilled > 0m && order.Venue is VenueId.IG or VenueId.Trading212
+                && await orderRepo.HoldingAdoptedSinceAsync(order.Venue, order.Environment,
+                    order.InstrumentId, order.AcknowledgedUtc ?? order.SubmittedUtc ?? order.CreatedUtc, ct);
+            // A Trading 212 limit order can also rest through an adoption and fill after it. Then the
+            // venue holds exactly this fill more than the book does.
+            decimal? venueHeld = adoptedSince && order.Venue == VenueId.Trading212
+                ? await VenueQuantityAsync(adapter!, order.InstrumentId, ct) : null;
+
             await bookingLock.WaitAsync(ct);
             try
             {
@@ -536,10 +547,13 @@ namespace Omnipotent.Services.OmniTrader.OrderFlow
                 // what the totals moved by since the last booking.
                 if (newlyFilled > 0m && order.AverageFillPrice is > 0m)
                 {
-                    // An IG deal is done when it is acknowledged. If reconciliation has adopted the
-                    // account's holding since, this fill is part of it, and booking it would double it.
-                    if (order.Venue == VenueId.IG && await orderRepo.HoldingAdoptedSinceAsync(order.Venue, order.Environment,
-                            order.InstrumentId, order.AcknowledgedUtc ?? order.SubmittedUtc ?? order.CreatedUtc, ct))
+                    decimal booked = ledger.Positions
+                        .Where(p => p.Venue == order.Venue && p.Environment == order.Environment
+                            && string.Equals(p.InstrumentId, order.InstrumentId, StringComparison.OrdinalIgnoreCase))
+                        .Sum(p => p.Quantity);
+                    decimal afterFill = booked + (order.Side == OrderSide.Buy ? newlyFilled : -newlyFilled);
+                    bool filledAfterAdoption = venueHeld is { } atVenue && Math.Abs(atVenue - afterFill) < 0.00000001m;
+                    if (adoptedSince && !filledAfterAdoption)
                         await audit.AppendAsync("reconciliation", "order.fill_already_adopted", order.InstrumentId,
                             $"{order.ClientReference}: {newlyFilled} was already in the book as an adopted holding", null, ct);
                     else
@@ -617,6 +631,23 @@ namespace Omnipotent.Services.OmniTrader.OrderFlow
             yield return reference;
             if (!string.IsNullOrWhiteSpace(order.VenueOrderId) && order.VenueOrderId != reference)
                 yield return order.VenueOrderId;
+        }
+
+        /// <summary>What the venue holds of an instrument now, or null when it could not be read.</summary>
+        private async Task<decimal?> VenueQuantityAsync(IVenueAdapter adapter, string instrumentId, CancellationToken ct)
+        {
+            try
+            {
+                return (await adapter.GetPositionsAsync(ct))
+                    .Where(p => string.Equals(instruments.Resolve(p.VenueSymbol, adapter.Venue)?.Id ?? p.VenueSymbol,
+                        instrumentId, StringComparison.OrdinalIgnoreCase))
+                    .Sum(p => p.Quantity);
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                log?.Invoke($"could not read the {adapter.Venue} holding of {instrumentId}: {ex.Message}");
+                return null;
+            }
         }
 
         /// <summary>The price of the quantity filled since the last booking, from the venue's

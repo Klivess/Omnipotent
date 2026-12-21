@@ -27,6 +27,7 @@ namespace Omnipotent.Tests.AuditFixes.P010_OmniTrader
         public TimeSpan SubmitDelay = TimeSpan.Zero;
         public ConcurrentQueue<string> Queried { get; } = new();
         public Func<string, VenueOrderSnapshot?> Snapshot { get; set; } = _ => null;
+        public Func<IReadOnlyList<VenuePositionSnapshot>> Holdings { get; set; } = () => Array.Empty<VenuePositionSnapshot>();
 
         public Task<bool> ConnectAsync(CancellationToken ct = default) => Task.FromResult(true);
         public Task<IReadOnlyList<VenueInstrumentDescriptor>> GetInstrumentsAsync(string? search = null, CancellationToken ct = default)
@@ -34,7 +35,7 @@ namespace Omnipotent.Tests.AuditFixes.P010_OmniTrader
         public Task<VenueAccountSnapshot> GetAccountAsync(CancellationToken ct = default)
             => Task.FromResult(new VenueAccountSnapshot { Venue = Venue, AccountId = "a", Environment = Environment, AsOfUtc = DateTime.UtcNow });
         public Task<IReadOnlyList<VenuePositionSnapshot>> GetPositionsAsync(CancellationToken ct = default)
-            => Task.FromResult<IReadOnlyList<VenuePositionSnapshot>>(Array.Empty<VenuePositionSnapshot>());
+            => Task.FromResult(Holdings());
         public Task<IReadOnlyList<VenueOrderSnapshot>> GetWorkingOrdersAsync(CancellationToken ct = default)
             => Task.FromResult<IReadOnlyList<VenueOrderSnapshot>>(Array.Empty<VenueOrderSnapshot>());
 
@@ -487,6 +488,43 @@ namespace Omnipotent.Tests.AuditFixes.P010_OmniTrader
             Assert.Equal(new[] { order.ClientReference, "DIAAAA123" }, venue.Queried.ToArray());
             Assert.Equal(FirmOrderState.Filled, order.State);
             Assert.Equal(2m, ledger.GetPosition(order.AccountId, order.InstrumentId)!.Quantity);
+        }
+
+        /// <summary>A Trading 212 order for 2 shares that filled without the platform hearing of it.</summary>
+        [Theory]
+        [InlineData(0, 2, 2, 1)]      // never adopted: booked
+        [InlineData(2, 2, 2, 0)]      // the adopted holding is this fill
+        [InlineData(5, 5, 5, 0)]      // the adopted holding includes this fill
+        [InlineData(5, 7, 7, 1)]      // it rested through the adoption and filled afterwards
+        [InlineData(2, null, 2, 0)]   // the venue's holding cannot be read
+        public async Task ATrading212FillIsBookedOnlyIfAnAdoptedHoldingDoesNotAlreadyIncludeIt(
+            int adopted, int? atVenue, int expected, int fillsBooked)
+        {
+            var venue = new ScriptedVenue();
+            venues.Register(venue);
+            string id = Share("AAPL");
+            var order = new FirmOrder
+            {
+                Id = "t212", ClientReference = "OTT212", ProposalId = "p", RiskDecisionId = "d", Venue = VenueId.Trading212,
+                Environment = TradingEnvironment.Live, AccountId = "trading212-live", InstrumentId = id, VenueSymbol = "AAPL_US_EQ",
+                Side = OrderSide.Buy, Type = OrderType.Limit, Quantity = 2m, DecisionPrice = 100m, VenueOrderId = "venue-1",
+                State = FirmOrderState.Acknowledged, AcknowledgedUtc = DateTime.UtcNow.AddDays(-3)
+            };
+            await orders.UpsertAsync(order);
+            if (adopted > 0)
+                await ledger.AdoptExternalHoldingAsync(order.AccountId, VenueId.Trading212, TradingEnvironment.Live,
+                    id, ExposureKind.Inventory, adopted, 100m);
+            venue.Snapshot = _ => Fill(VenueId.Trading212, 2m, 100m, 0m);
+            venue.Holdings = () => atVenue is { } quantity
+                ? new[] { new VenuePositionSnapshot { Venue = VenueId.Trading212, VenueSymbol = "AAPL_US_EQ", Quantity = quantity, Exposure = ExposureKind.Inventory } }
+                : throw new InvalidOperationException("positions unavailable");
+
+            await service.ReconcileOrderAsync(order, venue);
+
+            Assert.Equal(FirmOrderState.Filled, order.State);
+            Assert.Equal(expected, ledger.GetPosition(order.AccountId, id)!.Quantity);
+            var entries = await ledgerRepo.ListAsync(limit: 100);
+            Assert.Equal(fillsBooked, entries.Count(e => e.SourceType == "fill" && e.Kind == LedgerEntryKind.Inventory));
         }
 
         [Theory]
