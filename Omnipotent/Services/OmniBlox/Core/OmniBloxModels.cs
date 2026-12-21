@@ -474,8 +474,6 @@ namespace Omnipotent.Services.OmniBlox.Core
         public bool Retired { get; set; }
         /// <summary>When Roblox confirmed it is off sale (null on products marked before that was checked).</summary>
         public DateTime? RetiredUtc { get; set; }
-        /// <summary>A create whose answer never came: Roblox may have made it, so the next sync adopts the one under its name before making another.</summary>
-        public DateTime? CreateUnconfirmedUtc { get; set; }
         /// <summary>The icon last sent to Roblox, by content (an unchanged icon is not uploaded again).</summary>
         public string? IconHash { get; set; }
     }
@@ -492,6 +490,16 @@ namespace Omnipotent.Services.OmniBlox.Core
         public DateTime Utc { get; set; }
     }
 
+    /// <summary>A game pass or developer product sent to Roblox to be made, and not known to be made or refused.</summary>
+    public sealed class UnconfirmedCreate
+    {
+        public string Key { get; set; } = "";
+        public ProductKind Kind { get; set; }
+        /// <summary>The name it was sent under (the product may be renamed since).</summary>
+        public string Name { get; set; } = "";
+        public DateTime Utc { get; set; }
+    }
+
     public sealed class PublishRecord
     {
         public long? LastSavedVersion { get; set; }
@@ -504,6 +512,8 @@ namespace Omnipotent.Services.OmniBlox.Core
         public DateTime? LaunchRequestedUtc { get; set; }
         /// <summary>The owner took the game down or made it private while it was launching: it is paused, and when they resume it the launch puts its products back on sale.</summary>
         public bool HeldByOwner { get; set; }
+        /// <summary>Products being created on Roblox, or whose create never got a clear answer: Roblox may have made them, so the next sync adopts the one under that name before making another. Kept here, not on the product: the agents replace the product list.</summary>
+        public List<UnconfirmedCreate> UnconfirmedCreates { get; set; } = new();
         public DateTime? LaunchApprovedUtc { get; set; }
         /// <summary>The owner played this revision and signed it off for marketing (the build gate).</summary>
         public int? SignoffRevision { get; set; }

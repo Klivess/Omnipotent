@@ -186,6 +186,67 @@ namespace Omnipotent.Tests.AuditFixes.P042_OmniBlox
             Assert.False(h.Game(id).Publish.IsPublic);
         }
 
+        /// <summary>Takes the game down when a request matching arrives, and lets the request go on once the launch is held.</summary>
+        private static void TakeDownDuring(StudioHarness h, string id, Func<string, string, string, bool> match) =>
+            h.Roblox.OnRequest = async (method, url, body) =>
+            {
+                if (!match(method, url, body)) return;
+                h.Roblox.OnRequest = null;
+                h.Actions.Start(id, "takedown");
+                for (int i = 0; i < 400 && !h.Game(id).Paused; i++) await Task.Delay(10);
+            };
+
+        private static bool IsVisibility(string method, string url, string body, string visibility) =>
+            method == "PATCH" && url.Contains("/cloud/v2/universes/1001") && body.Contains($"\"{visibility}\"");
+
+        [Theory]
+        [InlineData("engine tests")]
+        [InlineData("products")]
+        [InlineData("publish")]
+        [InlineData("public")]
+        public async Task ATakedownDuringALaunchStep_IsNotUndoneByIt(string during)
+        {
+            using var h = new StudioHarness(requireApproval: true);
+            string id = await WaitingForLaunchApprovalAsync(h);
+            Approvals.Approve(h.Ctx, id, Approvals.LaunchGate);
+            // Held and resumed before: the launch puts its products back on sale, unless it is held again meanwhile.
+            h.Ctx.Update(id, g => g.Publish.HeldByOwner = true);
+            if (during == "engine tests") h.Ctx.Update(id, g => g.Build.LastEngineRun = null);
+            bool hit = false;
+            TakeDownDuring(h, id, (method, url, body) => hit |= during switch
+            {
+                "engine tests" => url.Contains("/luau-execution-session-tasks"),
+                "products" => method == "POST" && (url.Contains("/game-passes/v1/") || url.Contains("/developer-products/v2/")),
+                "publish" => url.Contains("versionType=Published"),
+                _ => IsVisibility(method, url, body, "PUBLIC"),
+            });
+            for (int i = 0; i < 10 && !hit; i++) await h.Orchestrator.StepAsync(None);
+            Assert.True(hit);
+            await (h.Actions.Running(id) ?? Task.CompletedTask);
+
+            var game = h.Game(id);
+            Assert.True(game.OwnerAction!.Ok, game.OwnerAction.Message);
+            Assert.Equal(GameStage.Launch, game.Stage);
+            Assert.True(game.Paused);
+            Assert.True(game.Publish.HeldByOwner);
+            Assert.False(game.Publish.IsPublic);
+            Assert.All(game.Products.Where(p => p.RobloxId != null), p => Assert.True(p.Retired));
+            if (during == "engine tests") Assert.Empty(h.Roblox.Created);
+            var visibility = h.Roblox.Requests.Where(r => IsVisibility(r.Method, r.Url, r.Body, "PUBLIC") || IsVisibility(r.Method, r.Url, r.Body, "PRIVATE")).ToList();
+            Assert.True(IsVisibility(visibility[^1].Method, visibility[^1].Url, visibility[^1].Body, "PRIVATE"));
+            Assert.Equal(during == "public" ? 1 : 0, visibility.Count(r => r.Body.Contains("\"PUBLIC\"")));
+
+            // A steer does not carry it on, resuming does.
+            h.Ctx.Update(id, g => g.Progress.Level = 3);
+            Assert.False(GameActions.AddDirective(h.Ctx, id, "make the lava redder").Resumed);
+            await StepFor(h, 3, TimeSpan.FromMinutes(15));
+            Assert.Equal(GameStage.Launch, h.Game(id).Stage);
+            Orchestrator.Resume(h.Ctx, id);
+            await h.StepUntilAsync(() => h.Game(id).Stage == GameStage.Live, 20);
+            Assert.All(h.Game(id).Products, p => Assert.False(p.Retired));
+            Assert.False(h.Game(id).Publish.HeldByOwner);
+        }
+
         // ─────────────── moving a game still waiting for approval ───────────────
 
         [Fact]
@@ -206,7 +267,92 @@ namespace Omnipotent.Tests.AuditFixes.P042_OmniBlox
             Assert.DoesNotContain(h.Roblox.Requests, r => r.Method == "POST" && (r.Url.Contains("/game-passes/v1/") || r.Url.Contains("/developer-products/v2/")));
         }
 
+        [Fact]
+        public async Task MovingALaunchingGameWithAnUnsignedBuild_WaitsForTheSignOff()
+        {
+            using var h = new StudioHarness(requireApproval: true, session: true);
+            string id = await WaitingForLaunchApprovalAsync(h);
+            h.Ctx.Settings.RequireLaunchApproval = false;
+            h.Ctx.Update(id, g => g.Publish.SignoffRevision = null); // as after a trip back to Build: a new, unsigned revision
+
+            var action = await h.ActAsync(id, "move");
+            Assert.True(action.Ok, action.Message + " | " + string.Join(" | ", action.Steps));
+            Assert.Contains("sign-off", action.Message);
+            await StepFor(h, 3, TimeSpan.FromMinutes(15));
+            var game = h.Game(id);
+            Assert.Equal(GameStage.Launch, game.Stage);
+            Assert.False(game.Publish.IsPublic);
+            Assert.Contains("sign it off", game.WaitingReason);
+            Assert.Empty(h.Roblox.Created);
+
+            Approvals.Approve(h.Ctx, id, Approvals.BuildGate);
+            await h.StepUntilAsync(() => h.Game(id).Stage == GameStage.Live, 20);
+        }
+
         // ─────────────── products made once ───────────────
+
+        [Theory]
+        [InlineData("unreadable")]
+        [InlineData("no id")]
+        [InlineData("stopped")]
+        [InlineData("refused")]
+        public async Task ACreateWithoutAClearAnswer_IsLookedForFirst_EvenAfterTheProductsWereSetAgain(string answer)
+        {
+            using var h = new StudioHarness(requireApproval: true);
+            string id = await WaitingForLaunchApprovalAsync(h);
+            var slot = h.Game(id).Slot!;
+            var first = h.Game(id).Products[0];
+            using var stop = new CancellationTokenSource();
+            string onDisk = "";
+            h.Roblox.OnRequest = (method, url, _) =>
+            {
+                if (method == "POST" && onDisk.Length == 0) onDisk = File.ReadAllText(Path.Combine(h.Ctx.Store.GameDirectory(id), "dossier.json"));
+                return Task.CompletedTask;
+            };
+            h.Roblox.NextCreateAnswer = () => answer switch
+            {
+                "unreadable" => new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = new StringContent("<html>") },
+                "no id" => new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = new StringContent("{}") },
+                "refused" => new HttpResponseMessage(System.Net.HttpStatusCode.BadRequest) { Content = new StringContent("{}") },
+                _ => Stop(),
+            };
+            HttpResponseMessage Stop() { stop.Cancel(); throw new OperationCanceledException(stop.Token); }
+
+            await Assert.ThrowsAnyAsync<Exception>(() => LaunchSequence.SyncProductsAsync(h.Ctx, id, slot, all: false, stop.Token));
+            // The create was on disk before it was sent, so a crash would not have lost it either.
+            Assert.Equal(first.Key, (string?)JObject.Parse(onDisk)["Publish"]!["UnconfirmedCreates"]![0]!["Key"]);
+            Assert.Null(h.Game(id).Products[0].RobloxId);
+            if (answer == "refused")
+            {
+                Assert.Empty(h.Game(id).Publish.UnconfirmedCreates);
+                return;
+            }
+            Assert.Equal(first.Key, Assert.Single(h.Game(id).Publish.UnconfirmedCreates).Key);
+
+            // The marketer sets the products again, under another name: what was made is still found.
+            h.Ctx.Update(id, g => g.Products = g.Products.Select(p => new ProductRecord { Key = p.Key, Kind = p.Kind, Name = p.Name + " Plus", Description = p.Description, PriceRobux = p.PriceRobux, Grant = p.Grant }).ToList());
+            await LaunchSequence.SyncProductsAsync(h.Ctx, id, slot, all: false, None);
+            var game = h.Game(id);
+            Assert.Equal(game.Products.Count, h.Roblox.Created.Count);
+            Assert.Equal(h.Roblox.Created[0].Id, game.Products[0].RobloxId);
+            Assert.Empty(game.Publish.UnconfirmedCreates);
+        }
+
+        [Fact]
+        public async Task ACreateWithoutAClearAnswer_ForAProductLeftOutSince_ComesOffSale()
+        {
+            using var h = new StudioHarness(requireApproval: true);
+            string id = await WaitingForLaunchApprovalAsync(h);
+            var slot = h.Game(id).Slot!;
+            h.Roblox.LoseNextCreateAnswer = true;
+            await Assert.ThrowsAnyAsync<Exception>(() => LaunchSequence.SyncProductsAsync(h.Ctx, id, slot, all: false, None));
+            long stray = Assert.Single(h.Roblox.Created).Id;
+            h.Ctx.Update(id, g => g.Products.RemoveAt(0));
+            await LaunchSequence.SyncProductsAsync(h.Ctx, id, slot, all: false, None);
+            Assert.Contains(h.Roblox.Requests, r => r.Method == "PATCH" && r.Url.EndsWith("/" + stray) && r.Body.Contains("false"));
+            Assert.Empty(h.Game(id).Publish.UnconfirmedCreates);
+            Assert.DoesNotContain(h.Game(id).Products, p => p.RobloxId == stray);
+        }
 
         [Fact]
         public async Task AProductCreateWhoseAnswerWasLost_IsAdopted_NotMadeAgain()
@@ -229,9 +375,9 @@ namespace Omnipotent.Tests.AuditFixes.P042_OmniBlox
             Assert.Equal(game.Products.Count, h.Roblox.Created.Count); // each product made once
             Assert.All(game.Products, p =>
             {
-                Assert.Null(p.CreateUnconfirmedUtc);
                 Assert.Contains(h.Roblox.Created, c => c.Id == p.RobloxId);
             });
+            Assert.Empty(game.Publish.UnconfirmedCreates);
             Assert.Contains(h.Ctx.Store.Read(s => s.Events.ToList()), e => e.Kind == "launch.adopted");
         }
 
@@ -252,6 +398,48 @@ namespace Omnipotent.Tests.AuditFixes.P042_OmniBlox
 
             Approvals.Approve(h.Ctx, id, Approvals.LaunchGate);
             await h.StepUntilAsync(() => h.Game(id).Stage == GameStage.Live, 20);
+        }
+
+        [Fact]
+        public async Task WaitingForTheRating_DoesNotRedoTheFinalBuild_AndGoesLiveOnceRated()
+        {
+            using var h = new StudioHarness(requireApproval: true);
+            h.Roblox.Maturity = "unrated";
+            string id = await WaitingForLaunchApprovalAsync(h);
+            Approvals.Approve(h.Ctx, id, Approvals.LaunchGate);
+            await h.StepUntilAsync(() => h.Game(id).WaitingReason?.Contains("maturity rating") == true, 20);
+            string place = Path.Combine(h.Ctx.Store.BuildDirectory(id), "place.rbxlx");
+            var written = File.GetLastWriteTimeUtc(place);
+            var built = h.Game(id).Build.LastBuildUtc;
+            await Task.Delay(50);
+            for (int i = 0; i < 4; i++)
+            {
+                await StepFor(h, 1, TimeSpan.FromMinutes(15));
+                Assert.Equal(written, File.GetLastWriteTimeUtc(place));
+                Assert.Equal(built, h.Game(id).Build.LastBuildUtc);
+                Assert.Contains("maturity rating", h.Game(id).WaitingReason);
+            }
+
+            h.Roblox.Maturity = "minimal";
+            await h.StepUntilAsync(() => { h.Now += TimeSpan.FromMinutes(15); return h.Game(id).Stage == GameStage.Live; }, 20);
+        }
+
+        [Fact]
+        public async Task WaitingForApproval_AfterTheGameKitChanged_RebuildsBeforeTheOwnerApproves()
+        {
+            using var h = new StudioHarness(requireApproval: true);
+            string id = await WaitingForLaunchApprovalAsync(h);
+            h.Ctx.Settings.RequireBuildSignoff = false; // a new revision asks for its sign-off first; this is about the launch approval
+            int revision = h.Game(id).Build.Revision;
+            h.Ctx.Update(id, g => g.Build.KitFingerprint = "an older kit");
+            await StepFor(h, 2, TimeSpan.FromMinutes(15));
+            Assert.Equal(revision + 1, h.Game(id).Build.Revision);
+            Assert.Contains("launch approval", h.Game(id).WaitingReason);
+
+            Approvals.Approve(h.Ctx, id, Approvals.LaunchGate);
+            await h.StepUntilAsync(() => h.Game(id).Stage == GameStage.Live, 20);
+            Assert.Equal(revision + 1, h.Game(id).Build.Revision);
+            Assert.Single(h.Game(id).Publish.Approvals, a => a.Gate == Approvals.LaunchGate);
         }
     }
 }

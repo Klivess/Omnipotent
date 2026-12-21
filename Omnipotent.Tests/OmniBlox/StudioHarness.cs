@@ -230,6 +230,10 @@ namespace Omnipotent.Tests.OmniBlox
         public bool RefuseProductUpdates { get; set; }
         /// <summary>The next game-pass or developer-product create is made, but its answer is lost (a 502).</summary>
         public bool LoseNextCreateAnswer { get; set; }
+        /// <summary>Answers the next game-pass or developer-product create, made all the same, instead of its id.</summary>
+        public Func<HttpResponseMessage>? NextCreateAnswer { get; set; }
+        /// <summary>Runs as a request (method, url, body) arrives, before it is answered.</summary>
+        public Func<string, string, string, Task>? OnRequest { get; set; }
         /// <summary>Every game pass and developer product made, in order.</summary>
         public List<(bool GamePass, long Id, string Name)> Created { get; } = new();
         private long nextVersion = 1, nextId = 7000;
@@ -441,6 +445,7 @@ namespace Omnipotent.Tests.OmniBlox
             string url = request.RequestUri!.ToString();
             string body = request.Content == null ? "" : request.Content is ByteArrayContent b && request.Content.Headers.ContentType?.MediaType == "application/xml" ? "<place>" : await request.Content.ReadAsStringAsync(ct);
             lock (Requests) Requests.Add((request.Method.Method, url, body.Length > 4000 ? body[..4000] : body));
+            if (OnRequest is { } onRequest) await onRequest(request.Method.Method, url, body);
             var uri = request.RequestUri;
             string path = uri.AbsolutePath;
 
@@ -525,6 +530,11 @@ namespace Omnipotent.Tests.OmniBlox
                 long id = nextId++;
                 var named = System.Text.RegularExpressions.Regex.Match(body, "name=\"?name\"?\r\n(?:[^\r\n]+\r\n)*\r\n([^\r\n]*)");
                 lock (Created) Created.Add((pass, id, named.Success ? named.Groups[1].Value : ""));
+                if (NextCreateAnswer is { } answer)
+                {
+                    NextCreateAnswer = null;
+                    return answer();
+                }
                 if (LoseNextCreateAnswer)
                 {
                     LoseNextCreateAnswer = false;

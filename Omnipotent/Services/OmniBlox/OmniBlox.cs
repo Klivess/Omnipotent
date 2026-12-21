@@ -220,7 +220,9 @@ namespace Omnipotent.Services.OmniBlox
             try
             {
                 var manager = await GetOmniGlobalSettingsManager();
-                await manager.SetOmniSetting(setting, unsaved.Value, serviceID, name, OmniSettingType.String, sensitive: unsaved.Sensitive);
+                // A write that failed on disk answers false rather than throwing.
+                if (!await manager.SetOmniSetting(setting, unsaved.Value, serviceID, name, OmniSettingType.String, sensitive: unsaved.Sensitive))
+                    throw new IOException("OmniSettings did not store it");
                 unsavedSettings.TryRemove(new KeyValuePair<string, (string, bool)>(setting, unsaved));
             }
             catch (Exception ex)
