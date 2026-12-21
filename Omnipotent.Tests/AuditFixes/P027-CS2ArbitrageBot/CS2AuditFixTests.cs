@@ -134,12 +134,13 @@ public class CS2AuditFixTests
 
     // ── I0997: a purchase CSFloat never answered is settled from the trades ──
 
-    private static FakeHttpHandler CSFloatWhoseBuyTimesOut(Func<string> trades, string listingState = "sold") => new((request, _) =>
+    private static FakeHttpHandler CSFloatWhoseBuyTimesOut(Func<string> trades, Func<string>? listingState = null) => new((request, body) =>
     {
         string path = request.RequestUri!.AbsolutePath;
+        if (request.Method == HttpMethod.Post && path == "/api/v1/listings/buy" && body!.Contains("\"2\"")) return FakeHttpHandler.Json("{\"message\":\"purchased\"}");
         if (request.Method == HttpMethod.Post && path == "/api/v1/listings/buy") throw new TaskCanceledException("The request was canceled due to the configured HttpClient.Timeout of 25 seconds elapsing.");
         if (path == "/api/v1/me/trades") return FakeHttpHandler.Json(trades());
-        if (path == "/api/v1/listings/1") return FakeHttpHandler.Json(CS2Fixtures.Listing("1", Item, 1000, 1500, state: listingState));
+        if (path == "/api/v1/listings/1") return FakeHttpHandler.Json(CS2Fixtures.Listing("1", Item, 1000, 1500, state: listingState?.Invoke() ?? "sold"));
         return FakeHttpHandler.Json("{\"message\":\"unexpected\"}", HttpStatusCode.NotFound);
     });
 
@@ -162,18 +163,126 @@ public class CS2AuditFixTests
     [Fact]
     public async Task AnUnansweredPurchaseIsNotRetriedUntilSettledAndAListingStillUpMeansNotBought()
     {
-        var csfloat = CSFloatWhoseBuyTimesOut(() => "{\"trades\":[]}", listingState: "listed");
+        string state = "sold"; // tells nothing until it reads "listed"
+        var csfloat = CSFloatWhoseBuyTimesOut(() => "{\"trades\":[]}", () => Volatile.Read(ref state));
         var host = new FakeSnipeHost(csfloat, new FakeHttpHandler((_, _) => FakeHttpHandler.Json("{\"data\":{\"success\":false}}")));
-        var engine = new SnipeEngine(host) { UnknownPurchaseChecks = new[] { TimeSpan.FromMilliseconds(300), TimeSpan.FromMilliseconds(10) } };
+        var engine = new SnipeEngine(host) { UnknownPurchaseChecks = ManyChecks };
         var listing = L("1", Item, 1000, 1500);
         var evaluation = OpportunityEvaluator.Evaluate(listing, null, 0.9, 0.75, host.Settings.Evaluation, DateTime.UtcNow, "test");
 
         Assert.False(await engine.TryBuyAsync(listing, evaluation, null, CancellationToken.None));
         Assert.False(await engine.TryBuyAsync(listing, evaluation, null, CancellationToken.None)); // still unsettled
         Assert.Equal(1, Buys(csfloat));
-        await Eventually(() => host.NotBought.Any(n => n.Why.Contains("unanswered")));
+        Volatile.Write(ref state, "listed");
+        await Eventually(() => host.NotBought.ToArray().Any(n => n.Why.Contains("unanswered")));
         Assert.Empty(host.Purchased);
-        Assert.Equal(100_000, host.BalanceCents);
+        Assert.Equal(99_000, host.BalanceCents); // held back on the cached balance until the next refresh, which this host never does
+    }
+
+    private static readonly TimeSpan Never = TimeSpan.FromMinutes(5);
+    private static readonly TimeSpan[] ManyChecks = Enumerable.Repeat(TimeSpan.FromMilliseconds(20), 3000).ToArray();
+
+    private static (FakeSnipeHost Host, FakeHttpHandler CSFloat) HostWhoseFirstBuyTimesOut(Func<string> trades, Func<string>? listingState = null)
+    {
+        var csfloat = CSFloatWhoseBuyTimesOut(trades, listingState);
+        return (new FakeSnipeHost(csfloat, new FakeHttpHandler((_, _) => FakeHttpHandler.Json("{\"data\":{\"success\":false}}"))), csfloat);
+    }
+
+    private static Task<bool> Buy(SnipeEngine engine, FakeSnipeHost host, string id)
+    {
+        var listing = L(id, Item, 1000, 1500);
+        return engine.TryBuyAsync(listing, OpportunityEvaluator.Evaluate(listing, null, 0.9, 0.75, host.Settings.Evaluation, DateTime.UtcNow, "test"), null, CancellationToken.None);
+    }
+
+    [Fact]
+    public async Task AnUnansweredPurchaseCountsAsAHeldUnitUntilItIsSettled()
+    {
+        string state = "sold"; // tells nothing until it reads "listed"
+        var (host, csfloat) = HostWhoseFirstBuyTimesOut(() => "{\"trades\":[]}", () => Volatile.Read(ref state));
+        host.Settings.MaxUnitsPerItem = 1;
+        var engine = new SnipeEngine(host) { UnknownPurchaseChecks = ManyChecks };
+
+        Assert.False(await Buy(engine, host, "1"));
+        Assert.False(await Buy(engine, host, "2"));
+        Assert.Equal(1, Buys(csfloat));
+        Assert.Contains(host.NotBought, n => n.Listing.Id == "2" && n.Why.Contains("already holding"));
+
+        // Settled as not bought: the unit is free again.
+        Volatile.Write(ref state, "listed");
+        await Eventually(() => host.NotBought.ToArray().Any(n => n.Listing.Id == "1" && n.Why.Contains("unanswered")));
+        Assert.True(await Buy(engine, host, "2"));
+        Assert.Equal(2, Buys(csfloat));
+    }
+
+    [Fact]
+    public async Task AnUnansweredPurchaseCountsTowardsTheDailyLimitAndTheBalance()
+    {
+        var (host, csfloat) = HostWhoseFirstBuyTimesOut(() => "{\"trades\":[]}");
+        host.Settings.DailySpendLimitPence = 1000; // each costs about 750p
+        var engine = new SnipeEngine(host) { UnknownPurchaseChecks = new[] { Never } };
+
+        Assert.False(await Buy(engine, host, "1"));
+        Assert.Equal(99_000, host.BalanceCents);
+        Assert.False(await Buy(engine, host, "2"));
+        Assert.Equal(1, Buys(csfloat));
+        Assert.Contains(host.NotBought, n => n.Listing.Id == "2" && n.Why.Contains("daily spend limit"));
+
+        // With room under the daily limit, the money still held back lowers the per-item cap (40% of the balance).
+        host.Settings.DailySpendLimitPence = 0;
+        host.BalanceCents = 3_400;
+        host.Settings.MaxUnitsPerItem = 10;
+        Assert.False(await Buy(engine, host, "3")); // 1,000 of 3,400 is allowed; this one is unanswered too
+        Assert.Equal(2, Buys(csfloat));
+        Assert.False(await Buy(engine, host, "2")); // 1,000 of 2,400 is above the cap
+        Assert.Equal(2, Buys(csfloat));
+        Assert.Contains(host.NotBought, n => n.Listing.Id == "2" && n.Why.Contains("per-item cap"));
+    }
+
+    [Fact]
+    public async Task ATimedOutTradesCheckDoesNotEndTheSettling()
+    {
+        int reads = 0;
+        var (host, _) = HostWhoseFirstBuyTimesOut(() => Interlocked.Increment(ref reads) == 1
+            ? throw new TaskCanceledException("timed out")
+            : "{\"trades\":[{\"id\":\"t1\",\"contract_id\":\"1\",\"state\":\"queued\"}]}");
+        var engine = new SnipeEngine(host) { UnknownPurchaseChecks = new[] { TimeSpan.FromMilliseconds(10), TimeSpan.FromMilliseconds(10) } };
+
+        Assert.False(await Buy(engine, host, "1"));
+        await Eventually(() => host.Purchased.Count == 1);
+    }
+
+    /// <summary>The fake host, whose first <see cref="Failures"/> purchase recordings fail (as a disk write can).</summary>
+    public class FailingRecorder : System.Reflection.DispatchProxy
+    {
+        internal FakeSnipeHost Host = null!;
+        internal int Failures;
+        internal int Attempts;
+
+        protected override object? Invoke(System.Reflection.MethodInfo? method, object?[]? args)
+        {
+            if (method!.Name == nameof(ISnipeHost.OnPurchasedAsync) && Interlocked.Increment(ref Attempts) <= Failures)
+                return Task.FromException(new UnauthorizedAccessException("Access to the path is denied."));
+            return method.Invoke(Host, args);
+        }
+    }
+
+    [Theory]
+    [InlineData(1, true)]
+    [InlineData(5, false)]
+    public async Task APurchaseThatWentThroughButCouldNotBeRecordedIsLoggedAndRetried(int failures, bool recorded)
+    {
+        var (fake, _) = HostWhoseFirstBuyTimesOut(() => "{\"trades\":[{\"id\":\"t1\",\"contract_id\":\"1\",\"state\":\"queued\"}]}");
+        var host = System.Reflection.DispatchProxy.Create<ISnipeHost, FailingRecorder>();
+        var recorder = (FailingRecorder)(object)host;
+        recorder.Host = fake;
+        recorder.Failures = failures;
+        var engine = new SnipeEngine(host) { UnknownPurchaseChecks = new[] { TimeSpan.FromMilliseconds(10), TimeSpan.FromMilliseconds(10) } };
+
+        Assert.False(await Buy(engine, fake, "1"));
+        await Eventually(() => recorded ? fake.Purchased.Count == 1 : fake.Errors.ToArray().Any(e => e.Contains("Gave up recording")));
+        Assert.Equal(2, recorder.Attempts);
+        Assert.Contains(fake.Errors, e => e.Contains(Item) && e.Contains("(1)") && e.Contains("$10.00") && e.Contains("could not be recorded"));
+        Assert.Equal(99_000, fake.BalanceCents); // debited once
     }
 
     [Fact]

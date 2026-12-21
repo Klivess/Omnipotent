@@ -138,7 +138,8 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
         private readonly RecentIdSet seen = new(60_000);
         private readonly SemaphoreSlim buyLock = new(1, 1);
         /// <summary>Listings whose purchase CSFloat never answered: not bought again until settled from the trades.</summary>
-        private readonly System.Collections.Concurrent.ConcurrentDictionary<string, DateTime> unknownPurchases = new(StringComparer.Ordinal);
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<string, UnansweredPurchase> unknownPurchases = new(StringComparer.Ordinal);
+        private sealed record UnansweredPurchase(string MarketHashName, int CostPence, DateTime AtUtc);
         private readonly SemaphoreSlim processingSlots = new(2, 2);
         private readonly SemaphoreSlim scanNowSignal = new(0, 1);
         private readonly HttpClient referenceHttp = SteamReferencePrices.CreateHttpClient();
@@ -587,9 +588,15 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
         public static bool IsOutcomeUnknown(HttpStatusCode status) =>
             status == HttpStatusCode.RequestTimeout || (int)status >= 500;
 
-        private void PurchaseOutcomeUnknown(CSFloatListing listing, OpportunityEvaluation evaluation, SteamOrderBook? book, Exception? ex, string why, CancellationToken ct)
+        /// <summary>
+        /// Holds a purchase CSFloat never clearly answered and starts settling it from the account's trades. Until it is
+        /// settled its money and its unit count against the limits as if it had been bought.
+        /// </summary>
+        internal void PurchaseOutcomeUnknown(CSFloatListing listing, OpportunityEvaluation evaluation, SteamOrderBook? book, Exception? ex, string why, CancellationToken ct)
         {
-            unknownPurchases[listing.Id] = utcNow();
+            unknownPurchases[listing.Id] = new UnansweredPurchase(listing.MarketHashName, evaluation.CostPence, utcNow());
+            // Only the cached balance: the next refresh replaces it with what CSFloat really holds.
+            host.DebitBalance(listing.PriceCents);
             NoteError($"purchase of {listing.MarketHashName} ({listing.Id}) has no clear outcome: {why}");
             host.LogError(ex, $"CSFloat gave no clear answer to the purchase of {listing.MarketHashName} ({listing.Id}) for ${listing.PriceCents / 100.0:F2} ({why}); " +
                 (ct.IsCancellationRequested ? "the service is stopping, so check the CSFloat trades by hand." : "it may have gone through. Checking the CSFloat trades."));
@@ -599,57 +606,91 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
         /// <summary>
         /// Settles a purchase CSFloat never clearly answered: a buyer-side trade for the listing means it went through
         /// (recorded as a purchase, so the trade monitor and the sale follow it); the listing still up a minute later means
-        /// it did not. Until then the listing is not bought again.
+        /// it did not. Until then the listing is not bought again. A purchase that went through but could not be recorded
+        /// is recorded again on the next check.
         /// </summary>
         private async Task SettleUnknownPurchaseAsync(CSFloatListing listing, OpportunityEvaluation evaluation, SteamOrderBook? book, CancellationToken ct)
         {
+            string what = $"{listing.MarketHashName} ({listing.Id}) for ${listing.PriceCents / 100.0:F2}";
+            bool? bought = null;
+            bool counted = false;
             try
             {
                 for (int check = 0; check < UnknownPurchaseChecks.Count; check++)
                 {
                     await Task.Delay(UnknownPurchaseChecks[check], ct);
-                    bool? bought;
-                    try
+                    if (bought == null)
                     {
-                        bought = await PurchaseWentThroughAsync(listing, listingUpMeansNo: check > 0, ct);
+                        try
+                        {
+                            bought = await PurchaseWentThroughAsync(listing, listingUpMeansNo: check > 0, ct);
+                        }
+                        catch (Exception ex) when (!ct.IsCancellationRequested) // includes the HTTP client's own timeout
+                        {
+                            NoteError($"checking the unanswered purchase of {listing.MarketHashName} ({listing.Id}) failed: {ex.Message}");
+                        }
+                        if (bought == null) continue;
                     }
-                    catch (Exception ex) when (ex is not OperationCanceledException)
-                    {
-                        NoteError($"checking the unanswered purchase of {listing.MarketHashName} ({listing.Id}) failed: {ex.Message}");
-                        continue;
-                    }
-                    if (bought == null) continue;
 
                     await buyLock.WaitAsync(ct);
                     try
                     {
-                        host.Analytics.RecordPurchaseOutcome(bought.Value);
-                        if (bought.Value && !host.Analytics.HasPurchased(listing.Id))
+                        if (!bought.Value)
                         {
-                            Interlocked.Increment(ref purchases);
-                            host.DebitBalance(listing.PriceCents);
+                            unknownPurchases.TryRemove(listing.Id, out _);
+                            host.Analytics.RecordPurchaseOutcome(false);
+                            host.Analytics.RecordBlocked("purchase unanswered (not bought)");
+                            await host.OnOpportunityNotBoughtAsync(listing, evaluation, "purchase unanswered; the listing is still up, so it was not bought");
+                            return;
+                        }
+                        bool record = true;
+                        if (!counted)
+                        {
+                            counted = true;
+                            host.Analytics.RecordPurchaseOutcome(true);
+                            // Once a recording has been tried this no longer tells: the host lists the purchase before it saves it.
+                            record = !host.Analytics.HasPurchased(listing.Id);
+                            if (record) Interlocked.Increment(ref purchases);
+                        }
+                        if (record)
+                        {
                             await host.OnPurchasedAsync(listing, evaluation, book);
                             host.Log($"The unanswered purchase of {listing.MarketHashName} ({listing.Id}) went through; it is now tracked.");
                         }
-                        else if (!bought.Value)
-                        {
-                            host.Analytics.RecordBlocked("purchase unanswered (not bought)");
-                            await host.OnOpportunityNotBoughtAsync(listing, evaluation, "purchase unanswered; the listing is still up, so it was not bought");
-                        }
                         unknownPurchases.TryRemove(listing.Id, out _);
+                        return;
+                    }
+                    catch (Exception ex) when (bought.Value && !ct.IsCancellationRequested)
+                    {
+                        NoteError($"recording the purchase of {listing.MarketHashName} ({listing.Id}) failed: {ex.Message}");
+                        host.LogError(ex, $"The unanswered purchase of {what} went through (its trade was found) but could not be recorded" +
+                            (check + 1 < UnknownPurchaseChecks.Count ? "; trying again at the next check." : "."));
                     }
                     finally
                     {
                         buyLock.Release();
                     }
-                    return;
                 }
                 // Still blocked from buying again: a second purchase must not stack on one that may have gone through.
-                host.LogError(null, $"Couldn't tell whether the purchase of {listing.MarketHashName} ({listing.Id}) for ${listing.PriceCents / 100.0:F2} went through; check the CSFloat trades by hand.");
+                host.LogError(null, bought == true
+                    ? $"Gave up recording the purchase of {what}, which went through: it may be lost at the next restart, so accept and sell it by hand."
+                    : $"Couldn't tell whether the purchase of {what} went through; check the CSFloat trades by hand. It counts as a held unit until a restart.");
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
-                host.LogError(null, $"Stopped before settling the unanswered purchase of {listing.MarketHashName} ({listing.Id}); check the CSFloat trades by hand.");
+                host.LogError(null, bought == true
+                    ? $"Stopped before the purchase of {what}, which went through, was recorded; check the CSFloat trades by hand."
+                    : $"Stopped before settling the unanswered purchase of {what}; check the CSFloat trades by hand.");
+            }
+            catch (Exception ex)
+            {
+                NoteError($"settling the unanswered purchase of {listing.MarketHashName} ({listing.Id}) failed: {ex.Message}");
+                host.LogError(ex, $"Settling the unanswered purchase of {what} failed; " + bought switch
+                {
+                    true => "it went through (its trade was found) but may not be recorded.",
+                    false => "it was not bought.",
+                    null => "whether it went through is unknown, so check the CSFloat trades by hand.",
+                });
             }
         }
 
@@ -723,9 +764,14 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
         private async Task<string?> PurchaseBlockerAsync(CSFloatListing listing, OpportunityEvaluation evaluation, EngineSettings settings, CancellationToken ct)
         {
             if (!settings.PurchasingEnabled) return "purchasing is disabled (PurchaseCSFloatArbitrageOpportunities)";
+            // Purchases CSFloat never answered may have gone through, so they count until settled (once recorded, the host counts them).
+            var unanswered = unknownPurchases.Where(p => !host.Analytics.HasPurchased(p.Key)).Select(p => p.Value).ToList();
             int held = host.OpenPositionsFor(listing.MarketHashName);
-            if (held >= settings.MaxUnitsPerItem) return $"already holding {held} of this item";
-            if (settings.DailySpendLimitPence > 0 && host.SpentTodayPence + evaluation.CostPence > settings.DailySpendLimitPence)
+            int maybeHeld = unanswered.Count(p => p.MarketHashName == listing.MarketHashName);
+            if (held + maybeHeld >= settings.MaxUnitsPerItem)
+                return $"already holding {held} of this item" + (maybeHeld > 0 ? $", with {maybeHeld} more purchase(s) CSFloat has not confirmed" : "");
+            int maybeSpentPence = unanswered.Where(p => p.AtUtc.Date == utcNow().Date).Sum(p => p.CostPence);
+            if (settings.DailySpendLimitPence > 0 && host.SpentTodayPence + maybeSpentPence + evaluation.CostPence > settings.DailySpendLimitPence)
                 return $"daily spend limit (£{settings.DailySpendLimitPence / 100.0:F2}) reached";
             await host.RefreshBalanceAsync(false, ct);
             if (host.BalanceCents is not int balance) return "CSFloat balance unknown";
