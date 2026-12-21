@@ -11,7 +11,8 @@ public enum KliveAgentToolProfile
 
     /// <summary>For runs a service starts on its own from text other people wrote (the Alpha Lab reading
     /// papers): the web, and OmniTrader's own research workspace. No host shell, no scripts, no routes called
-    /// as Klives, no other service, no schedules, memories or accounts.</summary>
+    /// as Klives, no other service, no schedules, memories or accounts. Only the v1 engine enforces it: whatever
+    /// starts such a run must send it to v1, whatever the engine setting or the conversation's own choice says.</summary>
     Research,
 }
 
