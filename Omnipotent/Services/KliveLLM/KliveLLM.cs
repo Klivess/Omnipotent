@@ -182,6 +182,9 @@ namespace Omnipotent.Services.KliveLLM
         private string huggingFaceToken = "";
         private HttpClient client;
         private string ModelDownloadUrl = "";
+        internal const string DefaultLlamaBinariesUrl = "https://github.com/Klivess/Omnipotent/raw/refs/heads/master/OldCPULLamaBinaries.zip";
+        /// <summary>SHA-256 of OldCPULLamaBinaries.zip in this repository, the archive the default URL serves.</summary>
+        internal const string DefaultLlamaBinariesSha256 = "f301c6318651d90de73bd4be6f9d47e4abe5c54e3a9a28d163abad929ea088a8";
         private static string LLamaBinariesDownloadPath;
         private static string LLamaBinariesFolder = OmniPaths.GetPath(OmniPaths.GlobalPaths.KliveLLamaBinariesDirectory);
         public static string LLamaDLLFile = Path.Combine(LLamaBinariesFolder, "llama.dll");
@@ -393,13 +396,17 @@ namespace Omnipotent.Services.KliveLLM
                     await SetupLocalLLM();
                     ServiceLog("Switched to local LLama provider. Model resources have been initialized.");
                 }
+                else if (LocalModelWanted())
+                {
+                    ServiceLog("Switched to remote LLM provider. The local model stays loaded because the routing still sends calls to it.");
+                }
                 else
                 {
                     await ReleaseLocalModelAsync();
                     ServiceLog("Switched to remote LLM provider. Local model resources have been released.");
                 }
             }
-            if(e.Setting.Name == "LocalLLMGGUFDownloadURL" && valueChanged && await GetActiveProviderAsync() == LLMProvider.Local)
+            if(e.Setting.Name == "LocalLLMGGUFDownloadURL" && valueChanged && (await GetActiveProviderAsync() == LLMProvider.Local || LocalModelWanted()))
             {
                 ServiceLog("Local LLM model URL updated. Setting up local model...");
                 bool loaded = await SetupLocalLLM(e.Setting.Value);
@@ -611,7 +618,7 @@ namespace Omnipotent.Services.KliveLLM
                 url = string.IsNullOrWhiteSpace(modelUrl)
                     ? await GetOmniSetting("LocalLLMGGUFDownloadURL", OmniSettingType.String, false, true)
                     : modelUrl.Trim();
-                LLamaBinariesDownloadPath = await GetStringOmniSetting("CustomLLamaBinariesDownloadLink", "https://github.com/Klivess/Omnipotent/raw/refs/heads/master/OldCPULLamaBinaries.zip", false, false);
+                LLamaBinariesDownloadPath = await GetStringOmniSetting("CustomLLamaBinariesDownloadLink", DefaultLlamaBinariesUrl, false, false);
             }
             catch (Exception ex)
             {
@@ -622,8 +629,12 @@ namespace Omnipotent.Services.KliveLLM
             await localModelGate.WaitAsync();
             try
             {
-                // The provider may have been switched away while the URL was awaited.
-                if ((LLMProvider)cachedActiveProvider != LLMProvider.Local) return false;
+                // The provider or the routing may have moved away from Local while the URL was awaited.
+                if (!LocalModelWanted())
+                {
+                    await ServiceLog("Local model set-up skipped: neither RemoteLLMProvider nor the routing uses the local model any more.");
+                    return false;
+                }
                 ModelDownloadUrl = url;
                 await EnsureLlamaBinariesAvailableAsync();
                 if (!nativeLibraryConfigured)
@@ -682,6 +693,14 @@ namespace Omnipotent.Services.KliveLLM
             finally { session.sessionLock.Release(); }
         }
 
+        /// <summary>The SHA-256 the archive at <paramref name="url"/> must have: the configured one, else
+        /// the built-in one for the default archive, else null (nothing may be downloaded).</summary>
+        internal static string? ExpectedLlamaBinariesSha256(string? url, string? configured)
+        {
+            if (!string.IsNullOrWhiteSpace(configured)) return configured.Trim();
+            return string.Equals(url?.Trim(), DefaultLlamaBinariesUrl, StringComparison.OrdinalIgnoreCase) ? DefaultLlamaBinariesSha256 : null;
+        }
+
         private async Task EnsureLlamaBinariesAvailableAsync()
         {
             Directory.CreateDirectory(LLamaBinariesFolder);
@@ -691,12 +710,13 @@ namespace Omnipotent.Services.KliveLLM
             }
 
             // These DLLs are loaded into the server process, so an archive is only used when it matches
-            // the SHA-256 Klives pinned for it. With none pinned nothing is downloaded.
-            string expectedSha256 = (await GetStringOmniSetting("LLamaBinariesSHA256", "", false, false) ?? "").Trim();
-            if (expectedSha256.Length == 0)
+            // its pinned SHA-256. A custom link has no known hash, so it needs LLamaBinariesSHA256.
+            string? expectedSha256 = ExpectedLlamaBinariesSha256(LLamaBinariesDownloadPath,
+                await GetStringOmniSetting("LLamaBinariesSHA256", "", false, false));
+            if (expectedSha256 == null)
                 throw new InvalidOperationException(
-                    $"The llama binaries are missing from {LLamaBinariesFolder} and LLamaBinariesSHA256 is not set. Set it to the SHA-256 of the archive at "
-                    + $"{LLamaBinariesDownloadPath} (CustomLLamaBinariesDownloadLink), or put llama.dll and mtmd.dll in that folder yourself.");
+                    $"The llama binaries are missing from {LLamaBinariesFolder} and CustomLLamaBinariesDownloadLink points at an archive with no known hash. Set LLamaBinariesSHA256 to the SHA-256 of "
+                    + $"{LLamaBinariesDownloadPath}, or put llama.dll and mtmd.dll in that folder yourself.");
 
             string tempZipPath = Path.Combine(Path.GetTempPath(), $"llama-binaries-{Guid.NewGuid():N}.zip");
             try
@@ -2045,9 +2065,10 @@ namespace Omnipotent.Services.KliveLLM
             }
             else
             {
+                List<KliveLLMSession> swept;
                 lock (sessions)
                 {
-                    SweepIdleChatSessionsLocked(DateTime.UtcNow);
+                    swept = SweepIdleChatSessionsLocked(DateTime.UtcNow);
                     if (!sessions.TryGetValue(sessionId!, out session))
                     {
                         session = new KliveLLMSession(this, false) { sessionId = sessionId!, isChat = true };
@@ -2059,6 +2080,7 @@ namespace Omnipotent.Services.KliveLLM
                         sessions[sessionId!] = session;
                     }
                 }
+                foreach (var stale in swept) _ = DisposeSessionAsync(stale);
             }
 
             // One turn at a time per conversation: two quick messages on one Discord channel interleaved
@@ -3159,6 +3181,8 @@ namespace Omnipotent.Services.KliveLLM
             var argsByIndex = new Dictionary<int, StringBuilder>();
             HFWrapper.HFLLMInferenceResponse.UsageDetails usage = null;
             string finishReason = null;
+            bool sawDone = false;
+            Exception streamDrop = null;
             // The generation id and the model that actually served the request (which may be an
             // OpenRouter fallback, not the one we asked for). Callers meter cost and pin routes on
             // these, so a streamed response must report them exactly as the buffered path does.
@@ -3217,7 +3241,7 @@ namespace Omnipotent.Services.KliveLLM
                     if (!line.StartsWith("data:", StringComparison.Ordinal)) continue;
 
                     var data = line.Substring(5).Trim();
-                    if (data == "[DONE]") break;
+                    if (data == "[DONE]") { sawDone = true; break; }
 
                     HFWrapper.HFLLMStreamChunk chunk;
                     try { chunk = JsonConvert.DeserializeObject<HFWrapper.HFLLMStreamChunk>(data); }
@@ -3288,19 +3312,22 @@ namespace Omnipotent.Services.KliveLLM
             catch (Exception ex) when (ex is not KliveLLMStreamStalledException
                 && (contentSb.Length > 0 || toolCallsByIndex.Count > 0))
             {
-                // Mid-stream drop after output had started. Once the provider has sent its
-                // finish_reason the reply is whole and only the trailing usage chunk was lost. Before
-                // that the text is cut off and the last tool call's arguments may be half-written, so
-                // it must neither be run nor stored as a finished turn: fail the attempt as a network
-                // error, which the caller retries as a fresh request.
-                if (finishReason == null)
-                {
-                    trace?.NoteAttempt(Telemetry.LlmOutcome.Of(RemoteLLMFailureKind.Network), (int)response.StatusCode, attemptQueueMs, providerStopwatch.ElapsedMilliseconds);
-                    throw new RemoteLLMException(RemoteLLMFailureKind.Network,
-                        $"{remoteProvider.DisplayName} stream dropped before the reply finished ({ex.Message}).",
-                        remoteProvider.DisplayName, payload.model ?? remoteProvider.Model,
-                        requestedMaxTokens: payload.max_tokens, innerException: ex);
-                }
+                // Mid-stream drop after output had started; judged below.
+                streamDrop = ex;
+            }
+
+            // Once the provider has sent its finish_reason (or [DONE]) the reply is whole and at most the
+            // trailing usage chunk was lost. Before that the text is cut off and the last tool call's
+            // arguments may be half-written, so it must neither be run nor stored as a finished turn:
+            // fail the attempt as a network error, which the caller retries as a fresh request. A gateway
+            // whose upstream died often closes the body normally, so a plain end of stream counts too.
+            if (finishReason == null && !sawDone)
+            {
+                trace?.NoteAttempt(Telemetry.LlmOutcome.Of(RemoteLLMFailureKind.Network), (int)response.StatusCode, attemptQueueMs, providerStopwatch.ElapsedMilliseconds);
+                throw new RemoteLLMException(RemoteLLMFailureKind.Network,
+                    $"{remoteProvider.DisplayName} stream dropped before the reply finished ({streamDrop?.Message ?? "the body ended early"}).",
+                    remoteProvider.DisplayName, payload.model ?? remoteProvider.Model,
+                    requestedMaxTokens: payload.max_tokens, innerException: streamDrop);
             }
 
             // Stream finished — every remaining tool_call is now complete.

@@ -77,8 +77,10 @@ namespace Omnipotent.Tests.AuditFixes.P017_KliveLLM
             Assert.Equal(1, SessionCount(service));
         }
 
-        [Fact]
-        public async Task AStreamThatDropsBeforeItFinishes_IsRetried_AndItsHalfWrittenToolCallIsNeverDispatched()
+        [Theory]
+        [InlineData(false)] // the connection is reset
+        [InlineData(true)]  // a gateway whose upstream died closes the body normally
+        public async Task AStreamThatDropsBeforeItFinishes_IsRetried_AndItsHalfWrittenToolCallIsNeverDispatched(bool endsNormally)
         {
             string partial =
                 "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Working\"}}]}\n\n" +
@@ -89,7 +91,7 @@ namespace Omnipotent.Tests.AuditFixes.P017_KliveLLM
                 Interlocked.Increment(ref requests);
                 bool streamed = Newtonsoft.Json.Linq.JObject.Parse(body).Value<bool?>("stream") == true;
                 if (!streamed) return Json(Reply);
-                var content = new StreamContent(new DroppingStream(partial));
+                var content = new StreamContent(new DroppingStream(partial, endsNormally));
                 content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("text/event-stream");
                 return new HttpResponseMessage(HttpStatusCode.OK) { Content = content };
             }));
@@ -131,6 +133,91 @@ namespace Omnipotent.Tests.AuditFixes.P017_KliveLLM
             Assert.Equal(1, requests);
         }
 
+        [Fact]
+        public async Task AStreamThatSendsDoneWithoutAFinishReason_IsKept()
+        {
+            const string complete = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"All done\"}}]}\n\ndata: [DONE]\n\n";
+            int requests = 0;
+            var service = Service(new Handler((_, _) =>
+            {
+                Interlocked.Increment(ref requests);
+                var content = new StreamContent(new DroppingStream(complete, endsNormally: true));
+                content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("text/event-stream");
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = content };
+            }));
+
+            service.StartToolSession("agent-3", "SYSTEM");
+            service.AppendUserMessageToToolSession("agent-3", "do it");
+            var response = await service.QueryToolSessionAsync("agent-3", new List<HFWrapper.HFTool>(), onToken: _ => { });
+
+            Assert.Equal("All done", response.Response);
+            Assert.Equal(1, requests);
+        }
+
+        [Fact]
+        public async Task ARemoteCallThatSweepsAnIdleLocalSession_ReleasesItsNativeContext()
+        {
+            var service = Service(new Handler((_, _) => Json(Reply)));
+            // Built as a remote session (no model is loaded here), then marked local and long idle.
+            var idle = new LlmService.KliveLLMSession(service, false)
+            {
+                sessionId = "old-local-chat",
+                isChat = true,
+                isLocalLLM = true,
+                lastUpdated = DateTime.UtcNow - TimeSpan.FromDays(3),
+            };
+            var field = typeof(LlmService).GetField("sessions", BindingFlags.NonPublic | BindingFlags.Instance)!;
+            ((Dictionary<string, LlmService.KliveLLMSession>)field.GetValue(service)!)[idle.sessionId] = idle;
+
+            Assert.True((await service.QueryLLM("hello", "remote-chat")).Success);
+
+            Assert.True(idle.released);
+            Assert.Equal(1, SessionCount(service));
+        }
+
+        [Fact]
+        public void TheLocalModelIsWanted_WhileTheProviderIsRemote_IfTheRoutingUsesIt()
+        {
+            var service = Service(new Handler((_, _) => Json(Reply)));
+            Assert.False(service.LocalModelWanted());
+
+            void Route(Action<LlmRoutingDocument> change)
+            {
+                var doc = new LlmRoutingDocument();
+                change(doc);
+                service.Routing = LlmRoutingStore.InMemory(doc);
+            }
+            var local = new LlmRoutePolicy { Router = LlmRouterIds.Local };
+
+            Route(d => d.Lanes["Omniscience/profile"] = local);
+            Assert.True(service.LocalModelWanted());
+            Route(d => d.Services["Omniscience"] = local);
+            Assert.True(service.LocalModelWanted());
+            Route(d => d.Default = local);
+            Assert.True(service.LocalModelWanted());
+            Route(d => d.Services["Omniscience"] = new LlmRoutePolicy { Router = LlmRouterIds.OpenRouterFree });
+            Assert.False(service.LocalModelWanted());
+        }
+
+        [Fact]
+        public void TheDefaultLlamaArchive_HasABuiltInHash_AndACustomOneNeedsTheSetting()
+        {
+            Assert.Equal(LlmService.DefaultLlamaBinariesSha256, LlmService.ExpectedLlamaBinariesSha256(LlmService.DefaultLlamaBinariesUrl, ""));
+            Assert.Null(LlmService.ExpectedLlamaBinariesSha256("https://example.test/llama.zip", " "));
+            Assert.Equal("abc", LlmService.ExpectedLlamaBinariesSha256("https://example.test/llama.zip", " abc "));
+
+            // The default URL serves the archive tracked in this repository.
+            using var archive = File.OpenRead(Path.Combine(RepoRoot(), "OldCPULLamaBinaries.zip"));
+            Assert.Equal(LlmService.DefaultLlamaBinariesSha256, Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(archive)), ignoreCase: true);
+        }
+
+        private static string RepoRoot([System.Runtime.CompilerServices.CallerFilePath] string here = "")
+        {
+            string? folder = Path.GetDirectoryName(here);
+            while (folder != null && !File.Exists(Path.Combine(folder, "Omnipotent.sln"))) folder = Path.GetDirectoryName(folder);
+            return folder ?? throw new InvalidOperationException("Omnipotent.sln was not found above " + here);
+        }
+
         private static HttpResponseMessage Json(string body) =>
             new(HttpStatusCode.OK) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
 
@@ -145,16 +232,22 @@ namespace Omnipotent.Tests.AuditFixes.P017_KliveLLM
             }
         }
 
-        /// <summary>Serves a prefix, then fails the next read as a reset connection would.</summary>
+        /// <summary>Serves a prefix, then fails the next read as a reset connection would, or ends the body.</summary>
         private sealed class DroppingStream : Stream
         {
             private readonly byte[] prefix;
+            private readonly bool endsNormally;
             private int position;
 
-            public DroppingStream(string prefix) => this.prefix = Encoding.UTF8.GetBytes(prefix);
+            public DroppingStream(string prefix, bool endsNormally = false)
+            {
+                this.prefix = Encoding.UTF8.GetBytes(prefix);
+                this.endsNormally = endsNormally;
+            }
 
             public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
             {
+                if (position >= prefix.Length && endsNormally) return ValueTask.FromResult(0);
                 if (position >= prefix.Length) throw new IOException("The connection was reset.");
                 int n = Math.Min(buffer.Length, prefix.Length - position);
                 prefix.AsMemory(position, n).CopyTo(buffer);
