@@ -175,7 +175,17 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
         public void Finished(CycleReport report)
         {
             // An interrupted cycle never reaches Orchestrator.Record; the tokens it spent still count.
-            if (report.Outcome == CycleReport.Interrupted) ctx.AddUsage(gameId, report);
+            if (report.Outcome == CycleReport.Interrupted)
+            {
+                ctx.AddUsage(gameId, report);
+                // Only shutdown interrupts a cycle, and the store may already have done its last flush by now.
+                try
+                {
+                    if (!Task.Run(ctx.Store.FlushAsync).Wait(TimeSpan.FromSeconds(5)))
+                        ctx.Log("[OmniBlox] the interrupted cycle's usage was not saved within 5 s");
+                }
+                catch (Exception ex) { ctx.Log("[OmniBlox] could not save the interrupted cycle's usage: " + ex.GetBaseException().Message); }
+            }
             Append(new LiveEntry { Utc = ctx.Clock(), Kind = "note", Text = $"Cycle {report.Outcome}: {report.Done}" });
             ctx.Live.Update(gameId, c =>
             {

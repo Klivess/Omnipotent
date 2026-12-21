@@ -457,16 +457,22 @@ LIMIT $n";
             }
         }
 
-        public List<AssetRecord> NextForLabel(int limit)
+        /// <param name="exclude">Models to skip for now (their labelling calls keep failing).</param>
+        public List<AssetRecord> NextForLabel(int limit, IReadOnlyCollection<long>? exclude = null)
         {
+            string notIn = NotIn(exclude);
             lock (sync)
             {
                 using var cmd = Db.CreateCommand();
-                cmd.CommandText = "SELECT * FROM assets WHERE status = 'analyzed' AND placeable = 1 ORDER BY priority DESC, up_votes DESC LIMIT $n";
+                cmd.CommandText = "SELECT * FROM assets WHERE status = 'analyzed' AND placeable = 1" + notIn + " ORDER BY priority DESC, up_votes DESC LIMIT $n";
                 cmd.Parameters.AddWithValue("$n", limit);
                 return ReadRecords(cmd);
             }
         }
+
+        private static string NotIn(IReadOnlyCollection<long>? exclude) => exclude is { Count: > 0 }
+            ? " AND asset_id NOT IN (" + string.Join(",", exclude.Select(id => id.ToString(CultureInfo.InvariantCulture))) + ")"
+            : "";
 
         /// <summary>
         /// Labelled models whose label was made on an older quality scale, the most used first: the
@@ -476,9 +482,7 @@ LIMIT $n";
         public List<AssetRecord> NextForRelabel(int limit, int scaleVersion, IReadOnlyCollection<long>? exclude = null)
         {
             if (limit <= 0) return new List<AssetRecord>();
-            string notIn = exclude is { Count: > 0 }
-                ? " AND asset_id NOT IN (" + string.Join(",", exclude.Select(id => id.ToString(CultureInfo.InvariantCulture))) + ")"
-                : "";
+            string notIn = NotIn(exclude);
             lock (sync)
             {
                 using var cmd = Db.CreateCommand();
