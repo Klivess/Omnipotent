@@ -71,6 +71,14 @@ namespace Omnipotent.Tests.AuditFixes.P032_Demiurge
         [InlineData("Rejecting spam is my job, but this is real.\n**REJECT**: off topic", false, "off topic")]
         [InlineData("REJECT: not a quote", false, "not a quote")]
         [InlineData("`CONFIRMED`: yes", true, "yes")]
+        [InlineData("**Verdict:** REJECT: spam", false, "spam")]
+        [InlineData("**Verdict**: **REJECT**: spam", false, "spam")]
+        [InlineData("Decision: CONFIRM: quote received", true, "quote received")]
+        [InlineData("Decision: REJECT - off topic", false, "off topic")]
+        [InlineData("1. REJECT: spam", false, "spam")]
+        [InlineData("1) **Final verdict:** `REJECTED`: spam", false, "spam")]
+        [InlineData("Checking the criterion.\n\n**Final answer:** CONFIRM", true, "CONFIRM")]
+        [InlineData("REJECT: ratio 3:1 is off topic", false, "ratio 3:1 is off topic")]
         public void Decision_IsFoundThroughFormattingAndPreamble(string reply, bool confirmed, string verdict)
         {
             var result = StimulusAgent.Parse(reply);
@@ -79,10 +87,14 @@ namespace Omnipotent.Tests.AuditFixes.P032_Demiurge
             Assert.Equal(verdict, result.Verdict);
         }
 
-        [Fact]
-        public void ReplyWithoutDecision_FailsOpenAsUnevaluated()
+        [Theory]
+        [InlineData("I am not sure what you want.")]
+        [InlineData("Decision: rejecting nothing yet")]
+        [InlineData("The sender may reject: unclear")]
+        [InlineData("**Verdict:**")]
+        public void ReplyWithoutDecision_FailsOpenAsUnevaluated(string reply)
         {
-            var result = StimulusAgent.Parse("I am not sure what you want.");
+            var result = StimulusAgent.Parse(reply);
             Assert.True(result.Confirmed);
             Assert.False(result.Evaluated);
         }
@@ -177,6 +189,66 @@ namespace Omnipotent.Tests.AuditFixes.P032_Demiurge
 
             Assert.Single(prompts);
             Assert.Single(delivered);
+        }
+    }
+
+    [Collection("DemiurgeSerial")]
+    public class StimulusQueueReplayTests
+    {
+        [Fact]
+        public async Task ReplaySurvivesAnUnreadableAndAVanishedJournal()
+        {
+            string dir = OmniPaths.GetPath(OmniPaths.GlobalPaths.DemiurgeStimulusDirectory);
+            Directory.CreateDirectory(dir);
+            // Replay goes through the journals in name order: locked, then vanished, then healthy.
+            string run = "test_" + Guid.NewGuid().ToString("N");
+            string Journal(string part) => Path.Combine(dir, $"{run}_{part}__hook.queue.jsonl");
+            string Record(string part) => Newtonsoft.Json.JsonConvert.SerializeObject(new
+            {
+                Envelope = new StimulusEnvelope { StewardID = $"{run}_{part}", HookID = "hook", SourceKind = "webhook", Payload = part },
+                DestinationAgentID = "commander",
+                Delivered = false,
+            });
+            foreach (string part in new[] { "a", "b", "c" })
+                File.WriteAllText(Journal(part), Record(part) + Environment.NewLine);
+
+            var logs = new List<string>();
+            var q = new StimulusQueue(message =>
+            {
+                lock (logs) logs.Add(message);
+                // Stands in for a wake that ends, and deletes its journal, after the listing was taken.
+                if (message.Contains($"{run}_a__hook")) File.Delete(Journal("b"));
+            });
+            var delivered = new List<string>();
+            var healthy = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            q.OnClaim = env =>
+            {
+                // Replay covers the whole folder; leave journals of tests running alongside alone.
+                if (!env.StewardID.StartsWith(run)) return Task.FromResult<string?>(null);
+                lock (delivered) delivered.Add(env.Payload);
+                if (env.StewardID == $"{run}_c") healthy.TrySetResult();
+                return Task.FromResult<string?>(StimulusQueue.DiscardReceipt);
+            };
+
+            try
+            {
+                using (new FileStream(Journal("a"), FileMode.Open, FileAccess.Read, FileShare.None))
+                {
+                    q.ReplayUndelivered();
+                    await healthy.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                }
+                lock (delivered) Assert.Equal(new[] { "c" }, delivered);
+                lock (logs)
+                {
+                    Assert.Contains(logs, l => l.Contains($"{run}_a__hook"));
+                    Assert.DoesNotContain(logs, l => l.Contains($"{run}_b__hook"));
+                }
+                Assert.True(File.Exists(Journal("a"))); // kept for the next replay
+            }
+            finally
+            {
+                foreach (string part in new[] { "a", "b", "c" }) File.Delete(Journal(part));
+            }
         }
     }
 

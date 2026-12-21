@@ -1,3 +1,5 @@
+using System.Text.RegularExpressions;
+
 namespace Omnipotent.Services.Demiurge.Stimulus
 {
     /// <summary>
@@ -126,9 +128,10 @@ CONFIRM: supplier replied with a price quote.";
         }
 
         /// <summary>
-        /// Finds the CONFIRM/REJECT line. Models often bold it ("**CONFIRM**: ...") or put a short
-        /// preamble first; reading only a bare first line turned those confirmations into silent
-        /// rejections. A reply with no decision at all fails open, like a failed call.
+        /// Finds the CONFIRM/REJECT line. Models often bold it ("**CONFIRM**: ..."), label it
+        /// ("Verdict: REJECT: ...") or put a short preamble first; reading only a bare first line
+        /// turned those confirmations into silent rejections. A reply with no decision at all fails
+        /// open, like a failed call.
         /// </summary>
         internal static TriageResult Parse(string response)
         {
@@ -138,17 +141,27 @@ CONFIRM: supplier replied with a price quote.";
                 .Take(6);
             foreach (string line in lines)
             {
-                // The whole leading word, so a preamble such as "Rejecting spam is the goal..." is not a decision.
-                string word = new string(line.TakeWhile(char.IsLetter).ToArray()).ToUpperInvariant();
-                bool confirm = word is "CONFIRM" or "CONFIRMED";
-                if (!confirm && word is not ("REJECT" or "REJECTED")) continue;
-                int colon = line.IndexOf(':');
-                string verdict = colon >= 0 ? StripDecoration(line[(colon + 1)..]) : "";
-                return new TriageResult(confirm, CleanVerdict(verdict.Length > 0 ? verdict : line));
+                var match = DecisionLine.Match(line);
+                if (!match.Success) continue;
+                string decision = match.Groups["decision"].Value;
+                string verdict = StripDecoration(line[(match.Index + match.Length)..]);
+                return new TriageResult(decision.StartsWith("CONFIRM", StringComparison.OrdinalIgnoreCase),
+                    CleanVerdict(verdict.Length > 0 ? verdict : decision));
             }
             return new TriageResult(true, "Triage reply had no CONFIRM/REJECT decision; delivered without evaluation.",
                 Evaluated: false);
         }
+
+        /// <summary>
+        /// A decision at the start of a line, optionally after a list number and a short label, with
+        /// markdown anywhere between them, plus the separator before the reason. The decision is a
+        /// whole word, so a preamble such as "Rejecting spam is the goal..." is not one.
+        /// </summary>
+        private static readonly Regex DecisionLine = new(
+            @"^[\W_]*(?:\d+[.)][\W_]*)?" +
+            @"(?:(?:(?:my|the|final)\s+)*(?:verdict|decision|answer|result|classification)[\s*_`""']*[:\-–—][\W_]*)?" +
+            @"(?<decision>CONFIRM(?:ED)?|REJECT(?:ED)?)(?![\p{L}\p{N}])[\s*_`""':\-–—.,\])]*",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
 
         private static string StripDecoration(string s) =>
             s.Trim().Trim('*', '_', '`', '#', '>', '"', '\'', '-', ' ', '\t').Trim();
