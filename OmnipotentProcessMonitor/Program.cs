@@ -12,6 +12,7 @@ namespace OmnipotentProcessMonitor
     static class Program
     {
         private const int MaxCapturedStderrChars = 1_000_000;
+        private const int StderrTrimChunkChars = 250_000;
         private static readonly TimeSpan StderrDrainAfterExit = TimeSpan.FromSeconds(5);
         private static readonly TimeSpan CheckInterval = TimeSpan.FromSeconds(5);
         private static readonly TimeSpan MaxFailureBackoff = TimeSpan.FromMinutes(5);
@@ -80,6 +81,7 @@ namespace OmnipotentProcessMonitor
                 processStartInfo.ArgumentList.Add("errorOccurred=" + crashLogToReport);
 
             var stderr = new StringBuilder();
+            bool stderrTruncated = false;
             var stderrClosed = new ManualResetEventSlim(false);
             using var process = new Process { StartInfo = processStartInfo };
             process.ErrorDataReceived += (_, e) =>
@@ -87,7 +89,14 @@ namespace OmnipotentProcessMonitor
                 if (e.Data == null) { stderrClosed.Set(); return; }
                 lock (stderr)
                 {
-                    if (stderr.Length < MaxCapturedStderrChars) stderr.AppendLine(e.Data);
+                    stderr.AppendLine(e.Data);
+                    // Keep the end: the crash trace is the last thing written. Trimmed in chunks, since
+                    // each removal from the front is a copy.
+                    if (stderr.Length > MaxCapturedStderrChars + StderrTrimChunkChars)
+                    {
+                        stderr.Remove(0, stderr.Length - MaxCapturedStderrChars);
+                        stderrTruncated = true;
+                    }
                 }
             };
 
@@ -102,7 +111,7 @@ namespace OmnipotentProcessMonitor
             stderrClosed.Wait(StderrDrainAfterExit);
 
             string errorOutput;
-            lock (stderr) errorOutput = stderr.ToString();
+            lock (stderr) errorOutput = (stderrTruncated ? "[earlier error output dropped]" + Environment.NewLine : "") + stderr;
             if (string.IsNullOrWhiteSpace(errorOutput))
             {
                 WriteMonitorLog($"Omnipotent exited with code {process.ExitCode} and no error output.");

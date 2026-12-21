@@ -51,25 +51,35 @@ namespace Omnipotent.Service_Manager
         {
             public ScheduledTask Task;
             public CancellationTokenSource Cts;
+            // A later run of the same name, armed once this one is due (see IsStartupRearm).
+            public ScheduledTask? Next;
         }
 
         private sealed class HeldTask
         {
             public ScheduledTask Task;
-            public DateTime? OwnerActiveSinceUtc;
+            public DateTime? UnclaimedSinceUtc;
         }
 
         private sealed class Subscription
         {
             public EventHandler<ScheduledTask> Handler;
             public string? Owner;
+            public DateTime SubscribedAt = DateTime.Now;
         }
 
         // Longest single Task.Delay; longer waits are re-measured against the clock each chunk.
         private static readonly TimeSpan MaxDelayChunk = TimeSpan.FromHours(6);
-        // A due task whose owner never subscribes through a recognisable handler is delivered to
-        // every handler once the owner has been active this long.
-        internal static TimeSpan HeldTaskGrace = TimeSpan.FromMinutes(10);
+        // Once the owner has been active this long without subscribing, a held task goes to every
+        // handler if one of them has an owner OwnerOf can't tell (it may be this task's).
+        internal static readonly TimeSpan HeldTaskGrace = TimeSpan.FromMinutes(10);
+        // A held task that nobody has claimed for this long is dropped.
+        internal static readonly TimeSpan HeldTaskMaxUnclaimed = TimeSpan.FromHours(24);
+        // Services subscribe part-way through their start and then look their tasks up with GetTask, so
+        // a held task (and its file) stays until the start has settled.
+        internal TimeSpan HeldDeliveryDelay = TimeSpan.FromMinutes(2);
+        // Tests stand in for the running services here.
+        internal Func<string, OmniService?>? FindService;
 
         private readonly object scheduleLock = new();
         // Scheduled tasks not yet due, keyed by name: replacing or prefiring one cancels its waiter.
@@ -86,24 +96,13 @@ namespace Omnipotent.Service_Manager
             {
                 if (value == null) return;
                 var subscription = new Subscription { Handler = value, Owner = OwnerOf(value) };
-                List<ScheduledTask> release = new();
+                List<HeldTask> claimed;
                 lock (scheduleLock)
                 {
                     subscriptions.Add(subscription);
-                    if (subscription.Owner != null)
-                    {
-                        foreach (var held in heldTasks.Where(h => IsOwner(subscription.Owner, h.Task)).ToList())
-                        {
-                            heldTasks.Remove(held);
-                            release.Add(held.Task);
-                        }
-                    }
+                    claimed = heldTasks.Where(h => IsOwner(subscription.Owner, h.Task)).ToList();
                 }
-                foreach (var task in release)
-                {
-                    _ = ServiceLog($"Delivering held task '{task.taskName}' now that {task.agentName} has subscribed.");
-                    _ = DeliverAsync(task);
-                }
+                foreach (var held in claimed) _ = DeliverHeldAfterDelayAsync(held);
             }
             remove
             {
@@ -148,21 +147,33 @@ namespace Omnipotent.Service_Manager
             task.dateTimeSet = DateTime.Now;
             task.timeID = RandomGeneration.GenerateRandomLengthOfNumbers(10);
             task.PassableData = passableData;
+            DateTime? ownerStartedAt = OwnerStartedAt(agentName);
             lock (scheduleLock)
             {
                 //If a scheduled task with identical taskName exists, replace it and stop its waiter.
                 //A task that is already due and held for its owner is left to be delivered.
-                if (waiters.TryGetValue(task.taskName, out var existing))
+                waiters.TryGetValue(task.taskName, out var existing);
+                if (existing?.Next != null)
                 {
-                    waiters.Remove(task.taskName);
-                    existing.Cts.Cancel();
-                    tasks.Remove(existing.Task);
+                    tasks.Remove(existing.Next);
+                    existing.Next = null;
                 }
-                //Add task to tasks and save.
                 tasks.Add(task);
-                ArmWaiter(task);
+                if (existing != null && IsStartupRearm(existing.Task, task, ownerStartedAt))
+                {
+                    existing.Next = task;
+                }
+                else
+                {
+                    if (existing != null)
+                    {
+                        existing.Cts.Cancel();
+                        tasks.Remove(existing.Task);
+                    }
+                    ArmWaiter(task);
+                }
             }
-            QueueSaveTaskToFile(task);
+            _ = SyncTaskFileAsync(task);
             //Log task creation
             _ = ServiceLog($"New task made: {task.taskName} - '{task.reason}'");
         }
@@ -174,27 +185,28 @@ namespace Omnipotent.Service_Manager
             return Path.Combine(directoryPath, fileName);
         }
 
-        private void QueueSaveTaskToFile(ScheduledTask task)
-        {
-            _ = SaveTaskToFileAsync(task);
-        }
-
-        private async Task SaveTaskToFileAsync(ScheduledTask task)
+        /// <summary>
+        /// Brings the file named after this task up to date: it holds the earliest run of that name not
+        /// yet delivered, so a restart can't lose it to a later one, and goes when there is none left.
+        /// </summary>
+        private async Task SyncTaskFileAsync(ScheduledTask task)
         {
             await fileGate.WaitAsync();
             try
             {
-                // Replaced, prefired or delivered before this save ran: writing it now would resurrect it.
-                if (!tasks.Contains(task)) return;
+                var pending = EarliestPending(task.taskName);
+                if (pending == null)
+                {
+                    await GetDataHandler().DeleteFile(FormFilePathWithTask(task));
+                    return;
+                }
                 string directoryPath = OmniPaths.GetPath(OmniPaths.GlobalPaths.TimeManagementTasksDirectory);
                 await GetDataHandler().CreateDirectory(directoryPath);
-
-                string path = FormFilePathWithTask(task);
-                await GetDataHandler().WriteToFile(path, JsonConvert.SerializeObject(task));
+                await GetDataHandler().WriteToFile(FormFilePathWithTask(pending), JsonConvert.SerializeObject(pending));
             }
             catch (Exception ex)
             {
-                _ = ServiceLogError(ex, $"Couldn't save task file for '{task.taskName}'.");
+                _ = ServiceLogError(ex, $"Couldn't update the task file for '{task.taskName}'.");
             }
             finally
             {
@@ -202,26 +214,9 @@ namespace Omnipotent.Service_Manager
             }
         }
 
-        private async Task DeleteTaskFileAsync(ScheduledTask task)
-        {
-            await fileGate.WaitAsync();
-            try
-            {
-                // The file is named after the task, so a same-named replacement (often the run this
-                // task's handler just re-armed) owns it now.
-                if (GetAllUpcomingTasks().Any(k => !ReferenceEquals(k, task) && string.Equals(k.taskName, task.taskName, StringComparison.OrdinalIgnoreCase)))
-                    return;
-                await GetDataHandler().DeleteFile(FormFilePathWithTask(task));
-            }
-            catch (Exception ex)
-            {
-                _ = ServiceLogError(ex, "Couldn't delete task file.");
-            }
-            finally
-            {
-                fileGate.Release();
-            }
-        }
+        internal ScheduledTask? EarliestPending(string taskName) => GetAllUpcomingTasks()
+            .Where(k => string.Equals(k.taskName, taskName, StringComparison.OrdinalIgnoreCase))
+            .MinBy(k => k.dateTimeDue);
 
         public async Task<List<ScheduledTask>> GetAllUpcomingTasksFromDisk()
         {
@@ -269,17 +264,28 @@ namespace Omnipotent.Service_Manager
         {
             if (task == null || string.IsNullOrEmpty(task.taskName)) return;
             bool due = false;
+            bool carried = false;
             lock (scheduleLock)
             {
                 // Already loaded (the service was restarted) or held.
-                if (tasks.ToArray().Any(k => k.randomidentifier == task.randomidentifier)) return;
-                if (waiters.ContainsKey(task.taskName))
+                if (GetAllUpcomingTasks().Any(k => k.randomidentifier == task.randomidentifier)) return;
+                if (waiters.TryGetValue(task.taskName, out var rearmed))
                 {
-                    // A service already replaced it before the disk load finished. Only a run that was
-                    // missed while the server was down still needs delivering.
-                    if (!task.HasTaskTimePassed()) return;
-                    tasks.Add(task);
-                    due = true;
+                    // A service already re-armed it before the disk load finished. Only a run that was
+                    // missed while the server was down, or that comes before the new one, is still needed.
+                    if (task.HasTaskTimePassed())
+                    {
+                        tasks.Add(task);
+                        due = true;
+                    }
+                    else
+                    {
+                        if (!IsOwner(task.agentName, rearmed.Task) || task.dateTimeDue >= rearmed.Task.dateTimeDue) return;
+                        tasks.Add(task);
+                        rearmed.Cts.Cancel();
+                        ArmWaiter(task).Next = rearmed.Task;
+                        carried = true;
+                    }
                 }
                 else
                 {
@@ -288,14 +294,52 @@ namespace Omnipotent.Service_Manager
                 }
             }
             if (due) TaskBecameDue(task);
+            // The re-arm may have overwritten this run's file.
+            if (due || carried) _ = SyncTaskFileAsync(task);
         }
 
         // Call under scheduleLock.
-        private void ArmWaiter(ScheduledTask task)
+        private Waiter ArmWaiter(ScheduledTask task)
         {
             var waiter = new Waiter { Task = task, Cts = new CancellationTokenSource() };
             waiters[task.taskName] = waiter;
             _ = WaitThenFireAsync(waiter);
+            return waiter;
+        }
+
+        // Call under scheduleLock, when a waiter's task is due or prefired.
+        private void RetireWaiter(Waiter waiter)
+        {
+            waiters.Remove(waiter.Task.taskName);
+            if (waiter.Next != null) ArmWaiter(waiter.Next);
+        }
+
+        /// <summary>
+        /// True when a service that is still starting re-arms a task it set before that start, for a later
+        /// time. Schedulers do this on every start without looking at what is waiting (at 01:00 they arm
+        /// tomorrow's 03:30), so it must not cancel the run still to come tonight. Once the service has
+        /// subscribed, scheduling a name again replaces it. Call under scheduleLock.
+        /// </summary>
+        private bool IsStartupRearm(ScheduledTask waiting, ScheduledTask replacement, DateTime? ownerStartedAt)
+        {
+            if (!IsOwner(waiting.agentName, replacement) || waiting.dateTimeDue >= replacement.dateTimeDue) return false;
+            if (ownerStartedAt != null && waiting.dateTimeSet >= ownerStartedAt) return false;
+            return !subscriptions.Any(k => IsOwner(k.Owner, waiting) && (ownerStartedAt == null || k.SubscribedAt >= ownerStartedAt));
+        }
+
+        private OmniService? FindOwner(string agentName)
+        {
+            try { return FindService != null ? FindService(agentName) : GetServiceByName(agentName); }
+            catch { return null; }
+        }
+
+        /// <summary>When the service last started, or null when it isn't registered or running yet.</summary>
+        private DateTime? OwnerStartedAt(string agentName)
+        {
+            var owner = FindOwner(agentName);
+            if (owner == null || !owner.IsServiceActive()) return null;
+            try { return DateTime.Now - owner.GetServiceUptime(); }
+            catch { return null; }
         }
 
         private async Task WaitThenFireAsync(Waiter waiter)
@@ -320,7 +364,7 @@ namespace Omnipotent.Service_Manager
                 // Replaced or prefired while waiting.
                 if (waiter.Cts.IsCancellationRequested) return;
                 if (!waiters.TryGetValue(task.taskName, out var current) || !ReferenceEquals(current, waiter)) return;
-                waiters.Remove(task.taskName);
+                RetireWaiter(waiter);
             }
             TaskBecameDue(task);
         }
@@ -343,6 +387,19 @@ namespace Omnipotent.Service_Manager
             }
         }
 
+        private async Task DeliverHeldAfterDelayAsync(HeldTask held)
+        {
+            await Task.Delay(HeldDeliveryDelay);
+            lock (scheduleLock)
+            {
+                // The owner stopped listening again meanwhile: keep holding for its next subscription.
+                if (!subscriptions.Any(k => IsOwner(k.Owner, held.Task))) return;
+                if (!heldTasks.Remove(held)) return;
+            }
+            _ = ServiceLog($"Delivering held task '{held.Task.taskName}' now that {held.Task.agentName} has subscribed.");
+            await DeliverAsync(held.Task);
+        }
+
         /// <summary>Invokes every TaskDue handler with the task, then retires it and its file.</summary>
         private async Task DeliverAsync(ScheduledTask task)
         {
@@ -357,7 +414,7 @@ namespace Omnipotent.Service_Manager
                 });
             }
             tasks.Remove(task);
-            await DeleteTaskFileAsync(task);
+            await SyncTaskFileAsync(task);
         }
 
         private static bool IsOwner(string? owner, ScheduledTask task) =>
@@ -382,37 +439,11 @@ namespace Omnipotent.Service_Manager
 
         public async void WaitLoop()
         {
-            // Releases held tasks whose owner is running but never subscribed in a way OwnerOf recognises.
             while (true)
             {
                 try
                 {
-                    HeldTask[] snapshot;
-                    lock (scheduleLock) snapshot = heldTasks.ToArray();
-                    var release = new List<ScheduledTask>();
-                    foreach (var held in snapshot)
-                    {
-                        OmniService? owner = null;
-                        try { owner = GetServiceByName(held.Task.agentName); } catch { }
-                        lock (scheduleLock)
-                        {
-                            if (!heldTasks.Contains(held)) continue;
-                            if (owner == null || !owner.IsServiceActive())
-                            {
-                                held.OwnerActiveSinceUtc = null;
-                                continue;
-                            }
-                            held.OwnerActiveSinceUtc ??= DateTime.UtcNow;
-                            if (DateTime.UtcNow - held.OwnerActiveSinceUtc.Value < HeldTaskGrace) continue;
-                            heldTasks.Remove(held);
-                            release.Add(held.Task);
-                        }
-                    }
-                    foreach (var task in release)
-                    {
-                        _ = ServiceLog($"Delivering held task '{task.taskName}' to every handler: {task.agentName} has been running {HeldTaskGrace.TotalMinutes:0} minutes without a recognisable subscription.");
-                        _ = DeliverAsync(task);
-                    }
+                    CheckHeldTasks(DateTime.UtcNow);
                 }
                 catch (Exception ex)
                 {
@@ -423,6 +454,48 @@ namespace Omnipotent.Service_Manager
                 // process, every in-flight API request included (API telemetry: ~26 gen2 GCs/min and
                 // 75-80 ms of GC pause per second even when the server was otherwise idle).
                 await Task.Delay(5000);
+            }
+        }
+
+        /// <summary>
+        /// Settles held tasks whose owner is running but has not subscribed in a way OwnerOf recognises.
+        /// Start-up can outlast the grace by far, so without an unrecognised handler they stay held.
+        /// </summary>
+        internal void CheckHeldTasks(DateTime nowUtc)
+        {
+            HeldTask[] snapshot;
+            lock (scheduleLock) snapshot = heldTasks.ToArray();
+            foreach (var held in snapshot)
+            {
+                var owner = FindOwner(held.Task.agentName);
+                bool deliver;
+                lock (scheduleLock)
+                {
+                    // A subscribed owner gets it from DeliverHeldAfterDelayAsync.
+                    if (!heldTasks.Contains(held) || subscriptions.Any(k => IsOwner(k.Owner, held.Task))) continue;
+                    if (owner != null && !owner.IsServiceActive())
+                    {
+                        held.UnclaimedSinceUtc = null;
+                        continue;
+                    }
+                    held.UnclaimedSinceUtc ??= nowUtc;
+                    TimeSpan unclaimed = nowUtc - held.UnclaimedSinceUtc.Value;
+                    deliver = owner != null && unclaimed >= HeldTaskGrace && subscriptions.Any(k => k.Owner == null);
+                    if (!deliver && unclaimed < HeldTaskMaxUnclaimed) continue;
+                    heldTasks.Remove(held);
+                }
+                var task = held.Task;
+                if (deliver)
+                {
+                    _ = ServiceLog($"Delivering held task '{task.taskName}' to every handler: {task.agentName} has been running {HeldTaskGrace.TotalMinutes:0} minutes without a recognisable subscription.");
+                    _ = DeliverAsync(task);
+                }
+                else
+                {
+                    _ = ServiceLogError($"Dropped task '{task.taskName}', due {task.dateTimeDue:yyyy-MM-dd HH:mm}: {task.agentName} did not claim it within {HeldTaskMaxUnclaimed.TotalHours:0} hours.");
+                    tasks.Remove(task);
+                    _ = SyncTaskFileAsync(task);
+                }
             }
         }
 
@@ -442,34 +515,36 @@ namespace Omnipotent.Service_Manager
         }
 
         /// <summary>
-        /// Fires a scheduled (or held) task now instead of at its due time. Returns false when no
-        /// task of that name is waiting.
+        /// Fires a scheduled (or held) task now instead of at its due time, or as soon as its owner
+        /// subscribes if it hasn't yet. Returns false when no task of that name is waiting.
         /// </summary>
         public async Task<bool> PrefireTask(string taskname)
         {
             if (string.IsNullOrWhiteSpace(taskname)) return false;
-            ScheduledTask? task = null;
+            ScheduledTask task;
+            bool deliver;
             lock (scheduleLock)
             {
-                if (waiters.TryGetValue(taskname, out var waiter))
+                var held = heldTasks.FirstOrDefault(k => string.Equals(k.Task.taskName, taskname, StringComparison.OrdinalIgnoreCase));
+                // A run that is already due and held is the one to start; a later run keeps its time.
+                if (held == null && waiters.TryGetValue(taskname, out var waiter))
                 {
-                    waiters.Remove(taskname);
                     waiter.Cts.Cancel();
-                    task = waiter.Task;
+                    RetireWaiter(waiter);
+                    held = new HeldTask { Task = waiter.Task };
+                    heldTasks.Add(held);
                 }
-                else
-                {
-                    var held = heldTasks.FirstOrDefault(k => string.Equals(k.Task.taskName, taskname, StringComparison.OrdinalIgnoreCase));
-                    if (held != null)
-                    {
-                        heldTasks.Remove(held);
-                        task = held.Task;
-                    }
-                }
+                if (held == null) return false;
+                task = held.Task;
+                task.prefired = true;
+                // With nobody listening it would fire into nothing and be deleted, so it stays held.
+                deliver = subscriptions.Any(k => k.Owner == null || IsOwner(k.Owner, task));
+                if (deliver) heldTasks.Remove(held);
             }
-            if (task == null) return false;
-            task.prefired = true;
-            await DeliverAsync(task);
+            if (deliver)
+                await DeliverAsync(task);
+            else
+                _ = ServiceLog($"Task '{task.taskName}' was prefired but {task.agentName} has not subscribed to due tasks yet; it runs once it does.");
             return true;
         }
 
