@@ -111,6 +111,7 @@ namespace Omnipotent.Services.OmniscienceV3.Kernel.Tactics
             Module = module;
             CanonicalPerson = canonicalPerson;
             Cancellation = cancellation;
+            MayReadPermission = module.ActorPermissions?.Invoke(actor);
             this.loadStage = loadStage;
             this.saveStage = saveStage;
             this.report = report;
@@ -127,6 +128,9 @@ namespace Omnipotent.Services.OmniscienceV3.Kernel.Tactics
         public Func<string, string> CanonicalPerson { get; }
         /// <summary>Signalled on cancel, pause, lease loss and shutdown.</summary>
         public CancellationToken Cancellation { get; }
+        /// <summary>Whether the person who started the run holds a permission, for reads a tactic does on their behalf (Explore
+        /// records). Null when the starter is no signed-in person (a playbook): a tactic then assumes only what starting it needs.</summary>
+        public Func<string, bool>? MayReadPermission { get; }
 
         /// <summary>
         /// Runs a named stage once: the result is stored with the run, and a resumed run returns it instead of redoing

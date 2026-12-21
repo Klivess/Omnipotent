@@ -26,6 +26,8 @@ namespace Omnipotent.Services.OmniscienceV3
         /// <summary>Builds the shared encoder once the model store and settings exist (the service passes
         /// <see cref="Ml.Encoders.SharedEncoder.Production"/>). With neither set, modules see no encoder and say so.</summary>
         public Func<ModelHub, KernelSettings, IEmbeddingEncoder>? EncoderFactory { get; init; }
+        /// <summary>What an actor recorded on a run may read (<see cref="ModuleContext.ActorPermissions"/>).</summary>
+        public Func<string, Func<string, bool>?>? ActorPermissions { get; init; }
     }
 
     /// <summary>
@@ -99,7 +101,7 @@ namespace Omnipotent.Services.OmniscienceV3
                 host = new ModuleHost(stores, options.Clock, options.Kernel, options.Log, options.LogError, gate,
                     new KernelServices
                     {
-                        Llm = llm, Models = models, Encoder = encoder, Vectors = vectors,
+                        Llm = llm, Models = models, Encoder = encoder, Vectors = vectors, ActorPermissions = options.ActorPermissions,
                         // MinorGuard reads age evidence as well as Klives's own marks (WS-B).
                         Policy = new Knowledge.Policy.EvidencePolicyOracle(new Knowledge.Policy.OperatorPolicyOracle(stores), stores, options.Clock),
                     });

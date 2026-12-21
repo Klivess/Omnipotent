@@ -145,6 +145,16 @@ namespace Omnipotent.Services.OmniscienceV3.Ml
             using var req = new HttpRequestMessage(HttpMethod.Get, source);
             if (existing > 0) req.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(existing, null);
             using var resp = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+            if (existing > 0 && resp.StatusCode == System.Net.HttpStatusCode.RequestedRangeNotSatisfiable)
+            {
+                // Nothing left past the .part's end: a stop between the download's end and the move left it whole, and the
+                // caller's hash check decides. Any other length is not this file, so it is fetched again from the start.
+                if (resp.Content.Headers.ContentRange?.Length == existing) return;
+                resp.Dispose();
+                File.Delete(partPath);
+                await DownloadResumableAsync(source, partPath, ct).ConfigureAwait(false);
+                return;
+            }
             bool resumed = existing > 0 && resp.StatusCode == System.Net.HttpStatusCode.PartialContent;
             if (!resumed && !resp.IsSuccessStatusCode)
                 throw new HttpRequestException($"Model download from {source} failed: {(int)resp.StatusCode} {resp.ReasonPhrase}.");

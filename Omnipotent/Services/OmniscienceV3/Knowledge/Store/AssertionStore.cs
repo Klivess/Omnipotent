@@ -81,6 +81,7 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Store
             return stores.Intel.WriteAsync((c, tx) =>
             {
                 var current = LoadLive(c, tx, subjectIds, producer);
+                var liveByKey = current.ToLookup(r => r.NaturalKey, StringComparer.Ordinal);
                 int inserted = 0, superseded = 0, retracted = 0, unchanged = 0;
                 var changed = new List<string>();
                 var insertedIds = new List<string>();
@@ -88,14 +89,16 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Store
                 foreach (var (key, draft) in byKey)
                 {
                     string hash = ContentHash(draft);
-                    var live = current.Where(r => r.NaturalKey == key).ToList();
+                    var live = liveByKey[key].ToList();
                     seen.Add(key);
                     if (live.Count == 1 && live[0].ContentHash == hash)
                     {
                         unchanged++;
                         continue;
                     }
-                    string? previous = live.OrderByDescending(r => r.RecordedAtMs).Select(r => r.AssertionId).FirstOrDefault();
+                    // A retracted key has no live row; chaining from its last dead version keeps a redraft identical to the
+                    // key's first version from hashing to that version's id, which INSERT OR IGNORE would silently drop.
+                    string? previous = live.OrderByDescending(r => r.RecordedAtMs).Select(r => r.AssertionId).FirstOrDefault() ?? LatestVersion(c, tx, key);
                     foreach (var old in live)
                     {
                         MarkDead(c, tx, old.AssertionId, now, retract: false);
@@ -157,6 +160,10 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Store
                     r => new LiveRow(r.GetString(0), r.GetString(1), r.GetString(2), r.GetInt64(3)), ("$s", subject), ("$p", producer)));
             return rows;
         }
+
+        private static string? LatestVersion(SqliteConnection c, SqliteTransaction tx, string naturalKey) =>
+            c.Query(tx, "SELECT assertion_id FROM kn_assertion_dims WHERE natural_key=$k ORDER BY recorded_at_ms DESC, rowid DESC LIMIT 1",
+                r => r.GetString(0), ("$k", naturalKey)).FirstOrDefault();
 
         private static void MarkDead(SqliteConnection c, SqliteTransaction tx, string assertionId, long now, bool retract)
         {
@@ -249,9 +256,22 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Store
             r.GetDoubleOrNull(21), r.GetInt32(22) == 1, r.GetString(23), r.GetString(24), r.GetInt32(25), r.GetStringOrNull(26), r.GetStringOrNull(27),
             r.GetInt64OrNull(28), r.GetInt64(29), r.GetStringOrNull(30), r.GetStringOrNull(31), r.GetStringOrNull(32), r.GetInt64OrNull(33));
 
+        private const string KnownAtJoin =
+            " LEFT JOIN kn_assertion_dims d ON d.assertion_id=a.assertion_id WHERE a.subject_kind=$k AND a.subject_id=$s AND a.recorded_at_ms <= $t AND ";
+
+        /// <summary>The versions believed at $t (<see cref="AssertionRecord.BelievedAt"/>), one index range per way of being believed.
+        /// The indexes are named because the planner otherwise reads the live ones through the subject-and-time index, which holds
+        /// every version.</summary>
+        internal const string KnownAtSql =
+            "SELECT " + Columns + " FROM assertions a INDEXED BY ix_assertions_current" + KnownAtJoin + "a.superseded_at_ms IS NULL AND a.retracted_at_ms IS NULL UNION ALL " +
+            "SELECT " + Columns + " FROM assertions a INDEXED BY ix_kn_assertions_superseded" + KnownAtJoin + "a.superseded_at_ms > $t AND (a.retracted_at_ms IS NULL OR a.retracted_at_ms > $t) UNION ALL " +
+            "SELECT " + Columns + " FROM assertions a INDEXED BY ix_kn_assertions_retracted" + KnownAtJoin + "a.retracted_at_ms > $t AND a.superseded_at_ms IS NULL";
+
         /// <summary>
         /// The assertions about a subject under one of the three bitemporal modes. Current and as-of-world read the live
-        /// versions (current knowledge); as-known-at reads every version that was believed at the instant.
+        /// versions (current knowledge); as-known-at reads every version that was believed at the instant: those still live, and
+        /// those that died after it. Each half has its own index, so the versions already dead by then, which pile up with every
+        /// consolidation, are not read.
         /// </summary>
         public IReadOnlyList<AssertionView> Query(AssertionQuery q)
         {
@@ -262,7 +282,7 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Store
                 foreach (var subject in q.SubjectIds.Distinct(StringComparer.Ordinal))
                 {
                     string sql = q.Mode == KnowledgeMode.AsKnownAt
-                        ? $"SELECT {Columns} FROM assertions a LEFT JOIN kn_assertion_dims d ON d.assertion_id=a.assertion_id WHERE a.subject_kind=$k AND a.subject_id=$s AND a.recorded_at_ms <= $t"
+                        ? KnownAtSql
                         : $"SELECT {Columns} FROM kn_assertion_dims d JOIN assertions a ON a.assertion_id=d.assertion_id WHERE d.subject_id=$s AND d.live=1 AND a.subject_kind=$k";
                     rows.AddRange(c.Query(null, sql, Map, ("$k", q.SubjectKind), ("$s", subject), ("$t", q.AtMs)));
                 }
@@ -318,6 +338,18 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Store
         {
             using var c = stores.Intel.OpenRead();
             return EvidenceOf(c, assertionId);
+        }
+
+        /// <summary>The evidence of many versions on one connection (a projection over a person's facts), keyed by assertion id;
+        /// a version without evidence is absent.</summary>
+        public IReadOnlyDictionary<string, List<EvidenceRef>> Evidence(IReadOnlyCollection<string> assertionIds)
+        {
+            if (assertionIds.Count == 0) return new Dictionary<string, List<EvidenceRef>>(StringComparer.Ordinal);
+            using var c = stores.Intel.OpenRead();
+            return c.QueryIn(null, "SELECT assertion_id, message_id, message_version, role, quote, weight FROM assertion_evidence WHERE assertion_id IN ({keys}) ORDER BY assertion_id, message_id, message_version",
+                    assertionIds, r => (Id: r.GetString(0), Ref: new EvidenceRef(r.GetString(1), r.GetInt32(2), r.GetString(3), r.GetStringOrNull(4), r.GetDoubleOrNull(5) ?? 0)))
+                .GroupBy(x => x.Id, StringComparer.Ordinal)
+                .ToDictionary(g => g.Key, g => g.Select(x => x.Ref).ToList(), StringComparer.Ordinal);
         }
 
         private static List<EvidenceRef> EvidenceOf(SqliteConnection c, string assertionId) =>

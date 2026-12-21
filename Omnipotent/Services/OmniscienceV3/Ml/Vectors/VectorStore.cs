@@ -27,8 +27,9 @@ namespace Omnipotent.Services.OmniscienceV3.Ml.Vectors
     /// <summary>
     /// Restricts a search. <see cref="Candidates"/>: score exactly these ids (a person's messages, a conversation);
     /// <see cref="Partitions"/>: scan these partition keys; neither: the whole space (through the IVF index when it has
-    /// one). <see cref="Accept"/> drops hits after scoring (MinorGuard, time windows); the scan keeps going until it has
-    /// <c>k</c> accepted hits or runs out of probes.
+    /// one). <see cref="Accept"/> drops hits after scoring (MinorGuard, time windows); an index search that has fewer than
+    /// <c>k</c> accepted hits after its <see cref="Probes"/> lists goes on to the next-nearest lists, up to eight times as
+    /// many, until it has <c>k</c>.
     /// </summary>
     public sealed record VectorFilter(IReadOnlyCollection<string>? Candidates = null, IReadOnlyCollection<string>? Partitions = null, int Probes = 16,
         Func<string, bool>? Accept = null);
@@ -218,8 +219,16 @@ CREATE TABLE vector_ivf(
             else if (Index(space, model) is { } index)
             {
                 int probes = Math.Clamp(filter?.Probes ?? 16, 1, MaxLists);
-                partitions = index.Versions.SelectMany(v => v.NearestLists(q, probes).Select(l => (string?)PartitionKey(v.Version, l)))
-                    .Append(null); // rows written before any index existed, or by a caller that chose no partition
+                int reach = Math.Min(MaxLists, probes * 8);
+                var lists = index.Versions.Select(v => (v.Version, Order: v.NearestLists(q, reach).ToList())).ToList();
+                // Rows no index version has filed yet: written before there was one, with no partition or with the caller's own.
+                foreach (var unfiled in new[] { "IS NULL", "< 'ivf'", ">= 'ivg'" })
+                    Run("SELECT item_id, scale, vec FROM vectors WHERE space=$s AND model=$m AND partition_key " + unfiled, ("$s", space), ("$m", model));
+                for (int i = 0; i < reach && (i < probes || top.Count < k); i++)
+                    foreach (var (version, order) in lists)
+                        if (i < order.Count)
+                            Run("SELECT item_id, scale, vec FROM vectors WHERE space=$s AND model=$m AND partition_key=$p", ("$s", space), ("$m", model), ("$p", PartitionKey(version, order[i])));
+                return top.Result();
             }
             else
             {
@@ -344,6 +353,33 @@ CREATE TABLE vector_ivf(
             return version;
         }
 
+        /// <summary>Whether a space's index should be built or rebuilt: it has none and at least <paramref name="threshold"/> vectors,
+        /// it has grown four-fold since it was trained, a rebuild is still moving rows, or more than 5% of rows are unfiled.
+        /// Without an index every unscoped search reads and scores the whole space.</summary>
+        public bool IndexDue(string space, string model, long threshold)
+        {
+            long count = Count(space, model);
+            var status = Status(space, model);
+            return (status == null && count >= threshold)
+                   || (status != null && (count >= status.TrainedOn * 4 || status.PendingVersion != null || status.UnassignedOrStale > count / 20));
+        }
+
+        /// <summary>Trains a version when the space has none or has outgrown it, then files every row under the newest version
+        /// (the body of a module's background "ivf" job). Returns the rows moved.</summary>
+        public async Task<int> BuildIndexAsync(string space, string model, Func<int, Task>? progress = null, CancellationToken ct = default)
+        {
+            var status = Status(space, model);
+            if (status == null || (Count(space, model) >= status.TrainedOn * 4 && status.PendingVersion == null))
+                await TrainAsync(space, model, ct: ct).ConfigureAwait(false);
+            int moved = 0, step;
+            while ((step = await ReassignStepAsync(space, model, 5_000, ct).ConfigureAwait(false)) > 0)
+            {
+                moved += step;
+                if (progress != null) await progress(moved).ConfigureAwait(false);
+            }
+            return moved;
+        }
+
         /// <summary>
         /// Files up to <paramref name="batch"/> rows that are not yet under the newest version. When none are left, a pending
         /// version is promoted to active and the old one is dropped. Returns the rows moved (0 = done).
@@ -456,6 +492,8 @@ CREATE TABLE vector_ivf(
                     return c != 0 ? c : string.CompareOrdinal(b.Id, a.Id);
                 }));
             }
+
+            public int Count => heap.Count;
 
             public bool WouldAccept(float score) => heap.Count < k || (heap.TryPeek(out _, out var worst) && score > worst.Score);
 

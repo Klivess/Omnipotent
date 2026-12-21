@@ -344,8 +344,11 @@ namespace Omnipotent.Tests.OmniscienceV3.Knowledge
             var fine = new[] { new QualityMetric("category:location", "precision", 0.93, 0.88, 0.97, 100) };
             Assert.Equal("block", PromptGate.Decide("s", "v2", "v1", worse, baseline, 0).Decision);
             Assert.Equal("pass", PromptGate.Decide("s", "v2", "v1", fine, baseline, 0).Decision);
-            var leak = fine.Append(new QualityMetric("planted", "restricted_for_minors", 1, null, null, 1)).ToList();
+            var leak = fine.Append(new QualityMetric("planted", "hallucinated_refs", 1, null, null, 1)).ToList();
             Assert.Equal("block", PromptGate.Decide("s", "v2", "v1", leak, baseline, 0).Decision);
+            // The minor and sensitive-trait gates were removed on 2026-11-21: their counts are recorded, not blocking.
+            var observed = fine.Append(new QualityMetric("planted", "restricted_for_minors", 1, null, null, 1)).Append(new QualityMetric("planted", "sensitive_inferences", 1, null, null, 1)).ToList();
+            Assert.Equal("pass", PromptGate.Decide("s", "v2", "v1", observed, baseline, 0).Decision);
         }
 
         // ── matching, keys, names, URLs, dates ────────────────────────────────────

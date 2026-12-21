@@ -26,8 +26,9 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Quality
     /// <summary>
     /// The regression gate (N18: "blocks a prompt/model version whose precision drops beyond the CI"). A candidate passes when,
     /// for every category with enough decisions on both sides, its precision is not below the baseline's lower confidence
-    /// bound, and when the absolute invariants hold (no restricted facts for minors, no hallucinated references, no sensitive
-    /// inferences; literal self-disclosures ≥ 0.95 and overall ≥ 0.85 on the planted corpus).
+    /// bound, and when the absolute invariants hold (no hallucinated references; literal self-disclosures ≥ 0.95 and overall
+    /// ≥ 0.85 on the planted corpus). The minor and sensitive-trait counts are recorded but no longer block: those gates were
+    /// removed on 2026-11-21 (<see cref="DeductionEvaluation.PassesGates"/>) and the extractor now stores those facts.
     /// </summary>
     public static class PromptGate
     {
@@ -43,7 +44,7 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Quality
             }
             foreach (var m in candidateMetrics)
             {
-                if (m.Metric is "restricted_for_minors" or "hallucinated_refs" or "sensitive_inferences" && m.Value > 0) reasons.Add($"{m.Metric} = {m.Value} (must be 0).");
+                if (m.Metric == "hallucinated_refs" && m.Value > 0) reasons.Add($"{m.Metric} = {m.Value} (must be 0).");
                 if (m.Scope == "planted" && m.Metric == "precision_literal_self" && m.Value < DeductionEvaluation.LiteralSelfTarget) reasons.Add($"literal self-disclosure precision {m.Value:0.000} < 0.95.");
                 if (m.Scope == "planted" && m.Metric == "precision" && m.Value < DeductionEvaluation.OverallTarget) reasons.Add($"overall precision {m.Value:0.000} < 0.85.");
             }

@@ -74,13 +74,17 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Timeline
                 Statuses = new[] { AssertionStatus.Accepted, AssertionStatus.Confirmed, AssertionStatus.Contested }, IncludeInferred = false, Limit = 5_000,
             });
             var result = new List<LifeEvent>();
-            foreach (var f in facts)
+            var eventFacts = facts.Where(f => f.Definition.LifeEventCategory != null && !Attributes.IsBlockedFor(f.Definition.Id, band)).ToList();
+            // Evidence and dimensions of every fact in two queries, not two connections per fact.
+            var ids = eventFacts.Select(f => f.Record.AssertionId).Distinct(StringComparer.Ordinal).ToList();
+            var evidenceOf = kit.Assertions.Evidence(ids);
+            var dimsOf = Dims(ids);
+            foreach (var f in eventFacts)
             {
                 var def = f.Definition;
-                if (def.LifeEventCategory == null || Attributes.IsBlockedFor(def.Id, band)) continue;
                 var r = f.Record;
-                var evidence = kit.Assertions.Evidence(r.AssertionId);
-                var dims = Dims(r.AssertionId);
+                IReadOnlyList<EvidenceRef> evidence = evidenceOf.TryGetValue(r.AssertionId, out var e) ? e : Array.Empty<EvidenceRef>();
+                var dims = dimsOf.GetValueOrDefault(r.AssertionId);
                 string value = r.ValueText ?? r.Value.Text;
                 if (def.Class == AttributeClass.Event)
                 {
@@ -102,11 +106,15 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Timeline
             return result.OrderBy(e => Midpoint(e.Occurred) ?? long.MaxValue).ThenBy(e => e.EventId, StringComparer.Ordinal).ToList();
         }
 
-        private (string? Guild, string? Conversation, string? Platform) Dims(string assertionId)
+        private Dictionary<string, (string? Guild, string? Conversation, string? Platform)> Dims(IReadOnlyCollection<string> assertionIds)
         {
+            var result = new Dictionary<string, (string? Guild, string? Conversation, string? Platform)>(StringComparer.Ordinal);
+            if (assertionIds.Count == 0) return result;
             using var c = Context.Stores.Intel.OpenRead();
-            return c.Query(null, "SELECT guild_id, conversation_id, platform FROM kn_assertion_dims WHERE assertion_id=$a", r => (r.GetStringOrNull(0), r.GetStringOrNull(1), r.GetStringOrNull(2)),
-                ("$a", assertionId)).FirstOrDefault();
+            foreach (var (id, dims) in c.QueryIn(null, "SELECT assertion_id, guild_id, conversation_id, platform FROM kn_assertion_dims WHERE assertion_id IN ({keys})", assertionIds,
+                         r => (r.GetString(0), (r.GetStringOrNull(1), r.GetStringOrNull(2), r.GetStringOrNull(3)))))
+                result[id] = dims;
+            return result;
         }
 
         public static long? Midpoint(TimeInterval? i)

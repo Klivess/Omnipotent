@@ -392,7 +392,7 @@ namespace Omnipotent.Tests.OmniscienceV3.Knowledge
             var steps = new List<string>();
             h.Llm.On("inquiry.research", c =>
             {
-                if (c.Question.StartsWith("For each citation", StringComparison.Ordinal))
+                if (c.Question.Contains("For each citation", StringComparison.Ordinal))
                     return JsonSerializer.Serialize(new { checks = Regex.Matches(c.Question, @"^(E\d+) — (.+)$", RegexOptions.Multiline).Select(m => new { id = m.Groups[1].Value, supports = true }) });
                 lock (steps) steps.Add(c.Question);
                 if (steps.Count == 1) return JsonSerializer.Serialize(new { action = "search", query = "nurse hospital" });
