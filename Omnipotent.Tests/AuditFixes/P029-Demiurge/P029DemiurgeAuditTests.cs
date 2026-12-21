@@ -60,6 +60,52 @@ namespace Omnipotent.Tests.AuditFixes.P029Demiurge
                 "{\"action\":\"evaluate\",\"expression\":\"1+1\"}", out _));
         }
 
+        [Theory]
+        [InlineData("Page.navigate", "javascript:location.href='https://facebook.com/'")]
+        [InlineData("Target.createTarget", "javascript:location.href='https://facebook.com/'")]
+        [InlineData("Page.navigate", "  JavaScript:location.href='https://facebook.com/'")]
+        [InlineData("Page.navigate", "\t javascript:location.href='https://facebook.com/'")]
+        [InlineData("Page.navigate", "java\tscript:location.href='https://facebook.com/'")]
+        [InlineData("Page.navigate", "data:text/html,<script>location='https://facebook.com/'</script>")]
+        [InlineData("Target.createTarget", "DATA:text/html,<script>location='https://facebook.com/'</script>")]
+        [InlineData("Page.navigate", "https:///facebook.com/")]
+        [InlineData("Page.navigate", "https:/facebook.com/")]
+        [InlineData("Page.navigate", "https://face\nbook.com/")]
+        public void BlockedSites_RefuseCdpNavigation_ToUrlsThatRunScriptOrHideTheirHost(string method, string url)
+        {
+            var blocked = new StewardSettings { StewardID = "p" };
+            Assert.True(blocked.TrySet("blockedDomains", new JArray("facebook.com")));
+            var open = new StewardSettings { StewardID = "p" };
+            foreach (string args in CdpSend(method, url))
+            {
+                Assert.StartsWith("AUTONOMY_POLICY", StewardAutonomyPolicy.FindViolation("p", blocked, "computer_cdp", args, out _));
+                Assert.Null(StewardAutonomyPolicy.FindViolation("p", open, "computer_cdp", args, out _));
+            }
+        }
+
+        [Theory]
+        [InlineData("https://example.com/a?b=javascript:1")]
+        [InlineData("HTTP://localhost:3000/")]
+        [InlineData("about:blank")]
+        public void BlockedSites_StillAllowCdpNavigation_ToOrdinaryAddresses(string url)
+        {
+            var s = new StewardSettings { StewardID = "p" };
+            Assert.True(s.TrySet("blockedDomains", new JArray("facebook.com")));
+            foreach (string args in CdpSend("Page.navigate", url))
+                Assert.Null(StewardAutonomyPolicy.FindViolation("p", s, "computer_cdp", args, out _));
+        }
+
+        // params as an object and as a JSON string: the adapter accepts both.
+        private static string[] CdpSend(string method, string url)
+        {
+            var parameters = new JObject { ["url"] = url };
+            return
+            [
+                new JObject { ["action"] = "send", ["method"] = method, ["params"] = parameters }.ToString(),
+                new JObject { ["action"] = "send", ["method"] = method, ["params"] = parameters.ToString() }.ToString(),
+            ];
+        }
+
         // ── I0072: attempt key ──
 
         [Fact]
@@ -186,6 +232,63 @@ namespace Omnipotent.Tests.AuditFixes.P029Demiurge
             Assert.Equal(3, new StewardArtifactStore(_ => { }, root).List("p").Count);
         }
 
+        [Theory]
+        [InlineData(true, StewardArtifactStore.ArtifactLifecycleState.Validated)]
+        [InlineData(false, StewardArtifactStore.ArtifactLifecycleState.Rejected)]
+        public void Artifacts_ValidatingADegradedRecord_KeepsTheVerdict(bool valid, StewardArtifactStore.ArtifactLifecycleState expected)
+        {
+            File.WriteAllText(Path.Combine(root, "p.index.json"), JsonConvert.SerializeObject(new List<StewardArtifactStore.ArtifactRecord>
+            {
+                new() { ArtifactID = "gone", StewardID = "p", Description = "old one", Degraded = true,
+                    State = StewardArtifactStore.ArtifactLifecycleState.Degraded },
+            }));
+            var store = new StewardArtifactStore(_ => { }, root);
+
+            var result = store.Validate("p", "gone", valid, " checked ");
+            Assert.Equal(expected, result!.State);
+
+            foreach (var reader in new[] { store, new StewardArtifactStore(_ => { }, root) })
+            {
+                var record = reader.GetRecord("p", "gone")!;
+                Assert.Equal(expected, record.State);
+                Assert.True(record.Degraded);
+                Assert.NotNull(record.ValidatedAt);
+                Assert.Equal("checked", record.ValidationSummary);
+                Assert.Equal("old one", record.Description);
+                Assert.Single(reader.List("p"));
+            }
+            Assert.Null(store.Validate("p", "unknown", true, ""));
+
+            // A torn earlier append does not swallow the next record.
+            File.AppendAllText(Path.Combine(root, "p.degraded.jsonl"), "{\"ArtifactID\":\"to");
+            Assert.NotNull(store.Validate("p", "gone", valid, "again"));
+            Assert.Equal("again", store.GetRecord("p", "gone")!.ValidationSummary);
+        }
+
+        // ── I0066: a snapshot finished after the caller started is reused ──
+
+        [Fact]
+        public void Analytics_SnapshotBuiltAfterTheCallersStart_IsNotScannedAgain()
+        {
+            var stewards = new StewardStore(_ => { }, Path.Combine(root, "stewards.json"));
+            var steward = stewards.CreateSteward("Live", "Outcome", 20, 0, 0, 2);
+            var events = new StewardEventLogStore(_ => { });
+            var budgets = new StewardBudgetLedger(stewards, events,
+                new OpenRouterCostFetcher(() => Task.FromResult<string?>(null), _ => { }), _ => { });
+            var service = new StewardAnalyticsService(stewards, budgets, events,
+                new StewardSubAgentManager(stewards, events), new StewardCouncilStore(_ => { }));
+
+            // Two callers start; the slow one (waiting for a build slot) gets there after the first has finished,
+            // even in a later five-minute bucket than the one it started in.
+            DateTime slowCallerStart = DateTime.UtcNow.AddMinutes(-6);
+            var range = StewardAnalyticsCalculator.ResolveRange("30d", steward.CreatedAt, slowCallerStart);
+            var built = service.GetSteward(steward, range, DateTime.UtcNow);
+            Assert.True(built.GeneratedAt >= slowCallerStart);
+
+            Assert.Same(built, service.GetSteward(steward, range, slowCallerStart));
+            Assert.NotSame(built, service.GetSteward(steward, range, slowCallerStart, forceRefresh: true));
+        }
+
         // ── I0068: bounded analytics builds ──
 
         [Fact]
@@ -251,6 +354,40 @@ namespace Omnipotent.Tests.AuditFixes.P029Demiurge
             Assert.False(first.AllRoutesResolved);
             Assert.Equal(OpenRouterContextWindowResolver.FallbackContextWindowTokens, second.ContextWindowTokens);
             Assert.Equal(1, handler.Calls);
+        }
+
+        [Fact]
+        public async Task ContextCatalog_FailureWithNothingCached_RecoversSoon_ButAHeldCatalogBacksOffLonger()
+        {
+            bool up = false;
+            var handler = new ScriptedHandler((_, _) => Task.FromResult(up
+                ? new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("{\"data\":[{\"id\":\"some/model\",\"context_length\":200000," +
+                        "\"top_provider\":{\"context_length\":200000,\"max_completion_tokens\":32000}}]}"),
+                }
+                : new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)));
+            DateTime now = new(2026, 12, 21, 12, 0, 0, DateTimeKind.Utc);
+            var resolver = new OpenRouterContextWindowResolver(() => Task.FromResult<string?>(null), _ => { },
+                new HttpClient(handler), () => now);
+            async Task<int> Window() => (await resolver.ResolveAsync(new[] { "some/model" })).ContextWindowTokens;
+
+            Assert.Equal(OpenRouterContextWindowResolver.FallbackContextWindowTokens, await Window());
+            up = true;
+            now += TimeSpan.FromSeconds(5); // still inside the short backoff: nobody queues behind another request
+            Assert.Equal(OpenRouterContextWindowResolver.FallbackContextWindowTokens, await Window());
+            Assert.Equal(1, handler.Calls);
+            now += TimeSpan.FromSeconds(10);
+            Assert.Equal(200_000, await Window());
+            Assert.Equal(2, handler.Calls);
+
+            // Expired, and the refresh fails: the held catalog is served, with the longer backoff.
+            up = false;
+            now += TimeSpan.FromHours(7);
+            Assert.Equal(200_000, await Window());
+            now += TimeSpan.FromSeconds(60);
+            Assert.Equal(200_000, await Window());
+            Assert.Equal(3, handler.Calls);
         }
     }
 }

@@ -134,7 +134,7 @@ public sealed class StewardAnalyticsService
         }
     }
 
-    private StewardAnalyticsSnapshot GetSteward(
+    internal StewardAnalyticsSnapshot GetSteward(
         Steward steward,
         AnalyticsRange range,
         DateTime now,
@@ -144,18 +144,18 @@ public sealed class StewardAnalyticsService
         string stewardID = steward.StewardID;
         string cacheKey = SnapshotCacheKey(stewardID, range);
 
-        if (!forceRefresh && TryGetFresh(cacheKey, steward, now, out var cached))
+        // 'now' can be minutes old here (a wait for a build slot, a fleet report working through its
+        // Stewards). A snapshot finished since then is stamped after it and answers the question; asking
+        // only for "not after now" made every such caller scan the whole log again.
+        DateTime? builtSince = useWallClockCompletion ? now : null;
+        if (!forceRefresh && TryGetFresh(cacheKey, steward, now, out var cached, builtSince))
             return cached.Snapshot;
 
         // KliveAPI does not coalesce concurrent cache misses. Serialise a cold rebuild per
         // steward/range so the analytics page and dashboard cannot scan the same JSONL files twice.
-        DateTime waitingSince = DateTime.UtcNow;
         lock (CacheLock(cacheKey))
         {
-            // A snapshot finished while this caller waited for the lock is stamped after its 'now'
-            // and answers its question; without builtSince every waiter rebuilt the same snapshot in turn.
-            if (!forceRefresh && TryGetFresh(cacheKey, steward, now, out cached,
-                    builtSince: useWallClockCompletion ? waitingSince : null))
+            if (!forceRefresh && TryGetFresh(cacheKey, steward, now, out cached, builtSince))
                 return cached.Snapshot;
 
             var ledger = budgets.GetLedger(stewardID);

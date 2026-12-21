@@ -139,9 +139,9 @@ namespace Omnipotent.Services.Demiurge
             {
                 var index = LoadLocked(stewardID);
                 int at = index.Records.FindIndex(a => a.ArtifactID == artifactID);
-                // A degraded record has no bytes left to check; it is not validated after the fact.
-                if (at < 0) return FindDegradedLocked(stewardID, artifactID);
-                var record = index.Records[at].Copy();
+                // A degraded record has no bytes left to hash, but the caller's verdict still stands.
+                var record = at < 0 ? FindDegradedLocked(stewardID, artifactID) : index.Records[at].Copy();
+                if (record == null) return null;
                 if (!record.Degraded)
                 {
                     string path = BlobPath(record);
@@ -160,6 +160,12 @@ namespace Omnipotent.Services.Demiurge
                 record.State = valid ? ArtifactLifecycleState.Validated : ArtifactLifecycleState.Rejected;
                 record.ValidatedAt = DateTime.UtcNow;
                 record.ValidationSummary = summary?.Trim();
+                if (at < 0)
+                {
+                    AppendDegradedLocked(stewardID, new[] { record });
+                    CacheDeps.Bump(CacheKey(stewardID)); // after the append — the write is now visible
+                    return record;
+                }
                 AppendLocked(stewardID, index, record);
                 index.Records[at] = record;
                 return record.Copy();
@@ -249,9 +255,7 @@ namespace Omnipotent.Services.Demiurge
                     {
                         // Degraded file first: if the index rewrite then fails, the record is in both and
                         // the next sweep finishes the move; it is never in neither.
-                        if (expired.Count > 0)
-                            File.AppendAllText(DegradedPath(stewardID),
-                                string.Concat(expired.Select(a => JsonConvert.SerializeObject(a) + "\n")));
+                        if (expired.Count > 0) AppendDegradedLocked(stewardID, expired);
                         var expiredIDs = expired.Select(a => a.ArtifactID).ToHashSet(StringComparer.Ordinal);
                         var keep = index.Records.Where(a => !expiredIDs.Contains(a.ArtifactID)).ToList();
                         WriteIndexLocked(stewardID, keep);
@@ -323,9 +327,7 @@ namespace Omnipotent.Services.Demiurge
                     all = new();
                 }
                 var degradedRecords = all.Where(a => a.Degraded).ToList();
-                if (degradedRecords.Count > 0)
-                    File.AppendAllText(DegradedPath(stewardID),
-                        string.Concat(degradedRecords.Select(a => JsonConvert.SerializeObject(a) + "\n")));
+                if (degradedRecords.Count > 0) AppendDegradedLocked(stewardID, degradedRecords);
                 index.Records.AddRange(all.Where(a => !a.Degraded));
                 index.Lines = index.Records.Count;
                 WriteIndexLocked(stewardID, index.Records);
@@ -368,6 +370,11 @@ namespace Omnipotent.Services.Demiurge
 
         private ArtifactRecord? FindDegradedLocked(string stewardID, string artifactID) =>
             ReadDegradedLocked(stewardID).FirstOrDefault(a => a.ArtifactID == artifactID);
+
+        private void AppendDegradedLocked(string stewardID, IEnumerable<ArtifactRecord> records) =>
+            // The leading newline keeps a torn earlier append from swallowing the first record; readers skip blanks.
+            File.AppendAllText(DegradedPath(stewardID),
+                "\n" + string.Concat(records.Select(a => JsonConvert.SerializeObject(a) + "\n")));
 
         private void AppendLocked(string stewardID, LiveIndex index, ArtifactRecord record)
         {

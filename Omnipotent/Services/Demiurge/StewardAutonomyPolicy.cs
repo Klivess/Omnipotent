@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Text.RegularExpressions;
 using Newtonsoft.Json.Linq;
 
 namespace Omnipotent.Services.Demiurge
@@ -59,6 +60,12 @@ namespace Omnipotent.Services.Demiurge
             string? url = UrlTools.Contains(toolName) ? UrlOf(argsJson)
                 : toolName == "computer_cdp" ? CdpNavigationUrlOf(argsJson)
                 : null;
+            // javascript:, data:, blob: … run a script in the page, and a URL whose host cannot be read
+            // cannot be checked against the list.
+            if (settings.BlockedDomains.Count > 0 && toolName == "computer_cdp" && !IsPlainWebUrl(url))
+                return $"AUTONOMY_POLICY: this Steward has a blocked-sites list ({string.Join(", ", settings.BlockedDomains)}), so " +
+                       "computer_cdp may only open a normal http:// or https:// address (or about:blank): any other kind of URL " +
+                       "could load one of those sites. Navigate to the page's own address with computer_navigate instead.";
             string? host = StewardSitePlaybookStore.NormalizeDomain(url);
             if (host == null) return null;
             string? blocked = Match(host, settings.BlockedDomains);
@@ -129,7 +136,7 @@ namespace Omnipotent.Services.Demiurge
         private static readonly IReadOnlySet<string> PageScriptCdpMethods = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
             "Runtime.evaluate", "Runtime.callFunctionOn", "Runtime.compileScript", "Runtime.runScript",
-            "Page.addScriptToEvaluateOnNewDocument", "Debugger.setScriptSource", "Debugger.evaluateOnCallFrame",
+            "Page.addScriptToEvaluateOnNewDocument", "Page.setDocumentContent", "Debugger.setScriptSource", "Debugger.evaluateOnCallFrame",
         };
 
         /// <summary>Tool calls that run JavaScript in the agent's live browser page.</summary>
@@ -171,9 +178,23 @@ namespace Omnipotent.Services.Demiurge
                     return null;
                 JToken? parameters = args["params"];
                 if (parameters?.Type == JTokenType.String) parameters = JToken.Parse((string?)parameters ?? "{}");
-                return (string?)parameters?["url"];
+                // Read it as Chromium does: tabs and newlines inside a URL and control characters or spaces
+                // around it are dropped, so "java\tscript:" is javascript:.
+                return Regex.Replace(Regex.Replace((string?)parameters?["url"] ?? "", @"[\t\r\n]", ""), @"^[\x00-\x20]+|[\x00-\x20]+$", "");
             }
             catch { return null; }
+        }
+
+        /// <summary>
+        /// True for a URL that opens the page it names: http(s) with a readable host, about:blank, or no
+        /// scheme at all (Chromium refuses that itself, or it is a bare host the domain check reads).
+        /// </summary>
+        private static bool IsPlainWebUrl(string? url)
+        {
+            if (string.IsNullOrEmpty(url) || url.Equals("about:blank", StringComparison.OrdinalIgnoreCase)) return true;
+            if (!Regex.IsMatch(url, @"^[a-z][a-z0-9+.\-]*:", RegexOptions.IgnoreCase)) return true;
+            return Regex.IsMatch(url, @"^https?://", RegexOptions.IgnoreCase)
+                && Uri.TryCreate(url, UriKind.Absolute, out var uri) && uri.Host.Length > 0;
         }
     }
 }
