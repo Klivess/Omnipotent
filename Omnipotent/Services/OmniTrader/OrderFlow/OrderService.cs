@@ -56,6 +56,16 @@ namespace Omnipotent.Services.OmniTrader.OrderFlow
         // Every read-modify-write of one stored order (approve, reject, cancel, submit, reconcile) runs
         // under its stripe and starts from the stored row, never from a caller's possibly stale copy.
         private readonly SemaphoreSlim[] orderLocks = Enumerable.Range(0, 32).Select(_ => new SemaphoreSlim(1, 1)).ToArray();
+        // An order's filled state and its ledger entries are written under this lock, and working orders
+        // are read under it, so a fill is always seen as one or the other and never as neither.
+        private readonly SemaphoreSlim bookingLock = new(1, 1);
+        // Orders a submission is carrying right now. A stored RiskApproved or Submitting row that is not
+        // here was left behind by a restart or an error. Static, because a service restart can briefly
+        // leave two instances over one database.
+        private static readonly ConcurrentDictionary<string, bool> inFlight = new();
+        /// <summary>How long an acknowledged IG deal counts as pending. IG deals are fill-or-kill, so
+        /// after a few reconciliation sweeps its holding is in the book whether or not the order settled.</summary>
+        private static readonly TimeSpan IgDealPendingWindow = TimeSpan.FromMinutes(15);
 
         public OrderService(
             VenueRegistry venues,
@@ -91,15 +101,15 @@ namespace Omnipotent.Services.OmniTrader.OrderFlow
         {
             var adapter = venues.Resolve(proposal.Venue, proposal.Environment);
             var instrument = instruments.Resolve(proposal.InstrumentId, proposal.Venue);
-            var freshness = instruments.GetFreshness(instrument?.Id ?? proposal.InstrumentId);
-            var portfolio = await portfolioProvider();
 
             FirmOrder order;
             RiskDecision decision;
             await proposalLock.WaitAsync(ct);
             try
             {
-                portfolio = await WithWorkingOrdersAsync(portfolio, proposal, ct);
+                await ResolveOrphansAsync(ct);
+                var freshness = instruments.GetFreshness(instrument?.Id ?? proposal.InstrumentId);
+                var portfolio = await BuildPortfolioAsync(proposal, ct);
                 var operations = await BuildOperationalStateAsync(adapter, ct);
 
                 var capabilities = adapter?.Capabilities ?? new VenueCapabilities
@@ -160,11 +170,12 @@ namespace Omnipotent.Services.OmniTrader.OrderFlow
                 }
 
                 OrderStateMachine.Apply(order, FirmOrderState.RiskApproved, "risk-engine");
-                await orderRepo.UpsertAsync(order, ct);
+                await PersistForSubmissionAsync(order, ct);
             }
             finally { proposalLock.Release(); }
 
-            await SubmitApprovedAsync(order, adapter!, actor, ct);
+            try { await SubmitApprovedAsync(order, adapter!, actor, ct); }
+            finally { inFlight.TryRemove(order.Id, out _); }
             return new OrderSubmissionResult
             {
                 Order = order,
@@ -211,16 +222,29 @@ namespace Omnipotent.Services.OmniTrader.OrderFlow
                 order.ApprovedBy = approvedBy;
                 order.ApprovedUtc = DateTime.UtcNow;
                 OrderStateMachine.Apply(order, FirmOrderState.RiskApproved, approvedBy, "approved by operator");
-                await orderRepo.UpsertAsync(order, ct);
+                await PersistForSubmissionAsync(order, ct);
             }
             finally { gate.Release(); }
 
-            await audit.AppendAsync(approvedBy, "order.approved", order.InstrumentId,
-                $"{order.Side} {order.Quantity} {order.InstrumentId}", null, ct);
-            await alerts.ResolveByDedupeAsync($"approval:{order.Id}", ct);
+            try
+            {
+                await audit.AppendAsync(approvedBy, "order.approved", order.InstrumentId,
+                    $"{order.Side} {order.Quantity} {order.InstrumentId}", null, ct);
+                await alerts.ResolveByDedupeAsync($"approval:{order.Id}", ct);
 
-            await SubmitApprovedAsync(order, adapter, approvedBy, ct);
+                await SubmitApprovedAsync(order, adapter, approvedBy, ct);
+            }
+            finally { inFlight.TryRemove(order.Id, out _); }
             return order;
+        }
+
+        /// <summary>Store a RiskApproved order marked as being submitted. The caller takes the mark off
+        /// when its submission ends, however it ends.</summary>
+        private async Task PersistForSubmissionAsync(FirmOrder order, CancellationToken ct)
+        {
+            inFlight[order.Id] = true;
+            try { await orderRepo.UpsertAsync(order, ct); }
+            catch { inFlight.TryRemove(order.Id, out _); throw; }
         }
 
         public async Task<FirmOrder?> RejectAsync(string orderId, string rejectedBy, string reason, CancellationToken ct = default)
@@ -323,16 +347,7 @@ namespace Omnipotent.Services.OmniTrader.OrderFlow
                             order.VenueOrderId = result.VenueOrderId;
                             OrderStateMachine.Apply(order, FirmOrderState.Unknown, adapter.Venue.ToString(), result.Reason);
                             await orderRepo.UpsertAsync(order, ct);
-                            emergency.EnterSafeMode(
-                                $"Order {order.ClientReference} has an unproven outcome at {order.Venue}",
-                                "order-service", automatic: true);
-                            await alerts.CriticalAsync("orders", "Unknown live order outcome",
-                                $"{order.Side} {order.Quantity} {order.VenueSymbol} at {order.Venue} could not be resolved: {result.Reason}. "
-                                + "Automation is blocked and this order will NOT be retried.",
-                                dedupeKey: $"unknown:{order.Id}",
-                                recoveryHint: "Reconcile against the broker, then resolve the order on the Execution page.",
-                                ct: ct);
-                            await audit.AppendAsync(actor, "order.unknown_outcome", order.InstrumentId, result.Reason, null, ct);
+                            await ReportUnknownAsync(order, result.Reason, actor, ct);
                             break;
                     }
                 }
@@ -343,6 +358,60 @@ namespace Omnipotent.Services.OmniTrader.OrderFlow
                 if (accepted) await ReconcileOrderAsync(order, adapter, ct);
             }
             finally { submitLock.Release(); }
+        }
+
+        private async Task ReportUnknownAsync(FirmOrder order, string? reason, string actor, CancellationToken ct)
+        {
+            emergency.EnterSafeMode(
+                $"Order {order.ClientReference} has an unproven outcome at {order.Venue}",
+                "order-service", automatic: true);
+            await alerts.CriticalAsync("orders", "Unknown live order outcome",
+                $"{order.Side} {order.Quantity} {order.VenueSymbol} at {order.Venue} could not be resolved: {reason}. "
+                + "Automation is blocked and this order will NOT be retried.",
+                dedupeKey: $"unknown:{order.Id}",
+                recoveryHint: "Reconcile against the broker, then resolve the order on the Execution page.",
+                ct: ct);
+            await audit.AppendAsync(actor, "order.unknown_outcome", order.InstrumentId, reason, null, ct);
+        }
+
+        /// <summary>
+        /// Settle orders whose submission ended without reaching a definite state, because the process
+        /// stopped or the store failed. A RiskApproved one was never sent (Submitting is stored before
+        /// the venue is called), so it is cancelled. A Submitting one may have been sent, so it becomes
+        /// Unknown and the venue is asked. Left alone, both would take up exposure limits for ever.
+        /// </summary>
+        private async Task ResolveOrphansAsync(CancellationToken ct)
+        {
+            var rows = await orderRepo.ListByStateAsync(new[] { FirmOrderState.RiskApproved, FirmOrderState.Submitting }, 500, ct);
+            foreach (var row in rows.Where(r => !inFlight.ContainsKey(r.Id)))
+            {
+                var gate = LockFor(row.Id);
+                await gate.WaitAsync(ct);
+                try
+                {
+                    // An approval marks its order in flight under this lock, so the stored row and the
+                    // mark agree here.
+                    var order = await orderRepo.GetAsync(row.Id, ct);
+                    if (order == null || inFlight.ContainsKey(order.Id)) continue;
+
+                    if (order.State == FirmOrderState.RiskApproved)
+                    {
+                        const string reason = "approved but never sent: its submission was interrupted";
+                        order.Error = reason;
+                        OrderStateMachine.Apply(order, FirmOrderState.Cancelled, "order-service", reason);
+                        await orderRepo.UpsertAsync(order, ct);
+                        await audit.AppendAsync("order-service", "order.cancelled", order.InstrumentId, reason, null, ct);
+                        await alerts.RaiseAsync(AlertSeverity.Medium, "orders", "Approved order was never sent",
+                            $"{order.Side} {order.Quantity} {order.InstrumentId} on {order.Venue} was approved, but its submission was "
+                            + "interrupted before it reached the venue. It has been cancelled; place it again if it is still wanted.",
+                            dedupeKey: $"orphan:{order.Id}", venue: order.Venue.ToString(),
+                            environment: order.Environment.ToString(), ct: ct);
+                    }
+                    else if (order.State == FirmOrderState.Submitting)
+                        await ReconcileLockedAsync(order, venues.Resolve(order.Venue, order.Environment), ct);
+                }
+                finally { gate.Release(); }
+            }
         }
 
         /// <summary>Cancel a working order. A cancellation is a new audited action linked to the
@@ -357,11 +426,14 @@ namespace Omnipotent.Services.OmniTrader.OrderFlow
                 order = await orderRepo.GetAsync(orderId, ct);
                 if (order == null) return false;
 
-                if (order.State == FirmOrderState.AwaitingApproval)
+                // Neither has reached a venue. A submission still queued for a RiskApproved order
+                // re-reads the row under this lock and sends nothing.
+                if (order.State is FirmOrderState.AwaitingApproval or FirmOrderState.RiskApproved)
                 {
-                    OrderStateMachine.Apply(order, FirmOrderState.Cancelled, actor, "cancelled before approval");
+                    string reason = order.State == FirmOrderState.AwaitingApproval ? "cancelled before approval" : "cancelled before submission";
+                    OrderStateMachine.Apply(order, FirmOrderState.Cancelled, actor, reason);
                     await orderRepo.UpsertAsync(order, ct);
-                    await audit.AppendAsync(actor, "order.cancelled", order.InstrumentId, "cancelled before approval", null, ct);
+                    await audit.AppendAsync(actor, "order.cancelled", order.InstrumentId, reason, null, ct);
                     return true;
                 }
             }
@@ -398,19 +470,40 @@ namespace Omnipotent.Services.OmniTrader.OrderFlow
             finally { gate.Release(); }
         }
 
-        private async Task<FirmOrder> ReconcileLockedAsync(FirmOrder order, IVenueAdapter adapter, CancellationToken ct)
+        private async Task<FirmOrder> ReconcileLockedAsync(FirmOrder order, IVenueAdapter? adapter, CancellationToken ct)
         {
-            string lookup = LookupKey(order);
-            IReadOnlyList<VenueOrderSnapshot> snapshots;
-            try { snapshots = await adapter.QueryOrdersAsync(new[] { lookup }, ct); }
-            catch (Exception ex) { log?.Invoke($"reconcile {order.Id} failed: {ex.Message}"); return order; }
+            // No submission is carrying it, so whether the venue ever got it is unknown until it answers.
+            const string interruption = "the submission was interrupted before its outcome was recorded";
+            bool interrupted = order.State == FirmOrderState.Submitting && !inFlight.ContainsKey(order.Id);
+            if (interrupted)
+            {
+                OrderStateMachine.Apply(order, FirmOrderState.Unknown, "order-service", interruption);
+                await orderRepo.UpsertAsync(order, ct);
+            }
 
-            var snapshot = snapshots.FirstOrDefault();
+            VenueOrderSnapshot? snapshot = null;
+            try
+            {
+                if (adapter != null)
+                    foreach (var key in LookupKeys(order))
+                    {
+                        snapshot = (await adapter.QueryOrdersAsync(new[] { key }, ct)).FirstOrDefault();
+                        if (snapshot != null) break;
+                    }
+            }
+            catch (Exception ex) { log?.Invoke($"reconcile {order.Id} failed: {ex.Message}"); }
+
             if (snapshot == null)
             {
                 // Absence is not proof. An unknown order stays unknown.
-                if (order.State == FirmOrderState.Unknown)
-                    log?.Invoke($"order {order.ClientReference} still unresolved at {adapter.Venue}");
+                if (interrupted)
+                {
+                    order.Error = interruption;
+                    await orderRepo.UpsertAsync(order, ct);
+                    await ReportUnknownAsync(order, interruption, "order-service", ct);
+                }
+                else if (order.State == FirmOrderState.Unknown)
+                    log?.Invoke($"order {order.ClientReference} still unresolved at {order.Venue}");
                 return order;
             }
 
@@ -424,23 +517,39 @@ namespace Omnipotent.Services.OmniTrader.OrderFlow
             order.AverageFillPrice = snapshot.AverageFillPrice ?? order.AverageFillPrice;
             order.Fees = snapshot.Fee;
             order.FeeCurrency = string.IsNullOrWhiteSpace(snapshot.FeeCurrency) ? order.FeeCurrency : snapshot.FeeCurrency;
-            if (!string.IsNullOrWhiteSpace(snapshot.Reason)) order.Error = snapshot.Reason;
+            // IG gives a reason for every deal, and for an accepted one it is "SUCCESS".
+            if (snapshot.Status is OrderStatus.Rejected or OrderStatus.Cancelled && !string.IsNullOrWhiteSpace(snapshot.Reason))
+                order.Error = snapshot.Reason;
 
             var target = OrderStateMachine.FromVenueStatus(snapshot.Status, order.Quantity, snapshot.FilledQuantity);
             bool wasUnknown = order.State == FirmOrderState.Unknown;
-            if (!OrderStateMachine.Apply(order, target, $"reconcile:{adapter.Venue}"))
+            if (!OrderStateMachine.Apply(order, target, $"reconcile:{order.Venue}"))
                 log?.Invoke($"order {order.Id}: refused illegal transition {order.State} → {target}");
 
-            await orderRepo.UpsertAsync(order, ct);
-
-            // Book only the increment, so a repeated reconciliation cannot double-count a fill. Venues
-            // report a cumulative average price and fee, so the increment's own price and fee are
-            // what the totals moved by since the last booking.
-            if (newlyFilled > 0m && order.AverageFillPrice is > 0m)
+            await bookingLock.WaitAsync(ct);
+            try
             {
-                decimal price = IncrementPrice(previouslyFilled, previousAverage, order.FilledQuantity, order.AverageFillPrice.Value);
-                await ledger.BookFillAsync(order, newlyFilled, price, Math.Max(0m, order.Fees - previousFees), ct);
+                await orderRepo.UpsertAsync(order, ct);
+
+                // Book only the increment, so a repeated reconciliation cannot double-count a fill. Venues
+                // report a cumulative average price and fee, so the increment's own price and fee are
+                // what the totals moved by since the last booking.
+                if (newlyFilled > 0m && order.AverageFillPrice is > 0m)
+                {
+                    // An IG deal is done when it is acknowledged. If reconciliation has adopted the
+                    // account's holding since, this fill is part of it, and booking it would double it.
+                    if (order.Venue == VenueId.IG && await orderRepo.HoldingAdoptedSinceAsync(order.Venue, order.Environment,
+                            order.InstrumentId, order.AcknowledgedUtc ?? order.SubmittedUtc ?? order.CreatedUtc, ct))
+                        await audit.AppendAsync("reconciliation", "order.fill_already_adopted", order.InstrumentId,
+                            $"{order.ClientReference}: {newlyFilled} was already in the book as an adopted holding", null, ct);
+                    else
+                    {
+                        decimal price = IncrementPrice(previouslyFilled, previousAverage, order.FilledQuantity, order.AverageFillPrice.Value);
+                        await ledger.BookFillAsync(order, newlyFilled, price, Math.Max(0m, order.Fees - previousFees), ct);
+                    }
+                }
             }
+            finally { bookingLock.Release(); }
 
             if (wasUnknown && order.State != FirmOrderState.Unknown)
             {
@@ -461,6 +570,7 @@ namespace Omnipotent.Services.OmniTrader.OrderFlow
         /// after ambiguous outcomes and on a schedule.</summary>
         public async Task<int> ReconcileOutstandingAsync(CancellationToken ct = default)
         {
+            await ResolveOrphansAsync(ct);
             var open = await orderRepo.ListOpenAsync(ct);
             var unknown = await orderRepo.ListUnknownAsync(ct);
             int count = 0;
@@ -491,13 +601,23 @@ namespace Omnipotent.Services.OmniTrader.OrderFlow
         }
 
         /// <summary>
-        /// The key a venue resolves this order by. IG answers only on the deal reference we sent
-        /// (/confirms/{dealReference}); the dealId it hands back is not a key there. Every other venue
-        /// is asked by its own order id, falling back to our reference when no id was ever returned.
+        /// The keys a venue may resolve this order by, best first. IG confirms a deal by the reference
+        /// we sent (/confirms/{dealReference}), but only for a short time; after that the dealId some
+        /// orders were stored with is what finds it in the account's history. Every other venue is asked
+        /// by its own order id, falling back to our reference when no id was ever returned.
         /// </summary>
-        private static string LookupKey(FirmOrder order) => order.Venue == VenueId.IG
-            ? IGVenueAdapter.SanitiseReference(order.ClientReference)
-            : order.VenueOrderId ?? order.ClientReference;
+        private static IEnumerable<string> LookupKeys(FirmOrder order)
+        {
+            if (order.Venue != VenueId.IG)
+            {
+                yield return order.VenueOrderId ?? order.ClientReference;
+                yield break;
+            }
+            string reference = IGVenueAdapter.SanitiseReference(order.ClientReference);
+            yield return reference;
+            if (!string.IsNullOrWhiteSpace(order.VenueOrderId) && order.VenueOrderId != reference)
+                yield return order.VenueOrderId;
+        }
 
         /// <summary>The price of the quantity filled since the last booking, from the venue's
         /// cumulative averages before and after it.</summary>
@@ -511,59 +631,95 @@ namespace Omnipotent.Services.OmniTrader.OrderFlow
 
         /// <summary>
         /// The portfolio the risk engine sees, plus every order that may still become exposure: held,
-        /// approved, in flight, working or unknown. Orders on the proposal's own side are added in
-        /// full, and opposite-side orders are left out, because a resting order that never fills must
-        /// not make room for a new one.
+        /// approved, in flight, working or unknown. The orders are read before the portfolio, which
+        /// takes seconds to build: one that fills meanwhile is counted twice, never missed.
         /// </summary>
-        private async Task<RiskPortfolioState> WithWorkingOrdersAsync(RiskPortfolioState portfolio, TradeProposal proposal, CancellationToken ct)
+        private async Task<RiskPortfolioState> BuildPortfolioAsync(TradeProposal proposal, CancellationToken ct)
         {
             string ownReference = BuildClientReference(proposal);
-            var pending = (await orderRepo.ListByStateAsync(new[]
+            List<FirmOrder> pending;
+            var held = new Dictionary<string, decimal>(StringComparer.OrdinalIgnoreCase);
+            await bookingLock.WaitAsync(ct);
+            try
+            {
+                pending = await orderRepo.ListByStateAsync(new[]
                 {
                     FirmOrderState.AwaitingApproval, FirmOrderState.RiskApproved, FirmOrderState.Submitting,
                     FirmOrderState.Acknowledged, FirmOrderState.Working, FirmOrderState.PartiallyFilled,
                     FirmOrderState.Unknown
-                }, 2000, ct))
-                .Where(o => o.ClientReference != ownReference)
-                .ToList();
-            return AddWorkingOrders(portfolio, pending, proposal);
+                }, 2000, ct);
+                foreach (var p in ledger.Positions)
+                {
+                    string key = HeldKey(p.InstrumentId, p.Venue, p.Environment);
+                    held[key] = (held.TryGetValue(key, out var q) ? q : 0m) + p.Quantity;
+                }
+            }
+            finally { bookingLock.Release(); }
+
+            pending.RemoveAll(o => o.ClientReference == ownReference || IsSettledIgDeal(o));
+            return AddWorkingOrders(await portfolioProvider(), pending, proposal, held);
         }
 
-        public static RiskPortfolioState AddWorkingOrders(RiskPortfolioState portfolio, IReadOnlyList<FirmOrder> pending, TradeProposal proposal)
+        /// <summary>An acknowledged IG deal never rests, so an old one is not waiting to become
+        /// exposure: its holding is already in the book, only the order's own record is unsettled.</summary>
+        private static bool IsSettledIgDeal(FirmOrder order) => order.Venue == VenueId.IG && order.IsLive
+            && DateTime.UtcNow - (order.AcknowledgedUtc ?? order.CreatedUtc) > IgDealPendingWindow;
+
+        /// <summary>How <see cref="AddWorkingOrders"/> looks up a held quantity.</summary>
+        public static string HeldKey(string instrumentId, VenueId venue, TradingEnvironment environment)
+            => $"{instrumentId}|{venue}|{environment}";
+
+        /// <summary>
+        /// Add pending orders to a portfolio. Orders on the proposal's own side are added to instrument
+        /// and net exposure in full, and opposite-side orders are left out of both, because a resting
+        /// order that never fills must not make room for a new one. Gross and venue exposure take only
+        /// the part of an order that exceeds the position it closes. <paramref name="held"/> is the
+        /// signed quantity per <see cref="HeldKey"/>, not the portfolio's per-instrument exposure,
+        /// which pools venues and environments: a paper holding must not excuse a live short.
+        /// </summary>
+        public static RiskPortfolioState AddWorkingOrders(RiskPortfolioState portfolio, IReadOnlyList<FirmOrder> pending,
+            TradeProposal proposal, IReadOnlyDictionary<string, decimal>? held = null)
         {
             if (pending.Count == 0) return portfolio;
 
             var byInstrument = new Dictionary<string, decimal>(portfolio.ExposureByInstrument, StringComparer.OrdinalIgnoreCase);
             var byVenue = new Dictionary<VenueId, decimal>(portfolio.ExposureByVenue);
             decimal gross = portfolio.GrossExposure, net = portfolio.NetExposure;
+            // What is left of each position for further closing orders to close.
+            var closable = held == null
+                ? new Dictionary<string, decimal>(StringComparer.OrdinalIgnoreCase)
+                : new Dictionary<string, decimal>(held, StringComparer.OrdinalIgnoreCase);
 
             foreach (var o in pending.Where(o => o.RemainingQuantity > 0m))
             {
-                decimal notional = Math.Abs(o.RemainingQuantity * (o.LimitPrice ?? o.DecisionPrice));
-                if (notional <= 0m) continue;
-                decimal signed = o.Side == OrderSide.Buy ? notional : -notional;
+                decimal price = Math.Abs(o.LimitPrice ?? o.DecisionPrice);
+                if (price == 0m) continue;
+                int direction = o.Side == OrderSide.Buy ? 1 : -1;
 
-                byVenue[o.Venue] = (byVenue.TryGetValue(o.Venue, out var v) ? v : 0m) + notional;
+                string key = HeldKey(o.InstrumentId, o.Venue, o.Environment);
+                decimal closing = 0m;
+                if (closable.TryGetValue(key, out var left) && Math.Sign(left) == -direction)
+                {
+                    closing = Math.Min(o.RemainingQuantity, Math.Abs(left));
+                    closable[key] = left + direction * closing;
+                }
+                decimal added = (o.RemainingQuantity - closing) * price;
+
+                byVenue[o.Venue] = (byVenue.TryGetValue(o.Venue, out var v) ? v : 0m) + added;
                 // Gross and net are real-money figures, as the portfolio's own are.
-                if (o.Environment == TradingEnvironment.Live) gross += notional;
+                if (o.Environment == TradingEnvironment.Live) gross += added;
                 if (o.Side != proposal.Side) continue;
+                decimal signed = direction * o.RemainingQuantity * price;
                 byInstrument[o.InstrumentId] = (byInstrument.TryGetValue(o.InstrumentId, out var e) ? e : 0m) + signed;
                 if (o.Environment == TradingEnvironment.Live) net += signed;
             }
 
-            return new RiskPortfolioState
+            return portfolio with
             {
                 GrossExposure = gross,
                 NetExposure = net,
-                Equity = portfolio.Equity,
-                PeakEquity = portfolio.PeakEquity,
-                DailyRealizedPnL = portfolio.DailyRealizedPnL,
                 ExposureByInstrument = byInstrument,
-                ExposureByVenue = byVenue,
-                DailyPnLByStrategy = portfolio.DailyPnLByStrategy,
-                OpenPositionsByStrategy = portfolio.OpenPositionsByStrategy,
-                FreeInventory = portfolio.FreeInventory,
-                AvailableFunds = portfolio.AvailableFunds
+                ExposureByVenue = byVenue
             };
         }
 

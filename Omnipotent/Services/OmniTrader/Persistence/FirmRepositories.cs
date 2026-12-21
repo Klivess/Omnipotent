@@ -491,6 +491,23 @@ namespace Omnipotent.Services.OmniTrader.Persistence
         public Task<List<FirmOrder>> ListAwaitingApprovalAsync(CancellationToken ct = default)
             => ListByStateAsync(new[] { FirmOrderState.AwaitingApproval }, 200, ct);
 
+        /// <summary>Whether reconciliation has taken the venue's whole quantity of an instrument into the
+        /// ledger since a point in time. Every deal done before then is already in the book.</summary>
+        public async Task<bool> HoldingAdoptedSinceAsync(VenueId venue, TradingEnvironment environment, string instrumentId,
+            DateTime sinceUtc, CancellationToken ct = default)
+        {
+            await using var conn = await db.OpenAsync(ct);
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = @"SELECT EXISTS(SELECT 1 FROM ledger_entries
+                WHERE ts >= $s AND venue=$v AND environment=$e AND instrument_id=$i
+                  AND source_type='reconciliation' AND kind IN ('Inventory','Exposure'))";
+            cmd.Parameters.AddWithValue("$s", sinceUtc.ToString("o"));
+            cmd.Parameters.AddWithValue("$v", venue.ToString());
+            cmd.Parameters.AddWithValue("$e", environment.ToString());
+            cmd.Parameters.AddWithValue("$i", instrumentId);
+            return Convert.ToInt32(await cmd.ExecuteScalarAsync(ct) ?? 0) != 0;
+        }
+
         public async Task<int> CountRejectionsSinceAsync(DateTime sinceUtc, CancellationToken ct = default)
         {
             CacheDeps.NoteRead(CacheKey);

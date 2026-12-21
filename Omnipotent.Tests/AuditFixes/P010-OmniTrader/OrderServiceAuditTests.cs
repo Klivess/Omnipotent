@@ -18,7 +18,7 @@ namespace Omnipotent.Tests.AuditFixes.P010_OmniTrader
         public VenueCapabilities Capabilities => new()
         {
             Venue = Venue, DisplayName = Venue.ToString(), Exposure = ExposureKind.Inventory,
-            AssetClasses = new[] { AssetClass.Equity }
+            AssetClasses = new[] { AssetClass.Equity }, OrderTypes = new[] { OrderType.Market, OrderType.Limit }
         };
         public bool IsConfigured => true;
         public VenueHealthSnapshot Health => new() { Venue = Venue, Environment = Environment, Configured = true };
@@ -72,7 +72,10 @@ namespace Omnipotent.Tests.AuditFixes.P010_OmniTrader
         private readonly EmergencyControls emergency = new();
         private readonly FirmOrderRepository orders;
         private readonly LedgerRepository ledgerRepo;
+        private readonly FirmLedger ledger;
+        private readonly InstrumentMaster instruments;
         private readonly OrderService service;
+        private Func<Task<RiskPortfolioState>> portfolio = () => Task.FromResult(new RiskPortfolioState());
 
         public OrderServiceAuditTests()
         {
@@ -81,11 +84,11 @@ namespace Omnipotent.Tests.AuditFixes.P010_OmniTrader
             db.InitialiseAsync().GetAwaiter().GetResult();
             orders = new FirmOrderRepository(db);
             ledgerRepo = new LedgerRepository(db);
-            var instruments = new InstrumentMaster(new InstrumentRepository(db), venues);
-            var ledger = new FirmLedger(ledgerRepo, new ReconciliationRepository(db), instruments);
+            instruments = new InstrumentMaster(new InstrumentRepository(db), venues);
+            ledger = new FirmLedger(ledgerRepo, new ReconciliationRepository(db), instruments);
             service = new OrderService(venues, instruments, new RiskEngine(() => new RiskLimits()), emergency, orders,
                 new RiskDecisionRepository(db), ledger, new AlertService(new AlertRepository(db)), new AuditRepository(db),
-                () => Task.FromResult(new RiskPortfolioState()));
+                () => portfolio());
         }
 
         public void Dispose()
@@ -267,6 +270,244 @@ namespace Omnipotent.Tests.AuditFixes.P010_OmniTrader
             Assert.Equal(400m, state.NetExposure);
             Assert.Equal(900m, state.GrossExposure);
             Assert.Equal(900m, state.ExposureByVenue[VenueId.Trading212]);
+        }
+
+        /// <summary>A share on Trading 212 with fresh data; returns its canonical id.</summary>
+        private string Share(string ticker)
+        {
+            instruments.Upsert(new VenueInstrumentDescriptor
+            {
+                Venue = VenueId.Trading212, VenueSymbol = ticker + "_US_EQ", DisplayName = ticker,
+                AssetClass = AssetClass.Equity, BaseAsset = ticker, QuoteCurrency = "USD"
+            }, ExposureKind.Inventory);
+            string id = instruments.Resolve(ticker + "_US_EQ", VenueId.Trading212)!.Id;
+            instruments.NoteDataUpdate(id, "test");
+            return id;
+        }
+
+        private static TradeProposal Ticket(string instrumentId, OrderSide side, decimal quantity,
+            ExecutionAuthority authority = ExecutionAuthority.ApprovalRequired) => new()
+        {
+            Id = Guid.NewGuid().ToString("N"), InstrumentId = instrumentId, Venue = VenueId.Trading212,
+            Environment = TradingEnvironment.Live, AccountId = "trading212-live", Side = side, Type = OrderType.Market,
+            Quantity = quantity, DecisionPrice = 100m, Authority = authority
+        };
+
+        [Fact]
+        public async Task AnOrderThatFillsWhileThePortfolioIsBuiltIsStillCounted()
+        {
+            var venue = new ScriptedVenue();
+            venues.Register(venue);
+            string id = Share("AAPL");
+            var working = new FirmOrder
+            {
+                Id = "w", ClientReference = "OTWORKING", ProposalId = "p", RiskDecisionId = "d", Venue = VenueId.Trading212,
+                Environment = TradingEnvironment.Live, AccountId = "trading212-live", InstrumentId = id, VenueSymbol = "AAPL_US_EQ",
+                Side = OrderSide.Buy, Type = OrderType.Market, Quantity = 4m, DecisionPrice = 100m,
+                State = FirmOrderState.Acknowledged, VenueOrderId = "venue-1"
+            };
+            await orders.UpsertAsync(working);
+            venue.Snapshot = _ => Fill(VenueId.Trading212, 4m, 100m, 0m);
+            portfolio = async () =>
+            {
+                var preFill = new RiskPortfolioState(); // positions read, then the other order fills
+                await service.ReconcileOrderAsync((await orders.GetAsync("w"))!, venue);
+                return preFill;
+            };
+
+            var result = await service.SubmitProposalAsync(Ticket(id, OrderSide.Buy, 2m), "test");
+
+            Assert.Equal(FirmOrderState.Filled, (await orders.GetAsync("w"))!.State);
+            Assert.Equal(600m, result.Decision.ProjectedGrossExposure);
+            Assert.Equal(600m, result.Decision.ProjectedVenueExposure);
+        }
+
+        [Fact]
+        public async Task ClosingManyPositionsInARowIsNotBlockedByTheEarlierCloses()
+        {
+            venues.Register(new ScriptedVenue());
+            var ids = new List<string>();
+            var free = new Dictionary<string, decimal>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < 10; i++)
+            {
+                string id = Share($"SHR{i}");
+                ids.Add(id);
+                free[$"SHR{i}"] = 2m;
+                await ledger.AdoptExternalHoldingAsync("trading212-live", VenueId.Trading212, TradingEnvironment.Live,
+                    id, ExposureKind.Inventory, 2m, 100m);
+            }
+            // 3,700 at the venue against a limit of 4,000: a second 200 close counted as new exposure would break it.
+            portfolio = () => Task.FromResult(new RiskPortfolioState
+            {
+                GrossExposure = 3_700m, NetExposure = 2_000m, Equity = 5_000m, PeakEquity = 5_000m,
+                ExposureByInstrument = ids.ToDictionary(x => x, _ => 200m, StringComparer.OrdinalIgnoreCase),
+                ExposureByVenue = new() { [VenueId.Trading212] = 3_700m },
+                FreeInventory = free
+            });
+
+            foreach (var id in ids)
+            {
+                var result = await service.SubmitProposalAsync(Ticket(id, OrderSide.Sell, 2m, ExecutionAuthority.Automated), "test");
+                Assert.True(result.AwaitingApproval, result.Decision.Summary);
+                Assert.Equal(3_900m, result.Decision.ProjectedVenueExposure);
+            }
+
+            // A second close of a position that is already spoken for would open a short, so it counts.
+            var pending = await orders.ListAwaitingApprovalAsync();
+            var held = new Dictionary<string, decimal> { [OrderService.HeldKey(ids[0], VenueId.Trading212, TradingEnvironment.Live)] = 3m };
+            var twice = pending.Where(o => o.InstrumentId == ids[0]).Concat(pending.Where(o => o.InstrumentId == ids[0])).ToList();
+            var state = OrderService.AddWorkingOrders(new RiskPortfolioState(), twice, Ticket(ids[1], OrderSide.Buy, 1m), held);
+            Assert.Equal(100m, state.GrossExposure);
+        }
+
+        [Fact]
+        public void APaperHoldingDoesNotExcuseALiveShort()
+        {
+            var sell = new FirmOrder
+            {
+                Id = "s", ClientReference = "OTSHORT", ProposalId = "p", RiskDecisionId = "d", Venue = VenueId.IG,
+                Environment = TradingEnvironment.Live, AccountId = "ig-live", InstrumentId = "equity:AAPL", VenueSymbol = "X",
+                Side = OrderSide.Sell, Type = OrderType.Market, Quantity = 2m, DecisionPrice = 100m, State = FirmOrderState.AwaitingApproval
+            };
+            var held = new Dictionary<string, decimal> { [OrderService.HeldKey("equity:AAPL", VenueId.Internal, TradingEnvironment.Paper)] = 5m };
+
+            var state = OrderService.AddWorkingOrders(new RiskPortfolioState(), new[] { sell }, Ticket("equity:AAPL", OrderSide.Sell, 1m), held);
+
+            Assert.Equal(200m, state.GrossExposure);
+        }
+
+        [Fact]
+        public void AddingWorkingOrdersKeepsEveryOtherPropertyOfThePortfolio()
+        {
+            var before = new RiskPortfolioState
+            {
+                Equity = 10m, PeakEquity = 11m, DailyRealizedPnL = -12m, AvailableFunds = 13m,
+                DailyPnLByStrategy = new() { ["s"] = 1m }, OpenPositionsByStrategy = new() { ["s"] = 2 }, FreeInventory = new() { ["AAPL"] = 3m }
+            };
+
+            var after = OrderService.AddWorkingOrders(before, new[] { Order() }, Ticket("equity:AAPL", OrderSide.Buy, 1m));
+
+            Assert.NotSame(before, after);
+            var changed = new[] { "GrossExposure", "NetExposure", "ExposureByInstrument", "ExposureByVenue" };
+            // By reflection, so a property added to the class later is covered too.
+            foreach (var property in typeof(RiskPortfolioState).GetProperties().Where(p => !changed.Contains(p.Name)))
+                Assert.Equal(property.GetValue(before), property.GetValue(after));
+        }
+
+        [Fact]
+        public async Task AnApprovedOrderNothingIsSubmittingIsCancelledRatherThanCounted()
+        {
+            var venue = new ScriptedVenue();
+            venues.Register(venue);
+            string id = Share("AAPL");
+            var orphan = Order(state: FirmOrderState.RiskApproved);
+            await orders.UpsertAsync(orphan);
+
+            var result = await service.SubmitProposalAsync(Ticket(id, OrderSide.Buy, 1m), "test");
+
+            Assert.Equal(100m, result.Decision.ProjectedGrossExposure);
+            Assert.Equal(FirmOrderState.Cancelled, (await orders.GetAsync(orphan.Id))!.State);
+            Assert.Equal(0, venue.Submissions);
+        }
+
+        [Fact]
+        public async Task CancellingAStoredApprovedOrderSendsNothing()
+        {
+            var venue = new ScriptedVenue();
+            venues.Register(venue);
+            var order = Order(state: FirmOrderState.RiskApproved);
+            await orders.UpsertAsync(order);
+
+            Assert.True(await service.CancelAsync(order.Id, "klives"));
+
+            Assert.Equal(FirmOrderState.Cancelled, (await orders.GetAsync(order.Id))!.State);
+            Assert.Equal(0, venue.Submissions);
+        }
+
+        [Fact]
+        public async Task AnInterruptedSubmissionBecomesUnknownUntilTheVenueAnswers()
+        {
+            var venue = new ScriptedVenue();
+            venues.Register(venue);
+            var order = Order(state: FirmOrderState.Submitting);
+            await orders.UpsertAsync(order);
+
+            await service.ReconcileOutstandingAsync();
+
+            Assert.Equal(FirmOrderState.Unknown, (await orders.GetAsync(order.Id))!.State);
+            Assert.True(emergency.SafeModeActive);
+            Assert.Equal(0, venue.Submissions);
+
+            venue.Snapshot = _ => Fill(VenueId.Trading212, 2m, 100m, 0m);
+            await service.ReconcileOutstandingAsync();
+
+            Assert.Equal(FirmOrderState.Filled, (await orders.GetAsync(order.Id))!.State);
+            Assert.False(emergency.SafeModeActive);
+        }
+
+        [Fact]
+        public async Task AnOldAcknowledgedIgDealIsNotPendingExposure()
+        {
+            venues.Register(new ScriptedVenue());
+            string id = Share("AAPL");
+            var legacy = Order(VenueId.IG, FirmOrderState.Acknowledged, "OTLEGACY");
+            legacy.VenueOrderId = "DIAAAA123";
+            legacy.AcknowledgedUtc = DateTime.UtcNow.AddDays(-3);
+            await orders.UpsertAsync(legacy);
+
+            var result = await service.SubmitProposalAsync(Ticket(id, OrderSide.Buy, 1m), "test");
+            Assert.Equal(100m, result.Decision.ProjectedGrossExposure);
+
+            // One acknowledged a moment ago may not be booked yet, so it still counts.
+            var fresh = Order(VenueId.IG, FirmOrderState.Acknowledged, "OTFRESH");
+            fresh.AcknowledgedUtc = DateTime.UtcNow;
+            await orders.UpsertAsync(fresh);
+            result = await service.SubmitProposalAsync(Ticket(id, OrderSide.Buy, 1m), "test");
+            Assert.Equal(400m, result.Decision.ProjectedGrossExposure); // 200 fresh + 100 held above + 100 now
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task AnIgDealFoundOnlyByItsDealIdSettlesWithoutDoublingAnAdoptedHolding(bool adopted)
+        {
+            var venue = new ScriptedVenue { Venue = VenueId.IG };
+            venues.Register(venue);
+            var order = Order(VenueId.IG, FirmOrderState.Acknowledged);
+            order.VenueOrderId = "DIAAAA123";
+            order.AcknowledgedUtc = DateTime.UtcNow.AddDays(-3);
+            await orders.UpsertAsync(order);
+            if (adopted)
+                await ledger.AdoptExternalHoldingAsync(order.AccountId, VenueId.IG, TradingEnvironment.Live,
+                    order.InstrumentId, ExposureKind.Derivative, 2m, 100m);
+            venue.Snapshot = id => id == "DIAAAA123" ? Fill(VenueId.IG, 2m, 100m, 0m) : null;
+
+            await service.ReconcileOrderAsync(order, venue);
+
+            Assert.Equal(new[] { order.ClientReference, "DIAAAA123" }, venue.Queried.ToArray());
+            Assert.Equal(FirmOrderState.Filled, order.State);
+            Assert.Equal(2m, ledger.GetPosition(order.AccountId, order.InstrumentId)!.Quantity);
+        }
+
+        [Theory]
+        [InlineData(OrderStatus.Filled, "SUCCESS", null)]
+        [InlineData(OrderStatus.Rejected, "INSUFFICIENT_FUNDS", "INSUFFICIENT_FUNDS")]
+        public async Task OnlyARefusalsReasonBecomesTheOrdersError(OrderStatus status, string reason, string? expected)
+        {
+            var venue = new ScriptedVenue { Venue = VenueId.IG };
+            venues.Register(venue);
+            var order = Order(VenueId.IG, FirmOrderState.Acknowledged);
+            await orders.UpsertAsync(order);
+            venue.Snapshot = _ => new VenueOrderSnapshot
+            {
+                Venue = VenueId.IG, VenueOrderId = "DIAAAA123", VenueSymbol = "X", Side = OrderSide.Buy, Quantity = 2m,
+                FilledQuantity = status == OrderStatus.Filled ? 2m : 0m, AverageFillPrice = 100m, Status = status, Reason = reason
+            };
+
+            await service.ReconcileOrderAsync(order, venue);
+
+            Assert.Equal(expected, order.Error);
+            Assert.Equal(expected, (await orders.GetAsync(order.Id))!.Error);
         }
     }
 }

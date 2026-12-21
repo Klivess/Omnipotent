@@ -141,7 +141,7 @@ namespace Omnipotent.Services.OmniTrader.Risk
     }
 
     /// <summary>The live portfolio picture the risk engine measures a proposal against.</summary>
-    public sealed class RiskPortfolioState
+    public sealed record RiskPortfolioState
     {
         public decimal GrossExposure { get; init; }
         public decimal NetExposure { get; init; }
