@@ -1,7 +1,13 @@
+using System.Collections.Concurrent;
+using System.Net;
+using System.Net.Sockets;
+using System.Reflection;
 using System.Text;
 using Omnipotent.Data_Handling;
+using Omnipotent.Profiles.Permissions;
 using Omnipotent.Services.Demiurge;
 using Omnipotent.Services.Demiurge.Discord;
+using ApiService = Omnipotent.Services.KliveAPI.KliveAPI;
 
 namespace Omnipotent.Tests.AuditFixes.P013Demiurge
 {
@@ -93,6 +99,110 @@ namespace Omnipotent.Tests.AuditFixes.P013Demiurge
             using var output = new MemoryStream();
             Assert.Equal(3, await DemiurgeRoutes.WriteEventsCsvAsync(output, Lazy()));
             Assert.Equal(3, produced);
+        }
+
+        [Fact]
+        public async Task HistoryExport_LogThatFailsPartway_BreaksTheDownloadAndIsLogged()
+        {
+            // More than the writer's 64 KB buffer, so rows are already on the wire when the read fails.
+            static IEnumerable<StewardEvent> Failing()
+            {
+                for (int i = 0; i < 200; i++) yield return new StewardEvent { Sequence = i, Text = new string('x', 1000) };
+                throw new IOException("disk read failed");
+            }
+            var logged = new ConcurrentQueue<Exception>();
+            bool? disconnected = null;
+            await Assert.ThrowsAnyAsync<Exception>(async () =>
+            {
+                using var response = await ExportAsync(Failing(), logged, d => disconnected = d);
+                await response.Content.ReadAsByteArrayAsync();
+            });
+            Assert.Equal("disk read failed", Assert.Single(logged).Message);
+            Assert.False(disconnected);
+        }
+
+        [Fact]
+        public async Task HistoryExport_LogThatCannotBeOpened_AnswersAnError()
+        {
+            static IEnumerable<StewardEvent> Locked()
+            {
+                if (DateTime.UtcNow.Year > 1) throw new IOException("in use by another process");
+                yield break;
+            }
+            var logged = new ConcurrentQueue<Exception>();
+            using var response = await ExportAsync(Locked(), logged, _ => { });
+            Assert.Equal(HttpStatusCode.InternalServerError, response.StatusCode);
+            Assert.Empty(logged);
+        }
+
+        [Theory]
+        [InlineData(0)]
+        [InlineData(300)]
+        public async Task HistoryExport_WholeLog_ArrivesComplete(int rows)
+        {
+            var events = Enumerable.Range(0, rows).Select(i => new StewardEvent { Sequence = i, Text = new string('x', 1000) });
+            var logged = new ConcurrentQueue<Exception>();
+            using var response = await ExportAsync(events, logged, _ => { });
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            string csv = await response.Content.ReadAsStringAsync();
+            Assert.Equal(rows + 2, csv.Split("\r\n").Length); // header, rows, and the empty tail
+            Assert.Empty(logged);
+        }
+
+        /// <summary>One export over a real listener, through KliveAPI's own request pipeline.</summary>
+        private static async Task<HttpResponseMessage> ExportAsync(IEnumerable<StewardEvent> events,
+            ConcurrentQueue<Exception> logged, Action<bool> disconnected)
+        {
+            var api = new ApiService();
+            await api.CreateRoute("/export", async req =>
+            {
+                try
+                {
+                    await DemiurgeRoutes.SendHistoryCsvAsync(req, "history.csv", events, logged.Enqueue);
+                    disconnected(req.Trace?.ClientDisconnected ?? false);
+                }
+                catch (Exception ex) { await req.ReturnResponse(ex.Message, code: HttpStatusCode.InternalServerError); }
+            }, HttpMethod.Get, Perms.Public);
+
+            var probe = new TcpListener(IPAddress.Loopback, 0);
+            probe.Start();
+            int port = ((IPEndPoint)probe.LocalEndpoint).Port;
+            probe.Stop();
+            using var listener = new HttpListener();
+            listener.Prefixes.Add($"http://127.0.0.1:{port}/");
+            listener.Start();
+            using var client = new HttpClient();
+            Task<HttpResponseMessage> response = client.GetAsync($"http://127.0.0.1:{port}/export");
+            HttpListenerContext context = await listener.GetContextAsync().WaitAsync(TimeSpan.FromSeconds(10));
+            await ((Task)typeof(ApiService).GetMethod("ProcessRequestAsync", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .Invoke(api, [context, 0L])!).WaitAsync(TimeSpan.FromSeconds(10));
+            return await response.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+
+        [Fact]
+        public async Task ContainerReconcile_IsSpacedOnlyOnceOneHasSucceeded()
+        {
+            var routes = new DemiurgeRoutes(null!);
+            int runs = 0;
+            Task<bool> Attempt(bool ok) { Interlocked.Increment(ref runs); return Task.FromResult(ok); }
+
+            // Start-up: desktops are not there yet, so each read tries again instead of trusting the snapshot.
+            await routes.RefreshContainersCoalesced(() => Attempt(false));
+            await routes.RefreshContainersCoalesced(() => Attempt(false));
+            Assert.Equal(2, runs);
+
+            // Reads arriving together share one attempt.
+            var hold = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            Task first = routes.RefreshContainersCoalesced(() => { Interlocked.Increment(ref runs); return hold.Task; });
+            Task second = routes.RefreshContainersCoalesced(() => Attempt(true));
+            Assert.Same(first, second);
+            hold.SetResult(true);
+            await first;
+            Assert.Equal(3, runs);
+
+            // Once one has succeeded, the next waits for the interval.
+            Assert.True(routes.RefreshContainersCoalesced(() => Attempt(true)).IsCompletedSuccessfully);
+            Assert.Equal(3, runs);
         }
 
         [Theory]

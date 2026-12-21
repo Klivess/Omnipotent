@@ -129,19 +129,22 @@ namespace Omnipotent.Services.Demiurge
         /// <summary>
         /// The reconcile behind /demiurge/containers: joins the one already running, starts one when the
         /// last began over <see cref="ContainerRefreshInterval"/> ago, and otherwise returns at once.
+        /// The interval applies only once a reconcile has succeeded: during start-up attempts fail at
+        /// once, and spacing them would leave every read in between on the pre-startup snapshot.
         /// </summary>
-        private Task RefreshContainersCoalesced()
+        internal Task RefreshContainersCoalesced(Func<Task<bool>> reconcile)
         {
             lock (containerRefreshGate)
             {
                 if (containerRefresh is { IsCompleted: false }) return containerRefresh;
-                if (DateTime.UtcNow - lastContainerRefreshStartUtc < ContainerRefreshInterval) return Task.CompletedTask;
+                if (containerRegistryRefreshed && DateTime.UtcNow - lastContainerRefreshStartUtc < ContainerRefreshInterval)
+                    return Task.CompletedTask;
                 lastContainerRefreshStartUtc = DateTime.UtcNow;
                 // Nothing ambient (request trace, response-cache scope) may follow the background reconcile.
                 using (ExecutionContext.SuppressFlow())
                     containerRefresh = Task.Run(async () =>
                     {
-                        if (await parent.RefreshDesktopRegistryAsync()) containerRegistryRefreshed = true;
+                        if (await reconcile()) containerRegistryRefreshed = true;
                     });
                 return containerRefresh;
             }
@@ -969,29 +972,8 @@ namespace Omnipotent.Services.Demiurge
                     DateTime? to = ParseTimestamp(req.userParameters?.Get("to"));
 
                     string fileName = $"steward-{Sanitize(steward!.Name)}-history-{DateTime.UtcNow:yyyyMMdd-HHmmss}.csv";
-                    var headers = new NameValueCollection
-                    {
-                        ["Content-Disposition"] = $"attachment; filename=\"{fileName}\"",
-                        ["X-Content-Type-Options"] = "nosniff",
-                        ["Cache-Control"] = "no-store",
-                    };
-                    // Streamed row by row: a long-running Steward's log reaches hundreds of MB, and the
-                    // export used to hold it in memory three times over (string, bytes, BOM copy).
-                    // The row count is no longer known before the body starts, so there is no count header.
-                    using Stream output = req.PrepareStreamResponse("text/csv; charset=utf-8", -1, HttpStatusCode.OK, headers);
-                    try
-                    {
-                        await WriteEventsCsvAsync(output, parent.EventLog.EnumerateRange(steward.StewardID, from, to));
-                    }
-                    catch (Exception ex) when (ex is IOException or HttpListenerException or ObjectDisposedException)
-                    {
-                        if (req.Trace != null) req.Trace.ClientDisconnected = true;
-                    }
-                    catch (Exception ex)
-                    {
-                        // The 200 and part of the body are already out; the truncated file is all that can be sent.
-                        _ = parent.ServiceLogError(ex, "Demiurge: history export failed partway");
-                    }
+                    await SendHistoryCsvAsync(req, fileName, parent.EventLog.EnumerateRange(steward.StewardID, from, to),
+                        ex => _ = parent.ServiceLogError(ex, "Demiurge: history export failed partway"));
                 }
                 catch (Exception ex) { await Err(req, ex); }
             }, HttpMethod.Get, DemiurgePerms.DetailsRead);
@@ -1560,12 +1542,12 @@ namespace Omnipotent.Services.Demiurge
                 try
                 {
                     if (!RequireSteward(req, out var steward)) return;
-                    // Never serve the persisted pre-startup snapshot: the first read waits for a live
-                    // reconcile, which also adopts a surviving labelled Docker desktop whose registry
-                    // entry was lost. After that the registry is served at once and a reconcile runs
-                    // in the background at most every 30 s, shared by every panel asking, rather than
-                    // each request queueing up to 20 s behind Docker and the hourly reap.
-                    var refresh = RefreshContainersCoalesced();
+                    // Until a live reconcile has succeeded, every read waits for one rather than trust the
+                    // persisted pre-startup snapshot; it also adopts a surviving labelled Docker desktop
+                    // whose registry entry was lost. After that the registry is served at once and a
+                    // reconcile runs in the background at most every 30 s, shared by every panel asking,
+                    // rather than each request queueing up to 20 s behind Docker and the hourly reap.
+                    var refresh = RefreshContainersCoalesced(() => parent.RefreshDesktopRegistryAsync());
                     if (!containerRegistryRefreshed) await refresh;
                     var containers = (parent.Desktops?.Registry.ForSteward(steward!.StewardID) ?? new())
                         .Select(c => new { c.ContainerID, c.AgentID, c.Width, c.Height, c.Lost, c.Suspended }).ToList();
@@ -2292,6 +2274,70 @@ namespace Omnipotent.Services.Demiurge
             if (string.IsNullOrEmpty(field)) return "";
             bool mustQuote = field.IndexOfAny(new[] { ',', '"', '\n', '\r' }) >= 0;
             return mustQuote ? "\"" + field.Replace("\"", "\"\"") + "\"" : field;
+        }
+
+        /// <summary>
+        /// Streams the history CSV row by row: a long-running Steward's log reaches hundreds of MB, and
+        /// the export used to hold it in memory three times over (string, bytes, BOM copy). The row count
+        /// is not known before the body starts, so there is no count header. A log that cannot be opened
+        /// throws before the response starts, so the route still answers 500. One that fails partway cuts
+        /// the connection: ending the body normally would hand the page a short file that looks complete.
+        /// </summary>
+        internal static async Task SendHistoryCsvAsync(Services.KliveAPI.KliveAPI.UserRequest req, string fileName,
+            IEnumerable<StewardEvent> events, Action<Exception> failedPartway)
+        {
+            using var rows = new HistoryRows(events);
+            var headers = new NameValueCollection
+            {
+                ["Content-Disposition"] = $"attachment; filename=\"{fileName}\"",
+                ["X-Content-Type-Options"] = "nosniff",
+                ["Cache-Control"] = "no-store",
+            };
+            Stream output = req.PrepareStreamResponse("text/csv; charset=utf-8", -1, HttpStatusCode.OK, headers);
+            try
+            {
+                if (!string.Equals(req.req.HttpMethod, "HEAD", StringComparison.OrdinalIgnoreCase))
+                    await WriteEventsCsvAsync(output, rows.Read());
+                await output.DisposeAsync();
+            }
+            catch (Exception ex)
+            {
+                // Reading the log and writing the response throw the same types, so ask which side failed.
+                if (rows.ReadFailure == null && ex is (IOException or HttpListenerException or ObjectDisposedException))
+                {
+                    if (req.Trace != null) req.Trace.ClientDisconnected = true;
+                }
+                else failedPartway(rows.ReadFailure ?? ex);
+                try { req.context.Response.Abort(); } catch { /* already torn down */ }
+            }
+        }
+
+        /// <summary>Reads the first event on construction and remembers a failure of the source itself.</summary>
+        private sealed class HistoryRows : IDisposable
+        {
+            private readonly IEnumerator<StewardEvent> source;
+            private bool hasCurrent;
+
+            public Exception? ReadFailure { get; private set; }
+
+            public HistoryRows(IEnumerable<StewardEvent> events)
+            {
+                source = events.GetEnumerator();
+                try { hasCurrent = source.MoveNext(); }
+                catch { source.Dispose(); throw; }
+            }
+
+            public IEnumerable<StewardEvent> Read()
+            {
+                while (hasCurrent)
+                {
+                    yield return source.Current;
+                    try { hasCurrent = source.MoveNext(); }
+                    catch (Exception ex) { ReadFailure = ex; throw; }
+                }
+            }
+
+            public void Dispose() => source.Dispose();
         }
 
         /// <summary>Writes the history CSV one row at a time; nothing but the current row is held in memory.</summary>
