@@ -140,6 +140,7 @@ public class CS2AuditFixTests
         if (request.Method == HttpMethod.Post && path == "/api/v1/listings/buy" && body!.Contains("\"2\"")) return FakeHttpHandler.Json("{\"message\":\"purchased\"}");
         if (request.Method == HttpMethod.Post && path == "/api/v1/listings/buy") throw new TaskCanceledException("The request was canceled due to the configured HttpClient.Timeout of 25 seconds elapsing.");
         if (path == "/api/v1/me/trades") return FakeHttpHandler.Json(trades());
+        if (path == "/api/v1/listings/1" && listingState?.Invoke() == "404") return FakeHttpHandler.Json("{\"message\":\"not found\"}", HttpStatusCode.NotFound);
         if (path == "/api/v1/listings/1") return FakeHttpHandler.Json(CS2Fixtures.Listing("1", Item, 1000, 1500, state: listingState?.Invoke() ?? "sold"));
         return FakeHttpHandler.Json("{\"message\":\"unexpected\"}", HttpStatusCode.NotFound);
     });
@@ -163,7 +164,7 @@ public class CS2AuditFixTests
     [Fact]
     public async Task AnUnansweredPurchaseIsNotRetriedUntilSettledAndAListingStillUpMeansNotBought()
     {
-        string state = "sold"; // tells nothing until it reads "listed"
+        string state = "sold"; // tells nothing this early, until it reads "listed"
         var csfloat = CSFloatWhoseBuyTimesOut(() => "{\"trades\":[]}", () => Volatile.Read(ref state));
         var host = new FakeSnipeHost(csfloat, new FakeHttpHandler((_, _) => FakeHttpHandler.Json("{\"data\":{\"success\":false}}")));
         var engine = new SnipeEngine(host) { UnknownPurchaseChecks = ManyChecks };
@@ -197,7 +198,7 @@ public class CS2AuditFixTests
     [Fact]
     public async Task AnUnansweredPurchaseCountsAsAHeldUnitUntilItIsSettled()
     {
-        string state = "sold"; // tells nothing until it reads "listed"
+        string state = "sold"; // tells nothing this early, until it reads "listed"
         var (host, csfloat) = HostWhoseFirstBuyTimesOut(() => "{\"trades\":[]}", () => Volatile.Read(ref state));
         host.Settings.MaxUnitsPerItem = 1;
         var engine = new SnipeEngine(host) { UnknownPurchaseChecks = ManyChecks };
@@ -212,6 +213,90 @@ public class CS2AuditFixTests
         await Eventually(() => host.NotBought.ToArray().Any(n => n.Listing.Id == "1" && n.Why.Contains("unanswered")));
         Assert.True(await Buy(engine, host, "2"));
         Assert.Equal(2, Buys(csfloat));
+    }
+
+    [Theory]
+    [InlineData("sold")]
+    [InlineData("404")]
+    public async Task AnUnansweredPurchaseWhoseListingIsGoneWithNoTradeIsReleasedAfterTheLateCheck(string state)
+    {
+        var (host, csfloat) = HostWhoseFirstBuyTimesOut(() => "{\"trades\":[{\"id\":\"t9\",\"contract_id\":\"9\",\"state\":\"queued\"}]}", () => state);
+        host.Settings.MaxUnitsPerItem = 1;
+        var engine = new SnipeEngine(host)
+        {
+            UnknownPurchaseChecks = new[] { TimeSpan.FromMilliseconds(10), TimeSpan.FromMilliseconds(10), TimeSpan.FromSeconds(3), Never },
+            UnknownPurchaseConclusiveAfter = TimeSpan.FromSeconds(2),
+        };
+
+        Assert.False(await Buy(engine, host, "1"));
+        Assert.False(await Buy(engine, host, "2")); // an early "gone" proves nothing, so the unit still counts
+        Assert.Equal(1, Buys(csfloat));
+
+        await Eventually(() => host.NotBought.ToArray().Any(n => n.Listing.Id == "1" && n.Why.Contains("no trade for it")));
+        Assert.True(await Buy(engine, host, "2"));
+        Assert.Equal(2, Buys(csfloat));
+        Assert.DoesNotContain(host.Purchased, p => p.Listing.Id == "1");
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task APurchaseWhoseTradesCannotBeReadSettlesOnceTheyCan(bool wentThrough)
+    {
+        bool down = true;
+        var (host, csfloat) = HostWhoseFirstBuyTimesOut(() => Volatile.Read(ref down)
+            ? throw new HttpRequestException("CSFloat is down")
+            : wentThrough ? "{\"trades\":[{\"id\":\"t1\",\"contract_id\":\"1\",\"state\":\"queued\"}]}" : "{\"trades\":[]}");
+        host.Settings.MaxUnitsPerItem = 1;
+        var engine = new SnipeEngine(host)
+        {
+            UnknownPurchaseChecks = new[] { TimeSpan.FromMilliseconds(10), TimeSpan.FromMilliseconds(10) },
+            UnknownPurchaseConclusiveAfter = TimeSpan.FromMilliseconds(10),
+            UnknownPurchaseSlowInterval = TimeSpan.FromMilliseconds(30),
+        };
+        int Reads() => csfloat.Count(url => url.Contains("/me/trades"));
+
+        Assert.False(await Buy(engine, host, "1"));
+        await Eventually(() => Reads() >= 5); // well past the scheduled checks
+        Assert.False(await Buy(engine, host, "2"));
+        Assert.Equal(1, Buys(csfloat));
+        Assert.Single(host.Errors.ToArray(), e => e.Contains("Couldn't tell"));
+
+        Volatile.Write(ref down, false);
+        if (wentThrough)
+        {
+            await Eventually(() => host.Purchased.Count == 1);
+            Assert.Equal("1", host.Purchased[0].Listing.Id);
+            return;
+        }
+        await Eventually(() => host.NotBought.ToArray().Any(n => n.Listing.Id == "1"));
+        Assert.True(await Buy(engine, host, "2"));
+    }
+
+    [Fact]
+    public async Task AFullPageOfNewerTradesDoesNotProveTheListingWasNotBought()
+    {
+        DateTime oldest = DateTime.UtcNow.AddHours(1);
+        string Page() => new JObject
+        {
+            ["trades"] = new JArray(Enumerable.Range(0, 100).Select(i => new JObject
+            {
+                ["id"] = "t" + i,
+                ["contract_id"] = "x" + i,
+                ["created_at"] = (i == 99 ? oldest : DateTime.UtcNow.AddHours(1)).ToString("o"),
+            })),
+        }.ToString();
+        string page = Page();
+        var (host, csfloat) = HostWhoseFirstBuyTimesOut(() => Volatile.Read(ref page));
+        var engine = new SnipeEngine(host) { UnknownPurchaseChecks = ManyChecks, UnknownPurchaseConclusiveAfter = TimeSpan.Zero };
+
+        Assert.False(await Buy(engine, host, "1"));
+        await Eventually(() => csfloat.Count(url => url.Contains("/me/trades")) >= 5);
+        Assert.Empty(host.NotBought.ToArray());
+
+        oldest = DateTime.UtcNow.AddHours(-1);
+        Volatile.Write(ref page, Page());
+        await Eventually(() => host.NotBought.ToArray().Any(n => n.Listing.Id == "1"));
     }
 
     [Fact]
