@@ -2,6 +2,9 @@ using Microsoft.Data.Sqlite;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using Omnipotent.Services.OmniDefence;
+using System.Net;
+using System.Net.Sockets;
+using ApiService = Omnipotent.Services.KliveAPI.KliveAPI;
 
 namespace Omnipotent.Tests.AuditFixes.P044_OmniDefence;
 
@@ -171,7 +174,28 @@ public sealed class OmniDefenceAuditFixTests : IDisposable
         await store.ShutdownAsync();
     }
 
-    // ---- I0958: scans only public addresses ----
+    // ---- I0958: scans only public addresses, and not the server's own network ----
+
+    private static readonly (IPAddress, int)[] HomeNetwork =
+    {
+        (IPAddress.Loopback, 8), (IPAddress.IPv6Loopback, 128), (IPAddress.Parse("192.168.1.10"), 24),
+        (IPAddress.Parse("81.2.69.142"), 24), (IPAddress.Parse("fe80::5%4"), 64),
+        (IPAddress.Parse("2a00:1450:1:2::10"), 64), (IPAddress.Parse("2a00:1450:9:9::20"), 128),
+        (IPAddress.Parse("2a01:4f8:0:1230::1"), 60),
+    };
+
+    [Theory]
+    [InlineData("81.2.69.142", false)]            // the machine's own public IPv4
+    [InlineData("::ffff:81.2.69.142", false)]
+    [InlineData("81.2.69.143", true)]             // a stranger at the same provider
+    [InlineData("2a00:1450:1:2::10", false)]      // its own IPv6
+    [InlineData("2a00:1450:1:2:abcd::1", false)]  // a device on the same /64
+    [InlineData("2a00:1450:1:3::1", true)]
+    [InlineData("2a00:1450:9:9:1::1", false)]     // reported as /128, on the same /64 all the same
+    [InlineData("2a01:4f8:0:123f::1", false)]     // inside the /60
+    [InlineData("2a01:4f8:0:1240::1", true)]
+    public void ScanTarget_RefusesTheServersOwnNetwork(string raw, bool allowed) =>
+        Assert.Equal(allowed, OmniDefenceRoutes.TryParseScanTarget(raw, HomeNetwork, out _));
 
     [Theory]
     [InlineData("127.0.0.1")]
@@ -190,7 +214,7 @@ public sealed class OmniDefenceAuditFixTests : IDisposable
     [InlineData("2002:c0a8:0101::1")]
     [InlineData("example.com")]
     public void ScanTarget_RefusesNonPublicTargets(string raw) =>
-        Assert.False(OmniDefenceRoutes.TryParseScanTarget(raw, out _));
+        Assert.False(OmniDefenceRoutes.TryParseScanTarget(raw, HomeNetwork, out _));
 
     [Theory]
     [InlineData("8.8.8.8", "8.8.8.8")]
@@ -199,7 +223,7 @@ public sealed class OmniDefenceAuditFixTests : IDisposable
     [InlineData("2001:4860:4860:0:0:0:0:8888", "2001:4860:4860::8888")]
     public void ScanTarget_AcceptsPublicAddressesInOneForm(string raw, string expected)
     {
-        Assert.True(OmniDefenceRoutes.TryParseScanTarget(raw, out string ip));
+        Assert.True(OmniDefenceRoutes.TryParseScanTarget(raw, HomeNetwork, out string ip));
         Assert.Equal(expected, ip);
     }
 
@@ -227,6 +251,38 @@ public sealed class OmniDefenceAuditFixTests : IDisposable
         Assert.Equal(JTokenType.Null, first[fields.IndexOf("profileName")]!.Type);
         Assert.Equal(JTokenType.Null, first[fields.IndexOf("notes")]!.Type);
         Assert.Equal(-0.1, first[fields.IndexOf("lon")]!.Value<double>());
+    }
+
+    [Theory]
+    [InlineData("Residential,Authenticated,RealInput", "Human", "Residential,RealInput")]
+    [InlineData("Authenticated,Website", "LikelyHuman", "Website")]
+    public void OverviewOnly_DoesNotSayWhichAddressIsTheOwners(string tags, string expectedClass, string expectedTags)
+    {
+        var owner = new IpRecord { Ip = "203.0.113.7", Classification = "Owner", ClassConfidence = 1.0, ClassTags = tags };
+        var visitor = new IpRecord { Ip = "203.0.113.8", Classification = "VulnScanner", ClassConfidence = 0.99, ClassTags = "Tor" };
+
+        var row = JObject.FromObject(owner);
+        OmniDefenceRoutes.OverviewOnly(row);
+        Assert.Equal(expectedClass, row[nameof(IpRecord.Classification)]!.Value<string>());
+        Assert.Equal(expectedTags, row[nameof(IpRecord.ClassTags)]!.Value<string>());
+        var other = JObject.FromObject(visitor);
+        OmniDefenceRoutes.OverviewOnly(other);
+        Assert.Equal("VulnScanner", other[nameof(IpRecord.Classification)]!.Value<string>());
+        Assert.Equal(other[nameof(IpRecord.ClassConfidence)]!.Value<double>(), row[nameof(IpRecord.ClassConfidence)]!.Value<double>());
+
+        string limited = JsonConvert.SerializeObject(OmniDefenceRoutes.CompactIpMap(new[] { owner }, null, 0, whole: false));
+        Assert.Contains($"\"{expectedClass}\",0.9,\"{expectedTags}\"", limited);
+        Assert.DoesNotContain("Owner", limited);
+        Assert.DoesNotContain("Authenticated", limited);
+        Assert.Contains("\"Owner\",1.0", JsonConvert.SerializeObject(OmniDefenceRoutes.CompactIpMap(new[] { owner }, null, 0)));
+
+        string overview = "{\"asOfUtc\":\"2026-12-01T10:00:00.1234567+00:00\",\"review\":{\"hostileAnswered\":[],\"benignPenalised\":["
+            + "{\"ip\":\"203.0.113.7\",\"classification\":\"Owner\",\"confidence\":1.0,\"reason\":\"private\",\"tags\":\"" + tags + "\"}]}}";
+        string shown = OmniDefenceRoutes.OverviewWithoutOwners(overview);
+        Assert.Contains("\"asOfUtc\":\"2026-12-01T10:00:00.1234567+00:00\"", shown);
+        Assert.Contains("203.0.113.7", shown);
+        Assert.DoesNotContain("Owner", shown);
+        Assert.DoesNotContain("private", shown);
     }
 
     // ---- I0973: CSV cells cannot run as formulas ----
@@ -264,6 +320,81 @@ public sealed class OmniDefenceAuditFixTests : IDisposable
         var parsed = JArray.Parse(System.Text.Encoding.UTF8.GetString(json.ToArray()));
         Assert.Single(parsed);
         Assert.Equal("203.0.113.6", parsed[0]["ip"]!.Value<string>());
+        await store.ShutdownAsync();
+    }
+
+    // Yields 5,000 rows, then counts for hours: past the deadline with part of the body sent.
+    private const string StallsAfterSomeRows =
+        "SELECT 'a long enough cell to fill the write buffer' AS cell FROM (WITH RECURSIVE a(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM a WHERE x < 5000) SELECT x FROM a) "
+        + "UNION ALL SELECT CAST(COUNT(*) AS TEXT) FROM (WITH RECURSIVE b(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM b) SELECT x FROM b)";
+
+    [Theory]
+    [InlineData("csv")]
+    [InlineData("json")]
+    public async Task Export_CutShort_IsAFailedDownloadAndLogged(string format)
+    {
+        var store = await NewStoreAsync();
+        var logged = new List<Exception>();
+        await Assert.ThrowsAnyAsync<HttpRequestException>(() => ServeAsync(req => OmniDefenceRoutes.SendExportAsync(
+            store, req, StallsAfterSomeRows, format, TimeSpan.FromSeconds(1),
+            (ex, _) => { logged.Add(ex); return Task.CompletedTask; })));
+        Assert.IsAssignableFrom<OperationCanceledException>(Assert.Single(logged));
+        await store.ShutdownAsync();
+    }
+
+    [Theory]
+    [InlineData("csv")]
+    [InlineData("json")]
+    public async Task Export_Whole_CompletesTheDownload(string format)
+    {
+        var store = await NewStoreAsync();
+        var (status, body) = await ServeAsync(req => OmniDefenceRoutes.SendExportAsync(
+            store, req, "SELECT 1 AS n UNION ALL SELECT 2", format, TimeSpan.FromSeconds(10), (ex, _) => throw ex));
+        Assert.Equal(HttpStatusCode.OK, status);
+        Assert.Equal(format == "csv" ? "n\n1\n2\n" : "[{\"n\":1},{\"n\":2}]", body.Replace("\r\n", "\n"));
+        await store.ShutdownAsync();
+    }
+
+    private static async Task<(HttpStatusCode, string)> ServeAsync(Func<ApiService.UserRequest, Task> handler)
+    {
+        var portProbe = new TcpListener(IPAddress.Loopback, 0);
+        portProbe.Start();
+        int port = ((IPEndPoint)portProbe.LocalEndpoint).Port;
+        portProbe.Stop();
+        using var listener = new HttpListener();
+        listener.Prefixes.Add($"http://127.0.0.1:{port}/");
+        listener.Start();
+        using var client = new HttpClient();
+        async Task<(HttpStatusCode, string)> Fetch()
+        {
+            using var response = await client.GetAsync($"http://127.0.0.1:{port}/omnidefence/export");
+            return (response.StatusCode, await response.Content.ReadAsStringAsync());
+        }
+        Task<(HttpStatusCode, string)> fetch = Fetch();
+        HttpListenerContext context = await listener.GetContextAsync().WaitAsync(TimeSpan.FromSeconds(10));
+        await handler(new ApiService.UserRequest { route = "/omnidefence/export", req = context.Request, context = context })
+            .WaitAsync(TimeSpan.FromSeconds(20));
+        return await fetch.WaitAsync(TimeSpan.FromSeconds(10));
+    }
+
+    // ---- I0963: the read deadline stops a statement that has not returned a row yet ----
+
+    [Fact]
+    public async Task BoundedRead_InterruptsAStatementBeforeItsFirstRow()
+    {
+        var store = await NewStoreAsync();
+        const string endless = "WITH RECURSIVE a(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM a) SELECT COUNT(*) AS n FROM a";
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        using (var deadline = new CancellationTokenSource(TimeSpan.FromMilliseconds(300)))
+        {
+            Task read = Task.Run(() => store.QueryBoundedAsync(endless, new(), deadline.Token));
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => read.WaitAsync(TimeSpan.FromSeconds(20)));
+        }
+        Assert.True(clock.Elapsed < TimeSpan.FromSeconds(10), $"took {clock.Elapsed}");
+
+        // The slot and the pooled connection are both good for the next read.
+        var rows = await store.QueryBoundedAsync("SELECT 7 AS n", new(), CancellationToken.None);
+        Assert.Equal(7L, rows.Single()["n"]);
         await store.ShutdownAsync();
     }
 

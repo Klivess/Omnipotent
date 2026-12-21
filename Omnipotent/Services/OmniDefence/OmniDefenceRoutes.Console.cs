@@ -37,7 +37,8 @@ namespace Omnipotent.Services.OmniDefence
         /// holds the rest. Coordinates are rounded to about 100 m and scores to one decimal: the map
         /// cannot show finer, and the digits were a large share of the payload. Without
         /// <paramref name="whole"/> (a caller with the overview permission but not traffic.read) the rows
-        /// leave out the linked profile, notes and block reason, and coordinates are rounded to ~10 km.
+        /// leave out the linked profile, notes and block reason, the class and tags do not say whose an
+        /// address is (see <see cref="NeutralClassification"/>), and coordinates are rounded to ~10 km.
         /// </summary>
         internal static object CompactIpMap(IEnumerable<IpRecord> records, long? since, long nowUtc, bool whole = true)
         {
@@ -55,11 +56,14 @@ namespace Omnipotent.Services.OmniDefence
             var rows = new List<object?[]>(picked.Count);
             foreach (var r in picked)
             {
+                var (classification, confidence, tags) = whole
+                    ? (r.Classification, Round(r.ClassConfidence, 2), r.ClassTags)
+                    : NeutralClassification(r.Classification, r.ClassConfidence, r.ClassTags);
                 rows.Add(new object?[]
                 {
                     r.Ip, r.FirstSeen, r.LastSeen, r.TotalRequests, r.UnauthAttempts, r.DenyCount, Math.Round(r.ThreatScore, 1), r.Status,
                     r.Country, r.City, r.Region, r.AsName, r.Isp, r.Org, r.Asn, Round(r.Latitude, geoDigits), Round(r.Longitude, geoDigits),
-                    whole ? r.AssociatedProfileName : null, whole ? r.AssociatedProfileRank : null, r.Classification, Round(r.ClassConfidence, 2), r.ClassTags, r.ClassUpdatedUtc, whole ? r.Notes : null,
+                    whole ? r.AssociatedProfileName : null, whole ? r.AssociatedProfileRank : null, classification, confidence, tags, r.ClassUpdatedUtc, whole ? r.Notes : null,
                     r.IsHosting, r.IsProxy, r.IsMobile, whole ? r.LastBlockReason : null,
                 });
             }

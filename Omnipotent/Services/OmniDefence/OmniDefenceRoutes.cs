@@ -4,8 +4,10 @@ using Newtonsoft.Json.Linq;
 using Omnipotent.Profiles;
 using Omnipotent.Services.KliveAPI;
 using Omnipotent.Services.KliveAPI.Caching;
+using Omnipotent.Services.OmniDefence.Fingerprint;
 using System.Collections.Specialized;
 using System.Net;
+using System.Net.NetworkInformation;
 using System.Text;
 using Omnipotent.Profiles.Permissions;
 
@@ -104,6 +106,7 @@ namespace Omnipotent.Services.OmniDefence
                     await req.ReturnResponse("{\"pending\":true}", "application/json", null, HttpStatusCode.ServiceUnavailable);
                     return;
                 }
+                if (!req.Can(OmniDefencePerms.TrafficRead)) json = OverviewWithoutOwners(json);
                 await req.ReturnResponse(json, "application/json");
             }, HttpMethod.Get, OmniDefencePerms.OverviewView);
 
@@ -330,9 +333,9 @@ namespace Omnipotent.Services.OmniDefence
                 if (string.IsNullOrEmpty(raw)) { await req.ReturnResponse("Missing ip", "text/plain", null, HttpStatusCode.BadRequest); return; }
                 // Only a public address, written out in full: a hostname, loopback or LAN address would
                 // map ports on the server itself or the home network, which the internet cannot see.
-                if (!TryParseScanTarget(raw, out string ip))
+                if (!TryParseScanTarget(raw, LocalAddresses(), out string ip))
                 {
-                    await req.ReturnResponse("Only a public IP address can be scanned", "text/plain", null, HttpStatusCode.BadRequest);
+                    await req.ReturnResponse("Only a public IP address outside this server's own network can be scanned", "text/plain", null, HttpStatusCode.BadRequest);
                     return;
                 }
                 if (!parent.TryAcquireScanSlot(ip))
@@ -475,11 +478,11 @@ namespace Omnipotent.Services.OmniDefence
                 await req.ReturnResponse("{\"ok\":true}", "application/json");
             }, HttpMethod.Post, OmniDefencePerms.HoneypotsManage);
 
-            // Profiles overview: the last `days` (default 30, at most 365) from the utc_ts index. Over the
+            // Profiles overview: the last `days` (default 30, at most 90) from the utc_ts index. Over the
             // whole log the grouping walked every profiled row ever logged on an unbounded read slot.
             await parent.CreateAPIRoute("/omnidefence/profiles", async req =>
             {
-                int days = int.TryParse(req.userParameters.Get("days"), out int d) ? Math.Clamp(d, 1, 365) : 30;
+                int days = int.TryParse(req.userParameters.Get("days"), out int d) ? Math.Clamp(d, 1, MaxProfilesDays) : 30;
                 long since = DateTimeOffset.UtcNow.ToUnixTimeSeconds() - days * 86_400L;
                 await ReplyBoundedAsync(req, async ct => JsonConvert.SerializeObject(await parent.Store.QueryBoundedAsync(
                     ProfilesSql, new() { ["$since"] = since }, ct)));
@@ -556,25 +559,8 @@ namespace Omnipotent.Services.OmniDefence
                 string sql = table == "requests" && !includeBodies
                     ? $"SELECT {ExportRequestColumns} FROM requests ORDER BY rowid DESC LIMIT {ExportRowLimit}"
                     : $"SELECT * FROM {table} ORDER BY rowid DESC LIMIT {ExportRowLimit}";
-                using var deadline = new CancellationTokenSource(ExportDeadline);
-                bool started = false;
-                try
-                {
-                    await parent.Store.StreamBoundedAsync(sql, new(), (reader, ct) =>
-                    {
-                        Stream output = req.PrepareStreamResponse(format == "csv" ? "text/csv" : "application/json", -1);
-                        started = true;
-                        return format == "csv" ? WriteCsvAsync(reader, output, ct) : WriteJsonAsync(reader, output, ct);
-                    }, deadline.Token);
-                }
-                catch (Exception ex) when (!started && (ex is TimeoutException || ex is OperationCanceledException))
-                {
-                    await req.ReturnResponse("OmniDefence is busy; try the export again shortly.", "text/plain", null, HttpStatusCode.ServiceUnavailable);
-                }
-                catch (OperationCanceledException) when (started)
-                {
-                    // Past the deadline mid-stream: the file ends where it stopped; the headers are long sent.
-                }
+                await SendExportAsync(parent.Store, req, sql, format, ExportDeadline,
+                    (ex, message) => parent.ServiceLogError(ex, message));
             }, HttpMethod.Get, OmniDefencePerms.DataExport);
 
             await RegisterFingerprintRoutesAsync(parent);
@@ -967,6 +953,43 @@ namespace Omnipotent.Services.OmniDefence
         private const int ExportRowLimit = 50_000;
         private static readonly TimeSpan ExportDeadline = TimeSpan.FromMinutes(5);
 
+        /// <summary>Widest window /omnidefence/profiles groups over: well short of the whole retained log.</summary>
+        private const int MaxProfilesDays = 90;
+
+        /// <summary>
+        /// Streams one export. Once the body has started, a failure (the deadline, a database error)
+        /// drops the connection: ending the body normally would hand over a short file that looks whole.
+        /// </summary>
+        internal static async Task SendExportAsync(OmniDefenceStore store, KliveAPI.KliveAPI.UserRequest req, string sql,
+            string format, TimeSpan timeLimit, Func<Exception, string, Task> logError)
+        {
+            using var deadline = new CancellationTokenSource(timeLimit);
+            bool started = false;
+            try
+            {
+                await store.StreamBoundedAsync(sql, new(), (reader, ct) =>
+                {
+                    Stream output = req.PrepareStreamResponse(format == "csv" ? "text/csv" : "application/json", -1);
+                    started = true;
+                    return format == "csv" ? WriteCsvAsync(reader, output, ct) : WriteJsonAsync(reader, output, ct);
+                }, deadline.Token);
+            }
+            catch (Exception ex) when (!started && (ex is TimeoutException || ex is OperationCanceledException))
+            {
+                await req.ReturnResponse("OmniDefence is busy; try the export again shortly.", "text/plain", null, HttpStatusCode.ServiceUnavailable);
+            }
+            catch (Exception ex) when (started)
+            {
+                try { req.context.Response.Abort(); } catch { }
+                if (ex is HttpListenerException or IOException or ObjectDisposedException)
+                {
+                    if (req.Trace != null) req.Trace.ClientDisconnected = true; // the caller hung up
+                    return;
+                }
+                await logError(ex, "OmniDefence export stopped partway; the download was cut off");
+            }
+        }
+
         /// <summary>The request log's columns without body_text and headers_json (up to 96 KB a row).</summary>
         private const string ExportRequestColumns = "id, utc_ts, ip, method, route, query, status_code, duration_ms, profile_id, profile_name, profile_rank, perm_required, perm_key, matched_route, body_hash, body_length, body_truncated, user_agent, deny_reason, request_origin, client_page";
 
@@ -986,10 +1009,11 @@ namespace Omnipotent.Services.OmniDefence
             return -1;
         }
 
-        /// <summary>The rows as CSV, one line at a time; nothing at all when there are none (as before).</summary>
+        /// <summary>The rows as CSV, one line at a time; nothing at all when there are none (as before).
+        /// The output is closed only once every row is written, never on a failure (see <see cref="SendExportAsync"/>).</summary>
         internal static async Task WriteCsvAsync(SqliteDataReader reader, Stream output, CancellationToken ct)
         {
-            await using var writer = new StreamWriter(output, new UTF8Encoding(false), 64 * 1024);
+            var writer = new StreamWriter(output, new UTF8Encoding(false), 64 * 1024);
             int queryColumn = ColumnIndex(reader, "query");
             var line = new StringBuilder();
             bool header = false;
@@ -1013,14 +1037,15 @@ namespace Omnipotent.Services.OmniDefence
                 }
                 await writer.WriteLineAsync(line, ct);
             }
-            await writer.FlushAsync(ct);
+            await writer.DisposeAsync();
         }
 
-        /// <summary>The rows as a JSON array of objects keyed by column name, written as they are read.</summary>
+        /// <summary>The rows as a JSON array of objects keyed by column name, written as they are read.
+        /// As the CSV, closed only once whole: on a failure the open array is left open.</summary>
         internal static async Task WriteJsonAsync(SqliteDataReader reader, Stream output, CancellationToken ct)
         {
-            await using var writer = new StreamWriter(output, new UTF8Encoding(false), 64 * 1024);
-            using var json = new JsonTextWriter(writer);
+            var writer = new StreamWriter(output, new UTF8Encoding(false), 64 * 1024);
+            using var json = new JsonTextWriter(writer) { AutoCompleteOnClose = false, CloseOutput = false };
             int queryColumn = ColumnIndex(reader, "query");
             await json.WriteStartArrayAsync(ct);
             while (await reader.ReadAsync(ct))
@@ -1035,6 +1060,7 @@ namespace Omnipotent.Services.OmniDefence
             }
             await json.WriteEndArrayAsync(ct);
             await json.FlushAsync(ct);
+            await writer.DisposeAsync();
         }
 
         /// <summary>The query column of each row with credential values blanked: rows logged before
@@ -1051,8 +1077,9 @@ namespace Omnipotent.Services.OmniDefence
 
         /// <summary>
         /// An IP record as the overview permission alone may see it: the map, without who uses the
-        /// address (linked profile), Klives's notes and block reasons, reverse DNS, or coordinates
-        /// finer than about 10 km. The whole record is traffic.read, as on /omnidefence/ips.
+        /// address (linked profile, and the class and tag that say the same), Klives's notes and block
+        /// reasons, reverse DNS, or coordinates finer than about 10 km. The whole record is
+        /// traffic.read, as on /omnidefence/ips.
         /// </summary>
         internal static void OverviewOnly(JObject row)
         {
@@ -1067,23 +1094,97 @@ namespace Omnipotent.Services.OmniDefence
                 if (row[name] is JValue { Type: JTokenType.Float or JTokenType.Integer } value)
                     row[name] = Math.Round(value.Value<double>(), 1);
             }
+            NeutralClassification(row, nameof(IpRecord.Classification), nameof(IpRecord.ClassConfidence), nameof(IpRecord.ClassTags));
+        }
+
+        /// <summary>
+        /// A verdict without what it says about profiles. "Owner" means linked to a Klives-rank profile and
+        /// the "Authenticated" tag means a profile has used the address. An owner reads as the class any
+        /// person's browser gets (Human only with real input, as the classifier has it), and confidence is
+        /// kept to one decimal and at most 0.9 for every address, because an owner's is always exactly 1.
+        /// </summary>
+        internal static (string? Classification, double? Confidence, string? Tags) NeutralClassification(
+            string? classification, double? confidence, string? tags)
+        {
+            var kept = tags?.Split(',', StringSplitOptions.RemoveEmptyEntries).Where(t => t != "Authenticated").ToList();
+            if (string.Equals(classification, nameof(IpClass.Owner), StringComparison.OrdinalIgnoreCase))
+                classification = kept?.Contains("RealInput") == true ? nameof(IpClass.Human) : nameof(IpClass.LikelyHuman);
+            double? rounded = confidence.HasValue ? Math.Min(0.9, Math.Round(confidence.Value, 1)) : null;
+            return (classification, rounded, kept == null ? null : string.Join(",", kept));
+        }
+
+        private static void NeutralClassification(JObject row, string classField, string confidenceField, string tagsField)
+        {
+            var (cls, confidence, tags) = NeutralClassification(row.Value<string?>(classField),
+                row.Value<double?>(confidenceField), row.Value<string?>(tagsField));
+            row[classField] = cls;
+            row[confidenceField] = confidence;
+            row[tagsField] = tags;
+        }
+
+        /// <summary>The overview for a caller without traffic.read: the same, except that the addresses in its
+        /// review lists carry no owner class, "Authenticated" tag or block reason (see <see cref="OverviewOnly"/>).</summary>
+        internal static string OverviewWithoutOwners(string json)
+        {
+            using var reader = new JsonTextReader(new StringReader(json)) { DateParseHandling = DateParseHandling.None };
+            JObject overview = JObject.Load(reader);
+            foreach (string list in new[] { "hostileAnswered", "benignPenalised" })
+            {
+                foreach (var item in (overview["review"]?[list] as JArray ?? new JArray()).OfType<JObject>())
+                {
+                    NeutralClassification(item, "classification", "confidence", "tags");
+                    item["reason"] = JValue.CreateNull();
+                }
+            }
+            return overview.ToString(Formatting.None);
         }
 
         /// <summary>
         /// A scan target: a full IPv4 or IPv6 address, written back in its one canonical form (the
         /// scan rate limit is keyed on it), that is publicly routable. Hostnames, loopback, private,
-        /// shared, link-local, multicast and reserved addresses are refused.
+        /// shared, link-local, multicast and reserved addresses are refused, and so are this machine's
+        /// own addresses and its IPv6 neighbours (<paramref name="local"/>, see <see cref="IsOwnNetwork"/>).
         /// </summary>
-        internal static bool TryParseScanTarget(string raw, out string ip)
+        internal static bool TryParseScanTarget(string raw, IEnumerable<(IPAddress Address, int PrefixLength)> local, out string ip)
         {
             ip = "";
             string text = raw.Trim();
             if (!IsWholeAddress(text) || !IPAddress.TryParse(text, out var address)) return false;
             if (address.IsIPv4MappedToIPv6) address = address.MapToIPv4();
-            if (!IsPublicAddress(address)) return false;
+            if (!IsPublicAddress(address) || IsOwnNetwork(address, local)) return false;
             if (address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6) address.ScopeId = 0;
             ip = address.ToString();
             return true;
+        }
+
+        /// <summary>Every unicast address on this machine's interfaces, with its on-link prefix length.</summary>
+        private static List<(IPAddress Address, int PrefixLength)> LocalAddresses() =>
+            NetworkInterface.GetAllNetworkInterfaces()
+                .SelectMany(nic => nic.GetIPProperties().UnicastAddresses)
+                .Select(unicast => (unicast.Address, unicast.PrefixLength))
+                .ToList();
+
+        /// <summary>
+        /// Whether an address is one of <paramref name="local"/> or, for IPv6, on the same link as one.
+        /// Devices on the home LAN hold public IPv6 addresses from the server's own prefix, and a scan
+        /// from here reaches them without passing the router's inbound filter. A longer prefix than /64
+        /// (a DHCPv6 address is reported as /128) still counts as the /64 it was given from.
+        /// </summary>
+        internal static bool IsOwnNetwork(IPAddress target, IEnumerable<(IPAddress Address, int PrefixLength)> local)
+        {
+            byte[] wanted = target.GetAddressBytes();
+            foreach (var (address, prefixLength) in local)
+            {
+                byte[] own = address.GetAddressBytes(); // the bytes leave out the scope id
+                if (own.Length != wanted.Length) continue;
+                if (own.AsSpan().SequenceEqual(wanted)) return true;
+                if (own.Length != 16) continue;
+                int bits = prefixLength is > 0 and < 64 ? prefixLength : 64;
+                int whole = bits / 8, rest = bits % 8;
+                if (own.AsSpan(0, whole).SequenceEqual(wanted.AsSpan(0, whole))
+                    && (rest == 0 || (own[whole] ^ wanted[whole]) >> (8 - rest) == 0)) return true;
+            }
+            return false;
         }
 
         internal static bool IsPublicAddress(IPAddress address)

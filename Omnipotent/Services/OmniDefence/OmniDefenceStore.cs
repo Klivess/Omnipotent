@@ -491,7 +491,9 @@ namespace Omnipotent.Services.OmniDefence
         public long ReadPoolTimeouts => Interlocked.Read(ref readPoolTimeouts);
 
         /// <summary>Read for background snapshots. A saturated pool or slow scan has a firm
-        /// deadline, so one search cannot monopolize readers for minutes.</summary>
+        /// deadline, so one search cannot monopolize readers for minutes. Cancelling interrupts the
+        /// running statement: Microsoft.Data.Sqlite looks at the token only before a statement and
+        /// between rows, and a grouping or sort does all its work before the first row.</summary>
         private async Task<T> WithBoundedReadAsync<T>(Func<SqliteConnection, CancellationToken, Task<T>> work,
             CancellationToken cancellationToken)
         {
@@ -504,7 +506,14 @@ namespace Omnipotent.Services.OmniDefence
             {
                 using var conn = new SqliteConnection(readConnectionString);
                 await conn.OpenAsync(cancellationToken);
+                // Disposed before the connection goes back to the pool; Dispose waits for a running
+                // callback, so an interrupt can never reach the connection's next reader.
+                using var interrupt = cancellationToken.Register(() => SQLitePCL.raw.sqlite3_interrupt(conn.Handle));
                 return await work(conn, cancellationToken);
+            }
+            catch (SqliteException ex) when (ex.SqliteErrorCode == SQLitePCL.raw.SQLITE_INTERRUPT && cancellationToken.IsCancellationRequested)
+            {
+                throw new OperationCanceledException("OmniDefence read passed its deadline.", ex, cancellationToken);
             }
             finally { readGate.Release(); }
         }
