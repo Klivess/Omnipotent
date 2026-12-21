@@ -1569,7 +1569,26 @@ namespace Omnipotent.Services.KliveAgent
             var conversationId = $"discord-{channelId}";
             var response = await RunDurableAsync(message, conversationId, "Klives", background: false,
                 sourceChannel: AgentSourceChannel.Discord, allowAutoResume: true);
-            return response.Response;
+            return FitDiscordReply(response.Response, conversationId);
+        }
+
+        /// <summary>The bot sends the reply and a processing-time line as one message, and Discord refuses
+        /// anything over 2,000 characters.</summary>
+        internal const int DiscordReplyMaxChars = 1800;
+
+        /// <summary>The reply as it fits in one Discord message: a longer one is cut and ends with a link to
+        /// the conversation, which holds all of it.</summary>
+        internal static string FitDiscordReply(string reply, string conversationId)
+        {
+            if (reply == null || reply.Length <= DiscordReplyMaxChars) return reply;
+            string ending = $"…\n\nThe full reply is here: {ConversationLink(conversationId)}";
+            const string closeFence = "\n```";
+            int keep = Math.Max(0, DiscordReplyMaxChars - ending.Length - closeFence.Length);
+            if (keep > 0 && char.IsHighSurrogate(reply[keep - 1])) keep--;
+            string text = reply[..keep].TrimEnd();
+            // Cut inside a code block, the link would be shown as code and not be clickable.
+            if (Regex.Matches(text, "```").Count % 2 == 1) text += closeFence;
+            return text + ending;
         }
 
         // ── Conversation Management ──
@@ -1748,7 +1767,7 @@ namespace Omnipotent.Services.KliveAgent
         private static AgentPendingChatResponse SnapshotRun(AgentPendingChatResponse source) =>
             SnapshotRun(source, includeFrame: true);
 
-        private static AgentPendingChatResponse SnapshotRun(
+        internal static AgentPendingChatResponse SnapshotRun(
             AgentPendingChatResponse source, bool includeFrame)
         {
             lock (source)
@@ -1792,6 +1811,7 @@ namespace Omnipotent.Services.KliveAgent
                     ResumedFromRequestId = source.ResumedFromRequestId,
                     ResumeCount = source.ResumeCount,
                     AutoResumePending = source.AutoResumePending,
+                    AutoResumeAllowed = source.AutoResumeAllowed,
                     Background = source.Background,
                     Ledger = source.Ledger,
                     LastObservedAt = source.LastObservedAt
@@ -2409,11 +2429,15 @@ namespace Omnipotent.Services.KliveAgent
                 {
                     foreach (var link in longTermJobs.Values)
                     {
-                        // A job that ended and was reported has nothing left to watch (its view is still built
-                        // when the job list is asked for). Every finished job used to be rebuilt every 10 s.
-                        if (link.CompletionNotifiedAt != null && IsTerminalJobStatus(link.LastObservedStatus)) continue;
                         try
                         {
+                            if (link.CompletionNotifiedAt != null)
+                            {
+                                var demiurge = GetDemiurgeService();
+                                if (!ReportedJobNeedsWatching(
+                                        demiurge != null, demiurge?.Store.GetSteward(link.StewardId)?.Status))
+                                    continue;
+                            }
                             var view = BuildLongTermJobView(link);
                             bool linkChanged = false;
                             if (!string.Equals(link.LastObservedStatus, view.Status, StringComparison.Ordinal))
@@ -2485,6 +2509,16 @@ namespace Omnipotent.Services.KliveAgent
                 }
             }
         }
+
+        /// <summary>Whether a job whose end was already reported still has something to watch for. Its Steward
+        /// can outlive the job's directive by months and need Klives again, and an archived one can come back,
+        /// so this goes by the Steward's status now. With Demiurge down there is nothing to read; the next
+        /// pass looks again.</summary>
+        internal static bool ReportedJobNeedsWatching(
+            bool demiurgeUp, Omnipotent.Services.Demiurge.StewardStatus? stewardStatus) =>
+            demiurgeUp && stewardStatus is not (null
+                or Omnipotent.Services.Demiurge.StewardStatus.Completed
+                or Omnipotent.Services.Demiurge.StewardStatus.Archived);
 
         private static bool IsTerminalJobStatus(string? status) =>
             status is "Completed" or "Failed" or "Revoked" or "Archived";

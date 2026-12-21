@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Reflection;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
+using Omnipotent.Services.Demiurge;
 using Omnipotent.Services.KliveAgent.Models;
 using Agent = Omnipotent.Services.KliveAgent.KliveAgent;
 
@@ -46,12 +47,55 @@ public sealed class KliveAgentAuditFixTests
     [Fact]
     public void AutoResumeAllowed_IsSavedWithTheRun()
     {
-        var run = new AgentPendingChatResponse { AutoResumeAllowed = false, Background = true };
-        var loaded = JsonConvert.DeserializeObject<AgentPendingChatResponse>(JsonConvert.SerializeObject(run))!;
-        Assert.False(loaded.AutoResumeAllowed);
+        // Through the copy PersistRunAsync writes: a foreground run, where the fallback would continue it.
+        var run = new AgentPendingChatResponse { AutoResumeAllowed = false, Background = false };
+        var saved = JsonConvert.SerializeObject(Agent.SnapshotRun(run, includeFrame: false));
+        var loaded = JsonConvert.DeserializeObject<AgentPendingChatResponse>(saved)!;
+        Assert.False(loaded.Background);
+        Assert.Equal(false, loaded.AutoResumeAllowed);
 
         var legacy = JsonConvert.DeserializeObject<AgentPendingChatResponse>("{\"requestId\":\"r1\"}")!;
         Assert.Null(legacy.AutoResumeAllowed);
+    }
+
+    [Theory]
+    [InlineData(true, StewardStatus.Active, true)]
+    [InlineData(true, StewardStatus.Blocked, true)]
+    [InlineData(true, StewardStatus.BudgetPaused, true)]
+    [InlineData(true, StewardStatus.Paused, true)]
+    [InlineData(true, StewardStatus.Planning, true)]
+    [InlineData(true, StewardStatus.Completed, false)]
+    [InlineData(true, StewardStatus.Archived, false)]
+    [InlineData(true, null, false)]
+    [InlineData(false, null, false)]
+    public void ReportedJob_IsWatchedWhileItsStewardIsNotFinished(bool demiurgeUp, StewardStatus? status, bool watched) =>
+        Assert.Equal(watched, Agent.ReportedJobNeedsWatching(demiurgeUp, status));
+
+    [Fact]
+    public void DiscordReply_AlwaysFitsOneMessageAndLinksTheRest()
+    {
+        const string conversationId = "discord-1234567890123456789";
+        string exact = new('a', Agent.DiscordReplyMaxChars);
+        Assert.Equal(exact, Agent.FitDiscordReply(exact, conversationId));
+        Assert.Null(Agent.FitDiscordReply(null!, conversationId));
+
+        string cut = Agent.FitDiscordReply(new string('a', 9000), conversationId);
+        Assert.True(cut.Length <= Agent.DiscordReplyMaxChars);
+        Assert.StartsWith(new string('a', 1500), cut);
+        Assert.EndsWith(Agent.ConversationLink(conversationId), cut);
+
+        // Cut inside a code block: the block is closed before the link.
+        string code = Agent.FitDiscordReply("```\n" + new string('b', 9000), conversationId);
+        Assert.True(code.Length <= Agent.DiscordReplyMaxChars);
+        Assert.Equal(3, code.Split("```").Length);
+
+        // Never half an emoji.
+        foreach (string lead in new[] { "", "x" })
+        {
+            string emoji = Agent.FitDiscordReply(lead + string.Concat(Enumerable.Repeat("😀", 3000)), conversationId);
+            int end = emoji.IndexOf('…');
+            Assert.False(char.IsHighSurrogate(emoji[end - 1]));
+        }
     }
 
     [Fact]
