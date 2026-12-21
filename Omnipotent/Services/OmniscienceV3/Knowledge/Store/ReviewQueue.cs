@@ -60,8 +60,11 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Store
 
         public static string ItemIdFor(string kind, string key) => NaturalKeys.Id("rv", kind + "\u0001" + key, 20);
 
-        /// <summary>Opens or refreshes an item (a dismissed or resolved item with the same key stays closed).</summary>
-        public Task<string> RaiseAsync(string kind, string? subjectId, string naturalKey, string title, object? detail, double priority, long sourceSeq, CancellationToken ct)
+        /// <summary>Opens or refreshes an item (a dismissed or resolved item with the same key stays closed). With
+        /// <paramref name="reopenAutoClosed"/> an item <see cref="AutoResolveAsync"/> closed is opened again: its condition is
+        /// back and Klives never decided it. What he resolved or dismissed stays closed.</summary>
+        public Task<string> RaiseAsync(string kind, string? subjectId, string naturalKey, string title, object? detail, double priority, long sourceSeq, CancellationToken ct,
+            bool reopenAutoClosed = false)
         {
             string id = ItemIdFor(kind, naturalKey);
             long now = clock.NowMs;
@@ -72,10 +75,10 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Store
                     INSERT INTO kn_review_items(item_id, kind, subject_id, natural_key, title, detail_json, priority, state, created_at_ms, updated_at_ms, source_seq)
                     VALUES($id,$k,$s,$key,$t,$d,$p,'open',$n,$n,$seq)
                     ON CONFLICT(item_id) DO UPDATE SET title=excluded.title, detail_json=excluded.detail_json, priority=excluded.priority,
-                        updated_at_ms=excluded.updated_at_ms, source_seq=excluded.source_seq
-                    WHERE kn_review_items.state='open'
+                        updated_at_ms=excluded.updated_at_ms, source_seq=excluded.source_seq, state='open', resolution=NULL, resolved_at_ms=NULL, actor=NULL
+                    WHERE kn_review_items.state='open' OR ($re=1 AND kn_review_items.state='resolved' AND kn_review_items.actor='system')
                     """, ("$id", id), ("$k", kind), ("$s", subjectId), ("$key", naturalKey), ("$t", title), ("$d", json), ("$p", Math.Round(priority, 4)),
-                    ("$n", now), ("$seq", sourceSeq));
+                    ("$n", now), ("$seq", sourceSeq), ("$re", reopenAutoClosed ? 1 : 0));
                 return id;
             }, ct);
         }

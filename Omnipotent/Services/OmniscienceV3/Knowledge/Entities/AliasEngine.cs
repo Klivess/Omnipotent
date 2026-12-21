@@ -52,9 +52,14 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Entities
             var identities = kit.Corpus.IdentitiesOf(ids).Select(i => i.IdentityId).ToList();
             var known = kit.Corpus.NamesOf(identities).Select(n => NaturalKeys.Normalize(n.Value))
                 .Concat(kit.Corpus.IdentitiesOf(ids).Select(i => NaturalKeys.Normalize(i.PlatformUserId))).ToHashSet(StringComparer.Ordinal);
-            var gold = kit.Gold.Active(GoldKinds.Alias);
+            // Claims, their authors and Klives's decisions keep the id they were made under: those of a merged-away id are the
+            // survivor's now.
+            var merged = ids.ToHashSet(StringComparer.Ordinal);
+            string Current(string person) => merged.Contains(person) ? canonical : person;
+            var gold = kit.Gold.Active(GoldKinds.Alias).Values.GroupBy(g => GoldLabelStore.Recanonicalize(g.NaturalKey, Current), StringComparer.Ordinal)
+                .ToDictionary(g => g.Key, g => g.OrderBy(x => x.DecidedAtMs).ThenBy(x => x.LabelId).Last(), StringComparer.Ordinal);
             var rows = new List<(AliasRow Row, IReadOnlyList<object> Evidence)>();
-            foreach (var claim in claims.Where(c => NameAttributes.Contains(c.Attribute) && c.Polarity == Polarity.Affirmed && c.SubjectPersonId == canonical))
+            foreach (var claim in claims.Where(c => NameAttributes.Contains(c.Attribute) && c.Polarity == Polarity.Affirmed && merged.Contains(c.SubjectPersonId)))
             {
                 if (claim.NameKind is "epithet" or "title" or "none") continue;
                 if (Attributes.IsBlockedFor(claim.Attribute, band)) continue; // real names of minors are never stored
@@ -64,7 +69,7 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Entities
                 {
                     var existing = rows.FindIndex(r => r.Row.PersonId == canonical && NaturalKeys.Normalize(r.Row.Alias) == claim.ValueNorm
                                                        && r.Row.ScopeKind == scope.Key.Item1 && r.Row.ScopeId == scope.Key.Item2);
-                    var evidence = scope.Select(e => (object)new { e.MessageId, e.Version, e.Quote, e.AuthorPersonId, e.SentAtMs }).ToList();
+                    var evidence = scope.Select(e => (object)new { e.MessageId, e.Version, e.Quote, AuthorPersonId = e.AuthorPersonId == null ? null : Current(e.AuthorPersonId), e.SentAtMs }).ToList();
                     if (existing < 0)
                     {
                         rows.Add((new AliasRow("", canonical, claim.ValueText, claim.NameKind ?? (claim.Attribute == "nickname" ? "nickname" : "real_name"), scope.Key.Item1, scope.Key.Item2,
@@ -121,19 +126,21 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Entities
                     ("$cw", common ? 1 : 0), ("$now", now), ("$seq", sourceSeq)), ct).ConfigureAwait(false);
                 if (status == AliasStatus.Accepted)
                     await review.RaiseAsync(ReviewKinds.Alias, canonical, key, $"Confirm alias \"{row.Alias}\" ({row.NameKind}) before it is used for alerts",
-                        new { aliasId = id, alias = row.Alias, scope = row.ScopeKind + ":" + row.ScopeId, usages, speakers = speakers.Count }, 0.3, sourceSeq, ct).ConfigureAwait(false);
+                        new { aliasId = id, alias = row.Alias, scope = row.ScopeKind + ":" + row.ScopeId, usages, speakers = speakers.Count }, 0.3, sourceSeq, ct, reopenAutoClosed: true).ConfigureAwait(false);
                 written++;
             }
             // Aliases no live claim supports any more are retracted and closed, or they routed messages and inquiries to the
-            // person for good. Klives's own confirmations and rejections stand.
+            // person for good; so are the rows of ids merged into this person, whose names were written again under it above.
+            // Klives's own confirmations and rejections stand.
             await kit.Context.Stores.Intel.WriteAsync((c, tx) =>
             {
-                var existing = c.Query(tx, "SELECT alias_id FROM kn_aliases WHERE person_id=$p AND status IN ('accepted','candidate')", r => r.GetString(0), ("$p", canonical));
+                var existing = ids.SelectMany(p => c.Query(tx, "SELECT alias_id FROM kn_aliases WHERE person_id=$p AND status IN ('accepted','candidate')", r => r.GetString(0), ("$p", p))).ToList();
                 foreach (var stale in existing.Where(id => !liveIds.Contains(id)))
                     c.Exec(tx, "UPDATE kn_aliases SET status='retracted', valid_to_ms=COALESCE(valid_to_ms, last_seen_ms), updated_at_ms=$n, source_seq=$seq WHERE alias_id=$i",
                         ("$n", now), ("$seq", sourceSeq), ("$i", stale));
             }, ct).ConfigureAwait(false);
-            await review.AutoResolveAsync(ReviewKinds.Alias, canonical, acceptedKeys, "The alias is no longer supported by the evidence.", ct).ConfigureAwait(false);
+            foreach (string id in ids)
+                await review.AutoResolveAsync(ReviewKinds.Alias, id, acceptedKeys, "The alias is no longer supported by the evidence.", ct).ConfigureAwait(false);
             if (MinorGuard.IsRestricted(band))
             {
                 // Real names of a minor never stay stored, whenever the band became restricted.

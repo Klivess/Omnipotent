@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using Omnipotent.Services.KliveLLM;
@@ -63,6 +64,9 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Deduction
     {
         public const string Version = "deduction.detective@1";
         public const string JudgeVersion = "deduction.hypothesis@1";
+
+        /// <summary>What each open hypothesis was already judged on, per engine (a restart judges once more).</summary>
+        private static readonly ConditionalWeakTable<KnowledgeKit, JudgedEvidence> judgedEvidence = new();
 
         private readonly KnowledgeKit kit;
         private readonly int moduleVersion;
@@ -248,6 +252,7 @@ Answer only with JSON matching the schema.
             if (open.Count == 0 || kit.Context.Llm == null) return 0;
             var identities = kit.Corpus.IdentitiesOf(kit.Corpus.PersonIdsOf(canonical)).Select(i => i.IdentityId).ToList();
             long checkedUpTo = SearchableUpTo(sourceSeq);
+            var judgedBefore = judgedEvidence.GetValue(kit, _ => new JudgedEvidence());
             int resolved = 0;
             foreach (var h in open)
             {
@@ -258,12 +263,15 @@ Answer only with JSON matching the schema.
                 var hits = confirm.Concat(refute).Select(x => x.MessageId).Distinct(StringComparer.Ordinal).Take(16).ToList();
                 // Judge only when something among the hits is new since the last judgement: the same messages were already
                 // judged unsettling, and asking again on every consolidation spent a model call per open hypothesis for nothing.
-                if (hits.Count == 0 || !ChangedSince(hits, h.LastCheckedSeq))
+                // Full text finds messages before the drain reaches them, and they count as changed until it does (for good
+                // while classification is switched off): those are told by what was judged, not by the sequence.
+                var messages = hits.Count > 0 && ChangedSince(hits, h.LastCheckedSeq) ? CorpusReader.Ordered(kit.Corpus.Messages(hits)).ToList() : new List<CorpusMessage>();
+                var versions = messages.Select(m => m.MessageId + "#" + m.Version.ToString(CultureInfo.InvariantCulture)).ToList();
+                if (judgedBefore.Covers(h.Id, versions))
                 {
                     await MarkCheckedAsync(h.Id, checkedUpTo, ct).ConfigureAwait(false);
                     continue;
                 }
-                var messages = CorpusReader.Ordered(kit.Corpus.Messages(hits)).ToList();
                 var lines = messages.Select((m, i) => EvidenceRenderer.Stamp("e:" + (i + 1).ToString(CultureInfo.InvariantCulture), m.SentAtMs, m.Quality, kit.Zones.ZoneAt(canonical, m.SentAtMs))
                     + " " + EvidenceRenderer.Content(m.Content, _ => null, 1_500)).ToList();
                 string prefix = "HYPOTHESIS: " + EvidenceRenderer.Sanitize(h.Statement) + "\n\nNEW EVIDENCE (the person's own messages since the hypothesis was made)\n"
@@ -276,6 +284,7 @@ Answer only with JSON matching the schema.
                         JudgeSchema, 600, new ModelSamplingParameters(Temperature: 0.0, Seed: 1), j => j.Outcome is "confirmed" or "refuted" or "no_change" ? null : "outcome must be confirmed, refuted or no_change", ct).ConfigureAwait(false);
                 }
                 if (judged.Value == null) continue; // not judged (provider failure, refusal): asked again next time
+                judgedBefore.Add(h.Id, versions);
                 await MarkCheckedAsync(h.Id, checkedUpTo, ct).ConfigureAwait(false);
                 if (judged.Value is not { Outcome: "confirmed" or "refuted" } verdict) continue;
                 var cited = verdict.Cites.Select(x => EvidenceSlice.NormalizeRef(x.Replace("e:", "m:", StringComparison.OrdinalIgnoreCase)))
@@ -292,6 +301,35 @@ Answer only with JSON matching the schema.
                 resolved++;
             }
             return resolved;
+        }
+
+        /// <summary>The message versions each hypothesis was judged on. Bounded: what falls out is judged once more.</summary>
+        private sealed class JudgedEvidence
+        {
+            private const int MaxHypotheses = 10_000;
+            private const int MaxVersions = 512;
+            private readonly Dictionary<string, HashSet<string>> byHypothesis = new(StringComparer.Ordinal);
+
+            /// <summary>True when every one of the versions was judged for the hypothesis (none at all counts as judged).</summary>
+            public bool Covers(string hypothesisId, IReadOnlyList<string> versions)
+            {
+                if (versions.Count == 0) return true;
+                lock (byHypothesis) return byHypothesis.TryGetValue(hypothesisId, out var known) && versions.All(known.Contains);
+            }
+
+            public void Add(string hypothesisId, IReadOnlyList<string> versions)
+            {
+                lock (byHypothesis)
+                {
+                    if (!byHypothesis.TryGetValue(hypothesisId, out var known))
+                    {
+                        if (byHypothesis.Count >= MaxHypotheses) byHypothesis.Remove(byHypothesis.Keys.First());
+                        byHypothesis[hypothesisId] = known = new HashSet<string>(StringComparer.Ordinal);
+                    }
+                    else if (known.Count >= MaxVersions) known.Clear();
+                    known.UnionWith(versions);
+                }
+            }
         }
 
         private Task MarkCheckedAsync(string hypothesisId, long seq, CancellationToken ct) =>
