@@ -41,7 +41,7 @@ namespace Omnipotent.Services.KliveAgent
 
         private void WatchScript(AgentScriptResult result)
         {
-            // A script someone stopped, or one held for Klives's approval, says nothing about how well scripts are written.
+            // A script someone stopped, or one the action policy refused, says nothing about how well scripts are written.
             if (!result.Success && result.FailureKind is "stopped" or "held") return;
 
             KliveAgentHealthAlert? alert = null;

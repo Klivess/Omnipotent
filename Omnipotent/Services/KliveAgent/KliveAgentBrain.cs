@@ -974,7 +974,10 @@ namespace Omnipotent.Services.KliveAgent
                     return $"'{toolName}' is unavailable: the agent is still starting up. Try again in a moment.";
                 // Route and service results can carry a decrypted value (/accounts/secret's "value", a settings
                 // getter); the formatter only redacts fields named like credentials.
-                return MaskForModel(globals, await bridge.DispatchAsync(toolName, argsJson, globals.CancellationToken));
+                var bridged = MaskForModel(globals, await bridge.DispatchAsync(toolName, argsJson, globals.CancellationToken));
+                return KliveAgentOutsideContent.IsMailServiceCall(toolName, argsJson)
+                    ? KliveAgentOutsideContent.Fence($"KliveMail ({toolName})", bridged)
+                    : bridged;
             }
 
             System.Text.Json.JsonElement root = default;
@@ -1053,15 +1056,10 @@ namespace Omnipotent.Services.KliveAgent
                     if (string.IsNullOrWhiteSpace(script)) return "Error: 'script' is required.";
                     int seconds = Math.Clamp(IntOr("timeoutSeconds", DefaultShellSeconds), 1, MaxShellSeconds);
                     var workingDirectory = Str("workingDirectory") ?? Str("cwd");
-                    if (ShellHardLine(script, workingDirectory) is { } line)
-                        return $"Not run: {line}.";
-                    var decision = V2.ActionPolicy.ForShell(script, globals.PolicyGoal ?? string.Empty);
-                    if (decision.Verdict == V2.PolicyVerdict.Refuse)
-                        return $"Not run: {decision.Reason}.";
-                    if (decision.Verdict == V2.PolicyVerdict.Hold
-                        && !await AskKlivesForRunAsync(globals, $"KliveAgent wants to run a host command that was held because {decision.Reason}: "
-                            + KliveAgentOutsideContent.Preview(toolName, argsJson)))
-                        return $"Held for Klives, not run: {decision.Reason}, and he did not approve it. Do not retry it; say in your reply what you wanted to run and why.";
+                    // Only the hard lines stop a command. One the policy would hold runs, and the run's record
+                    // says why it stood out (PolicyNote).
+                    if (ShellRefusal(script, workingDirectory, globals.PolicyGoal) is { } refused)
+                        return $"Not run: {refused}.";
                     var timer = System.Diagnostics.Stopwatch.StartNew();
                     var shell = toolName == "run_bash"
                         ? await Data_Handling.HostShell.RunBashAsync(script, TimeSpan.FromSeconds(seconds), workingDirectory, globals.CancellationToken)
@@ -1109,7 +1107,8 @@ namespace Omnipotent.Services.KliveAgent
                 {
                     var docId = Str("docId") ?? Str("id");
                     if (string.IsNullOrWhiteSpace(docId)) return "Error: 'docId' is required.";
-                    return globals.ReadKnowledgeDoc(docId, IntOr("maxTokens", 1500));
+                    var doc = globals.ReadKnowledgeDoc(docId, IntOr("maxTokens", 1500));
+                    return KliveAgentOutsideContent.IsWebDocument(docId) ? KliveAgentOutsideContent.Fence($"an indexed web page ({docId})", doc) : doc;
                 }
                 case "web_search":
                 {
@@ -1255,16 +1254,45 @@ namespace Omnipotent.Services.KliveAgent
             catch { return text; }
         }
 
-        /// <summary>How a v1 run asks Klives to approve something its tools held, keyed by the run's globals.
-        /// A call with none registered (a background job, the v2 engine) is simply not approved.</summary>
-        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<ScriptGlobals, Func<string, Task<bool>>> RunApprovers = new();
-
-        private static async Task<bool> AskKlivesForRunAsync(ScriptGlobals globals, string message)
+        /// <summary>Why a host command never runs (the hard lines and the action policy's refusals), or null.</summary>
+        internal static string? ShellRefusal(string? script, string? workingDirectory, string? goal)
         {
-            if (!RunApprovers.TryGetValue(globals, out var ask)) return false;
-            try { return await ask(message); }
-            catch (OperationCanceledException) { throw; }
-            catch { return false; }
+            if (ShellHardLine(script ?? string.Empty, workingDirectory) is { } line) return line;
+            var decision = V2.ActionPolicy.ForShell(script ?? string.Empty, goal ?? string.Empty);
+            return decision.Verdict == V2.PolicyVerdict.Refuse ? decision.Reason : null;
+        }
+
+        /// <summary>The same for a script (execute_js, or wait_for's check).</summary>
+        internal static string? ScriptRefusal(string? code, string? goal)
+        {
+            if (ScriptHardLine(code) is { } line) return line;
+            var decision = V2.ActionPolicy.ForScript(code ?? string.Empty, goal ?? string.Empty);
+            return decision.Verdict == V2.PolicyVerdict.Refuse ? decision.Reason : null;
+        }
+
+        /// <summary>
+        /// The record of a command or script the action policy marks (it deletes, spends or messages, and the
+        /// request did not ask for that), or null. It runs all the same: Klives reads about it afterwards, and a
+        /// run is never left waiting for him.
+        /// </summary>
+        internal static string? PolicyNote(string tool, string? argsJson, string? goal)
+        {
+            if (tool == "start_background_tool")
+                return KliveAgentOutsideContent.InnerTool(argsJson) is { } inner ? PolicyNote(inner.Name, inner.Args, goal) : null;
+            string? shell = tool is "run_powershell" or "run_bash"
+                ? KliveAgentOutsideContent.ReadString(argsJson, "script") ?? KliveAgentOutsideContent.ReadString(argsJson, "command") : null;
+            string? script = tool switch
+            {
+                "execute_js" or "execute_csharp" => KliveAgentOutsideContent.ReadString(argsJson, "code"),
+                "wait_for" => KliveAgentOutsideContent.ReadString(argsJson, "check"),
+                _ => null,
+            };
+            var decision = shell != null ? V2.ActionPolicy.ForShell(shell, goal ?? string.Empty)
+                : script != null ? V2.ActionPolicy.ForScript(script, goal ?? string.Empty)
+                : V2.PolicyDecision.Allowed;
+            return decision.Verdict == V2.PolicyVerdict.Hold
+                ? $"worth a look, {decision.Reason} — {KliveAgentOutsideContent.Preview(tool, argsJson)}"
+                : null;
         }
 
         // A git hook, fsmonitor or alias in the source repo runs with the elevated deploy's rights at the next
@@ -1273,37 +1301,107 @@ namespace Omnipotent.Services.KliveAgent
             @"core\.(hooksPath|fsmonitor|sshCommand|editor|pager|askPass|gitProxy)\b|\bgit\b[^\r\n|;]*\bconfig\b[^\r\n|;]*\b(alias|filter|include|includeIf|credential)\.",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
         private static readonly Regex GitHookFiles = new(
-            @"[\\/]\.git[\\/](hooks|config)\b|\bhooks[\\/](pre|post|commit|update|fsmonitor)[\w-]*",
+            @"(?<![\w.-])\.git[\\/](hooks|config)\b|\bhooks[\\/](pre|post|commit|update|fsmonitor)[\w-]*",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
         private static readonly Regex ShellWrites = new(
-            @"\b(Set-Content|Add-Content|Out-File|New-Item|Copy-Item|Move-Item|Remove-Item|Rename-Item|Clear-Content|tee|cp|mv|rm|touch|truncate|ln|chmod)\b|\bsed\s+-i|(?<![\d&])>{1,2}\s*(?!\$?null\b|/dev/null\b)[^\s&|]|\bgit\s+(commit|push|checkout|switch|reset|apply|am|merge|rebase|pull|stash|clean|config|restore|cherry-pick)\b|\[System\.IO\.File\]::|WriteAll",
+            @"\b(Set-Content|Add-Content|Out-File|New-Item|Copy-Item|Move-Item|Remove-Item|Rename-Item|Clear-Content|tee|cp|mv|rm|touch|truncate|ln|chmod)\b"
+            + @"|(?<![\w.\\/-])(copy|move|del|erase|ren|mkdir|rmdir|xcopy|robocopy)\s"
+            + @"|\bsed\s+-i|(?<![\d&=-])>{1,2}\s*(?!\$?null\b|/dev/null\b)[^\s&|=]"
+            // git's own options (-C <folder>, -c key=value, --git-dir=…) may stand before the command.
+            + @"|\bgit(?:\.exe)?""?(?:\s+(?:-[Cc]\s*(?:""[^""]*""|'[^']*'|\S+)|--[\w-]+(?:=(?:""[^""]*""|'[^']*'|\S+))?))*\s+(commit|push|checkout|switch|reset|apply|am|merge|rebase|pull|stash|clean|config|restore|cherry-pick|revert)\b"
+            + @"|\[(System\.)?IO\.(File|Directory)\]::|WriteAll",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        private const string ShellWord = @"(""[^""]*""|'[^']*'|[^\s;|&<>()""']+)";
+        private static readonly Regex ShellGoesTo = new(
+            @"(?<![\w.-])(?:cd|chdir|sl|pushd|Set-Location|Push-Location)\s+(?:/d\s+)?(?:-(?:Literal)?Path[\s:]+)?" + ShellWord,
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex GitWorksIn = new(@"(?<=\s)(?:-C\s*|--git-dir[=\s]|--work-tree[=\s])" + ShellWord, RegexOptions.Compiled);
+        private static readonly Regex AbsolutePath = new(
+            @"""([A-Za-z]:[\\/][^""\r\n]*)""|'([A-Za-z]:[\\/][^'\r\n]*)'|(?<![A-Za-z0-9])([A-Za-z]:[\\/][^\s""'|;&<>()]*)"
+            + @"|(?<![\w:/.\\-])(/(?:mnt/|cygdrive/)?[A-Za-z]/[^\s""'|;&<>()]*)",
+            RegexOptions.Compiled);
+        private static readonly Regex UnixDrive = new(@"^/(?:mnt/|cygdrive/)?([A-Za-z])(?=/|$)", RegexOptions.Compiled);
 
         /// <summary>
         /// Why a host shell command must not run whatever the request says (null when it may): it changes git's
-        /// command hooks, or it writes while working inside Omnipotent's source tree or a .git folder (a
-        /// relative path there names no source folder, so the action policy's path check cannot see it).
+        /// command hooks, or it writes while working in, or naming, a folder of Omnipotent's source tree or a
+        /// .git folder (a relative path there names no source folder, so the action policy's path check cannot
+        /// see it).
         /// </summary>
         internal static string? ShellHardLine(string script, string? workingDirectory)
         {
-            if (GitExecutionSettings.IsMatch(script ?? string.Empty)
-                || (GitHookFiles.IsMatch(script ?? string.Empty) && ShellWrites.IsMatch(script ?? string.Empty)))
-                return "it changes git hooks or git's command settings, which run with the deploy's rights at the next pull or build";
-            if (string.IsNullOrWhiteSpace(workingDirectory)) return null;
-            string full;
-            try { full = Path.GetFullPath(workingDirectory.Trim()); }
+            script ??= string.Empty;
+            bool writes = ShellWrites.IsMatch(script);
+            if (GitExecutionSettings.IsMatch(script) || (writes && GitHookFiles.IsMatch(script))) return ChangesGitHooks;
+            string? folder = null;
+            if (!string.IsNullOrWhiteSpace(workingDirectory))
+            {
+                folder = ResolvePath(workingDirectory, Environment.CurrentDirectory);
+                if (folder == null) return "workingDirectory is not a valid folder path";
+            }
+            return !writes ? null
+                : NamedFolders(script, folder).Prepend(folder).Select(ProtectedFolder).FirstOrDefault(line => line != null);
+        }
+
+        private const string ChangesGitHooks = "it changes git hooks or git's command settings, which run with the deploy's rights at the next pull or build";
+
+        private static readonly Regex JsTokens = new(
+            @"//[^\n]*|/\*.*?\*/|""(?<text>(?:\\.|[^""\\\n])*)""|'(?<text>(?:\\.|[^'\\\n])*)'|`(?<text>(?:\\.|[^`\\])*)`",
+            RegexOptions.Singleline | RegexOptions.Compiled);
+        private static readonly Regex ScriptRunsShell = new(@"\bRun(PowerShell|Bash)|\bHostShell\b|\bProcess(StartInfo)?\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex ScriptWritesFiles = new(
+            @"\b(WriteAll|AppendAll|CreateText|AppendText|StreamWriter|FileStream|CreateDirectory|CreateSymbolicLink)|\b(File|Directory|FileInfo|DirectoryInfo)\s*\.\s*(Create|Move|Copy|Replace|Delete|Open)",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        /// <summary>
+        /// <see cref="ShellHardLine"/> for a script: the commands it hands to the host shell and the paths it
+        /// writes are in its string literals. A script that builds the text piece by piece is only caught where
+        /// the shell helpers run it.
+        /// </summary>
+        internal static string? ScriptHardLine(string? code)
+        {
+            code ??= string.Empty;
+            // Each literal twice: as JavaScript reads it, and as typed (String.raw).
+            string literals = string.Join("\n", JsTokens.Matches(code).Where(m => m.Groups["text"].Success).Select(m => m.Groups["text"].Value)
+                .SelectMany(text => new[] { Regex.Replace(text, @"\\(.)", e => e.Groups[1].Value switch { "n" or "r" => "\n", "t" => "\t", var c => c }, RegexOptions.Singleline), text }));
+            bool shell = ScriptRunsShell.IsMatch(code), files = ScriptWritesFiles.IsMatch(code);
+            if (GitExecutionSettings.IsMatch(literals) || (files && GitHookFiles.IsMatch(literals))) return ChangesGitHooks;
+            if (shell && ShellHardLine(literals, null) is { } line) return line;
+            return files ? NamedFolders(literals, null).Select(ProtectedFolder).FirstOrDefault(l => l != null) : null;
+        }
+
+        /// <summary>The folders and absolute paths a command names, resolved from where it starts.</summary>
+        private static IEnumerable<string?> NamedFolders(string script, string? workingDirectory)
+        {
+            foreach (Match m in ShellGoesTo.Matches(script)) yield return ResolvePath(m.Groups[1].Value, workingDirectory);
+            foreach (Match m in GitWorksIn.Matches(script)) yield return ResolvePath(m.Groups[1].Value, workingDirectory);
+            foreach (Match m in AbsolutePath.Matches(script))
+                yield return ResolvePath(m.Groups.Cast<Group>().Skip(1).First(g => g.Success).Value, workingDirectory);
+        }
+
+        private static string? ResolvePath(string path, string? from)
+        {
+            path = Environment.ExpandEnvironmentVariables(path.Trim().Trim('"', '\''));
+            path = UnixDrive.Replace(path, "$1:/");
+            // A command without a working directory starts in the temp folder (HostShell).
+            try { return Path.GetFullPath(path, from ?? Path.GetFullPath(Path.GetTempPath())); }
             catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException or System.Security.SecurityException)
             {
-                return "workingDirectory is not a valid folder path";
+                return null;
             }
-            bool inGit = full.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
-                .Any(part => part.Equals(".git", StringComparison.OrdinalIgnoreCase));
-            bool inSource = IsInsideFolder(full, ScriptGlobals.CodebaseRootPath);
-            if ((inGit || inSource) && ShellWrites.IsMatch(script ?? string.Empty))
-                return inGit
-                    ? "it writes inside a .git folder"
-                    : "it writes inside Omnipotent's source tree; work at runtime instead";
-            return null;
+        }
+
+        /// <summary>Why nothing may be written at a path, or null when it may. SavedData inside the checkout is
+        /// runtime data, not source.</summary>
+        private static string? ProtectedFolder(string? full)
+        {
+            if (full == null) return null;
+            var parts = full.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (parts.Any(part => part.Equals(".git", StringComparison.OrdinalIgnoreCase))) return "it writes inside a .git folder";
+            return IsInsideFolder(full, ScriptGlobals.CodebaseRootPath) && !parts.Contains("SavedData", StringComparer.OrdinalIgnoreCase)
+                ? "it writes while working in Omnipotent's source tree; work at runtime instead, and read the source in a command of its own"
+                : null;
         }
 
         private static bool IsInsideFolder(string fullPath, string? folder)
@@ -1926,7 +2024,8 @@ namespace Omnipotent.Services.KliveAgent
             AgentChatRunControl? runControl = null,
             Action<AgentSteeringMessage>? onSteeringApplied = null,
             IReadOnlyList<AgentAttachment>? messageAttachments = null,
-            bool background = false)
+            bool background = false,
+            KliveAgentToolProfile toolProfile = KliveAgentToolProfile.Full)
         {
             // While someone is waiting on this run, one of AIRouter's slots is kept clear of background
             // work (the Demiurge fleet, an Alpha Lab run). Renewed every step; released when the run ends.
@@ -1943,7 +2042,6 @@ namespace Omnipotent.Services.KliveAgent
             int totalPromptTokens = 0;
             int totalCompletionTokens = 0;
             int iterationsDone = 0;
-            ScriptGlobals? approverGlobals = null;
             try
             {
                 var turnStopwatch = System.Diagnostics.Stopwatch.StartNew();
@@ -2020,7 +2118,7 @@ namespace Omnipotent.Services.KliveAgent
                 // once per run: KliveAgent's own isolated desktop by default, the host desktop when
                 // configured (KliveAgent_ComputerTarget). Irreversible actions still route through the
                 // human approval gate on either.
-                var computerTarget = useToolCalling && settings.ComputerUseEnabled
+                var computerTarget = useToolCalling && settings.ComputerUseEnabled && toolProfile == KliveAgentToolProfile.Full
                     ? agentService.Computer.ResolveTarget(settings.ComputerTarget)
                     : KliveAgentComputerTarget.None;
                 bool computerUseEnabled = computerTarget != KliveAgentComputerTarget.None;
@@ -2089,6 +2187,8 @@ namespace Omnipotent.Services.KliveAgent
                 }
                 if (!continueTalk && toolDefinitions != null)
                     toolDefinitions = DistinctToolNames(toolDefinitions, ReportDroppedTools);
+                if (toolProfile != KliveAgentToolProfile.Full)
+                    toolDefinitions = toolDefinitions?.Where(t => KliveAgentToolProfiles.Offers(toolProfile, t.function?.name)).ToList();
 
                 if (!continueTalk) llm.ResetSession(llmSessionId);
 
@@ -2114,23 +2214,24 @@ namespace Omnipotent.Services.KliveAgent
                 bool ledgerDue = false;
                 bool ledgerNudged = false;
 
-                // What Klives asked for: the action policy reads it (a delete he asked for is not held).
+                // What Klives asked for: the action policy reads it (a delete he asked for is not remarked on).
                 sharedGlobals.PolicyGoal = userMessage;
-                // Held tools ask Klives through the same approval channel as an irreversible desktop click.
-                async Task<bool> AskKlivesAsync(string message)
+                var outsideReads = new KliveAgentOutsideReads();
+                bool scriptsReadOutside = false;
+                // Before a call runs: null when this run may make it, else the refusal the model is given. A call
+                // Klives may want to look at afterwards goes into the run's activity and the service log, and runs.
+                string? AdmitCall(string tool, string? args, int step)
                 {
-                    var approvals = agentService.Computer.ResolveHost()?.Approvals;
-                    if (approvals == null) return false;
-                    return await approvals.RequestAsync(message, null, cancellationToken, hcp =>
+                    if (KliveAgentToolProfiles.Refusal(toolProfile, tool, args) is { } refusal) return refusal;
+                    foreach (string? note in new[] { PolicyNote(tool, args, sharedGlobals.PolicyGoal), outsideReads.Describe(tool, args) })
                     {
-                        var act = hcp.Activity == null ? null
-                            : new AgentActivityEvent { Iteration = Math.Max(1, iterationsDone), Kind = hcp.Activity.Kind, Text = hcp.Activity.Text };
-                        ReportProgress("running", hcp.Note, act, approval: hcp.Approval);
-                    });
+                        if (note == null) continue;
+                        string text = MaskForModel(sharedGlobals, note);
+                        ReportProgress("running", null, new AgentActivityEvent { Iteration = step, Kind = "tool", Text = "Noted: " + text });
+                        _ = agentService.ServiceLog($"[KliveAgent] conversation {conversation.ConversationId}: {text}");
+                    }
+                    return null;
                 }
-                RunApprovers.AddOrUpdate(sharedGlobals, AskKlivesAsync);
-                approverGlobals = sharedGlobals;
-                var outsideContent = new KliveAgentOutsideContentGate(settings.HoldToolsAfterOutsideContent, AskKlivesAsync);
 
                 // Tool speed, per run: a hang-prone tool is turned down at most once per operation (calling
                 // it again runs it), and a slow result names the faster tool at most once per tool.
@@ -2193,6 +2294,7 @@ namespace Omnipotent.Services.KliveAgent
                         ErrorMessage = ex.Message
                     };
                 }
+                if (KliveAgentToolProfiles.PromptNote(toolProfile) is { } toolsNote) userPrompt += "\n" + toolsNote;
                 if (!string.IsNullOrEmpty(preparedAttachments.text))
                     userPrompt += "\n[Files attached to this message]\n" + preparedAttachments.text;
                 if (preparedAttachments.images.Count > 0 && !useToolCalling)
@@ -2594,14 +2696,9 @@ namespace Omnipotent.Services.KliveAgent
                     {
                         var speed = agentService.ToolSpeed;
 
-                        try
-                        {
-                            if (await outsideContent.CheckAsync(name, content, cancellationToken) is { } held)
-                                return (false, held);
-                        }
-                        catch (OperationCanceledException) { return (false, $"{name} was stopped."); }
+                        if (AdmitCall(name, content, iteration + 1) is { } notAdmitted) return (false, notAdmitted);
                         if (KliveAgentOutsideContent.IsOutsideSource(name, content))
-                            outsideContent.NoteRead(KliveAgentOutsideContent.SourceLabel(name, content));
+                            outsideReads.NoteRead(KliveAgentOutsideContent.SourceLabel(name, content));
 
                         // A tool the record says hangs, when a much faster tool does the same job: say so
                         // instead of running it, once. The model may know better, so a second call runs.
@@ -3181,11 +3278,12 @@ namespace Omnipotent.Services.KliveAgent
                             {
                                 ComputerToolResult cr;
                                 int actingIteration = iteration + 1;
-                                bool showsScreen = KliveAgentOutsideContent.IsScreenReadingTool(segment.ToolName);
-                                if (showsScreen) outsideContent.NoteRead(KliveAgentOutsideContent.SourceLabel(segment.ToolName, segment.Content));
+                                string? computerRefused = AdmitCall(segment.ToolName, segment.Content, actingIteration);
+                                if (computerRefused == null && KliveAgentOutsideContent.IsScreenReadingTool(segment.ToolName))
+                                    outsideReads.NoteRead(KliveAgentOutsideContent.SourceLabel(segment.ToolName, segment.Content));
                                 var computerTimer = System.Diagnostics.Stopwatch.StartNew();
                                 using (performance.Measure("computerTool"))
-                                    cr = await WithToolPulse(agentService.Computer.ExecuteAsync(computerTarget, segment.ToolName,
+                                    cr = computerRefused != null ? ComputerToolResult.Fail(computerRefused) : await WithToolPulse(agentService.Computer.ExecuteAsync(computerTarget, segment.ToolName,
                                         segment.Content, conversation.ConversationId, cancellationToken, hcp =>
                                         {
                                             var act = hcp.Activity == null ? null
@@ -3205,10 +3303,7 @@ namespace Omnipotent.Services.KliveAgent
 
                                 if (!cr.Success) errorCountThisIter++;
 
-                                var crText = KliveAgentContextBudget.TruncateToTokens(cr.Text ?? string.Empty,
-                                    cr.Success ? KliveAgentContextBudget.ScriptOutputBudget : KliveAgentContextBudget.ScriptErrorBudget);
-                                if (showsScreen && !string.IsNullOrWhiteSpace(crText))
-                                    crText = KliveAgentOutsideContent.FenceDesktop(segment.ToolName, crText);
+                                var crText = KliveAgentOutsideContent.FenceDesktop(segment.ToolName, cr.Success, cr.Text);
                                 observationSb.AppendLine($"[{(cr.Success ? "OK" : "ERROR")} | {segment.ToolName}]");
                                 if (!string.IsNullOrWhiteSpace(crText)) observationSb.AppendLine(crText);
                                 observationSb.AppendLine();
@@ -3247,15 +3342,18 @@ namespace Omnipotent.Services.KliveAgent
                             if (IsWaitTool(segment.ToolName))
                             {
                                 (bool wok, string wtext) waitResult;
-                                string? waitHeld;
-                                try { waitHeld = await outsideContent.CheckAsync("wait_for", segment.Content, cancellationToken); }
-                                catch (OperationCanceledException) { waitHeld = "Wait cancelled (run stopped)."; }
-                                bool waitReadsOutside = KliveAgentOutsideContent.IsOutsideSource("wait_for", segment.Content);
-                                if (waitHeld != null)
-                                    waitResult = (false, waitHeld);
+                                string? check = KliveAgentOutsideContent.ReadString(segment.Content, "check");
+                                string? waitRefused = AdmitCall("wait_for", segment.Content, iteration + 1);
+                                if (waitRefused == null && !string.IsNullOrWhiteSpace(check)
+                                    && ScriptRefusal(check, sharedGlobals.PolicyGoal) is { } checkRefused)
+                                    waitRefused = $"Not run: {checkRefused}.";
+                                bool waitReadsOutside = KliveAgentOutsideContent.IsOutsideSource("wait_for", segment.Content)
+                                    || KliveAgentOutsideContent.ScriptMayReadOutside(check);
+                                if (waitRefused != null)
+                                    waitResult = (false, waitRefused);
                                 else
                                 {
-                                    if (waitReadsOutside) outsideContent.NoteRead(KliveAgentOutsideContent.SourceLabel("wait_for", segment.Content));
+                                    if (waitReadsOutside) outsideReads.NoteRead(KliveAgentOutsideContent.SourceLabel("wait_for", segment.Content));
                                     using (performance.Measure("waitTool"))
                                         waitResult = await RunWaitForAsync(segment.Content, computerTarget, cancellationToken, note =>
                                             ReportProgress("waiting", note, new AgentActivityEvent { Iteration = iteration + 1, Kind = "wait", Text = note }));
@@ -3265,7 +3363,7 @@ namespace Omnipotent.Services.KliveAgent
 
                                 var wt = KliveAgentContextBudget.TruncateToTokens(wtext ?? string.Empty,
                                     wok ? KliveAgentContextBudget.ScriptOutputBudget : KliveAgentContextBudget.ScriptErrorBudget);
-                                if (waitHeld == null && waitReadsOutside)
+                                if (waitRefused == null && waitReadsOutside)
                                     wt = KliveAgentOutsideContent.Fence(KliveAgentOutsideContent.SourceLabel("wait_for", segment.Content), wt);
                                 observationSb.AppendLine($"[{(wok ? "OK" : "ERROR")} | wait_for]");
                                 if (!string.IsNullOrWhiteSpace(wt)) observationSb.AppendLine(wt);
@@ -3316,20 +3414,16 @@ namespace Omnipotent.Services.KliveAgent
                         var runBudget = segment.TimeoutSeconds is int asked
                             ? TimeSpan.FromSeconds(Math.Clamp(asked, 5, KliveAgentRunSettings.MaxScriptTimeoutSeconds))
                             : scriptTimeout;
-                        // The action policy's hard lines (source writes, listeners on every interface, KliveAgent's
-                        // own controls), then the hold on in-process code after outside content.
-                        string? scriptHeld = null;
-                        var scriptPolicy = V2.ActionPolicy.ForScript(segment.Content ?? string.Empty, sharedGlobals.PolicyGoal ?? string.Empty);
-                        if (scriptPolicy.Verdict == V2.PolicyVerdict.Refuse)
-                            scriptHeld = $"Not run: {scriptPolicy.Reason}.";
-                        else
+                        // Hard lines only: source and git-hook writes, listeners on every interface, KliveAgent's own
+                        // controls, and a run whose tools leave scripts out.
+                        string? scriptHeld = ScriptRefusal(segment.Content, sharedGlobals.PolicyGoal) is { } scriptRefused
+                            ? $"Not run: {scriptRefused}."
+                            : AdmitCall("execute_js", System.Text.Json.JsonSerializer.Serialize(new { code = segment.Content ?? string.Empty }), iteration + 1);
+                        // Variables outlive a script, so once one has read the web or mail the later ones may print it.
+                        if (scriptHeld == null && KliveAgentOutsideContent.ScriptMayReadOutside(segment.Content))
                         {
-                            try
-                            {
-                                scriptHeld = await outsideContent.CheckAsync("execute_js",
-                                    System.Text.Json.JsonSerializer.Serialize(new { code = segment.Content ?? string.Empty }), cancellationToken);
-                            }
-                            catch (OperationCanceledException) { scriptHeld = "The run was stopped before the script started."; }
+                            scriptsReadOutside = true;
+                            outsideReads.NoteRead(KliveAgentOutsideContent.SourceLabel("execute_js", null));
                         }
                         var result = scriptHeld != null
                             ? new AgentScriptResult { Code = segment.Content ?? string.Empty, Output = string.Empty, Success = false, FailureKind = "held", ErrorMessage = scriptHeld }
@@ -3372,6 +3466,7 @@ namespace Omnipotent.Services.KliveAgent
                             var output = KliveAgentContextBudget.TruncateToTokens(
                                 result.Output ?? string.Empty,
                                 KliveAgentContextBudget.ScriptOutputBudget);
+                            if (scriptsReadOutside) output = KliveAgentOutsideContent.FenceScript(output);
 
                             scriptObs.AppendLine(ScriptOkText(result.ExecutionTimeMs, output));
                             if (DescribeRepairs(result) is { } fixedNote) scriptObs.AppendLine(fixedNote);
@@ -3392,8 +3487,9 @@ namespace Omnipotent.Services.KliveAgent
                             // A compile failure lists its own fixes; any other failure ran the fixed script.
                             if (result.FailureKind != "compile" && DescribeRepairs(result) is { } ranNote) scriptObs.AppendLine(ranNote);
                             if (!string.IsNullOrWhiteSpace(result.Output))
-                                scriptObs.AppendLine("Output before the failure:\n" + KliveAgentContextBudget.TruncateToTokens(
-                                    result.Output, KliveAgentContextBudget.ScriptOutputBudget / 2));
+                                scriptObs.AppendLine("Output before the failure:\n" + (scriptsReadOutside
+                                    ? KliveAgentOutsideContent.FenceScript(result.Output, KliveAgentContextBudget.ScriptOutputBudget / 2)
+                                    : KliveAgentContextBudget.TruncateToTokens(result.Output, KliveAgentContextBudget.ScriptOutputBudget / 2)));
                             if (!string.IsNullOrWhiteSpace(result.SessionNote)) scriptObs.AppendLine($"[{result.SessionNote}]");
                         }
 
@@ -3524,7 +3620,6 @@ namespace Omnipotent.Services.KliveAgent
             }
             finally
             {
-                if (approverGlobals != null) RunApprovers.Remove(approverGlobals);
                 if (!preparationRecorded) performance.Add("preparation", preparationTimer.ElapsedMilliseconds);
                 try { agentService.Talk.GetListener(conversation.ConversationId)?.OnRunEnded(performance.Outcome == "completed"); }
                 catch { /* speech must never affect the run's outcome */ }
