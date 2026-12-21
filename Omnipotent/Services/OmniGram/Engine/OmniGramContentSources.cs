@@ -272,12 +272,14 @@ namespace Omnipotent.Services.OmniGram.Engine
         public (int Eligible, List<ContentCandidate> Next) Runway(OmniGramStrategy strategy, string accountId, IReadOnlySet<string> excluded, DateTime nowUtc, int preview = 12)
         {
             // Reused for a couple of minutes unless the strategy or the excluded set changed (planning adds to it).
+            // A library is one flat folder the owner edits from the same page, so it is always read as it is now.
+            bool reuse = strategy.Source != ContentSourceKind.Library;
             string signature = Newtonsoft.Json.JsonConvert.SerializeObject(strategy) + "|" + excluded.Count + "|" + preview;
-            if (runways.TryGetValue(accountId, out var cached) && cached.Signature == signature && DateTime.UtcNow - cached.At < RunwayFor)
+            if (reuse && runways.TryGetValue(accountId, out var cached) && cached.Signature == signature && DateTime.UtcNow - cached.At < RunwayFor)
                 return (cached.Eligible, cached.Next.ToList());
             var all = Enumerate(strategy, accountId, excluded, nowUtc).Where(c => File.Exists(c.FilePath)).ToList();
             var next = all.Take(preview).ToList();
-            runways[accountId] = (DateTime.UtcNow, signature, all.Count, next);
+            if (reuse) runways[accountId] = (DateTime.UtcNow, signature, all.Count, next);
             return (all.Count, next.ToList());
         }
 

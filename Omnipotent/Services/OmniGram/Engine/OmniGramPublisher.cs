@@ -279,6 +279,9 @@ namespace Omnipotent.Services.OmniGram.Engine
             if (!publishingEnabled) return ("Publishing is switched off (OmniSetting OmniGramV2_PublishingEnabled).", null);
             if (!account.IsConnected) return ($"Connect @{account.Username} to Instagram (Settings → Connect an account).", null);
             if (account.Connection == ConnectionState.NeedsReauth) return ($"Reconnect @{account.Username}: {account.ConnectionDetail ?? "Instagram no longer accepts its token."}", null);
+            // An expired or unreadable token leaves the connection "healthy": claiming would only release the post again.
+            try { auth.GetCredentials(account.AccountId); }
+            catch (AccountUnavailableException ex) { return (ex.Message, null); }
             if (account.Connection == ConnectionState.Restricted) return ($"Instagram has restricted @{account.Username}: {account.ConnectionDetail} Resolve it in the Instagram app.", now.AddHours(1));
             if (account.Paused) return ("The account is paused.", null);
             if (account.Health.CooldownUntilUtc is DateTime cooldown && cooldown > now)
@@ -742,7 +745,11 @@ namespace Omnipotent.Services.OmniGram.Engine
                     var (token, _) = auth.GetCredentials(accountId);
                     await PostFirstCommentAsync(postId, token, ct);
                 }
-                catch (AccountUnavailableException) { }
+                catch (AccountUnavailableException)
+                {
+                    // Waits for the reconnect without using up an attempt; a time left in the past would wake the loop every second.
+                    Update(postId, p => p.NextAttemptUtc = now.AddMinutes(5));
+                }
             }
         }
 
