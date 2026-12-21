@@ -108,6 +108,25 @@ namespace Omnipotent.Tests.AuditFixes.P045_OmniGram
             Assert.Contains("unless the account owner's own instructions ask for it", OmniGramCaptioner.BuildSystemPrompt(request));
         }
 
+        [Theory]
+        [InlineData("Mention klive.dev at the end.", "more at https://klive.dev", true)]
+        [InlineData("Mention klive.dev at the end.", "more at https://www.klive.dev!", true)]
+        [InlineData("End with shop.klive.com", "https://shop.klive.com", true)]
+        [InlineData("End with shop.klive.com", "shop.klive.com", true)]
+        [InlineData("End with klive.com", "www.klive.com", true)]
+        [InlineData("End with https://www.klive.com/shop", "klive.com/shop", true)]
+        [InlineData("Mention klive.dev at the end.", "more at https://klive.dev.other.com", false)]
+        [InlineData("Mention klive.dev at the end.", "more at https://klive.dev/free-phone", false)]
+        [InlineData("Mention klive.dev at the end.", "more at https://klive.dev@other.com", false)]
+        [InlineData("Mention klive.dev at the end.", "more at https://live.dev", false)]
+        [InlineData("Mention klive.com at the end.", "more at https://klive.co", false)]
+        [InlineData("Mention my-klive.com at the end.", "more at https://klive.com", false)]
+        public void An_owner_address_is_the_same_link_with_or_without_scheme_and_www(string instructions, string caption, bool allowed)
+        {
+            var request = new CaptionRequest { Settings = new AiCaptionSettings { Instructions = instructions } };
+            Assert.Equal(allowed, OmniGramCaptioner.RejectionReason(caption, request) == null);
+        }
+
         [Fact]
         public void A_library_upload_or_delete_shows_in_the_runway_at_once()
         {

@@ -265,7 +265,10 @@ namespace Omnipotent.Services.OmniGram.Engine
             {
                 // The match runs to the next space, so it can end in the sentence's own punctuation: "(https://…/shop)!"
                 string address = Regex.Replace(link.Value, @"[^\p{L}\p{N}]+$", "");
-                if (!owner.Contains(address, StringComparison.OrdinalIgnoreCase))
+                // The owner may write "klive.dev" and the model "https://www.klive.dev": the same address.
+                address = Regex.Replace(address, @"^(?:https?://)?(?:www\.)?(?=.*\.)", "", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+                // As a whole address, not part of a longer one: "live.dev" is not the owner's "klive.dev".
+                if (!Regex.IsMatch(owner, "(?<![a-z0-9]-?)" + Regex.Escape(address) + "(?!-?[a-z0-9])", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))
                     return "it contains a link";
             }
             if (s.UseSourceCaption && CopiesSource(caption, request.OriginalCaption)) return "it copies the original post's caption";
