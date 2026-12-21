@@ -425,6 +425,10 @@ namespace Omnipotent.Services.OmniTrader.Sessions
                 try { await router.OnPortfolioCandlesAsync(bar, ct); } catch (Exception ex) { err($"[{DeploymentId}] router bar failed", ex); }
             }
 
+            // Live: a stop or limit that filled since the last step is booked before the strategy decides, or it
+            // sells a holding that is already gone.
+            if (desk != null) await desk.ReconcileAsync(BookLiveFillAsync, ct);
+
             var presentHistories = new Dictionary<string, IReadOnlyList<OHLCCandle>>(StringComparer.OrdinalIgnoreCase);
             foreach (var (sym, h) in histories) if (h.Count > 0) presentHistories[sym] = h;
 

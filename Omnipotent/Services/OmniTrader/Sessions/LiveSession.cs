@@ -200,14 +200,19 @@ namespace Omnipotent.Services.OmniTrader.Sessions
         /// reduced off the venue now: left for the next bar, a stop could sell coins that are already gone.</summary>
         internal async Task SettleAfterStrategyAsync(CancellationToken ct)
         {
+            await SettleOrdersAsync(ct);
+            await TendBracketsAsync(null, ct);
+        }
+
+        // A market order's fill can take a moment to show.
+        private async Task SettleOrdersAsync(CancellationToken ct)
+        {
             await ReconcileFillsAsync(ct);
-            // A market order's fill can take a moment to show.
-            for (int i = 0; i < 3 && desk.HasOpenMarketOrder; i++)
+            for (int i = 0; i < 3 && desk.HasUnsettledOrder; i++)
             {
                 await Task.Delay(TimeSpan.FromSeconds(1), ct);
                 await ReconcileFillsAsync(ct);
             }
-            await TendBracketsAsync(null, ct);
         }
 
         // Inject the deployment's leverage so the exchange opens/closes on margin. No-op at 1x.
@@ -250,61 +255,7 @@ namespace Omnipotent.Services.OmniTrader.Sessions
             {
                 await foreach (var candle in marketData.StreamCandlesAsync(Config.Symbol, Config.Interval, ct))
                 {
-                    if (lastCandleTs.HasValue && candle.Timestamp <= lastCandleTs.Value) continue;
-                    lastCandleTs = candle.Timestamp;
-                    lastMarkPrice = candle.Close;
-                    lastBarSeenUtc = DateTime.UtcNow;
-                    barsThisRun++;
-                    context.CandleHistory.Add(candle);
-                    if (context.CandleHistory.Count > 5000) context.CandleHistory.RemoveAt(0);
-
-                    // Book any fills from orders placed on previous bars before the strategy acts,
-                    // so it sees an accurate position/balance; then run the bracket's second leg.
-                    await ReconcileFillsAsync(ct);
-                    await TendBracketsAsync(candle, ct);
-                    await HonourFirmBlockAsync();
-
-                    using var stratCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                    stratCts.CancelAfter(TimeSpan.FromSeconds(10));
-                    try { await Strategy.OnCandleClose(candle, stratCts.Token); }
-                    catch (OperationCanceledException) { err($"[{DeploymentId}] strategy OnCandleClose timed out", null); }
-                    catch (Exception ex) { err($"[{DeploymentId}] strategy OnCandleClose failed", ex); }
-
-                    // And again after, to catch fills from orders the strategy just placed.
-                    await SettleAfterStrategyAsync(ct);
-
-                    decimal equity = GetEquity();
-                    try
-                    {
-                        await equityRepo.InsertAsync(DeploymentId, new EquityPoint
-                        {
-                            Ts = candle.Timestamp,
-                            MarkPrice = candle.Close,
-                            QuoteBalance = ledger.QuoteBalance,
-                            BaseBalance = ledger.BaseBalance,
-                            Equity = equity
-                        }, ct);
-                        await deploymentRepo.UpdateEquityAsync(DeploymentId, equity, ct);
-                    }
-                    catch { }
-
-                    if (Risk.Tripped && IsArmed)
-                    {
-                        err($"[{DeploymentId}] RiskGate tripped: {Risk.TripReason}", null);
-                        Disarm();
-                        bool flat = true;
-                        try { await FlattenAsync(ct); }
-                        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-                        catch { flat = false; }
-                        // A flatten that failed must not read as a tidy pause: the position may be open.
-                        try
-                        {
-                            if (flat) await deploymentRepo.SetPausedAsync(DeploymentId, DateTime.UtcNow, ct);
-                            else await deploymentRepo.UpdateStatusAsync(DeploymentId, DeploymentStatus.Errored,
-                                $"RiskGate tripped ({Risk.TripReason}) and the flatten failed; the position may still be open: {FlattenFailure}", ct);
-                        }
-                        catch (Exception ex) { err($"[{DeploymentId}] could not record the trip", ex); }
-                    }
+                    await OnBarAsync(candle, ct);
                 }
             }
             catch (OperationCanceledException) { }
@@ -312,6 +263,69 @@ namespace Omnipotent.Services.OmniTrader.Sessions
             {
                 err($"[{DeploymentId}] live session loop crashed", ex);
                 try { await deploymentRepo.UpdateStatusAsync(DeploymentId, DeploymentStatus.Errored, ex.Message); } catch { }
+            }
+        }
+
+        /// <summary>Everything one closed bar causes, in order.</summary>
+        internal async Task OnBarAsync(OHLCCandle candle, CancellationToken ct)
+        {
+            if (lastCandleTs.HasValue && candle.Timestamp <= lastCandleTs.Value) return;
+            lastCandleTs = candle.Timestamp;
+            lastMarkPrice = candle.Close;
+            lastBarSeenUtc = DateTime.UtcNow;
+            barsThisRun++;
+            context.CandleHistory.Add(candle);
+            if (context.CandleHistory.Count > 5000) context.CandleHistory.RemoveAt(0);
+
+            // Book any fills from orders placed on previous bars before the strategy acts,
+            // so it sees an accurate position/balance; then run the bracket's second leg.
+            await ReconcileFillsAsync(ct);
+            await TendBracketsAsync(candle, ct);
+            // The exit just sent must be booked before the strategy sees the position, or a bar that is both
+            // target and exit signal sells it twice. One still open after this is refused by the desk.
+            if (desk.HasUnsettledOrder) await SettleOrdersAsync(ct);
+            await HonourFirmBlockAsync();
+
+            using var stratCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            stratCts.CancelAfter(TimeSpan.FromSeconds(10));
+            try { await Strategy.OnCandleClose(candle, stratCts.Token); }
+            catch (OperationCanceledException) { err($"[{DeploymentId}] strategy OnCandleClose timed out", null); }
+            catch (Exception ex) { err($"[{DeploymentId}] strategy OnCandleClose failed", ex); }
+
+            // And again after, to catch fills from orders the strategy just placed.
+            await SettleAfterStrategyAsync(ct);
+
+            decimal equity = GetEquity();
+            try
+            {
+                await equityRepo.InsertAsync(DeploymentId, new EquityPoint
+                {
+                    Ts = candle.Timestamp,
+                    MarkPrice = candle.Close,
+                    QuoteBalance = ledger.QuoteBalance,
+                    BaseBalance = ledger.BaseBalance,
+                    Equity = equity
+                }, ct);
+                await deploymentRepo.UpdateEquityAsync(DeploymentId, equity, ct);
+            }
+            catch { }
+
+            if (Risk.Tripped && IsArmed)
+            {
+                err($"[{DeploymentId}] RiskGate tripped: {Risk.TripReason}", null);
+                Disarm();
+                bool flat = true;
+                try { await FlattenAsync(ct); }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+                catch { flat = false; }
+                // A flatten that failed must not read as a tidy pause: the position may be open.
+                try
+                {
+                    if (flat) await deploymentRepo.SetPausedAsync(DeploymentId, DateTime.UtcNow, ct);
+                    else await deploymentRepo.UpdateStatusAsync(DeploymentId, DeploymentStatus.Errored,
+                        $"RiskGate tripped ({Risk.TripReason}) and the flatten failed; the position may still be open: {FlattenFailure}", ct);
+                }
+                catch (Exception ex) { err($"[{DeploymentId}] could not record the trip", ex); }
             }
         }
 

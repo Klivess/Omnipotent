@@ -85,7 +85,9 @@ namespace Omnipotent.Services.OmniTrader.Sessions
     /// the rest closed at market, retried until it goes through; when the position is closed or reduced another
     /// way the legs are cancelled or cut down to it, so exits can never sell more than is held;</item>
     /// <item>an order whose outcome the venue could not tell is looked up by its client id until it is found
-    /// or shown absent, and is never sent again before that.</item>
+    /// or shown absent, and is never sent again before that;</item>
+    /// <item>while the desk's own closing order is going out or unsettled, or a market order's outcome is
+    /// unknown, the strategy's orders on that side of the symbol are refused: the position it sees is stale.</item>
     /// </list>
     /// Every operation that walks the tracked orders runs under one gate; placing only takes the lock, so a
     /// strategy may place or cancel from its fill callback.
@@ -130,6 +132,8 @@ namespace Omnipotent.Services.OmniTrader.Sessions
             /// <summary>The take-profit was reached: the stop comes off and the rest is closed, however many passes it takes.</summary>
             public bool ExitPending { get; set; }
             public string? ExitId { get; set; }
+            /// <summary>The exit is being carried out right now (stop coming off, market order going out).</summary>
+            public bool ExitUnderWay { get; set; }
             /// <summary>The leg came off to be cut down and its smaller replacement has not been accepted yet.</summary>
             public bool StopPending { get; set; }
             /// <summary>Passes in a row whose replacement was refused; from the third on, retries are spaced out
@@ -170,6 +174,8 @@ namespace Omnipotent.Services.OmniTrader.Sessions
         private readonly Dictionary<string, Tracked> tracked = new(StringComparer.Ordinal);
         private readonly List<Bracket> brackets = new();
         private readonly List<Unresolved> unresolved = new();
+        // The strategy's market orders between the check that let them through and the venue's answer.
+        private readonly List<OrderRequest> sending = new();
         private readonly HashSet<string> unanswered = new(StringComparer.Ordinal);
         private readonly SemaphoreSlim gate = new(1, 1);
 
@@ -188,14 +194,52 @@ namespace Omnipotent.Services.OmniTrader.Sessions
         /// <summary>Orders or brackets still being followed at the venue.</summary>
         public bool HasWork { get { lock (sync) return tracked.Count > 0 || brackets.Count > 0 || unresolved.Count > 0; } }
 
-        /// <summary>A market order is out whose fill has not been seen; it should settle within seconds.</summary>
-        public bool HasOpenMarketOrder { get { lock (sync) return tracked.Values.Any(t => t.Type == OrderType.Market); } }
+        /// <summary>A market order is out whose fill has not been seen, or an order's outcome is unknown: worth
+        /// asking about again within seconds.</summary>
+        public bool HasUnsettledOrder { get { lock (sync) return unresolved.Count > 0 || tracked.Values.Any(t => t.Type == OrderType.Market); } }
+
+        /// <summary>How long after sending an order the venue does not know is taken as never placed.</summary>
+        internal TimeSpan AbsentAfter { get; set; } = TimeSpan.FromMinutes(2);
 
         public int TrackedCount { get { lock (sync) return tracked.Count; } }
 
         // ── placing ──────────────────────────────────────────────────────────────
 
-        public Task<OrderIntent> PlaceAsync(OrderRequest req, CancellationToken ct) => PlaceAsync(req, null, ct);
+        /// <summary>Place a strategy's order. Refused while an order on that side of the symbol is unsettled in a
+        /// way the strategy cannot see (see <see cref="UnsettledOnSide"/>); no row is written, so it may be sent again.</summary>
+        public async Task<OrderIntent> PlaceAsync(OrderRequest req, CancellationToken ct)
+        {
+            string? unsettled;
+            lock (sync)
+            {
+                unsettled = UnsettledOnSide(req);
+                if (unsettled == null && req.Type == OrderType.Market) sending.Add(req);
+            }
+            if (unsettled != null)
+            {
+                err($"[{deploymentId}] order {req.IntentId} ({req.Side} {req.Qty} {req.Symbol}) not sent: {unsettled}", null);
+                return new OrderIntent
+                {
+                    Id = Guid.NewGuid().ToString("N"), IntentId = req.IntentId, DeploymentId = deploymentId, Request = req,
+                    Status = OrderStatus.Rejected, PlacedUtc = DateTime.UtcNow, Error = "Not sent: " + unsettled,
+                };
+            }
+            try { return await PlaceAsync(req, null, ct); }
+            finally { lock (sync) sending.Remove(req); }
+        }
+
+        // Why an order on this side would act on a position that is about to change; null when none would.
+        // Call under the lock.
+        private string? UnsettledOnSide(OrderRequest req)
+        {
+            bool Same(OrderSide side, string symbol) => side == req.Side && string.Equals(symbol, req.Symbol, StringComparison.OrdinalIgnoreCase);
+            if (brackets.Any(b => b.ExitUnderWay && Same(b.ExitSide, b.Symbol))
+                || tracked.Values.Any(t => t.IsCloseLeg && t.Type == OrderType.Market && Same(t.Side, t.Symbol)))
+                return "the take-profit exit on this side has not settled yet";
+            if (unresolved.Any(u => u.Order.Request.Type == OrderType.Market && Same(u.Order.Request.Side, u.Order.Request.Symbol)))
+                return "the outcome of an earlier market order on this side is still unknown";
+            return null;
+        }
 
         private async Task<OrderIntent> PlaceAsync(OrderRequest req, Bracket? closes, CancellationToken ct)
         {
@@ -306,11 +350,16 @@ namespace Omnipotent.Services.OmniTrader.Sessions
                 catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
                 catch (Exception ex) { err($"[{deploymentId}] looking up order {u.Order.IntentId} failed; its outcome is still unknown", ex); continue; }
 
-                if (id == null && (++u.Misses < 3 || DateTime.UtcNow - u.Order.PlacedUtc < TimeSpan.FromMinutes(2))) continue;
+                if (id == null && (++u.Misses < 3 || DateTime.UtcNow - u.Order.PlacedUtc < AbsentAfter)) continue;
                 u.Order.ExchangeOrderId = id;
                 u.Order.Status = id == null ? OrderStatus.Rejected : OrderStatus.Open;
                 if (id != null) Track(u.Order, u.Order.Request, u.Closes);
-                lock (sync) unresolved.Remove(u);
+                lock (sync)
+                {
+                    // A replacement stop that never got there leaves the position bare: it is placed again.
+                    if (id == null && u.Closes != null && u.Order.Request.Type != OrderType.Market) u.Closes.StopPending = true;
+                    unresolved.Remove(u);
+                }
                 err($"[{deploymentId}] order {u.Order.IntentId} " + (id == null ? "is not at the venue: it was never placed" : $"was placed as {id}; following it"), null);
                 try { await orderRepo.UpdateStatusAsync(u.Order.Id, u.Order.Status, id, id == null ? "Never reached the venue" : null, CancellationToken.None); }
                 catch (Exception ex) { err($"[{deploymentId}] status of {u.Order.IntentId} could not be recorded", ex); }
@@ -484,7 +533,11 @@ namespace Omnipotent.Services.OmniTrader.Sessions
                 List<Bracket> active;
                 lock (sync) { brackets.RemoveAll(b => b.Done); active = brackets.ToList(); }
                 CutToPosition(active, positionOf);
-                foreach (var b in active) await TendAsync(b, lastBar, interval, positionOf, prepare, book, ct);
+                foreach (var b in active)
+                {
+                    try { await TendAsync(b, lastBar, interval, positionOf, prepare, book, ct); }
+                    finally { lock (sync) b.ExitUnderWay = false; }
+                }
             }
             finally { gate.Release(); }
         }
@@ -538,9 +591,9 @@ namespace Omnipotent.Services.OmniTrader.Sessions
                 if (!resize && b.Refusals > 2 && DateTime.UtcNow < b.RetryUtc) return;
                 if (exiting && !resize && openLegs.Count > 0 && openLegs.All(id => id == b.ExitId)) return;   // on its way
                 // The strategy's own closing market order is still settling: what is left to close is not known yet.
-                if (exiting && tracked.Values.Any(t => !t.IsCloseLeg && t.Type == OrderType.Market && t.Side == b.ExitSide
-                        && string.Equals(t.Symbol, b.Symbol, StringComparison.OrdinalIgnoreCase))) return;
+                if (exiting && StrategyClosing(b)) return;
                 if (!exiting && !resize && !b.StopPending && (openLegs.Count > 0 || parentOpen)) return;      // protected
+                b.ExitUnderWay = exiting;
             }
 
             if (!exiting && !resize && !b.StopPending)
@@ -601,6 +654,16 @@ namespace Omnipotent.Services.OmniTrader.Sessions
             await WarnAsync(b, protectedAgain ? "Live take-profit exit refused" : "Live position left without a stop", "tp-exit-refused",
                 $"The take-profit exit for {b.ParentIntentId} ({qty} {b.Symbol}) was refused: {placed.Error}. "
                 + (protectedAgain ? "Its stop is back in place" : "The position is open with no stop") + "; the exit is tried again on the next pass.");
+        }
+
+        // A market order of the strategy's own that closes this bracket's position is on its way: going out,
+        // waiting for its fill, or of unknown outcome. Call under the lock.
+        private bool StrategyClosing(Bracket b)
+        {
+            bool Closes(OrderSide side, string symbol) => side == b.ExitSide && string.Equals(symbol, b.Symbol, StringComparison.OrdinalIgnoreCase);
+            return tracked.Values.Any(t => !t.IsCloseLeg && t.Type == OrderType.Market && Closes(t.Side, t.Symbol))
+                || sending.Any(r => Closes(r.Side, r.Symbol))
+                || unresolved.Any(u => u.Closes == null && u.Order.Request.Type == OrderType.Market && Closes(u.Order.Request.Side, u.Order.Request.Symbol));
         }
 
         private void NoteAttempt(Bracket b, bool accepted)
@@ -716,7 +779,7 @@ namespace Omnipotent.Services.OmniTrader.Sessions
                     {
                         IntentId = Guid.NewGuid().ToString("N"), Side = side, Type = OrderType.Market, Symbol = symbol, Qty = Math.Abs(qty),
                     });
-                    var placed = await PlaceAsync(req, CancellationToken.None);
+                    var placed = await PlaceAsync(req, null, CancellationToken.None);
                     if (placed.Status == OrderStatus.Rejected)
                         problems.Add($"closing {Math.Abs(qty)} {symbol} was refused: {placed.Error}");
                     else if (string.IsNullOrEmpty(placed.ExchangeOrderId))
