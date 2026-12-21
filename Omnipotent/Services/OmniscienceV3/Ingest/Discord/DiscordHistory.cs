@@ -270,7 +270,11 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest.Discord
             var cur = ReadCursor(c, tx, sourceId, conversation);
             string? oldest = cur?.Oldest == null ? min : min == null ? cur.Oldest : DiscordPayload.Compare(min, cur.Oldest) < 0 ? min : cur.Oldest;
             string? newest = cur?.Newest == null ? max : max == null ? cur.Newest : DiscordPayload.Compare(max, cur.Newest) > 0 ? max : cur.Newest;
-            bool complete = (cur?.BackwardComplete ?? false) || backwardComplete == true;
+            // A cursor that holds no message was only "complete" because the channel was empty when first read: a later
+            // read of the latest page decides afresh, or a burst of more than a page before it would never be read back.
+            bool complete = cur?.Oldest == null && backwardComplete != null
+                ? backwardComplete.Value
+                : (cur?.BackwardComplete ?? false) || backwardComplete == true;
             c.Exec(tx, """
                 INSERT INTO ingest_cursors(source_id, conversation_id, oldest_platform_id, newest_platform_id, backward_complete, state, updated_at_ms)
                 VALUES($s,$c,$o,$n,$b,$st,$t)

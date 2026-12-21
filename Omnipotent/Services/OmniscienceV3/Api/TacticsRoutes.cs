@@ -40,6 +40,7 @@ namespace Omnipotent.Services.OmniscienceV3.Api
             {
                 var body = ApiBody.Read<TacticRunRequest>(req);
                 var tactic = Runner.Find(body.Tactic) ?? throw ApiException.NotFound($"No tactic '{body.Tactic}'.");
+                RequireTactic(req, tactic.Descriptor);
                 var input = ToInput(body);
                 string? problem = TacticRunner.CheckShape(tactic.Descriptor, input) ?? tactic.Validate(input);
                 if (problem != null) throw ApiException.BadRequest(problem);
@@ -51,8 +52,7 @@ namespace Omnipotent.Services.OmniscienceV3.Api
                 var body = ApiBody.Read<TacticRunRequest>(req);
                 var tactic = Runner.Find(body.Tactic) ?? throw ApiException.NotFound($"No tactic '{body.Tactic}'.");
                 var d = tactic.Descriptor;
-                var needed = PermissionCatalog.Get(d.RequiredPermission) ?? throw new InvalidOperationException($"Tactic {d.Key} names an unknown permission '{d.RequiredPermission}'.");
-                if (!req.Can(needed)) throw ApiException.Forbidden($"{d.Title} needs the '{needed.Title}' permission.");
+                RequireTactic(req, d);
                 if (d.Outbound && string.IsNullOrWhiteSpace(body.ConfirmationToken))
                     throw new ApiException(HttpStatusCode.Conflict, "confirmation_required", $"{d.Title} acts on the outside world: preview it and confirm before running.");
                 try
@@ -90,32 +90,35 @@ namespace Omnipotent.Services.OmniscienceV3.Api
                 {
                     throw ApiException.BadRequest(ex.Message);
                 }
-                return ApiResponses.OkAsync(req, new TacticRunPageDto(page.Items.Select(r => ToDto(r, stale: false)).ToList(), page.NextCursor));
+                return ApiResponses.OkAsync(req, new TacticRunPageDto(page.Items.Where(r => MaySee(req, r.TacticKey)).Select(r => ToDto(r, stale: false)).ToList(), page.NextCursor));
             }, ct).ConfigureAwait(false);
 
             await Get("tactics/runs/get", OmniscienceV3Perms.TacticsRun, req =>
             {
-                var run = Runner.Get(ApiQuery.Of(req).Required("id", 128)) ?? throw ApiException.NotFound("No such run.");
+                var run = VisibleRun(req, ApiQuery.Of(req).Required("id", 128));
                 return ApiResponses.OkAsync(req, ToDto(run, Runner.IsStale(run)));
             }, ct).ConfigureAwait(false);
 
-            await Get("tactics/runs/stream", OmniscienceV3Perms.TacticsRun, req => StreamRunAsync(req, ApiQuery.Of(req).Required("id", 128)), ct).ConfigureAwait(false);
+            await Get("tactics/runs/stream", OmniscienceV3Perms.TacticsRun, req => StreamRunAsync(req, VisibleRun(req, ApiQuery.Of(req).Required("id", 128)).RunId), ct).ConfigureAwait(false);
 
             await Post("tactics/runs/cancel", OmniscienceV3Perms.TacticsRun, async req =>
             {
                 var body = ApiBody.Read<RunActionRequest>(req);
+                VisibleRun(req, body.RunId);
                 bool changed = await Runner.CancelAsync(body.RunId, ApiBody.Actor(req), host.Stopping).ConfigureAwait(false);
                 await ApiResponses.OkAsync(req, new RunActionResultDto(body.RunId, changed, Runner.Get(body.RunId)!.State)).ConfigureAwait(false);
             }, ct).ConfigureAwait(false);
             await Post("tactics/runs/pause", OmniscienceV3Perms.TacticsRun, async req =>
             {
                 var body = ApiBody.Read<RunActionRequest>(req);
+                VisibleRun(req, body.RunId);
                 bool changed = await Runner.PauseAsync(body.RunId, host.Stopping).ConfigureAwait(false);
                 await ApiResponses.OkAsync(req, new RunActionResultDto(body.RunId, changed, Runner.Get(body.RunId)!.State)).ConfigureAwait(false);
             }, ct).ConfigureAwait(false);
             await Post("tactics/runs/resume", OmniscienceV3Perms.TacticsRun, async req =>
             {
                 var body = ApiBody.Read<RunActionRequest>(req);
+                VisibleRun(req, body.RunId);
                 try
                 {
                     bool changed = await Runner.ResumeAsync(body.RunId, host.Stopping).ConfigureAwait(false);
@@ -129,6 +132,8 @@ namespace Omnipotent.Services.OmniscienceV3.Api
             await Post("tactics/runs/rerun", OmniscienceV3Perms.TacticsRun, async req =>
             {
                 var body = ApiBody.Read<RerunRequest>(req);
+                // A re-run swaps in the caller's parameters, so the caller must hold the tactic's own permission.
+                VisibleRun(req, body.RunId);
                 try
                 {
                     string runId = await Runner.RerunAsync(body.RunId, ApiBody.Actor(req), body.Parameters, body.AsOfMs, body.ClearAsOf, host.Stopping).ConfigureAwait(false);
@@ -175,6 +180,7 @@ namespace Omnipotent.Services.OmniscienceV3.Api
             await Post("playbooks/validate", OmniscienceV3Perms.TacticsRun, req =>
             {
                 var body = ApiBody.Read<PlaybookSaveRequest>(req);
+                RequireSteps(req, body.Definition);
                 var problems = Runner.Playbooks.Validate(body.Definition, body.Trigger);
                 var rt = host.Require();
                 long now = rt.Clock.NowMs;
@@ -186,6 +192,9 @@ namespace Omnipotent.Services.OmniscienceV3.Api
             await Post("playbooks/save", OmniscienceV3Perms.TacticsRun, async req =>
             {
                 var body = ApiBody.Read<PlaybookSaveRequest>(req);
+                RequireSteps(req, body.Definition);
+                // Saving over a playbook replaces or switches off what it did, so its present steps count too.
+                if (!string.IsNullOrWhiteSpace(body.Id) && Runner.Playbooks.Get(body.Id) is { } replaced) RequireSteps(req, replaced.Definition);
                 try
                 {
                     var saved = await Runner.Playbooks.SaveAsync(body.Id, body.Name, body.Definition, body.Trigger, body.Enabled, ApiBody.Actor(req), host.Stopping).ConfigureAwait(false);
@@ -199,11 +208,41 @@ namespace Omnipotent.Services.OmniscienceV3.Api
             await Post("playbooks/run", OmniscienceV3Perms.TacticsRun, async req =>
             {
                 var body = ApiBody.Read<PlaybookRunRequest>(req);
+                if (Runner.Playbooks.Get(body.PlaybookId) is { } playbook) RequireSteps(req, playbook.Definition);
                 string runId = await Runner.Playbooks.StartAsync(body.PlaybookId, ApiBody.Actor(req), null, host.Stopping).ConfigureAwait(false);
                 await ApiResponses.OkAsync(req, new TacticRunStartedDto(runId), HttpStatusCode.Accepted).ConfigureAwait(false);
             }, ct).ConfigureAwait(false);
             await Get("playbooks/runs", OmniscienceV3Perms.TacticsRun, req =>
                 ApiResponses.OkAsync(req, Runner.Playbooks.Runs(ApiQuery.Of(req).Required("id", 128), ApiQuery.Of(req).Int("limit", 50, 1, 500))), ct).ConfigureAwait(false);
+        }
+
+        /// <summary>Refuses a caller who lacks the permission the tactic itself names (beyond tactics.run).</summary>
+        private static void RequireTactic(UserRequest req, TacticDescriptor d)
+        {
+            var needed = PermissionCatalog.Get(d.RequiredPermission) ?? throw new InvalidOperationException($"Tactic {d.Key} names an unknown permission '{d.RequiredPermission}'.");
+            if (!req.Can(needed)) throw ApiException.Forbidden($"{d.Title} needs the '{needed.Title}' permission.");
+        }
+
+        private void RequireTactic(UserRequest req, string tacticKey)
+        {
+            if (Runner.Find(tacticKey) is { } tactic) RequireTactic(req, tactic.Descriptor);
+        }
+
+        /// <summary>Every step of a playbook runs unattended, so whoever saves or starts it must hold each step's permission.</summary>
+        private void RequireSteps(UserRequest req, PlaybookDefinition? definition)
+        {
+            foreach (var step in definition?.Steps ?? Array.Empty<PlaybookStep>()) RequireTactic(req, step.Tactic);
+        }
+
+        /// <summary>A run's inputs and outputs are only for callers who could have started it.</summary>
+        private bool MaySee(UserRequest req, string tacticKey) =>
+            Runner.Find(tacticKey) is not { } tactic || (PermissionCatalog.Get(tactic.Descriptor.RequiredPermission) is { } p && req.Can(p));
+
+        private TacticRunRecord VisibleRun(UserRequest req, string runId)
+        {
+            var run = Runner.Get(runId) ?? throw ApiException.NotFound("No such run.");
+            RequireTactic(req, run.TacticKey);
+            return run;
         }
 
         private static Selection Need(Selection? b) => b ?? throw ApiException.BadRequest("This operation needs a second selection 'b'.");

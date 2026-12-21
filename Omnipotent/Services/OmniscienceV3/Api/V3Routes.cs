@@ -38,8 +38,12 @@ namespace Omnipotent.Services.OmniscienceV3.Api
         /// Which stream topics a caller may receive. The socket itself needs overview access; raw message content
         /// and person-level intelligence need their own keys.
         /// </summary>
-        public static Func<string, bool> TopicFilterFor(KMProfileManager.KMProfile? user) => topic =>
+        public static Func<string, bool> TopicFilterFor(KMProfileManager.KMProfile? user) => TopicFilterFor(() => user);
+
+        /// <summary>As above, reading the profile afresh on every evaluation so a revoked grant takes effect.</summary>
+        public static Func<string, bool> TopicFilterFor(Func<KMProfileManager.KMProfile?> current) => topic =>
         {
+            var user = current();
             if (topic.StartsWith("live.", StringComparison.Ordinal)) return AccessEvaluator.Can(user, OmnisciencePerms.MessagesRead);
             if (topic.StartsWith("alert", StringComparison.Ordinal) || topic.StartsWith("tactic.", StringComparison.Ordinal)
                 || topic.StartsWith("inquiry.", StringComparison.Ordinal) || topic.StartsWith("person.", StringComparison.Ordinal))
@@ -181,7 +185,9 @@ namespace Omnipotent.Services.OmniscienceV3.Api
                 }
                 return;
             }
-            await rt.Stream.HandleAsync(socket, query, TopicFilterFor(user), host.Stopping).ConfigureAwait(false);
+            // Grants change by swapping in a new profile object, so the one captured at upgrade goes stale.
+            string? credential = context.Request.Headers["Authorization"] is { Length: > 0 } header ? header : query["authorization"];
+            await rt.Stream.HandleAsync(socket, query, TopicFilterFor(() => registrar.CurrentProfile(user, credential)), host.Stopping).ConfigureAwait(false);
         }
 
         private Task Get(string path, PermissionDef permission, Func<UserRequest, Task> handler, CancellationToken ct) =>

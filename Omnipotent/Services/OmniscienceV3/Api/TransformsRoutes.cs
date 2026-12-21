@@ -44,7 +44,8 @@ namespace Omnipotent.Services.OmniscienceV3.Api
                 catch (ArgumentException ex) { throw ApiException.BadRequest(ex.Message); }
             }, ct).ConfigureAwait(false);
 
-            await registrar.RouteAsync(V3Routes.Prefix + "/bundles/delete", HttpMethod.Post, OmnisciencePerms.PersonsRead, async req =>
+            // Deleting is a write (Act tier), like making a bundle: read-only people access may not hide them.
+            await registrar.RouteAsync(V3Routes.Prefix + "/bundles/delete", HttpMethod.Post, OmniscienceV3Perms.TacticsRun, async req =>
             {
                 var body = ApiBody.Read<BundleDeleteRequest>(req);
                 bool deleted = await Transforms.DeleteBundleAsync(body.BundleId ?? "", ApiBody.Actor(req), host.Stopping).ConfigureAwait(false);
