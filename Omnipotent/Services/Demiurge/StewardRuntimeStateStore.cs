@@ -484,9 +484,9 @@ namespace Omnipotent.Services.Demiurge
     public sealed class StewardRuntimeStateStore
     {
         public const int MaxPendingTriggersPerSteward = 512;
-        /// <summary>Sub-agents get a new ID on every spawn and retirement does not remove their
-        /// per-actor success history, so it is bounded to the most recently active actors.</summary>
-        public const int MaxTrackedActors = 64;
+        /// <summary>Retirement removes a sub-agent's success history; this bounds what a missed or late
+        /// removal leaves behind. Three times the default agent cap.</summary>
+        public const int MaxTrackedActors = 36;
         public const int MaxVerifiedFacts = 256;
 
         private readonly string root;
@@ -1763,7 +1763,12 @@ namespace Omnipotent.Services.Demiurge
             long? expectedRevision = null, DateTime? nowUtc = null) =>
             MutateCheckpoint(stewardID, expectedRevision, checkpoint =>
             {
-                if (!checkpoint.AgentResumeActions.TryGetValue(agentID, out var current)) return new(true, false);
+                // Without an expected action this is the retirement call: the agent ID is never reused,
+                // so its success history goes too.
+                bool historyRemoved = string.IsNullOrWhiteSpace(expectedActionID)
+                    && (checkpoint.RecentSuccessfulFingerprints.Remove(agentID.Trim())
+                        | checkpoint.AgentLastSuccessfulActions.Remove(agentID.Trim()));
+                if (!checkpoint.AgentResumeActions.TryGetValue(agentID, out var current)) return new(true, historyRemoved);
                 if (!string.IsNullOrWhiteSpace(expectedActionID) && current.ActionID != expectedActionID)
                     return new(false, false, "The current agent resume action does not match expectedActionID.");
                 checkpoint.AgentResumeActions.Remove(agentID);

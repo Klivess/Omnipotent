@@ -1,7 +1,6 @@
 using System.Text;
 using System.Text.RegularExpressions;
 using Newtonsoft.Json.Linq;
-using Omnipotent.Data_Handling;
 
 namespace Omnipotent.Services.Demiurge;
 
@@ -20,6 +19,9 @@ public static class StewardHostInfrastructurePolicy
         "run_script", "execute_csharp", "run_bash", "run_powershell", "create_stimulus_hook",
     };
 
+    // Declared before the patterns: static fields initialise in order.
+    private static readonly TimeSpan MatchTimeout = TimeSpan.FromSeconds(2);
+
     // Each pattern matches one mutating operation within a single command line. Reads such as
     // `docker ps`, `docker info`, `wsl --status` and `wsl -l -v` are deliberately not matched.
     private static readonly (Regex Pattern, string What)[] Rules =
@@ -28,20 +30,22 @@ public static class StewardHostInfrastructurePolicy
         (R(@"\bmsiexec(?:\.exe)?\b"), "install or remove Windows packages"),
         (R(@"\bwinget(?:\.exe)?\b[^\r\n;|&]*\b(?:install|upgrade|uninstall|remove)\b[^\r\n;|&]*(?:docker|wsl|subsystem|hyper-?v)"), "install or remove Docker/WSL"),
         (R(@"(?:--reset|--factory-reset|--uninstall|\buninstall\b)[^\r\n]*docker|docker[^\r\n]*(?:--reset|--factory-reset|--uninstall)"), "reset or uninstall Docker Desktop"),
-        (R(@"\b(?:Stop-Process|taskkill(?:\.exe)?|kill|pkill|Stop-Service|Restart-Service|Set-Service|Suspend-Service)\b[^\r\n;|&]*(?:docker|com\.docker|vmmem|vmcompute|LxssManager|WSLService|\bwsl\b|\bhns\b|vmms)"), "stop or restart Docker/WSL/Hyper-V processes or services"),
-        (R(@"\bsc(?:\.exe)?\s+(?:stop|config|delete|failure)\b[^\r\n;|&]*(?:docker|LxssManager|WSLService|vmcompute|hns|vmms)"), "reconfigure Docker/WSL/Hyper-V services"),
+        // Not after a dot: proc.kill() in a script is a method on its own object.
+        (R(@"(?:^|[^\w.])(?:Stop-Process|taskkill(?:\.exe)?|kill|pkill|Stop-Service|Restart-Service|Set-Service|Suspend-Service)\b[^\r\n;|&]*(?:docker|com\.docker|vmmem|vmcompute|LxssManager|WSLService|\bwsl\b|\bhns\b|vmms)"), "stop or restart Docker/WSL/Hyper-V processes or services"),
+        (R(@"\bsc(?:\.exe)?[ \t]+(?:stop|config|delete|failure)\b[^\r\n;|&]*(?:docker|LxssManager|WSLService|vmcompute|hns|vmms)"), "reconfigure Docker/WSL/Hyper-V services"),
         (R(@"\b(?:Enable|Disable)-WindowsOptionalFeature\b|\b(?:Add|Remove)-WindowsCapability\b|\bdism(?:\.exe)?\b[^\r\n]*/(?:enable|disable)-feature"), "change Windows features"),
         (R(@"\b(?:Restart|Stop)-Computer\b|\bshutdown(?:\.exe)?\s+[/-][rsgpf]\b|\bbcdedit\b"), "restart or shut down the host"),
         (R(@"\b(?:New|Remove|Stop|Start|Restart|Set|Suspend|Checkpoint)-VM(?:Switch|Network\w*|Memory|Processor|HardDiskDrive)?\b|\b(?:New|Remove)-NetNat\b"), "change Hyper-V machines or networks"),
-        (R(@"\bdocker(?:\.exe)?\s+(?:system\s+prune|volume\s+(?:rm|prune)|image\s+prune|container\s+(?:rm|prune|kill|stop|restart|update)|network\s+(?:rm|prune)|rm|rmi|kill|stop|restart|update|builder\s+prune)\b"), "stop, remove or prune Docker objects shared by every Steward"),
+        (R(@"\bdocker(?:\.exe)?[ \t]+(?:system[ \t]+prune|volume[ \t]+(?:rm|prune)|image[ \t]+prune|container[ \t]+(?:rm|prune|kill|stop|restart|update)|network[ \t]+(?:rm|prune)|rm|rmi|kill|stop|restart|update|builder[ \t]+prune)\b"), "stop, remove or prune Docker objects shared by every Steward"),
         (R(@"(?:Set-Content|Add-Content|Out-File|Copy-Item|Move-Item|Remove-Item|>\s*)[^\r\n]*(?:\.wslconfig|Docker\\settings\.json|Docker/settings\.json)"), "edit WSL or Docker Desktop configuration"),
     };
 
     // In-process C# can name the program in a variable or build it from pieces, which a command-line
-    // pattern cannot follow. Code that starts processes or drives services may therefore not name
-    // the shared infrastructure at all; read-only diagnostics belong in run_powershell.
+    // pattern cannot follow. Code that starts processes or drives services may therefore not hold the
+    // shared infrastructure as a program or service name, that is as a whole string literal; an
+    // identifier such as socket.Shutdown is ordinary code. Read-only diagnostics belong in run_powershell.
     private static readonly Regex InProcessLaunch = R(@"\bProcess\s*\.\s*Start\b|\bProcessStartInfo\b|\bnew\s+Process\s*\(|\bServiceController\b|\bManagementObject\b|\bWin32_Service\b|\bHostShell\b|\bRun(?:PowerShell|Bash|Shell)\w*\b");
-    private static readonly Regex InfrastructureName = R(@"\b(?:wsl|docker|dockerd|com\.docker\.\w+|dism|msiexec|winget|bcdedit|shutdown|vmcompute|vmms|vmmem|LxssManager|WSLService|hns|Hyper-?V)\b|\.wslconfig");
+    private static readonly Regex InfrastructureName = R(@"[""'](?:[^""'\r\n]*[\\/])?(?:(?:wsl|docker|dockerd|com\.docker\.\w+|Docker Desktop|dism|msiexec|winget|bcdedit|shutdown|vmcompute|vmms|vmmem|LxssManager|WSLService|hns|Hyper-?V)(?:\.exe)?|\.wslconfig)[""']");
 
     // A shell script that keeps the program name in a variable ($t = 'wsl'; & $t --update) hides it
     // from the command-line patterns: a quoted infrastructure name, a mutating flag and a call through
@@ -50,44 +54,110 @@ public static class StewardHostInfrastructurePolicy
     private static readonly Regex MutatingArgument = R(@"--(?:update|shutdown|unregister|install|uninstall|import|set-version|set-default-version|terminate|reset|factory-reset)\b|\b(?:prune|rmi?|kill|stop|restart|uninstall)\b|/(?:enable|disable)-feature");
     private static readonly Regex VariableInvocation = R(@"(?:&|\bStart-Process\b|\bInvoke-Expression\b|\biex\b|\bInvoke-Command\b|\beval\b|\bexec\b)\s*[(""]?\s*\$|(?:^|[;|\n]|&&)\s*""?\$\{?\w+\}?""?\s+-");
 
+    // Every rule above needs one of these on the line it matches. Text without them is not scanned further.
+    private static readonly Regex InfrastructureKeyword = R(@"wsl|docker|msiexec|winget|dism|bcdedit|shutdown|vmmem|vmcompute|vmms|lxss|\bhns\b|(?:restart|stop)-computer|windowsoptionalfeature|windowscapability|-vm|netnat");
+    // Lines up to this long are scanned whole; on longer ones (minified code) only this much around each keyword.
+    private const int MaxLineSpan = 2000;
+
     // Any token naming a script file, e.g. `powershell -File repair.ps1`, `& .\fix.ps1`, `bash /project/x.sh`.
-    private static readonly Regex ScriptFileToken = R(@"(?<path>(?:[A-Za-z]:)?[^\s'""`;|&<>(){}=,]*\.(?:ps1|psm1|bat|cmd|sh|bash|py|js|mjs|cjs|csx|vbs))(?![\w.])");
-    private static readonly Regex Base64Token = R(@"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{16,}={0,2}(?![A-Za-z0-9+/=])");
+    // The leading lookbehind lets a match start only where a token starts, which keeps long unbroken text linear.
+    private static readonly Regex ScriptFileToken = Lookaround(@"(?<![^\s'""`;|&<>(){}=,])(?<path>[^\s'""`;|&<>(){}=,]*\.(?:ps1|psm1|bat|cmd|sh|bash|py|js|mjs|cjs|csx|vbs))(?![\w.])");
+    private static readonly Regex Base64Token = Lookaround(@"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{16,}={0,2}(?![A-Za-z0-9+/=])");
     private const int MaxScriptFiles = 16;
+    private const int MaxScriptTokens = 512;
     private const long MaxScriptFileBytes = 1024 * 1024;
 
+    // NonBacktracking: these run over whole script files, and the open-ended spans in the rules are
+    // quadratic on long lines in the backtracking engine.
     private static Regex R(string pattern) =>
-        new(pattern, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
+        new(pattern, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking, MatchTimeout);
+
+    private static Regex Lookaround(string pattern) =>
+        new(pattern, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled, MatchTimeout);
+
+    private static string Sub(string text, string pattern, string replacement) =>
+        Regex.Replace(text, pattern, replacement, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, MatchTimeout);
 
     /// <summary>
     /// Checks the inline script plus everything it hands to the shell indirectly: script files it
-    /// names (read from the Steward's volume or the host path given), base64 payloads such as
-    /// -EncodedCommand, and names split into concatenated or escaped pieces. Relative script paths
-    /// resolve against <paramref name="stewardRoot"/>, or against every Steward volume when it is not given.
+    /// names, base64 payloads such as -EncodedCommand, names split into concatenated or escaped
+    /// pieces, and programs called with an argument list. /project and relative script paths resolve
+    /// against <paramref name="stewardRoot"/>, the acting Steward's volume; without it only absolute
+    /// host paths can be read, because another Steward's file of the same name says nothing about
+    /// this command.
     /// </summary>
     public static string? FindViolation(string toolName, string? argumentsJson, string? stewardRoot = null)
     {
         if (!HostScriptTools.Contains(toolName)) return null;
         string script = ExtractScript(toolName, argumentsJson);
         if (string.IsNullOrWhiteSpace(script)) return null;
-        string material = Expand(script, ExtractWorkingDirectory(argumentsJson), stewardRoot);
-        if (toolName is "execute_csharp" or "run_script" && InProcessLaunch.IsMatch(material)
-            && InfrastructureName.Match(material) is { Success: true } named)
+        bool inProcess = toolName is "execute_csharp" or "run_script";
+        try
         {
-            return Violation("start Docker, WSL, Hyper-V or Windows-feature tools from in-process code", named.Value);
+            foreach (var source in Sources(script, inProcess, ExtractWorkingDirectory(argumentsJson), stewardRoot))
+                if (CheckSource(source) is { } violation) return violation;
+            return null;
         }
-        foreach (var (pattern, what) in Rules)
+        catch (RegexMatchTimeoutException)
         {
-            var match = pattern.Match(material);
-            if (!match.Success) continue;
-            return Violation(what, match.Value);
+            return "HOST_INFRASTRUCTURE_CHECK_TIMEOUT: this command, or a script file it runs, could not be checked in time " +
+                   "for changes to Docker, WSL or Windows features, so it was not run. Nothing is wrong with the command itself: " +
+                   "call the tool again, or run fewer or smaller script files in one call.";
         }
-        if (QuotedInfrastructureName.Match(material) is { Success: true } quoted
-            && MutatingArgument.IsMatch(material) && VariableInvocation.IsMatch(material))
+    }
+
+    /// <summary>One text to check: the inline script, a script file it runs, or a payload decoded from either.</summary>
+    private readonly record struct Source(string Text, bool InProcess, bool Shell, int Depth);
+
+    private static string? CheckSource(Source source)
+    {
+        var forms = Forms(source.Text);
+        if (source.InProcess && forms.Any(f => InProcessLaunch.IsMatch(f)))
         {
-            return Violation("run Docker, WSL or Windows-feature tools through a variable", quoted.Value);
+            foreach (string form in forms)
+                if (InfrastructureName.Match(form) is { Success: true } named)
+                    return Violation("start Docker, WSL, Hyper-V or Windows-feature tools from in-process code", named.Value);
+        }
+        foreach (string form in forms)
+        {
+            string relevant = RelevantText(form);
+            if (relevant.Length == 0) continue;
+            foreach (var (pattern, what) in Rules)
+            {
+                var match = pattern.Match(relevant);
+                if (match.Success) return Violation(what, match.Value);
+            }
+        }
+        if (source.Shell)
+        {
+            string material = string.Join("\n", forms);
+            if (QuotedInfrastructureName.Match(material) is { Success: true } quoted
+                && MutatingArgument.IsMatch(material) && VariableInvocation.IsMatch(material))
+                return Violation("run Docker, WSL or Windows-feature tools through a variable", quoted.Value);
         }
         return null;
+    }
+
+    /// <summary>The lines that name shared infrastructure; of a very long line, only the text around each name.</summary>
+    private static string RelevantText(string text)
+    {
+        var kept = new StringBuilder();
+        int position = 0;
+        for (var hit = InfrastructureKeyword.Match(text); hit.Success; hit = InfrastructureKeyword.Match(text, position))
+        {
+            int start = Math.Max(position, hit.Index - MaxLineSpan);
+            int lineBreak = hit.Index > start ? text.LastIndexOf('\n', hit.Index - 1, hit.Index - start) : -1;
+            if (lineBreak >= 0) start = lineBreak + 1;
+            int end = Math.Min(text.Length, hit.Index + hit.Length + MaxLineSpan);
+            int next = text.IndexOf('\n', hit.Index, end - hit.Index);
+            if (next >= 0) end = next + 1;
+            // A span that continues the previous one is joined to it, so nothing is cut in half.
+            if (start > position && kept.Length > 0) kept.Append('\n');
+            kept.Append(text, start, end - start);
+            position = end;
+            if (position >= text.Length) break;
+        }
+        return kept.ToString();
     }
 
     private static string Violation(string what, string matched)
@@ -102,48 +172,67 @@ public static class StewardHostInfrastructurePolicy
                "recovery, and report anything it cannot fix to Klives.";
     }
 
-    private static string Expand(string script, string? workingDirectory, string? stewardRoot)
+    private static IEnumerable<Source> Sources(string script, bool inProcess, string? workingDirectory, string? stewardRoot)
     {
-        var parts = new List<string> { script };
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var queue = new Queue<(string Text, int Depth)>();
-        queue.Enqueue((script, 0));
-        List<string>? roots = null;
+        var queue = new Queue<Source>();
+        queue.Enqueue(new Source(script, inProcess, Shell: true, Depth: 0));
+        int filesRead = 0, tokensTried = 0;
         while (queue.Count > 0)
         {
-            var (text, depth) = queue.Dequeue();
-            parts.Add(Deobfuscate(text));
-            parts.AddRange(DecodeBase64(text));
-            if (depth >= 2) continue;
-            foreach (Match token in ScriptFileToken.Matches(text))
+            var source = queue.Dequeue();
+            yield return source;
+            if (source.Depth > 2) continue;
+            foreach (string decoded in DecodeBase64(source.Text))
+                queue.Enqueue(source with { Text = decoded, Shell = true, Depth = source.Depth + 1 });
+            if (source.Depth == 2) continue;
+            for (var token = ScriptFileToken.Match(source.Text);
+                 token.Success && filesRead < MaxScriptFiles && tokensTried < MaxScriptTokens; token = token.NextMatch())
             {
-                if (seen.Count >= MaxScriptFiles) break;
-                roots ??= VolumeRoots(stewardRoot);
-                foreach (string candidate in CandidatePaths(token.Groups["path"].Value, workingDirectory, roots))
+                tokensTried++;
+                foreach (string candidate in CandidatePaths(token.Groups["path"].Value, workingDirectory, stewardRoot))
                 {
+                    if (filesRead >= MaxScriptFiles) break;
+                    string content;
+                    string extension;
                     try
                     {
                         string full = Path.GetFullPath(candidate);
                         if (!seen.Add(full) || !File.Exists(full) || new FileInfo(full).Length > MaxScriptFileBytes) continue;
-                        string content = File.ReadAllText(full);
-                        parts.Add(content);
-                        queue.Enqueue((content, depth + 1));
+                        content = File.ReadAllText(full);
+                        extension = Path.GetExtension(full).ToLowerInvariant();
                     }
-                    catch { /* unreadable or invalid path: the inline text is still checked */ }
+                    catch { continue; /* unreadable or invalid path: the inline text is still checked */ }
+                    filesRead++;
+                    queue.Enqueue(new Source(content, InProcess: extension == ".csx",
+                        Shell: extension is ".ps1" or ".psm1" or ".sh" or ".bash" or ".bat" or ".cmd", source.Depth + 1));
                 }
             }
         }
-        return string.Join("\n", parts);
     }
 
-    /// <summary>Joins names split into quoted pieces ('ws'+'l', "ws","l") and drops shell escapes
-    /// (w`sl, w^sl, w''sl, w\sl). Checked alongside the original text, never instead of it.</summary>
-    private static string Deobfuscate(string text)
+    /// <summary>
+    /// The text as written plus the readings that undo simple disguises, each checked alongside the
+    /// original and never instead of it: names joined from quoted pieces ('ws'+'l', "ws","l") without
+    /// shell escapes (w`sl, w^sl, w''sl, w\sl), and a program called with an argument list
+    /// (["docker","restart"], & 'docker' restart, Start-Process docker -ArgumentList 'restart') as the
+    /// command line it runs.
+    /// </summary>
+    private static List<string> Forms(string text)
     {
-        string joined = Regex.Replace(text, @"[""']\s*(?:\+|&|\.|,)\s*[""']", "");
-        joined = joined.Replace("''", "").Replace("\"\"", "");
-        joined = Regex.Replace(joined, @"[`^]", "");
-        return Regex.Replace(joined, @"\\(?=[A-Za-z])", "");
+        // Line continuations first, so a command split over lines reads as one.
+        string plain = Sub(text, @"[ \t][`^\\]\r?\n", " ");
+
+        string joined = Sub(plain, @"[""']\s*(?:\+|&|\.|,)\s*[""']", "").Replace("''", "").Replace("\"\"", "");
+        joined = Sub(Sub(joined, "[`^]", ""), @"\\(?=[A-Za-z])", "");
+
+        string command = Sub(Sub(plain, "[`^]", ""), @"[""']\s*(?:\+|&|\.)\s*[""']", "");
+        command = Sub(command, @"[ \t]-(?:NoNewWindow|Wait|PassThru|FilePath|(?:Verb|WindowStyle)[ \t]+\w+)(?=\s)", "");
+        command = Sub(command, @"[ \t]-Arg\w*(?:[ \t]+|:)(?:@?\([ \t]*)?", " ");
+        command = Sub(command, @"[""'][\s\[\]()@]*,[\s\[\]()@]*[a-z$]{0,2}[""']", " ");
+        command = Sub(command, @"[""']", "");
+
+        return new[] { text, joined, command }.Distinct(StringComparer.Ordinal).ToList();
     }
 
     private static IEnumerable<string> DecodeBase64(string text)
@@ -167,7 +256,7 @@ public static class StewardHostInfrastructurePolicy
         }
     }
 
-    private static IEnumerable<string> CandidatePaths(string token, string? workingDirectory, List<string> roots)
+    private static IEnumerable<string> CandidatePaths(string token, string? workingDirectory, string? stewardRoot)
     {
         string path = token.Trim().Replace('\\', '/');
         if (path.Length == 0 || path[0] is '$' or '%' or '~') yield break;
@@ -178,26 +267,12 @@ public static class StewardHostInfrastructurePolicy
         if (mounted.Success) { yield return mounted.Groups["drive"].Value + ":/" + mounted.Groups["rest"].Value; yield break; }
         if (path.StartsWith("/project/", StringComparison.Ordinal))
         {
-            foreach (string root in roots) yield return Path.Combine(root, path[9..]);
+            if (stewardRoot != null) yield return Path.Combine(stewardRoot, path[9..]);
             yield break;
         }
-        if (path.StartsWith('/')) yield break;
-        foreach (string root in roots)
-        {
-            if (!string.IsNullOrWhiteSpace(workingDirectory)) yield return Path.Combine(root, workingDirectory, path);
-            yield return Path.Combine(root, path);
-        }
-    }
-
-    private static List<string> VolumeRoots(string? stewardRoot)
-    {
-        if (!string.IsNullOrWhiteSpace(stewardRoot)) return new() { stewardRoot! };
-        try
-        {
-            string volumes = OmniPaths.GetPath(OmniPaths.GlobalPaths.DemiurgeVolumesDirectory);
-            return Directory.Exists(volumes) ? Directory.GetDirectories(volumes).ToList() : new();
-        }
-        catch { return new(); }
+        if (path.StartsWith('/') || stewardRoot == null) yield break;
+        if (!string.IsNullOrWhiteSpace(workingDirectory)) yield return Path.Combine(stewardRoot, workingDirectory, path);
+        yield return Path.Combine(stewardRoot, path);
     }
 
     private static string? ExtractWorkingDirectory(string? argumentsJson)

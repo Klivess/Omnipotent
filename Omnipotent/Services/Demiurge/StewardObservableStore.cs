@@ -348,14 +348,14 @@ namespace Omnipotent.Services.Demiurge
         private List<StewardObservable> LoadLocked(string stewardID, bool forWrite = false)
         {
             string path = PathFor(stewardID);
-            if (!File.Exists(path)) return new();
-            try { return JsonConvert.DeserializeObject<List<StewardObservable>>(File.ReadAllText(path)) ?? new(); }
+            if (!StewardDurableFile.Exists(path)) return new();
+            try { return StewardDurableFile.ReadJson<List<StewardObservable>>(path); }
             catch (Exception ex)
             {
-                string? copy = StewardDurableFile.PreserveUnreadable(path, log, "StewardObservableStore");
-                if (copy != null)
+                string? kept = StewardDurableFile.PreserveUnreadable(path, log, "StewardObservableStore");
+                if (kept != null)
                     log($"StewardObservableStore: failed to load {path} ({ex.Message}). Observable changes are refused until it is " +
-                        $"repaired or restored from its .bak; a copy was kept as {copy}.");
+                        $"repaired or restored from its .bak; {kept}.");
                 if (forWrite)
                     throw new InvalidOperationException(
                         $"This Steward's observables could not be read ({ex.Message}); the file was preserved and nothing was changed.", ex);

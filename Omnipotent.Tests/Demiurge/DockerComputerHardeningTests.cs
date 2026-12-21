@@ -199,7 +199,7 @@ public class DockerComputerHardeningTests
     {
         string source = File.ReadAllText(FindRepoFile("Omnipotent", "Services", "Demiurge", "Demiurge.cs"));
         int dispatch = source.IndexOf("public async Task<CommanderToolResult> CommanderToolDispatch(", StringComparison.Ordinal);
-        int guard = source.IndexOf("StewardHostInfrastructurePolicy.FindViolation(toolName, argsJson)", dispatch, StringComparison.Ordinal);
+        int guard = source.IndexOf("StewardHostInfrastructurePolicy.FindViolation(toolName, argsJson", dispatch, StringComparison.Ordinal);
         int firstRoute = source.IndexOf("toolName.StartsWith(\"computer_\"", dispatch, StringComparison.Ordinal);
         Assert.True(dispatch > 0 && guard > dispatch && guard < firstRoute);
     }

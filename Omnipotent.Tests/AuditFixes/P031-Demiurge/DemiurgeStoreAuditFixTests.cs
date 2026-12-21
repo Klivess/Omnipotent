@@ -50,7 +50,132 @@ namespace Omnipotent.Tests.AuditFixes.P031_Demiurge
             Assert.Single(JsonConvert.DeserializeObject<List<Steward>>(File.ReadAllText(index + ".bak"))!);
         }
 
+        /// <summary>What a power loss leaves: Newtonsoft reads both as null without an error.</summary>
+        public static TheoryData<string> ZeroedFiles => new() { "", new string('\0', 4096) };
+
+        [Theory]
+        [MemberData(nameof(ZeroedFiles))]
+        public void AZeroedStewardIndexRefusesWritesAndIsNotOverwritten(string content)
+        {
+            string index = Path.Combine(root, "stewards.json");
+            File.WriteAllText(index, content);
+            var store = new StewardStore(_ => { }, index);
+            Assert.NotNull(store.LoadError);
+            Assert.Throws<InvalidOperationException>(() => store.CreateSteward("new", "goal", 1, 1, 1, 1));
+            Assert.Equal(content, File.ReadAllText(index));
+        }
+
+        [Fact]
+        public void AMissingStewardIndexWithABackupIsNotAFreshStart()
+        {
+            string index = Path.Combine(root, "stewards.json");
+            var store = new StewardStore(_ => { }, index);
+            store.CreateSteward("first", "goal", 1, 1, 1, 1);
+            store.CreateSteward("second", "goal", 1, 1, 1, 1);
+            File.Delete(index);
+
+            var reloaded = new StewardStore(_ => { }, index);
+            Assert.NotNull(reloaded.LoadError);
+            Assert.Throws<InvalidOperationException>(() => reloaded.CreateSteward("new", "goal", 1, 1, 1, 1));
+            Assert.False(File.Exists(index));
+
+            File.Copy(index + ".bak", index);
+            reloaded.CreateSteward("third", "goal", 1, 1, 1, 1);
+            Assert.Equal(new[] { "first", "third" }, reloaded.ListStewards().Select(s => s.Name));
+        }
+
+        [Fact]
+        public void ABackupIsNotReplacedByAZeroedFile()
+        {
+            string path = Path.Combine(root, "doc.json");
+            StewardDurableFile.WriteAllText(path, "[1]", keepBackup: true);
+            StewardDurableFile.WriteAllText(path, "[2]", keepBackup: true);
+            Assert.Equal("[1]", File.ReadAllText(path + ".bak"));
+            File.WriteAllText(path, new string('\0', 64));
+            StewardDurableFile.WriteAllText(path, "[3]", keepBackup: true);
+            Assert.Equal("[1]", File.ReadAllText(path + ".bak"));
+            Assert.Equal("[3]", File.ReadAllText(path));
+            Assert.Empty(Directory.GetFiles(root, "*.tmp"));
+        }
+
         // ── I0116 / I0142 ──
+
+        [Theory]
+        [MemberData(nameof(ZeroedFiles))]
+        public void AZeroedPlanObservablesOrGateFileRefusesWritesAndIsKept(string content)
+        {
+            string pid = NewStewardId();
+            var plans = new StewardGrandPlanStore(_ => { });
+            var observables = new StewardObservableStore(_ => { });
+            var gates = new StewardGateManager(new StewardEventLogStore(_ => { }), _ => { });
+            string planPath = PrivatePath(plans, pid), observablePath = PrivatePath(observables, pid), gatePath = GatePath(gates, pid);
+            try
+            {
+                foreach (string path in new[] { planPath, observablePath, gatePath })
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                    File.WriteAllText(path, content);
+                }
+                Assert.Throws<InvalidOperationException>(() => plans.SubmitVersion(pid,
+                    new GrandPlanContent { Mission = "replan" }, "s", null, material: true, "w"));
+                Assert.Throws<InvalidOperationException>(() => observables.Set(pid, "followers", 3, null, null, null, null, "commander"));
+                Assert.Throws<InvalidOperationException>(() => gates.OpenGateAndWaitAsync(
+                    new StewardGate { StewardID = pid, Title = "Spend", Description = "d" }, CancellationToken.None).GetAwaiter().GetResult());
+                foreach (string path in new[] { planPath, observablePath, gatePath })
+                {
+                    Assert.Equal(content, File.ReadAllText(path));
+                    Assert.NotEmpty(Directory.GetFiles(Path.GetDirectoryName(path)!, Path.GetFileName(path) + ".unreadable-*"));
+                }
+            }
+            finally { CleanSiblings(planPath); CleanSiblings(observablePath); CleanSiblings(gatePath); }
+        }
+
+        [Fact]
+        public void ApprovingAPendingVersionKeepsWhatItSetItself()
+        {
+            var plans = new StewardGrandPlanStore(_ => { });
+            string pid = NewStewardId();
+            try
+            {
+                plans.SubmitVersion(pid, new GrandPlanContent
+                {
+                    Mission = "Ship it",
+                    Milestones =
+                    {
+                        new PlanMilestone { Title = "Scrape", OwnerAgentID = "w1" },
+                        new PlanMilestone { Title = "Publish" },
+                        new PlanMilestone { Title = "Measure", OwnerAgentID = "w3" },
+                    },
+                }, "v1", null, material: true, "wake1");
+                plans.MarkApproved(pid, 1, "gate1", null);
+
+                // v2 hands Scrape to w2 and starts it, and gives Publish to w1.
+                plans.SubmitVersion(pid, new GrandPlanContent
+                {
+                    Mission = "Ship it better",
+                    Milestones =
+                    {
+                        new PlanMilestone { Title = "Scrape", OwnerAgentID = "w2", Status = MilestoneStatus.InProgress },
+                        new PlanMilestone { Title = "Publish", OwnerAgentID = "w1" },
+                        new PlanMilestone { Title = "Measure" },
+                    },
+                }, "v2", null, material: true, "wake2");
+                Thread.Sleep(20);
+                Assert.Equal(new[] { "m1" }, plans.ReleaseOwnership(pid, "w1"));
+                plans.UpdateMilestoneStatus(pid, "Measure", MilestoneStatus.InProgress, ownerAgentID: "w4");
+                plans.MarkApproved(pid, 2, "gate2", null);
+
+                var approved = plans.GetCurrentApproved(pid)!;
+                PlanMilestone M(string title) => approved.Content!.Milestones.Single(m => m.Title == title);
+                Assert.Equal("w2", M("Scrape").OwnerAgentID);
+                Assert.Equal(MilestoneStatus.InProgress, M("Scrape").Status);
+                Assert.Null(M("Publish").OwnerAgentID); // w1 is retired; it must not come back
+                Assert.Equal("w4", M("Measure").OwnerAgentID);
+                Assert.Equal(MilestoneStatus.InProgress, M("Measure").Status);
+                Assert.Null(approved.LiveAtSubmit);
+            }
+            finally { CleanSiblings(PrivatePath(plans, pid)); }
+        }
 
         [Fact]
         public void AnUnreadableGrandPlanRefusesASubmitAndKeepsTheFile()
@@ -131,11 +256,11 @@ namespace Omnipotent.Tests.AuditFixes.P031_Demiurge
             string path = PrivatePath(store, pid);
             try
             {
-                var restricted = store.Get(pid);
+                var restricted = store.EnsureCreated(pid); // the permissive defaults are the first save
+                Assert.True(restricted.AllowHostShell);
                 restricted.AllowHostShell = false;
                 restricted.BlockedDomains = new List<string> { "example.com" };
                 store.Save(restricted);
-                store.Save(store.Get(pid)); // second save rotates the good copy into .bak
 
                 File.WriteAllText(path, "{\"AllowHostShell\":");
                 var fromBackup = store.Get(pid);
@@ -151,15 +276,55 @@ namespace Omnipotent.Tests.AuditFixes.P031_Demiurge
             finally { CleanSiblings(path); }
         }
 
+        [Fact]
+        public void SettingsWhoseLiveFileIsGoneComeFromTheBackup()
+        {
+            var store = new StewardSettingsStore(_ => { });
+            string pid = NewStewardId();
+            string path = PrivatePath(store, pid);
+            try
+            {
+                var settings = store.EnsureCreated(pid);
+                settings.AllowHostShell = false;
+                store.Save(settings);
+                File.Delete(path);
+                Assert.False(store.Get(pid).AllowHostShell);
+                Assert.True(store.Get(pid).AllowOutboundEmail);
+            }
+            finally { CleanSiblings(path); }
+        }
+
+        [Fact]
+        public void ASettingsBackupOlderThanTheLiveFileGrantsNothing()
+        {
+            var store = new StewardSettingsStore(_ => { });
+            string pid = NewStewardId();
+            string path = PrivatePath(store, pid);
+            try
+            {
+                store.EnsureCreated(pid);
+                File.WriteAllText(path, "");
+                File.SetLastWriteTimeUtc(path + ".bak", DateTime.UtcNow.AddMinutes(-5));
+                var settings = store.Get(pid);
+                Assert.False(settings.AllowHostShell);
+                Assert.False(settings.AllowOutboundEmail);
+                Assert.False(settings.AllowAccountCreation);
+            }
+            finally { CleanSiblings(path); }
+        }
+
         // ── I0141 ──
+
+        private static string GatePath(StewardGateManager gates, string stewardID) =>
+            (string)typeof(StewardGateManager).GetMethod("GatePath", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .Invoke(gates, new object[] { stewardID })!;
 
         [Fact]
         public void AnUnreadableGateFileRefusesNewApprovalsAndKeepsTheFile()
         {
             var gates = new StewardGateManager(new StewardEventLogStore(_ => { }), _ => { });
             string pid = NewStewardId();
-            string path = (string)typeof(StewardGateManager).GetMethod("GatePath", BindingFlags.Instance | BindingFlags.NonPublic)!
-                .Invoke(gates, new object[] { pid })!;
+            string path = GatePath(gates, pid);
             File.WriteAllText(path, "[{\"GateID\":\"g1\",");
             try
             {
@@ -182,6 +347,14 @@ namespace Omnipotent.Tests.AuditFixes.P031_Demiurge
         [InlineData("OpenRouter 402: this request requires more credits", RemoteLLMFailureKind.InsufficientProviderCredit, 402)]
         [InlineData("HTTP 429.", RemoteLLMFailureKind.RateLimited, 429)]
         [InlineData("status 401 from provider", RemoteLLMFailureKind.Authentication, 401)]
+        [InlineData("Unexpected token at character 402.", RemoteLLMFailureKind.ProviderUnavailable, null)]
+        [InlineData("you requested 429 tokens", RemoteLLMFailureKind.ProviderUnavailable, null)]
+        [InlineData("max_tokens 450 rejected: 429 too many requests", RemoteLLMFailureKind.RateLimited, 429)]
+        [InlineData("limit 450 rejected: 429 too many requests", RemoteLLMFailureKind.RateLimited, 429)]
+        [InlineData("connection refused localhost:443", RemoteLLMFailureKind.Network, null)]
+        [InlineData("tried 500 candidates, HTTP 404 from upstream", RemoteLLMFailureKind.ProviderUnavailable, 404)]
+        [InlineData("{\"error\":{\"code\":429}}", RemoteLLMFailureKind.RateLimited, 429)]
+        [InlineData("Response status code does not indicate success: 401 (x).", RemoteLLMFailureKind.Authentication, 401)]
         public void ProviderFailuresReadOnlyRealStatusCodes(string detail, RemoteLLMFailureKind kind, int? status)
         {
             var ex = StewardProviderFailure.FromUnsuccessfulResponse(detail, "m");
@@ -235,6 +408,117 @@ namespace Omnipotent.Tests.AuditFixes.P031_Demiurge
             Assert.Null(StewardHostInfrastructurePolicy.FindViolation("execute_csharp", JsonConvert.SerializeObject(new { code = ordinary })));
         }
 
+        private static string? Check(string tool, string script, string? stewardRoot = null) =>
+            StewardHostInfrastructurePolicy.FindViolation(tool,
+                tool is "execute_csharp" or "run_script" ? JsonConvert.SerializeObject(new { code = script }) : JsonConvert.SerializeObject(new { script }),
+                stewardRoot);
+
+        [Fact]
+        public void HostGuardCountsOnlyFilesItReads()
+        {
+            string steward = Path.Combine(root, "volume");
+            Directory.CreateDirectory(steward);
+            File.WriteAllText(Path.Combine(steward, "a.py"), "print('fine')");
+            File.WriteAllText(Path.Combine(steward, "outer.py"), "import os\nos.system('powershell -File repair.ps1')");
+            File.WriteAllText(Path.Combine(steward, "repair.ps1"), "wsl --update");
+            string missing = string.Join("; ", Enumerable.Range(0, 40).Select(i => $"python missing{i}.py"));
+            Assert.NotNull(Check("run_powershell", missing + "; python a.py; powershell -File repair.ps1", steward));
+            Assert.NotNull(Check("run_powershell", missing + "; python a.py; python outer.py", steward));
+            Assert.Null(Check("run_powershell", missing + "; python a.py", steward));
+        }
+
+        [Fact]
+        public void HostGuardReadsOnlyTheActingStewardsVolume()
+        {
+            string volumes = Omnipotent.Data_Handling.OmniPaths.GetPath(Omnipotent.Data_Handling.OmniPaths.GlobalPaths.DemiurgeVolumesDirectory);
+            var ids = Enumerable.Range(0, 18).Select(_ => NewStewardId()).ToList();
+            try
+            {
+                foreach (string id in ids)
+                {
+                    Directory.CreateDirectory(Path.Combine(volumes, id));
+                    File.WriteAllText(Path.Combine(volumes, id, "main.py"), "import os\nos.system('docker restart x')");
+                    File.WriteAllText(Path.Combine(volumes, id, "a.py"), "print('fine')");
+                }
+                string own = Path.Combine(volumes, ids[9]);
+                File.WriteAllText(Path.Combine(own, "main.py"), "print('fine')");
+                File.WriteAllText(Path.Combine(own, "repair.ps1"), "wsl --update");
+                File.WriteAllText(Path.Combine(own, "outer.ps1"), "& .\\repair.ps1");
+
+                Assert.Null(Check("run_powershell", "python main.py; python a.py", own));
+                Assert.Null(Check("run_powershell", "python main.py"));
+                Assert.NotNull(Check("run_powershell", "python a.py; powershell -File repair.ps1", own));
+                Assert.NotNull(Check("run_powershell", "python a.py; powershell -File outer.ps1", own));
+            }
+            finally
+            {
+                foreach (string id in ids) try { Directory.Delete(Path.Combine(volumes, id), true); } catch { }
+            }
+        }
+
+        [Theory]
+        [InlineData("subprocess.run([\"docker\",\"restart\",\"x\"])", false)]
+        [InlineData("subprocess.run([\n    'docker',\n    'restart',\n    name,\n], check=True)", false)]
+        [InlineData("subprocess.run(['wsl', '--shutdown'])", false)]
+        [InlineData("subprocess.run(['ws' + 'l', '--shutdown'])", false)]
+        [InlineData("spawn('docker', ['rm', '-f', id])", false)]
+        [InlineData("subprocess.run([\"sc\", \"stop\", \"vmcompute\"])", false)]
+        [InlineData("subprocess.run([\"docker\",\"ps\"])", true)]
+        [InlineData("subprocess.run([\"docker\", \"logs\", \"x\"])", true)]
+        [InlineData("engine = \"docker\"\nrestart(engine)", true)]
+        public void HostGuardReadsArgumentListsInScriptFiles(string content, bool allowed)
+        {
+            File.WriteAllText(Path.Combine(root, "main.py"), content);
+            Assert.Equal(allowed, Check("run_powershell", "python main.py", root) == null);
+        }
+
+        [Theory]
+        [InlineData("& 'docker' restart x")]
+        [InlineData("Start-Process docker -ArgumentList 'restart x'")]
+        [InlineData("Start-Process -FilePath docker -NoNewWindow -Wait -ArgumentList @('restart','x')")]
+        [InlineData("& \"C:\\Program Files\\Docker\\Docker\\resources\\bin\\docker.exe\" kill x")]
+        [InlineData("docker `\r\n  restart x")]
+        [InlineData("kill (Get-Process com.docker.backend).Id")]
+        public void HostGuardReadsQuotedProgramsAndArgumentLists(string script) =>
+            Assert.NotNull(Check("run_powershell", script));
+
+        [Fact]
+        public void HostGuardLetsInProcessCodeUseOrdinaryIdentifiers()
+        {
+            Assert.Null(Check("execute_csharp", "Process.Start(\"ffmpeg\", args); socket.Shutdown(SocketShutdown.Both); // not docker"));
+            Assert.NotNull(Check("execute_csharp", "Process.Start(@\"C:\\Windows\\System32\\shutdown.exe\", \"/r\");"));
+            Assert.NotNull(Check("execute_csharp", "new ServiceController(\"vmcompute\").Stop();"));
+        }
+
+        [Theory]
+        [InlineData("a=>b(c,\"d\"),")]                        // nothing to find
+        [InlineData("a=>b(c,\"docker\",p.kill(1)),x.shutdown,")] // names everywhere, no command
+        [InlineData("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]       // one unbroken token
+        public void HostGuardChecksALargeMinifiedScriptQuickly(string unit)
+        {
+            string text = string.Concat(Enumerable.Repeat(unit, 1024 * 1024 / unit.Length));
+            File.WriteAllText(Path.Combine(root, "bundle.js"), text);
+            File.WriteAllText(Path.Combine(root, "small.js"), "1");
+            Check("run_powershell", "node small.js", root); // build the patterns outside the measurement
+            // Best of three, so a busy machine does not fail it; a quadratic scan takes tens of seconds every time.
+            var best = TimeSpan.MaxValue;
+            for (int i = 0; i < 3; i++)
+            {
+                var watch = System.Diagnostics.Stopwatch.StartNew();
+                Assert.Null(Check("run_powershell", "node bundle.js", root));
+                if (watch.Elapsed < best) best = watch.Elapsed;
+            }
+            Assert.True(best < TimeSpan.FromSeconds(1), $"took {best.TotalMilliseconds:0} ms");
+        }
+
+        [Fact]
+        public void HostGuardFindsACommandInsideAMinifiedLine()
+        {
+            string filler = string.Concat(Enumerable.Repeat("a=>b(c,\"d\"),", 40_000));
+            File.WriteAllText(Path.Combine(root, "bundle.js"), filler + "spawn(\"docker\",[\"restart\",x])," + filler);
+            Assert.NotNull(Check("run_powershell", "node bundle.js", root));
+        }
+
         // ── I0122 / I0144 ──
 
         [Fact]
@@ -276,6 +560,24 @@ namespace Omnipotent.Tests.AuditFixes.P031_Demiurge
             Assert.Contains("commander", checkpoint.RecentSuccessfulFingerprints.Keys);
             Assert.Contains("worker-" + (StewardRuntimeStateStore.MaxTrackedActors + 19), checkpoint.AgentLastSuccessfulActions.Keys);
             Assert.DoesNotContain("worker-0", checkpoint.AgentLastSuccessfulActions.Keys);
+        }
+
+        [Fact]
+        public void RetiringAWorkerRemovesItsSuccessHistory()
+        {
+            var store = new StewardRuntimeStateStore(_ => { }, Path.Combine(root, "runtime"));
+            string pid = NewStewardId();
+            foreach (string actor in new[] { "commander", "w1", "w2" })
+                store.TryRecordNovelSuccessfulAction(pid, actor, new StewardActionCheckpoint { Kind = "tool", Summary = "s", Fingerprint = "fp-" + actor });
+
+            // A finished resume action does not retire the worker; the call without an action ID does.
+            store.ClearAgentResumeAction(pid, "w1", "some-action");
+            Assert.Contains("w1", store.Get(pid).Checkpoint.RecentSuccessfulFingerprints.Keys);
+
+            store.ClearAgentResumeAction(pid, "w1");
+            var checkpoint = store.Get(pid).Checkpoint;
+            Assert.Equal(new[] { "commander", "w2" }, checkpoint.RecentSuccessfulFingerprints.Keys.OrderBy(x => x));
+            Assert.Equal(new[] { "w2" }, checkpoint.AgentLastSuccessfulActions.Keys);
         }
 
         // ── I0143 ──

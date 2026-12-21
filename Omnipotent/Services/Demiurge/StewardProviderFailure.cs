@@ -101,14 +101,7 @@ namespace Omnipotent.Services.Demiurge
         {
             string message = Safe(detail, 2_000);
             string lower = message.ToLowerInvariant();
-            // Status codes only count as whole numbers that are not durations, ports or source line
-            // numbers: "timed out after 14020 ms" or ":line 4012" must not read as a 402 or 401.
-            int? code = null;
-            foreach (Match candidate in StatusCodePattern().Matches(lower))
-            {
-                code = int.Parse(candidate.Groups["status"].Value, System.Globalization.CultureInfo.InvariantCulture);
-                break;
-            }
+            int? code = ReadStatusCode(lower);
             RemoteLLMFailureKind kind = lower switch
             {
                 _ when code == 402
@@ -157,6 +150,26 @@ namespace Omnipotent.Services.Demiurge
                 provider, Safe(model, 240), status, requestedMaxTokens);
         }
 
+        /// <summary>
+        /// Status codes only count as whole numbers that are not durations, counts, ports or positions:
+        /// "timed out after 14020 ms", "at character 402." or "429 tokens" must not read as a status.
+        /// A number named by "HTTP", "status" or "error" wins over a bare one, and within each a code
+        /// providers really send wins over any other 4xx/5xx.
+        /// </summary>
+        private static int? ReadStatusCode(string lower)
+        {
+            static bool Recognised(int code) => code is 400 or 401 or 402 or 403 or 429 or >= 500 and <= 504 or >= 520 and <= 530;
+            static List<int> Codes(Regex pattern, string text) => pattern.Matches(text)
+                .Select(m => int.Parse(m.Groups["status"].Value, System.Globalization.CultureInfo.InvariantCulture)).ToList();
+            foreach (var codes in new[] { Codes(LabelledStatusPattern(), lower), Codes(StatusCodePattern(), lower) })
+            {
+                if (codes.Count == 0) continue;
+                int preferred = codes.FirstOrDefault(Recognised);
+                return preferred != 0 ? preferred : codes[0];
+            }
+            return null;
+        }
+
         private static string Safe(string? text, int max)
         {
             string value = text ?? "";
@@ -166,9 +179,16 @@ namespace Omnipotent.Services.Demiurge
             return value.Length <= max ? value : value[..Math.Max(0, max - 1)] + "…";
         }
 
-        // A 4xx/5xx that is not part of a longer number, a decimal, a "line N"/"port N" reference or a
-        // duration such as "500 ms".
-        [GeneratedRegex(@"(?<![\d.])(?<!line\s)(?<!port\s)(?<status>[45]\d{2})(?!\d|\.\d)(?!\s*(?:ms|milliseconds|s|sec|secs|seconds)\b)", RegexOptions.CultureInvariant)]
+        // What may not follow a status: more of the same word or number, or a unit that makes it a count or duration.
+        private const string NotACount = @"(?!\w|[.,]\d)(?!\s*(?:(?:input|output|prompt|completion|total|max|new)\s+)?(?:ms|milliseconds?|s|secs?|seconds?|minutes?|bytes|kb|mb|chars?|characters?|tokens?)\b)";
+
+        // "HTTP 429", "HTTP/1.1 429", "status code: 401", "error 402", "error:429".
+        [GeneratedRegex(@"\b(?:http(?:/\d(?:\.\d)?)?|(?:status|error)(?:[ _]?code)?)[\W_]{0,4}(?<status>[45]\d{2})" + NotACount, RegexOptions.CultureInvariant)]
+        private static partial Regex LabelledStatusPattern();
+
+        // A bare 4xx/5xx that is not part of a word or longer number, a "line N"/"character N"/"max_tokens N"
+        // reference, or the port in "host:N".
+        [GeneratedRegex(@"(?<![\w.]|\d,|[\w\]]:)(?<!\b(?:line|port|position|pos|column|col|character|char|offset|index|\w*tokens?)(?:\s+(?:of|to|is|was))?[""']?[ =:]{1,3})(?<status>[45]\d{2})" + NotACount, RegexOptions.CultureInvariant)]
         private static partial Regex StatusCodePattern();
 
         [GeneratedRegex(@"(?i)Bearer\s+[A-Za-z0-9._~+\-/=]+", RegexOptions.CultureInvariant)]

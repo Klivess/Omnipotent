@@ -150,6 +150,25 @@ namespace Omnipotent.Services.Demiurge
         public string? SubmittedByWakeID { get; set; }
         public DateTime SubmittedAt { get; set; } = DateTime.UtcNow;
         public DateTime? ResolvedAt { get; set; }
+        /// <summary>What the live version held when this one was submitted. Kept only while it waits for
+        /// approval, to tell what changed on the live version meanwhile.</summary>
+        [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
+        public PlanSubmitBaseline? LiveAtSubmit { get; set; }
+    }
+
+    /// <summary>Live progress state at submit time, by item id.</summary>
+    public class PlanSubmitBaseline
+    {
+        public Dictionary<string, PlanMilestoneState> Milestones { get; set; } = new();
+        public Dictionary<string, bool> CriteriaMet { get; set; } = new();
+        public Dictionary<string, PlanPreconditionStatus> Preconditions { get; set; } = new();
+    }
+
+    public class PlanMilestoneState
+    {
+        public MilestoneStatus Status { get; set; }
+        public string? OwnerAgentID { get; set; }
+        public string? BlockReason { get; set; }
     }
 
     /// <summary>The version history for one Steward's Grand Plan.</summary>
@@ -220,6 +239,7 @@ namespace Omnipotent.Services.Demiurge
                     Material = material,
                     SubmittedByWakeID = wakeID,
                     SubmittedAt = DateTime.UtcNow,
+                    LiveAtSubmit = material && previous != null ? BaselineOf(previous) : null,
                 };
                 if (!material)
                 {
@@ -244,7 +264,8 @@ namespace Omnipotent.Services.Demiurge
                     ?? throw new InvalidOperationException($"No Grand Plan version {version}.");
                 var live = CurrentApprovedLocked(doc);
                 if (live != null && !ReferenceEquals(live, v) && live.Content != null && v.Content != null)
-                    MergeLiveProgress(v.Content, live.Content, v.SubmittedAt);
+                    MergeLiveProgress(v.Content, live.Content, v.LiveAtSubmit, v.SubmittedAt);
+                v.LiveAtSubmit = null;
                 foreach (var other in doc.Versions.Where(x => x.Status == GrandPlanVersionStatus.Approved))
                     other.Status = GrandPlanVersionStatus.Superseded;
                 v.Status = GrandPlanVersionStatus.Approved;
@@ -280,6 +301,7 @@ namespace Omnipotent.Services.Demiurge
                 var v = doc.Versions.FirstOrDefault(x => x.Version == version);
                 if (v == null) return;
                 v.Status = GrandPlanVersionStatus.Rejected;
+                v.LiveAtSubmit = null;
                 v.GateID = gateID;
                 v.KlivesComment = comment;
                 v.ResolvedAt = DateTime.UtcNow;
@@ -334,18 +356,37 @@ namespace Omnipotent.Services.Demiurge
         /// is working it — the exact failure the staffing checkpoint exists to prevent. Status is
         /// left alone deliberately: the work genuinely is in progress, it just has no owner, and
         /// rewinding it to Pending would discard that.
+        ///
+        /// Versions waiting for approval are released too, so approving one cannot bring the retired
+        /// owner back; a milestone such a version gives to someone else keeps its new owner.
         /// </summary>
         public List<string> ReleaseOwnership(string stewardID, string agentID)
         {
             if (string.IsNullOrWhiteSpace(agentID)) return new();
+            bool Holds(string? owner) => string.Equals(owner, agentID.Trim(), StringComparison.OrdinalIgnoreCase);
             lock (LockFor(stewardID))
             {
                 var doc = LoadLocked(stewardID, forWrite: true);
                 var v = CurrentApprovedLocked(doc);
                 var owned = v?.Content?.Milestones
-                    .Where(m => string.Equals(m.OwnerAgentID, agentID.Trim(), StringComparison.OrdinalIgnoreCase))
+                    .Where(m => Holds(m.OwnerAgentID))
                     .ToList() ?? new List<PlanMilestone>();
-                if (owned.Count == 0) return new();
+                bool pendingReleased = false;
+                foreach (var pending in doc.Versions.Where(x => x.Status == GrandPlanVersionStatus.PendingApproval))
+                {
+                    foreach (var m in pending.Content?.Milestones.Where(m => Holds(m.OwnerAgentID)) ?? Enumerable.Empty<PlanMilestone>())
+                    {
+                        m.OwnerAgentID = null;
+                        pendingReleased = true;
+                    }
+                    foreach (var state in pending.LiveAtSubmit?.Milestones.Values.Where(s => Holds(s.OwnerAgentID))
+                        ?? Enumerable.Empty<PlanMilestoneState>())
+                    {
+                        state.OwnerAgentID = null;
+                        pendingReleased = true;
+                    }
+                }
+                if (owned.Count == 0 && !pendingReleased) return new();
                 foreach (var m in owned)
                 {
                     m.OwnerAgentID = null;
@@ -521,39 +562,46 @@ namespace Omnipotent.Services.Demiurge
         // ── internals ──
 
         /// <summary>
-        /// A material version waits at its gate holding the state copied at submit time. Progress and
-        /// ownership changes made on the live version during that wait (a milestone finished, an owner
-        /// released when its agent retired) are carried onto the version being approved, so approval
-        /// does not roll them back.
+        /// A material version waits at its gate holding the state copied at submit time. What changed on
+        /// the live version during that wait (a milestone finished, an owner changed) is carried onto the
+        /// version being approved, so approval does not roll it back. Each value is carried only where the
+        /// pending version still holds what it inherited; one it set itself was approved and stays.
+        /// Retired owners are cleared by <see cref="ReleaseOwnership"/> directly.
         /// </summary>
-        private static void MergeLiveProgress(GrandPlanContent target, GrandPlanContent live, DateTime submittedAt)
+        private static void MergeLiveProgress(GrandPlanContent target, GrandPlanContent live,
+            PlanSubmitBaseline? baseline, DateTime submittedAt)
         {
+            baseline ??= new();
             bool ChangedSince(DateTime? updatedAt) => updatedAt.HasValue && updatedAt.Value > submittedAt;
             foreach (var m in live.Milestones.Where(x => ChangedSince(x.UpdatedAt)))
             {
                 var t = target.Milestones.FirstOrDefault(x => string.Equals(x.ID, m.ID, StringComparison.OrdinalIgnoreCase));
                 if (t == null) continue;
-                t.Status = m.Status;
-                t.OwnerAgentID = m.OwnerAgentID;
-                t.BlockReason = m.BlockReason;
-                t.UpdatedAt = m.UpdatedAt;
                 MergeEvidence(t.Evidence, m.Evidence);
+                if (!baseline.Milestones.TryGetValue(m.ID, out var before)) continue;
+                if (m.Status != before.Status && t.Status == before.Status) t.Status = m.Status;
+                if (!SameOwner(m.OwnerAgentID, before.OwnerAgentID) && SameOwner(t.OwnerAgentID, before.OwnerAgentID))
+                    t.OwnerAgentID = m.OwnerAgentID;
+                if (m.BlockReason != before.BlockReason && t.BlockReason == before.BlockReason) t.BlockReason = m.BlockReason;
+                t.UpdatedAt = m.UpdatedAt;
             }
             foreach (var c in live.SuccessCriteria.Where(x => ChangedSince(x.UpdatedAt)))
             {
                 var t = target.SuccessCriteria.FirstOrDefault(x => string.Equals(x.ID, c.ID, StringComparison.OrdinalIgnoreCase));
                 if (t == null) continue;
-                t.Met = c.Met;
-                t.UpdatedAt = c.UpdatedAt;
                 MergeEvidence(t.Evidence, c.Evidence);
+                if (!baseline.CriteriaMet.TryGetValue(c.ID, out bool before)) continue;
+                if (c.Met != before && t.Met == before) t.Met = c.Met;
+                t.UpdatedAt = c.UpdatedAt;
             }
             foreach (var p in live.Preconditions.Where(x => ChangedSince(x.UpdatedAt)))
             {
                 var t = target.Preconditions.FirstOrDefault(x => string.Equals(x.ID, p.ID, StringComparison.OrdinalIgnoreCase));
                 if (t == null) continue;
-                t.Status = p.Status;
-                t.UpdatedAt = p.UpdatedAt;
                 MergeEvidence(t.Evidence, p.Evidence);
+                if (!baseline.Preconditions.TryGetValue(p.ID, out var before)) continue;
+                if (p.Status != before && t.Status == before) t.Status = p.Status;
+                t.UpdatedAt = p.UpdatedAt;
             }
             // A risk the new version accepts is Klives' decision at this gate; only an open one takes
             // the mitigation recorded meanwhile.
@@ -565,6 +613,18 @@ namespace Omnipotent.Services.Demiurge
                 t.UpdatedAt = r.UpdatedAt;
                 MergeEvidence(t.Evidence, r.Evidence);
             }
+        }
+
+        private static bool SameOwner(string? a, string? b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+
+        private static PlanSubmitBaseline BaselineOf(GrandPlanContent live)
+        {
+            var baseline = new PlanSubmitBaseline();
+            foreach (var m in live.Milestones)
+                baseline.Milestones[m.ID] = new() { Status = m.Status, OwnerAgentID = m.OwnerAgentID, BlockReason = m.BlockReason };
+            foreach (var c in live.SuccessCriteria) baseline.CriteriaMet[c.ID] = c.Met;
+            foreach (var p in live.Preconditions) baseline.Preconditions[p.ID] = p.Status;
+            return baseline;
         }
 
         private static void MergeEvidence(List<PlanEvidence> target, List<PlanEvidence> live)
@@ -809,20 +869,19 @@ namespace Omnipotent.Services.Demiurge
         {
             CacheDeps.NoteRead(CacheKey(stewardID)); // before the read, per the never-stale contract
             string path = PathFor(stewardID);
-            if (!File.Exists(path)) return new GrandPlanDocument { StewardID = stewardID };
+            if (!StewardDurableFile.Exists(path)) return new GrandPlanDocument { StewardID = stewardID };
             try
             {
-                var document = JsonConvert.DeserializeObject<GrandPlanDocument>(File.ReadAllText(path))
-                               ?? new GrandPlanDocument { StewardID = stewardID };
+                var document = StewardDurableFile.ReadJson<GrandPlanDocument>(path);
                 NormalizeDocument(document, stewardID);
                 return document;
             }
             catch (Exception ex)
             {
-                string? copy = StewardDurableFile.PreserveUnreadable(path, log, "StewardGrandPlanStore");
-                if (copy != null)
+                string? kept = StewardDurableFile.PreserveUnreadable(path, log, "StewardGrandPlanStore");
+                if (kept != null)
                     log($"StewardGrandPlanStore: failed to load {path} ({ex.Message}). Plan changes are refused until it is " +
-                        $"repaired or restored from its .bak; a copy was kept as {copy}.");
+                        $"repaired or restored from its .bak; {kept}.");
                 if (forWrite)
                     throw new InvalidOperationException(
                         $"The Grand Plan for this Steward could not be read ({ex.Message}); it was preserved and nothing was changed. " +

@@ -34,10 +34,10 @@ namespace Omnipotent.Services.Demiurge
 
         private void LoadLocked()
         {
-            if (!File.Exists(indexPath)) { stewards = new List<Steward>(); loadError = null; return; }
+            if (!StewardDurableFile.Exists(indexPath)) { stewards = new List<Steward>(); loadError = null; return; }
             try
             {
-                stewards = JsonConvert.DeserializeObject<List<Steward>>(File.ReadAllText(indexPath)) ?? new List<Steward>();
+                stewards = StewardDurableFile.ReadJson<List<Steward>>(indexPath);
                 loadError = null;
             }
             catch (Exception ex)
@@ -46,10 +46,10 @@ namespace Omnipotent.Services.Demiurge
                 // empty list. Writes are refused until the index loads again.
                 loadError = ex.Message;
                 stewards = new List<Steward>();
-                string? copy = StewardDurableFile.PreserveUnreadable(indexPath, log, "StewardStore");
+                string? kept = StewardDurableFile.PreserveUnreadable(indexPath, log, "StewardStore");
                 log($"StewardStore: failed to load index ({ex.Message}). No Stewards are loaded and Steward changes are " +
                     $"refused until {Path.GetFileName(indexPath)} is repaired or restored from its .bak" +
-                    (copy == null ? "." : $"; a copy was kept as {copy}."));
+                    (kept == null ? "." : $"; {kept}."));
             }
         }
 

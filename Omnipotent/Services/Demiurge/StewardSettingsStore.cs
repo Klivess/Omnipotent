@@ -57,7 +57,7 @@ namespace Omnipotent.Services.Demiurge
             CacheDeps.NoteRead(SystemCacheKey);
             lock (systemLock)
             {
-                if (File.Exists(systemDefaultsPath))
+                if (StewardDurableFile.Exists(systemDefaultsPath))
                 {
                     var s = ReadOrRestrict(systemDefaultsPath, "system default settings");
                     s.StewardID = "";
@@ -87,7 +87,7 @@ namespace Omnipotent.Services.Demiurge
             lock (LockFor(stewardID))
             {
                 string path = PathFor(stewardID);
-                if (File.Exists(path))
+                if (StewardDurableFile.Exists(path))
                 {
                     var s = ReadOrRestrict(path, $"settings for Steward {stewardID}");
                     s.StewardID = stewardID;
@@ -112,27 +112,37 @@ namespace Omnipotent.Services.Demiurge
         }
 
         /// <summary>
-        /// Reads a settings file that exists. When it cannot be read, the last good copy (.bak) is
-        /// used; when that fails too, the defaults are returned with host shell, outbound mail and
-        /// account creation switched off. Falling back to the permissive defaults would silently
-        /// hand back everything Klives had restricted.
+        /// Reads settings that have been saved before. When the live file cannot be read, its .bak is
+        /// used, which holds the same content as the last completed save. If the live file is the newer
+        /// of the two, a save may have committed without reaching the .bak, so host shell, outbound mail
+        /// and account creation are switched off on what the .bak says; they are off too when neither
+        /// file can be read. Older or default values would silently hand back what Klives had restricted.
         /// </summary>
         private StewardSettings ReadOrRestrict(string path, string what)
         {
             if (TryRead(path, out var settings, out string? error)) return settings!;
-            string? copy = StewardDurableFile.PreserveUnreadable(path, log, "StewardSettingsStore");
-            string backup = path + ".bak";
+            string? kept = StewardDurableFile.PreserveUnreadable(path, log, "StewardSettingsStore");
+            string backup = StewardDurableFile.BackupPath(path);
             if (TryRead(backup, out settings, out _))
             {
-                if (copy != null)
-                    log($"StewardSettingsStore: {what} could not be read ({error}); using the last good copy {Path.GetFileName(backup)}. " +
-                        $"The unreadable file was kept as {copy}.");
+                // A missing live file reports 1601 here, so it never counts as newer.
+                bool mayBeStale = File.GetLastWriteTimeUtc(path) > File.GetLastWriteTimeUtc(backup);
+                if (mayBeStale)
+                {
+                    settings!.AllowHostShell = false;
+                    settings.AllowOutboundEmail = false;
+                    settings.AllowAccountCreation = false;
+                }
+                if (kept != null)
+                    log($"StewardSettingsStore: {what} could not be read ({error}); using the last good copy {Path.GetFileName(backup)}" +
+                        (mayBeStale ? ", with host shell, outbound email and account creation off until Klives saves these settings again" : "") +
+                        $". For the live file, {kept}.");
                 return settings!;
             }
-            if (copy != null)
+            if (kept != null)
                 log($"StewardSettingsStore: {what} could not be read ({error}) and no good backup exists. Host shell, outbound " +
                     $"email and account creation are off until Klives saves these settings again; blocked sites could not be recovered. " +
-                    $"The unreadable file was kept as {copy}.");
+                    $"For the live file, {kept}.");
             var restricted = new StewardSettings
             {
                 AllowHostShell = false,
@@ -149,9 +159,7 @@ namespace Omnipotent.Services.Demiurge
             error = null;
             try
             {
-                if (!File.Exists(path)) { error = "missing"; return false; }
-                settings = JsonConvert.DeserializeObject<StewardSettings>(File.ReadAllText(path));
-                if (settings == null) { error = "empty document"; return false; }
+                settings = StewardDurableFile.ReadJson<StewardSettings>(path);
                 settings.NormalizeRoutes();
                 return true;
             }
@@ -163,11 +171,19 @@ namespace Omnipotent.Services.Demiurge
             }
         }
 
-        // The .bak is the last good copy ReadOrRestrict falls back to, so an unreadable current
-        // file is never rotated into it.
-        private static void Write(string path, StewardSettings settings) =>
-            StewardDurableFile.WriteAllText(path, JsonConvert.SerializeObject(settings, Formatting.Indented),
-                keepBackup: TryRead(path, out _, out _));
+        // The .bak repeats the content just saved, not the version before it: ReadOrRestrict falls back
+        // to it, and the previous version may be the one Klives has just restricted.
+        private void Write(string path, StewardSettings settings)
+        {
+            string json = JsonConvert.SerializeObject(settings, Formatting.Indented);
+            StewardDurableFile.WriteAllText(path, json);
+            try { StewardDurableFile.WriteAllText(StewardDurableFile.BackupPath(path), json); }
+            catch (Exception ex)
+            {
+                // The save itself is committed; ReadOrRestrict treats the older .bak as stale.
+                log($"StewardSettingsStore: {Path.GetFileName(path)} was saved but its backup was not ({ex.Message}).");
+            }
+        }
 
         /// <summary>Seeds a Steward's settings from the system defaults at creation (idempotent).</summary>
         public StewardSettings EnsureCreated(string stewardID)

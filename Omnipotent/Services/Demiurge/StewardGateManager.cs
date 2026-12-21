@@ -309,10 +309,10 @@ namespace Omnipotent.Services.Demiurge
         private List<StewardGate> LoadLocked(string stewardID, bool forWrite = false)
         {
             string path = GatePath(stewardID);
-            if (!File.Exists(path)) return new();
+            if (!StewardDurableFile.Exists(path)) return new();
             try
             {
-                var gates = JsonConvert.DeserializeObject<List<StewardGate>>(File.ReadAllText(path)) ?? new();
+                var gates = StewardDurableFile.ReadJson<List<StewardGate>>(path);
                 foreach (var gate in gates)
                 {
                     gate.DiscussionComments ??= new();
@@ -325,10 +325,10 @@ namespace Omnipotent.Services.Demiurge
             }
             catch (Exception ex)
             {
-                string? copy = StewardDurableFile.PreserveUnreadable(path, log, "StewardGateManager");
-                if (copy != null)
+                string? kept = StewardDurableFile.PreserveUnreadable(path, log, "StewardGateManager");
+                if (kept != null)
                     log($"StewardGateManager: failed to load {path} ({ex.Message}). Approval changes are refused until it is " +
-                        $"repaired or restored from its .bak; a copy was kept as {copy}.");
+                        $"repaired or restored from its .bak; {kept}.");
                 if (forWrite)
                     throw new InvalidOperationException(
                         $"This Steward's approvals could not be read ({ex.Message}); the file was preserved and no approval was changed.", ex);
