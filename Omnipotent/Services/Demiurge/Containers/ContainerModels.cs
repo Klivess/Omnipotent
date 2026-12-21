@@ -95,6 +95,9 @@ namespace Omnipotent.Services.Demiurge.Containers
         /// image itself carries, so a container and its image can be compared for staleness.</summary>
         public const string ContextHash = "omnipotent.demiurge.context-hash";
         public const string LegacyContextHash = "omnipotent.projects.context-hash";
+        /// <summary>On a desktop rebuilt from another one's saved filesystem: the container it takes
+        /// over from. While both exist, reconcile keeps only the one in use.</summary>
+        public const string Replaces = "omnipotent.desktop.replaces";
 
         public static bool IsOwnedByDemiurge(IDictionary<string, string>? labels) =>
             labels != null && labels.TryGetValue(Owner, out string? owner)

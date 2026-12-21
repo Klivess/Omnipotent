@@ -53,23 +53,29 @@ namespace Omnipotent.Services.Demiurge.Containers
             + "Do something that does not need this desktop and retry after that.";
 
         /// <summary>Declares a long action for the time it runs; short ones are not recorded.</summary>
-        private IDisposable DeclareLongAction(TimeSpan expected, string what)
+        private LongActionScope DeclareLongAction(TimeSpan expected, string what)
         {
-            if (expected < LongActionThreshold) return NoLongAction.Instance;
-            var entry = new LongAction(DateTime.UtcNow + expected, what);
-            LongActions[containerID] = entry;
-            return new LongActionScope(containerID, entry);
+            var scope = new LongActionScope(containerID, what);
+            scope.Expect(expected);
+            return scope;
         }
 
-        private sealed class NoLongAction : IDisposable
+        private sealed class LongActionScope(string containerID, string what) : IDisposable
         {
-            public static readonly NoLongAction Instance = new();
-            public void Dispose() { }
-        }
+            private LongAction? entry;
 
-        private sealed class LongActionScope(string containerID, LongAction entry) : IDisposable
-        {
-            public void Dispose() => LongActions.TryRemove(new KeyValuePair<string, LongAction>(containerID, entry));
+            /// <summary>Restates how much longer the action needs, so the declaration cannot run out
+            /// while the action is still making progress.</summary>
+            public void Expect(TimeSpan remaining)
+            {
+                if (entry == null && remaining < LongActionThreshold) return;
+                LongActions[containerID] = entry = new LongAction(DateTime.UtcNow + remaining, what);
+            }
+
+            public void Dispose()
+            {
+                if (entry != null) LongActions.TryRemove(new KeyValuePair<string, LongAction>(containerID, entry));
+            }
         }
 
         private readonly TimeSpan visualGateWait;
@@ -504,8 +510,8 @@ namespace Omnipotent.Services.Demiurge.Containers
             string body = state.Stdout.Trim();
             if (body.Length == 0)
                 body = state.Success ? "No mapped desktop windows were reported." :
-                    "Window enumeration was unavailable: " + ComputerAudit.Truncate(state.Stderr, 500);
-            return ContainerToolResult.Ok(Scrub(ComputerAudit.Truncate(header + "\n" + body, 16000)));
+                    "Window enumeration was unavailable: " + ComputerAudit.Truncate(Scrub(state.Stderr), 500);
+            return ContainerToolResult.Ok(ComputerAudit.Truncate(Scrub(header + "\n" + body), 16000));
         }
 
         private async Task<ContainerToolResult> ReadScreenAsync(JsonElement a, CancellationToken ct)
@@ -533,7 +539,7 @@ namespace Omnipotent.Services.Demiurge.Containers
                 foreach (var line in lines.Take(maxItems))
                 {
                     text.Append('[').Append(index++).Append("] text=")
-                        .Append(JsonSerializer.Serialize(ComputerAudit.Truncate(line.Text, 500)))
+                        .Append(JsonSerializer.Serialize(ScrubbedOcrText(line.Text, 500)))
                         .Append(" bounds={x:").Append(line.X).Append(",y:").Append(line.Y)
                         .Append(",width:").Append(line.Width).Append(",height:").Append(line.Height)
                         .Append("} centre={x:").Append(line.CentreX).Append(",y:").Append(line.CentreY)
@@ -1688,7 +1694,7 @@ namespace Omnipotent.Services.Demiurge.Containers
                     Text = $"No visible OCR match for '{ComputerAudit.Truncate(needle, 80)}' at occurrence {occurrence}. " + shot.Text,
                 };
             var match = matches[occurrence];
-            string text = Scrub($"OCR match {occurrence}: '{ComputerAudit.Truncate(match.Text, 120)}' centre=({match.CentreX},{match.CentreY}) confidence={match.Confidence:0}.");
+            string text = Scrub($"OCR match {occurrence}: '{ScrubbedOcrText(match.Text, 120)}' centre=({match.CentreX},{match.CentreY}) confidence={match.Confidence:0}.");
             if (!click) return shot with { Text = text + " " + shot.Text };
             return await VerifiedClickAsync(match.CentreX, match.CentreY, a, Math.Clamp(Int(a, "clicks", 1), 1, 2),
                 text + " Clicked OCR match.", raw.jpeg, ct, pre => OcrRetarget(pre, needle));
@@ -1750,6 +1756,10 @@ namespace Omnipotent.Services.Demiurge.Containers
         private static string NewNonce() => Guid.NewGuid().ToString("N")[..16];
 
         private string Scrub(string? text) => SecretEchoScrubber.Scrub(containerID, text);
+
+        /// <summary>Text read off the screen, masked before it is cut short or JSON-escaped: either one
+        /// changes the characters, and a changed secret is no longer recognised.</summary>
+        internal string ScrubbedOcrText(string? text, int max) => ComputerAudit.Truncate(Scrub(text), max);
 
         private bool HelperModeUnsupported(string mode) =>
             UnsupportedHelperModes.TryGetValue(containerID + "|" + mode, out var until) && DateTime.UtcNow < until;
@@ -2021,9 +2031,11 @@ namespace Omnipotent.Services.Demiurge.Containers
             var notes = new List<string>();
             string overlays = ComputerInputGuard.DescribeOverlays(pre);
             if (overlays.Length > 0) notes.Add(overlays);
-            // Humanised typing averages roughly 150-300 ms a character.
-            using (DeclareLongAction(TimeSpan.FromMilliseconds((long)text.Length * (human.Enabled ? 300 : typingDelayMs + 5)), $"typing {text.Length} characters"))
-                await (human.Enabled ? human.TypeTextAsync(text, ct) : input.TypeTextAsync(text, typingDelayMs, ct));
+            // Humanised typing states its own remaining time from its plan, key by key: the pace
+            // depends on the persona and the text, and a slow one needs well over 400 ms a character.
+            using (var typing = DeclareLongAction(human.Enabled ? TimeSpan.Zero : TimeSpan.FromMilliseconds((long)text.Length * (typingDelayMs + 20)),
+                $"typing {text.Length} characters"))
+                await (human.Enabled ? human.TypeTextAsync(text, ct, typing.Expect) : input.TypeTextAsync(text, typingDelayMs, ct));
             await Task.Delay(actionSettleMs, ct);
 
             if (pre?.Focus is { Kind: "editable" } focus && pre.Armed.Count > 0)

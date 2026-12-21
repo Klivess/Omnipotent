@@ -149,6 +149,113 @@ public sealed class DemiurgeContainerAuditFixTests
     public void DesktopDimensionIsClampedPerAxis(string value, int min, int max, int expected)
         => Assert.Equal(expected, StewardContainerConfig.ClampDimension(value, 1080, min, max));
 
+    // I0012: the time declared for typing covers what the planner really takes, also for the slowest
+    // persona, and it is restated key by key so it cannot run out while keys are still going in.
+    [Fact]
+    public async Task DeclaredTypingTimeCoversThePlanOfASlowPersona()
+    {
+        var profile = SlowPersona(out _);
+        string text = LongPost(1600);
+        long planned = HumanInputPlanner.PlanTyping(text, profile, new Random(profile.LiveSeed))
+            .Sum(s => (long)s.PreDelayMs + s.HoldMs + (s.ThenBackspace ? 70 + 160 + 55 : 0));
+        Assert.True(planned > text.Length * 300L + 60_000, $"the flat 300 ms estimate would have covered {planned} ms");
+
+        using var stop = new CancellationTokenSource();
+        TimeSpan? declared = null;
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => new HumanizedInput(new VncTransport("127.0.0.1", 1, _ => { }), profile)
+            .TypeTextAsync(text, stop.Token, left => { declared ??= left; stop.Cancel(); }));
+        Assert.True(declared >= TimeSpan.FromMilliseconds(planned), $"declared {declared}, planned {planned} ms");
+    }
+
+    [Fact]
+    public async Task TypingRestatesItsRemainingTimeBeforeEveryKey()
+    {
+        using var daemon = new Omnipotent.Tests.Demiurge.ComputerDaemonTests.FakeDaemon();
+        var input = new DaemonDesktopInput(new ComputerDaemonClient("127.0.0.1", daemon.Port, "p028-typing"), 1280, 800);
+        var left = new List<TimeSpan>();
+        await new HumanizedInput(input, HumanInputProfile.Test()).TypeTextAsync("hello there", CancellationToken.None, left.Add);
+        Assert.True(left.Count >= 11);
+        Assert.Equal(left.OrderByDescending(t => t), left);
+        Assert.True(left[^1] > TimeSpan.Zero);
+    }
+
+    [Fact]
+    public async Task AQueuedAgentIsToldBusyWhileASlowPersonaTypesALongText()
+    {
+        SlowPersona(out string container);
+        using var daemon = new Omnipotent.Tests.Demiurge.ComputerDaemonTests.FakeDaemon();
+        using var transport = new VncTransport("127.0.0.1", 1, _ => { });
+        var gate = new SemaphoreSlim(1, 1);
+        ContainerToolAdapter Adapter(string agent) => new(transport, container, agent, gate, browserServiceHostPort: daemon.Port,
+            desktopWidth: 1280, desktopHeight: 800);
+        using var stop = new CancellationTokenSource();
+        var typing = Adapter("a").ExecuteAsync("computer_type",
+            System.Text.Json.JsonSerializer.Serialize(new { text = LongPost(1600), force = true }), stop.Token);
+        for (int i = 0; i < 200 && daemon.InputCalls < 3; i++) await Task.Delay(50);
+        Assert.True(daemon.InputCalls >= 3);
+
+        var queued = await Adapter("b").ExecuteAsync("computer_click", "{\"x\":10,\"y\":10}").WaitAsync(TimeSpan.FromSeconds(20));
+
+        Assert.Equal(ContainerToolAdapter.ContainerToolFailureKind.Contention, queued.FailureKind);
+        Assert.Contains("busy, not wedged", queued.Text);
+        stop.Cancel();
+        try { await typing; } catch (OperationCanceledException) { }
+    }
+
+    /// <summary>The first persona at the slow end (42-43 wpm) of the range desktops get.</summary>
+    private static HumanInputProfile SlowPersona(out string container)
+    {
+        for (int i = 0; ; i++)
+        {
+            var profile = HumanInputProfile.ForSeed(container = "p028-slow-" + i, intensityOverride: 1.0);
+            if (profile.TypingWpm < 43) return profile;
+        }
+    }
+
+    private static string LongPost(int length) =>
+        string.Concat(Enumerable.Repeat("We shipped the new release today, and it works well. ", length / 50 + 1))[..length];
+
+    // I0038: masking happens before a line is cut short or JSON-escaped, both of which change the secret.
+    [Fact]
+    public void ScreenTextIsMaskedBeforeItIsCutOrEscaped()
+    {
+        string container = "p028-ocr-" + Guid.NewGuid().ToString("N");
+        string password = "pa+ss&w'ord<9>";
+        string key = "sk-" + string.Concat(Enumerable.Repeat("A1b2C3d4", 20));
+        using var transport = new VncTransport("127.0.0.1", 1, _ => { });
+        var adapter = new ContainerToolAdapter(transport, container, "agent", new SemaphoreSlim(1, 1));
+        SecretEchoScrubber.Remember(container, new[] { password, key });
+        try
+        {
+            string line = System.Text.Json.JsonSerializer.Serialize(adapter.ScrubbedOcrText($"Password: {password}", 500));
+            Assert.DoesNotContain("ss\\u0026w", line);
+            Assert.Contains("secret", line);
+
+            string match = adapter.ScrubbedOcrText($"Key {key} copied", 120);
+            Assert.DoesNotContain("sk-A1b2", match);
+            Assert.Contains("copied", match);
+        }
+        finally { SecretEchoScrubber.ForgetForTests(container); }
+    }
+
+    [Fact]
+    public async Task WindowTitlesAreMaskedBeforeTheListIsCut()
+    {
+        string container = "p028-windows-" + Guid.NewGuid().ToString("N");
+        string key = "sk-" + string.Concat(Enumerable.Repeat("A1b2C3d4", 20));
+        using var transport = new VncTransport("127.0.0.1", 1, _ => { });
+        var adapter = new ContainerToolAdapter(transport, container, "agent", new SemaphoreSlim(1, 1),
+            terminalAsync: (_, _, _, _) => Task.FromResult(new ContainerShellResult(0, new string('x', 15_850) + key, "", false, false)));
+        SecretEchoScrubber.Remember(container, new[] { key });
+        try
+        {
+            var state = await adapter.ExecuteAsync("computer_window_state", "{}");
+            Assert.True(state.Success, state.Text);
+            Assert.DoesNotContain("sk-A1", state.Text);
+        }
+        finally { SecretEchoScrubber.ForgetForTests(container); }
+    }
+
     private sealed class FakeCredentials(HttpMessageHandler handler) : Credentials
     {
         public override bool IsTlsCredentials() => false;

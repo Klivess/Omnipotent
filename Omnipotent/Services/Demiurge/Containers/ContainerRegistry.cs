@@ -95,6 +95,22 @@ namespace Omnipotent.Services.Demiurge.Containers
             }
         }
 
+        /// <summary>Puts <paramref name="replacement"/> in the place of a known desktop in one saved
+        /// step. False, with nothing changed, when that desktop is no longer known.</summary>
+        public bool Replace(string containerID, DesktopContainerRecord replacement)
+        {
+            lock (gate)
+            {
+                if (!records.Any(r => r.ContainerID == containerID && !r.Lost)) return false;
+                var previous = records;
+                records = records.Where(r => r.ContainerID != containerID && r.ContainerID != replacement.ContainerID)
+                    .Append(replacement).ToList();
+                try { SaveLocked(); }
+                catch { records = previous; throw; }
+                return true;
+            }
+        }
+
         public List<DesktopContainerRecord> All()
         {
             lock (gate) return records.ToList();

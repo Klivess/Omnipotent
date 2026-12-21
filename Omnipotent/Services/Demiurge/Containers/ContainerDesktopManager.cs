@@ -70,6 +70,16 @@ namespace Omnipotent.Services.Demiurge.Containers
             ComputerDaemonClient.Diagnostics = this.log;
         }
 
+        /// <summary>Test seam: a manager over a given registry and orchestrator.</summary>
+        internal ContainerDesktopManager(ContainerRegistry registry, ContainerOrchestrator orchestrator)
+        {
+            log = _ => { };
+            vncHost = "127.0.0.1";
+            this.registry = registry;
+            this.orchestrator = orchestrator;
+            bootstrapper = new ContainerDependencyBootstrapper(log);
+        }
+
         /// <summary>Boot reconciliation — reattach to surviving containers (§9 restart/redeploy).</summary>
         public async Task ReconcileAsync(CancellationToken ct = default)
         {
@@ -191,6 +201,7 @@ namespace Omnipotent.Services.Demiurge.Containers
                 }
                 await GetDaemonMemoryTotalAsync(cts.Token);
                 await SuspendIdleDesktopsAsync(cts.Token);
+                await CoverOneSleepingDesktopAsync(cts.Token);
             }
             catch (Exception ex) { log($"Desktop supervisor tick failed: {ex.Message}"); }
             finally { Interlocked.Exchange(ref supervising, 0); }
@@ -219,6 +230,109 @@ namespace Omnipotent.Services.Demiurge.Containers
                 catch (Exception ex) { log($"Idle desktop {Short(record.ContainerID)} could not be stopped: {ex.Message}"); }
             }
             return stopped;
+        }
+
+        // Per owner: the rebuild now running on its sleeping desktop, cancelled when someone wants it.
+        private readonly ConcurrentDictionary<string, CancellationTokenSource> remounts = new(StringComparer.Ordinal);
+        private readonly ConcurrentDictionary<string, DateTime> remountNotBefore = new(StringComparer.Ordinal);
+
+        /// <summary>
+        /// Desktops created before /project/.klive was covered can read and rewrite every peer's browser
+        /// profile and runtime, and mounts cannot change on an existing container. So while such a desktop
+        /// sleeps, its filesystem is saved as an image and it is rebuilt from that with today's mounts,
+        /// apps and home files included. One per call, only with a free slot to prove the rebuilt one
+        /// starts. Nobody waits for it: an agent that wants the desktop cancels the work and gets the old
+        /// one as before, and the next sleep tries again. Returns true when a desktop was rebuilt.
+        /// </summary>
+        internal async Task<bool> CoverOneSleepingDesktopAsync(CancellationToken ct)
+        {
+            foreach (var record in registry.All().Where(r => r.Suspended && !r.Lost).OrderByDescending(r => r.LastUsedAt).ToList())
+            {
+                if (remountNotBefore.TryGetValue(record.ContainerID, out var notBefore) && DateTime.UtcNow < notBefore) continue;
+                if (IsPinned(record)) continue;
+                string ownerKey = $"{record.StewardID}/{record.AgentID ?? "shared"}";
+                var provisionGate = provisioningGates.GetOrAdd(ownerKey, _ => new SemaphoreSlim(1, 1));
+                using var work = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                // Announced before the gate is taken, so whoever finds the gate held can cancel this.
+                if (!remounts.TryAdd(ownerKey, work)) continue;
+                bool held = false;
+                try
+                {
+                    held = await provisionGate.WaitAsync(0, ct);
+                    if (!held || !record.Suspended) continue;
+                    if (!await orchestrator.HasUncoveredMountsAsync(record, work.Token))
+                    {
+                        remountNotBefore[record.ContainerID] = DateTime.MaxValue;
+                        continue;
+                    }
+                    if (!await HasFreeDesktopSlotAsync(work.Token)) return false;
+                    await RebuildWithCoveredMountsAsync(record, work.Token);
+                    return true;
+                }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested && work.IsCancellationRequested)
+                {
+                    log($"Desktop {Short(record.ContainerID)} was needed while it was being rebuilt with its own mounts; it resumes unchanged and is rebuilt when it next sleeps.");
+                    return false;
+                }
+                catch (Exception ex) when (!ct.IsCancellationRequested)
+                {
+                    remountNotBefore[record.ContainerID] = DateTime.UtcNow.AddHours(6);
+                    log($"Desktop {Short(record.ContainerID)} could not be rebuilt with its own mounts and stays as it was: {ex.Message}");
+                    return false;
+                }
+                finally
+                {
+                    if (held) try { provisionGate.Release(); } catch (ObjectDisposedException) { } // retired meanwhile
+                    remounts.TryRemove(new KeyValuePair<string, CancellationTokenSource>(ownerKey, work));
+                }
+            }
+            return false;
+        }
+
+        private async Task RebuildWithCoveredMountsAsync(DesktopContainerRecord record, CancellationToken ct)
+        {
+            string image = $"{ContainerOrchestrator.KeptImageRepository}:{Short(record.ContainerID)}";
+            DesktopContainerRecord replacement;
+            try
+            {
+                image = await orchestrator.SaveDesktopImageAsync(record, ct);
+                // The trial start is a running desktop like any other, and reconcile must not see the
+                // half-made pair.
+                await admissionGate.WaitAsync(ct);
+                try
+                {
+                    if (!await HasFreeDesktopSlotAsync(ct)) throw new InvalidOperationException("no free desktop slot to start the rebuilt one in");
+                    await reconcileGate.WaitAsync(ct);
+                    try { replacement = await orchestrator.ReplaceWithCoveredMountsAsync(record, image, ct); }
+                    finally { reconcileGate.Release(); }
+                }
+                finally { admissionGate.Release(); }
+            }
+            catch
+            {
+                await orchestrator.DeleteKeptImageAsync(image);
+                throw;
+            }
+            remountNotBefore.TryRemove(record.ContainerID, out _);
+            if (transports.TryRemove(record.ContainerID, out var transport)) transport.Dispose();
+            actionGates.TryRemove(record.ContainerID, out _);
+            NotifyDesktopChanged(replacement, "replaced");
+        }
+
+        private async Task<bool> HasFreeDesktopSlotAsync(CancellationToken ct)
+        {
+            long memory = await GetDaemonMemoryTotalAsync(ct);
+            return memory > 0 && registry.All().Count(r => !r.Lost && !r.Suspended) < DesktopCapacityPolicy.MaxRunningDesktops(memory);
+        }
+
+        /// <summary>Takes an owner's provisioning gate for someone who wants the desktop now, cancelling
+        /// a rebuild that holds it.</summary>
+        private async Task WaitForProvisioningAsync(string ownerKey, SemaphoreSlim provisionGate, CancellationToken ct)
+        {
+            if (await provisionGate.WaitAsync(0, ct)) return;
+            if (remounts.TryGetValue(ownerKey, out var rebuild))
+                try { rebuild.Cancel(); } catch (ObjectDisposedException) { }
+            await provisionGate.WaitAsync(ct);
         }
 
         /// <summary>Records that Klives is watching or driving a desktop, so it is never stopped under him.</summary>
@@ -1114,7 +1228,7 @@ namespace Omnipotent.Services.Demiurge.Containers
             DesktopContainerRecord record;
             bool created = false;
             bool resumed = false;
-            await provisionGate.WaitAsync(ct);
+            await WaitForProvisioningAsync(ownerKey, provisionGate, ct);
             try
             {
                 string? targetAgent = sharedAllocation ? null : agentID;
@@ -1338,9 +1452,13 @@ namespace Omnipotent.Services.Demiurge.Containers
                 ?? throw new InvalidOperationException("Computer is missing; resume cannot recreate its filesystem.");
             string ownerKey = $"{record.StewardID}/{record.AgentID ?? "shared"}";
             var provisionGate = provisioningGates.GetOrAdd(ownerKey, _ => new SemaphoreSlim(1, 1));
-            await provisionGate.WaitAsync(ct);
+            await WaitForProvisioningAsync(ownerKey, provisionGate, ct);
             try
             {
+                // It may have been rebuilt under a new container while this waited.
+                if (registry.All().All(r => r.ContainerID != containerID))
+                    record = registry.All().FirstOrDefault(r => r.StewardID == record.StewardID && r.AgentID == record.AgentID && !r.Lost)
+                        ?? throw new InvalidOperationException("Computer is missing; resume cannot recreate its filesystem.");
                 await admissionGate.WaitAsync(ct);
                 try
                 {
@@ -1348,7 +1466,7 @@ namespace Omnipotent.Services.Demiurge.Containers
                     await orchestrator.ResumeContainerAsync(record, ct);
                 }
                 finally { admissionGate.Release(); }
-                if (transports.TryRemove(containerID, out var transport)) transport.Dispose();
+                if (transports.TryRemove(record.ContainerID, out var transport)) transport.Dispose();
                 NotifyDesktopChanged(record, "resumed");
             }
             finally { provisionGate.Release(); }

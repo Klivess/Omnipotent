@@ -231,6 +231,11 @@ namespace Omnipotent.Services.Demiurge.Containers
             return steps;
         }
 
+        /// <summary>How long one planned keystroke takes to replay, including noticing and erasing a
+        /// typo and what each event costs on top of its plan (timer rounding, shift, delivery).</summary>
+        internal static long ExpectedMs(TypeStep step) =>
+            step.PreDelayMs + step.HoldMs + 30 + (step.ThenBackspace ? 230 + 55 + 30 : 0);
+
         // ── keyboard geometry for digraph timing ─────────────────────────────────────────────────
 
         // (row, column, hand: 0=left 1=right) for the QWERTY letters, used to slow same-finger and
