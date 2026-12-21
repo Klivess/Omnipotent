@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Text;
+using Omnipotent.Services.OmniBlox.Assets;
 using Omnipotent.Services.OmniBlox.Core;
 using Omnipotent.Services.OmniBlox.Pipeline;
 using Omnipotent.Services.OmniBlox.Rbx;
@@ -306,6 +307,68 @@ namespace Omnipotent.Tests.AuditFixes.P019OmniBlox
             string name = new('x', RbxDocument.MaxClassName + 1);
             Assert.Contains("class name", Assert.Throws<FormatException>(() => RbxBinaryReader.Read(Rbxm(Chunk("INST", Inst(name, 1))))).Message);
             Assert.Contains("class name", Assert.Throws<FormatException>(() => RbxFile.Read(Encoding.UTF8.GetBytes($"<roblox version=\"4\"><Item class=\"{name}\"/></roblox>"))).Message);
+        }
+
+        [Fact]
+        public void AHugePropertyName_IsRefused_InBothFormats()
+        {
+            // The file names a property once per class; the XML writer repeats the name for every instance.
+            byte[] Named(int length) => Rbxm(Chunk("INST", Inst("Folder", 2)), Chunk("PROP", I32(0).Concat(Utf8(new string('p', length))).Append((byte)0x02).Concat(new byte[2]).ToArray()));
+            byte[] NamedXml(int length) => Encoding.UTF8.GetBytes($"<roblox version=\"4\"><Item class=\"Folder\"><Properties><bool name=\"{new string('p', length)}\">true</bool></Properties></Item></roblox>");
+
+            foreach (var file in new[] { Named(RbxDocument.MaxPropertyName), NamedXml(RbxDocument.MaxPropertyName) })
+                Assert.All(RbxFile.Read(file).AllInstances(), i => Assert.Single(i.Properties));
+            foreach (var file in new[] { Named(RbxDocument.MaxPropertyName + 1), NamedXml(RbxDocument.MaxPropertyName + 1) })
+                Assert.Contains("property name", Assert.Throws<FormatException>(() => RbxFile.Read(file)).Message);
+        }
+
+        /// <summary>A chain of folders as deep as the reader allows, with every other instance under its last folder.</summary>
+        private static byte[] DeepAndWide(int wide, string wideClass, int bools)
+        {
+            const int chain = RbxDocument.MaxDepth - 1;
+            var classes = Chunk("INST", Inst("Folder", chain)).Concat(Chunk("INST", I32(1).Concat(Utf8(wideClass)).Append((byte)0).Concat(I32(wide))
+                .Concat(Referents(Enumerable.Range(chain, wide).ToList())).ToArray())).ToArray();
+            var props = Enumerable.Range(0, bools).SelectMany(i => Chunk("PROP", I32(1).Concat(Utf8("P" + i)).Append((byte)0x02).Concat(new byte[wide]).ToArray())).ToArray();
+            var parents = Enumerable.Range(-1, chain).Concat(Enumerable.Repeat(chain - 1, wide)).ToArray();
+            return Rbxm(classes, props, Chunk("PRNT", Prnt(Enumerable.Range(0, chain + wide).ToArray(), parents)));
+        }
+
+        [Fact]
+        public void ASmallModelThatWouldBeWrittenAsHugeXml_IsRefused_AndNothingOfItIsSaved()
+        {
+            // 60,000 folders 512 levels down with 10 properties each: 600,000 lines of over 500 bytes, mostly indentation.
+            byte[] file = DeepAndWide(60_000, "Folder", 10);
+            var analysis = AssetAnalyzer.Analyze(RbxFile.Read(file), 7, "Deep");
+            using var dir = new TempDir();
+            using var library = new AssetLibrary(dir.Path);
+            var ex = Assert.Throws<FormatException>(() => library.SaveAnalysis(7, file, analysis, new List<(string, byte[])>(), 0, DateTime.UtcNow));
+            Assert.Contains("256 MB", ex.Message);
+            Assert.False(File.Exists(library.SourcePath(7)));
+
+            // The limit is exact, and the place compiler's call has none.
+            var small = new RbxDocument();
+            small.AddRoot(new RbxInstance("Model", "Top")).AddChild(new RbxInstance("Part", "A"));
+            int size = RbxXmlWriter.WriteBytes(small).Length;
+            Assert.Equal(size, RbxXmlWriter.WriteBytes(small, size).Length);
+            Assert.Throws<FormatException>(() => RbxXmlWriter.WriteBytes(small, size - 1));
+        }
+
+        [Fact]
+        public void ScriptsUnderADeepChainOrAHugeName_KeepOnlyAShortPath()
+        {
+            var analysis = AssetAnalyzer.Analyze(RbxFile.Read(DeepAndWide(5_000, "Script", 0)), 7, "Deep");
+            Assert.Equal(5_000, analysis.RemovedScripts.Count);
+            Assert.All(analysis.RemovedScripts, s => Assert.Equal(RbxInstance.MaxFullName, s.Path.Length));
+            Assert.EndsWith(".Folder.Script", analysis.RemovedScripts[0].Path);
+
+            var top = new RbxInstance("Model", new string('n', 1_000_000));
+            Assert.Equal(RbxInstance.MaxFullName, top.FullName.Length);
+            Assert.EndsWith("nnn.Tree.Main", top.AddChild(new RbxInstance("Folder", "Tree")).AddChild(new RbxInstance("Script", "Main")).FullName);
+            Assert.Equal(RbxInstance.MaxFullName, top.Children[0].Children[0].FullName.Length);
+
+            // A path that fits is whole.
+            var folder = new RbxInstance("Folder", new string('f', RbxInstance.MaxFullName - 5));
+            Assert.Equal(folder.Name + ".Main", folder.AddChild(new RbxInstance("Script", "Main")).FullName);
         }
 
         [Fact]

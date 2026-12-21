@@ -317,14 +317,25 @@ namespace Omnipotent.Services.OmniBlox.Rbx
 
         public RbxInstance? FindFirstChildOfClass(string className) => Children.FirstOrDefault(c => c.ClassName == className);
 
+        /// <summary>The longest <see cref="FullName"/> returned; a longer path keeps its end, the part that names the instance.</summary>
+        public const int MaxFullName = 200;
+
+        /// <summary>
+        /// The names from the root down to this instance, joined with dots. Clipped while it is built: a small
+        /// model file can hold hundreds of thousands of instances whose whole paths are thousands of characters each.
+        /// </summary>
         public string FullName
         {
             get
             {
-                var parts = new List<string>();
-                for (var at = this; at != null; at = at.Parent) parts.Add(at.Name);
-                parts.Reverse();
-                return string.Join(".", parts);
+                string path = "";
+                for (var at = this; at != null; at = at.Parent)
+                {
+                    string name = at.Name.Length > MaxFullName ? at.Name[^(MaxFullName + 1)..] : at.Name;
+                    path = at == this ? name : name + "." + path;
+                    if (path.Length > MaxFullName) return "..." + path[^(MaxFullName - 3)..];
+                }
+                return path;
             }
         }
 
@@ -374,6 +385,11 @@ namespace Omnipotent.Services.OmniBlox.Rbx
         /// with its class name, so one huge name and many tiny properties would add up to gigabytes.
         /// </summary>
         public const int MaxClassName = 128;
+        /// <summary>
+        /// The longest property name the readers accept. The file names a property once per class, but the XML
+        /// writer repeats it for every instance, so one huge name would add up to gigabytes.
+        /// </summary>
+        public const int MaxPropertyName = 128;
 
         public List<RbxInstance> Roots { get; } = new();
         public Dictionary<string, string> Metadata { get; } = new(StringComparer.Ordinal);

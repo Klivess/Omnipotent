@@ -92,6 +92,8 @@ namespace Omnipotent.Services.OmniBlox.Rbx
                 {
                     string name = (string?)p.Attribute("name") ?? "";
                     if (name.Length == 0) continue;
+                    if (name.Length > RbxDocument.MaxPropertyName)
+                        throw new FormatException($"A property name is {name.Length} characters long.");
                     try
                     {
                         if (p.Name.LocalName == "Ref")

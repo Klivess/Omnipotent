@@ -16,11 +16,34 @@ namespace Omnipotent.Services.OmniBlox.Rbx
     /// </summary>
     public static class RbxXmlWriter
     {
-        public static byte[] WriteBytes(RbxDocument doc)
+        /// <summary>
+        /// What the XML of one harvested model may take. The indentation and the property names are repeated for every
+        /// value, so a file of a few kilobytes that passes every limit of the readers can still come out as gigabytes.
+        /// </summary>
+        public const int MaxModelBytes = 256 * 1024 * 1024;
+
+        /// <param name="maxBytes">Refuse the document with a <see cref="FormatException"/> once its XML passes this size.</param>
+        public static byte[] WriteBytes(RbxDocument doc, int maxBytes = int.MaxValue)
         {
-            using var ms = new MemoryStream();
+            using var ms = new LimitedStream(maxBytes);
             Write(doc, ms);
             return ms.ToArray();
+        }
+
+        /// <summary>A memory stream that throws before it grows past its limit.</summary>
+        private sealed class LimitedStream : MemoryStream
+        {
+            private readonly int maxBytes;
+            public LimitedStream(int maxBytes) => this.maxBytes = maxBytes;
+
+            private void Check(int count)
+            {
+                if (Length + count > maxBytes) throw new FormatException($"The model's XML is over {maxBytes / (1024 * 1024)} MB.");
+            }
+
+            public override void Write(byte[] buffer, int offset, int count) { Check(count); base.Write(buffer, offset, count); }
+            public override void Write(ReadOnlySpan<byte> buffer) { Check(buffer.Length); base.Write(buffer); }
+            public override void WriteByte(byte value) { Check(1); base.WriteByte(value); }
         }
 
         public static string WriteString(RbxDocument doc) => Encoding.UTF8.GetString(WriteBytes(doc));

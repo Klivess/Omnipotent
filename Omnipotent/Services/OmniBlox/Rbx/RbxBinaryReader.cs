@@ -214,6 +214,9 @@ namespace Omnipotent.Services.OmniBlox.Rbx
         {
             int classId = r.I32();
             string name = r.Utf8();
+            // Outside the try, as for the value limit below: the whole file is refused, not just this property.
+            if (name.Length > RbxDocument.MaxPropertyName)
+                throw new FormatException($"A property name is {name.Length} characters long.");
             byte typeId = r.U8();
             if (!classes.TryGetValue(classId, out var cls)) return;
             // Shared by every PROP chunk of the class: a property of an unknown type costs a few bytes, and must not cost an array per chunk.
