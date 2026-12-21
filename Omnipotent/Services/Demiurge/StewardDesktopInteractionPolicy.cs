@@ -60,7 +60,7 @@ public static class StewardDesktopInteractionPolicy
     };
 
     private static readonly Regex HttpClientCommand = new(
-        @"(?<![\w.$-])(?:curl|wget|http|https|xh|invoke-webrequest|invoke-restmethod|iwr|irm)(?:\.exe)?(?=[\s""'])",
+        @"(?<![\w.$-])(?:curl|wget|http|https|xh|invoke-webrequest|invoke-restmethod|iwr|irm)(?:\.exe)?(?![\w:-])",
         RegexOptions.Compiled);
 
     private static readonly HashSet<string> HttpClients = new(StringComparer.Ordinal)
@@ -78,7 +78,20 @@ public static class StewardDesktopInteractionPolicy
     {
         "sudo", "doas", "env", "xargs", "time", "timeout", "nohup", "nice", "ionice", "stdbuf", "setsid",
         "exec", "-exec", "-execdir", "command", "builtin", "eval", "watch", "parallel", "flock", "ssh",
-        "cmd", "wsl", "busybox", "start", "proxychains", "proxychains4", "torsocks",
+        "cmd", "/c", "/k", "powershell", "pwsh", "-command", "wsl", "busybox", "proxychains", "proxychains4", "torsocks",
+        "start", "start-process", "saps", "-filepath",
+    };
+
+    /// <summary>Wrappers that also start a new command when they follow some other command's words.</summary>
+    private static readonly HashSet<string> CommandRestarts = new(StringComparer.Ordinal)
+    {
+        "exec", "-exec", "-execdir", "-command", "/c", "/k", "-filepath",
+    };
+
+    /// <summary>PowerShell's Start-Process: its -ArgumentList may come before the program.</summary>
+    private static readonly HashSet<string> ProcessStarters = new(StringComparer.Ordinal)
+    {
+        "start", "start-process", "saps",
     };
 
     /// <summary>Wrappers that take an operand (a lock file, host or container) before the command.</summary>
@@ -159,7 +172,148 @@ public static class StewardDesktopInteractionPolicy
     {
         if (!HttpClientCommand.IsMatch(lower)) return false;
         string joined = Regex.Replace(lower, @"[\\`]\r?\n", " ");
-        return RunsMutatingHttpClient(joined, 0) || joined.Split('\n').Any(line => RunsMutatingHttpClient(line, 0));
+        return Mutates(joined) || joined.Split('\n').Any(Mutates);
+
+        static bool Mutates(string text) => RunsMutatingHttpClient(text, 0) || LaunchesMutatingHttpClient(text);
+    }
+
+    /// <summary>Quotes, commas and runs of whitespace read as one space, so a flag counts at the start
+    /// of a quoted argument and when it is its own list element.</summary>
+    private static bool HasMutationFlag(string arguments)
+    {
+        string flat = " " + Regex.Replace(arguments, @"[\s""',]+", " ") + " ";
+        return HttpClientMutationFlags.Any(flat.Contains);
+    }
+
+    private static string ProgramName(string word)
+    {
+        string name = word[(word.LastIndexOfAny(['/', '\\']) + 1)..];
+        return name.EndsWith(".exe", StringComparison.Ordinal) ? name[..^4] : name;
+    }
+
+    private sealed class Literal { public string Text = ""; public LiteralGroup? Group; }
+
+    /// <summary>The string literals of one call, list or object initializer.</summary>
+    private sealed class LiteralGroup
+    {
+        public char Open;
+        public bool Collects, Constructs;
+        public readonly List<Literal> Literals = new();
+    }
+
+    private static readonly Regex AfterNew = new(@"\bnew\b\s*[\w.<>]*\s*(?:\[[^\[\]]*\]\s*)?$", RegexOptions.Compiled);
+    private static readonly Regex ArgumentString = new(@"^\s*(?:-|[{$""']|https?://).*\S\s+\S", RegexOptions.Compiled | RegexOptions.Singleline);
+
+    /// <summary>
+    /// Finds a client that program code starts by name: Process.Start("curl", "-X POST ..."),
+    /// new ProcessStartInfo("curl") { Arguments = ... }, subprocess.run(["curl", ...]). There the
+    /// program and its arguments are separate string literals, which the shell reading sees apart.
+    /// </summary>
+    private static bool LaunchesMutatingHttpClient(string script)
+    {
+        var groups = new Stack<LiteralGroup>();
+        var literals = new List<Literal>();
+        LiteralGroup? constructed = null; // the last closed "new X(...)", whose initializer may follow
+        int constructedEnd = -1, literalEnd = -1;
+        for (int i = 0; i < script.Length; i++)
+        {
+            char c = script[i];
+            if (c is '"' or '\'')
+            {
+                int end = ReadLiteral(script, i, out string text);
+                if (end < 0) continue;
+                // The literal may itself be code: node -e '...', python -c "...".
+                if (text.AsSpan().IndexOfAny('"', '\'') >= 0 && LaunchesMutatingHttpClient(text)) return true;
+                string gap = literalEnd >= 0 ? script[(literalEnd + 1)..i] : "";
+                if (gap.Contains('+') && gap.All(g => g is '+' or '$' or '@' || char.IsWhiteSpace(g)))
+                    literals[^1].Text += text;
+                else if (text.Length > 0)
+                {
+                    var literal = new Literal { Text = text, Group = groups.Count > 0 && groups.Peek().Collects ? groups.Peek() : null };
+                    literal.Group?.Literals.Add(literal);
+                    literals.Add(literal);
+                }
+                if (literals.Count > 0) literalEnd = end;
+                i = end;
+            }
+            else if (c is '(' or '[' or '{')
+            {
+                string before = script[Math.Max(0, i - 120)..i];
+                bool constructs = AfterNew.IsMatch(before);
+                if (c == '{' && constructed != null && string.IsNullOrWhiteSpace(script[(constructedEnd + 1)..i]))
+                {
+                    constructed.Open = c;
+                    groups.Push(constructed);
+                }
+                else groups.Push(new LiteralGroup
+                {
+                    Open = c,
+                    Constructs = constructs && c == '(',
+                    // A block of code is not a call: only an initializer's braces hold arguments.
+                    Collects = c != '{' || constructs || groups.Count > 0 && groups.Peek() is { Open: '{', Collects: true },
+                });
+                constructed = null;
+            }
+            else if (c is ')' or ']' or '}')
+            {
+                char open = c == ')' ? '(' : c == ']' ? '[' : '{';
+                if (!groups.Any(g => g.Open == open)) continue;
+                while (groups.Peek().Open != open) groups.Pop();
+                var group = groups.Pop();
+                if (StartsMutatingClient(group.Literals)) return true;
+                // string.Format(...) or a list after the program name is part of its arguments.
+                if (groups.Count > 0 && groups.Peek().Literals.Count > 0) groups.Peek().Literals.AddRange(group.Literals);
+                (constructed, constructedEnd) = (group.Constructs && c == ')' ? group : null, i);
+            }
+            else if (c == ';' && groups.Count > 0)
+            {
+                if (StartsMutatingClient(groups.Peek().Literals)) return true;
+                groups.Peek().Literals.Clear();
+            }
+        }
+
+        // The arguments may also be set apart from the program: psi.Arguments = "...", var args = "...".
+        // Only text shaped like an argument string counts, and not when it is given to another program.
+        if (!literals.Any(l => ProgramName(l.Text.Trim()) is "curl" or "wget" or "xh")) return false;
+        return literals.Any(l => ArgumentString.IsMatch(l.Text)
+            && !(l.Group?.Literals.FirstOrDefault() is { } first && first != l
+                && !first.Text.Any(char.IsWhiteSpace) && !HttpClients.Contains(ProgramName(first.Text)))
+            && HasMutationFlag(Regex.Replace(l.Text, @"""[^""]*""|'[^']*'", " ")));
+    }
+
+    private static bool StartsMutatingClient(List<Literal> literals)
+    {
+        if (literals.Count < 2) return false;
+        string program = literals[0].Text.Trim();
+        if (HttpClients.Contains(ProgramName(program)))
+            return HasMutationFlag(string.Join(" ", literals.Skip(1).Select(l => l.Text)));
+        // Another program may run the client: ("cmd", "/c curl ..."), ["docker", "exec", "web", "curl", ...].
+        return !program.Any(char.IsWhiteSpace) && RunsMutatingHttpClient(string.Join(" ", literals.Select(l => l.Text)), 1);
+    }
+
+    /// <summary>Index of the closing quote of the literal at <paramref name="start"/>, or -1. A single
+    /// quote has to close on its own line, or it is an apostrophe.</summary>
+    private static int ReadLiteral(string script, int start, out string text)
+    {
+        char quote = script[start];
+        bool verbatim = quote == '"' && start > 0
+            && (script[start - 1] == '@' || script[start - 1] == '$' && start > 1 && script[start - 2] == '@');
+        var value = new System.Text.StringBuilder();
+        text = "";
+        for (int i = start + 1; i < script.Length; i++)
+        {
+            char c = script[i], next = i + 1 < script.Length ? script[i + 1] : '\0';
+            if (c == '\n' && quote == '\'') return -1;
+            if (verbatim ? c == '"' && next == '"' : c == '\\' && (next == quote || next == '\\') || c == '`' && next == '"')
+            {
+                value.Append(next);
+                i++;
+                continue;
+            }
+            if (c == quote) { text = value.ToString(); return i; }
+            value.Append(c);
+        }
+        return -1;
     }
 
     /// <summary>
@@ -169,7 +323,7 @@ public static class StewardDesktopInteractionPolicy
     /// </summary>
     private static bool RunsMutatingHttpClient(string script, int depth)
     {
-        if (depth > 12 || !HttpClientCommand.IsMatch(script + " ")) return false;
+        if (depth > 12 || !HttpClientCommand.IsMatch(script)) return false;
         var closes = MatchPairs(script);
         var words = new List<(int start, int end)>();
         int wordStart = -1;
@@ -193,11 +347,10 @@ public static class StewardDesktopInteractionPolicy
             if (!separator && !char.IsWhiteSpace(c)) { if (wordStart < 0) wordStart = i; continue; }
             if (wordStart >= 0) { words.Add((wordStart, i)); wordStart = -1; }
             if (!separator) continue;
-            int client = HttpClientWordEnd(script, words);
+            int client = HttpClientArgumentsStart(script, words);
             if (client >= 0)
             {
-                string arguments = " " + script[client..i] + " ";
-                if (HttpClientMutationFlags.Any(arguments.Contains)) return true;
+                if (HasMutationFlag(script[client..i])) return true;
             }
             words.Clear();
             if (comment) i = LineEnd(script, i) - 1;
@@ -205,19 +358,21 @@ public static class StewardDesktopInteractionPolicy
         return false;
     }
 
-    /// <summary>End of the HTTP client word when the command runs one, else -1. The client has to be in
-    /// command position: first, or after a keyword, a wrapper with its options, or an assignment.</summary>
-    private static int HttpClientWordEnd(string script, List<(int start, int end)> words)
+    /// <summary>Where the HTTP client's arguments start when the command runs one, else -1. The client has to
+    /// be in command position: first, or after a keyword, a wrapper with its options, or an assignment.</summary>
+    private static int HttpClientArgumentsStart(string script, List<(int start, int end)> words)
     {
         bool searching = false, wrapped = false, operand = false, afterOption = false;
+        int starterEnd = -1;
         foreach (var (start, end) in words)
         {
             string word = script[start..end].Trim('"', '\'').TrimStart('@');
             if (word is "=" or "+=") { searching = wrapped = false; continue; }
-            string name = word.Contains("://", StringComparison.Ordinal) ? "" : word[(word.LastIndexOfAny(['/', '\\']) + 1)..];
-            if (name.EndsWith(".exe", StringComparison.Ordinal)) name = name[..^4];
-            if (searching && name is not ("exec" or "-exec" or "-execdir")) continue;
-            if (HttpClients.Contains(name)) return end;
+            if (word.Length == 0) continue; // start "" program
+            string name = word is "/c" or "/k" ? word : word.Contains("://", StringComparison.Ordinal) ? "" : ProgramName(word);
+            if (searching && !CommandRestarts.Contains(name)) continue;
+            if (HttpClients.Contains(name)) return starterEnd >= 0 ? starterEnd : end;
+            if (ProcessStarters.Contains(name)) starterEnd = end;
             if (CommandWrappers.Contains(name))
             {
                 (searching, wrapped, operand, afterOption) = (false, true, WrappersWithOperand.Contains(name), false);

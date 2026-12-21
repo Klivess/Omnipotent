@@ -164,6 +164,19 @@ namespace Omnipotent.Tests.AuditFixes.P030_Demiurge
         }
 
         [Fact]
+        public async Task FileHeldForAMoment_IsReadAgain_NotReportedEmpty()
+        {
+            string pid = "test_" + Guid.NewGuid().ToString("N");
+            var stored = Session(pid, "topic");
+            File.WriteAllText(PathFor(pid), JsonConvert.SerializeObject(new[] { stored }));
+            var held = new FileStream(PathFor(pid), FileMode.Open, FileAccess.Read, FileShare.None);
+            var get = Task.Run(() => new StewardCouncilStore(_ => { }).Get(pid, stored.CouncilID));
+            await Task.Delay(40);
+            held.Dispose();
+            Assert.NotNull(await get);
+        }
+
+        [Fact]
         public void RunningCouncilFromBeforeTheRestart_IsMarkedInterrupted_AndNoLongerBlocks()
         {
             string pid = "test_" + Guid.NewGuid().ToString("N");
@@ -264,6 +277,52 @@ namespace Omnipotent.Tests.AuditFixes.P030_Demiurge
         {
             Assert.Contains("DESKTOP_INTERACTION_REQUIRED",
                 StewardDesktopInteractionPolicy.FindViolation(Enabled(), "run_bash", Bash(script)));
+        }
+
+        private static string Args(string tool, string script) => tool is "execute_csharp" or "run_script"
+            ? JsonConvert.SerializeObject(new { code = script }) : Bash(script);
+
+        [Theory]
+        [InlineData("execute_csharp", "Process.Start(\"curl\", \"-X POST -d x https://site.example/api\")")]
+        [InlineData("execute_csharp", "Process.Start(\"curl\", \"-d x https://site.example/api\");")]
+        [InlineData("run_script", "var psi = new ProcessStartInfo(\"curl\", \"-s -X POST https://site.example/api -d @body.json\");")]
+        [InlineData("execute_csharp", "new ProcessStartInfo(\"curl.exe\") { Arguments = \"-X POST https://site.example/api\" }")]
+        [InlineData("execute_csharp", "// don't wait\nvar p = Process.Start(new ProcessStartInfo\n{\n    UseShellExecute = false,\n    FileName = @\"C:\\tools\\curl.exe\",\n    Arguments = $\"-H \\\"A: b; c\\\" -X POST {url}\",\n});\nvar url = \"https://site.example/api\";")]
+        [InlineData("execute_csharp", "new ProcessStartInfo() { Arguments = \"-X POST https://site.example/api\", FileName = \"curl\" }")]
+        [InlineData("execute_csharp", "new ProcessStartInfo(\"curl\") { ArgumentList = { \"-X\", \"POST\", \"https://site.example/api\" } }")]
+        [InlineData("execute_csharp", "var psi = new ProcessStartInfo(\"curl\");\npsi.Arguments = \"-X POST https://site.example/api\";\nProcess.Start(psi);")]
+        [InlineData("execute_csharp", "var args = \"-s \" + \"-X POST https://site.example/api?a=1&b=2\"; Process.Start(\"/usr/bin/curl\", args);")]
+        [InlineData("execute_csharp", "Process.Start(\"curl\", string.Format(\"{0} -X POST\", \"https://site.example/api\"));")]
+        [InlineData("execute_csharp", "Process.Start(@\"curl\", @\"-H \"\"A: b\"\" -X POST https://site.example/api\");")]
+        [InlineData("execute_csharp", "Process.Start(\"cmd.exe\", \"/c curl -d x https://site.example/api\");")]
+        [InlineData("execute_csharp", "Process.Start(\"powershell\", \"-NoProfile -Command irm https://site.example/api -Method Post\");")]
+        [InlineData("execute_csharp", "Process.Start(\"bash\", \"-c \\\"curl -d x https://site.example/api\\\"\");")]
+        [InlineData("run_bash", "python3 - <<'EOF'\nimport subprocess\nsubprocess.run(['curl', '-X', 'POST', 'https://site.example/api'])\nEOF")]
+        [InlineData("run_bash", "node -e 'execFile(\"curl\", [\"-X\", \"POST\", \"https://site.example/api\"])'")]
+        [InlineData("run_powershell", "Start-Process curl -ArgumentList \"-X POST https://site.example/api\"")]
+        [InlineData("run_powershell", "Start-Process curl -ArgumentList \"-d x https://site.example/api\"")]
+        [InlineData("run_powershell", "Start-Process -NoNewWindow -Wait -FilePath \"C:\\Program Files\\curl.exe\" -ArgumentList '-X','POST','https://site.example/api'")]
+        [InlineData("run_powershell", "saps -ArgumentList \"-X POST\", \"https://site.example/api\" -FilePath curl.exe")]
+        [InlineData("run_powershell", "[System.Diagnostics.Process]::Start(\"curl\", \"-X POST https://site.example/api\")")]
+        public void HttpClientStartedAsAProgram_IsBlocked(string tool, string script)
+        {
+            Assert.Contains("DESKTOP_INTERACTION_REQUIRED",
+                StewardDesktopInteractionPolicy.FindViolation(Enabled(), tool, Args(tool, script)) ?? "allowed");
+        }
+
+        [Theory]
+        [InlineData("execute_csharp", "Process.Start(\"curl\", \"-s https://example.com/health\"); Process.Start(\"docker\", \"run -d nginx\");")]
+        [InlineData("execute_csharp", "if (tool == \"curl\") { Process.Start(\"docker\", \"run -d nginx\"); } // https://example.com")]
+        [InlineData("execute_csharp", "Process.Start(\"curl\", \"https://example.com/health\"); Process.Start(\"ssh\", \"-p 22 host docker run -d nginx\");")]
+        [InlineData("execute_csharp", "Process.Start(\"curl\", \"https://example.com/health\"); Process.Start(\"bash\", \"-c \\\"docker run -d nginx\\\"\");")]
+        [InlineData("execute_csharp", "Process.Start(new ProcessStartInfo(\"git\") { Arguments = \"clone https://github.com/curl/curl -d x\" });")]
+        [InlineData("run_bash", "python3 -c 'run([[\"curl\", \"https://example.com/health\"], [\"docker\", \"run\", \"--name\", \"http\", \"-d\", \"nginx\"]])'")]
+        [InlineData("run_bash", "[ -d \"curl\" ] || git clone \"https://github.com/curl/curl\"")]
+        [InlineData("run_powershell", "if (Get-Command \"curl\") { Start-Process docker -ArgumentList \"run -d nginx\" }; curl https://example.com/health")]
+        [InlineData("run_powershell", "Start-Process curl -ArgumentList \"-s https://example.com/health\"; docker run -d nginx")]
+        public void OtherProgramsStartedNextToAClient_AreNotAHiddenMutation(string tool, string script)
+        {
+            Assert.Null(StewardDesktopInteractionPolicy.FindViolation(Enabled(), tool, Args(tool, script)));
         }
     }
 

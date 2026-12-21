@@ -294,7 +294,7 @@ namespace Omnipotent.Services.Demiurge
                 return cached.Sessions;
 
             string json;
-            try { json = File.ReadAllText(path); }
+            try { json = ReadWithRetry(path); }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
                 log($"StewardCouncilStore: could not read {path} ({ex.Message}); councils for this Steward are not saved until it reads.");
@@ -374,6 +374,19 @@ namespace Omnipotent.Services.Demiurge
             }
             catch (Exception) { /* truncated: keep what parsed before the cut */ }
             return recovered;
+        }
+
+        /// <summary>A scanner or backup may hold the file for a moment, as the save path also allows for.</summary>
+        private static string ReadWithRetry(string path)
+        {
+            for (int attempt = 0; ; attempt++)
+            {
+                try { return File.ReadAllText(path); }
+                catch (Exception ex) when (attempt < 5 && (ex is IOException || ex is UnauthorizedAccessException))
+                {
+                    Thread.Sleep(15 * (attempt + 1));
+                }
+            }
         }
 
         private static DateTime ReadProcessStart()
