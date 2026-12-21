@@ -476,6 +476,8 @@ namespace Omnipotent.Services.OmniBlox.Core
         public bool Retired { get; set; }
         /// <summary>When Roblox confirmed it is off sale (null on products marked before that was checked).</summary>
         public DateTime? RetiredUtc { get; set; }
+        /// <summary>For a product in <see cref="GameDossier.DroppedProducts"/>: the experience its Roblox id belongs to (the game may have moved since).</summary>
+        public long? DroppedFromUniverse { get; set; }
     }
 
     /// <summary>The owner's decision at a launch gate.</summary>

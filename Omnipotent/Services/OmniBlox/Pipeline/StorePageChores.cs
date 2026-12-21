@@ -33,6 +33,8 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
         public static string IconKey(string gameId) => "icon:" + gameId;
         public static string QuestionnaireKey(string gameId) => "questionnaire:" + gameId;
         public static string RetireKey(long productId) => "retire:" + productId.ToString(CultureInfo.InvariantCulture);
+        private const string ProductsPrefix = "products:";
+        public static string ProductsKey(string gameId) => ProductsPrefix + gameId;
 
         internal const string SessionHint =
             "To have OmniBlox do this itself, now and for every later game, connect the Roblox account that owns the experiences once: OmniBlox dashboard → Roblox account → Connect, " +
@@ -51,6 +53,9 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
         private static async Task SweepLockedAsync(StudioContext ctx, CancellationToken ct)
         {
             await RetirePendingAsync(ctx, ct);
+            if (ctx.Cloud.HasKey)
+                foreach (var key in ctx.Store.Read(s => s.Studio.Chores.Keys.Where(k => k.StartsWith(ProductsPrefix, StringComparison.Ordinal)).ToList()))
+                    await ProductsAsync(ctx, key[ProductsPrefix.Length..], ct);
 
             var games = ctx.Store.Read(s => s.Games.Values.Where(g => g.Stage is GameStage.Live or GameStage.Sunset && g.Slot != null).Select(g => g.GameId).ToList());
             bool? modelUp = null;
@@ -113,7 +118,8 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
                     var owner = s.Games.Values.FirstOrDefault(g => g.Products.Any(p => p.RobloxId == id) || g.DroppedProducts.Any(p => p.RobloxId == id));
                     var product = owner?.Products.FirstOrDefault(p => p.RobloxId == id) ?? owner?.DroppedProducts.First(p => p.RobloxId == id);
                     // The experience it sells in: its own game's, else the game that took the experience over (the task's).
-                    long? universe = owner?.Slot?.UniverseId ?? s.Game(s.Studio.OwnerTasks.FirstOrDefault(t => t.DedupeKey == key)?.GameId)?.Slot?.UniverseId;
+                    // A product its game dropped sells where it was dropped, wherever the game is now.
+                    long? universe = product?.DroppedFromUniverse ?? owner?.Slot?.UniverseId ?? s.Game(s.Studio.OwnerTasks.FirstOrDefault(t => t.DedupeKey == key)?.GameId)?.Slot?.UniverseId;
                     found.Add((key, owner?.GameId, product == null ? null : OmniBloxStore.Clone(product), universe));
                 }
                 return found;
@@ -158,10 +164,78 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
             }
             ctx.Update(oldGame, g =>
             {
-                if ((g.Products.FirstOrDefault(p => p.RobloxId == product.RobloxId) ?? g.DroppedProducts.FirstOrDefault(p => p.RobloxId == product.RobloxId)) is { } p) { p.Retired = true; p.RetiredUtc = ctx.Clock(); }
+                // A dropped product brought back while this ran is a current one again: the next update puts it on sale.
+                if ((dropped ? g.DroppedProducts : g.Products).FirstOrDefault(p => p.RobloxId == product.RobloxId) is { } p) { p.Retired = true; p.RetiredUtc = ctx.Clock(); }
             });
             Succeeded(ctx, key);
             ctx.Event(EventLevel.Info, "launch.retired", $"Took \"{product.Name}\" ({(dropped ? "left out of the game's products" : "from an abandoned game")} in experience {universeId}) off sale.", oldGame);
+        }
+
+        // ─────────────── a live game's changed products ───────────────
+
+        /// <summary>An update just went out: the products it changed are owed to Roblox (<see cref="ProductsAsync"/>), whatever happens next.</summary>
+        internal static void QueueProducts(StudioContext ctx, string gameId) => ctx.Store.Mutate(s =>
+        {
+            s.Studio.Chores[ProductsKey(gameId)] = new ChoreState();
+            s.MarkStudio();
+        });
+
+        /// <summary>
+        /// Puts a live game's changed products on Roblox once the build with them is out: names, prices, and on sale,
+        /// which brings back one that was dropped and taken off sale. What Roblox refuses is retried from housekeeping
+        /// and never holds an update back. True when nothing is left to change.
+        /// </summary>
+        public static async Task<bool> ProductsAsync(StudioContext ctx, string gameId, CancellationToken ct)
+        {
+            string key = ProductsKey(gameId);
+            var game = ctx.Game(gameId);
+            var changed = game is { Stage: GameStage.Live, Slot: not null }
+                ? game.Products.Where(p => p.RobloxId != null && p.SyncedUtc == null && !p.Retired).ToList()
+                : new List<ProductRecord>();
+            if (changed.Count == 0)
+            {
+                Succeeded(ctx, key);
+                return true;
+            }
+            if (!Due(ctx, key)) return false;
+
+            long universe = game!.Slot!.UniverseId;
+            var refused = new List<string>();
+            foreach (var product in changed)
+            {
+                // No picture: the one it was created with stays.
+                var spec = new ProductSpec
+                {
+                    Name = product.Name.Length <= 50 ? product.Name : product.Name[..50],
+                    Description = product.Description.Length <= 900 ? product.Description : product.Description[..900],
+                    PriceRobux = product.PriceRobux,
+                    IsForSale = true,
+                };
+                try
+                {
+                    if (product.Kind == ProductKind.GamePass) await ctx.Cloud.UpdateGamePassAsync(universe, product.RobloxId!.Value, spec, ct);
+                    else await ctx.Cloud.UpdateDeveloperProductAsync(universe, product.RobloxId!.Value, spec, ct);
+                    ctx.Update(gameId, g => { if (g.Products.FirstOrDefault(p => p.RobloxId == product.RobloxId) is { } p) p.SyncedUtc = ctx.Clock(); });
+                }
+                catch (Exception ex) when (!(ex is OperationCanceledException && ct.IsCancellationRequested))
+                {
+                    refused.Add($"\"{product.Name}\" ({(ex is OperationCanceledException ? "Roblox timed out" : ex.Message)})");
+                }
+            }
+            if (refused.Count == 0)
+            {
+                Succeeded(ctx, key);
+                ctx.Event(EventLevel.Info, "products.updated", $"Updated {changed.Count} product(s) on Roblox: {string.Join(", ", changed.Select(p => p.Name))}.", gameId);
+                return true;
+            }
+            string problem = string.Join("; ", refused);
+            var state = Failed(ctx, key, problem);
+            ctx.Event(EventLevel.Warning, "products.updated", $"Could not update products on Roblox yet: {problem}; retrying {RetryIn(state, ctx.Clock())}.", gameId);
+            if (Stuck(state, ctx.Clock()))
+                ctx.Store.Mutate(s => s.FileOwnerTask(OwnerTaskKind.Other, key, $"Update the products of \"{game.DisplayTitle}\" on Roblox",
+                    $"The live game lists them, but Roblox has refused to change them in experience {universe} since {state.FirstFailureUtc:yyyy-MM-dd HH:mm} UTC: {problem}\n" +
+                    "The studio keeps trying; until it works they may have an old price or not be for sale.", gameId, ctx.Clock()));
+            return false;
         }
 
         // ─────────────── icon and store thumbnails ───────────────

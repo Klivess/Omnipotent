@@ -1,10 +1,13 @@
 using System.Text;
 using Newtonsoft.Json.Linq;
+using Omnipotent.Services.KliveLLM;
+using Omnipotent.Services.OmniBlox.Agents;
 using Omnipotent.Services.OmniBlox.Core;
 using Omnipotent.Services.OmniBlox.Pipeline;
 using Omnipotent.Services.OmniBlox.Pipeline.Tools;
 using Omnipotent.Tests.OmniBlox;
 using Xunit;
+using LlmTurn = Omnipotent.Services.OmniBlox.Agents.LlmTurn;
 
 namespace Omnipotent.Tests.AuditFixes.P043_OmniBlox
 {
@@ -87,6 +90,180 @@ namespace Omnipotent.Tests.AuditFixes.P043_OmniBlox
             Assert.Equal(5001, game.Products.Single().RobloxId);
             Assert.Empty(game.DroppedProducts);
             Assert.False(h.Ctx.Store.Read(s => s.Studio.Chores.ContainsKey(StorePageChores.RetireKey(5001))));
+        }
+
+        private const string Vip = "{\"products\":[{\"key\":\"vip\",\"kind\":\"GamePass\",\"name\":\"VIP\",\"description\":\"Double coins forever.\",\"price\":99,\"grant\":\"flag:vip\"}]}";
+        private const string NoProducts = "{\"products\":[]}";
+
+        private static async Task SetProducts(StudioHarness h, string id, string json)
+        {
+            var result = await LaunchTools.Create(h.Ctx, id).ExecuteAsync("set_products", json, CancellationToken.None);
+            Assert.False(result.IsError, result.Text);
+        }
+
+        [Fact]
+        public async Task AProductDroppedInAnEarlierExperience_IsANewOneAfterAMove_AndComesOffSaleWhereItWas()
+        {
+            using var h = new StudioHarness();
+            string id = StorePageChoresTests.SeedLiveGame(h);
+            await SetProducts(h, id, NoProducts);
+            h.Ctx.Store.Mutate(s =>
+            {
+                var g = s.Game(id)!;
+                GameActions.ForgetExperience(s, g, h.Now);
+                g.Slot = new ExperienceSlot { UniverseId = 3003, PlaceId = 4004 };
+                s.Studio.SlotAssignments["3003:4004"] = id;
+            });
+
+            await SetProducts(h, id, Vip);
+            Assert.Null(h.Game(id).Products.Single().RobloxId);
+            Assert.Equal(1001, h.Game(id).DroppedProducts.Single().DroppedFromUniverse);
+
+            await StorePageChores.SweepAsync(h.Ctx, CancellationToken.None);
+            var patch = Assert.Single(h.Roblox.Requests, r => r.Method == "PATCH" && r.Url.Contains("/game-passes/5001"));
+            Assert.Contains("/universes/1001/", patch.Url);
+            Assert.NotNull(h.Game(id).DroppedProducts.Single().RetiredUtc);
+        }
+
+        /// <summary>A game that built cleanly and passed its engine tests (r1), with its own experience.</summary>
+        private static async Task<string> BuiltGameAsync(StudioHarness h)
+        {
+            await h.Harvester.RunOnceAsync(CancellationToken.None);
+            PipelineEndToEndTests.ScriptResearch(h.Llm);
+            PipelineEndToEndTests.ScriptBuild(h);
+            await h.StepUntilAsync(() => h.Ctx.Store.Read(s => s.Games.Count) == 1 && h.OnlyGame().Stage == GameStage.Test);
+            return h.OnlyGame().GameId;
+        }
+
+        [Fact]
+        public async Task AProductBroughtBackAfterItCameOffSale_GoesOnSaleWithTheNextUpdate_AndARefusalIsRetriedByItself()
+        {
+            using var h = new StudioHarness();
+            string id = await BuiltGameAsync(h);
+            h.Ctx.Update(id, g =>
+            {
+                g.Stage = GameStage.Live;
+                g.Publish.IsPublic = true;
+                g.Products = new() { new ProductRecord { Key = "vip", Kind = ProductKind.GamePass, Name = "VIP", Description = "Double coins forever.", PriceRobux = 99, Grant = "flag:vip", RobloxId = 5001, SyncedUtc = h.Now } };
+            });
+            await SetProducts(h, id, NoProducts);
+            await StorePageChores.SweepAsync(h.Ctx, CancellationToken.None);
+            Assert.NotNull(h.Game(id).DroppedProducts.Single().RetiredUtc);
+
+            await SetProducts(h, id, Vip);
+            await StorePageChores.SweepAsync(h.Ctx, CancellationToken.None);
+            Assert.Null(h.Game(id).Products.Single().SyncedUtc); // not before the build with it ships
+
+            int before = h.Roblox.Requests.Count;
+            h.Roblox.RefuseProductUpdates = true;
+            var (ok, message) = await LiveOps.ShipUpdateAsync(h.Ctx, id, "VIP is back", CancellationToken.None);
+            Assert.True(ok, message); // Roblox refusing a product does not hold the update back
+            Assert.Null(h.Game(id).Products.Single().SyncedUtc);
+            Assert.True(h.Ctx.Store.Read(s => s.Studio.Chores.ContainsKey(StorePageChores.ProductsKey(id))));
+
+            h.Roblox.RefuseProductUpdates = false;
+            h.Now = h.Now.AddMinutes(6);
+            await StorePageChores.SweepAsync(h.Ctx, CancellationToken.None);
+            var calls = h.Roblox.Requests.Skip(before).ToList();
+            var onSale = calls.Last(r => r.Method == "PATCH" && r.Url.Contains("/game-passes/5001"));
+            Assert.Matches("name=\"?isForSale\"?\\s+true", onSale.Body);
+            Assert.True(calls.FindIndex(r => r.Url.Contains("versionType=Published")) < calls.FindIndex(r => r.Url.Contains("/game-passes/5001")));
+            Assert.DoesNotContain(calls, r => r.Method == "POST" && r.Url.EndsWith("/game-passes"));
+            Assert.NotNull(h.Game(id).Products.Single().SyncedUtc);
+            Assert.False(h.Ctx.Store.Read(s => s.Studio.Chores.ContainsKey(StorePageChores.ProductsKey(id))));
+        }
+
+        /// <summary>A provider that is up (its route answers) but fails every call.</summary>
+        private sealed class FailingLlm : IOmniBloxLlm
+        {
+            public int Sessions;
+            public Task<(bool Ok, string? Reason)> CheckAvailableAsync(CancellationToken ct) => Task.FromResult((true, (string?)null));
+            public bool HasSpareCapacity() => true;
+            public TimeSpan PrefixLifetime => TimeSpan.FromMinutes(5);
+            public void StartSession(string sessionId, string systemPrompt) => Sessions++;
+            public void AppendUser(string sessionId, string text, IReadOnlyList<byte[]>? images = null) { }
+            public void AppendStableUser(string sessionId, string text, IReadOnlyList<byte[]>? images = null) { }
+            public void AppendAssistant(string sessionId, string text) { }
+            public void AppendToolResult(string sessionId, string toolCallId, string toolName, string content) { }
+            public Task<LlmTurn> QueryAsync(string sessionId, IReadOnlyList<ToolDefinition> tools, LlmCallOptions options, CancellationToken ct) =>
+                Task.FromResult(new LlmTurn { Success = false, Error = "502 from the provider" });
+            public int DropPictures(string sessionId, int keepNewest) => 0;
+            public void EndSession(string sessionId) { }
+        }
+
+        [Fact]
+        public async Task AnUrgentGameWhoseCycleHitsAProviderError_WaitsBeforeItIsTriedAgain()
+        {
+            using var h = new StudioHarness();
+            string id = StorePageChoresTests.SeedLiveGame(h);
+            h.Ctx.Settings.MaxGamesInProduction = 1;
+            h.Ctx.Store.Mutate(s => s.Games["g-waiting"] = new GameDossier { GameId = "g-waiting", Stage = GameStage.Research, Paused = true, CreatedUtc = h.Now }); // no room for a new game
+            h.Ctx.Update(id, g => g.UrgentMaintenance = true);
+            var llm = new FailingLlm();
+            typeof(StudioContext).GetProperty(nameof(StudioContext.Runner))!.SetValue(h.Ctx, new AgentCycleRunner(llm, () => h.Now, (_, _) => Task.CompletedTask));
+
+            Assert.True(await h.Orchestrator.StepAsync(CancellationToken.None));
+            Assert.Equal(1, llm.Sessions);
+            Assert.True(h.Game(id).UrgentMaintenance);
+            Assert.Empty(h.Game(id).Maintenance);
+
+            h.Now = h.Now.AddMinutes(50);
+            Assert.False(await h.Orchestrator.StepAsync(CancellationToken.None));
+            Assert.Equal(1, llm.Sessions);
+
+            h.Now = h.Now.AddMinutes(11);
+            Assert.True(await h.Orchestrator.StepAsync(CancellationToken.None));
+            Assert.Equal(2, llm.Sessions);
+        }
+
+        private static int PlaytestUploads(StudioHarness h) => h.Roblox.Requests.Count(r => r.Url.Contains("versionType=Published"));
+
+        [Fact]
+        public async Task APlaytestUploadThatFailed_StillMakesTheLaunchPublishAgain()
+        {
+            using var h = new StudioHarness();
+            string id = await BuiltGameAsync(h);
+            h.Ctx.Update(id, g => g.Publish.LastPublishedRevision = 1);
+            h.Roblox.RefusePlaceUploads = true;
+            await Assert.ThrowsAnyAsync<Exception>(() => h.Ctx.Playtests.PublishAsync(id, "latest", false, false, CancellationToken.None));
+            Assert.Null(h.Game(id).Publish.LastPublishedRevision);
+        }
+
+        [Fact]
+        public async Task APlaytestThatWaitedWhileTheGameWentPublic_IsNotPublishedToIt()
+        {
+            using var h = new StudioHarness();
+            string id = await BuiltGameAsync(h);
+            var gate = h.Ctx.Playtests.OwnExperienceGate(id);
+            await gate.WaitAsync(); // a launch step is running
+            var playtest = h.Ctx.Playtests.PublishAsync(id, "latest", false, false, CancellationToken.None);
+            Assert.False(playtest.IsCompleted);
+            h.Ctx.Update(id, g => { g.Stage = GameStage.Live; g.Publish.IsPublic = true; g.Publish.LastPublishedRevision = 1; });
+            gate.Release();
+            var refused = await Assert.ThrowsAsync<PlaytestException>(() => playtest);
+            Assert.Equal(PlaytestProblem.NoRoblox, refused.Problem);
+            Assert.Equal(0, PlaytestUploads(h));
+            Assert.Equal(1, h.Game(id).Publish.LastPublishedRevision);
+        }
+
+        [Fact]
+        public async Task ALaunchStepAndAPlaytestInTheSameExperience_NeverOverlap()
+        {
+            using var h = new StudioHarness();
+            string id = await BuiltGameAsync(h);
+            h.Ctx.Playtests.LaunchWait = TimeSpan.FromMilliseconds(20);
+            var gate = h.Ctx.Playtests.OwnExperienceGate(id);
+            await gate.WaitAsync();
+            await Assert.ThrowsAsync<PlaytestException>(() => h.Ctx.Playtests.PublishAsync(id, "latest", false, false, CancellationToken.None));
+            string? step = h.Game(id).Publish.LastLaunchStep;
+            var launch = h.Orchestrator.LaunchStepAsync(id, CancellationToken.None);
+            await Task.Delay(50);
+            Assert.False(launch.IsCompleted);
+            Assert.Equal(step, h.Game(id).Publish.LastLaunchStep); // it has not begun
+            gate.Release();
+            await launch;
+            Assert.NotEqual(step, h.Game(id).Publish.LastLaunchStep);
+            Assert.Equal(1, gate.CurrentCount);
         }
 
         [Fact]

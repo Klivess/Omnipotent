@@ -242,9 +242,10 @@ namespace Omnipotent.Services.OmniBlox.Pipeline.Tools
                         foreach (var p in list)
                         {
                             if (old.TryGetValue(p.Key, out var prev) && prev.Kind == p.Kind) { p.RobloxId = prev.RobloxId; p.SyncedUtc = null; }
-                            else if (g.DroppedProducts.FirstOrDefault(d => d.Key == p.Key && d.Kind == p.Kind) is { RobloxId: long back } returning)
+                            else if (g.Slot is { } slot && g.DroppedProducts.FirstOrDefault(d => d.Key == p.Key && d.Kind == p.Kind && d.DroppedFromUniverse == slot.UniverseId) is { RobloxId: long back } returning)
                             {
-                                // Brought back before (or after) it came off sale: the same Roblox item, put on sale again by the next sync.
+                                // Brought back before (or after) it came off sale, in the same experience: the same Roblox item, put
+                                // on sale again when the launch or the next update ships. One from an earlier experience stays behind there.
                                 p.RobloxId = back;
                                 p.SyncedUtc = null;
                                 g.DroppedProducts.Remove(returning);
@@ -256,6 +257,7 @@ namespace Omnipotent.Services.OmniBlox.Pipeline.Tools
                         foreach (var gone in g.Products.Where(x => x.RobloxId != null && !list.Any(p => p.RobloxId == x.RobloxId)))
                         {
                             g.DroppedProducts.RemoveAll(d => d.RobloxId == gone.RobloxId);
+                            gone.DroppedFromUniverse = g.Slot?.UniverseId;
                             g.DroppedProducts.Add(gone);
                             dropped.Add(gone.Name.Length > 0 ? gone.Name : gone.Key);
                             if (gone.RetiredUtc == null && !s.Studio.Chores.ContainsKey(StorePageChores.RetireKey(gone.RobloxId!.Value)))
@@ -265,6 +267,9 @@ namespace Omnipotent.Services.OmniBlox.Pipeline.Tools
                             }
                         }
                         g.Products = list;
+                        // A retry still owed from the last update must not put this list on Roblox before the build with it ships.
+                        if (s.Studio.Chores.Remove(StorePageChores.ProductsKey(gameId))) s.MarkStudio();
+                        s.ResolveOwnerTasks(StorePageChores.ProductsKey(gameId), now);
                         g.Store.ComplianceOk = null;
                         s.Touch(g, now);
                     });

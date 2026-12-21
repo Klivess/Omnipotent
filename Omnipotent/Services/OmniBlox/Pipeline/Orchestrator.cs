@@ -252,6 +252,9 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
         internal async Task LaunchStepAsync(string gameId, CancellationToken ct)
         {
             (LaunchResult result, string message) outcome;
+            // No playtest goes into the game's own experience while a launch step publishes there and may make it public.
+            var experience = ctx.Playtests.OwnExperienceGate(gameId);
+            await experience.WaitAsync(ct);
             try
             {
                 outcome = await LaunchSequence.RunAsync(ctx, gameId, ct);
@@ -261,6 +264,10 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
             {
                 // A client timeout on Roblox's last retry or an unreadable reply is a failed step too: it backs off and escalates.
                 outcome = (LaunchResult.Failed, ex is OperationCanceledException ? "Roblox timed out" : ex.Message);
+            }
+            finally
+            {
+                experience.Release();
             }
             var game = ctx.Game(gameId)!;
             if (outcome.result != LaunchResult.Failed && game.Publish.LaunchFailures > 0) ctx.Update(gameId, g => g.Publish.LaunchFailures = 0);

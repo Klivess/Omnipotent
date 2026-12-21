@@ -67,7 +67,8 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
             if (outcome.ProviderError)
             {
                 // The model was unreachable: nothing happened. Try again in an hour without logging a maintenance.
-                ctx.Update(gameId, g => g.NextMaintenanceUtc = ctx.Clock().AddHours(1));
+                // An urgent game is due whatever NextMaintenanceUtc says, so the wait is on the game's next attempt too.
+                ctx.Update(gameId, g => g.NextAttemptUtc = g.NextMaintenanceUtc = ctx.Clock().AddHours(1));
                 return;
             }
 
@@ -133,6 +134,9 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
                     g.Publish.EngineTestedRevision = revision;
                     if (g.Build.Revision == revision) g.PendingUpdateNotes = null; // whatever was queued is in what just went out
                 });
+                // After the publish, so nothing goes on sale that the live build does not grant yet. A refusal is retried from housekeeping.
+                StorePageChores.QueueProducts(ctx, gameId);
+                await StorePageChores.ProductsAsync(ctx, gameId, ct);
                 ctx.Event(EventLevel.Success, "game.updated", $"Shipped an update to \"{game.DisplayTitle}\": {Clip(notes, 200)}", gameId);
                 if (!game.Store.Applied && game.Store.ComplianceOk == true)
                 {
