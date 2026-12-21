@@ -679,8 +679,11 @@ namespace Omnipotent.Services.OmniTrader.Technicals.Formula
                 case "crossunder": return Value.Of(TA.CrossUnder(A(0), A(1)));
                 case "cross":
                 {
-                    var up = TA.CrossOver(A(0), A(1));
-                    var dn = TA.CrossUnder(A(0), A(1));
+                    // Each argument once: evaluating them for both directions doubled the work per nesting level.
+                    var a = A(0);
+                    var b = A(1);
+                    var up = TA.CrossOver(a, b);
+                    var dn = TA.CrossUnder(a, b);
                     return Value.Of(TA.Zip(up, dn, (x, y) => x == 1 || y == 1 ? 1 : 0));
                 }
                 case "rising": return Value.Of(TA.Rising(A(0), N(1)));

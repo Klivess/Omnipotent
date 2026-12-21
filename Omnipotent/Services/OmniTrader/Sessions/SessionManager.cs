@@ -457,8 +457,7 @@ namespace Omnipotent.Services.OmniTrader.Sessions
             if (last != null)
             {
                 decimal held = last.BaseBalance - row.Config.InitialBaseBalance;
-                // Dust worth under one unit of quote is not a position.
-                if (held != 0m && Math.Abs(held * last.MarkPrice) >= 1m)
+                if (held != 0m && Math.Abs(held * last.MarkPrice) >= DustWorth(row.Config.Symbol))
                     parts.Add($"{held:0.########} {row.Config.Symbol} held");
             }
             return parts.Count == 0 ? null : string.Join(" and ", parts);
@@ -466,20 +465,45 @@ namespace Omnipotent.Services.OmniTrader.Sessions
 
         /// <summary>
         /// The net of a recovered multi-asset live deployment's placed orders per symbol (the session's book
-        /// is built from them and is not saved); null when every symbol nets to zero.
+        /// is built from them and is not saved); null when every symbol nets to zero or to dust.
+        /// <paramref name="priceOf"/> defaults to the latest market price; 0 means unknown.
         /// </summary>
-        internal async Task<string?> MultiAssetHoldingAsync(string id, CancellationToken ct)
+        internal async Task<string?> MultiAssetHoldingAsync(string id, CancellationToken ct,
+            Func<string, CancellationToken, Task<decimal>>? priceOf = null)
         {
-            var net = new Dictionary<string, decimal>(StringComparer.OrdinalIgnoreCase);
+            priceOf ??= marketData.GetLatestPriceAsync;
+            var net = new Dictionary<string, (decimal Net, decimal Gross)>(StringComparer.OrdinalIgnoreCase);
             foreach (var o in await orderRepo.ListByDeploymentAsync(id, int.MaxValue, ct))
             {
                 if (o.Status is nameof(OrderStatus.Rejected) or nameof(OrderStatus.Cancelled)) continue;
                 decimal signed = o.Side == "buy" ? o.Qty : -o.Qty;
-                net[o.Symbol] = (net.TryGetValue(o.Symbol, out var cur) ? cur : 0m) + signed;
+                var cur = net.GetValueOrDefault(o.Symbol);
+                net[o.Symbol] = (cur.Net + signed, cur.Gross + Math.Abs(o.Qty));
             }
-            var held = net.Where(kv => kv.Value != 0m).Select(kv => $"{kv.Value:0.########} {kv.Key}").ToList();
+            var held = new List<string>();
+            foreach (var (symbol, (qty, gross)) in net)
+            {
+                // Quantities are stored as doubles, so buys and the sell of their exact sum need not cancel.
+                if (Math.Abs(qty) <= gross * 1e-9m) continue;
+                decimal price = 0m;
+                using (var priceCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+                {
+                    priceCts.CancelAfter(TimeSpan.FromSeconds(15));
+                    try { price = await priceOf(symbol, priceCts.Token); }
+                    catch (Exception) when (!ct.IsCancellationRequested) { }   // no price: reported as held
+                }
+                if (price > 0m && Math.Abs(qty * price) < DustWorth(symbol)) continue;
+                held.Add($"{qty:0.########} {symbol}");
+            }
             return held.Count == 0 ? null : string.Join(", ", held) + " held";
         }
+
+        /// <summary>
+        /// Worth, in the pair's quote currency, below which a holding is dust and not a position: one unit
+        /// of a cash quote, about the same in a coin quote (one whole BTC of ETHBTC is no dust).
+        /// </summary>
+        private static decimal DustWorth(string symbol)
+            => new[] { "BTC", "ETH", "BNB" }.Any(q => symbol.EndsWith(q, StringComparison.OrdinalIgnoreCase)) ? 0.00001m : 1m;
 
         /// <summary>Whether a live deployment (single- or multi-asset) is currently armed for real orders.</summary>
         public bool IsDeploymentArmed(string id)

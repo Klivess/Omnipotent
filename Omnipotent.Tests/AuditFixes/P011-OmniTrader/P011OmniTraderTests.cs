@@ -114,6 +114,16 @@ namespace Omnipotent.Tests.AuditFixes.P011OmniTrader
             AssertClose(NaiveBeta(a, b, n), TA.Beta(a, b, n));
         }
 
+        [Fact]
+        public async Task Nested_cross_costs_one_evaluation_per_level()
+        {
+            string text = string.Concat(Enumerable.Repeat("cross(", 60)) + "close" + string.Concat(Enumerable.Repeat(", 1)", 60));
+            var formula = FormulaCompiler.Compile(text);
+            var ctx = new FormulaContext { Bars = BarSeries.From(Candles(300)) };
+            var values = await Task.Run(() => formula.Evaluate(ctx)).WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Equal(300, values.Length);
+        }
+
         // ── I0418: valuewhen occurrence ─────────────────────────────────────────────
 
         [Fact]
@@ -269,11 +279,111 @@ namespace Omnipotent.Tests.AuditFixes.P011OmniTrader
                 Id = "o1", IntentId = "i1", DeploymentId = row.Id, Status = OrderStatus.Open, PlacedUtc = DateTime.UtcNow,
                 Request = new OrderRequest { IntentId = "i1", Side = OrderSide.Buy, Type = OrderType.Market, Symbol = "ETHUSDT", Qty = 2m },
             });
-            Assert.Contains("ETHUSDT", await manager.MultiAssetHoldingAsync(row.Id, CancellationToken.None));
+            Assert.Contains("ETHUSDT", await manager.MultiAssetHoldingAsync(row.Id, CancellationToken.None, Price(3000m)));
             Assert.Contains("not yet reconciled", await manager.SingleAssetHoldingAsync(row, flat, CancellationToken.None));
         }
 
+        [Fact]
+        public async Task Rounding_residue_and_dust_are_not_a_multi_asset_holding()
+        {
+            var orders = new OrderRepository(db);
+            var manager = new SessionManager(new MarketDataRouter(new CandleCacheRepository(db)), new StrategyRegistry(), new DeploymentRepository(db), orders,
+                new FillRepository(db), new EquityRepository(db), () => null, _ => { }, (_, _) => { });
+            string id = await InsertDeploymentAsync(new DeploymentConfig { StrategyClass = "x", Symbol = "BTCUSDT", Interval = TimeInterval.OneHour, Mode = SessionMode.Live });
+            async Task Order(OrderSide side, string symbol, decimal qty)
+            {
+                string intent = Guid.NewGuid().ToString("N");
+                await orders.InsertAsync(new OrderIntent
+                {
+                    Id = intent, IntentId = intent, DeploymentId = id, Status = OrderStatus.Filled, PlacedUtc = DateTime.UtcNow,
+                    Request = new OrderRequest { IntentId = intent, Side = side, Type = OrderType.Market, Symbol = symbol, Qty = qty },
+                });
+            }
+
+            decimal buy = 10m / 3m;
+            await Order(OrderSide.Buy, "BTCUSDT", buy);
+            await Order(OrderSide.Buy, "BTCUSDT", buy);
+            await Order(OrderSide.Sell, "BTCUSDT", buy + buy);
+            var stored = await orders.ListByDeploymentAsync(id);
+            Assert.NotEqual(0m, stored.Sum(o => o.Side == "buy" ? o.Qty : -o.Qty));   // what used to hold a flat book
+            Assert.Null(await manager.MultiAssetHoldingAsync(id, CancellationToken.None, Price(0m)));
+
+            // A rebalance leaves positions under one quote unit alone; without a price they are still reported.
+            await Order(OrderSide.Buy, "ADAUSDT", 1m);
+            Assert.Null(await manager.MultiAssetHoldingAsync(id, CancellationToken.None, Price(0.5m)));
+            Assert.Contains("1 ADAUSDT", await manager.MultiAssetHoldingAsync(id, CancellationToken.None, Price(0m)));
+            Assert.Contains("1 ADAUSDT", await manager.MultiAssetHoldingAsync(id, CancellationToken.None, (_, _) => throw new HttpRequestException("down")));
+
+            await Order(OrderSide.Buy, "BTCUSDT", 0.001m);
+            string? held = await manager.MultiAssetHoldingAsync(id, CancellationToken.None, Price(50_000m));
+            Assert.Contains("0.001 BTCUSDT", held);
+
+            // Half a BTC of an ETHBTC position is no dust.
+            await Order(OrderSide.Buy, "ETHBTC", 10m);
+            Assert.Contains("10 ETHBTC", await manager.MultiAssetHoldingAsync(id, CancellationToken.None, Price(0.05m)));
+        }
+
+        // ── I0403: orders placed from OnOrderFilled of an order placed outside a bar ──
+
+        [Fact]
+        public async Task Orders_placed_from_a_fill_outside_a_bar_do_not_deadlock()
+        {
+            var orders = new OrderRepository(db);
+            var config = new DeploymentConfig { StrategyClass = "x", Symbol = "AAAUSDT", Interval = TimeInterval.OneHour, Mode = SessionMode.Paper };
+            string id = await InsertDeploymentAsync(config);
+            var strategy = new StopAfterEntryStrategy();
+            var session = new PaperSession(id, config, strategy, new MarketDataRouter(new CandleCacheRepository(db)),
+                orders, new FillRepository(db), new EquityRepository(db), new DeploymentRepository(db), _ => { }, (_, _) => { });
+            var candles = Candles(60, TimeInterval.OneHour);
+            session.Seed(candles.Take(59).ToList());
+
+            await strategy.OnStart(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(20));
+            await session.ProcessClosedCandleAsync(candles[59], CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(20));
+
+            Assert.Equal(1, strategy.Bars);
+            var placed = await orders.ListByDeploymentAsync(id);
+            Assert.Equal(nameof(OrderStatus.Filled), placed.Single(o => o.IntentId == "entry").Status);
+            Assert.Equal(nameof(OrderStatus.Open), placed.Single(o => o.IntentId == "stop").Status);
+            Assert.Equal(nameof(OrderStatus.Cancelled), placed.Single(o => o.IntentId == "dropped").Status);
+        }
+
+        private sealed class StopAfterEntryStrategy : TradingStrategy
+        {
+            public int Bars;
+
+            public override Task OnStart(CancellationToken ct) => SubmitOrder(new OrderRequest
+            {
+                IntentId = "entry", Side = OrderSide.Buy, Type = OrderType.Market, Symbol = Symbol, Qty = 1m,
+            }, ct);
+
+            public override async Task OnOrderFilled(FillEvent fill, CancellationToken ct)
+            {
+                if (fill.IntentId != "entry") return;
+                foreach (string intent in new[] { "stop", "dropped" })
+                    await SubmitOrder(new OrderRequest
+                    {
+                        IntentId = intent, Side = OrderSide.Sell, Type = OrderType.StopLoss, Symbol = Symbol, Qty = 1m, StopPrice = 1m,
+                    }, ct);
+                await CancelOrder("dropped", ct);
+            }
+
+            public override Task OnCandleClose(OHLCCandle candle, CancellationToken ct) { Bars++; return Task.CompletedTask; }
+        }
+
         // ── helpers ─────────────────────────────────────────────────────────────────
+
+        private static Func<string, CancellationToken, Task<decimal>> Price(decimal price) => (_, _) => Task.FromResult(price);
+
+        private async Task<string> InsertDeploymentAsync(DeploymentConfig config)
+        {
+            var row = new DeploymentRow
+            {
+                Id = Guid.NewGuid().ToString("N"), StrategyClass = config.StrategyClass, Config = config, Mode = config.Mode,
+                Status = DeploymentStatus.Running, CreatedUtc = DateTime.UtcNow, EquityInitial = 10_000m, EquityCurrent = 10_000m,
+            };
+            await new DeploymentRepository(db).InsertAsync(row);
+            return row.Id;
+        }
 
         private static StrategyDescriptor Dynamic(string className, string name) => new()
         {

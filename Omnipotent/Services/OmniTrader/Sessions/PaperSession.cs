@@ -55,10 +55,11 @@ namespace Omnipotent.Services.OmniTrader.Sessions
 
         // Gate so the websocket and the REST fallback never process a closed candle concurrently.
         private readonly SemaphoreSlim candleGate = new(1, 1);
-        // Set while this session handles a bar. Orders placed from outside that (a webhook signal) take the
-        // candle gate first, so they never touch the book or the next-open queue while a bar is processed;
-        // orders the strategy places while handling a bar already hold it.
-        private static readonly AsyncLocal<PaperSession?> handlingBar = new();
+        // Set in a flow that holds the candle gate. Orders placed from outside a bar (a webhook signal,
+        // OnStart) take the gate first, so they never touch the book or the next-open queue while a bar is
+        // processed. Orders placed under it, by the strategy handling a bar or by OnOrderFilled for an order
+        // that filled at once, go straight through: the gate is not re-entrant.
+        private static readonly AsyncLocal<PaperSession?> gateHolder = new();
 
         public PaperSession(
             string deploymentId,
@@ -265,7 +266,7 @@ namespace Omnipotent.Services.OmniTrader.Sessions
             await candleGate.WaitAsync(ct);
             try
             {
-                handlingBar.Value = this;
+                gateHolder.Value = this;
                 // Dedup: skip candles already processed (preload, websocket, and REST may overlap).
                 if (lastCandleTs.HasValue && candle.Timestamp <= lastCandleTs.Value) return;
 
@@ -345,9 +346,13 @@ namespace Omnipotent.Services.OmniTrader.Sessions
 
         private async Task<OrderIntent> SubmitOrderAsync(OrderRequest req, CancellationToken ct)
         {
-            if (handlingBar.Value == this) return await SubmitCoreAsync(req, ct);
+            if (gateHolder.Value == this) return await SubmitCoreAsync(req, ct);
             await candleGate.WaitAsync(ct);
-            try { return await SubmitCoreAsync(req, ct); }
+            try
+            {
+                gateHolder.Value = this;
+                return await SubmitCoreAsync(req, ct);
+            }
             finally { candleGate.Release(); }
         }
 
@@ -397,9 +402,13 @@ namespace Omnipotent.Services.OmniTrader.Sessions
 
         private async Task CancelByIntentAsync(string intentId, CancellationToken ct)
         {
-            if (handlingBar.Value == this) { await CancelCoreAsync(intentId, ct); return; }
+            if (gateHolder.Value == this) { await CancelCoreAsync(intentId, ct); return; }
             await candleGate.WaitAsync(ct);
-            try { await CancelCoreAsync(intentId, ct); }
+            try
+            {
+                gateHolder.Value = this;
+                await CancelCoreAsync(intentId, ct);
+            }
             finally { candleGate.Release(); }
         }
 
