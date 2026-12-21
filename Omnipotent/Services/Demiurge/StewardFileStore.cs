@@ -36,6 +36,9 @@ public sealed class StewardFileStore
     private readonly string stagingRoot;
     private readonly ConcurrentDictionary<string, SemaphoreSlim> operationGates = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, UploadConcurrency> uploadConcurrency = new(StringComparer.Ordinal);
+    // Stewards whose manifest.json this process has written since their last entry change. Changed
+    // only under the steward gate; a Steward not listed gets its manifest rewritten on reconcile.
+    private readonly ConcurrentDictionary<string, bool> currentManifests = new(StringComparer.Ordinal);
 
     private sealed class UploadConcurrency
     {
@@ -153,12 +156,16 @@ public sealed class StewardFileStore
         CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(body);
-        string normalized = NormalizeRelativePath(path);
         if (offset < 0) throw new StewardFileException("offset must be non-negative.");
         if (expectedSize < 0 || expectedSize > options.MaxFileBytes)
             throw new StewardFileException($"expectedSize must be between 0 and {options.MaxFileBytes} bytes.");
 
         _ = SessionDirectory(sessionID); // validate before using it as a concurrency-map key
+        string? targetSteward;
+        using (var connection = OpenConnection())
+            targetSteward = RequireOpenOwnedSession(connection, sessionID, actor).StewardID;
+        // An initial session has no volume yet, so only an existing Steward can hold a real "steward" folder.
+        string normalized = targetSteward == null ? NormalizeRelativePath(path) : NormalizeStewardPath(targetSteward, path);
         var concurrency = uploadConcurrency.GetOrAdd(sessionID, _ => new UploadConcurrency());
         var fileGate = concurrency.FileGates.GetOrAdd(normalized, _ => new SemaphoreSlim(1, 1));
         await fileGate.WaitAsync(ct);
@@ -167,11 +174,10 @@ public sealed class StewardFileStore
         {
             await concurrency.Slots.WaitAsync(ct);
             slotHeld = true;
-            StewardFileUploadSession session;
             StewardFileUploadItem? existing;
             using (var connection = OpenConnection())
             {
-                session = RequireOpenOwnedSession(connection, sessionID, actor);
+                RequireOpenOwnedSession(connection, sessionID, actor);
                 using var query = connection.CreateCommand();
                 query.CommandText = @"SELECT upload_file_id,session_id,path,expected_size,received_size,mime_type,sha256
                                       FROM upload_items WHERE session_id=$session AND path=$path COLLATE NOCASE";
@@ -646,7 +652,8 @@ public sealed class StewardFileStore
 
     public FileStream OpenRead(string stewardID, string path)
     {
-        string physical = ResolvePhysicalPath(stewardID, path, allowManagedMetadata: true);
+        string physical = ResolvePhysicalPath(stewardID,
+            NormalizeStewardPath(stewardID, path, allowManagedMetadata: true), allowManagedMetadata: true);
         if (!File.Exists(physical)) throw new FileNotFoundException("Steward file not found.", path);
         return new FileStream(physical, FileMode.Open, FileAccess.Read, FileShare.Read, 128 * 1024,
             FileOptions.Asynchronous | FileOptions.SequentialScan);
@@ -654,7 +661,8 @@ public sealed class StewardFileStore
 
     public string GetPhysicalFilePath(string stewardID, string path)
     {
-        string physical = ResolvePhysicalPath(stewardID, path, allowManagedMetadata: true);
+        string physical = ResolvePhysicalPath(stewardID,
+            NormalizeStewardPath(stewardID, path, allowManagedMetadata: true), allowManagedMetadata: true);
         if (!File.Exists(physical)) throw new FileNotFoundException("Steward file not found.", path);
         return physical;
     }
@@ -983,8 +991,8 @@ public sealed class StewardFileStore
         try
         {
             var result = ReconcileCore(stewardID);
-            // The manifest mirrors the entries; with nothing changed it is already current.
-            if (result.Created + result.Modified + result.Deleted > 0
+            // The manifest mirrors the entries; rewritten only when they changed since it was written.
+            if (!currentManifests.ContainsKey(stewardID)
                 || !File.Exists(Path.Combine(StewardRoot(stewardID), ".klive", "manifest.json")))
                 GenerateManifest(stewardID);
             return result;
@@ -1033,6 +1041,7 @@ public sealed class StewardFileStore
         try
         {
             string root = StewardRoot(stewardID);
+            currentManifests.TryRemove(stewardID, out _);
             if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
             using var connection = OpenConnection();
             using var transaction = connection.BeginTransaction();
@@ -1151,9 +1160,8 @@ public sealed class StewardFileStore
         return NormalizeRelativePath(supplied, allowRoot, allowManagedMetadata, stewardAlias);
     }
 
-    private StewardFileEntry CreateDirectoryCore(string stewardID, string path, StewardFileActor actor, bool writeManifest)
+    private StewardFileEntry CreateDirectoryCore(string stewardID, string normalized, StewardFileActor actor, bool writeManifest)
     {
-        string normalized = NormalizeRelativePath(path);
         string physical = ResolvePhysicalPath(stewardID, normalized, allowMissingLeaf: true);
         if (File.Exists(physical)) throw new StewardFileConflictException(normalized);
         Directory.CreateDirectory(physical);
@@ -1345,6 +1353,7 @@ public sealed class StewardFileStore
                 entries,
             }, Formatting.Indented));
             File.Move(temp, path, overwrite: true);
+            currentManifests[stewardID] = true;
         }
         catch (Exception ex) { log($"Steward file manifest generation failed for {stewardID}: {ex.Message}"); }
     }
@@ -1556,8 +1565,9 @@ CREATE INDEX IF NOT EXISTS idx_upload_items_session ON upload_items(session_id,p
         Sha256 = NullableString(reader, 6),
     };
 
-    private static void UpsertEntry(SqliteConnection connection, SqliteTransaction transaction, StewardFileEntry entry)
+    private void UpsertEntry(SqliteConnection connection, SqliteTransaction transaction, StewardFileEntry entry)
     {
+        currentManifests.TryRemove(entry.StewardID, out _);
         using var command = connection.CreateCommand();
         command.Transaction = transaction;
         command.CommandText = @"INSERT INTO file_entries
@@ -1594,8 +1604,9 @@ CREATE INDEX IF NOT EXISTS idx_upload_items_session ON upload_items(session_id,p
         command.ExecuteNonQuery();
     }
 
-    private static void DeleteEntry(SqliteConnection connection, SqliteTransaction transaction, string stewardID, string path)
+    private void DeleteEntry(SqliteConnection connection, SqliteTransaction transaction, string stewardID, string path)
     {
+        currentManifests.TryRemove(stewardID, out _);
         using var command = connection.CreateCommand();
         command.Transaction = transaction;
         command.CommandText = "DELETE FROM file_entries WHERE steward_id=$steward AND path=$path COLLATE NOCASE";
@@ -1652,10 +1663,12 @@ CREATE INDEX IF NOT EXISTS idx_upload_items_session ON upload_items(session_id,p
         Origin = origin ?? source.Origin, Description = description ?? source.Description, Important = important ?? source.Important,
     };
 
+    /// <summary>Host path of an already normalized path. The "steward/" alias is not applied again:
+    /// here "steward/x" always means the real folder.</summary>
     private string ResolvePhysicalPath(string stewardID, string path, bool allowMissingLeaf = false, bool allowManagedMetadata = false)
     {
         ValidateStewardID(stewardID);
-        string normalized = NormalizeStewardPath(stewardID, path, allowManagedMetadata: allowManagedMetadata);
+        string normalized = NormalizeRelativePath(path, allowRoot: false, allowManagedMetadata, stewardAlias: false);
         string root = EnsureStewardRoot(stewardID);
         string physical = Path.GetFullPath(Path.Combine(root, normalized.Replace('/', Path.DirectorySeparatorChar)));
         string relative = Path.GetRelativePath(root, physical);

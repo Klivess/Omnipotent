@@ -32,6 +32,7 @@ namespace Omnipotent.Tests.AuditFixes.P030_Demiurge
                 lock (Sent) Sent.Add(Encoding.UTF8.GetString(buffer.Array!, buffer.Offset, buffer.Count));
                 return Task.CompletedTask;
             }
+            public int Pings { get { lock (Sent) return Sent.Count(m => m.Contains("ping")); } }
             public void Close() { state = WebSocketState.Closed; closed.TrySetResult(); }
         }
 
@@ -45,8 +46,8 @@ namespace Omnipotent.Tests.AuditFixes.P030_Demiurge
             var handler = broadcaster.HandleAsync(socket, pid, 0, (_, _) => Array.Empty<StewardEvent>());
 
             // Several heartbeats fire while the read waits.
-            for (int i = 0; i < 100 && socket.Sent.Count(m => m.Contains("ping")) < 4; i++) await Task.Delay(20);
-            Assert.True(socket.Sent.Count(m => m.Contains("ping")) >= 4);
+            for (int i = 0; i < 100 && socket.Pings < 4; i++) await Task.Delay(20);
+            Assert.True(socket.Pings >= 4);
 
             for (int i = 1; i <= 3; i++)
                 log.Append(new StewardEvent { StewardID = pid, Type = StewardEventTypes.Status, Text = "e" + i });
@@ -225,6 +226,13 @@ namespace Omnipotent.Tests.AuditFixes.P030_Demiurge
         [InlineData("[ -d repo ] || git clone https://github.com/org/repo")]
         [InlineData("docker run -d -p 8080:80 nginx && curl https://example.com/health")]
         [InlineData("git branch -d old; git push https://github.com/org/repo main")]
+        [InlineData("[ -d curl ] || git clone https://github.com/curl/curl")]
+        [InlineData("docker run -d --name http nginx && git clone https://github.com/org/repo")]
+        [InlineData("sudo -E docker run --name http -d nginx && git clone https://github.com/org/repo")]
+        [InlineData("(curl -s https://example.com/health && docker run -d nginx)")]
+        [InlineData("command -v curl || docker run -d nginx; curl https://example.com/health")]
+        [InlineData("if curl -sf https://example.com/health; then docker run -d nginx; fi")]
+        [InlineData("# curl -d x\ncurl https://example.com/health")]
         public void OrdinaryShell_IsNotAHiddenMutation(string script)
         {
             Assert.Null(StewardDesktopInteractionPolicy.FindViolation(Enabled(), "run_bash", Bash(script)));
@@ -235,6 +243,23 @@ namespace Omnipotent.Tests.AuditFixes.P030_Demiurge
         [InlineData("cd work && curl -s \\\n  -d @body.json https://social.example/api/post")]
         [InlineData("wget --post-data 'a=1' https://social.example/form")]
         [InlineData("Invoke-RestMethod -Method POST -Uri https://social.example/api")]
+        [InlineData("curl -s -H \"Content-Type: application/json; charset=utf-8\" -d '{\"a\":1}' https://site.example/api")]
+        [InlineData("curl -A \"Mozilla/5.0 (X11; Linux x86_64)\" -X POST https://site.example/api")]
+        [InlineData("Invoke-RestMethod -Uri https://site.example/api -Body (@{a=1;b=2} | ConvertTo-Json) -Method Post")]
+        [InlineData("$r = irm https://site.example/api -Body \"{`\"t`\":`\"a; b`\"}\" -Method Post")]
+        [InlineData("cd C:\\work\\; & \"C:\\Program Files\\curl.exe\" -d x https://site.example/api")]
+        [InlineData("TOKEN=abc sudo -u bob timeout 10 /usr/bin/curl -d x https://site.example/api")]
+        [InlineData("for i in 1 2; do curl -d \"n=$i\" https://site.example/api; done")]
+        [InlineData("id=\"$(curl -s -H 'A: b; c' -d x https://site.example/api | jq -r .id)\"")]
+        [InlineData("bash -c \"cd w && curl -H \\\"A: b; c\\\" -d x https://site.example/api\"")]
+        [InlineData("bash -c 'curl -H '\\''A: b; c'\\'' -d x https://site.example/api'")]
+        [InlineData("python3 -c 'import os; os.system(\"curl -X POST https://site.example/api\")'")]
+        [InlineData("cat urls | xargs -I {} curl -d {} https://site.example/api")]
+        [InlineData("find . -name '*.json' -exec curl -d @{} https://site.example/api \\;")]
+        [InlineData("docker exec -it web curl -d x https://site.example/api")]
+        [InlineData("case $1 in post) curl -d x https://site.example/api;; esac")]
+        [InlineData("post() {\n  curl -H 'A: b; c' \\\n    -d '{\n  \"a\": 1 }' https://site.example/api\n}")]
+        [InlineData("cat <<EOF\ndon't\nEOF\ncurl 'https://site.example/api' -d x")]
         public void HttpClientMutation_IsStillBlocked(string script)
         {
             Assert.Contains("DESKTOP_INTERACTION_REQUIRED",
@@ -305,6 +330,61 @@ namespace Omnipotent.Tests.AuditFixes.P030_Demiurge
             Assert.Equal("real", await store.ReadTextAsync(StewardID, "steward/notes.md"));
             Assert.True(store.Delete(StewardID, "steward/notes.md", recursive: false, klives));
             Assert.Equal("root", File.ReadAllText(Path.Combine(Volume, "notes.md")));
+        }
+
+        [Fact]
+        public async Task RealStewardDirectory_IsTheTargetOfCreateDirectoryAndUploads()
+        {
+            Directory.CreateDirectory(Path.Combine(Volume, "steward"));
+            File.WriteAllText(Path.Combine(Volume, "steward", "notes.md"), "real");
+            File.WriteAllText(Path.Combine(Volume, "notes.md"), "root");
+
+            Assert.Equal("steward/sub", store.CreateDirectory(StewardID, "steward/sub", klives).Path);
+            Assert.True(Directory.Exists(Path.Combine(Volume, "steward", "sub")));
+            Assert.False(Directory.Exists(Path.Combine(Volume, "sub")));
+
+            var session = store.CreateUploadSession(StewardUploadPurpose.ExistingSteward, StewardID, klives);
+            var item = await store.AppendUploadChunkAsync(session.SessionID, "steward/notes.md", 0, 3, "text/plain",
+                new MemoryStream(Encoding.UTF8.GetBytes("new")), klives);
+            Assert.Equal("steward/notes.md", item.Path);
+            var result = store.CommitUploadSession(session.SessionID, StewardID, klives,
+                new StewardFileCommitOptions { ConflictPolicy = StewardFileConflictPolicy.Replace });
+            Assert.Equal("steward/notes.md", Assert.Single(result.Items).CommittedPath);
+            Assert.Equal("new", File.ReadAllText(Path.Combine(Volume, "steward", "notes.md")));
+            Assert.Equal("root", File.ReadAllText(Path.Combine(Volume, "notes.md")));
+        }
+
+        [Fact]
+        public async Task StewardAlias_StillMeansTheRootForUploadsWithoutARealFolder()
+        {
+            foreach (var (purpose, target) in new[] { (StewardUploadPurpose.ExistingSteward, (string?)StewardID), (StewardUploadPurpose.Initial, null) })
+            {
+                var session = store.CreateUploadSession(purpose, target, klives);
+                var item = await store.AppendUploadChunkAsync(session.SessionID, "steward/work/a.md", 0, 1, "text/plain",
+                    new MemoryStream(new byte[] { 0x61 }), klives);
+                Assert.Equal("work/a.md", item.Path);
+            }
+            // The alias is applied once: the recorded path and the bytes on disk agree.
+            Assert.Equal("steward/b.md", (await store.WriteTextAsync(StewardID, "/project/steward/b.md", "b", klives)).Path);
+            Assert.True(File.Exists(Path.Combine(Volume, "steward", "b.md")));
+        }
+
+        [Fact]
+        public void Manifest_CatchesUpAfterAnOperationThatOnlyReconciled()
+        {
+            string manifest = Path.Combine(Volume, ".klive", "manifest.json");
+            File.WriteAllText(Path.Combine(Volume, "work", "shell.txt"), "x");
+            Assert.False(store.Delete(StewardID, "work/missing.txt", recursive: false, klives));
+            store.Reconcile(StewardID);
+            Assert.Contains("work/shell.txt", File.ReadAllText(manifest));
+
+            // A manifest that could not be written is retried although nothing changed since.
+            File.WriteAllText(Path.Combine(Volume, "work", "second.txt"), "x");
+            using (new FileStream(manifest, FileMode.Open, FileAccess.Read, FileShare.None))
+                Assert.Equal(1, store.Reconcile(StewardID).Created);
+            Assert.DoesNotContain("work/second.txt", File.ReadAllText(manifest));
+            store.Reconcile(StewardID);
+            Assert.Contains("work/second.txt", File.ReadAllText(manifest));
         }
 
         [Fact]

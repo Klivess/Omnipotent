@@ -60,8 +60,34 @@ public static class StewardDesktopInteractionPolicy
     };
 
     private static readonly Regex HttpClientCommand = new(
-        @"(?<![\w.$-])(?:curl|wget|http|https|xh|invoke-webrequest|invoke-restmethod|iwr|irm)(?:\.exe)?(?=\s)",
+        @"(?<![\w.$-])(?:curl|wget|http|https|xh|invoke-webrequest|invoke-restmethod|iwr|irm)(?:\.exe)?(?=[\s""'])",
         RegexOptions.Compiled);
+
+    private static readonly HashSet<string> HttpClients = new(StringComparer.Ordinal)
+    {
+        "curl", "wget", "http", "https", "xh", "invoke-webrequest", "invoke-restmethod", "iwr", "irm",
+    };
+
+    private static readonly HashSet<string> ShellKeywords = new(StringComparer.Ordinal)
+    {
+        "if", "then", "else", "elif", "do", "while", "until", "!", "return",
+    };
+
+    /// <summary>Commands that run the command given after their own options.</summary>
+    private static readonly HashSet<string> CommandWrappers = new(StringComparer.Ordinal)
+    {
+        "sudo", "doas", "env", "xargs", "time", "timeout", "nohup", "nice", "ionice", "stdbuf", "setsid",
+        "exec", "-exec", "-execdir", "command", "builtin", "eval", "watch", "parallel", "flock", "ssh",
+        "cmd", "wsl", "busybox", "start", "proxychains", "proxychains4", "torsocks",
+    };
+
+    /// <summary>Wrappers that take an operand (a lock file, host or container) before the command.</summary>
+    private static readonly HashSet<string> WrappersWithOperand = new(StringComparer.Ordinal)
+    {
+        "timeout", "flock", "ssh", "exec",
+    };
+
+    private static readonly Regex AssignmentPrefix = new(@"^\$?[\w:]+\+?=", RegexOptions.Compiled);
 
     public static string? FindViolation(StewardSettings settings, string toolName, string? argumentsJson,
         string? stewardRoot = null)
@@ -126,18 +152,156 @@ public static class StewardDesktopInteractionPolicy
             : "hidden browser automation");
     }
 
-    /// <summary>True when one shell command (split on newlines, ;, &&, || and |) runs an HTTP client
-    /// with a body or mutating-verb flag. Line continuations are joined first.</summary>
+    /// <summary>True when a shell command runs an HTTP client with a body or mutating-verb flag after
+    /// it. Line continuations are joined first. Each line is also read on its own, so an apostrophe
+    /// in earlier text (a comment, a heredoc) cannot hide a later command inside a quote.</summary>
     private static bool HttpClientMutates(string lower)
     {
+        if (!HttpClientCommand.IsMatch(lower)) return false;
         string joined = Regex.Replace(lower, @"[\\`]\r?\n", " ");
-        foreach (string command in Regex.Split(joined, @"\r?\n|;|&&|\|\||\|"))
+        return RunsMutatingHttpClient(joined, 0) || joined.Split('\n').Any(line => RunsMutatingHttpClient(line, 0));
+    }
+
+    /// <summary>
+    /// Splits a script into commands on separators outside quotes and brackets, so a client and all
+    /// its arguments stay together, and checks each one. The text inside quotes and brackets is read
+    /// as a script of its own: it may be a subshell, a block, or the argument of bash -c.
+    /// </summary>
+    private static bool RunsMutatingHttpClient(string script, int depth)
+    {
+        if (depth > 12 || !HttpClientCommand.IsMatch(script + " ")) return false;
+        var closes = MatchPairs(script);
+        var words = new List<(int start, int end)>();
+        int wordStart = -1;
+        for (int i = 0; i <= script.Length; i++)
         {
-            if (!HttpClientCommand.IsMatch(command)) continue;
-            string padded = " " + command + " ";
-            if (HttpClientMutationFlags.Any(padded.Contains)) return true;
+            char c = i < script.Length ? script[i] : '\n';
+            if (closes.TryGetValue(i, out int close))
+            {
+                if (wordStart < 0) wordStart = i;
+                string inner = script[(i + 1)..close];
+                if (c == '"') inner = Regex.Replace(inner, @"[\\`]([""\\])", "$1");
+                else if (c == '\'') inner = inner.Replace(@"'\''", "'");
+                if (RunsMutatingHttpClient(inner, depth + 1)) return true;
+                i = close;
+                continue;
+            }
+            if (IsEscapedPair(script, i)) { if (wordStart < 0) wordStart = i; i++; continue; }
+            bool comment = StartsComment(script, i);
+            bool separator = comment || c is '\n' or ';' or '|' or '(' or ')' or '{' or '}'
+                || c == '&' && !(i > 0 && script[i - 1] == '>') && !(i + 1 < script.Length && script[i + 1] == '>');
+            if (!separator && !char.IsWhiteSpace(c)) { if (wordStart < 0) wordStart = i; continue; }
+            if (wordStart >= 0) { words.Add((wordStart, i)); wordStart = -1; }
+            if (!separator) continue;
+            int client = HttpClientWordEnd(script, words);
+            if (client >= 0)
+            {
+                string arguments = " " + script[client..i] + " ";
+                if (HttpClientMutationFlags.Any(arguments.Contains)) return true;
+            }
+            words.Clear();
+            if (comment) i = LineEnd(script, i) - 1;
         }
         return false;
+    }
+
+    /// <summary>End of the HTTP client word when the command runs one, else -1. The client has to be in
+    /// command position: first, or after a keyword, a wrapper with its options, or an assignment.</summary>
+    private static int HttpClientWordEnd(string script, List<(int start, int end)> words)
+    {
+        bool searching = false, wrapped = false, operand = false, afterOption = false;
+        foreach (var (start, end) in words)
+        {
+            string word = script[start..end].Trim('"', '\'').TrimStart('@');
+            if (word is "=" or "+=") { searching = wrapped = false; continue; }
+            string name = word.Contains("://", StringComparison.Ordinal) ? "" : word[(word.LastIndexOfAny(['/', '\\']) + 1)..];
+            if (name.EndsWith(".exe", StringComparison.Ordinal)) name = name[..^4];
+            if (searching && name is not ("exec" or "-exec" or "-execdir")) continue;
+            if (HttpClients.Contains(name)) return end;
+            if (CommandWrappers.Contains(name))
+            {
+                (searching, wrapped, operand, afterOption) = (false, true, WrappersWithOperand.Contains(name), false);
+                continue;
+            }
+            var assignment = AssignmentPrefix.Match(word);
+            if (assignment.Success)
+            {
+                // PowerShell's $r=irm ... runs the client; a shell's TOOL=curl only names it.
+                if (word[0] == '$' && HttpClients.Contains(word[assignment.Length..])) return end;
+                continue;
+            }
+            if (ShellKeywords.Contains(name)) continue;
+            if (wrapped)
+            {
+                if (word.Length > 0 && word[0] is '-' or '<' or '>' || Regex.IsMatch(word, @"^(?:/[a-z]|\d+(?:\.\d+)?[smhd]?)$"))
+                {
+                    afterOption = word[0] == '-';
+                    continue;
+                }
+                if (afterOption) { afterOption = false; continue; } // the option's value
+                if (operand) { operand = false; continue; }
+            }
+            searching = true; // some other command: only its -exec, or an assignment, starts a new one
+        }
+        return -1;
+    }
+
+    /// <summary>Opening index to closing index of every quoted string and bracket pair. An opener that
+    /// is never closed is left out and reads as an ordinary character.</summary>
+    private static Dictionary<int, int> MatchPairs(string script)
+    {
+        var closes = new Dictionary<int, int>();
+        var open = new Stack<int>();
+        for (int i = 0; i < script.Length; i++)
+        {
+            char c = script[i];
+            if (IsEscapedPair(script, i)) { i++; continue; }
+            if (StartsComment(script, i)) { i = LineEnd(script, i) - 1; continue; }
+            if (c is '"' or '\'' or '`')
+            {
+                int close = c == '"' ? DoubleQuoteEnd(script, i) : script.IndexOf(c, i + 1);
+                while (c == '\'' && close > 0 && string.CompareOrdinal(script, close, @"'\''", 0, 4) == 0)
+                    close = script.IndexOf(c, close + 4);
+                if (close > 0) { closes[i] = close; i = close; }
+            }
+            else if (c is '(' or '{') open.Push(i);
+            else if (c == ')' && open.Count > 0 && script[open.Peek()] == '(') closes[open.Pop()] = i;
+            else if (c == '}' && open.Any(o => script[o] == '{'))
+            {
+                while (script[open.Peek()] != '{') open.Pop();
+                closes[open.Pop()] = i;
+            }
+        }
+        return closes;
+    }
+
+    private static int DoubleQuoteEnd(string script, int start)
+    {
+        bool substitution = false; // inside a shell `command`, where a backtick is not PowerShell's escape
+        for (int i = start + 1; i < script.Length; i++)
+        {
+            if (script[i] == '"') return i;
+            if (script[i] == '\\') i++;
+            else if (script[i] == '`')
+            {
+                if (!substitution && i + 1 < script.Length && script[i + 1] == '"') i++;
+                else substitution = !substitution;
+            }
+        }
+        return -1;
+    }
+
+    private static bool IsEscapedPair(string script, int i) =>
+        i + 1 < script.Length && script[i] == '\\' && script[i + 1] is '"' or '\'' or '\\' or '`';
+
+    private static bool StartsComment(string script, int i) =>
+        i < script.Length && script[i] == '#'
+        && (i == 0 || char.IsWhiteSpace(script[i - 1]) || script[i - 1] is ';' or '|' or '&');
+
+    private static int LineEnd(string script, int i)
+    {
+        int end = script.IndexOf('\n', i);
+        return end < 0 ? script.Length : end;
     }
 
     /// <summary>
