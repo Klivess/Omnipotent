@@ -18,6 +18,9 @@ namespace Omnipotent.Tests.AuditFixes.P003Demiurge
         private readonly StewardRuntimeStateStore runtime;
         private readonly Steward steward;
         private readonly StewardCommanderTools tools;
+        private readonly StewardEventLogStore log = new(_ => { });
+
+        private string relaySender = "hello@klive.dev";
 
         public StewardMailboxAccessTests()
         {
@@ -30,7 +33,6 @@ namespace Omnipotent.Tests.AuditFixes.P003Demiurge
             runtime = new StewardRuntimeStateStore(_ => { }, Path.Combine(root, "runtime"));
 
             var store = new StewardStore(_ => { });
-            var log = new StewardEventLogStore(_ => { });
             var fetcher = new OpenRouterCostFetcher(() => Task.FromResult<string?>(null), _ => { });
             steward = store.CreateSteward("mail", "goal", 100, 100, 10, 5);
             tools = new StewardCommanderTools(steward, log, new StewardDigestStore(_ => { }), new StewardSubAgentManager(store, log),
@@ -40,6 +42,8 @@ namespace Omnipotent.Tests.AuditFixes.P003Demiurge
                 RuntimeState = runtime,
                 Accounts = accounts,
                 MailRepository = repo,
+                SendMailOverride = (from, to, _) => Task.FromResult(
+                    $"Sent to {to} from {(from.Length == 0 ? relaySender : from)} via smtp.example.com. Delivery was accepted by the relay."),
             };
         }
 
@@ -175,6 +179,92 @@ namespace Omnipotent.Tests.AuditFixes.P003Demiurge
 
             Assert.True((await CallAsync("klivemail_list_messages", new { mailbox = "hooked" })).Succeeded);
             Assert.False((await CallAsync("klivemail_list_messages", new { mailbox = "private" })).Succeeded);
+        }
+
+        /// <summary>The copy KliveMail files of a send, as KliveMail.FileSentCopyAsync writes it.</summary>
+        private Task SentCopyAsync(string id, string from, string subject, TimeSpan age)
+        {
+            DateTime sent = DateTime.UtcNow - age;
+            return repo.InsertMessageAsync(new StoredMessage
+            {
+                Id = id, ToAddress = from, FromAddress = from, FromName = "Sent by KliveMail", Subject = "[sent] " + subject,
+                DateUtc = sent, ReceivedUtc = sent, ThreadId = id, BodyText = "To: shop@example.com\n\nHi", IsRead = true,
+            });
+        }
+
+        private Task<CommanderToolResult> SendAsync(string from, string replyTo = "", string subject = "Offer") =>
+            CallAsync("klivemail_send", new { to = "shop@example.com", subject, body = "Hi", from, replyTo });
+
+        [Theory]
+        [InlineData("outreach@klive.dev", "", "outreach@klive.dev")]
+        [InlineData("outreach@klive.dev", "Answers@klive.dev", "answers@klive.dev")]
+        [InlineData("", "", "hello@klive.dev")]
+        public async Task RepliesToOwnOutreach_AreReadableHoursLater(string from, string replyTo, string answers)
+        {
+            var sent = await SendAsync(from, replyTo);
+            Assert.True(sent.Succeeded, sent.ResultText);
+            Assert.DoesNotContain("cannot be read", sent.ResultText);
+
+            await SentCopyAsync("copy", from.Length == 0 ? "hello@klive.dev" : from, "Something else", TimeSpan.FromHours(9));
+            await MailAsync("reply", answers, TimeSpan.FromHours(5), subject: "Re: Offer", body: "yes please");
+            var list = await CallAsync("klivemail_list_messages", new { mailbox = answers });
+            Assert.True(list.Succeeded, list.ResultText);
+            Assert.Contains("id=reply", list.ResultText);
+            Assert.Contains("yes please", (await CallAsync("klivemail_get_message", new { id = "reply" })).ResultText);
+            Assert.True((await CallAsync("klivemail_get_message", new { id = "copy" })).Succeeded);
+        }
+
+        [Fact]
+        public async Task SendingFromSomeoneElsesAddress_StillSends_ButOpensNothing()
+        {
+            await MailAsync("old", "private@klive.dev", TimeSpan.FromDays(30), body: "the old secret");
+            relaySender = "private@klive.dev";
+            foreach (var sent in new[] { await SendAsync("private@klive.dev"), await SendAsync(""), await SendAsync("fresh@klive.dev", "private@klive.dev") })
+            {
+                Assert.True(sent.Succeeded, sent.ResultText);
+                Assert.Contains("Replies to private@klive.dev cannot be read", sent.ResultText);
+                Assert.Contains("klivemail_create_mailbox", sent.ResultText);
+            }
+            await SentCopyAsync("copy", "private@klive.dev", "Offer", TimeSpan.Zero);
+            Assert.False((await CallAsync("klivemail_list_messages", new { mailbox = "private" })).Succeeded);
+            Assert.False((await CallAsync("klivemail_get_message", new { id = "old" })).Succeeded);
+            Assert.Equal(new[] { "klivemail.mailbox.fresh@klive.dev" }, MailFacts());
+
+            relaySender = "team@example.com";
+            var outside = await SendAsync("");
+            Assert.True(outside.Succeeded);
+            Assert.Contains("team@example.com, which is not a KliveMail address", outside.ResultText);
+        }
+
+        [Fact]
+        public async Task AddressUsedBeforeSendsClaimedIt_OpensOnlyForTheStewardThatSentFromIt()
+        {
+            // The ledger entry a send writes, moved to when the old send happened.
+            await SendAsync("elsewhere@klive.dev", subject: "Old offer");
+            var entry = log.ReadTail(steward.StewardID, 50).Single(e => e.Type == StewardEventTypes.ExternalAction);
+            log.Append(new StewardEvent
+            {
+                StewardID = steward.StewardID, Type = entry.Type, Author = entry.Author, Text = entry.Text,
+                Timestamp = DateTime.UtcNow - TimeSpan.FromDays(3) + TimeSpan.FromSeconds(1),
+            });
+            foreach (var (address, subject, age) in new[]
+            {
+                ("mine@klive.dev", "Old offer", TimeSpan.FromDays(3)),
+                ("theirs@klive.dev", "Other offer", TimeSpan.FromDays(3)),
+                ("later@klive.dev", "Old offer", TimeSpan.FromDays(2)),
+                ("private@klive.dev", "Old offer", TimeSpan.FromDays(3)),
+            })
+            {
+                await SentCopyAsync("copy-" + address, address, subject, age);
+                await MailAsync("reply-" + address, address, TimeSpan.FromDays(1), subject: "Re: " + subject);
+            }
+            await MailAsync("old", "private@klive.dev", TimeSpan.FromDays(30));
+
+            var list = await CallAsync("klivemail_list_messages", new { mailbox = "mine" });
+            Assert.True(list.Succeeded, list.ResultText);
+            Assert.Contains("id=reply-mine@klive.dev", list.ResultText);
+            foreach (string mailbox in new[] { "theirs", "later", "private" })
+                Assert.False((await CallAsync("klivemail_list_messages", new { mailbox })).Succeeded, mailbox);
         }
     }
 }

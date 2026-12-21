@@ -224,6 +224,70 @@ namespace Omnipotent.Tests.AuditFixes.P003Demiurge
             Assert.Contains("21", second.ResultText);
         }
 
+        [Theory]
+        [InlineData("using System.Security.Cryptography;")]
+        [InlineData("using System.Security.Cryptography; // for later")]
+        public async Task UsingsOnlyScript_Succeeds_AndTheNextScriptSeesThem(string usings)
+        {
+            var (tools, _) = NewTools(GateDecision.Approve);
+            foreach (string code in new[] { usings, "var hash = SHA256.HashData(new byte[0]).Length;", "// nothing here", "hash + 1" })
+            {
+                var result = await tools.DispatchAsync("run_script", Args(new { code }), CancellationToken.None);
+                Assert.True(result.Succeeded, result.ResultText);
+                if (code.StartsWith("hash")) Assert.Contains("33", result.ResultText);
+            }
+            var wrong = await tools.DispatchAsync("run_script", Args(new { code = "using No.Such.Namespace;" }), CancellationToken.None);
+            Assert.False(wrong.Succeeded);
+            Assert.Contains("CS0246", wrong.ResultText);
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ScriptReferencingADll_RunsWithItsNeighbours_AndIsUnloaded(bool separateCall)
+        {
+            string id = Guid.NewGuid().ToString("N"), folder = Path.Combine(Path.GetTempPath(), "steward-r-" + id);
+            string inner = "Inner" + id, outer = "Outer" + id;
+            Directory.CreateDirectory(folder);
+            try
+            {
+                string innerPath = EmitLibrary(folder, inner, $"namespace {inner} {{ public class C {{ public static int V => 41; }} }}");
+                string outerPath = EmitLibrary(folder, outer, $"namespace {outer} {{ public class C {{ public static int V => {inner}.C.V + 1; }} }}", innerPath);
+                var (tools, _) = NewTools(GateDecision.Approve);
+                string reference = $"#r \"{outerPath.Replace('\\', '/')}\"\n", use = $"Output({outer}.C.V);";
+                foreach (string code in separateCall ? new[] { reference, use } : new[] { reference + use })
+                {
+                    var result = await tools.DispatchAsync("run_script", Args(new { code }), CancellationToken.None);
+                    Assert.True(result.Succeeded, result.ResultText);
+                    if (code.EndsWith(use)) Assert.Contains("42", result.ResultText);
+                }
+                Assert.Equal(1, LoadedCopies(inner));
+
+                tools.DropScriptSession();
+                for (int i = 0; i < 100 && LoadedCopies(outer) + LoadedCopies(inner) > 0; i++)
+                {
+                    GC.Collect();
+                    GC.WaitForPendingFinalizers();
+                    await Task.Delay(50);
+                }
+                Assert.Equal(0, LoadedCopies(outer) + LoadedCopies(inner));
+            }
+            finally { try { Directory.Delete(folder, recursive: true); } catch { } }
+        }
+
+        private static string EmitLibrary(string folder, string name, string source, params string[] references)
+        {
+            string path = Path.Combine(folder, name + ".dll");
+            using var file = File.Create(path);
+            var emitted = Microsoft.CodeAnalysis.CSharp.CSharpCompilation.Create(name,
+                new[] { Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree.ParseText(source) },
+                Omnipotent.Services.KliveAgent.OmniScriptReferences.All.Concat(
+                    references.Select(x => Microsoft.CodeAnalysis.MetadataReference.CreateFromFile(x))),
+                new Microsoft.CodeAnalysis.CSharp.CSharpCompilationOptions(Microsoft.CodeAnalysis.OutputKind.DynamicallyLinkedLibrary)).Emit(file);
+            Assert.True(emitted.Success, string.Join("\n", emitted.Diagnostics));
+            return path;
+        }
+
         private sealed class EndlessStream : Stream
         {
             private bool sent;

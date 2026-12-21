@@ -311,7 +311,29 @@ namespace Omnipotent.Services.Demiurge
 
         private sealed class ScriptLoadContext : System.Runtime.Loader.AssemblyLoadContext
         {
-            public ScriptLoadContext() : base("steward-script", isCollectible: true) { }
+            // Simple name → path of the assemblies scripts named with #r. Paths, not Assembly objects.
+            private readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> referenced = new(StringComparer.OrdinalIgnoreCase);
+
+            public ScriptLoadContext() : base("steward-script", isCollectible: true) => Resolving += ResolveReferenced;
+
+            /// <summary>Records the files a submission references with #r, so that running it finds them.</summary>
+            public void AddReferences(IEnumerable<Microsoft.CodeAnalysis.MetadataReference> references)
+            {
+                foreach (var reference in references.OfType<Microsoft.CodeAnalysis.PortableExecutableReference>())
+                    if (reference.FilePath is { Length: > 0 } path && File.Exists(path)
+                        && System.Reflection.AssemblyName.GetAssemblyName(path).Name is { } name)
+                        referenced[name] = Path.GetFullPath(path);
+            }
+
+            // Raised only when the host has no such assembly, so a type the host shares keeps its identity.
+            // A #r assembly's own dependencies are looked for beside it, as Roslyn's loader did.
+            private System.Reflection.Assembly? ResolveReferenced(System.Runtime.Loader.AssemblyLoadContext _, System.Reflection.AssemblyName name)
+            {
+                if (name.Name == null) return null;
+                if (!referenced.TryGetValue(name.Name, out string? path))
+                    path = referenced.Values.Select(x => Path.Combine(Path.GetDirectoryName(x)!, name.Name + ".dll")).FirstOrDefault(File.Exists);
+                return path == null ? null : LoadFromAssemblyPath(path);
+            }
 
             // A later submission references the earlier ones by name; everything else (Omnipotent,
             // the framework) resolves from the default context. The assemblies must not be kept in a
@@ -1779,8 +1801,9 @@ namespace Omnipotent.Services.Demiurge
 
                 case "klivemail_send":
                 {
-                    var mailService = GetKliveMailService(out var sendErr);
-                    if (mailService == null) return FailedResult(sendErr!);
+                    string? sendErr = null;
+                    var mailService = SendMailOverride == null ? GetKliveMailService(out sendErr) : null;
+                    if (mailService == null && SendMailOverride == null) return FailedResult(sendErr!);
                     string to = ((string?)a["to"] ?? "").Trim();
                     string subject = ((string?)a["subject"] ?? "").Trim();
                     string mailBody = (string?)a["body"] ?? "";
@@ -1812,18 +1835,22 @@ namespace Omnipotent.Services.Demiurge
                     }
                     try
                     {
-                        string outcome = await mailService.SendMailAsync(
-                            fromAddress.Length == 0 ? null : fromAddress, to, subject, mailBody, isHtml,
-                            ccAddresses.Length == 0 ? null : ccAddresses,
-                            replyTo.Length == 0 ? null : replyTo,
-                            attachmentPaths, "steward:" + steward.StewardID, ct);
+                        DateTime claimFloor = DateTime.UtcNow.AddSeconds(-MailboxClaimGraceSeconds);
+                        string outcome = mailService == null
+                            ? await SendMailOverride!(fromAddress, to, subject)
+                            : await mailService.SendMailAsync(
+                                fromAddress.Length == 0 ? null : fromAddress, to, subject, mailBody, isHtml,
+                                ccAddresses.Length == 0 ? null : ccAddresses,
+                                replyTo.Length == 0 ? null : replyTo,
+                                attachmentPaths, "steward:" + steward.StewardID, ct);
                         RecordKliveMailHealth(true, "RelayReachable", "An outbound message was accepted by the mail relay.");
                         StewardExternalActions.Record(eventLog, steward.StewardID, wakeID, actingAgentID,
                             "agent", "email_sent", to,
                             $"Subject: {Trunc(subject, 120)}",
                             "klivemail_send returned success from the relay; a copy is filed in the sending mailbox.");
+                        string replyNote = await ClaimSendAddressesAsync(SenderOf(outcome, fromAddress), replyTo, claimFloor, ct);
                         return new CommanderToolResult(
-                            outcome + " A copy is filed in the sending mailbox: that copy is the evidence this send happened.")
+                            outcome + " A copy is filed in the sending mailbox: that copy is the evidence this send happened." + replyNote)
                         {
                             AuditText = $"KliveMail sent a message to [{to}]"
                                 + (ccAddresses.Length == 0 ? "" : $" cc [{ccAddresses}]")
@@ -3158,9 +3185,16 @@ namespace Omnipotent.Services.Demiurge
                     ? CSharpScript.Create<object>(code, ScriptOpts.Value, typeof(WorkScriptGlobals), unusedRoslynLoader)
                     : session.Last.ContinueWith<object>(code, ScriptOpts.Value);
                 var (factory, errors) = await Task.Run(() => CompileSubmission(script, session.Context, ct), ct);
-                if (factory == null)
+                if (errors.Count > 0)
                     return new CommanderToolResult("Script compile error:\n" + string.Join("\n", errors.Take(8)))
                     { Succeeded = false };
+                if (factory == null)
+                {
+                    // Only usings, #r lines or comments. Later scripts continue from it to see them; Roslyn
+                    // gives it no submission slot, so the count stays.
+                    session.Last = script;
+                    return new CommanderToolResult("Nothing to run in this script; its usings and references now apply to later scripts in this wake.");
+                }
 
                 // A submission's slot is at most one past the submissions before it.
                 if (session.Submissions.Length < session.Count + 2)
@@ -3226,7 +3260,8 @@ namespace Omnipotent.Services.Demiurge
         }
 
         /// <summary>Compiles one submission and loads it into the session's collectible context.
-        /// Returns the submission's factory, or null with the compile errors. Script.Compile, RunAsync and
+        /// Returns the submission's factory, or null with the compile errors, or null without any when the
+        /// script holds nothing to run. Script.Compile, RunAsync and
         /// the like must not be used here: each loads the submission into a context that is never freed.</summary>
         private static (Func<object?[], Task<object>>? Factory, IReadOnlyList<string> Errors) CompileSubmission(
             Script<object> script, ScriptLoadContext context, CancellationToken ct)
@@ -3234,10 +3269,13 @@ namespace Omnipotent.Services.Demiurge
             var compilation = script.GetCompilation();
             using var image = new MemoryStream();
             var emitted = compilation.Emit(image, cancellationToken: ct);
-            if (!emitted.Success)
-                return (null, emitted.Diagnostics
+            if (!emitted.Success && emitted.Diagnostics
                     .Where(d => d.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error)
-                    .Select(d => d.ToString()).DefaultIfEmpty("The script could not be emitted.").ToList());
+                    .Select(d => d.ToString()).ToList() is { Count: > 0 } errors)
+                return (null, errors);
+            context.AddReferences(compilation.DirectiveReferences);
+            // Roslyn emits nothing, and reports nothing, for a submission without executable members.
+            if (!emitted.Success) return (null, Array.Empty<string>());
             image.Position = 0;
             var assembly = context.LoadFromStream(image);
 
@@ -3733,6 +3771,8 @@ namespace Omnipotent.Services.Demiurge
 
         /// <summary>Stands in for the live KliveMail store in tests.</summary>
         internal Omnipotent.Services.KliveMail.Persistence.KliveMailRepository? MailRepository { get; set; }
+        /// <summary>Stands in for the outbound relay in tests: (from, to, subject) → the send's outcome text.</summary>
+        internal Func<string, string, string, Task<string>>? SendMailOverride { get; set; }
 
         /// <summary>Resolves the live KliveMail repository through the shared KliveAgent service graph
         /// (the in-process handle the klivemail_* tools drive), or returns null with an actionable
@@ -3887,8 +3927,9 @@ namespace Omnipotent.Services.Demiurge
         /// Null when this Steward may read <paramref name="mailbox"/>; otherwise the refusal. Changes
         /// nothing: <see cref="ClaimMailbox"/> records ownership. KliveMail is one catch-all store for every
         /// @klive.dev address, so a Steward reads mailboxes it owns, the inboxes of accounts in the shared
-        /// registry (every Steward is told to reuse those, and needs their login codes), and an address with
-        /// no mail from before <paramref name="claimFloor"/>: a fresh signup address, not someone's inbox.
+        /// registry (every Steward is told to reuse those, and needs their login codes), an address with
+        /// no mail from before <paramref name="claimFloor"/> (a fresh signup address, not someone's inbox),
+        /// and an address whose mail begins with this Steward's own send from it.
         /// </summary>
         private async Task<string?> MailboxAccessRefusalAsync(Omnipotent.Services.KliveMail.Persistence.KliveMailRepository repo,
             string mailbox, DateTime claimFloor, CancellationToken ct)
@@ -3902,7 +3943,8 @@ namespace Omnipotent.Services.Demiurge
             // did: otherwise registering a made-up account would open any address.
             var own = accounts.MinBy(x => x.CreatedAt);
             if (own != null && own.CreatedAt.AddHours(-1) < claimFloor) claimFloor = own.CreatedAt.AddHours(-1);
-            if (!await HoldsMailFromBeforeAsync(repo, mailbox, claimFloor, ct)) return null;
+            if (!await HoldsMailFromBeforeAsync(repo, mailbox, claimFloor, ct)
+                || await BeganWithOwnSendAsync(repo, mailbox, ct)) return null;
             return $"MAILBOX_NOT_OWNED: {mailbox} holds mail from before this Steward used it, so it belongs to Klives or another Steward. " +
                    (own == null ? "" : $"The {own.ServiceKey} account {own.Username} this Steward registered at it does not change that, because the mail is older than the registration. ") +
                    "Use the email of an account in account_list, or a fresh address from klivemail_create_mailbox.";
@@ -3921,6 +3963,89 @@ namespace Omnipotent.Services.Demiurge
                     if (page == maxPages) return true;
                 }
             return false;
+        }
+
+        /// <summary>
+        /// True when a mailbox's oldest mail dates from this Steward's own send from it: the address was
+        /// new when the Steward began using it, so what followed are its replies. Covers addresses sent
+        /// from before sends claimed them. The copy KliveMail files of a send names no Steward, so it
+        /// counts only when this Steward's own ledger records that send at that moment.
+        /// </summary>
+        private async Task<bool> BeganWithOwnSendAsync(Omnipotent.Services.KliveMail.Persistence.KliveMailRepository repo,
+            string mailbox, CancellationToken ct)
+        {
+            const int pageSize = 200, maxPages = 25;
+            var rows = new List<Omnipotent.Services.KliveMail.Models.MessageSummary>();
+            foreach (bool trash in new[] { false, true })
+                for (int page = 1; ; page++)
+                {
+                    var found = await repo.ListMessagesAsync(mailbox, false, false, trash, page, pageSize, ct);
+                    rows.AddRange(found);
+                    if (found.Count < pageSize) break;
+                    if (page == maxPages) return false;
+                }
+            if (rows.Count == 0) return false;
+            DateTime latest = rows.Min(m => m.ReceivedUtc).AddSeconds(MailboxClaimGraceSeconds);
+            var copies = rows.Where(m => m.ReceivedUtc <= latest && m.FromName == "Sent by KliveMail"
+                && (m.Subject ?? "").StartsWith(SentCopyPrefix, StringComparison.Ordinal)
+                && Omnipotent.Services.KliveMail.Persistence.KliveMailRepository.NormalizeAddress(m.FromAddress) == mailbox).ToList();
+            if (copies.Count == 0) return false;
+
+            // The ledger entry is written right after the copy is filed.
+            TimeSpan slack = TimeSpan.FromMinutes(2);
+            return eventLog.EnumerateForAnalytics(steward.StewardID,
+                    copies.Min(m => m.ReceivedUtc) - slack, copies.Max(m => m.ReceivedUtc) + slack)
+                .Where(e => e.Type == StewardEventTypes.ExternalAction && e.Text.StartsWith("email_sent", StringComparison.Ordinal))
+                .Any(e => copies.Any(m => (e.Timestamp.ToUniversalTime() - m.ReceivedUtc).Duration() <= slack
+                    && e.Text.Contains($"Subject: {Trunc(m.Subject![SentCopyPrefix.Length..], 120)} [evidence:", StringComparison.Ordinal)));
+        }
+
+        private const string SentCopyPrefix = "[sent] ";
+
+        /// <summary>The address a send went out from: the one given, or the relay's default named in the
+        /// outcome (KliveMailSender falls back to it when 'from' is missing or not an address).</summary>
+        private static string SenderOf(string outcome, string from)
+        {
+            if (Omnipotent.Services.KliveMail.KliveMailSender.IsValidAddress(from)) return from;
+            var match = Regex.Match(outcome ?? "", @" from (\S+@\S+) via ");
+            return match.Success ? match.Groups[1].Value : "";
+        }
+
+        /// <summary>
+        /// After a send, takes the addresses its replies and bounces come back to, while they are still
+        /// new: the filed copy itself would otherwise make the address look like someone's old inbox ten
+        /// minutes later. Returns what to add to the result when the answers cannot be read; the mail has
+        /// gone, so nothing here may fail the send.
+        /// </summary>
+        private async Task<string> ClaimSendAddressesAsync(string sender, string replyTo, DateTime claimFloor, CancellationToken ct)
+        {
+            const string remedy = " To read replies, use a fresh address from klivemail_create_mailbox as 'from' or 'replyTo'.";
+            var addresses = new[] { sender, replyTo }
+                .Where(Omnipotent.Services.KliveMail.KliveMailSender.IsValidAddress)
+                .Select(Omnipotent.Services.KliveMail.Persistence.KliveMailRepository.NormalizeAddress).Distinct().ToList();
+            string note = "";
+            foreach (string address in addresses)
+            {
+                // The last one is where answers go: replyTo when there is one, else the sender.
+                string answers = address == addresses[^1] ? "Replies" : "Bounces";
+                if (!address.EndsWith("@" + Omnipotent.Services.KliveMail.Persistence.KliveMailRepository.MailDomain, StringComparison.Ordinal))
+                {
+                    if (address == addresses[^1])
+                        note += $" Replies go to {address}, which is not a KliveMail address, so the klivemail tools will not see them.{remedy}";
+                    continue;
+                }
+                try
+                {
+                    if (GetKliveMailRepo(out string? unavailable) is not { } repo) throw new InvalidOperationException(unavailable);
+                    if (await MailboxAccessRefusalAsync(repo, address, claimFloor, ct) == null) ClaimMailbox(address);
+                    else note += $" {answers} to {address} cannot be read by this Steward: that mailbox holds mail from before this Steward used it.{remedy}";
+                }
+                catch (Exception ex)
+                {
+                    note += $" Whether this Steward can read mail to {address} could not be checked ({ex.Message}); list it with klivemail_list_messages now, while it is new.";
+                }
+            }
+            return note;
         }
 
         /// <summary>Takes the address an email hook watches while it is still new: by the time the mail it
