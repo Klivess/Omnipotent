@@ -10,6 +10,7 @@ using Omnipotent.Services.OmniTrader.Studio;
 using Omnipotent.Services.OmniTrader.Studio.Blueprints;
 using Omnipotent.Services.OmniTrader.Technicals;
 using Omnipotent.Services.OmniTrader.Technicals.Formula;
+using Omnipotent.Tests.OmniTrader;
 
 namespace Omnipotent.Tests.AuditFixes.P011OmniTrader
 {
@@ -321,6 +322,131 @@ namespace Omnipotent.Tests.AuditFixes.P011OmniTrader
             // Half a BTC of an ETHBTC position is no dust.
             await Order(OrderSide.Buy, "ETHBTC", 10m);
             Assert.Contains("10 ETHBTC", await manager.MultiAssetHoldingAsync(id, CancellationToken.None, Price(0.05m)));
+        }
+
+        [Fact]
+        public async Task A_recovering_multi_asset_deployment_cannot_be_armed_while_its_holdings_are_checked()
+        {
+            var manager = await RecoveryManagerAsync(() => new TestBasketStrategy());
+            string id = await InsertHeldBasketAsync();
+            var (asked, answer) = GatePrice(manager);
+
+            var recovery = manager.RecoverAsync();
+            await asked.Task.WaitAsync(TimeSpan.FromSeconds(20));
+            Assert.False(await manager.ArmLiveAsync(id));
+            Assert.False(manager.TryGetMulti(id, out _));
+
+            answer.SetResult(100m);
+            await recovery.WaitAsync(TimeSpan.FromSeconds(60));
+            try
+            {
+                Assert.True(manager.TryGetMulti(id, out var session));
+                Assert.Contains("1 AAAUSDT held", manager.RecoveryHoldOf(id));
+                Assert.False(await manager.ArmLiveAsync(id));
+                Assert.False(session!.IsArmed);
+                Assert.Equal(DeploymentStatus.Paused, (await new DeploymentRepository(db).GetAsync(id))!.Status);
+            }
+            finally { await manager.KillAsync(id); }
+        }
+
+        [Fact]
+        public async Task A_deployment_stopped_while_its_holdings_are_checked_stays_stopped()
+        {
+            var manager = await RecoveryManagerAsync(() => new TestBasketStrategy());
+            string id = await InsertHeldBasketAsync();
+            var (asked, answer) = GatePrice(manager);
+
+            var recovery = manager.RecoverAsync();
+            await asked.Task.WaitAsync(TimeSpan.FromSeconds(20));
+            Assert.True(await manager.KillAsync(id));
+            answer.SetResult(100m);
+            await recovery.WaitAsync(TimeSpan.FromSeconds(60));
+
+            Assert.False(manager.TryGetMulti(id, out _));
+            Assert.Null(manager.RecoveryHoldOf(id));
+            Assert.Equal(DeploymentStatus.Stopped, (await new DeploymentRepository(db).GetAsync(id))!.Status);
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task A_single_symbol_recovery_decides_the_hold_before_the_session_can_be_armed(bool holding)
+        {
+            SessionManager manager = null!;
+            string id = "";
+            bool? reachableWhenHeld = null, armedDuringStart = null;
+            manager = await RecoveryManagerAsync(
+                () => new ArmOnStartStrategy { Starting = async () => armedDuringStart = await manager.ArmLiveAsync(id) },
+                message => { if (message.Contains("held from arming")) reachableWhenHeld = manager.TryGetLive(id, out _); });
+            id = await InsertDeploymentAsync(new DeploymentConfig { StrategyClass = "test:recover", Symbol = "AAAUSDT", Interval = TimeInterval.OneDay, Mode = SessionMode.Live });
+            await new EquityRepository(db).InsertAsync(id, new EquityPoint
+            {
+                Ts = DateTime.UtcNow, MarkPrice = 100m, QuoteBalance = 500m, BaseBalance = holding ? 5m : 0m, Equity = holding ? 1000m : 500m,
+            });
+
+            await manager.RecoverAsync().WaitAsync(TimeSpan.FromSeconds(60));
+            try
+            {
+                Assert.Equal(holding ? false : null, reachableWhenHeld);
+                Assert.Equal(!holding, armedDuringStart);
+                Assert.Equal(!holding, manager.IsDeploymentArmed(id));
+                // A flat one armed while it was starting is listed as running, not as paused.
+                Assert.Equal(holding ? DeploymentStatus.Paused : DeploymentStatus.Running, (await new DeploymentRepository(db).GetAsync(id))!.Status);
+            }
+            finally { await manager.KillAsync(id); }
+        }
+
+        private sealed class ArmOnStartStrategy : TradingStrategy
+        {
+            public Func<Task> Starting = () => Task.CompletedTask;
+            public override StrategySymbols DeclareSymbols() => StrategySymbols.Of("AAAUSDT");
+            public override Task OnStart(CancellationToken ct) => Starting();
+        }
+
+        private sealed class RefusingExchange : IOrderRouter
+        {
+            public Task<OrderIntent> PlaceOrderAsync(string deploymentId, OrderRequest request, CancellationToken ct = default)
+                => throw new InvalidOperationException("no orders in this test");
+            public Task CancelOrderAsync(OrderIntent intent, CancellationToken ct = default) => Task.CompletedTask;
+        }
+
+        /// <summary>A manager with "test:recover" registered and AAAUSDT/BBBUSDT daily bars cached, so recovery needs no network.</summary>
+        private async Task<SessionManager> RecoveryManagerAsync(Func<TradingStrategy> factory, Action<string>? onError = null)
+        {
+            var cache = new CandleCacheRepository(db);
+            var last = CandleClock.LastClosedOpen(DateTime.UtcNow, TimeInterval.OneDay);
+            var bars = Enumerable.Range(0, 600).Select(i => new OHLCCandle(last.AddDays(i - 599), 100m, 101m, 99m, 100m, 1000)).ToList();
+            foreach (string symbol in new[] { "AAAUSDT", "BBBUSDT" }) await cache.UpsertManyAsync(symbol, TimeInterval.OneDay, bars);
+            var registry = new StrategyRegistry();
+            registry.RegisterDynamic(new StrategyDescriptor
+            {
+                Name = "Recover", Description = "", ClassName = "test:recover", Type = factory().GetType(), Source = "script", Factory = factory,
+            });
+            return new SessionManager(new MarketDataRouter(cache), registry, new DeploymentRepository(db), new OrderRepository(db),
+                new FillRepository(db), new EquityRepository(db), () => new RefusingExchange(), _ => { }, (m, _) => onError?.Invoke(m));
+        }
+
+        private async Task<string> InsertHeldBasketAsync()
+        {
+            string id = await InsertDeploymentAsync(new DeploymentConfig
+            {
+                StrategyClass = "test:recover", Symbol = "AAAUSDT", Interval = TimeInterval.OneDay, Mode = SessionMode.Live,
+                Parameters = new() { ["RegimeSymbol"] = "AAAUSDT" },
+            });
+            await new OrderRepository(db).InsertAsync(new OrderIntent
+            {
+                Id = "held", IntentId = "held", DeploymentId = id, Status = OrderStatus.Filled, PlacedUtc = DateTime.UtcNow,
+                Request = new OrderRequest { IntentId = "held", Side = OrderSide.Buy, Type = OrderType.Market, Symbol = "AAAUSDT", Qty = 1m },
+            });
+            return id;
+        }
+
+        private static (TaskCompletionSource Asked, TaskCompletionSource<decimal> Answer) GatePrice(SessionManager manager)
+        {
+            var asked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var answer = new TaskCompletionSource<decimal>(TaskCreationOptions.RunContinuationsAsynchronously);
+            manager.HoldingPriceSource = (_, ct) => { asked.TrySetResult(); return answer.Task.WaitAsync(ct); };
+            return (asked, answer);
         }
 
         // ── I0403: orders placed from OnOrderFilled of an order placed outside a bar ──

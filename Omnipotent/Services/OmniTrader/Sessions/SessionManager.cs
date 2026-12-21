@@ -49,6 +49,9 @@ namespace Omnipotent.Services.OmniTrader.Sessions
         // Kraken and the deployment is stopped and created again.
         private readonly ConcurrentDictionary<string, string> recoveryHolds = new();
 
+        /// <summary>Prices for the holdings check of a recovery; null uses the market data router (tests replace it).</summary>
+        internal Func<string, CancellationToken, Task<decimal>>? HoldingPriceSource { get; set; }
+
         public SessionManager(
             MarketDataRouter marketData,
             StrategyRegistry registry,
@@ -403,11 +406,14 @@ namespace Omnipotent.Services.OmniTrader.Sessions
                             var session = new MultiAssetSession(row.Id, row.Config, strategy, SessionMode.Live, marketData,
                                 universeProvider, exchange, orderRepo, fillRepo, equityRepo, deploymentRepo, log, err,
                                 startingQuote: row.EquityCurrent, basket: basket);
+                            // Hold and paused status come before the session is reachable: from then on it can be armed.
+                            string? holding = await MultiAssetHoldingAsync(row.Id, ct);
+                            if (!await StillToRecoverAsync(row.Id, ct)) continue;
+                            await deploymentRepo.SetPausedAsync(row.Id, DateTime.UtcNow, ct);
+                            HoldIfHolding(row.Id, holding);
                             if (multiSessions.TryAdd(row.Id, session))
                             {
-                                HoldIfHolding(row.Id, await MultiAssetHoldingAsync(row.Id, ct));
                                 await session.StartAsync(ct);
-                                await deploymentRepo.SetPausedAsync(row.Id, DateTime.UtcNow, ct);
                                 log($"Recovered live multi-asset deployment {row.Id} as paused — requires re-arm.");
                             }
                         }
@@ -420,11 +426,13 @@ namespace Omnipotent.Services.OmniTrader.Sessions
                                 orderRepo, fillRepo, equityRepo, deploymentRepo, log, err,
                                 startingQuote: last?.QuoteBalance ?? row.EquityCurrent,
                                 startingBase: last?.BaseBalance ?? row.Config.InitialBaseBalance);
+                            string? holding = await SingleAssetHoldingAsync(row, last, ct);
+                            if (!await StillToRecoverAsync(row.Id, ct)) continue;
+                            await deploymentRepo.SetPausedAsync(row.Id, DateTime.UtcNow, ct);
+                            HoldIfHolding(row.Id, holding);
                             if (liveSessions.TryAdd(row.Id, session))
                             {
-                                HoldIfHolding(row.Id, await SingleAssetHoldingAsync(row, last, ct));
                                 await session.StartAsync(ct);
-                                await deploymentRepo.SetPausedAsync(row.Id, DateTime.UtcNow, ct);
                                 log($"Recovered live deployment {row.Id} as paused — requires re-arm.");
                             }
                         }
@@ -437,6 +445,17 @@ namespace Omnipotent.Services.OmniTrader.Sessions
                 }
             }
             CacheDeps.Bump(CacheKey);
+        }
+
+        /// <summary>
+        /// False when a live deployment was stopped or deleted while its holdings were checked (that can take
+        /// minutes), or was created during start-up and already has its session.
+        /// </summary>
+        private async Task<bool> StillToRecoverAsync(string id, CancellationToken ct)
+        {
+            if (liveSessions.ContainsKey(id) || multiSessions.ContainsKey(id)) return false;
+            var now = await deploymentRepo.GetAsync(id, ct);
+            return now?.Status is DeploymentStatus.Running or DeploymentStatus.Paused;
         }
 
         private void HoldIfHolding(string id, string? holding)
@@ -471,7 +490,7 @@ namespace Omnipotent.Services.OmniTrader.Sessions
         internal async Task<string?> MultiAssetHoldingAsync(string id, CancellationToken ct,
             Func<string, CancellationToken, Task<decimal>>? priceOf = null)
         {
-            priceOf ??= marketData.GetLatestPriceAsync;
+            priceOf ??= HoldingPriceSource ?? marketData.GetLatestPriceAsync;
             var net = new Dictionary<string, (decimal Net, decimal Gross)>(StringComparer.OrdinalIgnoreCase);
             foreach (var o in await orderRepo.ListByDeploymentAsync(id, int.MaxValue, ct))
             {
