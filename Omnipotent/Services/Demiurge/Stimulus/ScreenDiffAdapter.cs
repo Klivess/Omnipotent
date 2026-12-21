@@ -170,7 +170,9 @@ namespace Omnipotent.Services.Demiurge.Stimulus
                     }
                     previousGrid = grid;
                 }
-                catch (OperationCanceledException) { break; }
+                // Only the hook's own cancellation ends the loop: the transport also cancels a pending
+                // capture when its connection is dropped, and that one is retried.
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
                 catch (Exception ex) { log($"Screen-diff hook {hook.HookID}: {ex.Message}"); }
                 await Delay(interval, ct);
             }

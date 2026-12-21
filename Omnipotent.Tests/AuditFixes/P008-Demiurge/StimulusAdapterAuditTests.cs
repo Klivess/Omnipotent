@@ -1,7 +1,13 @@
+using System.Buffers.Binary;
+using System.Net;
+using System.Net.Sockets;
+using System.Reflection;
 using System.Runtime.Versioning;
+using System.Text;
 using Newtonsoft.Json;
 using Omnipotent.Data_Handling;
 using Omnipotent.Services.Demiurge;
+using Omnipotent.Services.Demiurge.Containers;
 using Omnipotent.Services.Demiurge.Stimulus;
 
 namespace Omnipotent.Tests.AuditFixes.P008_Demiurge
@@ -213,14 +219,96 @@ namespace Omnipotent.Tests.AuditFixes.P008_Demiurge
         [Fact]
         public void IncompleteBatches_SaySoBeforeAnythingElse()
         {
-            var batch = new CoalescedBatch(new[] { "a", "b" }, 9, 7);
+            var now = DateTime.UtcNow;
+            var batch = new CoalescedBatch(new[] { "a", "b" }, 9, 7, now, now, now);
             foreach (var payload in new[] { StimulusAdapterManager.FileWatchPayload("/project", batch), StimulusAdapterManager.MailPayload(batch), StimulusAdapterManager.DiscordPayload(batch) })
             {
                 Assert.StartsWith("INCOMPLETE LIST: 7 more ", payload);
                 Assert.Contains("confirm if it could apply", payload);
             }
-            var complete = new CoalescedBatch(new[] { "a", "b" }, 2, 0);
+            var complete = new CoalescedBatch(new[] { "a", "b" }, 2, 0, now, now, now);
             Assert.DoesNotContain("INCOMPLETE", StimulusAdapterManager.FileWatchPayload("/project", complete));
+        }
+
+        [Fact]
+        public void LateBatches_StateWhenTheirEventsArrived()
+        {
+            var at = new DateTime(2026, 12, 21, 14, 2, 10, DateTimeKind.Utc);
+            const string late = "; delivered late because of the hook's rate limit.\n";
+            var builders = new Func<CoalescedBatch, string>[]
+            {
+                b => StimulusAdapterManager.FileWatchPayload("/project", b), StimulusAdapterManager.MailPayload, StimulusAdapterManager.DiscordPayload,
+            };
+            foreach (var build in builders)
+            {
+                Assert.StartsWith("Arrived at 2026-12-21 14:02 UTC" + late,
+                    build(new CoalescedBatch(new[] { "a" }, 1, 0, at, at, at.AddMinutes(50))));
+                Assert.StartsWith("Arrived between 2026-12-21 14:02 and 14:09 UTC" + late,
+                    build(new CoalescedBatch(new[] { "a", "b" }, 2, 0, at, at.AddMinutes(7), at.AddMinutes(50))));
+                Assert.StartsWith("Arrived between 2026-12-21 14:02 and 2026-12-22 00:02 UTC" + late,
+                    build(new CoalescedBatch(new[] { "a", "b" }, 2, 0, at, at.AddHours(10), at.AddHours(11))));
+                Assert.Contains("\nArrived at 2026-12-21 14:02 UTC" + late,
+                    build(new CoalescedBatch(new[] { "a", "b" }, 9, 7, at, at, at.AddMinutes(50))));
+                Assert.DoesNotContain("Arrived", build(new CoalescedBatch(new[] { "a", "b" }, 2, 0, at, at, at.AddSeconds(30))));
+            }
+        }
+
+        [Fact]
+        public async Task Coalescer_KeepsWhenEachEventArrived()
+        {
+            var t0 = new DateTime(2026, 12, 21, 14, 0, 0, DateTimeKind.Utc);
+            long ticks = t0.Ticks;
+            void ClockAt(int minutes) => Interlocked.Exchange(ref ticks, t0.AddMinutes(minutes).Ticks);
+            var batches = new List<CoalescedBatch>();
+            var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var c = new HookEventCoalescer(TimeSpan.Zero, TimeSpan.Zero, maxPerHour: 100, maxItems: 2, maxBacklog: 100,
+                fits: _ => true, flush: b => { lock (batches) batches.Add(b); return release.Task; }, _ => { }, CancellationToken.None,
+                utcNow: () => new DateTime(Interlocked.Read(ref ticks), DateTimeKind.Utc));
+
+            Task first = c.AddAsync("a");
+            // The first flush is still running, so these wait.
+            ClockAt(2); await c.AddAsync("b");
+            ClockAt(4); await c.AddAsync("c");
+            ClockAt(9); await c.AddAsync("b");
+            ClockAt(20); await c.AddAsync("d");
+            ClockAt(50);
+            release.SetResult();
+            await first;
+
+            await WaitUntil(() => { lock (batches) return batches.Count >= 3; });
+            lock (batches)
+                Assert.Equal(new[] { ("a", 0, 0, 0), ("b,c", 2, 9, 50), ("d", 20, 20, 50) }, batches.Select(b => (string.Join(",", b.Items),
+                    (int)(b.OldestUtc - t0).TotalMinutes, (int)(b.NewestUtc - t0).TotalMinutes, (int)(b.TakenUtc - t0).TotalMinutes)));
+        }
+
+        [Fact]
+        public async Task HeldBackDiscordMessages_AreDeliveredWithTheirArrivalTime()
+        {
+            string channel = "late-" + Guid.NewGuid().ToString("N");
+            var (mgr, hooks, sid, delivered, _) = NewManager();
+            Func<InboundDiscordStimulus, Task>? handler = null;
+            mgr.DiscordSource = h => { handler = h; return new ActionDisposable(() => { }); };
+            mgr.BatchGapOverride = TimeSpan.FromMilliseconds(300);
+            long ticks = new DateTime(2026, 12, 21, 14, 2, 0, DateTimeKind.Utc).Ticks;
+            mgr.UtcNow = () => new DateTime(Interlocked.Read(ref ticks), DateTimeKind.Utc);
+            StimulusHookRecord? hook = null;
+            try
+            {
+                hook = hooks.Create(new StimulusHookRecord { StewardID = sid, SourceKind = "discord", SourceSpecJson = "{\"channelId\":\"" + channel + "\"}", RecognitionCriterion = "anything" });
+                mgr.ArmAll();
+                Task Send(string text) => handler!(new InboundDiscordStimulus { ChannelId = channel, AuthorId = "u1", AuthorName = "person", Content = text });
+                await Send("first");
+                await Send("second");
+                Interlocked.Add(ref ticks, TimeSpan.FromMinutes(50).Ticks);
+                await WaitUntil(() => Count(delivered) >= 2);
+                lock (delivered)
+                {
+                    Assert.StartsWith("Discord message in channel", delivered[0].Payload);
+                    Assert.StartsWith("Arrived at 2026-12-21 14:02 UTC; delivered late", delivered[1].Payload);
+                    Assert.Contains("second", delivered[1].Payload);
+                }
+            }
+            finally { mgr.Dispose(); if (hook != null) hooks.Delete(sid, hook.HookID); }
         }
 
         [Fact]
@@ -365,6 +453,65 @@ namespace Omnipotent.Tests.AuditFixes.P008_Demiurge
             Assert.Equal(ok, ScreenDiffAdapter.TryParseSpec(spec, out var settings, out var error));
             if (ok) Assert.True(settings.IntervalSeconds >= 2 && settings.CooldownSeconds >= 10);
             else Assert.False(string.IsNullOrEmpty(error));
+        }
+
+        [SupportedOSPlatform("windows")]
+        [Fact]
+        public async Task ScreenDiff_KeepsRunningWhenTheTransportCancelsACapture()
+        {
+            var (_, _, sid, _, _) = NewManager();
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            using var listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            var requests = new SemaphoreSlim(0);
+            // A desktop that accepts captures but never answers with a frame.
+            var server = Task.Run(async () =>
+            {
+                while (true)
+                {
+                    var client = await listener.AcceptTcpClientAsync(timeout.Token);
+                    var stream = client.GetStream();
+                    await stream.WriteAsync(Encoding.ASCII.GetBytes("RFB 003.008\n"), timeout.Token);
+                    await stream.ReadExactlyAsync(new byte[12], timeout.Token);
+                    await stream.WriteAsync(new byte[] { 1, 1 }, timeout.Token);
+                    await stream.ReadExactlyAsync(new byte[1], timeout.Token);
+                    await stream.WriteAsync(new byte[4], timeout.Token);
+                    await stream.ReadExactlyAsync(new byte[1], timeout.Token);
+                    byte[] init = new byte[24];
+                    BinaryPrimitives.WriteUInt16BigEndian(init.AsSpan(0), 2);
+                    BinaryPrimitives.WriteUInt16BigEndian(init.AsSpan(2), 1);
+                    await stream.WriteAsync(init, timeout.Token);
+                    await stream.ReadExactlyAsync(new byte[20 + 8 + 10], timeout.Token); // pixel format, encodings, update request
+                    requests.Release();
+                }
+            });
+
+            var desktops = new ContainerDesktopManager(_ => { }, _ => "image", "npipe://./pipe/p008-unused");
+            string containerID = "p008-" + Guid.NewGuid().ToString("N");
+            desktops.Registry.Add(new DesktopContainerRecord { ContainerID = containerID, StewardID = sid, VncHostPort = ((IPEndPoint)listener.LocalEndpoint).Port });
+            string artifactRoot = Path.Combine(Path.GetTempPath(), "p008-artifacts-" + Guid.NewGuid().ToString("N"));
+            var logged = new System.Collections.Concurrent.ConcurrentQueue<string>();
+            try
+            {
+                var hook = new StimulusHookRecord { HookID = "h1", StewardID = sid, SourceKind = "screen-diff" };
+                using var adapter = new ScreenDiffAdapter(hook, new ScreenDiffSettings(null, 1, 0.05, 10), null!, desktops,
+                    new StewardStore(_ => { }), new StewardArtifactStore(_ => { }, artifactRoot), logged.Enqueue);
+                Assert.True(await requests.WaitAsync(TimeSpan.FromSeconds(15)));
+
+                // What a failed send by another caller of the shared transport does to the pending capture.
+                typeof(VncTransport).GetMethod("DisposeConnection", BindingFlags.Instance | BindingFlags.NonPublic)!
+                    .Invoke(desktops.GetTransportByContainerID(containerID), new object?[] { null, null });
+
+                Assert.True(await requests.WaitAsync(TimeSpan.FromSeconds(15)), "The hook stopped capturing.");
+                Assert.Contains(logged, m => m.Contains("canceled", StringComparison.OrdinalIgnoreCase));
+            }
+            finally
+            {
+                timeout.Cancel();
+                desktops.Registry.Remove(containerID);
+                try { await server; } catch { }
+                try { Directory.Delete(artifactRoot, true); } catch { }
+            }
         }
     }
 }
