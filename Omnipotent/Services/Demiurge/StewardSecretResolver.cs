@@ -36,11 +36,24 @@ namespace Omnipotent.Services.Demiurge
 
         public async Task<string> ResolveAsync(string text)
         {
+            string filled = ResolveVault(text);
+            // A vault value may hold an account token, or complete one, and it is expanded all the same: so
+            // the accounts are looked for in the text that will be expanded, not in what the agent wrote.
+            bool fromVault = StewardSensitiveInputPolicy.FindSecretUses(filled, _ => false).Any(use => !text.Contains(use.Token, StringComparison.Ordinal));
             if (StewardSensitiveInputPolicy.TypesIntoPage(toolName, args))
-                foreach (var use in StewardSensitiveInputPolicy.FindSecretUses(text, IsVaultSecret))
+            {
+                foreach (var use in StewardSensitiveInputPolicy.FindSecretUses(filled, _ => false))
+                    // What the vault put into the token is a secret of its own: name the service only.
+                    await CheckAsync(text.Contains(use.Token, StringComparison.Ordinal) ? use : use with { Token = $"{{account:{use.ServiceKey}/…}} (from a vault value)" });
+                foreach (var use in StewardSensitiveInputPolicy.FindSecretUses(text, IsVaultSecret).Where(use => use.ServiceKey == null))
                     await CheckAsync(use);
-            text = ResolveVault(text);
-            return ResolveAccounts == null ? text : ResolveAccounts(text);
+            }
+            if (ResolveAccounts == null) return filled;
+            try { return ResolveAccounts(filled); }
+            catch (InvalidOperationException) when (fromVault)
+            {
+                throw new ArgumentException("An account token made up from a vault value could not be resolved. Write the {account:service/field} token itself in the call.");
+            }
         }
 
         private async Task CheckAsync(StewardSensitiveInputPolicy.SecretUse use)

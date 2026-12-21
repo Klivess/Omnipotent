@@ -12,6 +12,7 @@ public sealed class SecretResolverTests : IDisposable
     private readonly string root = Path.Combine(Path.GetTempPath(), "omnipotent-p005-secrets", Guid.NewGuid().ToString("N"));
     private readonly AccountRegistryStore registry;
     private readonly List<(string Token, string? Host)> noted = new();
+    private readonly Dictionary<string, string> vault = new() { ["card_cvv"] = "123" };
     private int tabReads;
 
     public SecretResolverTests()
@@ -26,8 +27,8 @@ public sealed class SecretResolverTests : IDisposable
     private Task<string> Resolve(string tool, string args, string text, string? tabs) =>
         new StewardSecretResolver(tool, JObject.Parse(args))
         {
-            IsVaultSecret = name => name == "card_cvv",
-            ResolveVault = value => value.Replace("{card_cvv}", "123"),
+            IsVaultSecret = vault.ContainsKey,
+            ResolveVault = value => vault.Aggregate(value, (filled, secret) => filled.Replace("{" + secret.Key + "}", secret.Value)),
             ResolveAccounts = value => registry.ResolveAccountPlaceholders(value, "steward:p1"),
             FindAccounts = service => registry.List(service),
             ReadTabs = () => { tabReads++; return Task.FromResult(StewardSensitiveInputPolicy.ParseTabs(tabs)); },
@@ -108,6 +109,33 @@ public sealed class SecretResolverTests : IDisposable
     {
         Assert.Equal("123", await Resolve("computer_type", "{}", "{card_cvv}", tabs));
         Assert.Equal(("{card_cvv}", host), Assert.Single(noted));
+    }
+
+    [Theory]
+    [InlineData("{x}", "{account:paypal.com/password}")]
+    [InlineData("{account:paypal.com/{x}}", "password")]
+    [InlineData("{account:{x}/password}", "paypal.com")]
+    [InlineData("{{x}", "account:paypal.com/password}")]
+    public async Task AVaultValueThatMakesUpAnAccountToken_IsHeldToTheAccountsSite(string text, string value)
+    {
+        Register("paypal.com");
+        vault["x"] = value;
+        Assert.Equal("hunter2", await Resolve("computer_type", "{}", text, $"[{OwnTab}]"));
+        var refused = await Assert.ThrowsAsync<ArgumentException>(() => Resolve("computer_type", "{}", text, "[" + OtherTab.Replace("false", "true") + "]"));
+        Assert.Contains("paypal.example.net", refused.Message);
+        Assert.DoesNotContain("hunter2", refused.Message);
+        // The solver never types into the page, so its keys may come from the vault as before.
+        Assert.Equal("hunter2", await Resolve("computer_browser_action", "{\"op\":\"solve_challenge\"}", text, null));
+    }
+
+    [Fact]
+    public async Task ABrokenTokenFromTheVault_DoesNotRepeatTheVaultsValue()
+    {
+        Register("paypal.com");
+        var refused = await Assert.ThrowsAsync<ArgumentException>(() => Resolve("computer_type", "{}", "{account:paypal.com/{card_cvv}}", $"[{OwnTab}]"));
+        Assert.DoesNotContain("123", refused.Message);
+        refused = await Assert.ThrowsAsync<ArgumentException>(() => Resolve("computer_type", "{}", "{account:paypal.com/{card_cvv}}", "[" + OtherTab.Replace("false", "true") + "]"));
+        Assert.DoesNotContain("123", refused.Message);
     }
 
     [Fact]

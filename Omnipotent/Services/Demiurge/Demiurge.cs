@@ -2495,11 +2495,10 @@ namespace Omnipotent.Services.Demiurge
         {
             if (ReadMoneyRecord(argsJson) is not { } record) return null;
             var (amount, description) = record;
-            var charge = PurchaseLedger.ClaimRecorded(stewardID, amount, DateTime.UtcNow);
-            if (charge == null) return null;
-            double missing = Math.Round(amount - charge.Usd, 2);
+            if (PurchaseLedger.ClaimRecorded(stewardID, amount, DateTime.UtcNow) is not { } charge) return null;
+            double missing = Math.Round(amount - charge.ChargedUsd, 2);
             if (missing >= 0.01) Budget.RecordMoneySpend(stewardID, missing, $"exact amount of a purchase {charge.Description}: {description}");
-            return new CommanderToolResult($"Already on the money budget: ${charge.Usd:0.00} was {charge.Description}"
+            return new CommanderToolResult($"Already on the money budget: ${charge.ChargedUsd:0.00} was {charge.Description}"
                 + (missing >= 0.01 ? $"; the remaining ${missing:0.00} was added now" : "; it was not counted again")
                 + $". If this was a separate purchase of the same amount, record it once more. {Budget.DescribeState(stewardID)}");
         }
@@ -2576,33 +2575,26 @@ namespace Omnipotent.Services.Demiurge
         }
 
         private StewardPurchaseGuard.Call DescribeDesktopCall(Steward steward, string agentID, string toolName, JObject args,
-            string? approvedSummary, CancellationToken ct) => new()
+            string? approvedSummary, CancellationToken ct)
         {
-            StewardID = steward.StewardID,
-            AgentID = agentID,
-            ToolName = toolName,
-            Args = args,
-            ApprovedSummary = approvedSummary,
-            TakeApproval = () => TakeNextActionApproval(steward.StewardID, agentID),
-            ReadTabs = () => ReadBrowserTabsAsync(steward, agentID, ct),
-            ReadPage = async tab => StewardPurchaseReader.ParsePage(await AskBrowserHelperAsync(steward, agentID, "cdp", new
+            var controls = new StewardControlReader(request => AskBrowserHelperAsync(steward, agentID, "cdp", request, null, ct));
+            return new()
             {
-                action = "evaluate", target = tab.ID, world = "isolated", timeoutMs = 4000, expression = StewardPurchaseReader.PageScript,
-            }, null, ct), tab.Url),
-            LocateLabel = async tab => StewardPurchaseReader.ParseLocatedLabel(await AskBrowserHelperAsync(steward, agentID, "action", new
-            {
-                op = "locate", tabId = tab.ID, @ref = (string?)args["ref"] ?? "", name = (string?)args["name"] ?? "",
-                text = toolName == "computer_cdp" ? "" : (string?)args["text"] ?? "", role = (string?)args["role"] ?? "", tag = (string?)args["tag"] ?? "",
-                css = (string?)args["css"] ?? (string?)args["selector"] ?? "", label = (string?)args["label"] ?? "",
-                placeholder = (string?)args["placeholder"] ?? "", testId = (string?)args["testId"] ?? "",
-                exact = args["exact"]?.Type == JTokenType.Boolean && (bool)args["exact"]!,
-                occurrence = args["occurrence"]?.Type == JTokenType.Integer ? Math.Clamp((int)args["occurrence"]!, 0, 1000) : 0,
-            }, null, ct)),
-            ReadBudget = () => (Budget.GetSpend(steward.StewardID).MoneySpendUsd,
-                Store.GetSteward(steward.StewardID)?.MoneyBudgetUsd ?? steward.MoneyBudgetUsd),
-            Charge = (usd, description) => Budget.RecordMoneySpend(steward.StewardID, usd, description),
-            Notify = text => NoteUnpricedPurchase(steward, agentID, text),
-        };
+                StewardID = steward.StewardID,
+                AgentID = agentID,
+                ToolName = toolName,
+                Args = args,
+                ApprovedSummary = approvedSummary,
+                TakeApproval = () => TakeNextActionApproval(steward.StewardID, agentID),
+                ReadTabs = () => ReadBrowserTabsAsync(steward, agentID, ct),
+                ReadPage = controls.ReadPageAsync,
+                ReadLabel = tab => controls.ReadLabelAsync(tab, toolName, args),
+                ReadBudget = () => (Budget.GetSpend(steward.StewardID).MoneySpendUsd,
+                    Store.GetSteward(steward.StewardID)?.MoneyBudgetUsd ?? steward.MoneyBudgetUsd),
+                Charge = (usd, description) => Budget.RecordMoneySpend(steward.StewardID, usd, description),
+                Notify = text => NoteUnpricedPurchase(steward, agentID, text),
+            };
+        }
 
         /// <summary>
         /// Whether a request_user_approval result is Klives pressing Approve. Only the decision
@@ -3010,10 +3002,17 @@ namespace Omnipotent.Services.Demiurge
                 var purchases = new StewardPurchaseGuard(PurchaseLedger);
                 var purchaseArgs = ReadArgs();
                 StewardPurchaseGuard.Attempt? purchase = null;
-                try { purchase = await purchases.BeforeAsync(DescribeDesktopCall(steward, actingAgentID, toolName, purchaseArgs, approvedSummary, ct)); }
+                string? earlier = null;
+                try
+                {
+                    var call = DescribeDesktopCall(steward, actingAgentID, toolName, purchaseArgs, approvedSummary, ct);
+                    earlier = await purchases.LookAgainAsync(call);
+                    purchase = await purchases.BeforeAsync(call);
+                }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 { _ = ServiceLogError(ex, $"Demiurge: could not check {toolName} by {actingAgentID} in {steward.StewardID} for a purchase"); }
-                if (purchase?.Refusal != null) return new CommanderToolResult(purchase.Refusal) { Succeeded = false };
+                if (purchase?.Refusal != null)
+                    return new CommanderToolResult(purchase.Refusal + (earlier == null ? "" : "\n" + earlier)) { Succeeded = false };
                 // Not on the wake's token: a purchase that went out is settled even if the wake is cancelled now.
                 async Task<string?> SettleAsync(bool succeeded, ContainerToolAdapter.ContainerToolFailureKind failure, string? text)
                 {
@@ -3037,6 +3036,7 @@ namespace Omnipotent.Services.Demiurge
                     throw;
                 }
                 string? money = await SettleAsync(result.Success, result.FailureKind, result.Text);
+                if (earlier != null) result = result with { Text = result.Text + "\nEarlier press: " + earlier };
                 if (money != null) result = result with { Text = result.Text + "\n" + money };
                 if (result.Success && toolName is "computer_navigate" or "computer_open_browser")
                     result = result with { Text = result.Text + PlaybookNoteFor(steward.StewardID, actingAgentID, argsJson) };

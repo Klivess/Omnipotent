@@ -61,8 +61,6 @@ public sealed class PurchaseReaderTests
         Assert.True(page!.OffersPurchase);
         Assert.Null(page.FocusLabel);
         Assert.Null(ParsePage("{\"ok\":false}", "https://x.example"));
-        Assert.Equal("Place order", ParseLocatedLabel("{\"ok\":true,\"control\":{\"name\":\"Place order\"}}"));
-        Assert.Null(ParseLocatedLabel("{\"ok\":false}"));
     }
 }
 
@@ -78,6 +76,7 @@ public sealed class PurchaseBudgetTests : IDisposable
     private double spent, budget = 100;
     private string url = Checkout, text = "Order total $20.00";
     private string? focus = "", located;
+    private string[] buttons = { "Place order" };
     private bool pageReadable = true, approval;
 
     public PurchaseBudgetTests() => ledger = new StewardPurchaseLedger(root, _ => { });
@@ -87,8 +86,8 @@ public sealed class PurchaseBudgetTests : IDisposable
         StewardID = "s1", AgentID = "commander", ToolName = tool, Args = JObject.Parse(args), ApprovedSummary = approved,
         TakeApproval = () => { bool had = approval; approval = false; return had; },
         ReadTabs = () => Task.FromResult<List<BrowserTab>?>(new() { new BrowserTab("t", url, true) }),
-        ReadPage = tab => Task.FromResult(pageReadable ? new PageView(tab.Url, text, new[] { "Place order" }, focus, false) : null),
-        LocateLabel = _ => Task.FromResult(located),
+        ReadPage = tab => Task.FromResult(pageReadable ? new PageView(tab.Url, text, buttons, focus, false) : null),
+        ReadLabel = _ => Task.FromResult(located),
         ReadBudget = () => (spent, budget),
         Charge = (usd, _) => { spent += usd; charges.Add(usd); },
         Notify = notices.Add,
@@ -108,6 +107,121 @@ public sealed class PurchaseBudgetTests : IDisposable
     }
 
     private void Buy() { url = Done; text = "Thank you for your order\nOrder total $20.00"; }
+
+    /// <summary>The look that comes before every desktop call of the agent.</summary>
+    private Task<string?> LookAgain(string tool = "computer_screenshot", string args = "{}") =>
+        new StewardPurchaseGuard(ledger).LookAgainAsync(Call(tool, args));
+
+    private const string ByRef = "{\"op\":\"click\",\"ref\":\"kref1_eyJ0YWIiOiJ0In0\"}";
+
+    [Theory]
+    [InlineData("computer_browser_action", ByRef)]
+    [InlineData("computer_browser_action", "{\"op\":\"click\",\"role\":\"button\",\"occurrence\":2}")]
+    [InlineData("computer_click_browser_control", "{\"css\":\"#go\"}")]
+    [InlineData("computer_cdp", "{\"action\":\"click\",\"selector\":\"#go\"}")]
+    public async Task AButtonPickedWithoutItsName_IsHeldToTheBudget_OnAnyAddress(string tool, string args)
+    {
+        url = "https://shop.example/cart"; text = "Order total $500.00"; located = "Place order"; budget = 20;
+        var (refusal, _) = await Run(tool, args, () => Assert.Fail("The input was sent."));
+        Assert.Contains("'Place order' on shop.example would spend $500.00", refusal);
+        Assert.Contains("$20.00", refusal);
+        budget = 500;
+        Assert.Null((await Run(tool, args, () => { url = Done; text = "Thank you for your order"; })).Refusal);
+        Assert.Equal(500, Assert.Single(charges));
+    }
+
+    [Fact]
+    public async Task APricedBuyNowByRef_IsHeldToTheBudget()
+    {
+        url = "https://shop.example/item"; text = "A lamp"; located = "Buy now for $500.00"; budget = 20;
+        Assert.NotNull((await Run("computer_browser_action", ByRef, () => Assert.Fail("The input was sent."))).Refusal);
+        located = "Read more";
+        Assert.Equal((null, null), await Run("computer_browser_action", ByRef, () => { }));
+    }
+
+    [Fact]
+    public async Task APointOnAPageThatTakesTheOrder_IsNotGuessedAt_WhenTheBudgetCannotCoverIt()
+    {
+        url = "https://shop.example/cart"; text = "Order total $500.00"; budget = 20;
+        Assert.Contains("by name or ref", (await Run("computer_click", "{\"x\":1,\"y\":1}", () => Assert.Fail("The input was sent."))).Refusal);
+        focus = "Place order";
+        Assert.NotNull((await Run("computer_key", "{\"key\":\"Return\"}", () => Assert.Fail("The input was sent."))).Refusal);
+        buttons = new[] { "Add to basket" }; focus = "";
+        Assert.Null((await Run("computer_click", "{\"x\":1,\"y\":1}", () => { })).Refusal);
+    }
+
+    [Fact]
+    public async Task AFormThatSendsTheOrderBack_IsNotCharged()
+    {
+        var (_, money) = await Run("computer_click_text", "{\"text\":\"Place order\"}", () => text = "Enter your postcode\nOrder total $20.00");
+        Assert.Contains("does not look placed", money);
+        // The agent gives up and goes elsewhere: an unrelated confirmation there is not this order's.
+        Assert.Null(await LookAgain());
+        Assert.Null(await LookAgain("computer_navigate", "{\"url\":\"https://shop.example/orders\"}"));
+        url = "https://shop.example/orders"; text = "Order completed on 3 May";
+        Assert.Null(await LookAgain());
+        Assert.Empty(charges);
+        Assert.Empty(notices);
+    }
+
+    [Fact]
+    public async Task ARetryAtAHigherTotal_IsOneOrderAtThatTotal()
+    {
+        await Run("computer_click_text", "{\"text\":\"Place order\"}", () => text = "Enter your postcode\nOrder total $24.00");
+        await Run("computer_click_text", "{\"text\":\"Place order\"}", Buy);
+        Assert.Equal(24, spent, 2);
+        Assert.Equal(24, Assert.Single(charges));
+    }
+
+    [Fact]
+    public async Task ARetryOfAChargedOrderThatGrew_AddsAndNeedsOnlyTheDifference()
+    {
+        budget = 25;
+        // Moved on without a word about the order: charged, and not known to be confirmed.
+        await Run("computer_click_text", "{\"text\":\"Place order\"}", () => { url = "https://shop.example/next"; buttons = Array.Empty<string>(); });
+        Assert.Equal(20, spent, 2);
+        url = Checkout; text = "Order total $24.00"; buttons = new[] { "Place order" };
+        var (refusal, money) = await Run("computer_click_text", "{\"text\":\"Place order\"}", Buy);
+        Assert.Null(refusal);
+        Assert.Contains("$4.00 more", money);
+        Assert.Equal(24, spent, 2);
+    }
+
+    [Fact]
+    public async Task ASlowOrder_IsChargedAtTheNextLook_OnceOnly()
+    {
+        await Run("computer_click_text", "{\"text\":\"Place order\"}", () => { });
+        Assert.Empty(charges);
+        Buy();
+        Assert.Contains("$20.00 was charged", await LookAgain());
+        Assert.Null(await LookAgain());
+        Assert.Equal(20, Assert.Single(charges));
+    }
+
+    [Fact]
+    public async Task AfterAnotherPress_OnlyAConfirmationOnTheShopsSite_Charges()
+    {
+        await Run("computer_click_text", "{\"text\":\"Place order\"}", () => { });
+        await LookAgain("computer_click", "{\"x\":1,\"y\":1}");
+        url = "https://shop.example/account"; text = "Your account"; buttons = Array.Empty<string>();
+        Assert.Null(await LookAgain());
+        url = "https://other.example/done"; text = "Thank you for your order";
+        Assert.Null(await LookAgain());
+        url = Done;
+        Assert.NotNull(await LookAgain());
+        Assert.Single(charges);
+    }
+
+    [Fact]
+    public async Task AnUnchargedPressTheAgentRecords_IsNotChargedAgainWhenItConfirms()
+    {
+        await Run("computer_click_text", "{\"text\":\"Place order\"}", () => { });
+        Assert.Null(ledger.ClaimRecorded("s1", 20, DateTime.UtcNow));
+        ledger.RememberRecorded("s1", "commander", 20, "desk lamp", DateTime.UtcNow);
+        Buy();
+        Assert.Null(await LookAgain());
+        Assert.Empty(charges);
+    }
 
     [Theory]
     [InlineData("computer_browser_action", "{\"op\":\"click\",\"name\":\"Place order\"}")]
@@ -162,7 +276,7 @@ public sealed class PurchaseBudgetTests : IDisposable
         var (refusal, _) = await Run("computer_click", "{\"x\":1,\"y\":1}", () => Assert.Fail("The input was sent."));
         Assert.Contains("by name or ref", refusal);
         located = "Remove item";
-        Assert.Null((await Run("computer_browser_action", "{\"op\":\"click\",\"ref\":\"kref\"}", () => { })).Refusal);
+        Assert.Null((await Run("computer_browser_action", "{\"op\":\"click\",\"ref\":\"kref1_eyJ0YWIiOiJ0In0\"}", () => { })).Refusal);
         Assert.Null((await Run("computer_browser_action", "{\"op\":\"click\",\"name\":\"Remove item\"}", () => { })).Refusal);
     }
 
@@ -209,9 +323,9 @@ public sealed class PurchaseBudgetTests : IDisposable
         await Run("computer_click_text", press, Buy);
         Assert.Single(charges);
         url = "https://other.example/checkout"; text = "Order total $20.00";
-        await Run("computer_click_text", press, () => { });
+        await Run("computer_click_text", press, Buy);
         Assert.Equal(2, charges.Count);
-        url = Checkout;
+        url = Checkout; text = "Order total $20.00";
         await Run("computer_click_text", press, Buy);
         Assert.Equal(3, charges.Count);
     }
@@ -249,7 +363,7 @@ public sealed class PurchaseBudgetTests : IDisposable
     [Fact]
     public async Task OrdinaryClicks_AreLeftAlone()
     {
-        url = "https://news.example/"; budget = 0;
+        url = "https://news.example/"; budget = 0; buttons = new[] { "Read more" };
         Assert.Equal((null, null), await Run("computer_click", "{\"x\":1,\"y\":1}", () => { }, "Clicked (1,1). It landed on link 'Read more'."));
         Assert.Equal((null, null), await Run("computer_type", "{\"text\":\"hello\"}", () => { }));
         Assert.Empty(notices);
@@ -270,7 +384,7 @@ public sealed class PurchaseBudgetTests : IDisposable
         await Run("computer_click_text", "{\"text\":\"Place order\"}", Buy);
         // A restart in between must not forget it.
         var reloaded = new StewardPurchaseLedger(root, _ => { });
-        Assert.Equal(20, reloaded.ClaimRecorded("s1", 20, DateTime.UtcNow)!.Usd);
+        Assert.Equal(20, reloaded.ClaimRecorded("s1", 20, DateTime.UtcNow)!.Value.ChargedUsd);
         Assert.Null(reloaded.ClaimRecorded("s1", 20, DateTime.UtcNow));
         Assert.Null(reloaded.ClaimRecorded("s1", 35, DateTime.UtcNow));
     }

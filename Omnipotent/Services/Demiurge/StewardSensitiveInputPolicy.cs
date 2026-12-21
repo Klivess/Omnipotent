@@ -192,17 +192,19 @@ namespace Omnipotent.Services.Demiurge
         private const string RefPrefix = "kref1_";
 
         /// <summary>The tab ID inside a browser control ref (base64url JSON written by the helper).</summary>
-        internal static string? TabOfRef(string reference)
+        internal static string? TabOfRef(string reference) =>
+            DecodeRef(reference)?["tab"] is JValue { Type: JTokenType.String } tab && (string?)tab is { Length: > 0 } id ? id : null;
+
+        internal static JObject? DecodeRef(string reference)
         {
             if (!reference.StartsWith(RefPrefix, StringComparison.Ordinal)) return null;
             try
             {
                 string body = reference[RefPrefix.Length..].Replace('-', '+').Replace('_', '/');
                 body += new string('=', (4 - body.Length % 4) % 4);
-                using var document = JsonDocument.Parse(Encoding.UTF8.GetString(Convert.FromBase64String(body)));
-                return Str(document.RootElement, "tab") is { Length: > 0 } tab ? tab : null;
+                return JObject.Parse(Encoding.UTF8.GetString(Convert.FromBase64String(body)));
             }
-            catch (Exception ex) when (ex is FormatException or JsonException) { return null; }
+            catch (Exception ex) when (ex is FormatException or Newtonsoft.Json.JsonException) { return null; }
         }
 
         private static string? Str(JsonElement value, string name) =>
@@ -320,9 +322,20 @@ namespace Omnipotent.Services.Demiurge
         internal static bool TargetsPageControl(string toolName, JObject args) =>
             (toolName == "computer_click_browser_control"
                 || toolName == "computer_browser_action" && Lower(args["op"]) is "click" or "press"
-                || toolName == "computer_cdp" && Lower(args["action"]) == "click")
+                // Given a point as well, the helper clicks the point and ignores the locator.
+                || toolName == "computer_cdp" && Lower(args["action"]) == "click"
+                    && (args["x"] == null || args["y"] == null) && (args["viewportX"] == null || args["viewportY"] == null))
             && new[] { "ref", "name", "text", "role", "tag", "css", "selector", "label", "placeholder", "testId" }
                 .Any(field => !string.IsNullOrWhiteSpace((string?)args[field]));
+
+        /// <summary>The agent itself leaves the page: whatever it shows next says nothing about an earlier press.</summary>
+        internal static bool LeavesPage(string toolName, JObject args) => toolName switch
+        {
+            "computer_navigate" or "computer_open_browser" => true,
+            "computer_browser_action" => Lower(args["op"]) is "back" or "forward" or "reload" or "close_tab",
+            "computer_cdp" => Lower(args["action"]) == "send" && Lower(args["method"]) is "page.navigate" or "page.reload" or "page.navigatetohistoryentry" or "page.close",
+            _ => false,
+        };
 
         private static bool IsCommitKey(string? key) =>
             Regex.IsMatch(key ?? "", @"\b(return|enter|kp_enter|space)\b", RegexOptions.IgnoreCase) || key == " ";

@@ -10,7 +10,9 @@ namespace Omnipotent.Services.Demiurge
     /// Puts what an agent buys with its desktop on the Steward's money budget, whichever computer tool
     /// it presses with. Before the input: the amount is read from the button or the page, and only a
     /// purchase the budget cannot cover is refused. After it: the budget is charged, or, when no amount
-    /// can be read, the purchase is noted for Klives. It never opens an approval and never waits for him.
+    /// can be read, the purchase is noted for Klives. A press the page answers by offering the same button
+    /// again placed no order: it is charged once a later look shows that it did. It never opens an approval
+    /// and never waits for him.
     /// </summary>
     internal sealed class StewardPurchaseGuard
     {
@@ -31,8 +33,9 @@ namespace Omnipotent.Services.Demiurge
             public Func<bool>? TakeApproval { get; init; }
             public required Func<Task<List<BrowserTab>?>> ReadTabs { get; init; }
             public required Func<BrowserTab, Task<PageView?>> ReadPage { get; init; }
-            /// <summary>What the control this click targets is called, or null.</summary>
-            public required Func<BrowserTab, Task<string?>> LocateLabel { get; init; }
+            /// <summary>What the control this click targets is called, or null when it is not found. Must
+            /// not bring the tab to the front: that re-orders the tabs the call's own tabIndex counts.</summary>
+            public required Func<BrowserTab, Task<string?>> ReadLabel { get; init; }
             public required Func<(double Spent, double Budget)> ReadBudget { get; init; }
             public required Action<double, string> Charge { get; init; }
             /// <summary>(event text) of a purchase whose amount or outcome is not known.</summary>
@@ -73,14 +76,27 @@ namespace Omnipotent.Services.Demiurge
             var approvedAs = LabelKind(call.ApprovedSummary, checkout);
             bool approvedPurchase = approvedAs == PurchaseLabel.Commit
                 || (approvedAs == PurchaseLabel.Opener || checkout) && ParseMoney(call.ApprovedSummary) != null;
-            // An ordinary click somewhere else. What it landed on is looked at afterwards.
-            if (attempt.Label == null && !checkout && !approvedPurchase) return attempt;
+            // A ref, role or selector does not say what it presses, and a shop can take the order on any
+            // address, so the control is asked wherever it is.
+            bool aimed = TargetsPageControl(call.ToolName, call.Args);
+            if (aimed && attempt.Tab != null && LabelKind(attempt.Label) != PurchaseLabel.Commit && ParseMoney(attempt.Label) == null
+                && await call.ReadLabel(attempt.Tab) is { } called && (attempt.Label == null || IsPurchaseText(called)))
+                attempt.Label = called;
+            if (attempt.Label != null && !IsPurchaseText(attempt.Label) && !checkout && !approvedPurchase)
+            {
+                // An ordinary click. What it landed on is still looked at afterwards.
+                attempt.Label = null;
+                return attempt;
+            }
 
             if (attempt.Tab != null) attempt.Page = await call.ReadPage(attempt.Tab);
-            if (attempt.Label == null)
-                attempt.Label = attempt.Tab != null && TargetsPageControl(call.ToolName, call.Args) ? await call.LocateLabel(attempt.Tab)
-                    : IsKeyInput(call.ToolName, call.Args) ? attempt.Page?.FocusLabel
-                    : null;
+            if (attempt.Label == null && IsKeyInput(call.ToolName, call.Args)) attempt.Label = attempt.Page?.FocusLabel;
+            if (!checkout && !approvedPurchase
+                && !(attempt.Label != null ? IsPurchaseText(attempt.Label) : attempt.Page?.OffersCommit == true))
+            {
+                attempt.Label = null;
+                return attempt;
+            }
             var sure = attempt.Label != null ? SurenessOf(attempt.Label, checkout)
                 : approvedPurchase ? Sureness.Commit : Sureness.Unclear;
             attempt.Sure = (int)sure;
@@ -91,21 +107,26 @@ namespace Omnipotent.Services.Demiurge
             // An opener leads to the page that does the spending; only a price on the button itself counts here.
             if (sure == Sureness.Opener && ParseMoney(attempt.Label) == null) return attempt;
             if (sure == Sureness.Unclear && attempt.Page?.OffersPurchase != true) return attempt;
-            if (ledger.IsCounted(call.StewardID, call.AgentID, HostOf(attempt.Tab?.Url) ?? "", amount.Usd, amount.Currency != "USD", DateTime.UtcNow)) return attempt;
+            // A repeat of an order that is already on the budget needs room only for what it has grown by.
+            double due = ledger.Outstanding(call.StewardID, call.AgentID, HostOf(attempt.Tab?.Url) ?? "", amount.Usd, amount.Currency != "USD", DateTime.UtcNow);
+            if (due <= 0) return attempt;
             (double Spent, double Budget) budget = default;
-            if (ledger.TryReserve(call.StewardID, amount.Usd, () => { budget = call.ReadBudget(); return budget.Budget - budget.Spent; }, out double available))
+            if (ledger.TryReserve(call.StewardID, due, () => { budget = call.ReadBudget(); return budget.Budget - budget.Spent; }, out double available))
             {
-                attempt.Reserved = amount.Usd;
+                attempt.Reserved = due;
                 return attempt;
             }
             if (call.ApprovedSummary != null || call.TakeApproval?.Invoke() == true) return attempt;
             attempt.Refusal = $"MONEY_BUDGET: the input was not sent. "
                 + (sure != Sureness.Unclear
                     ? $"'{Short(attempt.Label)}' on {HostOf(attempt.Tab?.Url) ?? "this page"} would spend {amount}"
+                        + (due < amount.Usd - 0.005 ? $" (${due:0.00} more than is already charged for it)" : "")
                     : $"This checkout page comes to {amount} and this input could be the one that places the order")
                 + $", but only ${available:0.00} of the ${budget.Budget:0.00} money budget is left. "
                 + (sure != Sureness.Unclear
                     ? "Choose something the budget covers, or go on with work that needs no spending; request_budget_increase kind=money is there if this purchase is essential."
+                    : aimed ? "The control this call names was not found on the page, so it could not be told apart from the pay button: "
+                        + "run browser op:inspect mode=controls and use a ref it returns."
                     : "For anything else on this page, press the control by name or ref (browser op:click or op:physical_click), so it can be told apart from the pay button.");
             return attempt;
         }
@@ -133,7 +154,7 @@ namespace Omnipotent.Services.Demiurge
                 // The desktop broke off mid-action: the press may have gone out. Neither charged nor forgotten.
                 if (sure == Sureness.Commit && failure is ContainerToolAdapter.ContainerToolFailureKind.Infrastructure
                     or ContainerToolAdapter.ContainerToolFailureKind.Cancelled)
-                    return Note(call, attempt, attempt.Tab?.Url, "may have been placed (the desktop stopped answering during the press)");
+                    return Note(call, attempt.Label, attempt.Tab?.Url, "may have been placed (the desktop stopped answering during the press)");
                 return null;
             }
             if (attempt.Label == null)
@@ -167,44 +188,132 @@ namespace Omnipotent.Services.Demiurge
             }
 
             bool nowCheckout = IsCheckoutUrl(tab?.Url);
+            string site = HostOf(attempt.Tab?.Url) ?? "";
+            bool inFrame = attempt.Page is { PaymentFrame: true, OffersCommit: false };
+            if (sure == Sureness.Commit && attempt.Tab != null && page != null && !confirmed && !failed
+                && StillOffers(page, tab!.Url, attempt.Tab.Url, attempt.Label, inFrame))
+            {
+                var price = attempt.Amount ?? ParseMoney(attempt.Label) ?? FindTotal(page.Text);
+                if (price is { Usd: <= 0 }) return null; // a free order
+                ledger.Hold(call.StewardID, call.AgentID, site, price?.Usd ?? 0, price != null && price.Currency != "USD",
+                    Describe(call, attempt.Label, site, price, ""), new StewardPurchaseLedger.Watch
+                    {
+                        TabID = tab.ID, Url = tab.Url, Label = attempt.Label ?? "", InFrame = inFrame,
+                        SaidConfirmed = SaysConfirmed(page.Text),
+                    }, DateTime.UtcNow);
+                return $"MONEY: nothing was charged for that press. The page still offers {Quoted(attempt.Label)} and shows no confirmation, so the order does not look placed. "
+                    + "Look for what the page wants first (a missing field, terms to accept) before pressing again. "
+                    + "If the page confirms the order it is charged automatically; if you learn elsewhere that it was placed, call record_money_spend with the exact amount.";
+            }
             bool bought = confirmed || !failed && sure switch
             {
                 // "Buy now" on a product page that opened the checkout has bought nothing yet.
                 Sureness.Commit => page == null || beforeCheckout || !nowCheckout,
                 Sureness.Opener => page == null,
                 Sureness.CheckoutStep => false,
-                _ => page == null || beforeCheckout && moved && !nowCheckout,
+                _ => beforeCheckout && (page == null || moved && !nowCheckout),
             };
             if (!bought)
                 return sure == Sureness.Opener && !failed && !beforeCheckout && !nowCheckout
                     ? "MONEY: nothing was charged to the money budget for that press. If it did buy something, call record_money_spend with the amount."
                     : null;
 
-            var amount = attempt.Amount ?? ParseMoney(attempt.Label) ?? FindTotal(confirmed || attempt.Page == null ? page?.Text : null);
+            var amount = attempt.Amount ?? ParseMoney(attempt.Label) ?? FindTotal(before) ?? FindTotal(confirmed || attempt.Page == null ? page?.Text : null);
             if (amount is { Usd: <= 0 }) return null; // a free order
             if (amount == null || sure == Sureness.Unclear && !confirmed)
-                return Note(call, attempt, attempt.Tab?.Url ?? tab?.Url, "looks to have been placed", amount);
+                return Note(call, attempt.Label, attempt.Tab?.Url ?? tab?.Url, "looks to have been placed", amount);
 
-            string where = HostOf(attempt.Tab?.Url) ?? HostOf(tab?.Url) ?? "an unidentified page";
-            string description = $"charged automatically when {call.AgentID} pressed "
-                + (string.IsNullOrWhiteSpace(attempt.Label) ? "the order button" : $"'{Short(attempt.Label)}'")
-                + $" on {where} ({amount}{(confirmed ? ", order confirmed" : "")})";
-            bool charged = ledger.Book(call.StewardID, call.AgentID, HostOf(attempt.Tab?.Url) ?? "", amount.Usd, amount.Currency != "USD", confirmed,
-                description, DateTime.UtcNow, () => call.Charge(amount.Usd, description));
-            var (spent, budget) = call.ReadBudget();
-            return charged
-                ? $"MONEY: {amount} was charged to the money budget for this purchase (${spent:0.00} of ${budget:0.00} used). It is already recorded, so record_money_spend is not needed for it."
-                : $"MONEY: this purchase ({amount}) is already on the money budget; it was not charged again.";
+            return Charge(call, site, amount, amount.Currency != "USD", confirmed,
+                Describe(call, attempt.Label, HostOf(attempt.Tab?.Url) ?? HostOf(tab?.Url), amount, confirmed ? ", order confirmed" : ""));
         }
 
-        private string? Note(Call call, Attempt attempt, string? url, string what, Money? amount = null)
+        private static string Quoted(string? label) => string.IsNullOrWhiteSpace(label) ? "the order button" : $"'{Short(label)}'";
+
+        private static string Describe(Call call, string? label, string? host, Money? amount, string outcome) =>
+            $"charged automatically when {call.AgentID} pressed {Quoted(label)} on {(string.IsNullOrEmpty(host) ? "an unidentified page" : host)}"
+            + (amount == null ? "" : $" ({amount}{outcome})");
+
+        private string Charge(Call call, string site, Money amount, bool approximate, bool confirmed, string description)
+        {
+            double charged = ledger.Book(call.StewardID, call.AgentID, site, amount.Usd, approximate, confirmed,
+                description, DateTime.UtcNow, due => call.Charge(due, description));
+            var (spent, budget) = call.ReadBudget();
+            return charged <= 0
+                ? $"MONEY: this purchase ({amount}) is already on the money budget; it was not charged again."
+                : (charged < amount.Usd - 0.005
+                    ? $"MONEY: ${charged:0.00} more was charged to the money budget, because this purchase now comes to {amount}"
+                    : $"MONEY: {amount} was charged to the money budget for this purchase")
+                + $" (${spent:0.00} of ${budget:0.00} used). It is already recorded, so record_money_spend is not needed for it.";
+        }
+
+        /// <summary>Whether the page left by a press still asks for it: the same button, or another that
+        /// places an order, on the page of the press or on another step of the checkout.</summary>
+        private static bool StillOffers(PageView page, string url, string pressedOn, string? label, bool inFrame)
+        {
+            static string Page(string u) => Uri.TryCreate(u, UriKind.Absolute, out var uri) ? uri.GetLeftPart(UriPartial.Path) : u;
+            bool checkout = IsCheckoutUrl(url);
+            if (!checkout && Page(url) != Page(pressedOn)) return false;
+            static string Start(string? text)
+            {
+                string clean = Regex.Replace(text ?? "", @"\s+", " ").Trim().ToLowerInvariant();
+                return clean.Length <= 60 ? clean : clean[..60]; // as long as PageView keeps a button's label
+            }
+            string pressed = Start(label);
+            return inFrame && page.PaymentFrame
+                || page.Buttons.Any(b => LabelKind(b, checkout) == PurchaseLabel.Commit || pressed.Length > 0 && Start(b) == pressed);
+        }
+
+        /// <summary>
+        /// Looks once more at the agent's presses that had not placed their order, before its next desktop
+        /// call changes the page, and charges those that turn out to have. Returns a line for the agent, or
+        /// null when there is nothing to say. Once the agent has pressed something else, only a confirmation
+        /// on the shop's own site counts; once it leaves the page itself, nothing does.
+        /// </summary>
+        public async Task<string?> LookAgainAsync(Call call)
+        {
+            var waiting = ledger.Waiting(call.StewardID, call.AgentID, DateTime.UtcNow);
+            if (waiting.Count == 0) return null;
+            var tabs = await call.ReadTabs();
+            var lines = new List<string>();
+            foreach (var press in waiting)
+            {
+                if (press.Watch is not { } watch) continue;
+                var tab = tabs?.FirstOrDefault(t => t.ID == watch.TabID);
+                var page = tab == null ? null : await call.ReadPage(tab);
+                if (page != null)
+                {
+                    bool moved = tab!.Url != watch.Url;
+                    bool confirmed = SaysConfirmed(page.Text) && (moved || !watch.SaidConfirmed)
+                        && (!watch.Acted || SiteOf(HostOf(tab.Url) ?? "") == SiteOf(press.Site));
+                    bool wentThrough = !watch.Acted && !SaysFailed(page.Text) && !StillOffers(page, tab.Url, watch.Url, watch.Label, watch.InFrame);
+                    if (confirmed || wentThrough)
+                    {
+                        var amount = press.Usd > 0 ? new Money(press.Usd, "USD", press.Usd) : FindTotal(page.Text);
+                        if (amount is { Usd: > 0 })
+                            lines.Add(Charge(call, press.Site, amount, press.Approximate || amount.Currency != "USD", confirmed,
+                                Describe(call, watch.Label, press.Site, amount, confirmed ? ", order confirmed later" : ", the page moved on later")));
+                        else
+                        {
+                            ledger.MovedOn(call.StewardID, press, left: true);
+                            if (amount == null) lines.Add(Note(call, watch.Label, "https://" + press.Site, "looks to have been placed"));
+                        }
+                        continue;
+                    }
+                }
+                if (LeavesPage(call.ToolName, call.Args)) ledger.MovedOn(call.StewardID, press, left: true);
+                else if (IsCommitInput(call.ToolName, call.Args)) ledger.MovedOn(call.StewardID, press, left: false);
+            }
+            return lines.Count == 0 ? null : string.Join("\n", lines);
+        }
+
+        private string Note(Call call, string? label, string? url, string what, Money? amount = null)
         {
             string host = HostOf(url) ?? "an unidentified page";
             string path = Uri.TryCreate(url, UriKind.Absolute, out var uri) ? uri.AbsolutePath : "";
             string advice = "Check the order on the page. If money was spent, call record_money_spend once with the exact amount.";
             if (ledger.ShouldNotify(call.StewardID, host + path, DateTime.UtcNow))
                 call.Notify($"Purchase of unknown amount: {call.AgentID} pressed "
-                    + (string.IsNullOrWhiteSpace(attempt.Label) ? "a control" : $"'{Short(attempt.Label)}'")
+                    + (string.IsNullOrWhiteSpace(label) ? "a control" : $"'{Short(label)}'")
                     + $" on {host}{Short(path)} and an order {what}"
                     + (amount == null ? "." : $"; the page showed {amount}.")
                     + " Nothing was charged to the money budget; the agent was told to record the exact amount.");

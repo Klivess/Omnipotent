@@ -129,6 +129,8 @@ namespace Omnipotent.Services.Demiurge
         internal sealed record PageView(string Url, string Text, IReadOnlyList<string> Buttons, string? FocusLabel, bool PaymentFrame)
         {
             public bool OffersPurchase => PaymentFrame || Buttons.Any(StewardSensitiveInputPolicy.IsPurchaseText);
+            /// <summary>One of its buttons places an order, rather than leading to a checkout.</summary>
+            public bool OffersCommit => Buttons.Any(b => StewardSensitiveInputPolicy.LabelKind(b) == StewardSensitiveInputPolicy.PurchaseLabel.Commit);
         }
 
         /// <summary>Run in an isolated world by the browser helper. Reads text and button labels only;
@@ -181,21 +183,6 @@ namespace Omnipotent.Services.Demiurge
                 return new PageView(url, title + "\n" + text.GetString(), buttons,
                     value.TryGetProperty("focus", out var focus) && focus.ValueKind == JsonValueKind.String ? focus.GetString() : null,
                     value.TryGetProperty("paymentFrame", out var frame) && frame.ValueKind == JsonValueKind.True);
-            }
-            catch (JsonException) { return null; }
-        }
-
-        /// <summary>The control name in the helper's answer to op=locate; null when it found none.</summary>
-        internal static string? ParseLocatedLabel(string? helperJson)
-        {
-            if (string.IsNullOrWhiteSpace(helperJson)) return null;
-            try
-            {
-                using var document = JsonDocument.Parse(helperJson);
-                var root = document.RootElement;
-                if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("control", out var control)
-                    || control.ValueKind != JsonValueKind.Object) return null;
-                return control.TryGetProperty("name", out var name) && name.ValueKind == JsonValueKind.String ? name.GetString() : "";
             }
             catch (JsonException) { return null; }
         }
