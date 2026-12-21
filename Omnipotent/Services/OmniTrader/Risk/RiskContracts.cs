@@ -168,10 +168,12 @@ namespace Omnipotent.Services.OmniTrader.Risk
         /// <summary>Signed quantity held per <see cref="PositionKey"/>, from the internal book, for
         /// telling an order that closes a position from one that opens or adds.</summary>
         public Dictionary<string, decimal> HeldQuantity { get; init; } = new(StringComparer.OrdinalIgnoreCase);
-        /// <summary>Rate from a currency (upper-case) into the reporting currency, for comparing funds
-        /// in one currency with an order priced in another.</summary>
+        /// <summary>Rate from a currency (<see cref="CurrencyKey"/>) into the reporting currency, for
+        /// comparing funds in one currency with an order priced in another.</summary>
         public Dictionary<string, decimal> RatesToReporting { get; init; } = new(StringComparer.OrdinalIgnoreCase);
 
+        /// <summary>A currency code in upper case. "GBp" is pence, which upper-casing alone would turn into pounds.</summary>
+        public static string CurrencyKey(string currency) => currency == "GBp" ? "GBX" : currency.ToUpperInvariant();
         public static string AccountKey(VenueId venue, TradingEnvironment environment) => $"{venue}|{environment}";
         public static string PositionKey(string instrumentId, VenueId venue, TradingEnvironment environment) => $"{instrumentId}|{venue}|{environment}";
 

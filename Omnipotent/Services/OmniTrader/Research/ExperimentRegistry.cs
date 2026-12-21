@@ -16,8 +16,9 @@ namespace Omnipotent.Services.OmniTrader.Research
         public required string Id { get; init; }
         public required string Name { get; set; }
         public required string StrategyClass { get; init; }
-        /// <summary>The registered version the attached backtest tested: the newest one that existed
-        /// when the job was queued. Null when none did, and then it is evidence for no version.</summary>
+        /// <summary>The registered version the attached backtest tested: the one its class pins ("@v3"),
+        /// or for an unpinned class the newest that existed when the job was queued. Null when that is
+        /// no registered version, and then it is evidence for none.</summary>
         public int? StrategyVersion { get; set; }
         public string Hypothesis { get; set; } = "";
         public ExperimentStatus Status { get; set; } = ExperimentStatus.Draft;
@@ -126,14 +127,22 @@ namespace Omnipotent.Services.OmniTrader.Research
             if (job != null && !string.Equals(ClassKey(job.StrategyClass), ClassKey(experiment.StrategyClass), StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException(
                     $"Backtest {jobId} ran {job.StrategyClass}, not {experiment.StrategyClass}; it cannot be evidence for this experiment.");
+            int? ran = job == null ? null : PinnedVersion(job.StrategyClass);
+            int? asked = PinnedVersion(experiment.StrategyClass);
+            if (job != null && asked != null && ran != asked)
+                throw new InvalidOperationException(
+                    $"Backtest {jobId} ran {job.StrategyClass}, not the version {experiment.StrategyClass} this experiment is about.");
             if (!experiment.JobIds.Contains(jobId)) experiment.JobIds.Add(jobId);
 
             if (job?.Result is { } result)
             {
-                experiment.StrategyVersion = (await versions.ListAsync(experiment.StrategyClass, ct))
-                    .Where(v => v.CreatedUtc <= job.QueuedUtc)
-                    .OrderByDescending(v => v.Version)
-                    .FirstOrDefault()?.Version;
+                var registered = await versions.ListAsync(experiment.StrategyClass, ct);
+                // Versions registered under a pinned name are all of that one pinned strategy.
+                experiment.StrategyVersion = ran != null && asked == null
+                    ? registered.FirstOrDefault(v => v.Version == ran)?.Version
+                    : registered.Where(v => v.CreatedUtc <= job.QueuedUtc)
+                        .OrderByDescending(v => v.Version)
+                        .FirstOrDefault()?.Version;
                 experiment.Results["TotalPnLPercent"] = (double)result.TotalPnLPercent;
                 experiment.Results["SharpeRatio"] = (double)result.SharpeRatio;
                 experiment.Results["MaxDrawdownPercent"] = (double)result.MaxDrawdownPercent;
@@ -155,6 +164,13 @@ namespace Omnipotent.Services.OmniTrader.Research
         {
             int at = strategyClass.IndexOf('@');
             return (at >= 0 ? strategyClass[..at] : strategyClass).Trim();
+        }
+
+        /// <summary>The version a Studio class name pins ("studio:id@v3" is 3), or null.</summary>
+        private static int? PinnedVersion(string strategyClass)
+        {
+            int at = strategyClass.IndexOf("@v", StringComparison.OrdinalIgnoreCase);
+            return at >= 0 && int.TryParse(strategyClass[(at + 2)..].Trim(), out int version) ? version : null;
         }
 
         public async Task<Experiment?> UpdateAsync(string id, string? name, string? hypothesis, string? notes,

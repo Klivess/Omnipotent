@@ -41,7 +41,7 @@ namespace Omnipotent.Services.OmniTrader.Risk
             EvaluateOrderValidity(rules, proposal, instrument, capabilities, price);
             EvaluateTradeRisk(rules, proposal, notional, limits, reducing);
             EvaluateStrategyRisk(rules, proposal, portfolio, limits, reducing);
-            EvaluateVenueRisk(rules, proposal, instrument, capabilities, portfolio, notional);
+            EvaluateVenueRisk(rules, proposal, instrument, capabilities, portfolio, notional, reducing);
             var projection = EvaluatePortfolioRisk(rules, proposal, portfolio, limits, signedNotional, notional, reducing);
             EvaluateOperationalRisk(rules, operations, limits, reducing);
 
@@ -213,7 +213,13 @@ namespace Omnipotent.Services.OmniTrader.Risk
         private static void EvaluateTradeRisk(List<RiskRuleResult> rules, TradeProposal proposal,
             decimal notional, RiskLimits limits, bool reducing)
         {
-            if (notional > limits.MaxOrderNotional)
+            // A position may be larger than one order's cap, and it must still be closable in one order:
+            // past the cap a closing order asks for approval, as any large order does.
+            if (reducing && notional > limits.MaxOrderNotional)
+                rules.Add(RiskRuleResult.Soft(RiskLayer.TradeRisk, "order.notional_soft",
+                    $"Closing order notional {notional:F2} exceeds the order cap {limits.MaxOrderNotional:F2} and needs approval.",
+                    notional, limits.MaxOrderNotional));
+            else if (notional > limits.MaxOrderNotional)
                 rules.Add(RiskRuleResult.Hard(RiskLayer.TradeRisk, "order.notional",
                     $"Order notional {notional:F2} exceeds the hard cap {limits.MaxOrderNotional:F2}.",
                     notional, limits.MaxOrderNotional));
@@ -283,7 +289,7 @@ namespace Omnipotent.Services.OmniTrader.Risk
 
         // ── layer 5: venue risk ───────────────────────────────────────────────────
         private static void EvaluateVenueRisk(List<RiskRuleResult> rules, TradeProposal proposal,
-            Instrument? instrument, VenueCapabilities capabilities, RiskPortfolioState portfolio, decimal notional)
+            Instrument? instrument, VenueCapabilities capabilities, RiskPortfolioState portfolio, decimal notional, bool reducing)
         {
             // Inventory and funds come from the proposal's own venue and environment. With no breakdown
             // (a hand-built state) the flat figures stand in; an account that could not be read has
@@ -301,7 +307,11 @@ namespace Omnipotent.Services.OmniTrader.Risk
             if (capabilities.Exposure == ExposureKind.Inventory && proposal.Side == OrderSide.Sell)
             {
                 string asset = instrument?.BaseAsset ?? "";
-                decimal free = freeInventory != null && freeInventory.TryGetValue(asset, out var f) ? f : 0m;
+                // Kraken reports holdings by asset (BTC), Trading 212 by its own ticker (AAPL_US_EQ).
+                string? venueSymbol = instrument?.MappingFor(proposal.Venue)?.VenueSymbol;
+                decimal free = 0m;
+                if (freeInventory != null && !(venueSymbol != null && freeInventory.TryGetValue(venueSymbol, out free)))
+                    freeInventory.TryGetValue(asset, out free);
                 if (proposal.Quantity > free)
                     rules.Add(RiskRuleResult.Hard(RiskLayer.VenueRisk, "inventory.insufficient",
                         capabilities.SupportsShort
@@ -327,7 +337,10 @@ namespace Omnipotent.Services.OmniTrader.Risk
                     rules.Add(RiskRuleResult.Pass(RiskLayer.VenueRisk, funds == null ? "cash.not_reported" : "cash.no_rate"));
             }
 
-            if (capabilities.Exposure == ExposureKind.Derivative && proposal.Side == OrderSide.Buy)
+            // Closing a CFD releases margin, so a stretched account must be able to do it with no free funds.
+            if (capabilities.Exposure == ExposureKind.Derivative && reducing)
+                rules.Add(RiskRuleResult.Pass(RiskLayer.VenueRisk, "margin.reduces_position"));
+            else if (capabilities.Exposure == ExposureKind.Derivative && proposal.Side == OrderSide.Buy)
             {
                 if (funds is { } available && needed is { } exposure)
                 {
@@ -352,9 +365,11 @@ namespace Omnipotent.Services.OmniTrader.Risk
         /// reporting currency. Null when either rate is missing.</summary>
         private static decimal? InCurrency(decimal amount, string from, string to, IReadOnlyDictionary<string, decimal> ratesToReporting)
         {
-            if (string.Equals(from, to, StringComparison.OrdinalIgnoreCase)) return amount;
-            if (ratesToReporting.TryGetValue(from.ToUpperInvariant(), out var fromRate)
-                && ratesToReporting.TryGetValue(to.ToUpperInvariant(), out var toRate) && toRate > 0m)
+            from = RiskPortfolioState.CurrencyKey(from);
+            to = RiskPortfolioState.CurrencyKey(to);
+            if (from == to) return amount;
+            if (ratesToReporting.TryGetValue(from, out var fromRate)
+                && ratesToReporting.TryGetValue(to, out var toRate) && toRate > 0m)
                 return amount * fromRate / toRate;
             return null;
         }

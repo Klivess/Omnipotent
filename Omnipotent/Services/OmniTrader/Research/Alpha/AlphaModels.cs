@@ -220,12 +220,6 @@ namespace Omnipotent.Services.OmniTrader.Research.Alpha
         public bool Enabled { get; set; } = true;
         public bool IngestEnabled { get; set; } = true;
         public bool AgentEnabled { get; set; } = true;
-        /// <summary>
-        /// Whether the schedule may start KliveAgent runs on its own. Off by default: a brief carries
-        /// paper text anyone can publish, and an unattended KliveAgent run still has its host shell and
-        /// in-process code tools. With it off, papers queue and Klives starts the runs from the page.
-        /// </summary>
-        public bool UnattendedAgentRuns { get; set; } = false;
         public bool AutoEvaluate { get; set; } = true;
         public bool NotifyPromising { get; set; } = true;
         public double IngestEveryHours { get; set; } = 6;

@@ -151,24 +151,35 @@ namespace Omnipotent.Services.OmniTrader.Screening
         }
 
         /// <summary>
-        /// Writes what a check learned onto the alert as it is stored now. Returns false, writing
-        /// nothing, when the alert was deleted, disabled or given a different question while the check
-        /// ran: that check's result no longer belongs to it.
+        /// Writes what a check learned onto the alert as it is stored now, and returns that record.
+        /// Null, with nothing written, when the alert was deleted, disabled or given a different question
+        /// while the check ran: that check's result no longer belongs to it. Whether it fires, expires or
+        /// switches itself off is decided from the stored record, so an edit made meanwhile stands.
         /// </summary>
-        private async Task<bool> CommitCheckAsync(MarketAlert checkedCopy, bool disable, CancellationToken ct)
+        private async Task<(MarketAlert? Alert, bool Fired)> CommitCheckAsync(MarketAlert checkedCopy, DateTime now,
+            Func<AlertMode, bool>? fires, CancellationToken ct)
         {
             await writeGate.WaitAsync(ct);
             try
             {
                 var current = await alerts.GetAsync(checkedCopy.Id, ct);
-                if (current == null || !current.Enabled || !SameQuestion(current, checkedCopy)) return false;
+                if (current == null || !current.Enabled || !SameQuestion(current, checkedCopy)) return (null, false);
                 CopyRunState(checkedCopy, current);
-                if (disable) current.Enabled = false;
+                bool fired = fires != null && fires(current.Mode);
+                if (fired)
+                {
+                    current.LastTriggeredUtc = now;
+                    current.TriggerCount++;
+                    if (current.Mode == AlertMode.Once) current.Enabled = false;
+                }
+                if (Expired(current, now)) current.Enabled = false;
                 await alerts.UpsertAsync(current, ct);
-                return true;
+                return (current, fired);
             }
             finally { writeGate.Release(); }
         }
+
+        private static bool Expired(MarketAlert a, DateTime now) => a.ExpiresUtc is { } exp && now >= exp;
 
         /// <summary>Evaluate a condition on the latest closed bars without recording anything.</summary>
         public async Task<(bool? Value, DateTime? BarUtc, double? Close, int TrueBars, int Bars, string? Error)> TestAsync(MarketAlert a, CancellationToken ct = default)
@@ -222,7 +233,7 @@ namespace Omnipotent.Services.OmniTrader.Screening
                     {
                         a.LastError = ex.Message;
                         a.LastCheckedUtc = now;
-                        await CommitCheckAsync(a, disable: false, ct);
+                        await CommitCheckAsync(a, now, fires: null, ct);
                     }
                 }
             }
@@ -232,55 +243,50 @@ namespace Omnipotent.Services.OmniTrader.Screening
         private async Task CheckAsync(MarketAlert a, DateTime now, CancellationToken ct)
         {
             a.LastCheckedUtc = now;
-            if (a.ExpiresUtc is { } exp && now >= exp)
+            if (Expired(a, now))
             {
-                await CommitCheckAsync(a, disable: true, ct);
+                await CommitCheckAsync(a, now, fires: null, ct);
                 return;
             }
             var compiled = FormulaCompiler.Compile(a.Condition);
             var bars = await marketData.GetHistoricalCandlesAsync(a.Symbol, a.Interval, Math.Clamp(compiled.Lookback + 60, 100, 5000), ct);
-            if (bars.Count == 0) { a.LastError = "no bars"; await CommitCheckAsync(a, disable: false, ct); return; }
+            if (bars.Count == 0) { a.LastError = "no bars"; await CommitCheckAsync(a, now, fires: null, ct); return; }
             var lastBar = bars[^1];
-            if (a.LastBarUtc == lastBar.Timestamp) { await CommitCheckAsync(a, disable: false, ct); return; }
+            if (a.LastBarUtc == lastBar.Timestamp) { await CommitCheckAsync(a, now, fires: null, ct); return; }
 
             var values = await EvaluateAsync(compiled, bars, a.Interval, ct);
             double v = values[^1];
             bool? value = TA.IsNum(v) ? v == 1 : null;
-            bool fire = value == true && a.Mode switch
+            bool? previous = a.LastValue;
+            bool Fires(AlertMode mode) => value == true && mode switch
             {
                 AlertMode.EveryBar => true,
                 AlertMode.Once => true,
                 // First evaluation of an OnChange alert only fires on a genuine edge in the data.
-                AlertMode.OnChange => a.LastValue.HasValue ? a.LastValue == false : values.Length > 1 && values[^2] == 0,
+                AlertMode.OnChange => previous.HasValue ? previous == false : values.Length > 1 && values[^2] == 0,
                 _ => false
             };
             a.LastBarUtc = lastBar.Timestamp;
             a.LastValue = value;
             a.LastError = null;
-            if (fire)
+            // Committed before anything is sent, and sent from the stored record: an alert edited, muted
+            // or deleted during the check is notified as it is now, or not at all.
+            var (stored, fired) = await CommitCheckAsync(a, now, Fires, ct);
+            if (stored == null || !fired) return;
+            var e = new AlertEvent
             {
-                a.LastTriggeredUtc = now;
-                a.TriggerCount++;
-            }
-            // Committed before anything is sent: an alert edited or deleted during the check stays quiet.
-            if (!await CommitCheckAsync(a, disable: fire && a.Mode == AlertMode.Once, ct)) return;
-            if (fire)
+                AlertId = stored.Id, AlertName = stored.Name, Symbol = stored.Symbol, Condition = stored.Condition,
+                BarUtc = lastBar.Timestamp, Close = (double)lastBar.Close, Message = stored.Message
+            };
+            await events.UpsertAsync(e, ct);
+            if (stored.Notify)
             {
-                var e = new AlertEvent
+                try
                 {
-                    AlertId = a.Id, AlertName = a.Name, Symbol = a.Symbol, Condition = a.Condition,
-                    BarUtc = lastBar.Timestamp, Close = (double)lastBar.Close, Message = a.Message
-                };
-                await events.UpsertAsync(e, ct);
-                if (a.Notify)
-                {
-                    try
-                    {
-                        await notify($"🔔 {a.Name}: {a.Symbol} {CandleClock.Short(a.Interval)} close {e.Close:G8} — {a.Condition}"
-                            + (string.IsNullOrWhiteSpace(a.Message) ? "" : $"\n{a.Message}"));
-                    }
-                    catch (Exception ex) { err($"alert {a.Id} notify", ex); }
+                    await notify($"🔔 {stored.Name}: {stored.Symbol} {CandleClock.Short(stored.Interval)} close {e.Close:G8} — {stored.Condition}"
+                        + (string.IsNullOrWhiteSpace(stored.Message) ? "" : $"\n{stored.Message}"));
                 }
+                catch (Exception ex) { err($"alert {stored.Id} notify", ex); }
             }
         }
 

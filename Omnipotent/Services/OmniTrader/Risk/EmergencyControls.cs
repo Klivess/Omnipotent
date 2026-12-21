@@ -27,6 +27,8 @@ namespace Omnipotent.Services.OmniTrader.Risk
         public DateTime? SafeModeSinceUtc { get; set; }
         public string? SafeModeTriggeredBy { get; set; }
         public string? SafeModeTrigger { get; set; }
+        /// <summary>Automatic checks already recorded in this safe-mode episode.</summary>
+        public List<string> SafeModeKinds { get; set; } = new();
     }
 
     /// <summary>
@@ -46,8 +48,10 @@ namespace Omnipotent.Services.OmniTrader.Risk
         public string? SafeModeReason { get; private set; }
         public DateTime? SafeModeSinceUtc { get; private set; }
         public string? SafeModeTriggeredBy { get; private set; }
-        /// <summary>Which automatic check tripped safe mode ("daily_loss", "drawdown", …); null when set by hand.</summary>
+        /// <summary>Which automatic check the reason came from ("daily_loss", "drawdown", …); null when set by hand.</summary>
         public string? SafeModeTrigger { get; private set; }
+        private readonly HashSet<string> safeModeKinds = new(StringComparer.OrdinalIgnoreCase);
+        private readonly object safeModeLock = new();
 
         /// <summary>
         /// Where switch and safe-mode changes are stored. Without it they live only in memory and a
@@ -59,27 +63,36 @@ namespace Omnipotent.Services.OmniTrader.Risk
 
         public EmergencyControls(Action<string, string>? onChange = null) => this.onChange = onChange;
 
-        public EmergencyControlsState ExportState() => new()
+        public EmergencyControlsState ExportState()
         {
-            Switches = switches.Values.ToList(),
-            SafeModeActive = SafeModeActive,
-            SafeModeReason = SafeModeReason,
-            SafeModeSinceUtc = SafeModeSinceUtc,
-            SafeModeTriggeredBy = SafeModeTriggeredBy,
-            SafeModeTrigger = SafeModeTrigger
-        };
+            lock (safeModeLock)
+                return new()
+                {
+                    Switches = switches.Values.ToList(),
+                    SafeModeActive = SafeModeActive,
+                    SafeModeReason = SafeModeReason,
+                    SafeModeSinceUtc = SafeModeSinceUtc,
+                    SafeModeTriggeredBy = SafeModeTriggeredBy,
+                    SafeModeTrigger = SafeModeTrigger,
+                    SafeModeKinds = safeModeKinds.ToList()
+                };
+        }
 
         /// <summary>Put back stored switches and safe mode. Adds to what is set now and never clears anything.</summary>
         public void RestoreState(EmergencyControlsState state)
         {
             foreach (var s in state.Switches) switches.TryAdd(s.Key, s);
-            if (state.SafeModeActive && !SafeModeActive)
+            lock (safeModeLock)
             {
-                SafeModeActive = true;
-                SafeModeReason = state.SafeModeReason;
-                SafeModeSinceUtc = state.SafeModeSinceUtc ?? DateTime.UtcNow;
-                SafeModeTriggeredBy = state.SafeModeTriggeredBy;
-                SafeModeTrigger = state.SafeModeTrigger;
+                if (state.SafeModeActive && !SafeModeActive)
+                {
+                    SafeModeActive = true;
+                    SafeModeReason = state.SafeModeReason;
+                    SafeModeSinceUtc = state.SafeModeSinceUtc ?? DateTime.UtcNow;
+                    SafeModeTriggeredBy = state.SafeModeTriggeredBy;
+                    SafeModeTrigger = state.SafeModeTrigger;
+                    safeModeKinds.UnionWith(state.SafeModeKinds);
+                }
             }
             if (state.Switches.Count > 0 || state.SafeModeActive)
                 onChange?.Invoke("emergency_state_restored",
@@ -103,36 +116,60 @@ namespace Omnipotent.Services.OmniTrader.Risk
 
         public IReadOnlyList<KillSwitch> Active => switches.Values.OrderByDescending(s => s.TriggeredUtc).ToList();
 
-        /// <summary>Trip safe mode. Automated proposals stop firm-wide until it is explicitly cleared.
-        /// <paramref name="trigger"/> names a repeating automatic check: while safe mode is already on for
-        /// that check, a new figure updates the reason only, so the trip keeps its first time and is
-        /// recorded once rather than at every pass.</summary>
+        /// <summary>
+        /// Trip safe mode. Automated proposals stop firm-wide until it is explicitly cleared.
+        ///
+        /// Several automatic checks repeat for as long as their condition lasts, some describing the
+        /// same condition in different words. While safe mode is on, each kind of check
+        /// (<paramref name="trigger"/>, or who called when it names none) is recorded once until safe
+        /// mode is cleared, and none of them moves the time it was first tripped. A hold set by hand
+        /// keeps its own reason.
+        /// </summary>
         public void EnterSafeMode(string reason, string triggeredBy, bool automatic = false, string? trigger = null)
         {
-            if (SafeModeActive && SafeModeReason == reason) return;
-            if (SafeModeActive && trigger != null && SafeModeTrigger == trigger)
+            lock (safeModeLock)
             {
-                SafeModeReason = reason;
-                return;
+                if (SafeModeActive && SafeModeReason == reason) return;
+                string? kind = automatic ? trigger ?? triggeredBy : null;
+                if (SafeModeActive && kind != null)
+                {
+                    bool firstOfKind = safeModeKinds.Add(kind);
+                    if (SafeModeTrigger != null && (firstOfKind || SafeModeTrigger == kind))
+                    {
+                        SafeModeReason = reason;
+                        SafeModeTriggeredBy = triggeredBy;
+                        SafeModeTrigger = kind;
+                    }
+                    if (!firstOfKind) return;
+                }
+                else
+                {
+                    SafeModeActive = true;
+                    SafeModeReason = reason;
+                    SafeModeSinceUtc = DateTime.UtcNow;
+                    SafeModeTriggeredBy = triggeredBy;
+                    SafeModeTrigger = kind;
+                    if (kind != null) safeModeKinds.Add(kind);
+                }
             }
-            SafeModeActive = true;
-            SafeModeReason = reason;
-            SafeModeSinceUtc = DateTime.UtcNow;
-            SafeModeTriggeredBy = triggeredBy;
-            SafeModeTrigger = trigger;
             onChange?.Invoke("safe_mode_entered", $"{reason} (by {triggeredBy}{(automatic ? ", automatic" : "")})");
             QueuePersist();
         }
 
         public void ExitSafeMode(string clearedBy)
         {
-            if (!SafeModeActive) return;
-            SafeModeActive = false;
-            string was = SafeModeReason ?? "";
-            SafeModeReason = null;
-            SafeModeSinceUtc = null;
-            SafeModeTriggeredBy = null;
-            SafeModeTrigger = null;
+            string was;
+            lock (safeModeLock)
+            {
+                if (!SafeModeActive) return;
+                SafeModeActive = false;
+                was = SafeModeReason ?? "";
+                SafeModeReason = null;
+                SafeModeSinceUtc = null;
+                SafeModeTriggeredBy = null;
+                SafeModeTrigger = null;
+                safeModeKinds.Clear();
+            }
             onChange?.Invoke("safe_mode_cleared", $"cleared by {clearedBy} (was: {was})");
             QueuePersist();
         }

@@ -242,28 +242,9 @@ namespace Omnipotent.Services.OmniTrader.Research.Alpha
             return n;
         }
 
-        private bool unattendedHeldLogged;
-
-        /// <summary>
-        /// A scheduled run is held unless <see cref="AlphaSettings.UnattendedAgentRuns"/> is on: the brief
-        /// carries third-party paper text to a KliveAgent run that keeps its host tools, so it starts only
-        /// when Klives starts it from the page (trigger "manual") or has opted in.
-        /// </summary>
-        private bool HoldUnattended(string trigger)
-        {
-            if (trigger != "schedule" || settings.UnattendedAgentRuns) return false;
-            if (!unattendedHeldLogged)
-            {
-                unattendedHeldLogged = true;
-                log("Alpha Lab: scheduled KliveAgent runs are held (UnattendedAgentRuns is off); papers stay queued for a run started from the page.");
-            }
-            return true;
-        }
-
         /// <summary>Pick the best unanalysed papers and send them to KliveAgent. Returns null when nothing was sent.</summary>
         public async Task<AlphaRun?> DispatchAsync(string trigger, CancellationToken ct = default, IReadOnlyList<string>? paperIds = null)
         {
-            if (HoldUnattended(trigger)) return null;
             if (agentBusy || !await dispatchGate.WaitAsync(0, ct)) return null;
             try
             {
@@ -316,7 +297,6 @@ namespace Omnipotent.Services.OmniTrader.Research.Alpha
         public async Task<AlphaRun?> SynthesiseAsync(string trigger, CancellationToken ct = default,
             IReadOnlyList<string>? paperIds = null, IReadOnlyList<string>? ideaIds = null, string? note = null)
         {
-            if (HoldUnattended(trigger)) return null;
             if (agentBusy || !await dispatchGate.WaitAsync(0, ct)) return null;
             try
             {
@@ -862,6 +842,10 @@ namespace Omnipotent.Services.OmniTrader.Research.Alpha
                 {
                     latest.Evaluation = c.Evaluation;
                     latest.Score = c.Score;
+                    // What was tested: deploying "as tested" pins this version and these symbols.
+                    latest.StrategyVersion = c.StrategyVersion;
+                    latest.StrategyKind = c.StrategyKind;
+                    latest.TestSymbols = c.TestSymbols;
                     // A status the operator set while this ran stands.
                     if (latest.Status == CandidateStatus.Evaluating) latest.Status = c.Status;
                     latest.UpdatedUtc = c.UpdatedUtc;

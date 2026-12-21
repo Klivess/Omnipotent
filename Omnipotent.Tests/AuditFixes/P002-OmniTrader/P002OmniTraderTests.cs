@@ -2,7 +2,9 @@ using Omnipotent.Services.OmniTrader.Backtesting;
 using Omnipotent.Services.OmniTrader.Backtesting.Studies;
 using Omnipotent.Services.OmniTrader.Contracts;
 using Omnipotent.Services.OmniTrader.Instruments;
+using Omnipotent.Services.OmniTrader.Ledger;
 using Omnipotent.Services.OmniTrader.MarketData;
+using Omnipotent.Services.OmniTrader.OrderFlow;
 using Omnipotent.Services.OmniTrader.Persistence;
 using Omnipotent.Services.OmniTrader.Portfolio;
 using Omnipotent.Services.OmniTrader.Research;
@@ -117,6 +119,102 @@ namespace Omnipotent.Tests.AuditFixes.P002_OmniTrader
         }
 
         [Fact]
+        public void ClosingMoreThanTheOrderCap_NeedsApproval_AndOpeningThatMuchIsStillRejected()
+        {
+            // 0.008 BTC at 100,000 is 800: allowed as a position (1,000), over the 500 order cap.
+            var state = new RiskPortfolioState
+            {
+                Equity = 10_000m, PeakEquity = 10_000m, GrossExposure = 800m, NetExposure = 800m,
+                ExposureByInstrument = { ["crypto:BTC/USD"] = 800m },
+                ExposureByVenue = { [VenueId.Kraken] = 800m },
+                HeldQuantity = { [RiskPortfolioState.PositionKey("crypto:BTC/USD", VenueId.Kraken, TradingEnvironment.Live)] = 0.008m },
+                Accounts = { [LiveKraken] = new RiskAccountState { FreeInventory = { ["BTC"] = 0.008m }, AvailableFunds = 10_000m } }
+            };
+            var close = Evaluate(Proposal(OrderSide.Sell, 0.008m), state);
+            Assert.True(close.ReducesExposure);
+            Assert.Equal(RiskVerdict.RequiresApproval, close.Verdict);
+            Assert.Contains(close.Rules, r => r.Rule == "order.notional_soft" && r.Severity == RiskSeverity.Soft);
+
+            var open = Evaluate(Proposal(OrderSide.Buy, 0.008m), state);
+            Assert.Contains(open.Failures, f => f.Rule == "order.notional" && f.Severity == RiskSeverity.Hard);
+        }
+
+        [Fact]
+        public void BuyingBackAShort_NeedsNoFreeMargin()
+        {
+            var index = new Instrument
+            {
+                Id = "index:UK100", DisplayName = "UK 100", AssetClass = AssetClass.Index, BaseAsset = "UK100", QuoteCurrency = "GBP",
+                Exposure = ExposureKind.Derivative,
+                Venues = { new VenueMapping { Venue = VenueId.IG, VenueSymbol = "IX.D.FTSE.DAILY.IP", MarginFactor = 5m, Tradeable = true } }
+            };
+            var caps = new VenueCapabilities
+            {
+                Venue = VenueId.IG, DisplayName = "IG", Exposure = ExposureKind.Derivative, AssetClasses = new[] { AssetClass.Index },
+                SupportsShort = true, SupportsAttachedProtection = true, OrderTypes = new[] { OrderType.Market }
+            };
+            var state = new RiskPortfolioState
+            {
+                Equity = 1_000m, PeakEquity = 1_000m, GrossExposure = 200m, NetExposure = -200m,
+                ExposureByInstrument = { [index.Id] = -200m },
+                ExposureByVenue = { [VenueId.IG] = 200m },
+                HeldQuantity = { [RiskPortfolioState.PositionKey(index.Id, VenueId.IG, TradingEnvironment.Live)] = -2m },
+                Accounts = { [RiskPortfolioState.AccountKey(VenueId.IG, TradingEnvironment.Live)] = new RiskAccountState { AvailableFunds = 0m, Currency = "GBP" } }
+            };
+            TradeProposal Buy(decimal qty) => new()
+            {
+                Id = Guid.NewGuid().ToString("N"), InstrumentId = index.Id, Venue = VenueId.IG, Environment = TradingEnvironment.Live,
+                AccountId = "ig-live", Side = OrderSide.Buy, Type = OrderType.Market, Quantity = qty, DecisionPrice = 100m,
+                Authority = ExecutionAuthority.Automated
+            };
+            var engine = new RiskEngine(Limits);
+
+            var close = engine.Evaluate(Buy(2m), index, caps, Fresh(), state, new RiskOperationalState());
+            Assert.Equal(RiskVerdict.Approved, close.Verdict);
+            Assert.Contains(close.Rules, r => r.Rule == "margin.reduces_position");
+
+            // Buying past flat opens a long, which does need margin.
+            var flip = engine.Evaluate(Buy(3m), index, caps, Fresh(), state, new RiskOperationalState());
+            Assert.Contains(flip.Failures, f => f.Rule == "margin.insufficient");
+        }
+
+        [Fact]
+        public void Trading212Holdings_AreFoundByTheirOwnTicker()
+        {
+            var apple = new Instrument
+            {
+                Id = "equity:AAPL/USD", DisplayName = "Apple", AssetClass = AssetClass.Equity, BaseAsset = "AAPL", QuoteCurrency = "USD",
+                Venues = { new VenueMapping { Venue = VenueId.Trading212, VenueSymbol = "AAPL_US_EQ", Tradeable = true } }
+            };
+            var caps = new VenueCapabilities
+            {
+                Venue = VenueId.Trading212, DisplayName = "Trading 212", Exposure = ExposureKind.Inventory,
+                AssetClasses = new[] { AssetClass.Equity }, OrderTypes = new[] { OrderType.Market }
+            };
+            var state = new RiskPortfolioState
+            {
+                Equity = 1_000m, PeakEquity = 1_000m,
+                Accounts = { [RiskPortfolioState.AccountKey(VenueId.Trading212, TradingEnvironment.Live)] = new RiskAccountState { FreeInventory = { ["AAPL_US_EQ"] = 1m }, Currency = "GBP" } }
+            };
+            RiskDecision Sell(decimal qty) => new RiskEngine(Limits).Evaluate(new TradeProposal
+            {
+                Id = Guid.NewGuid().ToString("N"), InstrumentId = apple.Id, Venue = VenueId.Trading212, Environment = TradingEnvironment.Live,
+                AccountId = "trading212-live", Side = OrderSide.Sell, Type = OrderType.Market, Quantity = qty, DecisionPrice = 200m,
+                Authority = ExecutionAuthority.Automated
+            }, apple, caps, Fresh(), state, new RiskOperationalState());
+
+            Assert.Contains(Sell(1m).Rules, r => r.Rule == "inventory.sufficient");
+            Assert.Contains(Sell(1.5m).Failures, f => f.Rule == "inventory.insufficient");
+        }
+
+        [Fact]
+        public void PenceFundsAreNotReadAsPounds()
+        {
+            Assert.Equal("GBX", RiskPortfolioState.CurrencyKey("GBp"));
+            Assert.Equal("GBP", RiskPortfolioState.CurrencyKey("gbp"));
+        }
+
+        [Fact]
         public void KillSwitchesAndSafeMode_DoNotBlockAReduction()
         {
             var controls = new EmergencyControls();
@@ -195,6 +293,47 @@ namespace Omnipotent.Tests.AuditFixes.P002_OmniTrader
         }
 
         [Fact]
+        public void AutomaticChecksThatAlternate_AreRecordedOncePerKind()
+        {
+            var changes = new List<string>();
+            int persisted = 0;
+            var controls = new EmergencyControls((action, _) => { lock (changes) changes.Add(action); })
+            { Persist = _ => { Interlocked.Increment(ref persisted); return Task.CompletedTask; } };
+            var limits = new RiskLimits { MaxDrawdownPercent = 90m, MaxFirmDailyLoss = 1_000_000m };
+            var portfolio = new RiskPortfolioState { Equity = 100m, PeakEquity = 100m };
+
+            DateTime? since = null;
+            for (int pass = 1; pass <= 4; pass++)
+            {
+                controls.EnterSafeMode($"{pass} unresolved reconciliation break(s) at Kraken", "reconciliation", automatic: true);
+                since ??= controls.SafeModeSinceUtc;
+                Thread.Sleep(5);
+                controls.EvaluateAutomaticTriggers(portfolio, new RiskOperationalState { UnreconciledBreaks = pass }, limits);
+            }
+            Assert.Equal(2, changes.Count(c => c == "safe_mode_entered"));
+            Assert.Equal(since, controls.SafeModeSinceUtc);
+            Assert.Contains("reconciliation break", controls.SafeModeReason);
+            Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref persisted) == 2, 5000));
+
+            // Cleared, the next trip is a new episode.
+            controls.ExitSafeMode("klives");
+            controls.EnterSafeMode("1 unresolved reconciliation break(s) at Kraken", "reconciliation", automatic: true);
+            Assert.Equal(3, changes.Count(c => c == "safe_mode_entered"));
+        }
+
+        [Fact]
+        public void AHoldSetByHand_KeepsItsReasonThroughAutomaticChecks()
+        {
+            var controls = new EmergencyControls();
+            controls.EnterSafeMode("away this week", "klives");
+            var since = controls.SafeModeSinceUtc;
+            Thread.Sleep(5);
+            controls.EnterSafeMode("2 unresolved reconciliation break(s) at Kraken", "reconciliation", automatic: true);
+            Assert.Equal("away this week", controls.SafeModeReason);
+            Assert.Equal(since, controls.SafeModeSinceUtc);
+        }
+
+        [Fact]
         public async Task SwitchesAndSafeMode_AreStoredAndRestored()
         {
             EmergencyControlsState? stored = null;
@@ -226,6 +365,7 @@ namespace Omnipotent.Tests.AuditFixes.P002_OmniTrader
         private readonly BacktestJobQueue queue;
         private readonly StudioService studio;
         private readonly StudyRunner runner;
+        private readonly CancellationTokenSource cts = new();
 
         public P002StoreTests()
         {
@@ -242,6 +382,7 @@ namespace Omnipotent.Tests.AuditFixes.P002_OmniTrader
 
         public void Dispose()
         {
+            cts.Cancel();
             db.Dispose();
             try { File.Delete(dbPath); } catch { }
         }
@@ -250,25 +391,61 @@ namespace Omnipotent.Tests.AuditFixes.P002_OmniTrader
             => new(db, studio, new CandidateEvaluator(studio, queue, jobs, runner, registry), ask, _ => Task.CompletedTask, _ => { }, (_, _) => { });
 
         [Fact]
-        public async Task ScheduledAgentRuns_AreHeldUntilKlivesOptsIn()
+        public async Task ScheduledRuns_ReachTheAgentOnDefaultSettings()
         {
-            int asked = 0;
-            var lab = Lab((_, _, _) => { Interlocked.Increment(ref asked); return Task.FromResult<string?>("ok"); });
+            var briefs = new System.Collections.Concurrent.ConcurrentQueue<string>();
+            var lab = Lab((brief, _, _) => { briefs.Enqueue(brief); return Task.FromResult<string?>("ok"); });
             await lab.LoadAsync();
-            Assert.False(lab.Settings.UnattendedAgentRuns);
-            await lab.AddPaperAsync("Momentum in crypto", "Past returns predict future returns.", "https://example.org/m", "klives");
+            var paper = await lab.AddPaperAsync("Trend following in cryptocurrency markets",
+                "We backtest a trend-following moving average crossover on bitcoin with transaction costs and report the Sharpe ratio out-of-sample.",
+                "https://example.org/m", "klives");
+
+            var run = await lab.DispatchAsync("schedule");
+            Assert.NotNull(run);
+            Assert.Contains(paper.Id, run!.PaperIds);
+            for (int i = 0; i < 200 && briefs.IsEmpty; i++) await Task.Delay(25);
+            var sent = Assert.Single(briefs);
+            Assert.Contains(paper.Id, sent);
+            Assert.Contains(AlphaLab.UntrustedNote, sent);
+        }
+
+        [Fact]
+        public async Task Reevaluation_StoresTheVersionAndSymbolsItTested()
+        {
+            foreach (var symbol in new[] { "AAAUSDT", "BBBUSDT" }) await SeedDailyBars(symbol, 900);
+            queue.Start();
+            runner.Start(cts.Token);
+            var lab = Lab((_, _, _) => Task.FromResult<string?>("ok"));
+            await lab.LoadAsync();
             var settings = lab.Settings;
-            settings.UseArxiv = false;
-            settings.UseOpenAlex = false;
+            settings.EvaluationBars = 400;
+            settings.CryptoTestSymbols = new List<string> { "AAAUSDT", "BBBUSDT" };
+            settings.IngestEnabled = settings.AgentEnabled = false;
             await lab.SaveSettingsAsync(settings);
+            var paper = await lab.AddPaperAsync("Trend following in cryptocurrency markets", "A moving average crossover on bitcoin.", "https://example.org/t", "klives");
 
-            Assert.Null(await lab.DispatchAsync("schedule"));
-            Assert.Null(await lab.SynthesiseAsync("schedule"));
-            Assert.Equal(0, asked);
+            var s = await studio.CreateFromTemplateAsync("ema-cross", "kliveagent", "Paper EMA");
+            await studio.UpdateAsync(s.Id, new StudioDraft { DefaultSymbol = "AAAUSDT" }, "kliveagent");
+            var submitted = await lab.SubmitAsync(paper.Id, s.Id, "Trend persists", null, TimeInterval.OneDay, "kliveagent");
+            Assert.Empty(submitted.TestSymbols);
 
-            // Klives starting it from the page still works.
-            var paper = (await lab.ListPapersAsync()).Single();
-            Assert.NotNull(await lab.DispatchAsync("manual", default, new[] { paper.Id }));
+            // Edited after it was submitted: the evaluation runs the new version.
+            var v = (await studio.GetAsync(s.Id))!;
+            v.Blueprint!.Inputs[0].Default += 1;
+            await studio.UpdateAsync(s.Id, new StudioDraft { Blueprint = v.Blueprint }, "kliveagent");
+            int edited = (await studio.GetAsync(s.Id))!.Version;
+            Assert.NotEqual(submitted.StrategyVersion, edited);
+
+            lab.Start(cts.Token);
+            AlphaCandidate? stored = null;
+            for (int i = 0; i < 1200 && stored?.Status is null or CandidateStatus.Proposed or CandidateStatus.Evaluating; i++)
+            {
+                await Task.Delay(100);
+                stored = await lab.GetCandidateAsync(submitted.Id);
+            }
+            Assert.NotNull(stored!.Score);
+            Assert.Equal(edited, stored.StrategyVersion);
+            Assert.Equal(new[] { "AAAUSDT", "BBBUSDT" }, stored.TestSymbols);
         }
 
         [Fact]
@@ -351,6 +528,52 @@ namespace Omnipotent.Tests.AuditFixes.P002_OmniTrader
             Assert.Single(sent);
         }
 
+        [Fact]
+        public async Task AlertCheck_KeepsAnEditToExpiryModeOrNotify_MadeWhileItRan()
+        {
+            await SeedDailyBars("AAAUSDT");
+            var sent = new List<string>();
+            var alerts = new MarketAlertService(db, router, m => { sent.Add(m); return Task.CompletedTask; }, (_, _) => { });
+            async Task<MarketAlert> NewAsync(Action<MarketAlert> set)
+            {
+                var a = new MarketAlert { Symbol = "AAAUSDT", Interval = TimeInterval.OneDay, Condition = "close > 0", Mode = AlertMode.EveryBar };
+                set(a);
+                return await alerts.SaveAsync(a);
+            }
+            async Task<MarketAlert> CheckAfterEditAsync(string id, Action<MarketAlert> edit)
+            {
+                var copy = (await alerts.GetAsync(id))!;
+                var change = (await alerts.GetAsync(id))!;
+                edit(change);
+                await alerts.SaveAsync(change);
+                await CheckWithCopyAsync(alerts, copy);
+                return (await alerts.GetAsync(id))!;
+            }
+
+            // Expired in the check's copy, extended meanwhile.
+            var extended = await NewAsync(a => a.ExpiresUtc = DateTime.UtcNow.AddMinutes(-1));
+            Assert.True((await CheckAfterEditAsync(extended.Id, a => a.ExpiresUtc = DateTime.UtcNow.AddDays(7))).Enabled);
+
+            // Once in the check's copy, made repeating meanwhile: it fires and stays on.
+            var once = await NewAsync(a => a.Mode = AlertMode.Once);
+            var repeating = await CheckAfterEditAsync(once.Id, a => a.Mode = AlertMode.EveryBar);
+            Assert.True(repeating.Enabled);
+            Assert.Equal(1, repeating.TriggerCount);
+            Assert.Single(sent);
+
+            // Muted meanwhile: recorded, not pushed.
+            var muted = await NewAsync(_ => { });
+            await CheckAfterEditAsync(muted.Id, a => a.Notify = false);
+            Assert.Single(await alerts.EventsAsync(muted.Id));
+            Assert.Single(sent);
+
+            // Unedited, both still switch themselves off.
+            var expired = await NewAsync(a => a.ExpiresUtc = DateTime.UtcNow.AddMinutes(-1));
+            Assert.False((await CheckAfterEditAsync(expired.Id, _ => { })).Enabled);
+            var single = await NewAsync(a => a.Mode = AlertMode.Once);
+            Assert.False((await CheckAfterEditAsync(single.Id, _ => { })).Enabled);
+        }
+
         private async Task<string> InsertJobAsync(string strategyClass, DateTime queuedUtc)
         {
             string id = Guid.NewGuid().ToString("N");
@@ -391,6 +614,222 @@ namespace Omnipotent.Tests.AuditFixes.P002_OmniTrader
             Assert.Contains(forV1.Requirements, r => r.Name == "evidence.experiment" && r.Met);
             var forV2 = await research.AssessPromotionAsync("StrategyX", v2.Version, ExecutionAuthority.Paper);
             Assert.Contains(forV2.Requirements, r => r.Name == "evidence.experiment" && !r.Met);
+        }
+
+        [Fact]
+        public async Task PinnedBacktest_IsEvidenceForTheVersionItPins()
+        {
+            var research = new ExperimentRegistry(new ExperimentRepository(db), new StrategyVersionRepository(db), jobs);
+            await research.CreateVersionAsync("studio:x", null, null);
+            await research.CreateVersionAsync("studio:x", null, null);
+            await Task.Delay(20);
+
+            var experiment = await research.CreateAsync("x test", "studio:x", "it trends");
+            var attached = await research.AttachJobAsync(experiment.Id, await InsertJobAsync("studio:x@v1", DateTime.UtcNow));
+            Assert.Equal(1, attached!.StrategyVersion);
+            Assert.Contains((await research.AssessPromotionAsync("studio:x", 1, ExecutionAuthority.Paper)).Requirements, r => r.Name == "evidence.experiment" && r.Met);
+            Assert.Contains((await research.AssessPromotionAsync("studio:x", 2, ExecutionAuthority.Paper)).Requirements, r => r.Name == "evidence.experiment" && !r.Met);
+
+            // A version nobody registered is evidence for none.
+            Assert.Null((await research.AttachJobAsync(experiment.Id, await InsertJobAsync("studio:x@v9", DateTime.UtcNow)))!.StrategyVersion);
+
+            var pinned = await research.CreateAsync("x v2", "studio:x@v2", "it still trends");
+            string v1Job = await InsertJobAsync("studio:x@v1", DateTime.UtcNow);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => research.AttachJobAsync(pinned.Id, v1Job));
+        }
+    }
+
+    /// <summary>The firm's valuation over a real ledger and a stand-in live venue.</summary>
+    public class P002PortfolioTests : IDisposable
+    {
+        private const string Apple = "equity:AAPL/USD", Tesla = "equity:TSLA/USD";
+        private readonly string dbPath = Path.Combine(Path.GetTempPath(), $"ot-p002p-{Guid.NewGuid():N}.db");
+        private readonly OmniTraderDb db;
+        private readonly FakeTrading212 venue = new();
+
+        public P002PortfolioTests()
+        {
+            db = new OmniTraderDb(dbPath);
+            db.InitialiseAsync().GetAwaiter().GetResult();
+        }
+
+        public void Dispose()
+        {
+            db.Dispose();
+            try { File.Delete(dbPath); } catch { }
+        }
+
+        private sealed class FakeTrading212 : IVenueAdapter
+        {
+            public readonly Dictionary<string, decimal> Marks = new() { ["AAPL_US_EQ"] = 100m, ["TSLA_US_EQ"] = 50m };
+            public readonly HashSet<string> Unpriced = new();
+            public int PositionCalls, PriceCalls;
+
+            public VenueId Venue => VenueId.Trading212;
+            public TradingEnvironment Environment => TradingEnvironment.Live;
+            public VenueCapabilities Capabilities { get; } = new() { Venue = VenueId.Trading212, DisplayName = "T212", Exposure = ExposureKind.Inventory, AssetClasses = new[] { AssetClass.Equity } };
+            public bool IsConfigured => true;
+            public VenueHealthSnapshot Health => new() { Venue = Venue, Environment = Environment };
+            public Task<bool> ConnectAsync(CancellationToken ct = default) => Task.FromResult(true);
+            public Task<IReadOnlyList<VenueInstrumentDescriptor>> GetInstrumentsAsync(string? search = null, CancellationToken ct = default)
+                => Task.FromResult<IReadOnlyList<VenueInstrumentDescriptor>>(Array.Empty<VenueInstrumentDescriptor>());
+            public Task<VenueAccountSnapshot> GetAccountAsync(CancellationToken ct = default)
+                => Task.FromResult(new VenueAccountSnapshot { Venue = Venue, AccountId = "t", Environment = Environment, AsOfUtc = DateTime.UtcNow });
+            public Task<IReadOnlyList<VenuePositionSnapshot>> GetPositionsAsync(CancellationToken ct = default)
+            {
+                PositionCalls++;
+                return Task.FromResult<IReadOnlyList<VenuePositionSnapshot>>(Marks.Select(m => new VenuePositionSnapshot
+                {
+                    Venue = Venue, VenueSymbol = m.Key, Quantity = 1m, Exposure = ExposureKind.Inventory,
+                    MarkPrice = Unpriced.Contains(m.Key) ? null : m.Value
+                }).ToList());
+            }
+            public Task<IReadOnlyList<VenueOrderSnapshot>> GetWorkingOrdersAsync(CancellationToken ct = default) => throw new NotSupportedException();
+            public Task<IReadOnlyList<VenueOrderSnapshot>> QueryOrdersAsync(IEnumerable<string> venueOrderIds, CancellationToken ct = default) => throw new NotSupportedException();
+            public Task<VenueSubmissionResult> SubmitOrderAsync(OrderRequest request, string clientReference, CancellationToken ct = default) => throw new NotSupportedException();
+            public Task<bool> CancelOrderAsync(string venueOrderId, CancellationToken ct = default) => throw new NotSupportedException();
+            public Task<decimal> GetLatestPriceAsync(string venueSymbol, CancellationToken ct = default) { PriceCalls++; return Task.FromResult(Marks[venueSymbol]); }
+            public Task<IReadOnlyList<OHLCCandle>> GetHistoricalCandlesAsync(string venueSymbol, TimeInterval interval, int count, CancellationToken ct = default) => throw new NotSupportedException();
+        }
+
+        /// <summary>The firm layer as one process start builds it; calling it again is a restart.</summary>
+        private (FirmLedger Ledger, PortfolioService Portfolio, InstrumentMaster Instruments) Start(string reporting = "USD")
+        {
+            var venues = new VenueRegistry();
+            venues.Register(venue);
+            var instruments = new InstrumentMaster(new InstrumentRepository(db), venues);
+            foreach (var asset in new[] { "AAPL", "TSLA" })
+                instruments.Upsert(new VenueInstrumentDescriptor
+                {
+                    Venue = VenueId.Trading212, VenueSymbol = $"{asset}_US_EQ", DisplayName = asset, AssetClass = AssetClass.Equity,
+                    BaseAsset = asset, QuoteCurrency = "USD", Tradeable = true
+                }, ExposureKind.Inventory);
+            var ledgerRepo = new LedgerRepository(db);
+            var ledger = new FirmLedger(ledgerRepo, new ReconciliationRepository(db), instruments);
+            var portfolio = new PortfolioService(ledger, instruments, venues, new MarketDataRouter(new CandleCacheRepository(db)),
+                ledgerRepo, new AccountRepository(db), new FirmValueRepository(db)) { ReportingCurrency = reporting };
+            return (ledger, portfolio, instruments);
+        }
+
+        private Task HoldAsync(FirmLedger ledger, string instrumentId, decimal quantity)
+            => ledger.AdoptExternalHoldingAsync("trading212-live", VenueId.Trading212, TradingEnvironment.Live, instrumentId,
+                ExposureKind.Inventory, quantity, venue.Marks[instrumentId == Apple ? "AAPL_US_EQ" : "TSLA_US_EQ"]);
+
+        private static decimal Drawdown(PortfolioService p, FirmPortfolioView view)
+            => new RiskPortfolioState { Equity = view.TotalValue, PeakEquity = p.PeakEquity }.DrawdownPercent;
+
+        [Fact]
+        public async Task MoneyMovedOutOrIn_IsNotDrawdown_AndALossIs()
+        {
+            var (ledger, portfolio, _) = Start();
+            await HoldAsync(ledger, Apple, 10m);
+            await portfolio.BuildAsync();
+            Assert.Equal(1_000m, portfolio.PeakEquity);
+
+            venue.Marks["AAPL_US_EQ"] = 90m;
+            Assert.Equal(10m, Drawdown(portfolio, await portfolio.BuildAsync()));
+
+            // Half of it withdrawn: still the same 10%, on half the money.
+            await HoldAsync(ledger, Apple, 5m);
+            var view = await portfolio.BuildAsync();
+            Assert.Equal(450m, view.TotalValue);
+            Assert.Equal(500m, portfolio.PeakEquity, 6);
+
+            // A deposit does not read as a gain.
+            await HoldAsync(ledger, Tesla, 9m);
+            view = await portfolio.BuildAsync();
+            Assert.Equal(900m, view.TotalValue);
+            Assert.Equal(10m, Drawdown(portfolio, view), 6);
+
+            // A further fall in price is a loss.
+            venue.Marks["AAPL_US_EQ"] = 60m;
+            Assert.Equal(25m, Drawdown(portfolio, await portfolio.BuildAsync()), 6);
+
+            // Withdrawn altogether.
+            await HoldAsync(ledger, Tesla, 0m);
+            await HoldAsync(ledger, Apple, 0m);
+            Assert.Equal(0m, Drawdown(portfolio, await portfolio.BuildAsync()));
+        }
+
+        [Fact]
+        public async Task APlatformTrade_NeverMovesThePeakDown()
+        {
+            var (ledger, portfolio, _) = Start();
+            await HoldAsync(ledger, Apple, 10m);
+            await portfolio.BuildAsync();
+            await ledger.BookFillAsync(new FirmOrder
+            {
+                Id = "o1", ClientReference = "c1", ProposalId = "p1", RiskDecisionId = "d1", InstrumentId = Apple, Venue = VenueId.Trading212, Environment = TradingEnvironment.Live,
+                AccountId = "trading212-live", Side = OrderSide.Sell, Type = OrderType.Market, Quantity = 4m, VenueSymbol = "AAPL_US_EQ"
+            }, 4m, 80m, 0m);
+            var view = await portfolio.BuildAsync();
+            Assert.Equal(920m, view.TotalValue);
+            Assert.Equal(1_000m, portfolio.PeakEquity);
+        }
+
+        [Fact]
+        public async Task ThePeakSurvivesARestart_ThatAdoptsTheSameHoldingsAgain()
+        {
+            var (ledger, portfolio, _) = Start();
+            await HoldAsync(ledger, Apple, 10m);
+            await portfolio.BuildAsync();
+
+            venue.Marks["AAPL_US_EQ"] = 80m;
+            var (ledger2, portfolio2, _) = Start();
+            await ledger2.RehydrateAsync();
+            await HoldAsync(ledger2, Apple, 10m);
+            var view = await portfolio2.BuildAsync();
+            Assert.Equal(1_000m, portfolio2.PeakEquity);
+            Assert.Equal(20m, Drawdown(portfolio2, view));
+
+            // For money the ledger cannot see moving, the peak can be started again, and that is stored.
+            Assert.Equal(800m, await portfolio2.ResetPeakAsync());
+            Assert.Equal(800m, (await new FirmValueRepository(db).GetPeakAsync())!.Value);
+        }
+
+        [Fact]
+        public async Task Trading212Marks_AreReadInOneCall()
+        {
+            var (ledger, portfolio, instruments) = Start();
+            await HoldAsync(ledger, Apple, 1m);
+            await HoldAsync(ledger, Tesla, 2m);
+            var view = await portfolio.BuildAsync();
+            Assert.Equal(200m, view.TotalValue);
+            Assert.Equal(1, venue.PositionCalls);
+            Assert.Equal(0, venue.PriceCalls);
+            Assert.False(instruments.GetFreshness(Apple).Stale);
+
+            // Only what the list does not price is asked for on its own.
+            venue.Unpriced.Add("TSLA_US_EQ");
+            await portfolio.BuildAsync();
+            Assert.Equal(2, venue.PositionCalls);
+            Assert.Equal(1, venue.PriceCalls);
+        }
+
+        [Fact]
+        public async Task PenceAndCurrenciesWithoutABitcoinPair_GetARate()
+        {
+            var prices = new Dictionary<string, decimal> { ["BTCUSDT"] = 100_000m, ["BTCGBP"] = 80_000m, ["CHFGBP=X"] = 0.88m };
+            Task<decimal> Price(string symbol, CancellationToken _) => Task.FromResult(prices.GetValueOrDefault(symbol));
+
+            var (_, sterling, _) = Start("GBP");
+            sterling.FxPrice = Price;
+            foreach (var pence in new[] { "GBX", "GBp" })
+            {
+                var rate = await sterling.ResolveRateAsync(pence);
+                Assert.True(rate.Resolved);
+                Assert.Equal(0.01m, rate.Rate);
+            }
+            Assert.Equal(1m, (await sterling.ResolveRateAsync("GBP")).Rate);
+            Assert.Equal(0.8m, (await sterling.ResolveRateAsync("USD")).Rate);
+            var franc = await sterling.ResolveRateAsync("CHF");
+            Assert.True(franc.Resolved);
+            Assert.Equal(0.88m, franc.Rate);
+            Assert.False((await sterling.ResolveRateAsync("SEK")).Resolved);
+
+            var (_, dollars, _) = Start("USD");
+            dollars.FxPrice = Price;
+            Assert.Equal(0.0125m, (await dollars.ResolveRateAsync("GBX")).Rate);
         }
     }
 }

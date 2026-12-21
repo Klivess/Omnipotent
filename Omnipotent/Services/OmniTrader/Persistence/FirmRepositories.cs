@@ -229,6 +229,28 @@ namespace Omnipotent.Services.OmniTrader.Persistence
         public string Currency { get; set; } = "";
         public decimal Value { get; set; }
         public DateTime AtUtc { get; set; }
+        /// <summary>The real-money book the peak was last measured against, for telling money moved in
+        /// or out since from a gain or a loss.</summary>
+        public FirmBookMark? Book { get; set; }
+    }
+
+    /// <summary>Real-money holdings as one valuation read them.</summary>
+    public sealed class FirmBookMark
+    {
+        public DateTime PositionsUtc { get; set; }
+        public DateTime CashUtc { get; set; }
+        /// <summary>Owned inventory by "account|instrument", lower case.</summary>
+        public Dictionary<string, FirmHolding> Holdings { get; set; } = new(StringComparer.Ordinal);
+
+        public static string Key(string accountId, string? instrumentId) => $"{accountId}|{instrumentId}".ToLowerInvariant();
+    }
+
+    public sealed class FirmHolding
+    {
+        public decimal Quantity { get; set; }
+        /// <summary>What one unit was worth, in the reporting currency.</summary>
+        public decimal UnitValue { get; set; }
+        public DateTime AtUtc { get; set; }
     }
 
     public sealed class FirmValueRepository
@@ -280,7 +302,8 @@ namespace Omnipotent.Services.OmniTrader.Persistence
 
         private const string PeakKey = "portfolio.peak-equity";
 
-        /// <summary>The highest complete real-money valuation, kept so drawdown survives a restart.</summary>
+        /// <summary>The highest complete real-money valuation, adjusted for money moved in or out, kept
+        /// so drawdown survives a restart.</summary>
         public Task<FirmPeakEquity?> GetPeakAsync(CancellationToken ct = default)
             => new FirmSettingsRepository(db).GetAsync<FirmPeakEquity>(PeakKey, ct);
 
