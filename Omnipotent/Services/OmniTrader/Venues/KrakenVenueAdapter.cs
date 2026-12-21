@@ -362,7 +362,7 @@ namespace Omnipotent.Services.OmniTrader.Venues
                 if (intent.Status == OrderStatus.Rejected)
                 {
                     // The router reports a timeout, a 5xx or a dropped connection as Rejected too,
-                    // although AddOrder may have executed. Only Kraken's own refusal proves it did not.
+                    // although AddOrder may have executed. Only an actual refusal proves it did not.
                     if (!IsDefiniteRejection(intent.Error))
                     {
                         MarkChannel(privateHealth, false, intent.Error);
@@ -516,23 +516,35 @@ namespace Omnipotent.Services.OmniTrader.Venues
         }
 
         /// <summary>
-        /// Error categories Kraken puts in the <c>error</c> array of an answer it actually gave. An
-        /// internal error or a service timeout is Kraken saying it does not know either.
+        /// Error categories Kraken puts in the <c>error</c> array of an answer it actually gave.
         /// </summary>
         private static readonly System.Text.RegularExpressions.Regex KrakenError =
             new(@"^E(General|API|Query|Order|Trade|Funding|Service|Session|Database|Auth):", System.Text.RegularExpressions.RegexOptions.Compiled);
 
-        /// <summary>True only when every part of the error is a Kraken refusal. Anything else — an
-        /// exception message from the transport, an empty error, an internal error — is ambiguous.</summary>
+        /// <summary>Answers where Kraken itself does not know whether the order was placed.</summary>
+        private static readonly string[] AmbiguousKrakenErrors =
+            { "EGeneral:Internal", "EService:Timeout", "EService:Unavailable", "EService:Busy", "EDatabase:" };
+
+        /// <summary>The message KrakenOrderRouter gives a non-2xx answer to AddOrder; the group is the
+        /// <see cref="System.Net.HttpStatusCode"/>.</summary>
+        private static readonly System.Text.RegularExpressions.Regex AddOrderHttpFailure =
+            new(@"^Kraken /0/private/AddOrder (\w+):", System.Text.RegularExpressions.RegexOptions.Compiled);
+
+        /// <summary>True only when the order provably was not placed: every part of the error is a Kraken
+        /// refusal, or the request was turned away with an HTTP 4xx other than 408. Anything else — a
+        /// transport failure, a 5xx, an empty error, an internal error — is ambiguous.</summary>
         internal static bool IsDefiniteRejection(string? error)
         {
             if (string.IsNullOrWhiteSpace(error)) return false;
+            var http = AddOrderHttpFailure.Match(error);
+            if (http.Success)
+                return Enum.TryParse<System.Net.HttpStatusCode>(http.Groups[1].Value, out var status)
+                    && (int)status is >= 400 and < 500 and not 408;
             foreach (var part in error.Split(", ", StringSplitOptions.RemoveEmptyEntries))
             {
                 string e = part.Trim();
                 if (!KrakenError.IsMatch(e)) return false;
-                if (e.StartsWith("EGeneral:Internal", StringComparison.OrdinalIgnoreCase)
-                    || e.StartsWith("EService:Timeout", StringComparison.OrdinalIgnoreCase))
+                if (AmbiguousKrakenErrors.Any(a => e.StartsWith(a, StringComparison.OrdinalIgnoreCase)))
                     return false;
             }
             return true;
