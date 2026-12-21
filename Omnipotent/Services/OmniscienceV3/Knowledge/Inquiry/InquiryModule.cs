@@ -180,9 +180,12 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Inquiry
             };
             string runId = resume ? attempt!.RunId : "standing_" + questionId + "_" + maxSeq.ToString(CultureInfo.InvariantCulture);
             var stages = new ConcurrentDictionary<string, string>(resume ? attempt!.Stages : new Dictionary<string, string>(), StringComparer.Ordinal);
+            // A resumed run answers from the evidence of its first attempt: it has seen nothing past that attempt's seq.
+            // (One that failed before its first stage finished has fixed nothing yet, and looks at everything there is now.)
+            long attemptSeq = resume && attempt!.Stages.Count > 0 ? attempt.Seq ?? lastSeq : maxSeq;
             // Every attempt is charged to the day's budget before its first model call, and a new one to the interval. They
             // were charged only on success, so the retries of a failing evaluation spent model calls the budget never saw.
-            await BeginAttemptAsync(questionId, runId, lastSeq, resume, today, used + 1, now, ct).ConfigureAwait(false);
+            await BeginAttemptAsync(questionId, runId, lastSeq, attemptSeq, resume, today, used + 1, now, ct).ConfigureAwait(false);
             if (!resume)
                 await Context.Stores.Operator.WriteAsync((c, tx) => c.Exec(tx, "UPDATE standing_questions SET last_evaluated_ms=$n, updated_at_ms=$n WHERE question_id=$q", ("$n", now), ("$q", questionId)), ct).ConfigureAwait(false);
             var input = new TacticInput(new[] { Selection.Of(SelectionKind.Person, def.PersonIds, "standing:" + questionId) });
@@ -213,7 +216,10 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Inquiry
                         fromProbability = state.LastProbability, toProbability = report.Probability, inquiryId = report.InquiryId,
                     }, ct).ConfigureAwait(false);
             }
-            await SaveStateAsync(questionId, maxSeq, State(questionId), pending: false, budgetUse: 0, ct, report, runId, endAttempt: true).ConfigureAwait(false);
+            // Live messages the run did not look at keep the question pending: the 10-minute sweep evaluates them once the
+            // interval allows.
+            bool unseen = FreshLiveMessages(def, attemptSeq, now).Count > 0;
+            await SaveStateAsync(questionId, attemptSeq, State(questionId), pending: unseen, budgetUse: 0, ct, report, runId, endAttempt: true).ConfigureAwait(false);
             return new { questionId, outcome = "evaluated", verdict = report.Verdict.ToString(), report.Probability, flipped };
         }
 
@@ -265,14 +271,14 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Inquiry
                     r.GetStringOrNull(7), r.GetInt32(8)), ("$q", questionId)).FirstOrDefault();
         }
 
-        /// <summary>A standing evaluation under way: its run, when it began, and the stages it finished.</summary>
-        private sealed record StandingAttempt(string RunId, long StartedMs, Dictionary<string, string> Stages);
+        /// <summary>A standing evaluation under way: its run, when it began, the corpus seq its evidence reaches to, and the stages it finished.</summary>
+        private sealed record StandingAttempt(string RunId, long StartedMs, long? Seq, Dictionary<string, string> Stages);
 
         private StandingAttempt? Attempt(string questionId)
         {
             using var c = Context.Stores.Intel.OpenRead();
-            var row = c.Query(null, "SELECT attempt_run_id, attempt_started_ms, attempt_stages_json FROM kn_standing_state WHERE question_id=$q AND attempt_run_id IS NOT NULL",
-                r => (Run: r.GetString(0), At: r.GetInt64OrNull(1) ?? 0, Json: r.GetStringOrNull(2)), ("$q", questionId)).FirstOrDefault();
+            var row = c.Query(null, "SELECT attempt_run_id, attempt_started_ms, attempt_stages_json, attempt_seq FROM kn_standing_state WHERE question_id=$q AND attempt_run_id IS NOT NULL",
+                r => (Run: r.GetString(0), At: r.GetInt64OrNull(1) ?? 0, Json: r.GetStringOrNull(2), Seq: r.GetInt64OrNull(3)), ("$q", questionId)).FirstOrDefault();
             if (row.Run == null) return null;
             var stages = new Dictionary<string, string>(StringComparer.Ordinal);
             try
@@ -282,18 +288,18 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Inquiry
                         foreach (var p in doc.RootElement.EnumerateObject()) stages[p.Name] = p.Value.GetRawText();
             }
             catch (JsonException) { stages.Clear(); } // unreadable checkpoints: the stages are run again
-            return new StandingAttempt(row.Run, row.At, stages);
+            return new StandingAttempt(row.Run, row.At, row.Seq, stages);
         }
 
-        private Task BeginAttemptAsync(string questionId, string runId, long lastSeq, bool resume, string today, int budgetUsed, long now, CancellationToken ct) =>
+        private Task BeginAttemptAsync(string questionId, string runId, long lastSeq, long attemptSeq, bool resume, string today, int budgetUsed, long now, CancellationToken ct) =>
             Context.Stores.Intel.WriteAsync((c, tx) => c.Exec(tx, """
-                INSERT INTO kn_standing_state(question_id, last_seq, pending, budget_day, budget_used, updated_at_ms, attempt_run_id, attempt_started_ms, attempt_stages_json)
-                VALUES($q,$s,0,$d,$u,$n,$r,$n,NULL)
+                INSERT INTO kn_standing_state(question_id, last_seq, pending, budget_day, budget_used, updated_at_ms, attempt_run_id, attempt_started_ms, attempt_seq, attempt_stages_json)
+                VALUES($q,$s,0,$d,$u,$n,$r,$n,$as,NULL)
                 ON CONFLICT(question_id) DO UPDATE SET budget_day=excluded.budget_day, budget_used=excluded.budget_used, updated_at_ms=excluded.updated_at_ms,
-                    attempt_run_id=excluded.attempt_run_id,
+                    attempt_run_id=excluded.attempt_run_id, attempt_seq=excluded.attempt_seq,
                     attempt_started_ms=CASE WHEN $resume=1 THEN attempt_started_ms ELSE excluded.attempt_started_ms END,
                     attempt_stages_json=CASE WHEN $resume=1 THEN attempt_stages_json ELSE NULL END
-                """, ("$q", questionId), ("$s", lastSeq), ("$d", today), ("$u", budgetUsed), ("$n", now), ("$r", runId), ("$resume", resume ? 1 : 0)), ct);
+                """, ("$q", questionId), ("$s", lastSeq), ("$as", attemptSeq), ("$d", today), ("$u", budgetUsed), ("$n", now), ("$r", runId), ("$resume", resume ? 1 : 0)), ct);
 
         private Task SaveAttemptStageAsync(string questionId, string runId, string stage, string json, CancellationToken ct) =>
             Context.Stores.Intel.WriteAsync((c, tx) => c.Exec(tx,
@@ -315,7 +321,7 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Inquiry
                     pending=excluded.pending, pending_since_ms=CASE WHEN excluded.pending=1 THEN COALESCE(pending_since_ms, excluded.pending_since_ms) ELSE NULL END,
                     budget_day=excluded.budget_day, budget_used=excluded.budget_used, updated_at_ms=excluded.updated_at_ms,
                     attempt_run_id=CASE WHEN $end=1 THEN NULL ELSE attempt_run_id END, attempt_started_ms=CASE WHEN $end=1 THEN NULL ELSE attempt_started_ms END,
-                    attempt_stages_json=CASE WHEN $end=1 THEN NULL ELSE attempt_stages_json END
+                    attempt_seq=CASE WHEN $end=1 THEN NULL ELSE attempt_seq END, attempt_stages_json=CASE WHEN $end=1 THEN NULL ELSE attempt_stages_json END
                 """, ("$q", questionId), ("$s", seq), ("$inq", report?.InquiryId), ("$run", runId), ("$v", report?.Verdict.ToString()), ("$p", report?.Probability),
                 ("$pe", pending ? 1 : 0), ("$ps", pending ? now : null), ("$d", today), ("$u", used), ("$n", now), ("$end", endAttempt ? 1 : 0)), ct);
         }

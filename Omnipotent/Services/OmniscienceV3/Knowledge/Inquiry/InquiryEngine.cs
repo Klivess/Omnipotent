@@ -450,13 +450,16 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Inquiry
             var items = new List<(double Score, EvidenceItem Item, string Print)>();
             int excludedJoke = 0, excludedLater = 0;
             var conversationsInfo = kit.Corpus.Conversations(messages.Values.Select(m => m.ConversationId).Distinct(StringComparer.Ordinal).ToList());
-            // Read once for the whole stage, not once per message: how each was meant in one batch, and each conversation's
-            // fiction label and each person's name once (a zone is per instant; its self test is cached by the reader). One by one they were thousands of reads after the search's
-            // time was up (a ranking of eight people gathers a couple of thousand messages).
+            // Read once for the whole stage, not once per message: how each was meant in one batch, each conversation's fiction
+            // label once, and each person's name and zone once (a zone is then only asked for the instant). One by one they
+            // were thousands of reads after the search's time was up (a ranking of eight people gathers a couple of thousand
+            // messages).
             var opinions = kit.Modality.GetMany(messages.Values.Where(m => m.SentAtMs <= spec.AsOfMs).Select(m => (m.MessageId, m.Version)).ToList());
             var fiction = new Dictionary<string, double>(StringComparer.Ordinal);
             var labels = new Dictionary<string, string>(subjectsIdentityPerson, StringComparer.Ordinal);
             string LabelOf(string person) => labels.TryGetValue(person, out var l) ? l : labels[person] = Label(person);
+            var zones = new Dictionary<string, Func<long, TimeZoneInfo?>>(StringComparer.Ordinal);
+            Func<long, TimeZoneInfo?> ZoneOf(string person) => zones.TryGetValue(person, out var z) ? z : zones[person] = kit.Zones.ZoneOf(person);
             foreach (var (id, c) in candidates)
             {
                 if (!messages.TryGetValue(id, out var m)) continue;
@@ -474,7 +477,7 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Inquiry
                 platforms.Add(m.Platform);
                 string author = m.AuthorPersonId != null ? LabelOf(m.AuthorPersonId) : "unknown";
                 string text = EvidenceRenderer.Content(m.Content, _ => null, 800);
-                var zone = m.AuthorPersonId != null ? kit.Zones.ZoneAt(m.AuthorPersonId, m.SentAtMs) : null;
+                var zone = m.AuthorPersonId != null ? ZoneOf(m.AuthorPersonId)(m.SentAtMs) : null;
                 string rendered = $"{EvidenceRenderer.Stamp("@", m.SentAtMs, m.Quality, zone)} {EvidenceRenderer.Sanitize(author)} in {EvidenceRenderer.Sanitize(where)} [{reliability}{(c.Counter ? ", counter-evidence search" : "")}{(m.DeletedAtMs != null ? ", later deleted" : "")}]: {text}";
                 if (reliability == "behaviour") rendered = $"{EvidenceRenderer.Stamp("@", m.SentAtMs, m.Quality, zone)} {EvidenceRenderer.Sanitize(LabelOf(c.Subject!))} reacted to a message by {EvidenceRenderer.Sanitize(author)} in {EvidenceRenderer.Sanitize(where)} [behaviour]: {text}";
                 items.Add((score, new EvidenceItem("", reliability == "behaviour" ? "reaction" : "message", m.MessageId, null, c.Subject, reliability == "behaviour" ? c.Subject : m.AuthorPersonId,
