@@ -305,6 +305,43 @@ namespace Omnipotent.Tests.AuditFixes.P014_Demiurge
         }
 
         [Fact]
+        public void CostSimulator_StillPricesTheFleet_WhenOneRosterIsUnreadable()
+        {
+            var store = new StewardStore(_ => { });
+            var log = new StewardEventLogStore(_ => { });
+            var usage = new StewardTokenUsageStore(_ => { });
+            var mgr = new StewardSubAgentManager(store, log);
+            var broken = store.CreateSteward("broken", "goal", 100, 100, 10, subAgentCap: 4);
+            var healthy = store.CreateSteward("healthy", "goal", 100, 100, 10, subAgentCap: 4);
+            mgr.EnsureCommander(broken.StewardID);
+            mgr.EnsureCommander(healthy.StewardID);
+            var worker = mgr.Spawn(healthy.StewardID, "commander", StewardAgentTier.Text, "scraper", "scrape");
+            foreach (var (id, agentID) in new[] { (broken.StewardID, "w1"), (healthy.StewardID, worker.AgentID) })
+                usage.TryAppend(new StewardTokenUsageRecord
+                {
+                    StewardID = id, AgentID = agentID, OccurredAt = DateTime.UtcNow, PromptTokens = 10, CompletionTokens = 5,
+                });
+            string path = RosterPath(broken.StewardID);
+            File.Delete(path + ".bak");
+            File.WriteAllText(path, "[{\"AgentID\":\"comm");
+
+            var restarted = new StewardSubAgentManager(store, log);
+            Assert.Throws<InvalidOperationException>(() => restarted.ListActive(broken.StewardID));
+            var simulator = new StewardCostSimulatorService(store, usage, restarted);
+            var now = DateTime.UtcNow;
+            foreach (var snapshot in new[]
+            {
+                simulator.BuildDefaultSnapshots()[StewardCostSimulatorMaterializer.Key("all", true)],
+                simulator.BuildCustom(StewardAnalyticsCalculator.ResolveRange("24h", now.Date, now.AddMinutes(1)), includeArchived: true),
+            })
+            {
+                Assert.Equal(15, snapshot.Stewards.Single(s => s.StewardID == broken.StewardID).TotalTokens);
+                var row = snapshot.Stewards.Single(s => s.StewardID == healthy.StewardID);
+                Assert.Equal("scraper", row.Agents.Single(x => x.AgentID == worker.AgentID).Label);
+            }
+        }
+
+        [Fact]
         public void ReturnedRecords_AreCopies_AndWritesFromAnotherManagerAreSeen()
         {
             var store = new StewardStore(_ => { });
