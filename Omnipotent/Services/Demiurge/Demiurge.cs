@@ -2355,11 +2355,9 @@ namespace Omnipotent.Services.Demiurge
             if (toolName is "ensure_desktop_ready")
                 return await DispatchEnsureDesktopReadyAsync(steward, actingAgentID, ct);
             if (toolName.StartsWith("computer_", StringComparison.Ordinal))
-            {
-                var guard = await GuardSensitiveComputerInputAsync(steward, actingAgentID, wakeID, toolName, argsJson, ct);
-                if (guard.Refusal != null) return guard.Refusal;
-                return await DispatchComputerToolAsync(steward, actingAgentID, toolName, argsJson, ct, guard.SecretsApproved);
-            }
+                return await DispatchComputerToolAsync(steward, actingAgentID, toolName, argsJson, ct);
+            if (toolName == "record_money_spend" && RecordOfAutomaticCharge(steward.StewardID, argsJson) is { } alreadyCharged)
+                return alreadyCharged;
 
             var tools = new StewardCommanderTools(
                 steward, EventLog, Digests, SubAgents, Gates, Budget, Vault, Store, actingAgentID, wakeID)
@@ -2421,7 +2419,14 @@ namespace Omnipotent.Services.Demiurge
                 WebSearchAsync = RagWebSearchAsync,
                 WebFetchAsync = url => RagWebFetchAsync(url, steward, actingAgentID, ct),
             };
-            return await tools.DispatchAsync(toolName, argsJson, ct);
+            if (toolName != "record_money_spend") return await tools.DispatchAsync(toolName, argsJson, ct);
+            // An agent that records a purchase first and places it afterwards has already counted it.
+            double spentBefore = Budget.GetSpend(steward.StewardID).MoneySpendUsd;
+            var recorded = await tools.DispatchAsync(toolName, argsJson, ct);
+            if (ReadMoneyRecord(argsJson) is { } record
+                && Budget.GetSpend(steward.StewardID).MoneySpendUsd - spentBefore >= record.Usd - 0.005)
+                PurchaseLedger.RememberRecorded(steward.StewardID, actingAgentID, record.Usd, record.Description, DateTime.UtcNow);
+            return recorded;
         }
 
         /// <summary>
@@ -2466,137 +2471,138 @@ namespace Omnipotent.Services.Demiurge
                 ? Task.CompletedTask
                 : DiscordManager.PostDirectiveCompletionAsync(steward, directive, artifactPaths, summary);
 
-        // stewardID|kind|subject|host → when Klives' approval of that sensitive input lapses.
-        private readonly ConcurrentDictionary<string, DateTime> sensitiveInputApprovals = new(StringComparer.OrdinalIgnoreCase);
-        private static readonly TimeSpan SecretHostApprovalLifetime = TimeSpan.FromHours(24);
-        private static readonly TimeSpan CheckoutApprovalLifetime = TimeSpan.FromMinutes(30);
+        // ── what the desktop buys and types ──
 
-        private static string SensitiveApprovalKey(string stewardID, string kind, string subject, string host) =>
-            stewardID + "|" + kind + "|" + subject + "|" + host;
+        private StewardPurchaseLedger? purchaseLedger;
+        /// <summary>Which desktop purchases the money budget already holds. Survives a service restart.</summary>
+        private StewardPurchaseLedger PurchaseLedger => LazyInitializer.EnsureInitialized(ref purchaseLedger,
+            () => new StewardPurchaseLedger(Omnipotent.Data_Handling.OmniPaths.GetPath(Omnipotent.Data_Handling.OmniPaths.GlobalPaths.DemiurgeDirectory), msg => ServiceLog(msg)))!;
 
-        private bool HasSensitiveApproval(string stewardID, string kind, string subject, string? host) =>
-            host != null && sensitiveInputApprovals.TryGetValue(SensitiveApprovalKey(stewardID, kind, subject, host), out var until)
-            && until > DateTime.UtcNow;
+        // stewardID|agentID → when Klives' approval of that agent's next desktop action (computer_confirm_action) lapses.
+        private readonly ConcurrentDictionary<string, DateTime> approvedNextAction = new(StringComparer.OrdinalIgnoreCase);
+        // stewardID|token|host → last time typing that secret there was written to the log.
+        private readonly ConcurrentDictionary<string, DateTime> secretUseLogged = new(StringComparer.OrdinalIgnoreCase);
 
-        // An approval for an unidentified page is good for that one call only, so nothing is remembered.
-        private void RecordSensitiveApproval(string stewardID, string kind, string subject, string? host, TimeSpan lifetime)
-        {
-            if (host != null) sensitiveInputApprovals[SensitiveApprovalKey(stewardID, kind, subject, host)] = DateTime.UtcNow + lifetime;
-        }
-
-        private bool SecretMayBeTypedOn(string stewardID, StewardSensitiveInputPolicy.SecretUse use, string? host) =>
-            StewardSensitiveInputPolicy.AccountMatchesHost(use.ServiceKey, host)
-            || HasSensitiveApproval(stewardID, "secret", use.Token, host);
+        private bool TakeNextActionApproval(string stewardID, string agentID) =>
+            approvedNextAction.TryRemove(stewardID + "|" + agentID, out var until) && until > DateTime.UtcNow;
 
         /// <summary>
-        /// Holds the two desktop inputs that can lose Klives a login or money until he approves them,
-        /// whichever computer tool the agent picked: a stored secret about to be typed on a page that
-        /// is not its own site, and a click or Enter that may commit a purchase (a purchase-like
-        /// button, or any commit on a checkout/payment page). Before this, only the voluntary
-        /// confirm tools opened a gate. Returns the refusal to hand back, and whether Klives approved
-        /// the secrets in this call (so the resolver need not re-check the page).
+        /// The answer to a record_money_spend for a purchase that was charged when its button was
+        /// pressed, or null when this is a new spend. Only a difference (an estimate from another
+        /// currency that came out low) is still added.
         /// </summary>
-        private async Task<(CommanderToolResult? Refusal, bool SecretsApproved)> GuardSensitiveComputerInputAsync(
-            Steward steward, string actingAgentID, string wakeID, string toolName, string argsJson, CancellationToken ct)
+        private CommanderToolResult? RecordOfAutomaticCharge(string stewardID, string argsJson)
         {
-            JObject args;
-            try { args = JObject.Parse(string.IsNullOrWhiteSpace(argsJson) ? "{}" : argsJson); }
-            catch { return (null, false); }
-            var secrets = StewardSensitiveInputPolicy.FindSecretUses(toolName, args, name => Vault.Exists(steward.StewardID, name));
-            string? purchaseTarget = StewardSensitiveInputPolicy.PurchaseTarget(toolName, args);
-            bool commitInput = StewardSensitiveInputPolicy.IsCommitInput(toolName, args);
-            if (secrets.Count == 0 && purchaseTarget == null && !commitInput) return (null, false);
+            if (ReadMoneyRecord(argsJson) is not { } record) return null;
+            var (amount, description) = record;
+            var charge = PurchaseLedger.ClaimRecorded(stewardID, amount, DateTime.UtcNow);
+            if (charge == null) return null;
+            double missing = Math.Round(amount - charge.Usd, 2);
+            if (missing >= 0.01) Budget.RecordMoneySpend(stewardID, missing, $"exact amount of a purchase {charge.Description}: {description}");
+            return new CommanderToolResult($"Already on the money budget: ${charge.Usd:0.00} was {charge.Description}"
+                + (missing >= 0.01 ? $"; the remaining ${missing:0.00} was added now" : "; it was not counted again")
+                + $". If this was a separate purchase of the same amount, record it once more. {Budget.DescribeState(stewardID)}");
+        }
 
-            string? url = await ActivePageUrlAsync(steward, actingAgentID, ct);
-            string? host = StewardSensitiveInputPolicy.HostOf(url);
-            string where = url == null ? "a window with no identifiable web page" : Truncate(url, 200);
-
-            bool secretsApproved = false;
-            var unbound = secrets.Where(s => !SecretMayBeTypedOn(steward.StewardID, s, host)).ToList();
-            if (unbound.Count > 0)
+        /// <summary>The amount and description of a valid record_money_spend call, or null.</summary>
+        private static (double Usd, string Description)? ReadMoneyRecord(string argsJson)
+        {
+            try
             {
-                string tokens = string.Join(", ", unbound.Select(s => s.Token));
-                string owners = string.Join("; ", unbound.Select(s => s.ServiceKey == null
-                    ? $"{s.Token} is a Steward vault secret, bound to no site"
-                    : $"{s.Token} is the login registered for {s.ServiceKey}"));
-                var approval = await RequestSensitiveInputApprovalAsync(steward, wakeID,
-                    $"Type a stored secret on {host ?? "an unidentified page"}?",
-                    $"{actingAgentID} wants to type {tokens} into {where}. {owners}. Approve only if this page really is "
-                    + (host == null ? "where it belongs." : $"where it belongs; the same secret may then be typed on {host} for 24 hours without asking."),
-                    "A stored password or card is typed without asking only on its own site, so an injected instruction or a lookalike page cannot collect it.",
-                    ct);
-                if (!IsGateApproved(approval))
-                    return (new CommanderToolResult(
-                        $"SECRET_HOST_GATE: nothing was typed — Klives did not approve typing {tokens} on {host ?? "this page"}. {approval.ResultText}")
-                    { Succeeded = false }, false);
-                foreach (var use in unbound)
-                    RecordSensitiveApproval(steward.StewardID, "secret", use.Token, host, SecretHostApprovalLifetime);
-                secretsApproved = true;
+                var args = JObject.Parse(string.IsNullOrWhiteSpace(argsJson) ? "{}" : argsJson);
+                double amount = (double?)args["amount"] ?? 0;
+                string description = ((string?)args["description"] ?? "").Trim();
+                return double.IsFinite(amount) && amount > 0 && description.Length > 0 ? (amount, description) : null;
             }
-
-            bool possiblePurchase = purchaseTarget != null || (commitInput && StewardSensitiveInputPolicy.IsCheckoutUrl(url));
-            if (possiblePurchase && !HasSensitiveApproval(steward.StewardID, "checkout", "", host)
-                && await PurchaseGateEnabledAsync())
-            {
-                var spend = Budget.GetSpend(steward.StewardID);
-                string action = purchaseTarget != null
-                    ? $"press \"{Truncate(purchaseTarget.Trim(), 80)}\""
-                    : $"send {toolName} input on a checkout/payment page";
-                var approval = await RequestSensitiveInputApprovalAsync(steward, wakeID,
-                    $"Possible purchase on {host ?? "an unidentified page"}",
-                    $"{actingAgentID} wants to {action} at {where}. This may spend real money. Money recorded so far: "
-                    + $"${spend.MoneySpendUsd:0.##} of a ${steward.MoneyBudgetUsd:0.##} budget. "
-                    + (host == null ? "Approving allows this one input."
-                        : $"Approving allows the task force's checkout clicks on {host} for 30 minutes.")
-                    + " The spend must still be recorded with record_money_spend.",
-                    "Checkout and payment clicks are held for Klives in code, whichever click tool the agent uses.",
-                    ct);
-                if (!IsGateApproved(approval))
-                    return (new CommanderToolResult(
-                        $"PURCHASE_GATE: the input was not sent — Klives did not approve a possible purchase on {host ?? "this page"}. {approval.ResultText}")
-                    { Succeeded = false }, secretsApproved);
-                RecordSensitiveApproval(steward.StewardID, "checkout", "", host, CheckoutApprovalLifetime);
-            }
-            return (null, secretsApproved);
-        }
-
-        /// <summary>Opened on the Commander's behalf whoever asked, as ask-first sites are: a worker
-        /// cannot open gates itself, and the card names the agent that wants to act.</summary>
-        private Task<CommanderToolResult> RequestSensitiveInputApprovalAsync(Steward steward, string wakeID,
-            string title, string description, string rationale, CancellationToken ct)
-        {
-            var approvalTools = new StewardCommanderTools(
-                steward, EventLog, Digests, SubAgents, Gates, Budget, Vault, Store, "commander", wakeID);
-            return approvalTools.DispatchAsync("request_user_approval",
-                JsonConvert.SerializeObject(new { title, description, rationale }), ct);
-        }
-
-        /// <summary>OmniSetting Demiurge_PurchaseClickApproval (default on): hold possible purchases for Klives.</summary>
-        private async Task<bool> PurchaseGateEnabledAsync()
-        {
-            try { return await GetBoolOmniSetting("Demiurge_PurchaseClickApproval", true); }
-            catch { return true; }
-        }
-
-        /// <summary>The URL of the agent's active browser tab, or null when it cannot be read.</summary>
-        private async Task<string?> ActivePageUrlAsync(Steward steward, string agentID, CancellationToken ct)
-        {
-            if (Desktops == null || !OperatingSystem.IsWindows()) return null;
-            try { return await ActivePageUrlWindowsAsync(steward, agentID, ct); }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch { return null; }
         }
 
-        [SupportedOSPlatform("windows")]
-        private async Task<string?> ActivePageUrlWindowsAsync(Steward steward, string agentID, CancellationToken ct)
+        /// <summary>A purchase whose amount or outcome could not be read: on the log, and to Klives afterwards.</summary>
+        private void NoteUnpricedPurchase(Steward steward, string agentID, string text)
         {
-            var record = Desktops!.Registry.ResolveForAgent(steward.StewardID, agentID);
-            if (record == null || record.Lost || record.Suspended) return null;
-            var daemon = Desktops.DaemonFor(record.ContainerID);
-            if (!daemon.Configured) return null;
-            string? state = await daemon.GetJsonAsync("/browser/state", "browser-state", ct, timeoutSeconds: 5);
-            return StewardSensitiveInputPolicy.ActiveTabUrl(state);
+            EventLog.Append(new StewardEvent
+            {
+                StewardID = steward.StewardID, AgentID = agentID, Type = StewardEventTypes.Status, Author = "system", Text = text,
+            });
+            if (DiscordManager != null) _ = DiscordManager.PostAttentionAsync(steward, "🧾 Purchase of unknown amount", text);
         }
+
+        /// <summary>A vault secret, which belongs to no site, or a login typed on the site its account's
+        /// notes name: both go through, and the Steward's log says where they went.</summary>
+        private void NoteSecretTyped(Steward steward, string agentID, StewardSensitiveInputPolicy.SecretUse use, string? host)
+        {
+            DateTime now = DateTime.UtcNow;
+            string key = steward.StewardID + "|" + use.Token + "|" + host;
+            if (secretUseLogged.TryGetValue(key, out var last) && now - last < TimeSpan.FromHours(1)) return;
+            bool first = !secretUseLogged.ContainsKey(key);
+            secretUseLogged[key] = now;
+            string where = host ?? "a window with no identifiable web page";
+            string text = use.ServiceKey == null
+                ? $"{agentID} typed the vault secret {use.Token} on {where}."
+                : $"{agentID} typed the login {use.Token} on {where}, the site given in that account's notes.";
+            EventLog.Append(new StewardEvent
+            {
+                StewardID = steward.StewardID, AgentID = agentID, Type = StewardEventTypes.Status, Author = "system", Text = text,
+            });
+            if (first && use.ServiceKey != null && DiscordManager != null)
+                _ = DiscordManager.PostAttentionAsync(steward, "🔑 Login used on a site from its notes", text);
+        }
+
+        /// <summary>Runs one read-only mode of the desktop's browser helper; null when it cannot answer.</summary>
+        private async Task<string?> AskBrowserHelperAsync(Steward steward, string agentID, string mode, object? payload,
+            IReadOnlyList<string>? helperArgs, CancellationToken ct)
+        {
+            var record = Desktops?.Registry.ResolveForAgent(steward.StewardID, agentID);
+            if (record == null) return null;
+            string? encoded = payload == null ? null
+                : Convert.ToBase64String(Encoding.UTF8.GetBytes(System.Text.Json.JsonSerializer.Serialize(payload)))
+                    .TrimEnd('=').Replace('+', '-').Replace('/', '_');
+            var answer = await new BrowserServiceClient("127.0.0.1", record.BrowserServiceHostPort).RunAsync(mode, encoded, helperArgs, 8, ct);
+            return answer is { Ok: true } ok ? ok.Stdout : null;
+        }
+
+        /// <summary>The agent's browser tabs in the order the helper indexes them, the visible one marked active.</summary>
+        private async Task<List<StewardSensitiveInputPolicy.BrowserTab>?> ReadBrowserTabsAsync(Steward steward, string agentID, CancellationToken ct) =>
+            StewardSensitiveInputPolicy.ParseTabs(await AskBrowserHelperAsync(steward, agentID, "tabs", null, new[] { "200", "-1" }, ct));
+
+        /// <summary>The same list through the desktop's inspect tool, which still reaches a desktop
+        /// created before the helper had a port of its own.</summary>
+        private static async Task<List<StewardSensitiveInputPolicy.BrowserTab>?> InspectBrowserTabsAsync(ContainerToolAdapter? adapter, CancellationToken ct)
+        {
+            if (adapter == null) return null;
+            var inspected = await adapter.ExecuteAsync("computer_browser_inspect", "{\"mode\":\"tabs\",\"maxItems\":60}", ct);
+            int start = inspected.Success ? inspected.Text.IndexOf('[') : -1;
+            return start < 0 ? null : StewardSensitiveInputPolicy.ParseTabs(inspected.Text[start..]);
+        }
+
+        private StewardPurchaseGuard.Call DescribeDesktopCall(Steward steward, string agentID, string toolName, JObject args,
+            string? approvedSummary, CancellationToken ct) => new()
+        {
+            StewardID = steward.StewardID,
+            AgentID = agentID,
+            ToolName = toolName,
+            Args = args,
+            ApprovedSummary = approvedSummary,
+            TakeApproval = () => TakeNextActionApproval(steward.StewardID, agentID),
+            ReadTabs = () => ReadBrowserTabsAsync(steward, agentID, ct),
+            ReadPage = async tab => StewardPurchaseReader.ParsePage(await AskBrowserHelperAsync(steward, agentID, "cdp", new
+            {
+                action = "evaluate", target = tab.ID, world = "isolated", timeoutMs = 4000, expression = StewardPurchaseReader.PageScript,
+            }, null, ct), tab.Url),
+            LocateLabel = async tab => StewardPurchaseReader.ParseLocatedLabel(await AskBrowserHelperAsync(steward, agentID, "action", new
+            {
+                op = "locate", tabId = tab.ID, @ref = (string?)args["ref"] ?? "", name = (string?)args["name"] ?? "",
+                text = toolName == "computer_cdp" ? "" : (string?)args["text"] ?? "", role = (string?)args["role"] ?? "", tag = (string?)args["tag"] ?? "",
+                css = (string?)args["css"] ?? (string?)args["selector"] ?? "", label = (string?)args["label"] ?? "",
+                placeholder = (string?)args["placeholder"] ?? "", testId = (string?)args["testId"] ?? "",
+                exact = args["exact"]?.Type == JTokenType.Boolean && (bool)args["exact"]!,
+                occurrence = args["occurrence"]?.Type == JTokenType.Integer ? Math.Clamp((int)args["occurrence"]!, 0, 1000) : 0,
+            }, null, ct)),
+            ReadBudget = () => (Budget.GetSpend(steward.StewardID).MoneySpendUsd,
+                Store.GetSteward(steward.StewardID)?.MoneyBudgetUsd ?? steward.MoneyBudgetUsd),
+            Charge = (usd, description) => Budget.RecordMoneySpend(steward.StewardID, usd, description),
+            Notify = text => NoteUnpricedPurchase(steward, agentID, text),
+        };
 
         /// <summary>
         /// Whether a request_user_approval result is Klives pressing Approve. Only the decision
@@ -2626,13 +2632,15 @@ namespace Omnipotent.Services.Demiurge
             var approval = await approvalTools.DispatchAsync("request_user_approval", approvalArgs, ct);
             if (!IsGateApproved(approval)) return approval;
             if (toolName == "computer_confirm_action")
+                approvedNextAction[steward.StewardID + "|" + actingAgentID] = DateTime.UtcNow.AddMinutes(10);
+            if (toolName == "computer_confirm_action")
                 return new CommanderToolResult("Klives approved. Perform the described non-click action now.");
 
             // The approval gate is separate from the actual input dispatch. This prevents a
             // model/tool retry from silently turning an approval into a click without a fresh
             // explicit call and keeps the computer adapter's normal visual audit path intact.
             args.Remove("summary");
-            return await DispatchComputerToolAsync(steward, actingAgentID, "computer_click", args.ToString(Formatting.None), ct);
+            return await DispatchComputerToolAsync(steward, actingAgentID, "computer_click", args.ToString(Formatting.None), ct, summary);
         }
 
         // ── KliveRAG bridge (cross-system knowledge + live web for the Commander & sub-agents) ──
@@ -2785,7 +2793,7 @@ namespace Omnipotent.Services.Demiurge
 
         private async Task<CommanderToolResult> DispatchComputerToolAsync(
             Steward steward, string actingAgentID, string toolName, string argsJson, CancellationToken ct,
-            bool secretsApproved = false)
+            string? approvedSummary = null)
         {
             if (!Settings.Get(steward.StewardID).ContainersEnabled)
                 return new CommanderToolResult("This Steward has containers disabled. Enable containers in Steward settings before desktop work.") { Succeeded = false };
@@ -2819,7 +2827,7 @@ namespace Omnipotent.Services.Demiurge
                     if (!preflight.Succeeded) return preflight;
                 }
             }
-            return await DispatchComputerToolWindowsAsync(steward, actingAgentID, toolName, argsJson, ct, secretsApproved);
+            return await DispatchComputerToolWindowsAsync(steward, actingAgentID, toolName, argsJson, ct, approvedSummary);
         }
 
         /// <summary>
@@ -2962,50 +2970,74 @@ namespace Omnipotent.Services.Demiurge
         [SupportedOSPlatform("windows")]
         private async Task<CommanderToolResult> DispatchComputerToolWindowsAsync(
             Steward steward, string actingAgentID, string toolName, string argsJson, CancellationToken ct,
-            bool secretsApproved = false)
+            string? approvedSummary = null)
         {
             try
             {
                 var computerSettings = Settings.Get(steward.StewardID);
-                string? pageHost = null;
-                bool pageHostRead = false;
-                var adapter = await Desktops!.GetAdapterForAgentAsync(
+                ContainerToolAdapter? adapter = null;
+                var record = Desktops!.Registry.ResolveForAgent(steward.StewardID, actingAgentID);
+                JObject ReadArgs()
+                {
+                    string desktop = (Desktops!.Registry.ResolveForAgent(steward.StewardID, actingAgentID) ?? record)?.ContainerID ?? "";
+                    try { return JObject.Parse(BrowserRefAliases.ExpandArguments(desktop, string.IsNullOrWhiteSpace(argsJson) ? "{}" : argsJson, out _)); }
+                    catch (JsonException) { return new JObject(); }
+                }
+                StewardSecretResolver? secrets = null;
+                adapter = await Desktops!.GetAdapterForAgentAsync(
                     steward, actingAgentID,
                     // Vault {name} tokens first (Steward-local scratch secrets), then shared
                     // {account:service/field} placeholders. The two regexes cannot collide; an
                     // ambiguous/unknown account ref throws and surfaces as an actionable tool failure.
-                    resolveSecretsAsync: async text =>
+                    resolveSecretsAsync: text =>
                     {
-                        // Last check before a secret leaves: the page in front of the agent right now
-                        // must be the account's own site or one Klives approved, unless he approved
-                        // this very call. The gate itself is opened earlier, never while the desktop is held.
-                        if (!secretsApproved)
-                        {
-                            var uses = StewardSensitiveInputPolicy.FindSecretUses(text, name => Vault.Exists(steward.StewardID, name));
-                            if (uses.Count > 0)
-                            {
-                                if (!pageHostRead)
-                                {
-                                    pageHost = StewardSensitiveInputPolicy.HostOf(await ActivePageUrlAsync(steward, actingAgentID, ct));
-                                    pageHostRead = true;
-                                }
-                                var refused = uses.FirstOrDefault(u => !SecretMayBeTypedOn(steward.StewardID, u, pageHost));
-                                if (refused != null)
-                                    throw new InvalidOperationException(
-                                        $"SECRET_HOST_GATE: {refused.Token} was not typed — the page in front of you ({pageHost ?? "unidentified"}) "
-                                        + "is not that secret's site and Klives has not approved it there. Check the address bar, then retry the same call.");
-                            }
-                        }
-                        text = Vault.ResolveSecrets(steward.StewardID, text);
                         var reg = GetAccountRegistry();
-                        if (reg != null) text = reg.ResolveAccountPlaceholders(text, "steward:" + steward.StewardID);
-                        return text;
+                        secrets ??= new StewardSecretResolver(toolName, ReadArgs())
+                        {
+                            IsVaultSecret = name => Vault.Exists(steward.StewardID, name),
+                            ResolveVault = value => Vault.ResolveSecrets(steward.StewardID, value),
+                            ResolveAccounts = reg == null ? null : value => reg.ResolveAccountPlaceholders(value, "steward:" + steward.StewardID),
+                            FindAccounts = service => reg?.List(service) ?? new List<Omnipotent.Services.AccountRegistry.RegisteredAccount>(),
+                            ReadTabs = async () => await ReadBrowserTabsAsync(steward, actingAgentID, ct) ?? await InspectBrowserTabsAsync(adapter, ct),
+                            OnUnboundSecretTyped = (use, host) => NoteSecretTyped(steward, actingAgentID, use, host),
+                        };
+                        return secrets.ResolveAsync(text);
                     },
                     actionSettleMs: computerSettings.ComputerActionSettleMs,
                     typingDelayMs: computerSettings.ComputerTypingDelayMs,
                     requireVisualReady: !StewardTierRouter.CanRunWithoutFramebuffer(toolName),
                     ct: ct);
-                var result = await adapter.ExecuteAsync(toolName, argsJson, ct);
+                var purchases = new StewardPurchaseGuard(PurchaseLedger);
+                var purchaseArgs = ReadArgs();
+                StewardPurchaseGuard.Attempt? purchase = null;
+                try { purchase = await purchases.BeforeAsync(DescribeDesktopCall(steward, actingAgentID, toolName, purchaseArgs, approvedSummary, ct)); }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                { _ = ServiceLogError(ex, $"Demiurge: could not check {toolName} by {actingAgentID} in {steward.StewardID} for a purchase"); }
+                if (purchase?.Refusal != null) return new CommanderToolResult(purchase.Refusal) { Succeeded = false };
+                // Not on the wake's token: a purchase that went out is settled even if the wake is cancelled now.
+                async Task<string?> SettleAsync(bool succeeded, ContainerToolAdapter.ContainerToolFailureKind failure, string? text)
+                {
+                    try
+                    {
+                        return await purchases.AfterAsync(
+                            DescribeDesktopCall(steward, actingAgentID, toolName, purchaseArgs, approvedSummary, CancellationToken.None),
+                            purchase, succeeded, failure, text);
+                    }
+                    catch (Exception ex)
+                    {
+                        _ = ServiceLogError(ex, $"Demiurge: settling a possible purchase by {actingAgentID} in {steward.StewardID} failed");
+                        return null;
+                    }
+                }
+                ContainerToolAdapter.ContainerToolResult result;
+                try { result = await adapter.ExecuteAsync(toolName, argsJson, ct); }
+                catch
+                {
+                    await SettleAsync(false, ContainerToolAdapter.ContainerToolFailureKind.Cancelled, null);
+                    throw;
+                }
+                string? money = await SettleAsync(result.Success, result.FailureKind, result.Text);
+                if (money != null) result = result with { Text = result.Text + "\n" + money };
                 if (result.Success && toolName is "computer_navigate" or "computer_open_browser")
                     result = result with { Text = result.Text + PlaybookNoteFor(steward.StewardID, actingAgentID, argsJson) };
                 if (!result.Success)
@@ -3836,15 +3868,9 @@ namespace Omnipotent.Services.Demiurge
                         // Commander into posting again.
                         if (args.Author == null || args.Author.IsBot) return Task.CompletedTask;
                         if (sender.CurrentUser != null && args.Author.Id == sender.CurrentUser.Id) return Task.CompletedTask;
-                        string channelID = args.Channel.Id.ToString();
-                        if (!discordStimulusLimiter.TryTake(channelID, DateTime.UtcNow))
-                        {
-                            NoteDiscordStimulusDropped(channelID);
-                            return Task.CompletedTask;
-                        }
                         _ = handler(new InboundDiscordStimulus
                         {
-                            ChannelId = channelID,
+                            ChannelId = args.Channel.Id.ToString(),
                             AuthorId = args.Author.Id.ToString(),
                             AuthorName = args.Author.Username,
                             Content = args.Message.Content ?? "",
@@ -3871,47 +3897,6 @@ namespace Omnipotent.Services.Demiurge
             try { reportScheduler?.Stop(); } catch { }
             reportScheduler = new StewardReportScheduler(this, manager, msg => ServiceLog(msg));
             reportScheduler.Start();
-        }
-
-        /// <summary>Discord messages one channel may feed to paid stimulus triage per minute.</summary>
-        internal const int DiscordStimuliPerChannelPerMinute = 12;
-        private readonly SlidingWindowLimiter discordStimulusLimiter =
-            new(DiscordStimuliPerChannelPerMinute, TimeSpan.FromMinutes(1));
-        private readonly ConcurrentDictionary<string, DateTime> discordStimulusDropLogs = new(StringComparer.Ordinal);
-
-        private void NoteDiscordStimulusDropped(string channelID)
-        {
-            DateTime now = DateTime.UtcNow;
-            if (discordStimulusDropLogs.TryGetValue(channelID, out var last) && now - last < TimeSpan.FromMinutes(10)) return;
-            discordStimulusDropLogs[channelID] = now;
-            ServiceLog($"Demiurge: Discord channel {channelID} sent more than {DiscordStimuliPerChannelPerMinute} messages in a minute; "
-                + "the rest are not passed to stimulus triage until it slows down.");
-        }
-
-        /// <summary>At most N events per key inside a sliding window. Thread-safe.</summary>
-        internal sealed class SlidingWindowLimiter
-        {
-            private readonly int limit;
-            private readonly TimeSpan window;
-            private readonly ConcurrentDictionary<string, Queue<DateTime>> hits = new(StringComparer.Ordinal);
-
-            public SlidingWindowLimiter(int limit, TimeSpan window)
-            {
-                this.limit = Math.Max(1, limit);
-                this.window = window;
-            }
-
-            public bool TryTake(string key, DateTime nowUtc)
-            {
-                var queue = hits.GetOrAdd(key ?? "", _ => new Queue<DateTime>());
-                lock (queue)
-                {
-                    while (queue.Count > 0 && nowUtc - queue.Peek() >= window) queue.Dequeue();
-                    if (queue.Count >= limit) return false;
-                    queue.Enqueue(nowUtc);
-                    return true;
-                }
-            }
         }
 
         /// <summary>Retries Discord init periodically until KliveBotDiscord is available (it may start after us).</summary>

@@ -141,10 +141,10 @@ namespace Omnipotent.Services.Demiurge
                 {
                     // Finished directives are history, not memory: they used to count toward the cap
                     // until no new instruction could be saved. Move the oldest of them to the archive.
-                    int live = all.Count(IsLive);
-                    if (live >= MaxDirectivesPerSteward)
+                    var archivable = Archivable(all);
+                    if (all.Count - archivable.Count >= MaxDirectivesPerSteward)
                         throw new InvalidOperationException($"Steward memory cap reached ({MaxDirectivesPerSteward}). Revoke or complete old directives first.");
-                    var archived = all.Where(x => !IsLive(x)).OrderBy(x => x.UpdatedAt)
+                    var archived = archivable
                         .Take(all.Count - MaxDirectivesPerSteward + 1 + ArchiveBatch).ToList();
                     ArchiveLocked(stewardID, archived);
                     var gone = archived.Select(x => x.DirectiveID).ToHashSet(StringComparer.Ordinal);
@@ -507,12 +507,39 @@ namespace Omnipotent.Services.Demiurge
         private static bool IsLive(StewardDirective x) =>
             x.IsOpen || x.Kind == StewardDirectiveKind.Rule && x.Status != StewardDirectiveStatus.Revoked;
 
-        /// <summary>Extra finished directives archived at once, so the cap is not hit again on the next create.</summary>
+        /// <summary>
+        /// What may leave the live document, in the order it should go: finished directives, then
+        /// superseded ones, then answered chat (nothing ever completes a chat message, so without this
+        /// a few hundred answered ones filled the cap for good). Oldest first within each. Everything
+        /// <see cref="DescribeForPrompt"/> still shows stays: open work, unanswered steering, rules in
+        /// force and each audience's newest answered constraints.
+        /// </summary>
+        private static List<StewardDirective> Archivable(List<StewardDirective> all)
+        {
+            static bool Answered(StewardDirective x) => x.Kind == StewardDirectiveKind.Steering
+                && x.Status == StewardDirectiveStatus.Acknowledged;
+
+            var stillShown = all
+                .Where(x => Answered(x) && x.SupersededBy == null
+                    && StewardDirectiveClassifier.ClassifyStandingConstraint(x.Text) == StewardDirectiveKind.Rule)
+                .GroupBy(x => x.Scope + "|" + string.Join(",", x.TargetAgentIDs.OrderBy(t => t, StringComparer.OrdinalIgnoreCase)),
+                    StringComparer.OrdinalIgnoreCase)
+                .SelectMany(g => g.OrderByDescending(x => x.AcknowledgedAt ?? x.UpdatedAt).ThenByDescending(x => x.CreatedAt)
+                    .Take(MaxAnsweredSteersInPrompt))
+                .ToHashSet();
+
+            int Tier(StewardDirective x) => !IsLive(x) ? 0 : x.SupersededBy != null ? 1
+                : Answered(x) && !stillShown.Contains(x) ? 2 : -1;
+            return all.Select(x => (Item: x, Tier: Tier(x))).Where(x => x.Tier >= 0)
+                .OrderBy(x => x.Tier).ThenBy(x => x.Item.UpdatedAt).Select(x => x.Item).ToList();
+        }
+
+        /// <summary>Extra directives archived at once, so the cap is not hit again on the next create.</summary>
         private const int ArchiveBatch = 31;
 
         public string GetArchivePath(string stewardID) => Path.Combine(root, stewardID + ".directives.archive.jsonl");
 
-        /// <summary>Appends finished directives to the Steward's archive before they leave the live document.
+        /// <summary>Appends directives to the Steward's archive before they leave the live document.
         /// Written first: a crash between the two leaves a duplicate in the archive, never a loss.</summary>
         private void ArchiveLocked(string stewardID, IReadOnlyList<StewardDirective> items)
         {
@@ -520,7 +547,7 @@ namespace Omnipotent.Services.Demiurge
             var sb = new StringBuilder();
             foreach (var item in items) sb.AppendLine(JsonConvert.SerializeObject(item, Formatting.None));
             File.AppendAllText(GetArchivePath(stewardID), sb.ToString());
-            log($"StewardDirectiveStore: archived {items.Count} finished directive(s) for {stewardID} to keep room under the {MaxDirectivesPerSteward} cap.");
+            log($"StewardDirectiveStore: archived {items.Count} finished, superseded or answered directive(s) for {stewardID} to keep room under the {MaxDirectivesPerSteward} cap.");
         }
 
         private List<StewardDirective> LoadLocked(string stewardID)
