@@ -80,7 +80,26 @@ namespace Omnipotent.Services.MemeScraper.Scraping
     /// <summary>A provider that can produce fresh video URLs for a single reel (used when stored URLs have expired).</summary>
     public interface IReelResolver
     {
-        Task<Dictionary<string, DiscoveredReel>> ResolveAsync(IReadOnlyCollection<string> shortCodes, CancellationToken ct);
+        Task<ReelResolution> ResolveAsync(IReadOnlyCollection<string> shortCodes, CancellationToken ct);
+    }
+
+    /// <summary>What looking reels up one by one gave. A shortcode in none of the lists was never looked at.</summary>
+    public sealed class ReelResolution
+    {
+        public Dictionary<string, DiscoveredReel> Reels = new();
+        /// <summary>Reels whose page had no video while Instagram was serving pages: a later reel's page did have one.</summary>
+        public List<string> NoVideo = new();
+        /// <summary>Blank pages with no good page after them. This may be a login wall or rate limit, so it says nothing about the reel.</summary>
+        public List<string> Unconfirmed = new();
+
+        public void Found(string shortCode, DiscoveredReel reel)
+        {
+            Reels[shortCode] = reel;
+            NoVideo.AddRange(Unconfirmed);
+            Unconfirmed.Clear();
+        }
+
+        public void Blank(string shortCode) => Unconfirmed.Add(shortCode);
     }
 
     /// <summary>Profile facts needed to register a new source.</summary>

@@ -145,9 +145,101 @@ namespace Omnipotent.Tests.AuditFixes.P038_MemeScraper
         public void ASourcesReelsAreMatchedByAccountThroughARename()
         {
             var source = new MemeScraperSources.InstagramSource { Username = "newname", AccountID = "42" };
-            Assert.True(MemeScraperSources.IsReelOf(source, new InstagramScrapeUtilities.InstagramReel { OwnerUsername = "oldname", OwnerID = "42" }));
-            Assert.True(MemeScraperSources.IsReelOf(source, new InstagramScrapeUtilities.InstagramReel { OwnerUsername = "NewName", OwnerID = "" }));
-            Assert.False(MemeScraperSources.IsReelOf(source, new InstagramScrapeUtilities.InstagramReel { OwnerUsername = "other", OwnerID = "7" }));
+            var others = new HashSet<string>();
+            Assert.True(MemeScraperSources.IsReelOf(source, new InstagramScrapeUtilities.InstagramReel { OwnerUsername = "oldname", OwnerID = "42" }, others));
+            Assert.True(MemeScraperSources.IsReelOf(source, new InstagramScrapeUtilities.InstagramReel { OwnerUsername = "NewName", OwnerID = "" }, others));
+            Assert.True(MemeScraperSources.IsReelOf(source, new InstagramScrapeUtilities.InstagramReel { OwnerUsername = "NewName", OwnerID = "7" }, others));
+            Assert.False(MemeScraperSources.IsReelOf(source, new InstagramScrapeUtilities.InstagramReel { OwnerUsername = "other", OwnerID = "7" }, others));
+        }
+
+        [Fact]
+        public void AReusedHandleDoesNotClaimTheReelsOfTheAccountThatHadItBefore()
+        {
+            // Account 1 was @foo and is now @bar; account 2 took @foo.
+            var bar = new MemeScraperSources.InstagramSource { Username = "bar", AccountID = "1" };
+            var foo = new MemeScraperSources.InstagramSource { Username = "foo", AccountID = "2" };
+            var oldReel = new InstagramScrapeUtilities.InstagramReel { OwnerUsername = "foo", OwnerID = "1" };
+            var newReel = new InstagramScrapeUtilities.InstagramReel { OwnerUsername = "foo", OwnerID = "2" };
+            Assert.False(MemeScraperSources.IsReelOf(foo, oldReel, new HashSet<string> { "1" }));
+            Assert.True(MemeScraperSources.IsReelOf(bar, oldReel, new HashSet<string> { "2" }));
+            Assert.True(MemeScraperSources.IsReelOf(foo, newReel, new HashSet<string> { "1" }));
+        }
+
+        private static readonly DateTime Now = new(2026, 12, 1, 12, 0, 0, DateTimeKind.Utc);
+        private static readonly HashSet<string> None = new();
+
+        private static MemeScraperSources.InstagramSource SourceWaitingFor(string code, int tries, DateTime since) => new()
+        {
+            Username = "user",
+            AccountID = "1",
+            PendingDownloadRetries = new() { [code] = new() { Tries = tries, SinceUtc = since } },
+        };
+
+        [Fact]
+        public void APendingReelListedAgainAndDownloadedIsNoLongerPending()
+        {
+            var source = SourceWaitingFor("AAAAA1", 2, Now.AddDays(-1));
+            MemeScraperService.AddPending(source, new[] { "AAAAA1" }, Now);
+            Assert.Equal(2, source.PendingDownloadRetries!["AAAAA1"].Tries);
+
+            Assert.False(MemeScraperService.SettlePending(source, None, None, code => code == "AAAAA1", Now, new()));
+            Assert.Null(source.PendingDownloadRetries);
+        }
+
+        [Fact]
+        public void APendingReelListedAgainAndFailingForTheFifthTimeIsDropped()
+        {
+            var source = SourceWaitingFor("AAAAA1", 4, Now.AddDays(-1));
+            var report = new MemeScraperService.ScrapeReport();
+            MemeScraperService.AddPending(source, new[] { "AAAAA1" }, Now);
+            MemeScraperService.SettlePending(source, new HashSet<string> { "AAAAA1" }, None, _ => false, Now, report);
+            Assert.Null(source.PendingDownloadRetries);
+            Assert.Contains("gave up on 1 reel", Assert.Single(report.Notes));
+
+            var quiet = new MemeScraperService.ScrapeReport();
+            MemeScraperService.SettlePending(source, None, None, _ => false, Now, quiet);
+            Assert.Empty(quiet.Notes);
+        }
+
+        [Fact]
+        public void BlockedOrUnreachedScrapesDoNotUseUpTries()
+        {
+            var source = SourceWaitingFor("AAAAA1", 4, Now.AddDays(-20));
+            for (int i = 0; i < 10; i++)
+            {
+                MemeScraperService.SettlePending(source, None, new HashSet<string> { "AAAAA1" }, _ => false, Now, new());
+                MemeScraperService.SettlePending(source, None, None, _ => false, Now.AddDays(60), new());
+            }
+            Assert.Equal(4, source.PendingDownloadRetries!["AAAAA1"].Tries);
+
+            // Still only a blank page a month after it was found: deleted.
+            MemeScraperService.SettlePending(source, None, new HashSet<string> { "AAAAA1" }, _ => false, Now.AddDays(11), new());
+            Assert.Null(source.PendingDownloadRetries);
+        }
+
+        [Fact]
+        public void ReelsLeftByACutOffScrapeStayPendingThroughARestart()
+        {
+            var source = SourceWaitingFor("AAAAA1", 3, Now.AddDays(-1));
+            MemeScraperService.AddPending(source, new[] { "BBBBB1", "BBBBB2", "AAAAA1" }, Now);
+            var reloaded = Newtonsoft.Json.JsonConvert.DeserializeObject<MemeScraperSources.InstagramSource>(Newtonsoft.Json.JsonConvert.SerializeObject(source))!;
+
+            Assert.True(MemeScraperService.SettlePending(reloaded, None, None, code => code == "BBBBB1", Now, new()));
+            Assert.Equal(new[] { "AAAAA1", "BBBBB2" }, reloaded.PendingDownloadRetries!.Keys.OrderBy(k => k));
+            Assert.Equal(3, reloaded.PendingDownloadRetries["AAAAA1"].Tries);
+            Assert.Equal(0, reloaded.PendingDownloadRetries["BBBBB2"].Tries);
+        }
+
+        [Fact]
+        public void ABlankReelPageOnlyCountsOnceALaterPageWorked()
+        {
+            var resolution = new ReelResolution();
+            resolution.Blank("AAAAA1");
+            Assert.Empty(resolution.NoVideo);
+            resolution.Found("AAAAA2", new DiscoveredReel { ShortCode = "AAAAA2" });
+            resolution.Blank("AAAAA3");
+            Assert.Equal(new[] { "AAAAA1" }, resolution.NoVideo);
+            Assert.Equal(new[] { "AAAAA3" }, resolution.Unconfirmed);
         }
 
         [Fact]

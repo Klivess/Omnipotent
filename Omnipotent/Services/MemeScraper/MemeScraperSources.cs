@@ -60,8 +60,15 @@ namespace Omnipotent.Services.MemeScraper
             public int LastScrapeReelsDownloaded;
             public int LastScrapeDownloadFailures;
             public long TotalReelsDownloaded;
-            /// <summary>Shortcodes whose download failed, with how many scrapes tried them; retried by shortcode next scrape.</summary>
-            public Dictionary<string, int>? PendingDownloadRetries;
+            /// <summary>Shortcodes found but not downloaded yet (failed, or the scrape was cut off); retried by shortcode next scrape.</summary>
+            public Dictionary<string, PendingDownload>? PendingDownloadRetries;
+
+            public sealed class PendingDownload
+            {
+                /// <summary>Scrapes that really tried this reel; blocked or unreached ones don't count.</summary>
+                public int Tries;
+                public DateTime SinceUtc;
+            }
 
             public struct AccountTopHashtag
             {
@@ -250,12 +257,28 @@ namespace Omnipotent.Services.MemeScraper
         }
 
         /// <summary>
-        /// True for a reel this source produced: by account id, which survives a rename, or by handle (any case) for
-        /// reels saved without one.
+        /// True for a reel this source produced: by account id, which survives a rename, or by handle (any case) for reels
+        /// whose account id is missing or not a registered source. Same order as the dashboard: a handle another account
+        /// used to have must not claim that account's reels.
         /// </summary>
-        public static bool IsReelOf(InstagramSource source, InstagramScrapeUtilities.InstagramReel reel) =>
-            (!string.IsNullOrEmpty(source.AccountID) && reel.OwnerID == source.AccountID)
-            || (!string.IsNullOrEmpty(source.Username) && string.Equals(reel.OwnerUsername, source.Username, StringComparison.OrdinalIgnoreCase));
+        /// <param name="otherAccountIds">Account ids of the other registered sources.</param>
+        public static bool IsReelOf(InstagramSource source, InstagramScrapeUtilities.InstagramReel reel, IReadOnlySet<string> otherAccountIds)
+        {
+            if (!string.IsNullOrEmpty(reel.OwnerID))
+            {
+                if (reel.OwnerID == source.AccountID) return true;
+                if (otherAccountIds.Contains(reel.OwnerID)) return false;
+            }
+            return !string.IsNullOrEmpty(source.Username) && string.Equals(reel.OwnerUsername, source.Username, StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary><see cref="IsReelOf"/> against the sources registered now.</summary>
+        public Func<InstagramScrapeUtilities.InstagramReel, bool> ReelsOf(InstagramSource source)
+        {
+            HashSet<string> others;
+            lock (gate) others = instagramSources.Select(s => s.AccountID).Where(id => !string.IsNullOrEmpty(id) && id != source.AccountID).ToHashSet();
+            return reel => IsReelOf(source, reel, others);
+        }
 
         /// <summary>Removes the source; returns how many of its reels were deleted with it.</summary>
         public async Task<int> DeleteInstagramSource(InstagramSource source, bool DeleteAssociatedMemes)
@@ -267,7 +290,7 @@ namespace Omnipotent.Services.MemeScraper
             if (DeleteAssociatedMemes)
             {
                 // Delete all associated memes
-                var removed = parent.mediaManager.RemoveReels(k => IsReelOf(source, k));
+                var removed = parent.mediaManager.RemoveReels(ReelsOf(source));
                 foreach (var meme in removed)
                 {
                     try

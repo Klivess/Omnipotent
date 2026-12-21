@@ -59,6 +59,10 @@ namespace Omnipotent.Services.MemeScraper
         private const int DownloadParallelism = 3;
         private const int MaxPendingRetriesPerScrape = 20;
         private const int MaxDownloadAttempts = 5;
+        // Ends reels only ever seen as a blank page (deleted, but Instagram serving nothing looks the same).
+        private static readonly TimeSpan MaxPendingAge = TimeSpan.FromDays(30);
+        // True from the start of a (re)load until the new sources are published.
+        private volatile bool loadingData;
         private const string LegacyTaskPrefix = "ScrapeAllInstagramPostsFromSource";
 
         public MemeScraper() : this(null) { }
@@ -127,6 +131,11 @@ namespace Omnipotent.Services.MemeScraper
 
         protected override async void ServiceMain()
         {
+            // Quit cancels this token and a restart runs ServiceMain again with a new one: the loops below end with it,
+            // where they used to run forever, so a quit service kept scraping and every restart added another loop.
+            // Read before any await: after a restart during the load, the field already holds the next run's token.
+            var stop = cancellationToken.Token;
+            loadingData = true;
             startupClock.Start();
             // Routes first. Registering one is a dictionary insert, but they used to be created only
             // after every source/niche/reel file had been read one at a time through DataUtil's queue,
@@ -140,6 +149,8 @@ namespace Omnipotent.Services.MemeScraper
             try
             {
                 schedulerState = "loading data";
+                // After a restart, let the scrape it cancelled save its source first, so that file is not read half-written or stale.
+                if (await scrapeLock.WaitAsync(TimeSpan.FromSeconds(30))) scrapeLock.Release();
                 var sources = new MemeScraperSources(this);
                 media = new MemeScraperMedia(this);
                 loadingMedia = media;
@@ -149,25 +160,30 @@ namespace Omnipotent.Services.MemeScraper
                     TimeStep("niches", sources.LoadNiches),
                     TimeStep("reels", media.LoadAllScrapedInstagramReels),
                     TimeStep("scrape history", LoadScrapeLogAsync));
+                if (stop.IsCancellationRequested)
+                {
+                    // Quit during the load; after a restart the newer ServiceMain publishes its own data and starts the loops.
+                    if (!IsServiceActive()) schedulerState = "stopped";
+                    return;
+                }
                 // Published only once loaded: OmniGram/OmniTumblr/OmniTube treat a non-null mediaManager as ready.
                 SourceManager = sources;
                 mediaManager = media;
                 memeScraperLabs = new(this);
+                loadingData = false;
                 startup.DataLoadMs = startupClock.ElapsedMilliseconds;
                 startup.DataReadyUtc = DateTime.UtcNow;
                 dataReady.TrySetResult();
             }
             catch (Exception ex)
             {
+                if (stop.IsCancellationRequested) return; // a newer run may be loading fine
                 schedulerState = "failed to start: " + ex.Message;
                 dataReady.TrySetException(ex);
                 await ServiceLogError(ex, "MemeScraper failed to load its data; scraping is disabled until restart.", true);
                 return;
             }
 
-            // Quit cancels this token and a restart runs ServiceMain again with a new one: the loops below end with it,
-            // where they used to run forever, so a quit service kept scraping and every restart added another loop.
-            var stop = cancellationToken.Token;
             var timeManager = GetTimeManagerService();
             timeManager.TaskDue -= TimeManager_TaskDue;
             timeManager.TaskDue += TimeManager_TaskDue;
@@ -349,7 +365,7 @@ namespace Omnipotent.Services.MemeScraper
 
         /// <summary>Kept for callers of the old API (KliveAgent scripts, ExecuteServiceMethod).</summary>
         public Task ScrapeInstagramAccount(MemeScraperSources.InstagramSource source) =>
-            source == null ? Task.CompletedTask : ScrapeSourceAsync(source, "legacy-call", CancellationToken.None);
+            source == null ? Task.CompletedTask : ScrapeSourceAsync(source, "legacy-call", cancellationToken.Token);
 
         /// <summary>
         /// Discovers, downloads and records new reels for one source, then updates its health and next
@@ -387,13 +403,24 @@ namespace Omnipotent.Services.MemeScraper
                 report.NewReels = fresh.Count;
                 // Reels that failed in an earlier scrape: paging stops at the first page it already has, so the listing
                 // no longer reaches older ones, and they are looked up one by one instead.
-                Dictionary<string, int> pendingBefore;
-                lock (source) pendingBefore = new Dictionary<string, int>(source.PendingDownloadRetries ?? new Dictionary<string, int>());
-                var listedCodes = new HashSet<string>(fresh.Select(r => r.ShortCode).Where(c => !string.IsNullOrEmpty(c)));
-                var retryCodes = pendingBefore.Keys
-                    .Where(c => !listedCodes.Contains(c) && !mediaManager.IsKnown(null, c))
+                var listedCodes = new HashSet<string>(fresh.Select(r => r.ShortCode).Where(ScrapeJson.IsShortCode));
+                List<string> pendingCodes;
+                lock (source) pendingCodes = source.PendingDownloadRetries?.Keys.ToList() ?? new List<string>();
+                var retryCodes = pendingCodes
+                    .Where(c => !listedCodes.Contains(c) && !IsHeld(c))
+                    .OrderBy(_ => Random.Shared.Next()) // a few deleted reels in front must not stop every lookup before the rest
                     .Take(MaxPendingRetriesPerScrape)
                     .ToList();
+                if (listedCodes.Count > 0)
+                {
+                    // On disk before the downloads start: they are saved newest page first, so after a quit, restart or crash
+                    // part-way the next scrape stops at a known page and never lists the rest again.
+                    AddPending(source, listedCodes, DateTime.UtcNow);
+                    if (SourceManager.IsRegistered(source)) await SourceManager.SaveInstagramSource(source);
+                }
+                // Reels really tried and still failing, and reels whose page was blank in what may be a block.
+                var tried = new HashSet<string>();
+                var unconfirmed = new HashSet<string>();
                 var failed = await DownloadReelsAsync(source, fresh, report, ct);
                 if (!SourceManager.IsRegistered(source))
                 {
@@ -417,16 +444,20 @@ namespace Omnipotent.Services.MemeScraper
                             var stillFailed = new List<(DiscoveredReel Reel, string Error)>();
                             foreach (var f in failed)
                             {
-                                if (refreshed.TryGetValue(f.Reel.ShortCode, out var update))
+                                if (refreshed.Reels.TryGetValue(f.Reel.ShortCode, out var update))
                                 {
                                     update.MergeFrom(f.Reel); // fresh URLs first, then the stale ones
                                     retry.Add(update);
                                 }
                                 else stillFailed.Add(f);
                             }
-                            report.Notes.Add($"refreshed URLs for {refreshed.Count}/{codes.Count} failed reels"
+                            report.Notes.Add($"refreshed URLs for {refreshed.Reels.Count}/{codes.Count} failed reels"
                                              + (retryCodes.Count > 0 ? $" ({retryCodes.Count} from earlier scrapes)" : ""));
-                            failed = stillFailed.Concat(await DownloadReelsAsync(source, retry, report, ct)).ToList();
+                            tried.UnionWith(refreshed.NoVideo);
+                            unconfirmed.UnionWith(refreshed.Unconfirmed);
+                            var failedAgain = await DownloadReelsAsync(source, retry, report, ct);
+                            tried.UnionWith(failedAgain.Select(f => f.Reel.ShortCode));
+                            failed = stillFailed.Concat(failedAgain).ToList();
                         }
                         catch (Exception ex) when (!ct.IsCancellationRequested)
                         {
@@ -434,7 +465,7 @@ namespace Omnipotent.Services.MemeScraper
                         }
                     }
                 }
-                UpdatePendingRetries(source, pendingBefore, retryCodes, failed, report);
+                bool pendingSoon = SettlePending(source, tried, unconfirmed, IsHeld, DateTime.UtcNow, report);
                 report.DownloadFailures = failed.Count;
                 if (failed.Count > 0)
                 {
@@ -459,8 +490,8 @@ namespace Omnipotent.Services.MemeScraper
                     source.LastScrapeReelsDownloaded = report.Downloaded;
                     source.LastScrapeDownloadFailures = failed.Count;
                     source.TotalReelsDownloaded += report.Downloaded;
-                    // Failed downloads stay unknown and are kept in PendingDownloadRetries for the next scrape; come back sooner if any.
-                    source.NextScrapeDueUtc = DateTime.UtcNow + (failed.Count > 0 ? TimeSpan.FromTicks(Math.Min(interval.Ticks, TimeSpan.FromHours(6).Ticks)) : interval) + Jitter(interval);
+                    // Failed downloads stay unknown and are kept in PendingDownloadRetries for the next scrape; come back sooner for them.
+                    source.NextScrapeDueUtc = DateTime.UtcNow + (pendingSoon || failed.Any(f => !ScrapeJson.IsShortCode(f.Reel.ShortCode)) ? TimeSpan.FromTicks(Math.Min(interval.Ticks, TimeSpan.FromHours(6).Ticks)) : interval) + Jitter(interval);
                 }
                 await ServiceLog($"Finished @{source.Username}: {report.Downloaded} new reels downloaded, {report.ReelsFound} seen, {failed.Count} failed. {discovery.Summary}", report.Downloaded > 0 || failed.Count > 0);
                 if (wasAlerting)
@@ -471,6 +502,8 @@ namespace Omnipotent.Services.MemeScraper
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
                 report.Error = "cancelled";
+                // What was found but not downloaded is already pending; drop the ones that landed.
+                SettlePending(source, new HashSet<string>(), new HashSet<string>(), IsHeld, DateTime.UtcNow, report);
                 throw;
             }
             catch (Exception ex)
@@ -520,28 +553,46 @@ namespace Omnipotent.Services.MemeScraper
             return report;
         }
 
-        /// <summary>
-        /// Keeps the shortcodes that still failed for the next scrape (counting tries), drops the ones that landed, and
-        /// gives up on a reel after <see cref="MaxDownloadAttempts"/> scrapes.
-        /// </summary>
-        private static void UpdatePendingRetries(MemeScraperSources.InstagramSource source, Dictionary<string, int> before,
-            List<string> retried, List<(DiscoveredReel Reel, string Error)> failed, ScrapeReport report)
+        /// <summary>True when the library already has this reel. A shortcode is its post id in another base, which finds reels saved without one.</summary>
+        private bool IsHeld(string shortCode) => mediaManager.IsKnown(ScrapeJson.MediaIdFromShortCode(shortCode), shortCode);
+
+        /// <summary>Marks reels as found but not downloaded yet; ones already waiting keep their tries and date.</summary>
+        internal static void AddPending(MemeScraperSources.InstagramSource source, IEnumerable<string> shortCodes, DateTime nowUtc)
         {
-            var next = new Dictionary<string, int>();
-            // Earlier failures not reached this time (over the per-scrape cap) wait unchanged.
-            foreach (var (code, tries) in before)
+            lock (source)
             {
-                if (!retried.Contains(code)) next[code] = tries;
+                var next = source.PendingDownloadRetries == null ? new() : new Dictionary<string, MemeScraperSources.InstagramSource.PendingDownload>(source.PendingDownloadRetries);
+                foreach (var code in shortCodes) next.TryAdd(code, new() { SinceUtc = nowUtc });
+                source.PendingDownloadRetries = next.Count > 0 ? next : null;
             }
-            var givenUp = new List<string>();
-            foreach (var code in failed.Select(f => f.Reel.ShortCode).Where(ScrapeJson.IsShortCode).Distinct())
+        }
+
+        /// <summary>
+        /// Drops the pending reels that are now held, counts a try for the ones in <paramref name="tried"/>, and gives up on
+        /// a reel after <see cref="MaxDownloadAttempts"/> real tries, or when its page is still blank after
+        /// <see cref="MaxPendingAge"/>. The rest (Instagram blocked, lookup failed, not reached) wait unchanged.
+        /// Returns whether what is left is worth coming back for before the normal interval.
+        /// </summary>
+        internal static bool SettlePending(MemeScraperSources.InstagramSource source, IReadOnlySet<string> tried, IReadOnlySet<string> unconfirmed,
+            Func<string, bool> isHeld, DateTime nowUtc, ScrapeReport report)
+        {
+            lock (source)
             {
-                int tries = before.GetValueOrDefault(code) + 1;
-                if (tries >= MaxDownloadAttempts) givenUp.Add(code);
-                else next[code] = tries;
+                if (source.PendingDownloadRetries == null) return false;
+                var next = new Dictionary<string, MemeScraperSources.InstagramSource.PendingDownload>();
+                var givenUp = new List<string>();
+                foreach (var (code, pending) in source.PendingDownloadRetries)
+                {
+                    if (isHeld(code)) continue;
+                    int tries = pending.Tries + (tried.Contains(code) ? 1 : 0);
+                    if (tries >= MaxDownloadAttempts || (unconfirmed.Contains(code) && nowUtc - pending.SinceUtc > MaxPendingAge)) givenUp.Add(code);
+                    else next[code] = new() { Tries = tries, SinceUtc = pending.SinceUtc };
+                }
+                if (givenUp.Count > 0) report.Notes.Add($"gave up on {givenUp.Count} reel(s) that never downloaded, e.g. {givenUp[0]}");
+                source.PendingDownloadRetries = next.Count > 0 ? next : null;
+                // Recent ones, or more than one scrape can look up; an old straggler can wait for the normal schedule.
+                return next.Count > MaxPendingRetriesPerScrape || next.Values.Any(p => nowUtc - p.SinceUtc < TimeSpan.FromDays(2));
             }
-            if (givenUp.Count > 0) report.Notes.Add($"gave up on {givenUp.Count} reel(s) after {MaxDownloadAttempts} scrapes, e.g. {givenUp[0]}");
-            lock (source) source.PendingDownloadRetries = next.Count > 0 ? next : null;
         }
 
         /// <summary>Looks a profile up behind any running scrape (one Chrome at a time); the timeout starts once it has the turn.</summary>
@@ -871,6 +922,12 @@ namespace Omnipotent.Services.MemeScraper
         /// </summary>
         private async Task ScrapeNowRoute(Omnipotent.Services.KliveAPI.KliveAPI.UserRequest request)
         {
+            var stop = cancellationToken.Token;
+            if (stop.IsCancellationRequested || loadingData)
+            {
+                await request.ReturnResponse(JsonConvert.SerializeObject(new { error = "MemeScraper is stopped or still loading its sources; nothing was queued." }), code: HttpStatusCode.ServiceUnavailable);
+                return;
+            }
             string? id = request.userParameters?["sourceAccountID"];
             string? username = MemeScraperSources.NormalizeUsername(request.userParameters?["username"]);
             var all = SourceManager.InstagramSources;
@@ -905,7 +962,9 @@ namespace Omnipotent.Services.MemeScraper
                 {
                     foreach (var source in targets)
                     {
-                        try { await ScrapeSourceAsync(source, trigger, CancellationToken.None); }
+                        // Once the service quits, every remaining target ends here at once and is still taken off the queue below.
+                        try { await ScrapeSourceAsync(source, trigger, stop); }
+                        catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
                         catch (Exception ex) { await ServiceLogError(ex, $"Manual scrape of @{source.Username} crashed."); }
                         finally
                         {

@@ -58,7 +58,7 @@ return { scripts: scripts, anchors: anchors, ogVideo: meta('og:video') || meta('
                 toResolve = toResolve.Take(cap).ToList();
             }
 
-            var resolved = await ResolveInBrowserAsync(browser, toResolve.Select(r => r.ShortCode).ToList(), ct);
+            var resolved = (await ResolveInBrowserAsync(browser, toResolve.Select(r => r.ShortCode).ToList(), ct)).Reels;
             foreach (var reel in listed)
             {
                 if (resolved.TryGetValue(reel.ShortCode, out var full))
@@ -81,7 +81,7 @@ return { scripts: scripts, anchors: anchors, ogVideo: meta('og:video') || meta('
             return result;
         }
 
-        public async Task<Dictionary<string, DiscoveredReel>> ResolveAsync(IReadOnlyCollection<string> shortCodes, CancellationToken ct)
+        public async Task<ReelResolution> ResolveAsync(IReadOnlyCollection<string> shortCodes, CancellationToken ct)
         {
             if (shortCodes.Count == 0) return new();
             using var browser = await browsers.OpenAsync("MemeScraper-instagram-resolve", ct);
@@ -121,10 +121,9 @@ return { scripts: scripts, anchors: anchors, ogVideo: meta('og:video') || meta('
             return reels;
         }
 
-        private async Task<Dictionary<string, DiscoveredReel>> ResolveInBrowserAsync(ScraperBrowser browser, IReadOnlyList<string> shortCodes, CancellationToken ct)
+        private async Task<ReelResolution> ResolveInBrowserAsync(ScraperBrowser browser, IReadOnlyList<string> shortCodes, CancellationToken ct)
         {
-            var resolved = new Dictionary<string, DiscoveredReel>();
-            int consecutiveMisses = 0;
+            var resolved = new ReelResolution();
             foreach (var code in shortCodes)
             {
                 ct.ThrowIfCancellationRequested();
@@ -134,14 +133,17 @@ return { scripts: scripts, anchors: anchors, ogVideo: meta('og:video') || meta('
                 var reel = InstagramWebParser.ExtractReelFromPostPage(page.Scripts, code, page.OgVideo);
                 if (reel != null)
                 {
-                    resolved[code] = reel;
-                    consecutiveMisses = 0;
+                    resolved.Found(code, reel);
                 }
-                else if (++consecutiveMisses >= 3)
+                else
                 {
-                    // Three blank reel pages in a row is a block, not three odd reels; stop burning requests.
-                    log($"instagram: 3 reel pages in a row had no video data, stopping early. Page: {browser.DescribePage()}");
-                    break;
+                    resolved.Blank(code);
+                    if (resolved.Unconfirmed.Count >= 3)
+                    {
+                        // Three blank reel pages in a row is a block, not three odd reels; stop burning requests.
+                        log($"instagram: 3 reel pages in a row had no video data, stopping early. Page: {browser.DescribePage()}");
+                        break;
+                    }
                 }
                 await Task.Delay(jitter.Next(1500, 3500), ct);
             }

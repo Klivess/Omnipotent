@@ -254,8 +254,8 @@ namespace Omnipotent.Services.MemeScraper
         }
 
         /// <summary>Fresh video URLs for reels whose stored URLs no longer download (signed CDN URLs expire).</summary>
-        public Task<Dictionary<string, DiscoveredReel>> ResolveFreshVideoUrlsAsync(IReadOnlyCollection<string> shortCodes, CancellationToken ct) =>
-            resolver?.ResolveAsync(shortCodes, ct) ?? Task.FromResult(new Dictionary<string, DiscoveredReel>());
+        public Task<ReelResolution> ResolveFreshVideoUrlsAsync(IReadOnlyCollection<string> shortCodes, CancellationToken ct) =>
+            resolver?.ResolveAsync(shortCodes, ct) ?? Task.FromResult(new ReelResolution());
 
         /// <summary>Account facts for a new source: inflact first, then Instagram's own profile page.</summary>
         public async Task<DiscoveredProfile> FetchProfileAsync(string username, CancellationToken ct)
