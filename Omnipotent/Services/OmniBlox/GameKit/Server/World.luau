@@ -275,7 +275,7 @@ function World.Start()
 		end)
 	end)
 
-	-- One boost per humanoid across all pads: the speed from before the first boost is kept, and only the
+	-- One boost per humanoid across all pads: the speed the player has without a boost is kept, and only the
 	-- newest boost puts it back, so stepping on a second pad mid-boost never leaves the player fast.
 	local boosts: { [Humanoid]: { base: number, speed: number, token: number } } = {}
 	onTag("SpeedPad", function(part)
@@ -288,19 +288,22 @@ function World.Start()
 				return
 			end
 			local h = humanoid :: Humanoid
-			local boost = boosts[h] or { base = h.WalkSpeed, speed = speed, token = 0 }
+			local boost = boosts[h] or { base = h.WalkSpeed, speed = h.WalkSpeed, token = 0 }
 			boosts[h] = boost
+			if h.WalkSpeed ~= boost.speed then
+				boost.base = h.WalkSpeed -- something else (an upgrade, a speed pass) changed it since the last pad
+			end
 			boost.token += 1
-			boost.speed = speed
 			local token = boost.token
 			h.WalkSpeed = speed
+			boost.speed = h.WalkSpeed -- read back: the property rounds, and it is compared with itself later
 			Effects.Sound(player, "whoosh")
 			task.delay(seconds, function()
 				if boosts[h] ~= boost or boost.token ~= token then
 					return -- a newer boost owns the restore
 				end
 				boosts[h] = nil
-				if h.Parent and h.WalkSpeed == speed then
+				if h.Parent and h.WalkSpeed == boost.speed then
 					h.WalkSpeed = boost.base
 				end
 			end)

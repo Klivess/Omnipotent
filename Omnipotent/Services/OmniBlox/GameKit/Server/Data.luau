@@ -264,6 +264,23 @@ function Data.Load(player: any): any
 	return data
 end
 
+-- A copy that shares no table with the live profile. The save's transform runs after a network read (and again
+-- on a retry), so a shared Receipts table could be stored with a purchase whose currency the copy lacks.
+local function deepCopy(value: any, seen: { [any]: any }): any
+	if type(value) ~= "table" then
+		return value
+	end
+	if seen[value] then
+		return seen[value]
+	end
+	local copy = {}
+	seen[value] = copy
+	for key, item in pairs(value) do
+		copy[key] = deepCopy(item, seen)
+	end
+	return copy
+end
+
 -- True only when the DataStore took the save: false when it failed three times, when the profile could not
 -- be read at join (it is never written back), or when another server holds the lock and the write was declined.
 function Data.Save(player: any, release: boolean?): boolean
@@ -280,7 +297,7 @@ function Data.Save(player: any, release: boolean?): boolean
 	end
 	saving[userId] = true
 	local markedAt = dirtyAt[userId]
-	local ok, err = write(ds :: DataStore, userId, table.clone(profile), release)
+	local ok, err = write(ds :: DataStore, userId, deepCopy(profile, {}), release)
 	saving[userId] = nil
 	if not ok then
 		warn("[OmniKit] save failed for", userId, err)

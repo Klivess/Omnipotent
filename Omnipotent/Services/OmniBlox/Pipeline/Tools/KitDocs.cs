@@ -55,7 +55,8 @@ Currency
   Currency.Name, Currency.Icon, Currency.Extras{[name]={Name,Icon}} · Currency.Changed:Connect(fn(player, currencyName, balance, delta))
   'kind' is an extra currency's name from game.json currencies (e.g. 'Gems'); nil means the main one.
 Shop
-  Shop.Prompt(player, key) · Shop.Owns(player, key) → bool · Shop.Product(key) · Shop.Products() · Shop.RegisterGrant(kind, fn(player, argument, product)) · Shop.HasGrant(kind)
+  Shop.Prompt(player, key) · Shop.Owns(player, key) → bool · Shop.Product(key) · Shop.Products() · Shop.RegisterGrant(kind, fn(player, argument, product), canBuy?(player, argument, product) → bool) · Shop.HasGrant(kind)
+  A grant handler must return false when it cannot deliver (e.g. a skip-stage on the last stage): the purchase is then not confirmed and Roblox retries it. It must not return false otherwise, or a paid purchase stays unconfirmed. canBuy returning false stops the shop offering a developer product that could do nothing right now.
   Shop.GrantPurchase(player, product, receiptId) (tests) · Shop.GrantPass(player, product) (tests) · Shop.Purchased:Connect(fn(player, product)) · Shop.Notify(player, text, kind?)
   Built-in grants: currency:N, currency:<Extra>:N, multiplier:N, speed:N, flag:NAME (sets profile.Owned[NAME]; check it with Shop.Owns(player, 'NAME')), item:NAME (ServerStorage.OmniItems.NAME tool). Register your own for anything else.
 Effects (juice from the server; clients draw it)

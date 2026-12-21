@@ -164,9 +164,16 @@ Shop.RegisterGrant("item", function(player, argument)
 	item:Clone().Parent = player:WaitForChild("StarterGear")
 end)
 
+local function boughtInThisServer(player: any, key: string): boolean
+	local bought = boughtHere[player.UserId]
+	return bought ~= nil and bought[key] == true
+end
+
 -- Pass perks re-apply on every join. Ownership is checked with Roblox each time (a refunded or revoked pass
 -- loses its perk); the profile's cached answer is used only when Roblox cannot be asked.
 local function applyOwnedPasses(player: any)
+	local owned: { [string]: boolean } = {}
+	local revoked = {}
 	for _, product in ipairs(Config.Products or {}) do
 		if product.Kind == "GamePass" then
 			local cached = Shop.Owns(player, product.Key)
@@ -175,24 +182,55 @@ local function applyOwnedPasses(player: any)
 				local ok, result = pcall(function()
 					return MarketplaceService:UserOwnsGamePassAsync(player.UserId, product.Id)
 				end)
-				local boughtInThisServer = boughtHere[player.UserId] ~= nil and boughtHere[player.UserId][product.Key] == true
-				if ok and (result == true or not boughtInThisServer) then
+				if ok and (result == true or not boughtInThisServer(player, product.Key)) then
 					owns = result == true
 				end
 			end
-			local profile = Data.Get(player)
 			if owns then
+				owned[product.Key] = true
+				local profile = Data.Get(player)
 				if profile and not cached then
 					profile.Owned[product.Key] = true
 					Data.MarkDirty(player)
 				end
 				applyGrant(player, product)
-			elseif cached and profile then
-				profile.Owned[product.Key] = nil
-				Data.MarkDirty(player)
+			elseif cached then
+				table.insert(revoked, product)
 			end
 		end
 	end
+	local profile = Data.Get(player)
+	if not profile or #revoked == 0 then
+		return
+	end
+	-- Whether something else the player has, or may have bought, still gives this Owned entry.
+	local function stillHeld(name: string): boolean
+		for _, product in ipairs(Config.Products or {}) do
+			local grantsIt = product.Grant == "flag:" .. name
+			if product.Kind ~= "GamePass" then
+				if grantsIt then
+					return true
+				end
+			elseif (grantsIt or product.Key == name) and (owned[product.Key] or boughtInThisServer(player, product.Key)) then
+				return true
+			end
+		end
+		return false
+	end
+	-- Only now that every pass is checked: a pass and its "flag:NAME" perk go together, in any product order.
+	for _, product in ipairs(revoked) do
+		local flag = string.match(product.Grant or "", "^flag:(.+)$")
+		local names = { product.Key }
+		if flag then
+			table.insert(names, flag)
+		end
+		for _, name in ipairs(names) do
+			if not stillHeld(name) then
+				profile.Owned[name] = nil
+			end
+		end
+	end
+	Data.MarkDirty(player)
 end
 
 -- Grants a developer product once per purchase id. Exposed for tests (fake players, fake receipts).
