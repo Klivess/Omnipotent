@@ -141,6 +141,8 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
             {
                 var g = s.Game(gameId) ?? throw new KeyNotFoundException("No game " + gameId);
                 change(g);
+                // The launch ends with an update to the game it made live, which is where the watchdog lets go of it.
+                if (g.Stage == GameStage.Live && (g.Progress.Level > 0 || g.Progress.Tracks.Count > 0)) Watchdog.LaunchDone(g, Clock());
                 s.Touch(g, Clock());
             });
         }

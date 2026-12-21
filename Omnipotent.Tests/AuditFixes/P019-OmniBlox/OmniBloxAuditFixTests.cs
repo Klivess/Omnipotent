@@ -37,13 +37,100 @@ namespace Omnipotent.Tests.AuditFixes.P019OmniBlox
         }
 
         [Fact]
-        public void ATestFailingADifferentWayEveryTime_StillReachesTheOwner()
+        public void ATestFailingADifferentWayEveryTime_GoesToADeepDive_AndTheOwnerIsToldWithoutAPause()
         {
             using var h = new StudioHarness();
             string id = h.Orchestrator.StartGame();
-            for (int round = 1; round <= Watchdog.AskOwnerAt * 2; round++) Round(h, id, round, "engine game: check " + (char)('a' + round) + " failed");
-            Assert.Equal(3, h.Game(id).Progress.Level);
-            Assert.True(h.Game(id).Paused);
+            int rounds = Watchdog.AskOwnerAt * 2;
+            for (int round = 1; round < rounds; round++) Round(h, id, round, "engine game: check " + (char)('a' + round) + " failed");
+            Assert.DoesNotContain(h.Alerts, a => a.Contains("times in a row"));
+            for (int round = rounds; round <= rounds + 4; round++) Round(h, id, round, "engine game: check " + (char)('a' + round) + " failed");
+
+            var game = h.Game(id);
+            Assert.Equal(2, game.Progress.Level);
+            Assert.False(game.Paused);
+            Assert.Null(game.WaitingReason);
+            Assert.Equal(0, game.Escalations);
+            Assert.DoesNotContain(h.Ctx.Store.Read(s => s.Studio.OwnerTasks.ToList()), t => t.Kind == OwnerTaskKind.Escalation);
+            Assert.Single(h.Alerts, a => a.Contains($"failed {rounds} times in a row"));
+            Assert.Single(h.Ctx.Store.Read(s => s.Events.ToList()), e => e.Kind == "watchdog.failing");
+            // The agents are briefed with the failure that is there now, not with the one that raised the level.
+            Assert.Contains("check " + (char)('a' + rounds + 4) + " failed", game.Progress.Directive);
+        }
+
+        [Fact]
+        public void BuildsBreakingADifferentWayEveryTime_NeverPauseTheGame()
+        {
+            using var h = new StudioHarness();
+            string id = h.Orchestrator.StartGame();
+            for (int cycle = 1; cycle <= Watchdog.AskOwnerAt * 2 + 4; cycle++)
+            {
+                h.Ctx.Update(id, g => { g.Stage = GameStage.Build; g.Concepts.Add(new GameConcept { ConceptId = "c" + cycle, Pitch = "x" }); });
+                Watchdog.Observe(h.Ctx, id, new[] { "syntax error in " + (char)('a' + cycle) + ".luau" }, "a builder cycle");
+            }
+            Assert.Equal(2, h.Game(id).Progress.Level);
+            Assert.False(h.Game(id).Paused);
+        }
+
+        [Fact]
+        public void ABuildErrorThatIsFixed_LetsGoOfTheGame_ThoughTheTestHasNotPassedYet()
+        {
+            using var h = new StudioHarness();
+            string id = h.Orchestrator.StartGame();
+            h.Ctx.Update(id, g => g.Stage = GameStage.Test);
+            Watchdog.Observe(h.Ctx, id, new[] { "engine game: Shop · buying works failed" }, "a test run");
+            h.Ctx.Update(id, g => g.Stage = GameStage.Build);
+            for (int i = 0; i < Watchdog.DeepDiveAt; i++) Watchdog.Observe(h.Ctx, id, new[] { "syntax error in Shop.luau" }, "a builder cycle");
+            Assert.Equal(2, h.Game(id).Progress.Level);
+            Assert.Contains("syntax error", h.Game(id).Progress.Directive);
+
+            h.Ctx.Update(id, g => g.Concepts.Add(new GameConcept { ConceptId = "fixed", Pitch = "x" }));
+            Assert.Equal(0, Watchdog.Observe(h.Ctx, id, Array.Empty<string>(), "a builder cycle"));
+            Assert.Null(h.Game(id).Progress.Directive);
+        }
+
+        [Fact]
+        public void ABuildErrorThatIsFixed_FallsBackToTheTestThatStillFails()
+        {
+            using var h = new StudioHarness();
+            string id = h.Orchestrator.StartGame();
+            for (int round = 1; round <= Watchdog.RethinkAt; round++) Round(h, id, round, "engine game: Shop · buying works failed");
+            for (int i = 0; i < Watchdog.DeepDiveAt; i++) Watchdog.Observe(h.Ctx, id, new[] { "syntax error in Shop.luau" }, "a builder cycle");
+            Assert.Equal(2, h.Game(id).Progress.Level);
+
+            h.Ctx.Update(id, g => g.Concepts.Add(new GameConcept { ConceptId = "fixed", Pitch = "x" }));
+            Assert.Equal(1, Watchdog.Observe(h.Ctx, id, Array.Empty<string>(), "a builder cycle"));
+            Assert.Contains("rethink", h.Game(id).Progress.Directive);
+            Assert.Contains("buying works", h.Game(id).Progress.Directive);
+            Assert.DoesNotContain("syntax error", h.Game(id).Progress.Directive);
+        }
+
+        [Fact]
+        public async Task ALaunch_LeavesNothingOfTheBouncesBeforeIt()
+        {
+            using var h = new StudioHarness();
+            await h.Harvester.RunOnceAsync(CancellationToken.None);
+            PipelineEndToEndTests.ScriptResearch(h.Llm);
+            PipelineEndToEndTests.ScriptBuild(h);
+            PipelineEndToEndTests.ScriptReview(h.Llm);
+            await h.StepUntilAsync(() => h.Ctx.Store.Read(s => s.Games.Count) == 1 && h.OnlyGame().Stage == GameStage.Launch, 40);
+            string id = h.OnlyGame().GameId;
+
+            // The launch bounces back to Build, as the orchestrator records it.
+            for (int i = 0; i < Watchdog.RethinkAt; i++) Watchdog.Observe(h.Ctx, id, new[] { "the final build failed" }, "a launch step");
+            h.Ctx.Update(id, g => g.Build.FeatureComplete = false);
+            h.Orchestrator.Enter(id, GameStage.Build, "the final build failed");
+            Assert.Equal(1, h.Game(id).Progress.Level);
+
+            h.Llm.Script("builder", ("build", new { }), ("run_tests", new { }), ("mark_feature_complete", new { notes = "rebuilt" }));
+            PipelineEndToEndTests.ScriptReview(h.Llm);
+            PipelineEndToEndTests.ScriptMarketing(h.Llm);
+            await h.StepUntilAsync(() => h.OnlyGame().Stage == GameStage.Live, 40);
+            var game = h.OnlyGame();
+            Assert.Empty(game.Progress.Tracks);
+            Assert.Equal(0, game.Progress.Level);
+            Assert.Null(game.Progress.Directive);
+            Assert.DoesNotContain("WATCHDOG", Briefing.Build(game, h.Ctx));
         }
 
         [Fact]
@@ -69,12 +156,12 @@ namespace Omnipotent.Tests.AuditFixes.P019OmniBlox
             int n = values.Count;
             var output = new byte[n * 4];
             int previous = 0;
+            Span<byte> be = stackalloc byte[4];
             for (int i = 0; i < n; i++)
             {
                 int delta = values[i] - previous;
                 previous = values[i];
                 uint zigzag = (uint)((delta << 1) ^ (delta >> 31));
-                Span<byte> be = stackalloc byte[4];
                 BinaryPrimitives.WriteUInt32BigEndian(be, zigzag);
                 for (int b = 0; b < 4; b++) output[b * n + i] = be[b];
             }
@@ -135,7 +222,7 @@ namespace Omnipotent.Tests.AuditFixes.P019OmniBlox
         {
             var ex = Assert.Throws<FormatException>(() => RbxBinaryReader.Read(Rbxm(
                 Chunk("INST", Inst("Folder", 3)),
-                Chunk("PRNT", Prnt(new[] { 0, 1, 2, 1 }, new[] { -1, 2, 1, 2 })))));
+                Chunk("PRNT", Prnt(new[] { 0, 1, 2 }, new[] { -1, 2, 1 })))));
             Assert.Contains("loop", ex.Message);
 
             var self = Assert.Throws<FormatException>(() => RbxBinaryReader.Read(Rbxm(
@@ -188,6 +275,44 @@ namespace Omnipotent.Tests.AuditFixes.P019OmniBlox
             var body = I32(0).Concat(Utf8("Part")).Append((byte)0).Concat(I32(RbxBinaryReader.MaxInstances + 1)).ToArray();
             var ex = Assert.Throws<FormatException>(() => RbxBinaryReader.Read(Rbxm(Chunk("INST", body))));
             Assert.Contains("instances", ex.Message);
+        }
+
+        [Fact]
+        public void MoreParentLinksThanInstances_AreRefused()
+        {
+            var once = Chunk("PRNT", Prnt(new[] { 0, 1, 2 }, new[] { -1, 0, 0 }));
+            Assert.Equal(3, RbxBinaryReader.Read(Rbxm(Chunk("INST", Inst("Folder", 3)), once)).AllInstances().Count());
+
+            var ex = Assert.Throws<FormatException>(() => RbxBinaryReader.Read(Rbxm(Chunk("INST", Inst("Folder", 3)), Chunk("PRNT", Prnt(new[] { 0, 1, 2, 1 }, new[] { -1, 0, 0, 2 })))));
+            Assert.Contains("parent links", ex.Message);
+            Assert.Throws<FormatException>(() => RbxBinaryReader.Read(Rbxm(Chunk("INST", Inst("Folder", 3)), once, once)));
+        }
+
+        [Fact]
+        public void TinyPropertyChunks_ThatWouldFillTheHeapWithValues_AreRefused()
+        {
+            const int count = 250_000;
+            byte[] Bools(int i) => Chunk("PROP", I32(0).Concat(Utf8("P" + i)).Append((byte)0x02).Concat(new byte[count]).ToArray());
+            int allowed = (int)(RbxBinaryReader.MaxPropertyValues / count);
+            var chunks = new[] { Chunk("INST", Inst("Part", count)) }.Concat(Enumerable.Range(0, allowed + 1).Select(Bools)).ToArray();
+            var ex = Assert.Throws<FormatException>(() => RbxBinaryReader.Read(Rbxm(chunks)));
+            Assert.Contains("property values", ex.Message);
+        }
+
+        [Fact]
+        public void AHugeClassName_IsRefused_InBothFormats()
+        {
+            // Every unread property is recorded with its class name: a long one, repeated, fills the heap.
+            string name = new('x', RbxDocument.MaxClassName + 1);
+            Assert.Contains("class name", Assert.Throws<FormatException>(() => RbxBinaryReader.Read(Rbxm(Chunk("INST", Inst(name, 1))))).Message);
+            Assert.Contains("class name", Assert.Throws<FormatException>(() => RbxFile.Read(Encoding.UTF8.GetBytes($"<roblox version=\"4\"><Item class=\"{name}\"/></roblox>"))).Message);
+        }
+
+        [Fact]
+        public void TooManyMetadataEntries_AreRefused()
+        {
+            var ex = Assert.Throws<FormatException>(() => RbxBinaryReader.Read(Rbxm(Chunk("META", I32(RbxBinaryReader.MaxMetadata + 1)))));
+            Assert.Contains("metadata", ex.Message);
         }
 
         [Fact]

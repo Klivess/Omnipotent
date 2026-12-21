@@ -369,6 +369,11 @@ namespace Omnipotent.Services.OmniBlox.Rbx
         /// serves to overflow the stack of whatever walks it recursively, and that kills the whole process.
         /// </summary>
         public const int MaxDepth = 512;
+        /// <summary>
+        /// The longest class name the readers accept (Roblox's own stay under 60). Each unread property is recorded
+        /// with its class name, so one huge name and many tiny properties would add up to gigabytes.
+        /// </summary>
+        public const int MaxClassName = 128;
 
         public List<RbxInstance> Roots { get; } = new();
         public Dictionary<string, string> Metadata { get; } = new(StringComparer.Ordinal);

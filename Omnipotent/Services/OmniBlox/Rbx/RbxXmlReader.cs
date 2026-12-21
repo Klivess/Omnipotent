@@ -77,6 +77,8 @@ namespace Omnipotent.Services.OmniBlox.Rbx
             List<(RbxInstance, string, string)> pendingRefs, Dictionary<string, byte[]> shared, RbxDocument doc)
         {
             var inst = new RbxInstance((string?)item.Attribute("class") ?? "Folder");
+            if (inst.ClassName.Length > RbxDocument.MaxClassName)
+                throw new FormatException($"A class name is {inst.ClassName.Length} characters long.");
             string? referent = (string?)item.Attribute("referent");
             if (!string.IsNullOrEmpty(referent))
             {

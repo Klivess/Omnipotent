@@ -25,6 +25,13 @@ namespace Omnipotent.Services.OmniBlox.Rbx
         public const long MaxTotalBytes = 512L * 1024 * 1024;
         public const int MaxExpansion = 16;
         public const int MaxInstances = 500_000;
+        /// <summary>
+        /// Property values in one file. One decompressed byte can become a value of about 100 bytes, so the byte
+        /// limits alone would let a few kilobytes of zeros fill the heap. Roblox's own biggest shipped model has 371,000.
+        /// </summary>
+        public const long MaxPropertyValues = 5_000_000;
+        /// <summary>Metadata entries in one file; real files have one or two.</summary>
+        public const int MaxMetadata = 10_000;
 
         private static readonly byte[] Magic = Encoding.ASCII.GetBytes("<roblox!");
         private static readonly byte[] Signature = { 0x89, 0xFF, 0x0D, 0x0A, 0x1A, 0x0A };
@@ -52,6 +59,8 @@ namespace Omnipotent.Services.OmniBlox.Rbx
             var pendingRefs = new List<(RbxInstance Owner, string Property, int Referent)>();
             var order = new List<RbxInstance>();
             bool sawParents = false;
+            long parentLinks = 0;
+            long propertyValues = 0;
             long totalBytes = 0;
             long totalAllowed = Math.Min(MaxTotalBytes, 64L * 1024 * 1024 + (long)MaxExpansion * data.Length);
 
@@ -87,6 +96,8 @@ namespace Omnipotent.Services.OmniBlox.Rbx
                     case "META":
                         {
                             int count = r.I32();
+                            if (doc.Metadata.Count + (long)count > MaxMetadata)
+                                throw new FormatException($"The file has over {MaxMetadata} metadata entries.");
                             for (int i = 0; i < count; i++)
                             {
                                 string key = r.Utf8();
@@ -109,6 +120,8 @@ namespace Omnipotent.Services.OmniBlox.Rbx
                         {
                             int classId = r.I32();
                             string className = r.Utf8();
+                            if (className.Length > RbxDocument.MaxClassName)
+                                throw new FormatException($"A class name is {className.Length} characters long.");
                             byte format = r.U8();
                             int count = r.I32();
                             if (order.Count + (long)count > MaxInstances)
@@ -127,13 +140,16 @@ namespace Omnipotent.Services.OmniBlox.Rbx
                             break;
                         }
                     case "PROP":
-                        ReadProperty(r, classes, instances, sharedStrings, pendingRefs, doc);
+                        ReadProperty(r, classes, instances, sharedStrings, pendingRefs, doc, ref propertyValues);
                         break;
                     case "PRNT":
                         {
                             sawParents = true;
                             r.U8(); // version
                             int count = r.I32();
+                            parentLinks += count;
+                            if (parentLinks > order.Count)
+                                throw new FormatException($"The file has {parentLinks} parent links for {order.Count} instances.");
                             int[] children = r.Referents(count);
                             int[] parents = r.Referents(count);
                             for (int i = 0; i < count; i++)
@@ -194,7 +210,7 @@ namespace Omnipotent.Services.OmniBlox.Rbx
         }
 
         private static void ReadProperty(ChunkReader r, Dictionary<int, ClassChunk> classes, Dictionary<int, RbxInstance> instances,
-            List<byte[]> sharedStrings, List<(RbxInstance, string, int)> pendingRefs, RbxDocument doc)
+            List<byte[]> sharedStrings, List<(RbxInstance, string, int)> pendingRefs, RbxDocument doc, ref long propertyValues)
         {
             int classId = r.I32();
             string name = r.Utf8();
@@ -203,6 +219,10 @@ namespace Omnipotent.Services.OmniBlox.Rbx
             // Shared by every PROP chunk of the class: a property of an unknown type costs a few bytes, and must not cost an array per chunk.
             var targets = cls.Instances;
             int n = targets.Length;
+            // Outside the try: past the limit the whole file is refused, not just this property.
+            propertyValues += n;
+            if (propertyValues > MaxPropertyValues)
+                throw new FormatException($"The file has over {MaxPropertyValues} property values.");
 
             try
             {
