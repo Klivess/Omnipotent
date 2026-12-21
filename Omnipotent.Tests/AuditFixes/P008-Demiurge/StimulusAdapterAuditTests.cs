@@ -1,4 +1,6 @@
 using System.Runtime.Versioning;
+using Newtonsoft.Json;
+using Omnipotent.Data_Handling;
 using Omnipotent.Services.Demiurge;
 using Omnipotent.Services.Demiurge.Stimulus;
 
@@ -9,7 +11,7 @@ namespace Omnipotent.Tests.AuditFixes.P008_Demiurge
     public class StimulusAdapterAuditTests
     {
         private static (StimulusAdapterManager mgr, StimulusHookStore hooks, string stewardID, List<StimulusEnvelope> delivered, Func<int> triageCalls)
-            NewManager(string marker = "")
+            NewManager(string marker = "", string? confirmOnlyIfEventContains = null)
         {
             var log = new StewardEventLogStore(_ => { });
             var hooks = new StimulusHookStore(log);
@@ -22,7 +24,10 @@ namespace Omnipotent.Tests.AuditFixes.P008_Demiurge
             var triage = new StimulusAgent((_, prompt, _) =>
             {
                 if (marker.Length > 0 && prompt.Contains(marker, StringComparison.Ordinal)) Interlocked.Increment(ref calls);
-                return Task.FromResult<string?>("CONFIRM: yes");
+                // Judge only the event text that triage is really shown, as a model would.
+                string shown = prompt[prompt.IndexOf("<raw_event>", StringComparison.Ordinal)..];
+                bool confirm = confirmOnlyIfEventContains == null || shown.Contains(confirmOnlyIfEventContains, StringComparison.Ordinal);
+                return Task.FromResult<string?>(confirm ? "CONFIRM: yes" : "REJECT: no match");
             }, _ => ((IReadOnlyList<string>)new[] { "free" }, (IReadOnlyList<string>)Array.Empty<string>()), _ => { });
             var bus = new StimulusBus(hooks, queue, triage, log, store, _ => { });
             var delivered = new List<StimulusEnvelope>();
@@ -93,6 +98,37 @@ namespace Omnipotent.Tests.AuditFixes.P008_Demiurge
             Assert.Null(StimulusAdapterManager.TimerCatchUpOccurrence(anchor, day, anchor.AddMinutes(-1), null, created));
         }
 
+        [Theory]
+        [InlineData("yyyy-MM-ddTHH:mm:ssZ")]
+        [InlineData("yyyy-MM-ddTHH:mm:ss+00:00")]
+        public void TimerHook_WithAFarOffIsoFirstRun_Arms(string format)
+        {
+            var (mgr, _, sid, _, _) = NewManager();
+            string ledger = Path.Combine(Path.GetTempPath(), "p008-ledger-" + Guid.NewGuid().ToString("N") + ".json");
+            mgr.TimerLedgerPath = ledger;
+            var due = DateTime.UtcNow.Date.AddDays(120).AddHours(9);
+            string firstRun = due.ToString(format, System.Globalization.CultureInfo.InvariantCulture);
+            var good = new StimulusHookRecord { HookID = Guid.NewGuid().ToString("N"), StewardID = sid, SourceKind = "timer", SourceSpecJson = "{\"intervalSeconds\":3600,\"firstRunUtc\":\"" + firstRun + "\"}" };
+            var bad = new StimulusHookRecord { HookID = Guid.NewGuid().ToString("N"), StewardID = sid, SourceKind = "timer", SourceSpecJson = "{\"firstRunUtc\":\"next tuesday\"}" };
+            // Written straight to the store's folder, so this covers arming whatever the store's own validation accepts.
+            string file = Path.Combine(OmniPaths.GetPath(OmniPaths.GlobalPaths.DemiurgeStimulusDirectory), "Hooks", sid + ".hooks.json");
+            try
+            {
+                File.WriteAllText(file, JsonConvert.SerializeObject(new[] { good, bad }));
+                mgr.ArmAll();
+                var info = mgr.GetArmInfo(good.HookID)!;
+                Assert.Equal(HookArmState.Armed, info.State);
+                Assert.Contains($"anchored at {due:O}", info.Detail);
+                Assert.Equal(HookArmState.Error, mgr.GetArmInfo(bad.HookID)!.State);
+            }
+            finally
+            {
+                mgr.Dispose();
+                try { File.Delete(file); } catch { }
+                try { File.Delete(ledger); } catch { }
+            }
+        }
+
         [Fact]
         public async Task TimerWait_BeyondTaskDelayLimit_WaitsInsteadOfThrowing()
         {
@@ -121,26 +157,145 @@ namespace Omnipotent.Tests.AuditFixes.P008_Demiurge
             finally { try { Directory.Delete(dir, true); } catch { } }
         }
 
+        private static async Task WaitUntil(Func<bool> done, int seconds = 20)
+        {
+            var deadline = DateTime.UtcNow.AddSeconds(seconds);
+            while (!done() && DateTime.UtcNow < deadline) await Task.Delay(25);
+        }
+
         [Fact]
-        public async Task Coalescer_TurnsABurstIntoTwoBatches()
+        public async Task Coalescer_CarriesWhatDoesNotFitIntoTheNextBatches()
         {
             var batches = new List<CoalescedBatch>();
-            using var c = new HookEventCoalescer(TimeSpan.Zero, TimeSpan.FromMilliseconds(300), maxPerHour: 100, maxItems: 5,
-                flush: b => { lock (batches) batches.Add(b); return Task.CompletedTask; }, _ => { }, CancellationToken.None);
+            using var c = new HookEventCoalescer(TimeSpan.Zero, TimeSpan.FromMilliseconds(100), maxPerHour: 100, maxItems: 20, maxBacklog: 100,
+                fits: b => b.Items.Sum(i => i.Length) <= 40, flush: b => { lock (batches) batches.Add(b); return Task.CompletedTask; }, _ => { }, CancellationToken.None);
 
             await c.AddAsync("first");
-            for (int i = 0; i < 200; i++) await c.AddAsync("event " + (i % 50));
-            lock (batches) Assert.Single(batches);
+            for (int i = 0; i < 200; i++) await c.AddAsync("event " + (i % 50).ToString("00"));
 
-            var deadline = DateTime.UtcNow.AddSeconds(5);
-            while (DateTime.UtcNow < deadline) { lock (batches) if (batches.Count >= 2) break; await Task.Delay(50); }
-            await Task.Delay(500);
+            await WaitUntil(() => { lock (batches) return batches.Sum(b => b.Total) >= 201; });
             lock (batches)
             {
-                Assert.Equal(2, batches.Count);
-                Assert.Equal(1, batches[0].Total);
-                Assert.Equal(200, batches[1].Total);
-                Assert.Equal(5, batches[1].Items.Count);
+                Assert.Equal(new[] { "first" }, batches[0].Items);
+                Assert.Equal(201, batches.Sum(b => b.Total));
+                Assert.All(batches, b => Assert.True(b.Omitted == 0 && b.Items.Count <= 5));
+                Assert.Equal(Enumerable.Range(0, 50).Select(i => "event " + i.ToString("00")),
+                    batches.Skip(1).SelectMany(b => b.Items).Distinct());
+            }
+        }
+
+        [Fact]
+        public async Task Coalescer_HoldsToTheHourlyCapWhileCarryingABacklog()
+        {
+            int flushes = 0;
+            using var c = new HookEventCoalescer(TimeSpan.Zero, TimeSpan.Zero, maxPerHour: 3, maxItems: 2, maxBacklog: 100,
+                fits: _ => true, flush: _ => { Interlocked.Increment(ref flushes); return Task.CompletedTask; }, _ => { }, CancellationToken.None);
+            for (int i = 0; i < 50; i++) await c.AddAsync("event " + i);
+            await Task.Delay(500);
+            Assert.Equal(3, Volatile.Read(ref flushes));
+        }
+
+        [Fact]
+        public async Task Coalescer_PastItsBacklogLimit_ReportsHowManyWereLeftOut()
+        {
+            var batches = new List<CoalescedBatch>();
+            using var c = new HookEventCoalescer(TimeSpan.FromMilliseconds(500), TimeSpan.Zero, maxPerHour: 100, maxItems: 5, maxBacklog: 10,
+                fits: _ => true, flush: b => { lock (batches) batches.Add(b); return Task.CompletedTask; }, _ => { }, CancellationToken.None);
+            for (int i = 0; i < 30; i++) await c.AddAsync("event " + i);
+            await WaitUntil(() => { lock (batches) return batches.Count >= 2; });
+            lock (batches)
+            {
+                Assert.Equal(new[] { 20, 0 }, batches.Select(b => b.Omitted));
+                Assert.Equal(30, batches.Sum(b => b.Total));
+            }
+        }
+
+        [Fact]
+        public void IncompleteBatches_SaySoBeforeAnythingElse()
+        {
+            var batch = new CoalescedBatch(new[] { "a", "b" }, 9, 7);
+            foreach (var payload in new[] { StimulusAdapterManager.FileWatchPayload("/project", batch), StimulusAdapterManager.MailPayload(batch), StimulusAdapterManager.DiscordPayload(batch) })
+            {
+                Assert.StartsWith("INCOMPLETE LIST: 7 more ", payload);
+                Assert.Contains("confirm if it could apply", payload);
+            }
+            var complete = new CoalescedBatch(new[] { "a", "b" }, 2, 0);
+            Assert.DoesNotContain("INCOMPLETE", StimulusAdapterManager.FileWatchPayload("/project", complete));
+        }
+
+        [Fact]
+        public async Task DiscordBurst_AMatchLateInTheBurstIsStillConfirmed()
+        {
+            string channel = "chan-" + Guid.NewGuid().ToString("N");
+            const string wanted = "the supplier has shipped the order";
+            var (mgr, hooks, sid, delivered, _) = NewManager(confirmOnlyIfEventContains: wanted);
+            Func<InboundDiscordStimulus, Task>? handler = null;
+            mgr.DiscordSource = h => { handler = h; return new ActionDisposable(() => { }); };
+            mgr.BatchGapOverride = TimeSpan.FromMilliseconds(20);
+            StimulusHookRecord? hook = null;
+            try
+            {
+                hook = hooks.Create(new StimulusHookRecord { StewardID = sid, SourceKind = "discord", SourceSpecJson = "{\"channelId\":\"" + channel + "\"}", RecognitionCriterion = "news about the supplier order" });
+                mgr.ArmAll();
+                for (int i = 0; i < 40; i++)
+                    await handler!(new InboundDiscordStimulus { ChannelId = channel, AuthorId = "u" + i, AuthorName = "person", Content = i == 35 ? wanted : i + new string('x', 1500) });
+                await WaitUntil(() => Count(delivered) > 0);
+                lock (delivered)
+                {
+                    Assert.Contains(wanted, Assert.Single(delivered).Payload);
+                    Assert.True(delivered[0].Payload.Length <= StimulusAdapterManager.MaxBatchPayloadChars);
+                }
+            }
+            finally { mgr.Dispose(); if (hook != null) hooks.Delete(sid, hook.HookID); }
+        }
+
+        [Fact]
+        public async Task MailBurst_AMatchLateInTheBurstIsStillConfirmed()
+        {
+            string box = "burst-" + Guid.NewGuid().ToString("N");
+            const string wanted = "orders@supplier.example";
+            var (mgr, hooks, sid, delivered, _) = NewManager(confirmOnlyIfEventContains: wanted);
+            Func<InboundMailStimulus, Task>? handler = null;
+            mgr.MailSource = h => { handler = h; return new ActionDisposable(() => { }); };
+            mgr.BatchGapOverride = TimeSpan.FromMilliseconds(20);
+            StimulusHookRecord? hook = null;
+            try
+            {
+                hook = hooks.Create(new StimulusHookRecord { StewardID = sid, SourceKind = "email", SourceSpecJson = "{\"mailbox\":\"" + box + "\"}", RecognitionCriterion = "mail from the supplier" });
+                mgr.ArmAll();
+                for (int i = 0; i < 80; i++)
+                    await handler!(new InboundMailStimulus { To = box + "@klive.dev", From = i == 70 ? wanted : $"\"{new string('n', 150)}\" <spam{i}@x.com>" });
+                await WaitUntil(() => Count(delivered) > 0);
+                lock (delivered) Assert.Contains(wanted, Assert.Single(delivered).Payload);
+            }
+            finally { mgr.Dispose(); if (hook != null) hooks.Delete(sid, hook.HookID); }
+        }
+
+        [Fact]
+        public async Task FileBurst_AMatchLateInTheBurstIsStillConfirmed()
+        {
+            const string wanted = "/project/outputs/report.md";
+            var (mgr, hooks, sid, delivered, _) = NewManager(confirmOnlyIfEventContains: wanted);
+            mgr.BatchGapOverride = TimeSpan.FromMilliseconds(20);
+            string root = StewardWorkspaceLocator.HostRoot(sid);
+            Directory.CreateDirectory(Path.Combine(root, "outputs"));
+            Directory.CreateDirectory(Path.Combine(root, "src"));
+            StimulusHookRecord? hook = null;
+            try
+            {
+                hook = hooks.Create(new StimulusHookRecord { StewardID = sid, SourceKind = "file-watch", SourceSpecJson = "{\"path\":\"/project\"}", RecognitionCriterion = "outputs/report.md was created" });
+                mgr.ArmAll();
+                Assert.Equal(HookArmState.Armed, mgr.GetArmInfo(hook.HookID)!.State);
+                for (int i = 0; i < 100; i++) File.WriteAllText(Path.Combine(root, "src", $"generated-source-file-{i:000}.ts"), "x");
+                File.WriteAllText(Path.Combine(root, "outputs", "report.md"), "done");
+                await WaitUntil(() => Count(delivered) > 0);
+                lock (delivered) Assert.Contains(wanted, delivered[0].Payload);
+            }
+            finally
+            {
+                mgr.Dispose();
+                if (hook != null) hooks.Delete(sid, hook.HookID);
+                try { Directory.Delete(root, true); } catch { }
             }
         }
 

@@ -82,6 +82,14 @@ namespace Omnipotent.Services.Demiurge.Stimulus
         // Per-hook burst limiter for inbound mail/Discord, so a flood becomes a few summarised stimuli.
         private readonly ConcurrentDictionary<string, HookEventCoalescer> pushCoalescers = new(StringComparer.Ordinal);
 
+        /// <summary>
+        /// Largest batched payload. StimulusAgent shows triage the first 2,000 characters only, and
+        /// a match beyond that would be rejected unseen.
+        /// </summary>
+        internal const int MaxBatchPayloadChars = 1900;
+        /// <summary>Overrides the pause between batches of one hook (tests only).</summary>
+        internal TimeSpan? BatchGapOverride { get; set; }
+
         private TimerFireLedger? timerLedger;
         /// <summary>Where timer hooks record the last occurrence they delivered (null = the Stimulus directory).</summary>
         public string? TimerLedgerPath { get; set; }
@@ -238,8 +246,10 @@ namespace Omnipotent.Services.Demiurge.Stimulus
             // summarised stimulus per burst (and at most one every 30 s) instead of a triage call
             // and a wake per event.
             var coalescer = new HookEventCoalescer(
-                gatherDelay: TimeSpan.FromSeconds(3), minGap: TimeSpan.FromSeconds(30), maxPerHour: 30, maxItems: 25,
-                flush: batch => bus.IngestAsync(hook, FileWatchPayload(requestedPath, batch), supersessionKey: hook.HookID),
+                gatherDelay: TimeSpan.FromSeconds(3), minGap: BatchGapOverride ?? TimeSpan.FromSeconds(30), maxPerHour: 30,
+                maxItems: 25, maxBacklog: 400, fits: batch => FileWatchPayload(requestedPath, batch).Length <= MaxBatchPayloadChars,
+                // No supersession key: each batch lists different events, so a later one must not replace it.
+                flush: batch => bus.IngestAsync(hook, FileWatchPayload(requestedPath, batch)),
                 log: msg => log($"File-watch hook {hook.HookID}: {msg}"), parentToken: cts.Token);
             string root = StewardWorkspaceLocator.HostRoot(hook.StewardID);
             FileSystemEventHandler handler = (_, e) =>
@@ -273,14 +283,19 @@ namespace Omnipotent.Services.Demiurge.Stimulus
             return false;
         }
 
-        private static string FileWatchPayload(string watchedPath, CoalescedBatch batch)
+        internal static string FileWatchPayload(string watchedPath, CoalescedBatch batch)
         {
             if (batch.Total == 1 && batch.Items.Count == 1) return batch.Items[0];
-            var sb = new System.Text.StringBuilder($"{batch.Total} file events under {watchedPath}:");
+            var sb = new System.Text.StringBuilder(OmittedNote(batch, "file events", "the folder"));
+            sb.Append($"{batch.Total} file events under {watchedPath}:");
             foreach (var item in batch.Items) sb.Append("\n- ").Append(item);
-            if (batch.Omitted > 0) sb.Append($"\n… and {batch.Omitted} more.");
             return sb.ToString();
         }
+
+        // Leads the payload, so triage neither misses it nor rejects the batch on the listed events alone.
+        private static string OmittedNote(CoalescedBatch batch, string what, string source) => batch.Omitted == 0 ? "" :
+            $"INCOMPLETE LIST: {batch.Omitted} more {what} arrived than could be listed. The unlisted ones may match the criterion, "
+            + $"so confirm if it could apply to them; whoever handles this should check {source} directly.\n";
 
         private static string ResolveStewardWatchPath(string stewardID, string requestedPath)
         {
@@ -534,10 +549,12 @@ namespace Omnipotent.Services.Demiurge.Stimulus
 
         private HookEventCoalescer PushCoalescer(string hookID, PushCoalescerKind kind) =>
             pushCoalescers.GetOrAdd(hookID, id => kind == PushCoalescerKind.Mail
-                ? new HookEventCoalescer(TimeSpan.Zero, minGap: TimeSpan.FromSeconds(30), maxPerHour: 20, maxItems: 20,
+                ? new HookEventCoalescer(TimeSpan.Zero, minGap: BatchGapOverride ?? TimeSpan.FromSeconds(30), maxPerHour: 20,
+                    maxItems: 20, maxBacklog: 200, fits: batch => MailPayload(batch).Length <= MaxBatchPayloadChars,
                     flush: batch => FlushPushAsync(id, batch, MailPayload),
                     log: m => log($"Email hook {id}: {m}"), parentToken: cts.Token)
-                : new HookEventCoalescer(TimeSpan.Zero, minGap: TimeSpan.FromSeconds(10), maxPerHour: 60, maxItems: 10,
+                : new HookEventCoalescer(TimeSpan.Zero, minGap: BatchGapOverride ?? TimeSpan.FromSeconds(10), maxPerHour: 60,
+                    maxItems: 25, maxBacklog: 200, fits: batch => DiscordPayload(batch).Length <= MaxBatchPayloadChars,
                     flush: batch => FlushPushAsync(id, batch, DiscordPayload),
                     log: m => log($"Discord hook {id}: {m}"), parentToken: cts.Token));
 
@@ -545,24 +562,25 @@ namespace Omnipotent.Services.Demiurge.Stimulus
         {
             // Read the hook from the current snapshot: it may have been deleted or disabled meanwhile.
             var hook = pushHooks.FirstOrDefault(p => p.Hook.HookID == hookID)?.Hook;
-            return hook == null ? Task.CompletedTask : bus.IngestAsync(hook, payload(batch), supersessionKey: hook.HookID);
+            // No supersession key: each batch holds different messages, so a later one must not replace it.
+            return hook == null ? Task.CompletedTask : bus.IngestAsync(hook, payload(batch));
         }
 
-        private static string MailPayload(CoalescedBatch batch)
+        internal static string MailPayload(CoalescedBatch batch)
         {
             if (batch.Total == 1 && batch.Items.Count == 1) return $"Email received.\n{batch.Items[0]}\n{MailOmittedNote}";
-            var sb = new System.Text.StringBuilder($"{batch.Total} emails received.");
+            var sb = new System.Text.StringBuilder(OmittedNote(batch, "emails", "the mailbox"));
+            sb.Append($"{batch.Total} emails received.");
             foreach (var item in batch.Items) sb.Append("\n---\n").Append(item);
-            if (batch.Omitted > 0) sb.Append($"\n… and {batch.Omitted} more.");
             return sb.Append('\n').Append(MailOmittedNote).ToString();
         }
 
-        private static string DiscordPayload(CoalescedBatch batch)
+        internal static string DiscordPayload(CoalescedBatch batch)
         {
             if (batch.Total == 1 && batch.Items.Count == 1) return batch.Items[0];
-            var sb = new System.Text.StringBuilder($"{batch.Total} Discord messages:");
+            var sb = new System.Text.StringBuilder(OmittedNote(batch, "Discord messages", "the channel"));
+            sb.Append($"{batch.Total} Discord messages:");
             foreach (var item in batch.Items) sb.Append("\n---\n").Append(item);
-            if (batch.Omitted > 0) sb.Append($"\n… and {batch.Omitted} more.");
             return sb.ToString();
         }
 
@@ -619,7 +637,15 @@ namespace Omnipotent.Services.Demiurge.Stimulus
 
         private static JObject ParseSpec(string json)
         {
-            try { return JObject.Parse(string.IsNullOrWhiteSpace(json) ? "{}" : json); }
+            try
+            {
+                // JObject.Parse would turn ISO-8601 strings such as firstRunUtc into date tokens.
+                using var reader = new JsonTextReader(new StringReader(string.IsNullOrWhiteSpace(json) ? "{}" : json))
+                    { DateParseHandling = DateParseHandling.None };
+                var spec = JObject.Load(reader);
+                while (reader.Read()) { } // like JObject.Parse, reject trailing content
+                return spec;
+            }
             catch { return new JObject(); }
         }
 
@@ -643,39 +669,47 @@ namespace Omnipotent.Services.Demiurge.Stimulus
     }
 
     /// <summary>A batch of raw events gathered by <see cref="HookEventCoalescer"/>: the distinct
-    /// events kept, how many arrived in all, and how many were left out of the list.</summary>
+    /// events listed, how many events it stands for in all, and how many of those are not listed
+    /// because the backlog was full.</summary>
     internal sealed record CoalescedBatch(IReadOnlyList<string> Items, int Total, int Omitted);
 
     /// <summary>
-    /// Turns a burst of raw events for one hook into a few summarised ingests. Everything pending
-    /// goes out as one batch after an optional gather delay; only one batch is in flight, batches
-    /// are at least <c>minGap</c> apart and at most <c>maxPerHour</c> an hour, and repeats of an
-    /// event within a batch are counted once. When nothing is pending or throttled the first event
-    /// goes out on the caller's await, so a quiet source behaves as if it were unbatched.
+    /// Turns a burst of raw events for one hook into a few summarised ingests. Pending events go
+    /// out oldest first after an optional gather delay; a batch takes at most <c>maxItems</c> and
+    /// only what <c>fits</c>, and the rest waits for the next batch. Only one batch is in flight,
+    /// batches are at least <c>minGap</c> apart and at most <c>maxPerHour</c> an hour, and repeats
+    /// of a pending event are listed once. Events beyond <c>maxBacklog</c> distinct pending ones
+    /// are only counted, and the next batch reports them as omitted. When nothing is pending or
+    /// throttled the first event goes out on the caller's await, so a quiet source behaves as if
+    /// it were unbatched.
     /// </summary>
     internal sealed class HookEventCoalescer : IDisposable
     {
         private readonly TimeSpan gatherDelay, minGap;
-        private readonly int maxPerHour, maxItems;
+        private readonly int maxPerHour, maxItems, maxBacklog;
+        private readonly Func<CoalescedBatch, bool> fits;
         private readonly Func<CoalescedBatch, Task> flush;
         private readonly Action<string> log;
         private readonly CancellationTokenSource cts;
 
         private readonly object gate = new();
         private readonly List<string> pending = new();
-        private readonly HashSet<string> pendingSet = new(StringComparer.Ordinal);
+        // How often each pending event occurred.
+        private readonly Dictionary<string, int> pendingCounts = new(StringComparer.Ordinal);
         private readonly Queue<DateTime> recentFlushes = new();
-        private int pendingTotal, pendingOmitted;
+        private int pendingOmitted;
         private DateTime firstPendingUtc, lastFlushUtc = DateTime.MinValue;
         private bool pumping, disposed;
 
-        public HookEventCoalescer(TimeSpan gatherDelay, TimeSpan minGap, int maxPerHour, int maxItems,
-            Func<CoalescedBatch, Task> flush, Action<string> log, CancellationToken parentToken)
+        public HookEventCoalescer(TimeSpan gatherDelay, TimeSpan minGap, int maxPerHour, int maxItems, int maxBacklog,
+            Func<CoalescedBatch, bool> fits, Func<CoalescedBatch, Task> flush, Action<string> log, CancellationToken parentToken)
         {
             this.gatherDelay = gatherDelay;
             this.minGap = minGap;
             this.maxPerHour = Math.Max(1, maxPerHour);
             this.maxItems = Math.Max(1, maxItems);
+            this.maxBacklog = Math.Max(this.maxItems, maxBacklog);
+            this.fits = fits;
             this.flush = flush;
             this.log = log ?? (_ => { });
             cts = CancellationTokenSource.CreateLinkedTokenSource(parentToken);
@@ -687,13 +721,10 @@ namespace Omnipotent.Services.Demiurge.Stimulus
             lock (gate)
             {
                 if (disposed) return Task.CompletedTask;
-                if (pendingTotal == 0) firstPendingUtc = DateTime.UtcNow;
-                pendingTotal++;
-                if (!pendingSet.Contains(item))
-                {
-                    if (pending.Count < maxItems) { pending.Add(item); pendingSet.Add(item); }
-                    else pendingOmitted++;
-                }
+                if (pending.Count == 0) firstPendingUtc = DateTime.UtcNow;
+                if (pendingCounts.TryGetValue(item, out int seen)) pendingCounts[item] = seen + 1;
+                else if (pending.Count < maxBacklog) { pending.Add(item); pendingCounts[item] = 1; }
+                else pendingOmitted++;
                 if (pumping) return Task.CompletedTask;
                 pumping = true;
                 wait = WaitLocked(DateTime.UtcNow);
@@ -721,6 +752,25 @@ namespace Omnipotent.Services.Demiurge.Stimulus
             return wait;
         }
 
+        // Takes the oldest pending events that fit one batch (always at least one) and leaves the rest pending.
+        private CoalescedBatch TakeBatchLocked()
+        {
+            var items = new List<string> { pending[0] };
+            int omitted = pendingOmitted, total = omitted + pendingCounts[pending[0]];
+            while (items.Count < maxItems && items.Count < pending.Count)
+            {
+                string next = pending[items.Count];
+                int nextTotal = total + pendingCounts[next];
+                items.Add(next);
+                if (!fits(new CoalescedBatch(items, nextTotal, omitted))) { items.RemoveAt(items.Count - 1); break; }
+                total = nextTotal;
+            }
+            pending.RemoveRange(0, items.Count);
+            foreach (var item in items) pendingCounts.Remove(item);
+            pendingOmitted = 0;
+            return new CoalescedBatch(items, total, omitted);
+        }
+
         private async Task PumpAsync(bool inline)
         {
             try
@@ -738,12 +788,8 @@ namespace Omnipotent.Services.Demiurge.Stimulus
                     CoalescedBatch batch;
                     lock (gate)
                     {
-                        if (disposed || pendingTotal == 0) { pumping = false; return; }
-                        batch = new CoalescedBatch(pending.ToList(), pendingTotal, pendingOmitted);
-                        pending.Clear();
-                        pendingSet.Clear();
-                        pendingTotal = 0;
-                        pendingOmitted = 0;
+                        if (disposed || pending.Count == 0) { pumping = false; return; }
+                        batch = TakeBatchLocked();
                         lastFlushUtc = DateTime.UtcNow;
                         recentFlushes.Enqueue(lastFlushUtc);
                     }
@@ -752,8 +798,8 @@ namespace Omnipotent.Services.Demiurge.Stimulus
                     catch (Exception ex) { log($"ingest failed: {ex.Message}"); }
 
                     lock (gate)
-                        if (disposed || pendingTotal == 0) { pumping = false; return; }
-                    // Events that arrived during the flush wait out the gap in the background, not on the caller.
+                        if (disposed || pending.Count == 0) { pumping = false; return; }
+                    // Events that were left over or arrived during the flush wait out the gap in the background, not on the caller.
                     if (inline)
                     {
                         _ = Task.Run(() => PumpAsync(inline: false));
@@ -774,8 +820,7 @@ namespace Omnipotent.Services.Demiurge.Stimulus
                 if (disposed) return;
                 disposed = true;
                 pending.Clear();
-                pendingSet.Clear();
-                pendingTotal = 0;
+                pendingCounts.Clear();
             }
             try { cts.Cancel(); } catch { }
             try { cts.Dispose(); } catch { }
