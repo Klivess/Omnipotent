@@ -525,8 +525,7 @@ namespace Omnipotent.Services.AccountRegistry
         private bool HasEncryptedSecretsOnDisk()
         {
             if (!File.Exists(indexPath)) return false;
-            var accounts = JsonConvert.DeserializeObject<List<RegisteredAccount>>(File.ReadAllText(indexPath))
-                ?? new List<RegisteredAccount>();
+            var accounts = ParseIndex(File.ReadAllText(indexPath));
             return accounts.Any(a => a.Secrets.Any(s => !string.IsNullOrWhiteSpace(s.CipherB64)));
         }
 
@@ -547,8 +546,7 @@ namespace Omnipotent.Services.AccountRegistry
             string snapshot = indexPath + $".unreadable-{DateTime.UtcNow:yyyyMMddHHmmss}.json";
             File.Copy(indexPath, snapshot, overwrite: false);
 
-            var accounts = JsonConvert.DeserializeObject<List<RegisteredAccount>>(File.ReadAllText(indexPath))
-                ?? new List<RegisteredAccount>();
+            var accounts = ParseIndex(File.ReadAllText(indexPath));
             int clearedSecrets = 0, touchedAccounts = 0;
             foreach (var account in accounts)
             {
@@ -567,7 +565,7 @@ namespace Omnipotent.Services.AccountRegistry
             // Written directly rather than through SaveLocked: the caller is inside RootKey() and
             // any re-entrant encryption here would deadlock on the root-key gate.
             string tmp = indexPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
-            File.WriteAllText(tmp, JsonConvert.SerializeObject(accounts, Formatting.Indented));
+            WriteFlushed(tmp, JsonConvert.SerializeObject(accounts, Formatting.Indented));
             File.Move(tmp, indexPath, overwrite: true);
             CacheDeps.Bump(cacheKey);
 
@@ -662,6 +660,12 @@ namespace Omnipotent.Services.AccountRegistry
         private static RegisteredAccount Clone(RegisteredAccount a)
             => JsonConvert.DeserializeObject<RegisteredAccount>(JsonConvert.SerializeObject(a))!;
 
+        /// <summary>Newtonsoft returns null, without throwing, for an empty, blank or NUL-filled file
+        /// (what a power loss can leave). An empty registry is saved as "[]", so null means damage.</summary>
+        private static List<RegisteredAccount> ParseIndex(string json) =>
+            JsonConvert.DeserializeObject<List<RegisteredAccount>>(json)
+            ?? throw new InvalidDataException("accounts.json is empty or holds no account list");
+
         /// <summary>
         /// Reads the index. Only a missing file reads as empty: every writer saves the list it loaded
         /// over the whole file, so a file that exists but cannot be read or parsed (held by a scanner,
@@ -685,7 +689,7 @@ namespace Omnipotent.Services.AccountRegistry
                     try { json = File.ReadAllText(indexPath); break; }
                     catch (Exception ex) when (ex is IOException or UnauthorizedAccessException && attempt < 5) { Thread.Sleep(15); }
                 }
-                var accounts = WithCurrentOwners(JsonConvert.DeserializeObject<List<RegisteredAccount>>(json) ?? new());
+                var accounts = WithCurrentOwners(ParseIndex(json));
                 lastLoadFailure = null;
                 return accounts;
             }
@@ -719,10 +723,18 @@ namespace Omnipotent.Services.AccountRegistry
             return accounts;
         }
 
+        /// <summary>On disk before the move, so a power loss cannot leave an empty file in the index's place.</summary>
+        private static void WriteFlushed(string path, string text)
+        {
+            using var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            stream.Write(Encoding.UTF8.GetBytes(text));
+            stream.Flush(flushToDisk: true);
+        }
+
         private void SaveLocked(List<RegisteredAccount> all)
         {
             string tmp = indexPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
-            File.WriteAllText(tmp, JsonConvert.SerializeObject(all, Formatting.Indented));
+            WriteFlushed(tmp, JsonConvert.SerializeObject(all, Formatting.Indented));
             for (int attempt = 0; ; attempt++)
             {
                 // UnauthorizedAccessException included: on Windows a virus scanner / search indexer

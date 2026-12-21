@@ -45,6 +45,44 @@ namespace Omnipotent.Tests.AccountRegistry.AuditFixes
             Assert.Equal(damaged, File.ReadAllText(index));
         }
 
+        [Theory]
+        [InlineData("")]
+        [InlineData(" \r\n")]
+        [InlineData("\0\0\0\0\0\0\0\0")]
+        [InlineData("null")]
+        public void EmptyOrBlankIndex_IsDamage_NotAnEmptyRegistry(string content)
+        {
+            Register(NewStore(), "first.test", "secret-1");
+            File.WriteAllText(index, content);
+            byte[] before = File.ReadAllBytes(index);
+
+            var store = NewStore();
+            Assert.Throws<InvalidOperationException>(() => store.List());
+            Assert.Throws<InvalidOperationException>(() => Register(store, "second.test", "secret-2"));
+            Assert.Equal(before, File.ReadAllBytes(index));
+        }
+
+        [Fact]
+        public void EmptyIndexWithAnUnusableRootKey_LeavesBothFilesAsTheyWere()
+        {
+            Register(NewStore(), "first.test", "secret-1");
+            File.WriteAllText(index, "");
+            File.WriteAllBytes(key, new byte[] { 1, 2, 3 });
+
+            Assert.Throws<InvalidDataException>(() => Register(NewStore(), "second.test", "secret-2"));
+            Assert.Equal(0, new FileInfo(index).Length);
+            Assert.Equal(new byte[] { 1, 2, 3 }, File.ReadAllBytes(key));
+        }
+
+        [Fact]
+        public void SavedEmptyRegistry_StillLoadsAsEmpty()
+        {
+            File.WriteAllText(index, "[]");
+            var store = NewStore();
+            Assert.Empty(store.List());
+            Assert.True(Register(store, "first.test", "secret-1").Created);
+        }
+
         [Fact]
         public void IndexWithAValueThisBuildDoesNotKnow_IsNotOverwritten()
         {
