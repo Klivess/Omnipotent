@@ -87,7 +87,7 @@ namespace Omnipotent.Tests.Demiurge
 
         /// <summary>
         /// Editing the system defaults must invalidate the reads that inherited them. The defaults
-        /// file is shared across the whole test bin, so this restores prior state: a stale file layers
+        /// file and its .bak are shared across the whole test bin, so this restores both: a stale one layers
         /// over StewardSettings.Defaults and would silently break sibling tests asserting the
         /// hardcoded values.
         /// </summary>
@@ -96,7 +96,9 @@ namespace Omnipotent.Tests.Demiurge
         {
             string path = Path.Combine(
                 OmniPaths.GetPath(OmniPaths.GlobalPaths.DemiurgeDirectory), "Settings", "_system-defaults.json");
+            string bakPath = path + ".bak";
             string? backup = File.Exists(path) ? File.ReadAllText(path) : null;
+            string? bakBackup = File.Exists(bakPath) ? File.ReadAllText(bakPath) : null;
             try
             {
                 var store = new StewardSettingsStore();
@@ -115,6 +117,8 @@ namespace Omnipotent.Tests.Demiurge
             {
                 if (backup == null) File.Delete(path);
                 else File.WriteAllText(path, backup);
+                if (bakBackup == null) File.Delete(bakPath);
+                else File.WriteAllText(bakPath, bakBackup);
             }
         }
     }
