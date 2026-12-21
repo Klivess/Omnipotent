@@ -117,23 +117,27 @@ namespace Omnipotent.Data_Handling
                 instantUtc = nowUtc + span;
                 return true;
             }
+            // The digits of a UTC offset ("09:00-05:00", "09:00 -0500") are not a date or a year.
+            string undated = TimeZoneRegex.Replace(text, " ", 1);
             // A 4-digit year, or a third two-digit date part ("1/5/27"), names the year.
-            bool hasExplicitYear = System.Text.RegularExpressions.Regex.IsMatch(text, @"\d{4}")
-                || System.Text.RegularExpressions.Regex.IsMatch(text, @"\d{1,2}\s*[-/]\s*\d{1,2}\s*[-/]\s*\d{2}\b");
+            bool hasExplicitYear = System.Text.RegularExpressions.Regex.IsMatch(undated, @"\d{4}")
+                || System.Text.RegularExpressions.Regex.IsMatch(undated, @"\d{1,2}\s*[-/]\s*\d{1,2}\s*[-/]\s*\d{2}\b");
             bool hasDateComponent = hasExplicitYear
-                || System.Text.RegularExpressions.Regex.IsMatch(text, @"\d{1,2}\s*[-/]\s*\d{1,2}")
-                || System.Text.RegularExpressions.Regex.IsMatch(text, @"(?i)\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)");
+                || System.Text.RegularExpressions.Regex.IsMatch(undated, @"\d{1,2}\s*[-/]\s*\d{1,2}")
+                || System.Text.RegularExpressions.Regex.IsMatch(undated, @"(?i)\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)");
             if (hasDateComponent && !hasExplicitYear)
             {
                 // Month and day with no year ("Jan 5 09:00", "01/05 09:00"). DateTime.TryParse is no
                 // guide here: it reads "Jan 5 09:00" as 05:09 today and refuses "01/05 09:00". Read
                 // the exact forms instead; the next occurrence is that date in the caller's year or a
                 // later one, never the past date walked forward a day at a time to tomorrow.
-                if (!TryParseMonthDay(text, out int month, out int day, out TimeSpan timeOfDay)) return false;
-                for (int year = nowUtc.Year; year <= nowUtc.Year + 8 && year <= DateTime.MaxValue.Year; year++)
+                if (!TryParseMonthDay(undated, out int month, out int day, out TimeSpan timeOfDay)
+                    || !TryReadUtcOffset(text, out TimeSpan offset)) return false;
+                // From last year: "Dec 31 23:00-05:00" is already 1 January in UTC.
+                for (int year = Math.Max(2, nowUtc.Year - 1); year <= nowUtc.Year + 8 && year <= DateTime.MaxValue.Year; year++)
                 {
                     if (day > DateTime.DaysInMonth(year, month)) continue; // 29 Feb
-                    var candidate = new DateTime(year, month, day, 0, 0, 0, DateTimeKind.Utc) + timeOfDay;
+                    var candidate = new DateTime(year, month, day, 0, 0, 0, DateTimeKind.Utc) + timeOfDay - offset;
                     if (candidate > nowUtc) { instantUtc = candidate; return true; }
                 }
                 return false;
@@ -156,20 +160,42 @@ namespace Omnipotent.Data_Handling
             return false;
         }
 
+        /// <summary>A UTC offset or UTC marker directly after a time: "09:00-05:00", "9pm -0500", "09:00Z".
+        /// An hours-only offset counts only at the end of the text, so a day number is never taken for one.</summary>
+        private static readonly System.Text.RegularExpressions.Regex TimeZoneRegex = new(
+            @"(?<=\d:\d{2}(?::\d{2}(?:\.\d+)?)?(?:\s*[ap]m)?|\d\s*[ap]m)\s*(?:(?:z|utc|gmt)\b|(?<sign>[+-])(?:(?<h>\d{2}):?(?<m>\d{2})(?=[\s,]|$)|(?<h>\d{1,2})\s*$))",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled);
+
+        /// <summary>The UTC offset written after the time, zero when there is none; false when it is out of range.</summary>
+        private static bool TryReadUtcOffset(string text, out TimeSpan offset)
+        {
+            offset = TimeSpan.Zero;
+            var m = TimeZoneRegex.Match(text);
+            if (!m.Success || !m.Groups["sign"].Success) return true;
+            int minutes = m.Groups["m"].Success ? int.Parse(m.Groups["m"].Value) : 0;
+            offset = new TimeSpan(int.Parse(m.Groups["h"].Value), minutes, 0);
+            if (minutes > 59 || offset > TimeSpan.FromHours(14)) return false;
+            if (m.Groups["sign"].Value == "-") offset = -offset;
+            return true;
+        }
+
         private static readonly string[] MonthDayFormats = BuildMonthDayFormats();
 
         private static string[] BuildMonthDayFormats()
         {
             string[] dates = { "MMM d", "MMMM d", "d MMM", "d MMMM", "M/d", "M-d" };
-            string[] times = { "", " H:mm", " H:mm:ss", " h:mm tt", " htt", " h tt" };
+            string[] times = { "", " H:mm", " H:mm:ss", " h:mm tt", " h:mmtt", " htt", " h tt" };
             var formats = new List<string>();
             foreach (var d in dates)
                 foreach (var t in times)
+                {
                     formats.Add("yyyy " + d + t);
+                    if (t.Length > 0) formats.Add("yyyy" + t + " " + d);
+                }
             return formats.ToArray();
         }
 
-        /// <summary>Reads a month and day with no year ("Jan 5", "5 January 09:00", "01/05 9:30 pm").</summary>
+        /// <summary>Reads a month and day with no year ("Jan 5", "5 January 09:00", "01/05 9:30 pm", "09:00 Jan 5").</summary>
         private static bool TryParseMonthDay(string text, out int month, out int day, out TimeSpan timeOfDay)
         {
             month = day = 0;

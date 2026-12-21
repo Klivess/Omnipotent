@@ -63,6 +63,60 @@ public sealed class CoreAuditFixTests : IDisposable
         Assert.Equal(new DateTime(2026, 12, 13, 9, 0, 0, DateTimeKind.Utc), due);
     }
 
+    // Now is 12 December 2026, 18:00 UTC (see above).
+    [Theory]
+    [InlineData("09:00-05:00", "2026-12-13T14:00:00")]
+    [InlineData("09:00 -05:00", "2026-12-13T14:00:00")]
+    [InlineData("09:00 -0500", "2026-12-13T14:00:00")]
+    [InlineData("09:00-05", "2026-12-13T14:00:00")]
+    [InlineData("9pm -05:00", "2026-12-13T02:00:00")]
+    [InlineData("09:00+01:00", "2026-12-13T08:00:00")]
+    [InlineData("09:00Z", "2026-12-13T09:00:00")]
+    public void BareTimeWithUtcOffset_IsNotReadAsADate(string text, string expectedUtc)
+        => AssertFuture(text, Now, expectedUtc);
+
+    [Theory]
+    [InlineData("Jan 5 9:30pm", "2027-01-05T21:30:00")]
+    [InlineData("Jan 5 9:30 pm", "2027-01-05T21:30:00")]
+    [InlineData("01/05 9:30pm", "2027-01-05T21:30:00")]
+    [InlineData("09:00 Jan 5", "2027-01-05T09:00:00")]
+    [InlineData("09:00, Jan 5", "2027-01-05T09:00:00")]
+    [InlineData("09:00 5 January", "2027-01-05T09:00:00")]
+    [InlineData("09:00 01/05", "2027-01-05T09:00:00")]
+    [InlineData("9pm Jan 5", "2027-01-05T21:00:00")]
+    [InlineData("9:30pm Jan 5", "2027-01-05T21:30:00")]
+    [InlineData("Jan 5 09:00-05:00", "2027-01-05T14:00:00")]
+    [InlineData("Jan 5 09:00 -0500", "2027-01-05T14:00:00")]
+    [InlineData("Jan 5 9pm -05:00", "2027-01-06T02:00:00")]
+    [InlineData("09:00+01:00 Jan 5", "2027-01-05T08:00:00")]
+    [InlineData("Jan 5 09:00Z", "2027-01-05T09:00:00")]
+    [InlineData("Jan 5 09:00 UTC", "2027-01-05T09:00:00")]
+    public void MonthDayWithNoYear_ReadsEveryOrdinaryTimeForm(string text, string expectedUtc)
+        => AssertFuture(text, Now, expectedUtc);
+
+    [Fact]
+    public void MonthDayWithUtcOffset_AcrossNewYear_IsNotAYearLate()
+        => AssertFuture("Dec 31 23:00-05:00", new DateTime(2027, 1, 1, 2, 0, 0, DateTimeKind.Utc), "2027-01-01T04:00:00");
+
+    [Theory]
+    [InlineData("Jan 5 09:00-15:00")]
+    [InlineData("Jan 5 09:00-05:75")]
+    public void MonthDayWithImpossibleUtcOffset_IsRejected(string text)
+        => Assert.False(TemporalParse.TryParseFutureInstant(text, Now, out _));
+
+    [Theory]
+    [InlineData("2027-01-05 09:00-05:00", "2027-01-05T14:00:00")]
+    [InlineData("2026-01-05T09:00:00-05:00", "2026-01-05T14:00:00")]
+    public void ExplicitlyDatedInstantWithUtcOffset_IsUnchanged(string text, string expectedUtc)
+        => AssertFuture(text, Now, expectedUtc);
+
+    private static void AssertFuture(string text, DateTime now, string expectedUtc)
+    {
+        Assert.True(TemporalParse.TryParseFutureInstant(text, now, out var due), text);
+        Assert.Equal(expectedUtc, due.ToString("yyyy-MM-ddTHH:mm:ss", System.Globalization.CultureInfo.InvariantCulture));
+        Assert.Equal(DateTimeKind.Utc, due.Kind);
+    }
+
     [Theory]
     [InlineData("99999999999d")]
     [InlineData("in 9000000d")]
