@@ -330,13 +330,18 @@ namespace Omnipotent.Profiles
         /// Full login check (lookup + PBKDF2). When the lookup key was regenerated, verifies hashes
         /// directly and repairs the profile's lookup.
         /// </summary>
-        private async Task<KMProfile?> VerifyLoginPasswordAsync(string password)
+        internal async Task<KMProfile?> VerifyLoginPasswordAsync(string password)
         {
             var candidate = FindByPassword(password);
             if (candidate != null)
             {
                 if (candidate.PasswordHash == null) return candidate; // legacy plaintext matched exactly
-                if (ProfileCredentials.VerifyPassword(password, candidate.PasswordHash)) return candidate;
+                if (ProfileCredentials.VerifyPassword(password, candidate.PasswordHash))
+                {
+                    // Found by its lookup, so that lookup is under the current key (only the check file was lost).
+                    MarkLookupFresh(candidate.UserID);
+                    return candidate;
+                }
             }
             if (credentials == null) return null;
             // Only profiles whose lookup is still under the old key are checked, so the fallback
@@ -355,8 +360,9 @@ namespace Omnipotent.Profiles
         }
 
         /// <summary>
-        /// After the lookup key was regenerated: the profiles whose stored lookup was made under the
-        /// old key. Filled once at start; each profile leaves it when its lookup is rebuilt.
+        /// After the lookup key was regenerated, or its check file was lost: the profiles whose stored
+        /// lookup may be under an old key. Filled once at start; each profile leaves it when its
+        /// lookup is rebuilt or finds it at sign-in.
         /// </summary>
         private void NoteStaleLookups()
         {
@@ -369,7 +375,7 @@ namespace Omnipotent.Profiles
             }
         }
 
-        private List<string> StaleLookupIds()
+        internal List<string> StaleLookupIds()
         {
             lock (staleLookupGate) return staleLookupIds.Count == 0 ? new List<string>() : staleLookupIds.ToList();
         }
@@ -377,6 +383,20 @@ namespace Omnipotent.Profiles
         private void MarkLookupFresh(string userId)
         {
             lock (staleLookupGate) staleLookupIds.Remove(userId);
+        }
+
+        /// <summary>
+        /// The profile that vouches for a sign-in attempt from <paramref name="ip"/> (see
+        /// <see cref="LoginThrottle"/>): one that has signed in there recently, the owner first.
+        /// </summary>
+        internal string? KnownProfileAt(string ip)
+        {
+            return Sessions.ProfilesSeenAt(ip, DateTime.UtcNow)
+                .Select(GetProfileByIDFast)
+                .Where(p => p is { CanLogin: true })
+                .OrderByDescending(p => p!.IsOwner)
+                .ThenBy(p => p!.UserID, StringComparer.Ordinal)
+                .FirstOrDefault()?.UserID;
         }
 
         /// <summary>True when no other profile already uses this password (passwords identify profiles).</summary>
@@ -698,6 +718,7 @@ namespace Omnipotent.Profiles
             profiles = initialProfiles.ToList();
             credentials = new ProfileCredentials(Path.Combine(dataDirectory, "credential-lookup.key"),
                 () => profiles.Any(p => !string.IsNullOrEmpty(p.PasswordLookup)), _ => { });
+            credentials.VerifyKeyCheck(Path.Combine(dataDirectory, "credential-lookup.check"));
             Sessions = new SessionStore(Path.Combine(dataDirectory, "sessions.json"), _ => { });
             Sessions.Load();
             Sessions.Revoked += OnSessionRevoked;
@@ -920,6 +941,9 @@ namespace Omnipotent.Profiles
         /// limit too, and gives it back if the password was right. Across all addresses, failures
         /// beyond a budget are spaced out, so inventing a new address per guess (a forged
         /// X-Forwarded-For from a local caller, a botnet) does not buy unlimited guesses.
+        /// An address a profile has signed in from skips that spacing, so strangers who use the
+        /// budget up cannot keep Klives out. Those attempts are charged to that profile instead, so
+        /// a signed-in guest cannot move from address to address for free guesses.
         /// </summary>
         internal sealed class LoginThrottle
         {
@@ -928,6 +952,8 @@ namespace Omnipotent.Profiles
             private static readonly TimeSpan MaxDelay = TimeSpan.FromMinutes(5);
             internal const int GlobalFreeFailures = 60;
             internal static readonly TimeSpan GlobalSpacing = TimeSpan.FromSeconds(5);
+            /// <summary>More than one address can use up in a window, so one forged address cannot spend it.</summary>
+            internal const int VouchedAttemptsPerProfile = 30;
             internal const int MaxTrackedAddresses = 10_000;
 
             private sealed class Entry
@@ -942,14 +968,17 @@ namespace Omnipotent.Profiles
             private int globalFailures;
             private DateTime globalWindowStart;
             private DateTime globalNextAllowed;
+            /// <summary>Failures from known addresses in the current global window, per vouching profile.</summary>
+            private readonly Dictionary<string, int> vouchedFailures = new(StringComparer.Ordinal);
 
             internal int TrackedAddresses { get { lock (gate) return state.Count; } }
 
             /// <summary>
             /// Reserves one attempt for <paramref name="ip"/>, counted as a failure until
             /// <see cref="Succeeded"/> gives it back. False (with how long to wait) when refused.
+            /// <paramref name="knownProfileId"/>: the profile known to sign in from this address, or null.
             /// </summary>
-            public bool TryBegin(string ip, DateTime nowUtc, out TimeSpan retryAfter)
+            public bool TryBegin(string ip, string? knownProfileId, DateTime nowUtc, out TimeSpan retryAfter)
             {
                 ip ??= "";
                 lock (gate)
@@ -959,6 +988,7 @@ namespace Omnipotent.Profiles
                         globalWindowStart = nowUtc;
                         globalFailures = 0;
                         globalNextAllowed = DateTime.MinValue;
+                        vouchedFailures.Clear();
                     }
                     if (state.TryGetValue(ip, out var s) && nowUtc - s.WindowStart > Window)
                     {
@@ -970,7 +1000,9 @@ namespace Omnipotent.Profiles
                         retryAfter = s.BlockedUntil - nowUtc;
                         return false;
                     }
-                    if (globalFailures >= GlobalFreeFailures && globalNextAllowed > nowUtc)
+                    int vouched = knownProfileId == null ? 0 : vouchedFailures.GetValueOrDefault(knownProfileId);
+                    bool known = knownProfileId != null && vouched < VouchedAttemptsPerProfile;
+                    if (!known && globalFailures >= GlobalFreeFailures && globalNextAllowed > nowUtc)
                     {
                         retryAfter = globalNextAllowed - nowUtc;
                         return false;
@@ -989,20 +1021,22 @@ namespace Omnipotent.Profiles
                         if (s.Failures > FreeFailures)
                             s.BlockedUntil = nowUtc + TimeSpan.FromSeconds(Math.Min(MaxDelay.TotalSeconds, Math.Pow(2, s.Failures - FreeFailures)));
                     }
+                    if (knownProfileId != null) vouchedFailures[knownProfileId] = vouched + 1;
                     globalFailures++;
-                    if (globalFailures > GlobalFreeFailures) globalNextAllowed = nowUtc + GlobalSpacing;
+                    if (!known && globalFailures > GlobalFreeFailures) globalNextAllowed = nowUtc + GlobalSpacing;
                     retryAfter = TimeSpan.Zero;
                     return true;
                 }
             }
 
             /// <summary>The attempt reserved by <see cref="TryBegin"/> was a correct password: it no longer counts.</summary>
-            public void Succeeded(string ip)
+            public void Succeeded(string ip, string? knownProfileId)
             {
                 ip ??= "";
                 lock (gate)
                 {
                     if (globalFailures > 0) globalFailures--;
+                    if (knownProfileId != null && vouchedFailures.GetValueOrDefault(knownProfileId) > 0) vouchedFailures[knownProfileId]--;
                     if (!state.TryGetValue(ip, out var s)) return;
                     if (--s.Failures <= 0) state.Remove(ip);
                     else if (s.Failures <= FreeFailures) s.BlockedUntil = s.WindowStart;

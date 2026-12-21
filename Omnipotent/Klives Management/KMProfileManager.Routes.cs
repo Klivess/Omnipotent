@@ -347,7 +347,8 @@ namespace Omnipotent.Profiles
                 if (string.IsNullOrEmpty(password)) throw Bad("Enter your password.");
 
                 // The attempt is counted before the password is checked (see LoginThrottle).
-                if (!loginThrottle.TryBegin(ip, now, out var wait))
+                string? known = KnownProfileAt(ip);
+                if (!loginThrottle.TryBegin(ip, known, now, out var wait))
                 {
                     await TooManyAttempts(req, wait);
                     return;
@@ -365,7 +366,7 @@ namespace Omnipotent.Profiles
                     throw new ApiError(HttpStatusCode.Unauthorized, "This profile can't sign in right now.", new { reason = "ProfileDisabled" });
                 }
 
-                loginThrottle.Succeeded(ip);
+                loginThrottle.Succeeded(ip, known);
                 var (token, session) = Sessions.Issue(profile.UserID, ip, req.req?.UserAgent);
                 var updated = await MutateProfileAsync(profile.UserID, p => p.LastLoginUtc = DateTime.UtcNow, accessChanged: false) ?? profile;
                 RecordEvent(profile.UserID, "login", null, new { session = session.SessionId, device = session.Label }, ip);
@@ -410,7 +411,8 @@ namespace Omnipotent.Profiles
                 // route cannot be used to test guesses faster than signing in.
                 string? normalized = ProfileCredentials.NormalizeCredential(credential);
                 bool isPassword = normalized != null && !ProfileCredentials.IsSessionToken(normalized);
-                if (isPassword && !loginThrottle.TryBegin(ip, DateTime.UtcNow, out var wait))
+                string? known = isPassword ? KnownProfileAt(ip) : null;
+                if (isPassword && !loginThrottle.TryBegin(ip, known, DateTime.UtcNow, out var wait))
                 {
                     var limited = NoStore();
                     limited["Retry-After"] = Math.Max(1, (int)Math.Ceiling(wait.TotalSeconds)).ToString();
@@ -420,7 +422,7 @@ namespace Omnipotent.Profiles
                 var auth = Authenticate(credential, ip, touch: false);
                 if (isPassword)
                 {
-                    if (auth.Profile != null) loginThrottle.Succeeded(ip);
+                    if (auth.Profile != null) loginThrottle.Succeeded(ip, known);
                     else AuthEvent("LoginFailed", ip, null, req.req?.UserAgent, "LoginStatus");
                 }
                 if (auth.Profile == null)
@@ -1069,7 +1071,8 @@ namespace Omnipotent.Profiles
                 if (!loaded) throw StartingUp();
                 string ip = ClientIp(req);
                 DateTime now = DateTime.UtcNow;
-                if (!loginThrottle.TryBegin(ip, now, out _))
+                string? known = KnownProfileAt(ip);
+                if (!loginThrottle.TryBegin(ip, known, now, out _))
                 {
                     await req.ReturnResponse("TooManyAttempts", "text/plain", NoStore(), (HttpStatusCode)429);
                     return;
@@ -1088,7 +1091,7 @@ namespace Omnipotent.Profiles
                     await req.ReturnResponse("LoginDisabled", "text/plain", NoStore(), HttpStatusCode.Unauthorized);
                     return;
                 }
-                loginThrottle.Succeeded(ip);
+                loginThrottle.Succeeded(ip, known);
                 RecordEvent(profile.UserID, "login", null, new { legacy = true }, ip);
                 AuthEvent("Login", ip, profile, req.req?.UserAgent, "legacy");
                 if (!profile.IsOwner) _ = SafeDiscord($"{profile.Name} has logged into Klives Management.");
