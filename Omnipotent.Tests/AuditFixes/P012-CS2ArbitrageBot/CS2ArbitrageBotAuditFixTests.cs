@@ -140,6 +140,63 @@ public class CS2ArbitrageBotAuditFixTests
         Assert.Equal(retryAt, p.SaleDeferredUntilUtc);
     }
 
+    [Fact]
+    public async Task ARelistAnsweredWithAServerErrorIsRecordedAsUnknown()
+    {
+        var host = new FakeExitHost(CSFloat(), Steam(60)) { ListException = new HttpRequestException("CSFloat create-listing returned 502", null, HttpStatusCode.BadGateway) };
+        var p = Position();
+        Assert.Equal("failed", await new ExitManager(host, () => T0).RunSaleAsync(p, CancellationToken.None));
+        Assert.Equal(1, p.SaleAttempts);
+        Assert.Contains("outcome unknown", p.LastSaleFailure);
+    }
+
+    [Fact]
+    public async Task AnUnreadableInventoryPostponesTheRelistWithoutCounting()
+    {
+        var host = new FakeExitHost(CSFloat(), Steam(60)) { ListException = new InventoryUnreadableException("the CSFloat inventory came back empty") };
+        var p = Position();
+        p.SaleAttempts = 2;
+        p.LastSaleAttemptUtc = T0.AddHours(-7);
+        Assert.Equal("deferred", await new ExitManager(host, () => T0).RunSaleAsync(p, CancellationToken.None));
+        Assert.Equal(2, p.SaleAttempts);
+        Assert.Equal(T0.AddHours(-7), p.LastSaleAttemptUtc);
+        Assert.Equal(T0 + ExitManager.SteamInventoryRetry, p.SaleDeferredUntilUtc);
+        Assert.True(string.IsNullOrEmpty(p.LastSaleFailure));
+    }
+
+    [Fact]
+    public async Task AMissingUnitCountsAndIsRecordedAsWhatItIs()
+    {
+        var host = new FakeExitHost(CSFloat(), Steam(60)) { ListException = new UnitNotInInventoryException("No unit with the bought float is in the inventory, so nothing was listed.") };
+        var p = Position();
+        Assert.Equal("failed", await new ExitManager(host, () => T0).RunSaleAsync(p, CancellationToken.None));
+        Assert.Equal(1, p.SaleAttempts);
+        Assert.Equal("No unit with the bought float is in the inventory, so nothing was listed.", p.LastSaleFailure);
+    }
+
+    private static CSFloatWrapper InventoryClient(Func<HttpResponseMessage> answer) =>
+        new(null, new HttpClient(new FakeHttpHandler((_, _) => answer())));
+
+    [Fact]
+    public async Task AFailedOrEmptyInventoryReadIsNotAMissingUnit()
+    {
+        var p = new PurchasedListing { ItemMarketHashName = "AK-47 | Redline (Field-Tested)", ItemFloatValue = 0.2512345f };
+        Task<CSFloatWrapper.InventoryItem?> Find(Func<HttpResponseMessage> answer) => Bot.FindUnitToListAsync(InventoryClient(answer), p, CancellationToken.None);
+
+        await Assert.ThrowsAsync<InventoryUnreadableException>(() => Find(() => FakeHttpHandler.Json("{}", HttpStatusCode.BadGateway)));
+        await Assert.ThrowsAsync<InventoryUnreadableException>(() => Find(() => FakeHttpHandler.Json("<html>busy</html>")));
+        await Assert.ThrowsAsync<InventoryUnreadableException>(() => Find(() => throw new TaskCanceledException("timed out")));
+        await Assert.ThrowsAsync<InventoryUnreadableException>(() => Find(() => FakeHttpHandler.Json("[]")));
+        Assert.Null(Bot.UnitToList(p, Array.Empty<CSFloatWrapper.InventoryItem>()));
+
+        // A rate limit keeps its own type (it says when to come back), and a read without the unit is definite.
+        await Assert.ThrowsAsync<CSFloatRateLimitedException>(() => Find(() => FakeHttpHandler.Json("{}", HttpStatusCode.TooManyRequests)));
+        await Assert.ThrowsAsync<UnitNotInInventoryException>(() => Find(() => FakeHttpHandler.Json(
+            "[{\"asset_id\":\"1\",\"market_hash_name\":\"AK-47 | Redline (Field-Tested)\",\"tradable\":1,\"float_value\":0.16}]")));
+        Assert.Equal("2", (await Find(() => FakeHttpHandler.Json(
+            "[{\"asset_id\":\"2\",\"market_hash_name\":\"AK-47 | Redline (Field-Tested)\",\"tradable\":1,\"float_value\":0.2512345}]")))!.AssetId);
+    }
+
     // ── I1000: only the bot's own unit is relisted ──
 
     private static CSFloatWrapper.InventoryItem Unit(string asset, double? f, bool tradable, string name = "AK-47 | Redline (Field-Tested)") =>
@@ -158,7 +215,7 @@ public class CS2ArbitrageBotAuditFixTests
         // Which unit is ours can't be told yet.
         Assert.Null(Bot.UnitToList(p, new[] { klivesUnit, Unit("unknown", null, tradable: true) }));
         // No unit has the bought float at all.
-        Assert.Throws<InvalidOperationException>(() => Bot.UnitToList(p, new[] { klivesUnit }));
+        Assert.Throws<UnitNotInInventoryException>(() => Bot.UnitToList(p, new[] { klivesUnit }));
     }
 
     [Fact]

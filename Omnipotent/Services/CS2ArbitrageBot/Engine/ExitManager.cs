@@ -3,6 +3,18 @@ using static Omnipotent.Services.CS2ArbitrageBot.CS2ArbitrageBotLabs.Scanalytics
 
 namespace Omnipotent.Services.CS2ArbitrageBot.Engine
 {
+    /// <summary>The CSFloat inventory could not be read before a relist, so nothing was offered to CSFloat.</summary>
+    public sealed class InventoryUnreadableException : Exception
+    {
+        public InventoryUnreadableException(string message, Exception? inner = null) : base(message, inner) { }
+    }
+
+    /// <summary>The inventory was read and holds no unit that can be the position's, so nothing was offered to CSFloat.</summary>
+    public sealed class UnitNotInInventoryException : Exception
+    {
+        public UnitNotInInventoryException(string message) : base(message) { }
+    }
+
     /// <summary>What the exit manager needs from its owning service. Implemented by CS2ArbitrageBot (and fakes in tests).</summary>
     public interface IExitHost
     {
@@ -17,7 +29,11 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
         string? OwnSteamId { get; }
         /// <summary>Lists the unit on the Steam market (into the buy order), or says what stopped it.</summary>
         Task<SteamSellResult> SellOnSteamAsync(PurchasedListing position, int pricePence);
-        /// <summary>Lists the unit on CSFloat; null when it is not yet tradable in the CSFloat inventory.</summary>
+        /// <summary>
+        /// Lists the unit on CSFloat; null when it is not yet tradable in the CSFloat inventory. Throws
+        /// <see cref="InventoryUnreadableException"/> or <see cref="UnitNotInInventoryException"/> when it stopped before
+        /// offering anything; any other failure is the create-listing call's.
+        /// </summary>
         Task<string?> ListOnCSFloatAsync(PurchasedListing position, int priceCents, CancellationToken ct);
         Task<bool> RepriceOnCSFloatAsync(PurchasedListing position, int priceCents, CancellationToken ct);
         Task DelistFromCSFloatAsync(PurchasedListing position, CancellationToken ct);
@@ -65,7 +81,7 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
         /// more than the gap to the next-best exit, so an available CSFloat relist is taken instead.
         /// </summary>
         public static readonly TimeSpan SteamOutageRelistAfter = TimeSpan.FromDays(2);
-        /// <summary>Steam's inventory could not be read (rate limit, server error): look again this much later.</summary>
+        /// <summary>The inventory (Steam's, or CSFloat's view of it) could not be read (rate limit, server error): look again this much later.</summary>
         public static readonly TimeSpan SteamInventoryRetry = TimeSpan.FromHours(1);
 
         private readonly IExitHost host;
@@ -156,14 +172,14 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
 
             // Counted before listing, like the Steam sale: a listing CSFloat keeps refusing used to be retried every
             // five minutes for ever, never reaching the attempt limit (so never reported, and never tried on Steam).
-            // Given back below when what stopped it was not the position (not tradable yet, rate limit, the API key).
+            // Given back below when what stopped it was not the position (not tradable yet, an unreadable inventory, rate limit, the API key).
             DateTime lastAttempt = p.LastSaleAttemptUtc;
             p.SaleAttempts++;
             p.LastSaleAttemptUtc = now;
             await host.SaveAsync(p);
             string? listingId;
             try { listingId = await host.ListOnCSFloatAsync(p, best.Price, ct); }
-            catch (Exception ex) when (ex is CSFloatRateLimitedException or CSFloatAuthException)
+            catch (Exception ex) when (ex is CSFloatRateLimitedException or CSFloatAuthException or InventoryUnreadableException)
             {
                 p.SaleAttempts--;
                 p.LastSaleAttemptUtc = lastAttempt;
@@ -176,8 +192,13 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
             {
                 // CSFloat refused it, or its answer never came and the listing may exist (a second listing of the unit is
                 // refused, so the attempts run out and the position is reported). Either way it counts.
-                bool refused = ex is HttpRequestException { StatusCode: not null };
-                p.LastSaleFailure = (refused ? "CSFloat refused the relist: " : "relist outcome unknown (check CSFloat for a listing of it): ") + ex.Message;
+                // So does an inventory without the unit, where nothing was offered. A 5xx is not a refusal: it may have listed.
+                p.LastSaleFailure = ex switch
+                {
+                    UnitNotInInventoryException => ex.Message,
+                    HttpRequestException { StatusCode: < System.Net.HttpStatusCode.InternalServerError } => "CSFloat refused the relist: " + ex.Message,
+                    _ => "relist outcome unknown (check CSFloat for a listing of it): " + ex.Message,
+                };
                 await host.SaveAsync(p);
                 host.Log($"Relisting {p.ItemMarketHashName} on CSFloat failed ({p.SaleAttempts} of the allowed attempts): {ex.Message}");
                 return "failed";

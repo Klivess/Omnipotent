@@ -1187,8 +1187,7 @@ namespace Omnipotent.Services.CS2ArbitrageBot
         /// <summary>Lists the unit on CSFloat at the price the exit model chose; null when it is not tradable there yet.</summary>
         private async Task<string?> ListOnCSFloatAsync(PurchasedListing p, int priceCents, CancellationToken ct)
         {
-            var inventory = await csFloatWrapper.GetInventoryAsync(ct);
-            var item = UnitToList(p, inventory);
+            var item = await FindUnitToListAsync(csFloatWrapper, p, ct);
             if (item == null)
             {
                 await ServiceLog($"{p.ItemMarketHashName} isn't tradable in the CSFloat inventory yet; retrying the sale later.");
@@ -1197,6 +1196,23 @@ namespace Omnipotent.Services.CS2ArbitrageBot
             string? listingId = await csFloatWrapper.CreateListingAsync(item.AssetId, priceCents, ct);
             if (string.IsNullOrEmpty(listingId)) throw new InvalidOperationException($"CSFloat created a listing for {p.ItemMarketHashName} without returning its id.");
             return listingId;
+        }
+
+        /// <summary>
+        /// Reads the inventory and picks the position's unit (see <see cref="UnitToList"/>). A failed read, or an empty
+        /// answer (far likelier a hiccup than an emptied inventory), is an <see cref="InventoryUnreadableException"/>, so
+        /// the exit manager waits instead of counting a failed sale. Rate limits and key errors pass through as they are.
+        /// </summary>
+        internal static async Task<CSFloatWrapper.InventoryItem?> FindUnitToListAsync(CSFloatWrapper client, PurchasedListing p, CancellationToken ct)
+        {
+            List<CSFloatWrapper.InventoryItem> inventory;
+            try { inventory = await client.GetInventoryAsync(ct); }
+            catch (Exception ex) when (ex is not (CSFloatRateLimitedException or CSFloatAuthException))
+            {
+                throw new InventoryUnreadableException($"the CSFloat inventory couldn't be read: {ex.Message}", ex);
+            }
+            if (inventory.Count == 0) throw new InventoryUnreadableException("the CSFloat inventory came back empty");
+            return UnitToList(p, inventory);
         }
 
         /// <summary>
@@ -1211,8 +1227,8 @@ namespace Omnipotent.Services.CS2ArbitrageBot
             if (p.ItemFloatValue <= 0) return units.FirstOrDefault(i => i.Tradable); // no float: the units are interchangeable
             var own = units.Where(i => i.FloatValue is double f && Math.Abs(f - p.ItemFloatValue) < 1e-5).ToList();
             if (own.Count > 0) return own.FirstOrDefault(i => i.Tradable);
-            if (units.Any(i => i.FloatValue == null)) return null;
-            throw new InvalidOperationException($"No unit of {p.ItemMarketHashName} with the bought float {p.ItemFloatValue:0.######} is in the inventory, so nothing was listed.");
+            if (inventory.Count == 0 || units.Any(i => i.FloatValue == null)) return null;
+            throw new UnitNotInInventoryException($"No unit of {p.ItemMarketHashName} with the bought float {p.ItemFloatValue:0.######} is in the inventory, so nothing was listed.");
         }
 
         /// <summary>
@@ -1639,6 +1655,13 @@ namespace Omnipotent.Services.CS2ArbitrageBot
             }
             try
             {
+                // Checked after the review claim: a review hands its withdrawal over to a background sale before it lets
+                // go, and settling the relist while that takes the unit to Steam would close the position as gone.
+                if (salesInFlight.ContainsKey(p.CSFloatListingID))
+                {
+                    await Reply(request, new { error = "The bot is selling this position right now; try again in a moment." }, HttpStatusCode.Conflict);
+                    return;
+                }
                 string? outcome = await Exits!.SettleRelistAsync(p, DateTime.UtcNow, cancellationToken.Token);
                 string message = outcome switch
                 {
