@@ -164,14 +164,14 @@ namespace Omnipotent.Services.Demiurge
         internal static BrowserTab? ActedTab(string toolName, JObject args, IReadOnlyList<BrowserTab>? tabs)
         {
             if (tabs == null || tabs.Count == 0) return null;
-            if (toolName is "computer_browser_action" or "computer_click_browser_control" or "computer_cdp")
+            if (toolName is "computer_browser_action" or "computer_click_browser_control" or "computer_cdp" or "computer_navigate")
             {
                 if (toolName == "computer_cdp")
                 {
                     string target = ((string?)args["target"] ?? "").Trim();
                     if (target is not ("" or "page")) return tabs.FirstOrDefault(t => t.ID == target);
                 }
-                else if ((string?)args["ref"] is { Length: > 0 } reference)
+                else if (toolName != "computer_navigate" && (string?)args["ref"] is { Length: > 0 } reference)
                 {
                     string? id = TabOfRef(reference);
                     return id == null ? null : tabs.FirstOrDefault(t => t.ID == id);
@@ -328,14 +328,85 @@ namespace Omnipotent.Services.Demiurge
             && new[] { "ref", "name", "text", "role", "tag", "css", "selector", "label", "placeholder", "testId" }
                 .Any(field => !string.IsNullOrWhiteSpace((string?)args[field]));
 
+        private const string Quote = @"\\?['""`]";
+
+        /// <summary>A call or assignment of object.member in a script, also written object?.member or object["member"].</summary>
+        private static string Member(string of, string names) => $@"\b{of}\s*(?:\??\.\s*|\[\s*{Quote})(?:{names})(?:{Quote}\s*\])?\s*";
+
+        private static readonly Regex ScriptedNavigation = new(
+            @"(?<!\b(?:const|let|var)\s+)\blocation\s*=(?![=>])|" + Member("location", "href|pathname|search|host|hostname") + "=(?![=>])|"
+            + Member("location", "assign|replace") + @"\(|" + Member("navigation", "navigate") + @"\(|\bopen\s*\([^)]*_(?:self|top|parent)\b", RegexOptions.Compiled);
+
+        private static readonly Regex ScriptedLeave = new(
+            Member("history", "back|forward|go") + @"\(|" + Member("location", "reload") + @"\(|"
+            + Member("navigation", "back|forward|reload|traverseTo") + @"\(|" + Member("window", "close") + @"\(", RegexOptions.Compiled);
+
+        /// <summary>The keys a call presses together, named and joined as the desktop adapter and the browser
+        /// helper read them ('key' wins over 'keys'); empty for other calls.</summary>
+        private static HashSet<string> Chord(string toolName, JObject args)
+        {
+            bool presses = toolName is "computer_key" or "computer_key_down"
+                || toolName == "computer_cdp" && Lower(args["action"]) == "key"
+                || toolName == "computer_browser_action" && Lower(args["op"]) == "press";
+            string chord = !presses ? ""
+                : args["key"] is JValue { Type: JTokenType.String } key ? (string)key!
+                : toolName == "computer_key" && args["keys"] is JArray keys
+                    ? string.Join("+", keys.Where(k => k.Type == JTokenType.String).Select(k => (string?)k)) : "";
+            return chord.Split('+', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Select(k => k.ToLowerInvariant() switch
+            {
+                "control" => "ctrl",
+                "option" => "alt",
+                "arrowleft" => "left",
+                "arrowright" => "right",
+                var name => name,
+            }).ToHashSet(StringComparer.Ordinal);
+        }
+
+        /// <summary>A browser shortcut that goes back or forward, reloads, or closes the tab or window.</summary>
+        private static bool IsLeavingShortcut(HashSet<string> chord) =>
+            chord.Overlaps(new[] { "f5", "browserback", "browserforward", "browserrefresh", "browserhome", "goback", "goforward", "xf86back", "xf86forward", "xf86reload", "xf86refresh", "xf86homepage" })
+            || chord.Contains("alt") && chord.Overlaps(new[] { "left", "right", "home", "f4" })
+            || chord.Contains("ctrl") && chord.Overlaps(new[] { "r", "w", "q", "f4" });
+
+        /// <summary>A tool that opens an address. The browser launcher goes there in the tab in front.</summary>
+        private static bool OpensAddress(string toolName, JObject args) => toolName switch
+        {
+            "computer_navigate" => true,
+            "computer_open_browser" => !string.IsNullOrWhiteSpace((string?)args["url"]),
+            "computer_launch_app" => Lower(args["args"]).StartsWith("http", StringComparison.Ordinal),
+            _ => false,
+        };
+
         /// <summary>The agent itself leaves the page: whatever it shows next says nothing about an earlier press.</summary>
         internal static bool LeavesPage(string toolName, JObject args) => toolName switch
         {
-            "computer_navigate" or "computer_open_browser" => true,
-            "computer_browser_action" => Lower(args["op"]) is "back" or "forward" or "reload" or "close_tab",
-            "computer_cdp" => Lower(args["action"]) == "send" && Lower(args["method"]) is "page.navigate" or "page.reload" or "page.navigatetohistoryentry" or "page.close",
-            _ => false,
+            "computer_navigate" or "computer_open_browser" or "computer_launch_app" => OpensAddress(toolName, args),
+            "computer_browser_action" when Lower(args["op"]) is "back" or "forward" or "reload" or "close_tab" => true,
+            "computer_cdp" when Lower(args["action"]) == "send"
+                && Lower(args["method"]) is "page.navigate" or "page.reload" or "page.navigatetohistoryentry" or "page.close" or "target.closetarget" => true,
+            _ => IsLeavingShortcut(Chord(toolName, args))
+                || ScriptOf(toolName, args) is { Length: > 0 } script && (ScriptedNavigation.IsMatch(script) || ScriptedLeave.IsMatch(script)),
         };
+
+        /// <summary>The page is opened in a tab of its own, so the others stay as they are.</summary>
+        internal static bool OpensOwnTab(string toolName, JObject args) =>
+            toolName == "computer_navigate" && args["newTab"] is JValue { Value: true };
+
+        /// <summary>The agent takes a tab to an address of its own choosing, or puts the cursor in the address
+        /// bar to do so. Going back or reloading is not that: it stays with the same order.</summary>
+        internal static bool GoesToAnotherAddress(string toolName, JObject args)
+        {
+            if (OpensAddress(toolName, args)) return !OpensOwnTab(toolName, args);
+            if (toolName == "computer_cdp" && Lower(args["action"]) == "send" && Lower(args["method"]) == "page.navigate") return true;
+            var chord = Chord(toolName, args);
+            return chord.Contains("f6") || chord.Contains("alt") && chord.Overlaps(new[] { "d", "home" })
+                || chord.Contains("ctrl") && chord.Overlaps(new[] { "l", "k", "e" })
+                || ScriptedNavigation.IsMatch(ScriptOf(toolName, args));
+        }
+
+        /// <summary>Ctrl or Alt is held down for the next key, which may be a shortcut that leaves the page.</summary>
+        internal static bool HoldsShortcutKey(string toolName, JObject args) =>
+            toolName == "computer_key_down" && Chord(toolName, args).Overlaps(new[] { "ctrl", "alt" });
 
         private static bool IsCommitKey(string? key) =>
             Regex.IsMatch(key ?? "", @"\b(return|enter|kp_enter|space)\b", RegexOptions.IgnoreCase) || key == " ";
