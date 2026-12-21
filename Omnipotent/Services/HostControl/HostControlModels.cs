@@ -13,6 +13,10 @@ namespace Omnipotent.Services.HostControl
         public string Text { get; set; } = string.Empty;
         public string? ErrorMessage { get; set; }
 
+        /// <summary>What Omnipotent itself has to say after <see cref="Text"/>, kept apart from it because Text may
+        /// quote a page: the agent is told not to act on page text, and must act on this.</summary>
+        public string? HarnessText { get; set; }
+
         /// <summary>Raw JPEG screenshot for the vision model (downscaled). Null when the action produced no frame.
         /// Always equals the SETTLED (final) frame — kept for back-compat and as the single-frame fallback.</summary>
         public byte[]? ModelImageJpeg { get; set; }

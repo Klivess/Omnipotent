@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Newtonsoft.Json.Linq;
+using Omnipotent.Services.Demiurge.Containers;
 using Omnipotent.Services.ServiceTools;
 
 namespace Omnipotent.Services.KliveAgent;
@@ -34,20 +35,41 @@ internal static class KliveAgentOutsideContent
     /// A desktop tool's result as the model reads it. Only page and screen text is fenced: what the harness
     /// itself says (a takeover's outcome, a challenge banner, a hand-over directive, why a call failed) stays
     /// outside the markers, because the model is told not to act on what is inside them.
+    /// <paramref name="harness"/> is harness text that came apart from the result's own text, so no page can
+    /// have written any of it.
     /// </summary>
-    internal static string FenceDesktop(string tool, bool success, string? text)
+    internal static string FenceDesktop(string tool, bool success, string? text, string? harness = null)
     {
-        text ??= string.Empty;
+        string result = FenceDesktopText(tool, success, text ?? string.Empty);
+        if (string.IsNullOrWhiteSpace(harness)) return result;
+        return (string.IsNullOrWhiteSpace(result) ? "" : result + "\n\n")
+            + KliveAgentContextBudget.TruncateToTokens(harness.Trim(), KliveAgentContextBudget.ScriptOutputBudget);
+    }
+
+    private static string FenceDesktopText(string tool, bool success, string text)
+    {
         int budget = success ? KliveAgentContextBudget.ScriptOutputBudget : KliveAgentContextBudget.ScriptErrorBudget;
         if (string.IsNullOrWhiteSpace(text) || !CarriesPageText(tool)) return KliveAgentContextBudget.TruncateToTokens(text, budget);
 
-        int start = 0, end = text.Length;
-        if (!success)
+        // The terminal and the clipboard never get banner lines, so one there is somebody else's text.
+        int start = tool is "computer_terminal" or "computer_clipboard_get" ? 0 : SkipHarnessLines(text, 0);
+        int end = text.Length;
+        if (tool is "computer_find_text" or "computer_click_text")
+        {
+            // "OCR match 0: '<screen text>' centre=(x,y) … It landed on button '<name>'. <what the harness says>".
+            // Without a match nothing on the screen is quoted.
+            if (string.CompareOrdinal(text, start, "OCR match ", 0, "OCR match ".Length) != 0)
+                return KliveAgentContextBudget.TruncateToTokens(text, budget);
+            start = text.IndexOf('\'', start);
+            if (start < 0) return KliveAgentContextBudget.TruncateToTokens(text, budget);
+            end = HarnessTailStart(text, start + 1);
+        }
+        else if (!success)
         {
             // A failure is the tool talking, except where the text is what the terminal printed or an
             // exception a page wrote.
             const string failed = " failed: ";
-            int at = tool == "computer_cdp" ? text.IndexOf(failed, StringComparison.Ordinal) : -1;
+            int at = tool == "computer_cdp" ? text.IndexOf(failed, start, StringComparison.Ordinal) : -1;
             bool pageWrote = at >= 0 && !text.AsSpan(at + failed.Length).StartsWith("human-gate", StringComparison.Ordinal);
             if (!pageWrote && tool != "computer_terminal") return KliveAgentContextBudget.TruncateToTokens(text, budget);
             if (pageWrote) start = at + failed.Length;
@@ -55,24 +77,17 @@ internal static class KliveAgentOutsideContent
         else if (tool is "computer_browser_action" or "computer_cdp")
         {
             // "Structured browser op=click completed. <banners>{ …page… } The challenge accepted the click …"
-            start = text.IndexOfAny(new[] { '{', '[' });
+            var opening = ActionOpening.Match(text, start);
+            if (opening.Success) start = SkipHarnessLines(text, start + opening.Length);
+            start = text.IndexOfAny(new[] { '{', '[' }, start);
             if (start < 0) return KliveAgentContextBudget.TruncateToTokens(text, budget);
-            int tail = text.LastIndexOf('}') + 1;
-            if (text.AsSpan(tail).StartsWith(ChallengeAccepted, StringComparison.Ordinal)) end = tail;
+            end = HarnessTailStart(text, start + 1);
         }
         else if (tool == "computer_navigate")
         {
-            start = text.IndexOf("Page title: '", StringComparison.Ordinal);
+            start = text.IndexOf("Page title: '", start, StringComparison.Ordinal);
             if (start < 0) return KliveAgentContextBudget.TruncateToTokens(text, budget);
-        }
-        else
-        {
-            // The harness's own banners come first, one to a line. Only there: a page can write the same words.
-            while (start < text.Length && HarnessLines.Any(line => text.AsSpan(start).StartsWith(line, StringComparison.Ordinal)))
-            {
-                int newline = text.IndexOf('\n', start);
-                start = newline < 0 ? text.Length : newline + 1;
-            }
+            end = HarnessTailStart(text, start + "Page title: '".Length);
         }
 
         string head = text[..start].TrimEnd(), body = text[start..end], after = text[end..].Trim();
@@ -84,12 +99,62 @@ internal static class KliveAgentOutsideContent
             + (after.Length == 0 ? "" : "\n" + KliveAgentContextBudget.TruncateToTokens(after, budget));
     }
 
-    private const string ChallengeAccepted = " The challenge accepted the click";
     private static readonly string[] HarnessLines =
     {
         "COMPUTER EVENTS since your last look: ", "CHALLENGE_DETECTED: ", "NATIVE_FILE_DIALOG_OPEN: ", "NATIVE_DIALOG_OPEN: ",
         "JS_DIALOG_OPEN: ", "PAYMENT_FRAME: ",
     };
+
+    /// <summary>Past the harness's own banners, one to a line, that start at <paramref name="at"/>. Only there:
+    /// a page can write the same words further on.</summary>
+    private static int SkipHarnessLines(string text, int at)
+    {
+        while (at < text.Length && HarnessLines.Any(line => string.CompareOrdinal(text, at, line, 0, line.Length) == 0))
+        {
+            int newline = text.IndexOf('\n', at);
+            at = newline < 0 ? text.Length : newline + 1;
+        }
+        return at;
+    }
+
+    private static readonly Regex ActionOpening = new(@"\G(?:Structured browser op=\w+ completed\.|computer_cdp action=\w+(?: completed\.|:)) ?",
+        RegexOptions.Compiled);
+
+    /// <summary>
+    /// The sentences the desktop tools (ContainerToolAdapter, ComputerInputGuard) put after what they quote.
+    /// They are looked for only at the very end, one after another: every quoted page string is followed there
+    /// by the harness's own punctuation, so a page that writes one of these inside a name or a title stays fenced.
+    /// </summary>
+    private static readonly Regex HarnessTail = new(@"\s*(?:" + string.Join("|", new[]
+    {
+        @"Desktop is \d+x\d+px\. The final image has a coordinate grid; observe before the next click\.",
+        @"No framebuffer was attached for this operation; the structured text result is authoritative\. Vision-capable agents may call desktop op=screenshot separately when pixels add value\.",
+        @"The desktop action completed, but its post-action screenshot was unavailable \([^\n]{1,300}?\)\. Do not repeat the action blindly; call computer_screenshot to observe the current state\.",
+        @"That control opens a file chooser\. To upload, call computer_upload_file with the path and this control as trigger — it presses the control itself and catches the file request, so no native dialog is involved\.",
+        @"The challenge accepted the click and a response token is present: submit the form now(?: — the token expires about two minutes after it is issued)?\.",
+        Regex.Escape(HumanGateRegistry.Directive(null, "@site@")).Replace(@"human-verification\ check", @"[^\n]{1,60}?").Replace("@site@", @"(?:this site|\S{1,253})"),
+        @"The page received the click\.",
+        @"The page reacted: it navigated or replaced its document\.",
+        @"The page saw the pointer arrive but no press reached it — something inside the page swallowed the click\. Re-inspect before repeating it\.",
+        @"No part of the click reached the page\.",
+        @"The physical click never reached the page \(most likely [^\n()']{1,80}?\); it was re-delivered through the browser and the page received it\.",
+        @"Neither the physical click nor a re-delivery through the browser reached the page — take a screenshot; something is covering it\.",
+        @"The page was not answering scripts before this click: a JavaScript alert/confirm/'Leave site\?' dialog is probably open\. If this click was not on that dialog's own button, answer it with computer_cdp action=dialog\.",
+        @"If you meant one of them, click that point or use computer_click_browser_control by its name\.",
+        @"\(-?\d+,-?\d+\) is on the browser's own tab strip/toolbar, not inside the page\.",
+        @"\(-?\d+,-?\d+\) is inside a [\w-]{1,20} human-verification frame\.",
+        @"centre=\(-?\d+,-?\d+\) confidence=\d+\.(?: Clicked OCR match\.| OCR searched the desktop\.)?",
+        @"This is tab \d+ of \d+ open; inspection defaults to it\.",
+        @"Closed \d+ blank/duplicate/cold tab\(s\) automatically so the browser stays readable\.",
+    }) + @")\s*\z", RegexOptions.RightToLeft | RegexOptions.CultureInvariant);
+
+    /// <summary>Where the harness's closing sentences begin (the text's length when it has none).</summary>
+    private static int HarnessTailStart(string text, int floor)
+    {
+        int end = text.Length;
+        while (end > floor && HarnessTail.Match(text, floor, end - floor) is { Success: true } tail) end = tail.Index;
+        return end;
+    }
 
     /// <summary>Desktop tools whose text result quotes a page, a window or the screen. The rest answer in the
     /// harness's own words.</summary>

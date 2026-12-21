@@ -216,7 +216,7 @@ public sealed class KliveAgentComputer
             var (result, kind) = await RunOnDesktopDetailedAsync(toolName, argsJson, ct, onProgress);
             if (kind == ContainerToolAdapter.ContainerToolFailureKind.HumanRequired
                 && await agent.GetBoolOmniSetting("KliveAgent_AutoHandOffHumanGates", true))
-                return await HandOffHumanGateAsync(toolName, result, conversationId, ct, onProgress);
+                return await HandOffHumanGateAsync(result, conversationId, ct, onProgress);
             return result;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -236,7 +236,7 @@ public sealed class KliveAgentComputer
     /// trust with the site, and a solved token lives about two minutes, so the round trip of the
     /// model deciding to ask is time the token does not have.
     /// </summary>
-    private async Task<ComputerToolResult> HandOffHumanGateAsync(string toolName, ComputerToolResult gated, string? conversationId,
+    private async Task<ComputerToolResult> HandOffHumanGateAsync(ComputerToolResult gated, string? conversationId,
         CancellationToken ct, Action<HostControlProgress> onProgress)
     {
         string gate = gated.Text ?? "";
@@ -247,7 +247,15 @@ public sealed class KliveAgentComputer
         string reason = $"Please clear the human check on my desktop ({what}). Tick or solve it, then hand back — " +
                         "I submit straight away, because the token expires about two minutes after you solve it.";
         var takeover = await RequestHumanAsync(JsonSerializer.Serialize(new { reason }), conversationId, ct, onProgress);
-        takeover.Text = $"{toolName}: {gate}\n\nThe desktop was handed to Klives automatically. {takeover.Text}";
+        return AfterAutomaticTakeover(gated, takeover);
+    }
+
+    /// <summary>The gated call's own text, which may quote the page, and apart from it how the takeover went and
+    /// what to do now, which the model must act on while the solved token lasts.</summary>
+    internal static ComputerToolResult AfterAutomaticTakeover(ComputerToolResult gated, ComputerToolResult takeover)
+    {
+        takeover.HarnessText = "The desktop was handed to Klives automatically. " + takeover.Text;
+        takeover.Text = gated.Text;
         return takeover;
     }
 
@@ -744,8 +752,36 @@ public sealed class KliveAgentComputer
     internal async Task<byte[]?> CaptureScreenSignatureAsync(CancellationToken ct)
     {
         if (!OperatingSystem.IsWindows()) return null;
-        var shot = await RunOnDesktopAsync("computer_screenshot", "{}", ct, _ => { });
-        return shot.Success && shot.ModelImageJpeg is { Length: > 0 } jpeg ? ScreenCapturer.GrayThumb(jpeg) : null;
+        return await SignatureOrNullAsync(() => RunOnDesktopAsync("computer_screenshot", "{}", ct, _ => { }), async ex =>
+        {
+            // A wait can poll for hours: an outage is logged once, not once a poll.
+            if (Interlocked.Exchange(ref signatureFailing, 1) == 0)
+                await agent.ServiceLogError(ex, "[KliveAgent] could not capture the desktop for a screen wait; the wait goes on.", false);
+        }, () => Interlocked.Exchange(ref signatureFailing, 0), ct);
+    }
+
+    private int signatureFailing;
+
+    /// <summary>The signature of what <paramref name="shoot"/> captured, or null for any failure (a suspended
+    /// desktop with no free slot, one that shows no picture yet, Docker), so one bad poll never ends a wait.
+    /// Only the run's own cancellation comes through.</summary>
+    [SupportedOSPlatform("windows")]
+    internal static async Task<byte[]?> SignatureOrNullAsync(Func<Task<ComputerToolResult>> shoot, Func<Exception, Task> onFailure,
+        Action onCaptured, CancellationToken ct)
+    {
+        try
+        {
+            var shot = await shoot();
+            if (!shot.Success || shot.ModelImageJpeg is not { Length: > 0 } jpeg) return null;
+            var signature = ScreenCapturer.GrayThumb(jpeg);
+            onCaptured();
+            return signature;
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            try { await onFailure(ex); } catch { /* logging must not end the wait either */ }
+            return null;
+        }
     }
 
     // ── Human takeover ──

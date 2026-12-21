@@ -1848,6 +1848,53 @@ namespace Omnipotent.Services.KliveAgent
         }
 
         /// <summary>
+        /// wait_for's screen watch: returns when the screen differs from the first look by at least
+        /// <paramref name="threshold"/>, or when <paramref name="max"/> is over. A look that gets no picture
+        /// (null) is skipped and the wait goes on.
+        /// </summary>
+        internal static async Task<(bool ok, string text)> WatchScreenAsync(Func<Task<byte[]?>> capture, double threshold,
+            TimeSpan interval, TimeSpan max, CancellationToken ct, Action<string> heartbeat)
+        {
+            const string cancelled = "Wait cancelled (run stopped).";
+            var elapsed = System.Diagnostics.Stopwatch.StartNew();
+            long lastHeartbeat = 0;
+            double maxSeen = 0;
+            int looks = 1, missed = 0, compared = 0;
+            try
+            {
+                byte[]? baseline = await capture();
+                if (baseline == null) missed++;
+                while (elapsed.Elapsed < max)
+                {
+                    await Task.Delay(interval, ct);
+                    byte[]? current = await capture();
+                    looks++;
+                    if (current == null) missed++;
+                    else if (baseline == null) baseline = current; // recover if the first capture failed
+                    else
+                    {
+                        compared++;
+                        double d = HostControlManager.ScreenSignatureDelta(baseline, current);
+                        if (d > maxSeen) maxSeen = d;
+                        if (d >= threshold)
+                            return (true, $"The screen changed after {elapsed.ElapsedMilliseconds / 1000}s (Δ={d:F1} ≥ {threshold:F1}). Take a screenshot to see the new state and continue.");
+                    }
+                    if (elapsed.ElapsedMilliseconds - lastHeartbeat >= 5000)
+                    {
+                        lastHeartbeat = elapsed.ElapsedMilliseconds;
+                        heartbeat($"watching the screen for a change… ({elapsed.ElapsedMilliseconds / 1000}s elapsed)");
+                    }
+                }
+            }
+            catch (Exception) when (ct.IsCancellationRequested) { return (false, cancelled); }
+
+            if (compared == 0)
+                return (false, $"Could not watch the screen: in {max.TotalMinutes:0.#} min {(missed == looks ? "no picture of it could be captured" : "only one picture of it could be captured, so there was nothing to compare it with")}. Whether it changed is unknown. Take a screenshot to see whether the desktop is back, then decide.");
+            string gaps = missed == 0 ? "" : $" {missed} of {looks} looks got no picture, so a short change could have been missed.";
+            return (true, $"Watched the screen for {max.TotalMinutes:0.#} min with no change ≥ threshold {threshold:F1} (biggest change seen was Δ={maxSeen:F1}).{gaps} If the event likely DID happen, screenshot now or wait_for again with threshold a little below {maxSeen:F1}; otherwise proceed.");
+        }
+
+        /// <summary>
         /// Implements the wait_for tool: poll an observable (an HTTP url, or a JavaScript probe script) on an
         /// interval and return when it changes / contains text / is true, or when maxMinutes elapses.
         /// Heartbeats via <paramref name="heartbeat"/> (wired by the caller to ReportProgress so the stall
@@ -1900,37 +1947,7 @@ namespace Omnipotent.Services.KliveAgent
 
                 double threshold = a.TryGetProperty("threshold", out var te) && te.TryGetDouble(out var tv) ? tv : 2.0;
                 threshold = Math.Clamp(threshold, 0.5, 64);
-                byte[]? baseSig;
-                try { baseSig = await captureSignature(); }
-                catch (OperationCanceledException) { return (false, "Wait cancelled (run stopped)."); }
-                var swScreen = System.Diagnostics.Stopwatch.StartNew();
-                long maxMsScreen = (long)maxMin * 60_000L;
-                int lastHbScreen = 0;
-                double maxSeen = 0;
-                while (swScreen.ElapsedMilliseconds < maxMsScreen)
-                {
-                    if (ct.IsCancellationRequested) return (false, "Wait cancelled (run stopped).");
-                    try { await Task.Delay(interval * 1000, ct); }
-                    catch (OperationCanceledException) { return (false, "Wait cancelled (run stopped)."); }
-
-                    byte[]? cur;
-                    try { cur = await captureSignature(); }
-                    catch (OperationCanceledException) { return (false, "Wait cancelled (run stopped)."); }
-                    if (baseSig == null) { baseSig = cur; continue; } // recover if the first capture failed
-                    if (cur != null)
-                    {
-                        double d = HostControlManager.ScreenSignatureDelta(baseSig, cur);
-                        if (d > maxSeen) maxSeen = d;
-                        if (d >= threshold)
-                            return (true, $"The screen changed after {swScreen.ElapsedMilliseconds / 1000}s (Δ={d:F1} ≥ {threshold:F1}). Take a screenshot to see the new state and continue.");
-                    }
-                    if (swScreen.ElapsedMilliseconds - lastHbScreen >= 5000)
-                    {
-                        lastHbScreen = (int)swScreen.ElapsedMilliseconds;
-                        heartbeat($"watching the screen for a change… ({swScreen.ElapsedMilliseconds / 1000}s elapsed)");
-                    }
-                }
-                return (true, $"Watched the screen for {maxMin} min with no change ≥ threshold {threshold:F1} (biggest change seen was Δ={maxSeen:F1}). If the event likely DID happen, screenshot now or wait_for again with threshold a little below {maxSeen:F1}; otherwise proceed.");
+                return await WatchScreenAsync(captureSignature, threshold, TimeSpan.FromSeconds(interval), TimeSpan.FromMinutes(maxMin), ct, heartbeat);
             }
 
             // Probe via a DEDICATED throwaway script session so it can't pollute the agent's main session.
@@ -3303,7 +3320,7 @@ namespace Omnipotent.Services.KliveAgent
 
                                 if (!cr.Success) errorCountThisIter++;
 
-                                var crText = KliveAgentOutsideContent.FenceDesktop(segment.ToolName, cr.Success, cr.Text);
+                                var crText = KliveAgentOutsideContent.FenceDesktop(segment.ToolName, cr.Success, cr.Text, cr.HarnessText);
                                 observationSb.AppendLine($"[{(cr.Success ? "OK" : "ERROR")} | {segment.ToolName}]");
                                 if (!string.IsNullOrWhiteSpace(crText)) observationSb.AppendLine(crText);
                                 observationSb.AppendLine();
