@@ -1,6 +1,8 @@
 using Omnipotent.Services.OmniTrader.Contracts;
+using Omnipotent.Services.OmniTrader.Ledger;
 using Omnipotent.Services.OmniTrader.Risk;
 using Omnipotent.Services.OmniTrader.Venues;
+using System.Collections.Concurrent;
 
 namespace Omnipotent.Services.OmniTrader.Execution
 {
@@ -10,30 +12,43 @@ namespace Omnipotent.Services.OmniTrader.Execution
     /// order service, so without this an engaged kill switch or automatic safe mode stopped every
     /// firm order while armed deployments carried on trading the same account.
     ///
-    /// When the firm layer is not up there are no controls to consult, and new orders are refused
-    /// rather than sent unguarded. Operator flattens (pause and kill) still go out: they only ever
-    /// reduce exposure. Cancels and fill queries always pass.
+    /// Like every firm control it blocks new exposure only. An order that does no more than reduce what
+    /// the deployment holds in that symbol always goes out (a strategy's exit, a stop, an operator's
+    /// flatten), or an unrelated block would leave a real position nobody can close. When the firm layer
+    /// is not up there are no controls to consult, and the same rule applies: reductions go, anything
+    /// that opens or adds is refused rather than sent unguarded. Cancels and fill queries always pass.
     /// </summary>
     public sealed class FirmGatedOrderRouter : IOrderRouter
     {
         private readonly IOrderRouter inner;
         private readonly Func<EmergencyControls?> controls;
+        private readonly Func<string, Func<string, decimal>?> positionsOf;
         private readonly Action<string>? log;
 
-        // Live sessions trade the configured Kraken account; its firm account id follows FirmContext.
-        private static readonly string KrakenAccountId = $"{VenueId.Kraken}-{TradingEnvironment.Live}".ToLowerInvariant();
+        // Killing a deployment takes its session off the running list before flattening it, so the
+        // position reader found for its earlier orders is kept for that last one.
+        private readonly ConcurrentDictionary<string, Func<string, decimal>> knownPositions = new();
+
+        // Live sessions trade the configured Kraken account.
+        private static readonly string KrakenAccountId = FirmLedger.AccountFor(VenueId.Kraken, TradingEnvironment.Live);
 
         /// <param name="controls">The firm's emergency controls, or null while the firm layer is not running.</param>
-        public FirmGatedOrderRouter(IOrderRouter inner, Func<EmergencyControls?> controls, Action<string>? log = null)
+        /// <param name="positionsOf">For a running deployment, the signed quantity it holds of a symbol;
+        /// null when the deployment is not running.</param>
+        public FirmGatedOrderRouter(IOrderRouter inner, Func<EmergencyControls?> controls,
+            Func<string, Func<string, decimal>?> positionsOf, Action<string>? log = null)
         {
             this.inner = inner;
             this.controls = controls;
+            this.positionsOf = positionsOf;
             this.log = log;
         }
 
         public async Task<OrderIntent> PlaceOrderAsync(string deploymentId, OrderRequest request, CancellationToken ct = default)
         {
-            if (!IsOperatorFlatten(request) && BlockReason(deploymentId) is { } reason)
+            if (positionsOf(deploymentId) is { } running) knownPositions[deploymentId] = running;
+
+            if (BlockReason(deploymentId) is { } reason && !OnlyReduces(deploymentId, request))
             {
                 log?.Invoke($"[{deploymentId}] {request.Side} {request.Qty} {request.Symbol} refused: {reason}");
                 return new OrderIntent
@@ -56,7 +71,7 @@ namespace Omnipotent.Services.OmniTrader.Execution
         public Task<IReadOnlyList<ExchangeFill>> QueryFillsAsync(IEnumerable<string> exchangeOrderIds, CancellationToken ct = default)
             => inner.QueryFillsAsync(exchangeOrderIds, ct);
 
-        /// <summary>Why a new order from this deployment may not go out now, or null when it may.</summary>
+        /// <summary>Why this deployment may not open or add exposure now, or null when it may.</summary>
         public string? BlockReason(string deploymentId)
         {
             var emergency = controls();
@@ -66,8 +81,20 @@ namespace Omnipotent.Services.OmniTrader.Execution
                 : null;
         }
 
-        // LiveSession.FlattenAsync tags its market close this way; it runs only from pause and kill.
-        private static bool IsOperatorFlatten(OrderRequest request)
-            => request.Type == OrderType.Market && request.IntentId.StartsWith("flatten-", StringComparison.Ordinal);
+        /// <summary>Opposite side to what is held and no larger than it. An attached close leg rules it
+        /// out: once an exit fills, its close is an order on the opening side.</summary>
+        private bool OnlyReduces(string deploymentId, OrderRequest request)
+        {
+            if (request.Qty <= 0m || request.StopLossPrice.HasValue || request.TakeProfitPrice.HasValue) return false;
+            if (!knownPositions.TryGetValue(deploymentId, out var held)) return false;
+            decimal position;
+            try { position = held(request.Symbol); }
+            catch (Exception ex)
+            {
+                log?.Invoke($"[{deploymentId}] position in {request.Symbol} could not be read: {ex.Message}");
+                return false;
+            }
+            return request.Side == OrderSide.Sell ? position >= request.Qty : -position >= request.Qty;
+        }
     }
 }

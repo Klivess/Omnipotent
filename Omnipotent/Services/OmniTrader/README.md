@@ -794,8 +794,16 @@ Every difference becomes a classified `ReconciliationBreak`:
 | `ExternalManualActivity` | someone traded this account outside the platform | yes |
 | `Unexplained` | needs a human | yes |
 
-Material breaks block new automated exposure and trip safe mode. Resolving one is a recorded human
-judgement, not an edit to the ledger.
+Material breaks block new automated exposure and trip safe mode. Resolving a position break accepts the
+venue's quantity: it is booked as a new entry that carries the explanation and who gave it, so the next
+sweep finds no difference. Existing entries are never edited.
+
+Three position differences are aligned the same way without a break, each with an entry and a log line: a
+holding the firm only ever adopted, an instrument a live engine session trades on the same account, and
+anything at the internal paper simulator (the simulator losing its own book is not a discrepancy).
+
+Each venue and environment is one real account, so positions are held under `{venue}-{environment}`
+whatever account name an order carried.
 
 ---
 

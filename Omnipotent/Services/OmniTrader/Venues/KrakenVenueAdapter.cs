@@ -369,6 +369,7 @@ namespace Omnipotent.Services.OmniTrader.Venues
                 FeeCurrency = "USD",
                 Status = MapStatus(status, vol, volExec),
                 ClientReference = (string?)o["cl_ord_id"] ?? (string?)o["userref"],
+                ParentVenueOrderId = (string?)o["refid"],
                 CreatedUtc = ParseKrakenTime(o["opentm"]),
                 Reason = (string?)o["reason"]
             };

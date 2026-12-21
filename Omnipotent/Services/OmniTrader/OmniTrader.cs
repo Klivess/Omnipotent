@@ -211,7 +211,8 @@ namespace Omnipotent.Services.OmniTrader
                 await TryInitKrakenAsync();
 
                 sessionRouter = krakenRouter == null ? null
-                    : new FirmGatedOrderRouter(krakenRouter, () => firmReady ? Firm?.Emergency : null, Log);
+                    : new FirmGatedOrderRouter(krakenRouter, () => firmReady ? Firm?.Emergency : null,
+                        LivePositionsOf, Log);
                 SessionManager = new SessionManager(
                     MarketData, StrategyRegistry,
                     DeploymentRepo, OrderRepo, FillRepo, EquityRepo,
@@ -302,6 +303,16 @@ namespace Omnipotent.Services.OmniTrader
             {
                 await ServiceLogError(ex, "OmniTrader startup failed");
             }
+        }
+
+        /// <summary>How to read what a running live deployment holds, by symbol; null when it has no session.</summary>
+        private Func<string, decimal>? LivePositionsOf(string deploymentId)
+        {
+            if (SessionManager.TryGetLive(deploymentId, out var live) && live != null)
+                return symbol => live.GetPosition() is { } p && string.Equals(p.Symbol, symbol, StringComparison.OrdinalIgnoreCase) ? p.Qty : 0m;
+            if (SessionManager.TryGetMulti(deploymentId, out var multi) && multi != null)
+                return symbol => multi.PortfolioPositions().TryGetValue(symbol, out var qty) ? qty : 0m;
+            return null;
         }
 
         private void OnQuit()
