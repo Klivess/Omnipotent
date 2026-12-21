@@ -1646,54 +1646,18 @@ namespace Omnipotent.Services.KliveAgent
         /// <summary>Search for a text pattern across all .cs files in the codebase. Returns matching file paths and line numbers with context.
         /// subfolder limits search scope (e.g. "Omnipotent/Services"). maxResults limits total matches.</summary>
         public string SearchCode(string searchText, string subfolder = "", int maxResults = 30)
+            => SearchSource(searchText, subfolder, maxResults, literal: true);
+
+        /// <summary>The native grep's search, for the script helpers: a pruned walk (no bin/obj/.claude/serverBuild/
+        /// SavedData copies), a time budget and the run's token.</summary>
+        private string SearchSource(string pattern, string subfolder, int maxResults, bool literal)
         {
-            if (string.IsNullOrWhiteSpace(searchText)) return "Search text cannot be empty.";
-
-            var resolved = ResolvePath(subfolder);
-            if (resolved == null) return $"Path not found: {subfolder}";
-
-            IEnumerable<string> filesToScan;
-            if (File.Exists(resolved))
-            {
-                filesToScan = new[] { resolved };
-            }
-            else if (Directory.Exists(resolved))
-            {
-                filesToScan = Directory.EnumerateFiles(resolved, "*.cs", SearchOption.AllDirectories);
-            }
-            else
-            {
-                return $"Path not found: {subfolder}";
-            }
-
-            var results = new List<string>();
-
-            foreach (var file in filesToScan)
-            {
-                if (results.Count >= maxResults) break;
-
-                try
-                {
-                    var lines = File.ReadAllLines(file);
-                    for (int i = 0; i < lines.Length; i++)
-                    {
-                        if (lines[i].Contains(searchText, StringComparison.OrdinalIgnoreCase))
-                        {
-                            var relPath = Path.GetRelativePath(CodebaseRoot, file).Replace('\\', '/');
-                            results.Add($"{relPath}:{i + 1}  {lines[i].Trim()}");
-                            if (results.Count >= maxResults) break;
-                        }
-                    }
-                }
-                catch { }
-            }
-
-            if (results.Count == 0) return $"No matches for '{searchText}' in {(string.IsNullOrEmpty(subfolder) ? "codebase" : subfolder)}.";
-            var sb = new StringBuilder();
-            sb.AppendLine($"Found {results.Count} match(es) for '{searchText}':");
-            foreach (var r in results) sb.AppendLine($"  {r}");
-            if (results.Count >= maxResults) sb.AppendLine($"  ... (capped at {maxResults} results)");
-            return sb.ToString();
+            string? path = string.IsNullOrWhiteSpace(subfolder) ? null : subfolder.Replace('\\', '/');
+            // A single source file need not be .cs; a folder means its .cs files.
+            string? glob = path != null && ResolvePath(path) is { } file && File.Exists(file) ? Path.GetFileName(file) : null;
+            return KliveAgentCodeSearch.Grep(CodebaseRoot,
+                new KliveAgentCodeSearch.GrepOptions(pattern, Path: path, Glob: glob, IgnoreCase: literal, FixedString: literal, MaxResults: maxResults),
+                KliveAgentCodeSearch.DefaultBudget, CancellationToken);
         }
 
         /// <summary>Find all files matching a filename pattern (e.g. "*.cs", "KliveBot*"). subfolder limits scope.</summary>
@@ -1858,14 +1822,10 @@ namespace Omnipotent.Services.KliveAgent
         }
 
         /// <summary>Regex-based search across .cs source files. subfolder may be a directory or a single .cs file path.</summary>
-        // Runs through the native grep's search: a pruned walk (no bin/obj/.claude/serverBuild copies), one
-        // regex built up front with a per-match timeout, a time budget and the run's token. It used to swallow
-        // a bad pattern's error per file and answer "No matches".
+        // One regex built up front with a per-match timeout. It used to swallow a bad pattern's error per file
+        // and answer "No matches".
         public string SearchCodeRegex(string pattern, string subfolder = "", int maxResults = 30)
-            => KliveAgentCodeSearch.Grep(ResolveCodebaseRoot(),
-                new KliveAgentCodeSearch.GrepOptions(pattern, Path: string.IsNullOrWhiteSpace(subfolder) ? null : subfolder.Replace('\\', '/'),
-                    MaxResults: maxResults),
-                KliveAgentCodeSearch.DefaultBudget, CancellationToken);
+            => SearchSource(pattern, subfolder, maxResults, literal: false);
 
         /// <summary>BM25-ranked search across .cs source files (best relevance for natural-language queries).</summary>
         public string SearchCodeHybrid(string query, int maxResults = 25)

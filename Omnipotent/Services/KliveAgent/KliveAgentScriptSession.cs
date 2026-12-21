@@ -201,7 +201,11 @@ namespace Omnipotent.Services.KliveAgent
             if (keepFor > TimeSpan.Zero)
             {
                 keptSessions[conversationId] = new KeptSession { Session = session, Globals = globals, LastUsedUtc = now };
-                foreach (var extra in keptSessions.OrderByDescending(kv => kv.Value.LastUsedUtc).Skip(MaxKeptSessions).ToList())
+                // This conversation's place is taken; of the others, running ones always stay and the least
+                // recently active go first.
+                foreach (var extra in keptSessions.Where(kv => kv.Key != conversationId)
+                             .OrderByDescending(kv => kv.Value.Session.IsRunning).ThenByDescending(kv => LastActive(kv.Value))
+                             .Skip(MaxKeptSessions - 1).Where(kv => !kv.Value.Session.IsRunning).ToList())
                     keptSessions.TryRemove(extra.Key, out _);
             }
             return (session, globals, false);
