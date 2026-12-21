@@ -1,5 +1,7 @@
 using Omnipotent.Data_Handling;
 using Omnipotent.Profiles.Credentials;
+using Omnipotent.Services.KliveAPI.Caching;
+using System.Reflection;
 
 namespace Omnipotent.Tests.AuditFixes.P024_Core;
 
@@ -192,5 +194,48 @@ public sealed class CoreAuditFixTests : IDisposable
         Assert.Contains("LAST-LINE", result.Stdout);
         Assert.Contains("characters of output dropped", result.Stdout);
         Assert.True(result.Stdout.Length < 200_000, $"stdout held {result.Stdout.Length} chars");
+    }
+
+    [Theory]
+    [InlineData("write")]
+    [InlineData("writeBytes")]
+    [InlineData("append")]
+    [InlineData("serialise")]
+    [InlineData("deleteFile")]
+    [InlineData("deleteDirectory")]
+    public async Task DataUtilWrite_MarksTheCallersResponseFillAsWritten(string operation)
+    {
+        Directory.CreateDirectory(dir);
+        string path = Path.Combine(dir, "state.json");
+        var files = new DataUtil();
+        // Started before the scope opens and off the test's context, as the live service is:
+        // its queue loop never sees the caller's fill scope.
+        await Task.Run(() => typeof(DataUtil)
+            .GetMethod("ServiceMain", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(files, null));
+        var stop = (CancellationTokenSource)typeof(DataUtil)
+            .GetField("cancellationToken", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(files)!;
+        var scope = CacheDeps.OpenScope();
+        try
+        {
+            await files.CreateDirectory(dir);
+            Assert.False(scope.WroteDuringFill);
+
+            await (operation switch
+            {
+                "write" => files.WriteToFile(path, "a"),
+                "writeBytes" => files.WriteBytesToFile(path, new byte[] { 1 }),
+                "append" => files.AppendContentToFile(path, "a"),
+                "serialise" => files.SerialiseObjectToFile(path, new { A = 1 }),
+                "deleteFile" => files.DeleteFile(path),
+                _ => files.DeleteDirectory(Path.Combine(dir, "sub")),
+            });
+
+            Assert.True(scope.WroteDuringFill);
+        }
+        finally
+        {
+            CacheDeps.Seal(scope);
+            stop.Cancel();
+        }
     }
 }

@@ -419,23 +419,32 @@ namespace Omnipotent.Data_Handling
             return fileOperation;
         }
 
+        // The worker bumps the file's version when the write lands, but it runs outside the caller's
+        // execution context. Bumping here as well marks the caller's response fill as having
+        // written, so a GET with a hidden write is never cached, even if the write failed.
+        private static async Task AwaitWrite(string path, Task operation)
+        {
+            try { await operation; }
+            finally { CacheDeps.Bump(FileKey(path)); }
+        }
+
         public async Task WriteToFile(string path, string content, bool requeueIfFailed = true)
         {
-            await CreateNewOperation(path, ReadWrite.Write, content).result.Task;
+            await AwaitWrite(path, CreateNewOperation(path, ReadWrite.Write, content).result.Task);
         }
         public async Task WriteBytesToFile(string path, byte[] content, bool requeueIfFailed = true)
         {
-            await CreateNewByteOperation(path, ReadWrite.WriteBytes, content).result.Task;
+            await AwaitWrite(path, CreateNewByteOperation(path, ReadWrite.WriteBytes, content).result.Task);
         }
 
         public async Task DeleteFile(string path, bool requeueIfFailed = true)
         {
-            await CreateNewOperation(path, ReadWrite.DeleteFile).result.Task;
+            await AwaitWrite(path, CreateNewOperation(path, ReadWrite.DeleteFile).result.Task);
         }
 
         public async Task DeleteDirectory(string path, bool requeueIfFailed = true)
         {
-            await CreateNewOperation(path, ReadWrite.DeleteDirectory).result.Task;
+            await AwaitWrite(path, CreateNewOperation(path, ReadWrite.DeleteDirectory).result.Task);
         }
 
         public async Task CreateDirectory(string path, bool requeueIfFailed = true)
@@ -450,13 +459,13 @@ namespace Omnipotent.Data_Handling
 
         public async Task AppendContentToFile(string path, string content, bool requeueIfFailed = true)
         {
-            await AwaitPastDeadline(CreateNewOperation(path, ReadWrite.AppendToFile, content));
+            await AwaitWrite(path, AwaitPastDeadline(CreateNewOperation(path, ReadWrite.AppendToFile, content)));
         }
 
         public async Task SerialiseObjectToFile(string path, object data, bool requeueIfFailed = true)
         {
             string serialisedData = JsonConvert.SerializeObject(data, settings: new JsonSerializerSettings() { ReferenceLoopHandling = ReferenceLoopHandling.Ignore });
-            await AwaitPastDeadline(CreateNewOperation(path, ReadWrite.Write, serialisedData));
+            await AwaitWrite(path, AwaitPastDeadline(CreateNewOperation(path, ReadWrite.Write, serialisedData)));
         }
 
         public async Task<string> ReadDataFromFile(string path, bool NonQueued = false)
