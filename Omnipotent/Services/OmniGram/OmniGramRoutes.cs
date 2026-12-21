@@ -1274,20 +1274,24 @@ h1{{margin:0 0 8px;font-size:20px;color:{accent}}}p{{margin:0;color:#b3c2ad}}sma
                 var post = s.FindPost(postId) ?? throw NotFound("No such post.");
                 if (post.Status is not (PostStatus.Failed or PostStatus.Skipped or PostStatus.Ready or PostStatus.Planned))
                     throw Conflict("Only a failed, skipped or waiting post can be retried.");
-                // A missed-slot skip frees the content key, so the planner may since have given the same content to
-                // another post: refuse rather than publish it twice, and reserve the key again before requeueing.
                 if (post.Content != null && s.Account(post.AccountId) is { } account)
                 {
                     string key = post.Content.Key;
-                    bool crossAccount = !account.Strategy.MemeScraper.AllowReuseAcrossAccounts;
-                    var clash = s.Accounts.Values
-                        .Where(a => a.AccountId == account.AccountId || crossAccount)
-                        .SelectMany(a => s.PostsOf(a.AccountId))
-                        .FirstOrDefault(p => p.PostId != post.PostId && p.Content?.Key == key && (p.IsPending || p.Status == PostStatus.Published));
-                    if (clash != null)
-                        throw Conflict(clash.Status == PostStatus.Published
-                            ? "This post's content has already been published by another post, so retrying would post it twice."
-                            : "Another pending post already uses this post's content; cancel one of them first.");
+                    // A missed-slot skip frees the content key, so the planner may since have given the same content to
+                    // another post: refuse rather than publish it twice. A companion story shares its reel's content by design.
+                    if (post.Status == PostStatus.Skipped && !OmniGramPlanner.IsCompanionStory(post))
+                    {
+                        bool crossAccount = !account.Strategy.MemeScraper.AllowReuseAcrossAccounts;
+                        var clash = s.Accounts.Values
+                            .Where(a => a.AccountId == account.AccountId || crossAccount)
+                            .SelectMany(a => s.PostsOf(a.AccountId))
+                            .FirstOrDefault(p => p.PostId != post.PostId && p.Content?.Key == key && !OmniGramPlanner.IsCompanionStory(p)
+                                && (p.IsPending || p.Status == PostStatus.Published));
+                        if (clash != null)
+                            throw Conflict(clash.Status == PostStatus.Published
+                                ? "This post's content has already been published by another post, so retrying would post it twice."
+                                : "Another pending post already uses this post's content; cancel one of them first.");
+                    }
                     if (account.UsedContentKeys.Add(key)) s.MarkAccount(account.AccountId);
                 }
                 post.Status = PostStatus.Planned;

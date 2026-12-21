@@ -163,6 +163,45 @@ namespace Omnipotent.Tests.AuditFixes.P046_OmniGram
         }
 
         [Fact]
+        public async Task PostsRetry_FailedCompanionStoryOfAPublishedReel_IsQueuedAgain()
+        {
+            string accountId = h.ConnectAccount();
+            var reel = AddPost(accountId, PostStatus.Published, "ig:42");
+            h.Store.Mutate(s =>
+            {
+                reel.Reel.AlsoPostStory = true;
+                reel.Media.Add(new PostMedia { Path = h.Dir.File("reel.mp4"), MimeType = "video/mp4" });
+            });
+            string storyId = h.Planner.CreateCompanionStory(reel.PostId)!;
+            h.Store.Mutate(s => { s.FindPost(storyId)!.Status = PostStatus.Failed; });
+
+            var result = await Call("PostsRetry", new { postId = storyId });
+
+            Assert.Equal(200, result.Status);
+            Assert.Equal("ig:42", h.Store.Read(s => s.FindPost(storyId)!.Content!.Key));
+            Assert.Equal(PostStatus.Planned, h.Store.Read(s => s.FindPost(storyId)!.Status));
+        }
+
+        [Fact]
+        public async Task PostsRetry_FailedPostWhoseContentAnotherAccountPublished_IsQueuedAgain()
+        {
+            string accountId = h.ConnectAccount();
+            string otherId = h.Store.Mutate(s =>
+            {
+                var other = new OmniGramAccount { AccountId = "other-account", Username = "other" };
+                s.Accounts[other.AccountId] = other;
+                return other.AccountId;
+            });
+            var failed = AddPost(accountId, PostStatus.Failed, "ig:42");
+            AddPost(otherId, PostStatus.Published, "ig:42");
+
+            var result = await Call("PostsRetry", new { postId = failed.PostId });
+
+            Assert.Equal(200, result.Status);
+            Assert.Equal(PostStatus.Planned, h.Store.Read(s => s.FindPost(failed.PostId)!.Status));
+        }
+
+        [Fact]
         public async Task PostsUpdate_InvalidField_LeavesThePostUnchanged()
         {
             string accountId = h.ConnectAccount();
