@@ -167,31 +167,16 @@ namespace Omnipotent.Services.OmniTrader.Api
                     if (portfolio.ContainsKey(field)) portfolio[field] = Newtonsoft.Json.Linq.JValue.CreateNull();
                 portfolio["Warnings"] = new Newtonsoft.Json.Linq.JArray();
             }
-            const string hidden = "Details need portfolio access.";
-            static void Replace(Newtonsoft.Json.Linq.JObject target, string field, string? with)
-            {
-                if (target[field] is { Type: not Newtonsoft.Json.Linq.JTokenType.Null }) target[field] = with;
-            }
             if (parsed["Controls"] is Newtonsoft.Json.Linq.JObject controls)
             {
-                Replace(controls, "SafeModeReason", hidden);
+                Replace(controls, "SafeModeReason", MoneyHiddenText);
                 foreach (var killSwitch in (controls["KillSwitches"] as Newtonsoft.Json.Linq.JArray ?? new()).OfType<Newtonsoft.Json.Linq.JObject>())
-                    Replace(killSwitch, "Reason", hidden);
+                    Replace(killSwitch, "Reason", MoneyHiddenText);
             }
-            // The health blockers repeat the safe-mode and kill-switch reasons, and the summary joins them.
-            if (parsed["Health"] is Newtonsoft.Json.Linq.JObject health)
-            {
-                var blockers = (health["Blockers"] as Newtonsoft.Json.Linq.JArray ?? new())
-                    .Select(b => (string?)b ?? "")
-                    .Select(b => b.StartsWith("safe mode:", StringComparison.OrdinalIgnoreCase) ? "safe mode is active"
-                        : b.StartsWith("kill switch ", StringComparison.OrdinalIgnoreCase) ? "a kill switch is engaged" : b)
-                    .ToList();
-                health["Blockers"] = new Newtonsoft.Json.Linq.JArray(blockers);
-                if (blockers.Count > 0) Replace(health, "Summary", $"Trading blocked: {string.Join("; ", blockers)}");
-            }
+            if (parsed["Health"] is Newtonsoft.Json.Linq.JObject health) HideHealthMoney(health);
             foreach (var alert in (parsed["Alerts"] as Newtonsoft.Json.Linq.JArray ?? new()).OfType<Newtonsoft.Json.Linq.JObject>())
             {
-                Replace(alert, "Message", hidden);
+                Replace(alert, "Message", MoneyHiddenText);
                 Replace(alert, "RecoveryHint", null);
             }
             parsed["Trend"] = Newtonsoft.Json.Linq.JToken.FromObject(new FirmValueTrend { WindowDays = trendDays },
@@ -199,6 +184,41 @@ namespace Omnipotent.Services.OmniTrader.Api
             parsed["MoneyHidden"] = true;
             return parsed.ToString(Formatting.None);
         }
+
+        private const string MoneyHiddenText = "Details need portfolio access.";
+
+        private static void Replace(Newtonsoft.Json.Linq.JObject target, string field, string? with)
+        {
+            if (target[field] is { Type: not Newtonsoft.Json.Linq.JTokenType.Null }) target[field] = with;
+        }
+
+        /// <summary>The health blockers and the "Safe mode" signal repeat the safe-mode and kill-switch
+        /// reasons, which quote losses, and the summary joins the blockers.</summary>
+        private static void HideHealthMoney(Newtonsoft.Json.Linq.JObject health)
+        {
+            var blockers = (health["Blockers"] as Newtonsoft.Json.Linq.JArray ?? new())
+                .Select(b => (string?)b ?? "")
+                .Select(b => b.StartsWith("safe mode:", StringComparison.OrdinalIgnoreCase) ? "safe mode is active"
+                    : b.StartsWith("kill switch ", StringComparison.OrdinalIgnoreCase) ? "a kill switch is engaged" : b)
+                .ToList();
+            health["Blockers"] = new Newtonsoft.Json.Linq.JArray(blockers);
+            if (blockers.Count > 0) Replace(health, "Summary", $"Trading blocked: {string.Join("; ", blockers)}");
+            foreach (var signal in health.SelectTokens("Areas[*].Signals[*]").OfType<Newtonsoft.Json.Linq.JObject>())
+                if ((string?)signal["Name"] == HealthMonitor.SafeModeSignal) Replace(signal, "Detail", MoneyHiddenText);
+        }
+
+        /// <summary>The full health verdict for a caller without portfolio.read.</summary>
+        internal static Newtonsoft.Json.Linq.JObject HealthWithoutMoney(FirmHealth health)
+        {
+            var parsed = Newtonsoft.Json.Linq.JObject.FromObject(health, JsonSerializer.Create(JsonSettings));
+            HideHealthMoney(parsed);
+            return parsed;
+        }
+
+        /// <summary>Audit events without their detail, which quotes losses, cash and order sizes.</summary>
+        internal static List<AuditEvent> AuditWithoutDetail(IEnumerable<AuditEvent> events) => events
+            .Select(e => new AuditEvent { Ts = e.Ts, Actor = e.Actor, Action = e.Action, Scope = e.Scope })
+            .ToList();
 
         // ── markets ───────────────────────────────────────────────────────────────
 
@@ -1608,9 +1628,10 @@ namespace Omnipotent.Services.OmniTrader.Api
             {
                 var health = await Firm.Health.EvaluateAsync();
                 var audit = await Firm.Audit.ListAsync(100);
+                bool showMoney = req.Can(OmniTraderPerms.PortfolioRead);
                 await Json(req, new
                 {
-                    Health = health,
+                    Health = showMoney ? (object)health : HealthWithoutMoney(health),
                     Venues = Firm.Venues.HealthSnapshots.Select(h => new
                     {
                         Venue = h.Venue.ToString(),
@@ -1628,7 +1649,7 @@ namespace Omnipotent.Services.OmniTrader.Api
                         })
                     }),
                     DataFreshness = Firm.Instruments.AllFreshness().Take(50),
-                    Audit = audit,
+                    Audit = showMoney ? audit : AuditWithoutDetail(audit),
                     Service = new
                     {
                         Name = parent.GetName(),

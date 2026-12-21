@@ -3,6 +3,7 @@ using Omnipotent.Services.OmniTrader.Api;
 using Omnipotent.Services.OmniTrader.Contracts;
 using Omnipotent.Services.OmniTrader.Instruments;
 using Omnipotent.Services.OmniTrader.Ledger;
+using Omnipotent.Services.OmniTrader.Ops;
 using Omnipotent.Services.OmniTrader.OrderFlow;
 using Omnipotent.Services.OmniTrader.Persistence;
 using Omnipotent.Services.OmniTrader.Risk;
@@ -348,6 +349,51 @@ namespace Omnipotent.Tests.AuditFixes.P047_OmniTrader
                 Assert.DoesNotContain(figure, hidden.ToString());
             Assert.True((bool)hidden["MoneyHidden"]!);
             Assert.DoesNotContain("12345", hidden.ToString());
+        }
+
+        // I0343: /firm/systems carries the same reasons, and the audit log's details.
+        [Fact]
+        public void Systems_WithoutMoney_HidesReasonsAndAuditDetail()
+        {
+            const string reason = "Daily loss -523.10 breached the 500.00 firm limit";
+            var health = new FirmHealth
+            {
+                TradingPermitted = false,
+                Summary = $"Trading blocked: safe mode: {reason}; kill switch venue:kraken: lost 523.10 today; no venue has a healthy order path",
+                Blockers = new() { $"safe mode: {reason}", "kill switch venue:kraken: lost 523.10 today", "no venue has a healthy order path" },
+                Areas = new()
+                {
+                    new HealthArea
+                    {
+                        Area = "Controls", Healthy = false, Detail = "safe mode engaged",
+                        Signals = new()
+                        {
+                            new() { Name = HealthMonitor.SafeModeSignal, Ok = false, Value = "ACTIVE", Detail = reason },
+                            new() { Name = "Kill switches", Ok = false, Value = "1", Detail = "venue:kraken" }
+                        }
+                    }
+                }
+            };
+
+            var hidden = FirmRoutes.HealthWithoutMoney(health);
+            Assert.DoesNotContain("523.10", hidden.ToString());
+            Assert.DoesNotContain("500.00", hidden.ToString());
+            Assert.False((bool)hidden["TradingPermitted"]!);
+            Assert.Equal(new[] { "safe mode is active", "a kill switch is engaged", "no venue has a healthy order path" },
+                hidden["Blockers"]!.Select(b => (string?)b));
+            var signals = hidden["Areas"]![0]!["Signals"]!;
+            Assert.Equal("ACTIVE", (string?)signals[0]!["Value"]);
+            Assert.Equal("venue:kraken", (string?)signals[1]!["Detail"]);
+            Assert.Equal(reason, health.Areas[0].Signals[0].Detail);
+
+            var ts = DateTime.UtcNow;
+            var audit = Assert.Single(FirmRoutes.AuditWithoutDetail(new[]
+            {
+                new AuditEvent { Ts = ts, Actor = "klives", Action = "order.risk_rejected", Scope = "crypto:BTC/USD",
+                    Detail = "cash.insufficient: Buy of 620.00 exceeds available cash 512.30" }
+            }));
+            Assert.Null(audit.Detail);
+            Assert.Equal((ts, "klives", "order.risk_rejected", "crypto:BTC/USD"), (audit.Ts, audit.Actor, audit.Action, audit.Scope));
         }
     }
 }
