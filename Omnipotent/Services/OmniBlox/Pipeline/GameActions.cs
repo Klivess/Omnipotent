@@ -77,7 +77,9 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
                     if (game.Slot == null || game.Publish.LastPublishedVersion == null)
                         throw new GameActionRefused("It has never been published; it goes public through its launch.");
                     if (game.Stage is not (GameStage.Live or GameStage.Sunset) && game.Publish.HeldByOwner)
-                        throw new GameActionRefused("You held its launch (taken down or made private while launching): resume the game and its launch makes it public.");
+                        throw new GameActionRefused(game.PausedByHold
+                            ? "You held its launch (taken down or made private while launching): resume the game and its launch makes it public."
+                            : "It is on its way through its launch again after you took it down or made it private: the launch puts its products back on sale and makes it public.");
                     title = $"Make \"{name}\" public";
                     break;
                 case "takedown":
@@ -298,6 +300,7 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
         {
             if (g.Stage is GameStage.Live or GameStage.Sunset or GameStage.Abandoned) return false;
             g.Paused = true;
+            g.PausedByHold = true;
             g.Publish.HeldByOwner = true;
             g.WaitingReason = reason;
             return true;
@@ -624,7 +627,7 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
                     foreach (var old in g.Directives.Where(d => d.Status != DirectiveStatus.Open).Take(excess).ToList()) g.Directives.Remove(old);
                 g.NextAttemptUtc = null;
                 // Not a launch the owner held by taking the game down or making it private: only resuming carries that on.
-                if (g.Paused && g.Progress.Level >= 3 && !g.Publish.HeldByOwner)
+                if (g.Paused && g.Progress.Level >= 3 && !g.PausedByHold)
                 {
                     g.Paused = false;
                     g.WaitingReason = null;

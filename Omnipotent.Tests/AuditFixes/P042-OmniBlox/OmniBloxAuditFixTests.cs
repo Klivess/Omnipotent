@@ -186,6 +186,35 @@ namespace Omnipotent.Tests.AuditFixes.P042_OmniBlox
             Assert.False(h.Game(id).Publish.IsPublic);
         }
 
+        [Fact]
+        public async Task AHoldEndsWhenTheOwnerResumes_SoALaterWatchdogPauseTakesASteer()
+        {
+            using var h = new StudioHarness(requireApproval: true);
+            string id = await WaitingForLaunchApprovalAsync(h);
+            var action = await h.ActAsync(id, "private");
+            Assert.True(action.Ok, action.Message);
+            Assert.True(h.Game(id).PausedByHold);
+
+            // Stuck while still held: a direction is noted, only resuming carries on.
+            h.Ctx.Update(id, g => { g.Progress.Level = 3; g.Publish.LastPublishedVersion = 1; });
+            Watchdog.AskOwner(h.Ctx, id, "the same failure again");
+            Assert.False(GameActions.AddDirective(h.Ctx, id, "make the lava redder").Resumed);
+            Assert.True(h.Game(id).Paused);
+            Assert.Contains("resume the game", Assert.Throws<GameActionRefused>(() => h.Actions.Start(id, "public")).Message);
+
+            // Resumed and back in Build, its products still owed: the watchdog's pause is its own, and a direction ends it.
+            Orchestrator.Resume(h.Ctx, id);
+            Assert.False(h.Game(id).PausedByHold);
+            Assert.True(h.Game(id).Publish.HeldByOwner);
+            Assert.DoesNotContain("resume the game", Assert.Throws<GameActionRefused>(() => h.Actions.Start(id, "public")).Message);
+            h.Ctx.Update(id, g => { g.Stage = GameStage.Build; g.Progress.Level = 3; });
+            Watchdog.AskOwner(h.Ctx, id, "the same failure again");
+            Assert.True(h.Game(id).Paused);
+            Assert.True(GameActions.AddDirective(h.Ctx, id, "try a smaller map").Resumed);
+            Assert.False(h.Game(id).Paused);
+            Assert.True(h.Game(id).Publish.HeldByOwner);
+        }
+
         /// <summary>Takes the game down when a request matching arrives, and lets the request go on once the launch is held.</summary>
         private static void TakeDownDuring(StudioHarness h, string id, Func<string, string, string, bool> match) =>
             h.Roblox.OnRequest = async (method, url, body) =>
