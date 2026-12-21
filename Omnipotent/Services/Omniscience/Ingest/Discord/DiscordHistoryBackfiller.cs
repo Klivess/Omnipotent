@@ -28,6 +28,8 @@ namespace Omnipotent.Services.Omniscience.Ingest.Discord
         private readonly IngestPipeline pipeline;
         private readonly string sourceId;
         private readonly DateTime sessionStartedAt;
+        // "Everything after the start of the channel", as a forward cursor.
+        private const string StartOfChannel = "0";
         private int catchUpRequested;
         private bool runComplete;
 
@@ -57,6 +59,9 @@ namespace Omnipotent.Services.Omniscience.Ingest.Discord
         /// reconnected. Requests made while one is pending are folded into it.
         /// </summary>
         public void RequestCatchUp() => Interlocked.Exchange(ref catchUpRequested, 1);
+
+        /// <summary>A catch-up was requested after this run's last chance to do it.</summary>
+        public bool CatchUpPending => Volatile.Read(ref catchUpRequested) != 0;
 
         public async Task RunAsync(CancellationToken ct)
         {
@@ -271,10 +276,14 @@ namespace Omnipotent.Services.Omniscience.Ingest.Discord
             // stored before this session began. A channel never read at all is left to the backward walk,
             // which starts at the newest message and records it.
             string? after = latest ?? NewestStoredBefore(conversationId, sessionStartedAt);
+            // A DM marked done with nothing stored was empty when it was walked, so all of it is new.
+            // (A guild channel in that state may just as well be one this account cannot read.)
+            if (after == null && fully && convKind != "guild_channel") after = StartOfChannel;
             if (after == null) return;
 
+            // Nothing newer than the cursor, or still nothing at all in a channel that was empty.
             string? head = c.Channel.Value<string>("last_message_id");
-            if (!string.IsNullOrEmpty(head) && CompareSnowflakes(head, after) <= 0)
+            if (string.IsNullOrEmpty(head) ? after == StartOfChannel : CompareSnowflakes(head, after) <= 0)
             {
                 if (latest == null) WriteCursor(conversationId, null, after, fully);
                 return;
@@ -289,7 +298,7 @@ namespace Omnipotent.Services.Omniscience.Ingest.Discord
                 {
                     page = await rest.GetMessagesAfterAsync(channelId, after, 100, ct) as JArray;
                 }
-                catch (System.Net.Http.HttpRequestException ex) when ((int?)(ex.StatusCode) is 403 or 404 or 401)
+                catch (System.Net.Http.HttpRequestException ex) when ((int?)(ex.StatusCode) is 403 or 404)
                 {
                     return; // no access any more; the backward walk records it
                 }
@@ -360,16 +369,18 @@ namespace Omnipotent.Services.Omniscience.Ingest.Discord
                 {
                     page = await rest.GetMessagesBeforeAsync(channelId, cursor, 100, ct) as JArray;
                 }
-                catch (System.Net.Http.HttpRequestException ex) when ((int?)(ex.StatusCode) is 403 or 404 or 401)
+                catch (System.Net.Http.HttpRequestException ex) when ((int?)(ex.StatusCode) is 403 or 404)
                 {
-                    // No access; mark fully done so we don't keep retrying.
+                    // No access; mark fully done so we don't keep retrying. A 401 is about the token, not
+                    // this channel, so it counts as a failure and leaves every cursor as it was.
                     WriteCursor(conversationId, cursor, null, fully: true);
                     return;
                 }
 
                 if (page == null || page.Count == 0)
                 {
-                    WriteCursor(conversationId, cursor, null, fully: true);
+                    // Empty from the first page: forward catch-up takes whatever is sent from now on.
+                    WriteCursor(conversationId, cursor, cursor == null && latest == null ? StartOfChannel : null, fully: true);
                     return;
                 }
 

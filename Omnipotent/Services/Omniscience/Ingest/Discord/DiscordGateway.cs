@@ -16,6 +16,7 @@ namespace Omnipotent.Services.Omniscience.Ingest.Discord
     {
         private const string GatewayUrl = "wss://gateway.discord.gg/?v=9&encoding=json";
         private readonly string token;
+        private readonly Uri gatewayUrl;
         private WebsocketClient? socket;
         private CancellationTokenSource? cts;
         // One per connection: a new HELLO cancels the previous connection's heartbeat loop.
@@ -27,12 +28,18 @@ namespace Omnipotent.Services.Omniscience.Ingest.Discord
         public event Action<string, JObject>? OnDispatch;
         public event Action<Exception>? OnError;
 
-        public DiscordGateway(string token) { this.token = token; }
+        public DiscordGateway(string token) : this(token, new Uri(GatewayUrl)) { }
+
+        internal DiscordGateway(string token, Uri gatewayUrl)
+        {
+            this.token = token;
+            this.gatewayUrl = gatewayUrl;
+        }
 
         public async Task StartAsync(CancellationToken ct)
         {
             cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            socket = new WebsocketClient(new Uri(GatewayUrl))
+            socket = new WebsocketClient(gatewayUrl)
             {
                 ReconnectTimeout = TimeSpan.FromMinutes(2),
                 ErrorReconnectTimeout = TimeSpan.FromSeconds(5),
@@ -62,7 +69,8 @@ namespace Omnipotent.Services.Omniscience.Ingest.Discord
             try { heartbeatCts?.Cancel(); } catch { }
             if (socket != null)
             {
-                try { await socket.Stop(WebSocketCloseStatus.NormalClosure, "shutdown"); } catch { }
+                // Bounded: a peer that never answers the close would otherwise hold up removing a source.
+                try { await socket.Stop(WebSocketCloseStatus.NormalClosure, "shutdown").WaitAsync(TimeSpan.FromSeconds(5)); } catch { }
                 socket.Dispose();
                 socket = null;
             }

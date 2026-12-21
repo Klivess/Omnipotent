@@ -163,7 +163,10 @@ namespace Omnipotent.Services.Omniscience.Ingest.Discord
             string emoji = emojiObj?.Value<string>("name") ?? "?";
             if (emojiObj?.Value<string>("id") is string custom && !string.IsNullOrEmpty(custom))
                 emoji = ":" + emoji + ":";
-            if (IsDuplicate($"reaction|{action}|{messageId}|{userId}|{emoji}")) return;
+            string target = $"|{messageId}|{userId}|{emoji}";
+            if (IsDuplicate("reaction|" + action + target)) return;
+            // Taking a reaction off and putting it back (or the reverse) is a new event, not a copy.
+            recentEvents.TryRemove("reaction|" + (action == "add" ? "remove" : "add") + target, out _);
             long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             queue.Enqueue((conn, tx) =>
             {

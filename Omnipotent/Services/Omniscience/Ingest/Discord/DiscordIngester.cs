@@ -31,6 +31,7 @@ namespace Omnipotent.Services.Omniscience.Ingest.Discord
 
         private static readonly TimeSpan FirstStartRetryDelay = TimeSpan.FromSeconds(30);
         private static readonly TimeSpan MaxStartRetryDelay = TimeSpan.FromMinutes(30);
+        private static readonly TimeSpan LateFirstConnection = TimeSpan.FromSeconds(30);
 
         public event Func<HarvestedMessage, Task>? OnNormalisedMessage;
         public event Func<HarvestedIdentity, Task>? OnIdentityObserved;
@@ -99,8 +100,16 @@ namespace Omnipotent.Services.Omniscience.Ingest.Discord
                     try
                     {
                         linked = CancellationTokenSource.CreateLinkedTokenSource(rs.Token, extra);
-                        await bf.RunAsync(linked.Token);
-                        await service.ServiceLog($"{reason} complete for {rs.Source.Label}.");
+                        while (true)
+                        {
+                            await bf.RunAsync(linked.Token);
+                            // Decided under the lock, so a request that arrives as the run ends is never dropped.
+                            lock (rs)
+                            {
+                                if (!bf.CatchUpPending) { rs.Backfill = null; break; }
+                            }
+                        }
+                        await service.ServiceLog($"{reason} finished for {rs.Source.Label}.");
                     }
                     catch (OperationCanceledException) when (rs.Token.IsCancellationRequested || extra.IsCancellationRequested) { }
                     catch (ObjectDisposedException) when (rs.Token.IsCancellationRequested) { }
@@ -250,6 +259,8 @@ namespace Omnipotent.Services.Omniscience.Ingest.Discord
                 var gw = new DiscordGateway(token);
                 var rs = new RunningSource { Source = src, Rest = rest, Gateway = gw, Token = ct };
                 running[src.SourceId] = rs;
+                // Removed while validating: RemoveSourceAsync may have looked for this entry before it existed.
+                if (ct.IsCancellationRequested) { ForgetRunning(src.SourceId, rs); return; }
 
                 // Live events
                 gw.OnDispatch += (eventName, payload) =>
@@ -259,15 +270,25 @@ namespace Omnipotent.Services.Omniscience.Ingest.Discord
                 gw.OnError += ex => { _ = service.ServiceLogError(ex, $"Gateway error on source {src.Label}"); };
 
                 try { await gw.StartAsync(ct); }
-                catch (Exception ex) { await UpdateSourceStatus(src.SourceId, "failed", ex.Message); return; }
+                catch (Exception ex) when (!ct.IsCancellationRequested) { await UpdateSourceStatus(src.SourceId, "failed", ex.Message); return; }
+                if (ct.IsCancellationRequested)
+                {
+                    ForgetRunning(src.SourceId, rs);
+                    try { await gw.StopAsync(); } catch { }
+                    return;
+                }
 
                 await UpdateSourceStatus(src.SourceId, "active", null);
 
                 // Kick off backfill in background: it first catches up on what was missed while down.
                 StartBackfill(rs, "Discord backfill");
             }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+            catch (Exception) when (ct.IsCancellationRequested) { }
+            catch (Exception ex) { _ = service.ServiceLogError(ex, $"Discord source {src.Label} could not start"); }
         }
+
+        private void ForgetRunning(string sourceId, RunningSource rs) =>
+            running.TryRemove(new KeyValuePair<string, RunningSource>(sourceId, rs));
 
         private async Task OnDispatchAsync(string sourceId, string eventName, JObject payload)
         {
@@ -279,9 +300,10 @@ namespace Omnipotent.Services.Omniscience.Ingest.Discord
                     case "READY":
                     {
                         // Every connection after the first is a reconnect (the gateway never resumes):
-                        // whatever was sent in between only reaches us by paging forward.
+                        // whatever was sent in between only reaches us by paging forward. So does what was
+                        // sent before a first connection that only came up after the startup catch-up.
                         RememberPrivateChannels(rs, payload["private_channels"] as JArray);
-                        if (Interlocked.Increment(ref rs.ReadyCount) > 1)
+                        if (Interlocked.Increment(ref rs.ReadyCount) > 1 || DateTime.UtcNow - rs.ConnectedAt > LateFirstConnection)
                             StartBackfill(rs, "Discord catch-up after reconnect");
                         break;
                     }

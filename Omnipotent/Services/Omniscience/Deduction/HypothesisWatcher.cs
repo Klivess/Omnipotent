@@ -64,7 +64,8 @@ namespace Omnipotent.Services.Omniscience.Deduction
                 {
                     if (full.ContainsKey(hypothesisId)) continue;
                     int hits = keywords.Count(words.Contains);
-                    if (hits < Math.Max(1, keywords.Length / 2)) continue;
+                    // Half the query's words, and at least two when it has two: "new" alone says nothing about "new job".
+                    if (hits < Math.Max(Math.Min(2, keywords.Length), keywords.Length / 2)) continue;
                     (candidates ??= new()).Add((hypothesisId, personId));
                 }
                 if (candidates == null) return;
