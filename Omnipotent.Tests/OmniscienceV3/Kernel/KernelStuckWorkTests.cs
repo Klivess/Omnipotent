@@ -226,8 +226,9 @@ namespace Omnipotent.Tests.OmniscienceV3.Kernel
                 Assert.Contains(JobStates.Leased, states);
 
                 release.Set();
-                await WaitUntil(() => queue.Get(a)!.State == JobStates.Dead && queue.Get(b)!.State == JobStates.Dead && w.LeftBehind.Count == 0);
-                Assert.Contains(new[] { queue.Get(a)!.ErrorMessage, queue.Get(b)!.ErrorMessage }, m => m!.EndsWith("; stopped."));
+                // The one left behind was failed when its worker moved on. The one its worker stayed with finishes, so its result counts.
+                await WaitUntil(() => w.LeftBehind.Count == 0
+                    && new[] { queue.Get(a)!.State, queue.Get(b)!.State }.OrderBy(s => s).SequenceEqual(new[] { JobStates.Dead, JobStates.Succeeded }.OrderBy(s => s)));
             }
             finally
             {

@@ -1,4 +1,7 @@
+using System.Buffers.Binary;
 using System.Globalization;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Omnipotent.Services.OmniscienceV3.Temporal;
@@ -13,6 +16,11 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest.Imports
     /// <para>
     /// A timestamp may be a unix time (seconds or milliseconds), ISO-8601 with an offset (both instants), or a
     /// wall-clock <c>yyyy-MM-dd HH:mm[:ss]</c>, which needs a zone and is stored as inferred.
+    /// </para>
+    /// <para>
+    /// Without a conversation column only the title or the file name says which chat this is, and both change between two
+    /// exports of the same chat. So the rows are first looked for in the chats already imported (<see cref="Sample"/>), and
+    /// when they are there the table continues that chat.
     /// </para>
     /// </summary>
     public sealed class TableImport : IImportFormat
@@ -33,6 +41,10 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest.Imports
             "yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd HH:mm", "yyyy-MM-dd'T'HH:mm:ss", "yyyy-MM-dd'T'HH:mm", "yyyy-MM-dd HH:mm:ss.FFFFFFF", "yyyy-MM-dd'T'HH:mm:ss.FFFFFFF",
         };
 
+        private const int DetectBytes = 1 << 18;
+        /// <summary>The most consecutive rows <see cref="Sample"/> takes from each end of a table.</summary>
+        private const int MaxRun = 64;
+
         public string Id => "table";
         public string Title => "Table (CSV, TSV or JSON list)";
         public bool NeedsZone => false;
@@ -44,7 +56,9 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest.Imports
             if (ext is not (".csv" or ".tsv" or ".json")) return 0;
             try
             {
-                var first = Rows(input, input.Entries[0]).FirstOrDefault();
+                // The start of the file is enough: every format is asked about every file, however large.
+                var first = (ext == ".json" ? JsonRows(input, input.Entries[0])
+                    : DelimitedRows(new StringReader(input.ReadHead(input.Entries[0], DetectBytes)), ext == ".tsv" ? '\t' : ',')).FirstOrDefault();
                 if (first == null) return 0;
                 var columns = Resolve(first.Keys, null);
                 return columns.ContainsKey("timestamp") && columns.ContainsKey("sender") ? 0.5 : 0.05;
@@ -55,18 +69,100 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest.Imports
             }
         }
 
-        public IEnumerable<IngestMessage> Read(ImportInput input, ImportOptions options, ImportDiagnostics diagnostics)
+        /// <summary>A chat already in the corpus that this table is another export of.</summary>
+        public sealed record KnownChat(string Key, string? Title);
+
+        /// <summary>One row of a table as it would be stored, but for the chat it belongs to.</summary>
+        /// <param name="NearMs">The time in the row; a wall-clock one is read as UTC, so it is within a zone's offset of the real one.</param>
+        public sealed record SampleRow(string Sender, string UserId, string Stamp, string? Text, string? RowId, long NearMs)
+        {
+            /// <summary>The id this row has when the table is the chat with this key.</summary>
+            public string MessageId(string conversationKey) => TableImport.MessageId(conversationKey, RowId, Sender, Stamp, Text, 0);
+        }
+
+        private static string KeyOf(string conversationName) => "chat:" + ImportIds.Key(conversationName);
+
+        private static string UserIdOf(string sender, string? senderId) => NullIfBlank(senderId) ?? "name:" + ImportIds.Key(sender);
+
+        private static string MessageId(string conversationKey, string? rowId, string sender, string stamp, string? text, int occurrence) =>
+            rowId != null ? conversationKey + "/" + rowId : ImportIds.Message(conversationKey, sender, stamp, text, occurrence);
+
+        private static UInt128 RowHash(string row)
+        {
+            Span<byte> hash = stackalloc byte[SHA256.HashSizeInBytes];
+            SHA256.HashData(MemoryMarshal.AsBytes(row.AsSpan()), hash);
+            return BinaryPrimitives.ReadUInt128LittleEndian(hash);
+        }
+
+        private static string DefaultConversation(ImportInput input, ImportOptions options) => options.ConversationTitle ?? Path.GetFileNameWithoutExtension(input.Name);
+
+        /// <summary>The key a table without a conversation column gets when nothing of it was imported before.</summary>
+        public static string DefaultKey(ImportInput input, ImportOptions options) => KeyOf(DefaultConversation(input, options));
+
+        public static string PlatformOf(ImportOptions options) => string.IsNullOrWhiteSpace(options.Platform) ? "import" : options.Platform.Trim().ToLowerInvariant();
+
+        /// <summary>
+        /// Up to <paramref name="max"/> rows to look for among the chats already imported: a run from the start, a run from the
+        /// end, and rows spread evenly between. A longer export of a chat usually begins or ends with what was imported before,
+        /// and once it has grown many times over, evenly spaced rows alone all but miss that part.
+        /// Empty when the table names its conversations itself, or cannot be read as it stands (<see cref="Read"/> says why).
+        /// </summary>
+        public static IReadOnlyList<SampleRow> Sample(ImportInput input, ImportOptions options, int max, CancellationToken ct)
+        {
+            int headRows = Math.Min(MaxRun, max / 2), tailRows = Math.Min(MaxRun, max / 4), spreadRows = max - headRows - tailRows;
+            var sample = new List<SampleRow>();
+            var spread = new List<SampleRow>();
+            var tail = new Queue<(IReadOnlyDictionary<string, string?> Row, string Sender, string Stamp, long Near)>();
+            if (input.Entries.Count != 1) return sample;
+            Dictionary<string, string>? columns = null;
+            long seen = 0, every = 1;
+            foreach (var row in Rows(input, input.Entries[0]))
+            {
+                ct.ThrowIfCancellationRequested();
+                columns ??= Resolve(row.Keys, options.Columns);
+                if (columns.ContainsKey("conversation") || !columns.ContainsKey("timestamp") || !columns.ContainsKey("sender")) return Array.Empty<SampleRow>();
+                string? stamp = NullIfBlank(Get(row, columns, "timestamp")), sender = NullIfBlank(Get(row, columns, "sender"));
+                if (stamp == null || sender == null || Time(stamp, TimeZoneInfo.Utc, new ImportDiagnostics()).Ms is not { } near) continue;
+                if (sample.Count < headRows)
+                {
+                    sample.Add(Row(row, sender, stamp, near));
+                    continue;
+                }
+                tail.Enqueue((row, sender, stamp, near));
+                if (tail.Count > tailRows) tail.Dequeue();
+                if (seen++ % every != 0) continue;
+                if (spread.Count == spreadRows)
+                {
+                    spread = spread.Where((_, i) => i % 2 == 0).ToList();
+                    every *= 2;
+                    if ((seen - 1) % every != 0) continue;
+                }
+                spread.Add(Row(row, sender, stamp, near));
+            }
+            sample.AddRange(spread);
+            sample.AddRange(tail.Select(t => Row(t.Row, t.Sender, t.Stamp, t.Near)));
+            return sample;
+
+            SampleRow Row(IReadOnlyDictionary<string, string?> row, string sender, string stamp, long near) =>
+                new(sender, UserIdOf(sender, Get(row, columns!, "sender_id")), stamp, Get(row, columns!, "text"), NullIfBlank(Get(row, columns!, "id")), near);
+        }
+
+        public IEnumerable<IngestMessage> Read(ImportInput input, ImportOptions options, ImportDiagnostics diagnostics) => Read(input, options, diagnostics, null);
+
+        /// <param name="known">The chat a table without a conversation column continues; null files it under its title or file name.</param>
+        public IEnumerable<IngestMessage> Read(ImportInput input, ImportOptions options, ImportDiagnostics diagnostics, KnownChat? known)
         {
             if (input.Entries.Count != 1) throw new InvalidDataException("A table import is a single CSV, TSV or JSON file.");
             var entry = input.Entries[0];
-            string platform = string.IsNullOrWhiteSpace(options.Platform) ? "import" : options.Platform.Trim().ToLowerInvariant();
+            string platform = PlatformOf(options);
             TimeZoneInfo? zone = options.Zone == null ? null : Zones.GetOrThrow(options.Zone);
             diagnostics.ZoneOffered = options.Zone;
-            string defaultConversation = options.ConversationTitle ?? Path.GetFileNameWithoutExtension(input.Name);
+            // A title Klives gives renames the chat; a new file name does not.
+            string defaultConversation = options.ConversationTitle ?? known?.Title ?? DefaultConversation(input, options);
             string? owner = options.OwnerName?.Trim();
 
             Dictionary<string, string>? columns = null;
-            var occurrences = new Dictionary<string, int>(StringComparer.Ordinal);
+            var occurrences = new Dictionary<UInt128, int>(); // by hash: the rows' own text would hold the whole file in memory
             long order = 0;
             foreach (var row in Rows(input, entry))
             {
@@ -87,22 +183,20 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest.Imports
                 }
 
                 sender = sender.Trim();
-                string conversationName = NullIfBlank(Get(row, columns, "conversation")) ?? defaultConversation;
-                string conversationKey = "chat:" + ImportIds.Key(conversationName);
+                string? named = NullIfBlank(Get(row, columns, "conversation"));
+                string conversationName = named ?? defaultConversation;
+                string conversationKey = named == null && known != null ? known.Key : KeyOf(conversationName);
                 string? text = Get(row, columns, "text");
-                string? id = NullIfBlank(Get(row, columns, "id"));
-                if (id == null)
+                string? rowId = NullIfBlank(Get(row, columns, "id"));
+                int occurrence = 0;
+                if (rowId == null)
                 {
-                    string idKey = $"{conversationKey}\u0001{sender}\u0001{stamp}\u0001{text}";
-                    int occurrence = occurrences.GetValueOrDefault(idKey);
+                    UInt128 idKey = RowHash($"{conversationKey}\u0001{sender}\u0001{stamp}\u0001{text}");
+                    occurrence = occurrences.GetValueOrDefault(idKey);
                     occurrences[idKey] = occurrence + 1;
-                    id = ImportIds.Message(conversationKey, sender, stamp.Trim(), text, occurrence);
                 }
-                else
-                {
-                    id = conversationKey + "/" + id;
-                }
-                string userId = NullIfBlank(Get(row, columns, "sender_id")) ?? "name:" + ImportIds.Key(sender);
+                string id = MessageId(conversationKey, rowId, sender, stamp.Trim(), text, occurrence);
+                string userId = UserIdOf(sender, Get(row, columns, "sender_id"));
                 string? reply = NullIfBlank(Get(row, columns, "reply_to"));
 
                 yield return new IngestMessage
@@ -176,7 +270,12 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest.Imports
 
         private static IEnumerable<IReadOnlyDictionary<string, string?>> DelimitedRows(ImportInput input, ImportEntry entry, char separator)
         {
-            using var reader = new StringReader(input.ReadText(entry));
+            using var reader = input.OpenText(entry);
+            foreach (var row in DelimitedRows(reader, separator)) yield return row;
+        }
+
+        private static IEnumerable<IReadOnlyDictionary<string, string?>> DelimitedRows(TextReader reader, char separator)
+        {
             IReadOnlyList<string>? header = null;
             foreach (var cells in Csv.Read(reader, separator))
             {

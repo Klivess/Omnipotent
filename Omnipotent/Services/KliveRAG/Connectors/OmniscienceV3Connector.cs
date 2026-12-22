@@ -17,8 +17,8 @@ namespace Omnipotent.Services.KliveRAG.Connectors
 {
     /// <summary>
     /// Feeds KliveRAG from Omniscience v3: the documents <see cref="KnowledgeFeed"/> allows (distilled, current, stated facts;
-    /// never message text, inferences or sensitive attributes; nobody forgotten, merged away, with analysis off or possibly a
-    /// minor). One switch, <see cref="OmniscienceV3.OmniscienceV3.FeedsKliveRagSetting"/>, says which engine feeds the
+    /// never message text, inferences or sensitive attributes; nobody forgotten, merged away or with analysis off).
+    /// One switch, <see cref="OmniscienceV3.OmniscienceV3.FeedsKliveRagSetting"/>, says which engine feeds the
     /// "omniscience" source. Whichever does not feed it has its documents removed, so nothing stale is left that the other
     /// engine's forgetting cannot reach:
     /// <list type="bullet">
@@ -34,7 +34,8 @@ namespace Omnipotent.Services.KliveRAG.Connectors
     /// </summary>
     public sealed class OmniscienceV3Connector : RagConnector
     {
-        public const string Cursor = "omniscience-v3:profiles";
+        /// <summary>The number goes up when documents are worded differently, so everything held is read and written again once.</summary>
+        public const string Cursor = "omniscience-v3:profiles:2";
 
         /// <summary>v2's document id prefixes and cursors (<see cref="OmniscienceConnector"/>).</summary>
         internal static readonly string[] V2Prefixes = { "omnifact:", "omniqa:", "omnihyp:", "omniprofile:" };
@@ -134,7 +135,7 @@ namespace Omnipotent.Services.KliveRAG.Connectors
             var forgottenDocs = new List<string>();
             foreach (var (id, meta) in held.Where(kv => IsV3Document(kv.Key)))
             {
-                // What v3 no longer allows goes first: forgotten, merged away, analysis off, possibly a minor.
+                // What v3 no longer allows goes first: forgotten, merged away, analysis off.
                 if (KnowledgeFeed.PersonOf(id) is not { } person || !feed.MayHold(person, now))
                 {
                     if (KnowledgeFeed.PersonOf(id) is { } gone && Forgotten.IsPerson(runtime.Host.Context.Stores.Operator, gone)) forgottenDocs.Add(id);

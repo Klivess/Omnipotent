@@ -433,7 +433,9 @@ namespace Omnipotent.Services.OmniscienceV3.Kernel.Jobs
                 }
 
                 string? result = await run.ConfigureAwait(false);
-                jobCts.Token.ThrowIfCancellationRequested();
+                // A handler told to stop for making no progress that finished all the same has done its work: failing it would
+                // do the work again. If the lease went meanwhile, the queue does not take the result.
+                if (!stopped) jobCts.Token.ThrowIfCancellationRequested();
                 await queue.CompleteAsync(job.JobId, owner, result).ConfigureAwait(false);
             }
             catch (Exception ex) when (stopToken.IsCancellationRequested && Storage.Sqlite.AmbientCancellation.IsStop(ex, stopToken))

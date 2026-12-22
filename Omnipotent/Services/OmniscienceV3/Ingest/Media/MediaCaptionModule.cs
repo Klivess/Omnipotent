@@ -327,6 +327,7 @@ CREATE TABLE media_caption(
             if (waiting >= budget) return new { queued = 0, reason = "enough is already queued", waiting };
             int queued = 0, first = 0, pages = 0;
             var clock = MediaSweep.Start();
+            var off = AnalysisOff.Load(Context.Stores);
 
             // 1. Theirs first: a walk over the stored images, a page at a time from where the last sweep stopped, taking the
             //    ones the people who come first posted. It used to load every image any of them ever posted before queueing
@@ -341,16 +342,9 @@ CREATE TABLE media_caption(
                 {
                     ct.ThrowIfCancellationRequested();
                     if (++pages % 4 == 0) await job.ReportProgressAsync(new { stage = "priority", pages, queued }).ConfigureAwait(false);
-                    List<(string Id, string? Author)> page;
-                    using (var c = Context.Stores.Corpus.OpenRead())
-                        page = c.Query(null, $"""
-                            SELECT a.attachment_id, m.author_identity_id FROM attachments a LEFT JOIN messages m ON m.message_id = a.message_id
-                            WHERE a.attachment_id > $after AND a.media_kind='image' AND a.download_state='done' AND a.cas_sha256 IS NOT NULL
-                            ORDER BY a.attachment_id LIMIT {PageSize}
-                            """, r => (r.GetString(0), r.GetStringOrNull(1)), ("$after", priorityCursor));
-                    var theirs = page.Where(p => p.Author != null && priority.Contains(p.Author)).Select(p => p.Id).ToList();
-                    var done = Captioned(theirs);
-                    foreach (var (id, author) in page)
+                    var page = Page(priorityCursor);
+                    var done = Settled(page.Where(p => p.Author != null && priority.Contains(p.Author)).ToList(), off);
+                    foreach (var (id, author, _) in page)
                     {
                         priorityCursor = id;
                         if (author == null || !priority.Contains(author) || done.Contains(id)) continue;
@@ -373,21 +367,17 @@ CREATE TABLE media_caption(
             {
                 ct.ThrowIfCancellationRequested();
                 if (++pages % 4 == 0) await job.ReportProgressAsync(new { stage = "everyone", pages, queued }).ConfigureAwait(false);
-                List<string> page;
-                using (var c = Context.Stores.Corpus.OpenRead())
-                    page = c.Query(null, $"""
-                        SELECT attachment_id FROM attachments WHERE attachment_id > $after AND media_kind='image' AND download_state='done' AND cas_sha256 IS NOT NULL
-                        ORDER BY attachment_id LIMIT {PageSize}
-                        """, r => r.GetString(0), ("$after", sweepCursor));
-                var done = Captioned(page);
-                foreach (var id in page)
+                var page = Page(sweepCursor);
+                var done = Settled(page, off);
+                foreach (var (id, _, _) in page)
                 {
                     sweepCursor = id;
                     if (done.Contains(id)) continue;
                     await Context.Jobs.EnqueueAsync(Job(CaptionKind, "attachment", id, priority: BacklogPriority), ct).ConfigureAwait(false);
                     if (++queued >= budget) break;
                 }
-                if (page.Count < PageSize)
+                // A budget that ran out part-way down the last page leaves the rest of it to the next sweep.
+                if (page.Count < PageSize && (page.Count == 0 || sweepCursor == page[^1].Id))
                 {
                     sweepCursor = "";
                     if (wrapped) break;
@@ -397,12 +387,31 @@ CREATE TABLE media_caption(
             return new { queued, first };
         }
 
-        private HashSet<string> Captioned(List<string> ids)
+        /// <summary>One page of stored images, each with the identity that posted it and the file's hash.</summary>
+        private List<(string Id, string? Author, string Sha)> Page(string after)
         {
-            if (ids.Count == 0) return new HashSet<string>(StringComparer.Ordinal);
+            using var c = Context.Stores.Corpus.OpenRead();
+            return c.Query(null, $"""
+                SELECT a.attachment_id, m.author_identity_id, a.cas_sha256 FROM attachments a LEFT JOIN messages m ON m.message_id = a.message_id
+                WHERE a.attachment_id > $after AND a.media_kind='image' AND a.download_state='done' AND a.cas_sha256 IS NOT NULL
+                ORDER BY a.attachment_id LIMIT {PageSize}
+                """, r => (r.GetString(0), r.GetStringOrNull(1), r.GetString(2)), ("$after", after));
+        }
+
+        /// <summary>The images a job would do nothing for: captioned already, posted by someone whose analysis is off, or given
+        /// up on (unreadable, refused, failed: a verdict kept with the file, and no label).</summary>
+        private HashSet<string> Settled(List<(string Id, string? Author, string Sha)> items, AnalysisOffSet off)
+        {
+            var done = items.Where(i => off.Author(i.Author)).Select(i => i.Id).ToHashSet(StringComparer.Ordinal);
+            if (items.Count == 0) return done;
             using var c = Context.Stores.Intel.OpenRead();
-            return c.QueryIn(null, "SELECT DISTINCT item_id FROM labels WHERE item_kind='attachment' AND task='caption' AND item_id IN ({keys})", ids, r => r.GetString(0))
-                .ToHashSet(StringComparer.Ordinal);
+            done.UnionWith(c.QueryIn(null, "SELECT DISTINCT item_id FROM labels WHERE item_kind='attachment' AND task='caption' AND item_id IN ({keys})",
+                items.Select(i => i.Id).ToList(), r => r.GetString(0)));
+            var left = items.Where(i => !done.Contains(i.Id)).ToList();
+            var givenUp = c.QueryIn(null, "SELECT sha256 FROM media_caption WHERE prompt_version=$v AND state <> 'ok' AND sha256 IN ({keys})",
+                left.Select(i => i.Sha).Distinct(StringComparer.Ordinal).ToList(), r => r.GetString(0), extra: ("$v", CaptionPrompt.Version)).ToHashSet(StringComparer.Ordinal);
+            done.UnionWith(left.Where(i => givenUp.Contains(i.Sha)).Select(i => i.Id));
+            return done;
         }
 
         /// <summary>The identities of the people Klives tracks or watches, and his own (merged people count as the person they joined).</summary>
