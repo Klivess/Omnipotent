@@ -233,11 +233,17 @@ namespace Omnipotent.Services.OmniTrader.Api
     /// </summary>
     internal sealed class SharedPortfolioView
     {
-        // Shorter than either worker's delay, so no worker ever sees its own last view again.
-        private static readonly TimeSpan MaxAge = TimeSpan.FromSeconds(10);
+        // Shorter than either worker's delay, so no worker ever sees its own last view again. Counted
+        // from the end of the build: slow venues can make one take longer than this by itself, and the
+        // caller that waited for it must still get it.
+        private static readonly TimeSpan ReuseFor = TimeSpan.FromSeconds(10);
+        private readonly TimeProvider clock;
         private readonly SemaphoreSlim gate = new(1, 1);
         private FirmPortfolioView? current;
+        private long builtAt;
         private long notBeforeTicks;
+
+        public SharedPortfolioView(TimeProvider? clock = null) => this.clock = clock ?? TimeProvider.System;
 
         /// <summary>The next caller gets a valuation that started after this moment.</summary>
         public void Invalidate() => Interlocked.Exchange(ref notBeforeTicks, DateTime.UtcNow.Ticks);
@@ -248,12 +254,12 @@ namespace Omnipotent.Services.OmniTrader.Api
             await gate.WaitAsync(cancellationToken);
             try
             {
-                if (current is { } view && view.AsOfUtc.Ticks > Interlocked.Read(ref notBeforeTicks))
-                {
-                    TimeSpan age = DateTime.UtcNow - view.AsOfUtc;
-                    if (age >= TimeSpan.Zero && age <= MaxAge) return view;
-                }
-                return current = await build(cancellationToken);
+                if (current is { } view && view.AsOfUtc.Ticks > Interlocked.Read(ref notBeforeTicks)
+                    && clock.GetElapsedTime(builtAt) <= ReuseFor)
+                    return view;
+                current = await build(cancellationToken);
+                builtAt = clock.GetTimestamp();
+                return current;
             }
             finally { gate.Release(); }
         }

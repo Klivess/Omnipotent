@@ -178,14 +178,52 @@ public sealed class OverviewSnapshotTests : IDisposable
     }
 
     [Fact]
+    public async Task AValuationThatTookLongerThanTheReuseWindow_IsStillShared()
+    {
+        var clock = new ManualClock();
+        var shared = new SharedPortfolioView(clock);
+        var release = new TaskCompletionSource();
+        int builds = 0;
+        async Task<FirmPortfolioView> SlowBuild(CancellationToken ct)
+        {
+            Interlocked.Increment(ref builds);
+            var view = new FirmPortfolioView { ReportingCurrency = "GBP", AsOfUtc = DateTime.UtcNow.AddSeconds(-40) };
+            await release.Task;
+            clock.Advance(TimeSpan.FromSeconds(40));
+            return view;
+        }
+
+        var first = shared.GetAsync(SlowBuild, default);
+        var second = shared.GetAsync(SlowBuild, default);
+        Assert.False(second.IsCompleted);
+        release.SetResult();
+
+        Assert.Same(await first, await second);
+        Assert.Equal(1, builds);
+        Assert.True(DateTime.UtcNow - (await first).AsOfUtc >= TimeSpan.FromSeconds(40));
+    }
+
+    [Fact]
     public async Task AnOldOrFailedValuationIsBuiltAgain()
     {
-        var shared = new SharedPortfolioView();
+        var clock = new ManualClock();
+        var shared = new SharedPortfolioView(clock);
         await Assert.ThrowsAsync<InvalidOperationException>(() => shared.GetAsync(_ => throw new InvalidOperationException(), default));
-        var old = new FirmPortfolioView { ReportingCurrency = "GBP", AsOfUtc = DateTime.UtcNow.AddSeconds(-12) };
+        var old = new FirmPortfolioView { ReportingCurrency = "GBP", AsOfUtc = DateTime.UtcNow };
         await shared.GetAsync(_ => Task.FromResult(old), default);
         var next = new FirmPortfolioView { ReportingCurrency = "GBP", AsOfUtc = DateTime.UtcNow };
+        clock.Advance(TimeSpan.FromSeconds(9));
+        Assert.Same(old, await shared.GetAsync(_ => Task.FromResult(next), default));
+        clock.Advance(TimeSpan.FromSeconds(2));
         Assert.Same(next, await shared.GetAsync(_ => Task.FromResult(next), default));
+    }
+
+    private sealed class ManualClock : TimeProvider
+    {
+        private long ticks;
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        public override long GetTimestamp() => Interlocked.Read(ref ticks);
+        public void Advance(TimeSpan by) => Interlocked.Add(ref ticks, by.Ticks);
     }
 
     // ── formula_check ────────────────────────────────────────────────────────────
