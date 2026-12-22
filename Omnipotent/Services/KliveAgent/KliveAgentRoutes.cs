@@ -77,7 +77,16 @@ namespace Omnipotent.Services.KliveAgent
                         try { await socket.CloseAsync((System.Net.WebSockets.WebSocketCloseStatus)4003, "Unauthorized", CancellationToken.None); } catch { }
                         return;
                     }
-                    await service.RunVoiceSessionAsync(socket, query);
+                    string? credential = context.Request.Headers["Authorization"];
+                    if (string.IsNullOrWhiteSpace(credential)) credential = query["authorization"];
+                    using var stopWatch = new CancellationTokenSource();
+                    var watch = WatchVoiceAccessAsync(socket, credential, stopWatch.Token);
+                    try { await service.RunVoiceSessionAsync(socket, query); }
+                    finally
+                    {
+                        stopWatch.Cancel();
+                        try { await watch; } catch { }
+                    }
                 }, KliveAgentPerms.ChatUse);
 
                 await api.CreateWebSocketRoute("/kliveagent/talk", async (context, socket, query, user) =>
@@ -93,6 +102,38 @@ namespace Omnipotent.Services.KliveAgent
             catch (Exception ex)
             {
                 await service.ServiceLogError(ex, "[KliveAgent] Failed to register the talk route.");
+            }
+        }
+
+        /// <summary>
+        /// chat.use is checked once, at the upgrade, but a talk session can run for a long time and every
+        /// spoken turn starts a full agent run. While the socket is open the caller's credential is
+        /// re-resolved every 15 s: once the session is revoked or expired, the profile is gone, or it has
+        /// lost chat.use, the socket is dropped, which ends the voice session and its live model session.
+        /// </summary>
+        private async Task WatchVoiceAccessAsync(System.Net.WebSockets.WebSocket socket, string? credential, CancellationToken ct)
+        {
+            try
+            {
+                while (!ct.IsCancellationRequested)
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(15), ct);
+                    if (socket.State != System.Net.WebSockets.WebSocketState.Open) return;
+                    var profiles = service.GetActiveServices().OfType<Omnipotent.Profiles.KMProfileManager>().FirstOrDefault();
+                    if (profiles == null || !profiles.IsLoaded) continue; // can't judge right now; never drop on that
+                    // touch: false, or the check would itself keep extending the session it is checking.
+                    var auth = profiles.Authenticate(credential, touch: false);
+                    if (auth.Profile != null && AccessEvaluator.Can(auth.Profile, KliveAgentPerms.ChatUse)) continue;
+
+                    await service.ServiceLog($"[KliveAgent] Talk session closed: {(auth.Profile == null ? "its sign-in is no longer valid" : auth.Profile.Name + " no longer has chat access")}.");
+                    try { socket.Abort(); } catch { }
+                    return;
+                }
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception ex)
+            {
+                await service.ServiceLogError(ex, "[KliveAgent] Talk access check failed.", false);
             }
         }
 
@@ -147,6 +188,7 @@ namespace Omnipotent.Services.KliveAgent
                 var (ready, state, progress, message) = service.GetInitializationStatus();
                 await req.ReturnResponse(JsonConvert.SerializeObject(new { ready, state, progress, message,
                     codebase = service.GetCodebaseInitializationStatus(),
+                    reindex = lastReindex,
                     // The two rolling checks (scripts failing more than usual, provider slow right now), on
                     // the route the page already polls. Null until the statistics have loaded.
                     health = service.Stats?.BuildWatch() }));
@@ -545,6 +587,24 @@ namespace Omnipotent.Services.KliveAgent
                         Confirmed = body.Confirmed,
                         HasElevatedPermissions = AccessEvaluator.Can(req.user, KliveAgentPerms.CapabilitiesElevated)
                     };
+
+                    // Published capabilities are service operations that skip those services' own route
+                    // permissions, so anything beyond a read (Moderate = mutating, Dangerous = destructive)
+                    // needs capabilities.elevated; capabilities.execute alone runs Safe ones only.
+                    var definition = service.GetCapabilities()
+                        .FirstOrDefault(c => c.Name.Equals(body.Capability, StringComparison.OrdinalIgnoreCase));
+                    if (definition != null && definition.PermissionTier != AgentCapabilityPermissionTier.Safe && !context.HasElevatedPermissions)
+                    {
+                        await req.ReturnResponse(JsonConvert.SerializeObject(new AgentCapabilityInvocationResult
+                        {
+                            Capability = definition.Name,
+                            Success = false,
+                            Message = $"'{definition.DisplayName}' changes data ({definition.PermissionTier}); running it needs the 'Run elevated capabilities' permission.",
+                            ErrorMessage = "ELEVATED_PERMISSION_REQUIRED",
+                            PermissionTier = definition.PermissionTier
+                        }), code: HttpStatusCode.Forbidden);
+                        return;
+                    }
 
                     var result = await service.ExecuteCapabilityAsync(body, context);
                     var responseCode = result.RequiresConfirmation && !result.Success
@@ -1162,6 +1222,9 @@ namespace Omnipotent.Services.KliveAgent
             return Math.Clamp(parsed, 1, 50);
         }
 
+        // Outcome of the last /kliveagent/reindex, shown on /kliveagent/status as "reindex" (null until one runs).
+        private volatile object? lastReindex;
+
         private async Task RegisterIndexRoutes()
         {
             // POST /kliveagent/reindex — trigger a full codebase index rebuild
@@ -1177,11 +1240,23 @@ namespace Omnipotent.Services.KliveAgent
                         return;
                     }
 
+                    var startedUtc = DateTime.UtcNow;
+                    lastReindex = new { state = "running", startedUtc, finishedUtc = (DateTime?)null, error = (string?)null };
                     _ = Task.Run(async () =>
                     {
-                        await service.CodebaseIndex.RebuildAsync();
-                        if (service.SymbolGraph != null)
-                            await service.SymbolGraph.BuildAsync();
+                        try
+                        {
+                            await service.CodebaseIndex.RebuildAsync();
+                            if (service.SymbolGraph != null)
+                                await service.SymbolGraph.BuildAsync();
+                            service.RepoMap?.InvalidateCache();
+                            lastReindex = new { state = "succeeded", startedUtc, finishedUtc = (DateTime?)DateTime.UtcNow, error = (string?)null };
+                        }
+                        catch (Exception ex)
+                        {
+                            lastReindex = new { state = "failed", startedUtc, finishedUtc = (DateTime?)DateTime.UtcNow, error = (string?)ex.Message };
+                            await service.ServiceLogError(ex, "[KliveAgent] Codebase reindex failed.");
+                        }
                     });
 
                     await req.ReturnResponse(JsonConvert.SerializeObject(

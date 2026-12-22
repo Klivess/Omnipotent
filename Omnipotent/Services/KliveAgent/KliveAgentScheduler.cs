@@ -1,4 +1,5 @@
 using Omnipotent.Data_Handling;
+using Omnipotent.Profiles.Permissions;
 using Omnipotent.Services.KliveAgent.Models;
 using System.Collections.Concurrent;
 using System.Text;
@@ -22,11 +23,27 @@ namespace Omnipotent.Services.KliveAgent
         public static readonly TimeSpan LatenessNoteThreshold = TimeSpan.FromMinutes(3);
         private static readonly TimeSpan LoopInterval = TimeSpan.FromSeconds(20);
         private const int MaxActiveTasks = 64;
+        /// <summary>Recurring runs allowed per UTC day across all tasks (OmniSettings; 0 = no limit), shared
+        /// out by <see cref="DailyAllowances"/>. Each run may spend up to the per-run token cap, so this
+        /// bounds what recurring work can cost. One-shot tasks always fire (MaxActiveTasks bounds them).</summary>
+        internal const string RunsPerDaySetting = "KliveAgent_ScheduledRunsPerDay";
+        internal const int DefaultRunsPerDay = 96;
+        /// <summary>When above 0, a new recurring task given no end stops this many days after its first
+        /// run (OmniSettings). 0 = it runs until cancelled.</summary>
+        internal const string RecurringDaysSetting = "KliveAgent_RecurringTaskDefaultDays";
+        internal const int DefaultRecurringDays = 0;
 
         private readonly KliveAgent service;
         private readonly ConcurrentDictionary<string, AgentScheduledTask> tasks = new();
         private readonly HashSet<string> firing = new(StringComparer.Ordinal);
         private readonly object firingLock = new();
+        // Firings are serialized, so this is the task whose turn is running now: a task scheduled from
+        // inside that turn inherits its creator.
+        private volatile AgentScheduledTask? currentFiring;
+        // Recurring runs started today (UTC), by task id. In memory: a restart starts the count again.
+        private DateTime runDayUtc = DateTime.MinValue;
+        private readonly Dictionary<string, int> runsToday = new(StringComparer.Ordinal);
+        private readonly HashSet<string> heldNoticesToday = new(StringComparer.Ordinal);
 
         public KliveAgentScheduler(KliveAgent service)
         {
@@ -101,7 +118,22 @@ namespace Omnipotent.Services.KliveAgent
             }
             try
             {
+                var (hold, revoked) = CheckCreatorAccess(task);
+                if (hold) return; // can't check its creator yet; it stays due
+                if (revoked != null)
+                {
+                    task.Enabled = false;
+                    task.LastOutcome = $"switched off {TemporalFormat.NowStamp()}: {revoked}";
+                    await PersistAsync(task);
+                    await ReportToKlivesAsync($"⏰⚠️ Scheduled task switched off without running: {revoked}. It was: {Truncate(task.Instruction, 160)}");
+                    return;
+                }
+                // A recurring task over its share of today's budget stays due and fires after 00:00 UTC
+                // (skipping the slots it missed); the other due tasks still fire.
+                if (!await TryTakeDailyRunAsync(task)) return;
+
                 var now = DateTime.UtcNow;
+                currentFiring = task;
                 string message = ComposeFireMessage(task, now);
                 string conversationId = string.IsNullOrWhiteSpace(task.ConversationId)
                     ? $"scheduled-{task.Id}"
@@ -122,39 +154,150 @@ namespace Omnipotent.Services.KliveAgent
                 task.LastFiredAt = now;
                 task.FiredCount++;
                 task.LastOutcome = Truncate(response?.Response, 500);
+                string? ended = null;
                 if (task.RepeatEvery.HasValue)
+                {
                     task.DueAtUtc = AdvanceRecurrence(task.DueAtUtc, task.RepeatEvery.Value, DateTime.UtcNow);
+                    ended = RecurrenceEnded(task);
+                    if (ended != null) task.Enabled = false;
+                }
                 else
                     task.Enabled = false;
                 await PersistAsync(task);
 
                 // Report to Klives — a scheduled action he never hears about is a silent success or
                 // a silent failure, and both erode trust in delegation.
-                try
-                {
-                    string header = response?.Success == true ? "⏰" : "⏰⚠️";
-                    await service.ExecuteServiceMethod<Services.KliveBot_Discord.KliveBotDiscord>(
-                        "SendMessageToKlives",
-                        $"{header} Scheduled task fired ({TemporalFormat.Stamp(now)}): {Truncate(task.Instruction, 160)}\n{Truncate(response?.Response, 1200)}");
-                }
-                catch { }
+                string header = response?.Success == true ? "⏰" : "⏰⚠️";
+                string by = string.IsNullOrWhiteSpace(task.CreatedBy) ? "" : $" (asked for by {task.CreatedBy})";
+                await ReportToKlivesAsync(
+                    $"{header} Scheduled task fired ({TemporalFormat.Stamp(now)}){by}: {Truncate(task.Instruction, 160)}\n{Truncate(response?.Response, 1200)}"
+                    + (ended == null ? "" : $"\nIt has now ended ({ended}); ask the agent to schedule it again to keep it going."));
             }
             finally
             {
+                currentFiring = null;
                 lock (firingLock) firing.Remove(task.Id);
             }
+        }
+
+        private async Task ReportToKlivesAsync(string text)
+        {
+            try
+            {
+                await service.ExecuteServiceMethod<Services.KliveBot_Discord.KliveBotDiscord>("SendMessageToKlives", text);
+            }
+            catch { }
+        }
+
+        /// <summary>Why a recurring task, already advanced to its next slot, should stop now; null to keep it.</summary>
+        internal static string? RecurrenceEnded(AgentScheduledTask task)
+        {
+            if (task.MaxFires is int max && task.FiredCount >= max) return $"it has fired {task.FiredCount} of {max} times";
+            if (task.EndsAtUtc is DateTime end && task.DueAtUtc > end) return $"its end date {TemporalFormat.Stamp(end)} has passed";
+            return null;
+        }
+
+        /// <summary>
+        /// A task runs as a full agent turn with every tool, on behalf of whoever asked for it. When that
+        /// was a profile, it must still exist and still hold kliveagent.chat.use at fire time. Hold = the
+        /// profiles are not loaded, so it can't be checked yet (the task waits rather than run unchecked);
+        /// Revoked = why it must not run. Tasks with no recorded profile (older ones, Discord) are not checked.
+        /// </summary>
+        private (bool Hold, string? Revoked) CheckCreatorAccess(AgentScheduledTask task)
+        {
+            if (string.IsNullOrWhiteSpace(task.CreatedByProfileId)) return (false, null);
+            var profiles = service.GetActiveServices().OfType<Omnipotent.Profiles.KMProfileManager>().FirstOrDefault();
+            if (profiles == null || !profiles.IsLoaded) return (true, null);
+            var profile = profiles.GetProfileByIDFast(task.CreatedByProfileId);
+            if (profile == null) return (false, $"{task.CreatedBy ?? "its creator"}'s profile no longer exists");
+            if (!AccessEvaluator.Can(profile, KliveAgentPerms.ChatUse)) return (false, $"{profile.Name} no longer has access to the agent");
+            return (false, null);
+        }
+
+        /// <summary>Counts one run of a recurring task against its share of today's budget; false (and one
+        /// notice per task a day) once the share is spent.</summary>
+        private async Task<bool> TryTakeDailyRunAsync(AgentScheduledTask task)
+        {
+            if (!task.RepeatEvery.HasValue) return true;
+            int limit = await RunsPerDayAsync();
+            if (TryTakeDailyRun(task, tasks.Values, limit, DateTime.UtcNow)) return true;
+            bool notify;
+            lock (firingLock) notify = heldNoticesToday.Add(task.Id);
+            if (notify)
+                await ReportToKlivesAsync($"⏰⚠️ A recurring task has used its share of today's {limit} recurring runs ({RunsPerDaySetting}) and continues after 00:00 UTC; other tasks are not affected. It is: {Truncate(task.Instruction, 160)}");
+            return false;
+        }
+
+        internal bool TryTakeDailyRun(AgentScheduledTask task, IEnumerable<AgentScheduledTask> allTasks, int limit, DateTime nowUtc)
+        {
+            if (!task.RepeatEvery.HasValue) return true;
+            lock (firingLock)
+            {
+                if (runDayUtc != nowUtc.Date)
+                {
+                    runDayUtc = nowUtc.Date;
+                    runsToday.Clear();
+                    heldNoticesToday.Clear();
+                }
+                int ran = runsToday.GetValueOrDefault(task.Id);
+                if (limit > 0 && ran >= DailyAllowances(allTasks, runsToday, limit).GetValueOrDefault(task.Id, 1)) return false;
+                runsToday[task.Id] = ran + 1;
+                return true;
+            }
+        }
+
+        /// <summary>
+        /// How many runs each active recurring task may have today. The least frequent tasks get all the
+        /// runs their interval needs first, and the frequent ones share what is left evenly, so a 5-minute
+        /// task can't use up a daily one's run. Runs spent by tasks that have since ended still count, and
+        /// every task gets at least one.
+        /// </summary>
+        internal static Dictionary<string, int> DailyAllowances(
+            IEnumerable<AgentScheduledTask> allTasks, IReadOnlyDictionary<string, int> ranToday, int limit)
+        {
+            var active = allTasks.Where(t => t.Enabled && t.RepeatEvery.HasValue)
+                .Select(t => (t.Id, Wanted: RunsWantedPerDay(t.RepeatEvery!.Value)))
+                .OrderBy(t => t.Wanted).ThenBy(t => t.Id, StringComparer.Ordinal)
+                .ToList();
+            var activeIds = active.Select(t => t.Id).ToHashSet(StringComparer.Ordinal);
+            int left = limit - ranToday.Where(r => !activeIds.Contains(r.Key)).Sum(r => r.Value);
+            var allowances = new Dictionary<string, int>(StringComparer.Ordinal);
+            for (int i = 0; i < active.Count; i++)
+            {
+                int allowance = Math.Max(1, Math.Min(active[i].Wanted, left / (active.Count - i)));
+                allowances[active[i].Id] = allowance;
+                left -= allowance;
+            }
+            return allowances;
+        }
+
+        private static int RunsWantedPerDay(TimeSpan interval) =>
+            (int)Math.Ceiling(TimeSpan.FromDays(1) / (interval < MinimumRepeatInterval ? MinimumRepeatInterval : interval));
+
+        private async Task<int> RunsPerDayAsync()
+        {
+            try { return await service.GetIntOmniSetting(RunsPerDaySetting, DefaultRunsPerDay); }
+            catch { return DefaultRunsPerDay; }
+        }
+
+        private async Task<int> RecurringDefaultDaysAsync()
+        {
+            try { return Math.Max(0, await service.GetIntOmniSetting(RecurringDaysSetting, DefaultRecurringDays)); }
+            catch { return DefaultRecurringDays; }
         }
 
         /// <summary>The message the agent's future self receives — self-explanatory with full temporal context.</summary>
         internal static string ComposeFireMessage(AgentScheduledTask task, DateTime nowUtc)
         {
             string late = nowUtc - task.DueAtUtc > LatenessNoteThreshold
-                ? $" It is firing {TemporalFormat.Span(nowUtc - task.DueAtUtc)} LATE (Omnipotent was likely offline at the due time) — judge whether the instruction is still relevant before acting."
+                ? $" It is firing {TemporalFormat.Span(nowUtc - task.DueAtUtc)} LATE (Omnipotent was likely offline at the due time, or the task had used its share of the day's runs) — judge whether the instruction is still relevant before acting."
                 : "";
             string repeat = task.RepeatEvery.HasValue
-                ? $" This task repeats every {TemporalFormat.Span(task.RepeatEvery.Value)} (firing #{task.FiredCount + 1})."
+                ? $" This task repeats every {TemporalFormat.Span(task.RepeatEvery.Value)} (firing #{task.FiredCount + 1}" + (task.MaxFires is int max ? $" of {max}" : "") +
+                  (task.EndsAtUtc is DateTime end ? $", ends {TemporalFormat.Stamp(end)}" : "") + ")."
                 : "";
-            return $"⏰ SCHEDULED TASK {ShortId(task.Id)} FIRED — you set this for yourself {TemporalFormat.StampWithAge(task.CreatedAt)}, due {TemporalFormat.Stamp(task.DueAtUtc)}.{late}{repeat}\n" +
+            string by = string.IsNullOrWhiteSpace(task.CreatedBy) ? "" : $" at {task.CreatedBy}'s request";
+            return $"⏰ SCHEDULED TASK {ShortId(task.Id)} FIRED — you set this for yourself{by} {TemporalFormat.StampWithAge(task.CreatedAt)}, due {TemporalFormat.Stamp(task.DueAtUtc)}.{late}{repeat}\n" +
                    $"Carry it out NOW with your tools and finish with a report of the outcome (it is delivered to Klives): {task.Instruction}";
         }
 
@@ -173,7 +316,11 @@ namespace Omnipotent.Services.KliveAgent
 
         // ── agent-facing operations (returns are model-readable strings) ──
 
-        public async Task<string> ScheduleAsync(string instruction, string dueAtText, string repeatEveryText = null, string conversationId = null)
+        /// <param name="requestedBy">Who asked for it; by default the sender of the conversation's current run.</param>
+        /// <param name="endsAtText">Recurring only: when to stop (a UTC date-time or a delay such as "30d").</param>
+        /// <param name="maxFires">Recurring only: stop after this many firings.</param>
+        public async Task<string> ScheduleAsync(string instruction, string dueAtText, string repeatEveryText = null, string conversationId = null,
+            string? requestedBy = null, string? endsAtText = null, int? maxFires = null)
         {
             if (string.IsNullOrWhiteSpace(instruction))
                 return "Error: 'instruction' is required — tell your future self exactly what to do.";
@@ -193,22 +340,93 @@ namespace Omnipotent.Services.KliveAgent
                 repeat = interval;
             }
 
+            DateTime? endsAt = null;
+            if (repeat.HasValue)
+            {
+                if (!string.IsNullOrWhiteSpace(endsAtText))
+                {
+                    if (!TemporalParse.TryParseFutureInstant(endsAtText, now, out var end) || end <= dueAt)
+                        return $"Error: could not use endsAt '{endsAtText}'. Give a UTC date-time or delay after the first due time {TemporalFormat.Stamp(dueAt)}.";
+                    endsAt = end;
+                }
+                if (maxFires is int m && m < 1) return "Error: maxFires must be at least 1.";
+                if (endsAt == null && maxFires == null)
+                {
+                    int days = await RecurringDefaultDaysAsync();
+                    if (days > 0) endsAt = dueAt.AddDays(days);
+                }
+            }
+
             if (tasks.Values.Count(t => t.Enabled) >= MaxActiveTasks)
                 return $"Error: {MaxActiveTasks} scheduled tasks already active — cancel stale ones first (list_scheduled_tasks / cancel_scheduled_task).";
 
+            var (createdBy, createdByProfileId) = ResolveCreator(requestedBy, conversationId);
             var task = new AgentScheduledTask
             {
                 Instruction = instruction.Trim(),
                 DueAtUtc = dueAt,
                 RepeatEvery = repeat,
                 ConversationId = conversationId,
+                CreatedBy = createdBy,
+                CreatedByProfileId = createdByProfileId,
+                EndsAtUtc = endsAt,
+                MaxFires = repeat.HasValue ? maxFires : null,
             };
             tasks[task.Id] = task;
             await PersistAsync(task);
+            string budgetNote = "";
+            if (repeat.HasValue)
+            {
+                int limit = await RunsPerDayAsync();
+                int wanted = RunsWantedPerDay(repeat.Value);
+                if (limit > 0 && wanted > limit)
+                    budgetNote = $" It would fire {wanted} times a day, but recurring tasks share {limit} runs a day ({RunsPerDaySetting}): once its share is used it waits until 00:00 UTC.";
+            }
             return $"Scheduled task {ShortId(task.Id)}: fires {TemporalFormat.StampWithAge(dueAt)}" +
                    (repeat.HasValue ? $", repeating every {TemporalFormat.Span(repeat.Value)}" : " (one-shot)") +
-                   ". It runs as a full agent turn (all tools) and the outcome is reported to Klives.";
+                   (task.MaxFires is int max ? $", at most {max} times" : "") +
+                   (endsAt.HasValue ? $", until {TemporalFormat.Stamp(endsAt.Value)}" : "") +
+                   ". It runs as a full agent turn (all tools) and the outcome is reported to Klives." + budgetNote;
         }
+
+        /// <summary>
+        /// Who a new task acts for: the given sender, else the sender of the conversation's current run. A
+        /// task scheduled from inside a scheduled turn keeps that task's creator. A sender that is a
+        /// profile's name (unique) is recorded with the profile's id so fire time can check it.
+        /// Known gap: a talk-mode turn is queued as "Klives" whoever is speaking (KliveAgentTalkBackend).
+        /// </summary>
+        private (string? Name, string? ProfileId) ResolveCreator(string? requestedBy, string? conversationId)
+        {
+            string? name = requestedBy;
+            if (string.IsNullOrWhiteSpace(name) && !string.IsNullOrWhiteSpace(conversationId))
+            {
+                try
+                {
+                    var runs = service.GetPendingApiResponses(conversationId);
+                    name = (runs.FirstOrDefault(r => r.CompletedAt == null) ?? runs.FirstOrDefault())?.SenderName;
+                    if (string.Equals(name, "System", StringComparison.Ordinal))
+                    {
+                        // A run continued after a restart. In a scheduled task's own conversation it acts for
+                        // that task's creator, elsewhere for the last person who wrote.
+                        var resumed = tasks.Values.FirstOrDefault(t => string.Equals(conversationId, $"scheduled-{t.Id}", StringComparison.OrdinalIgnoreCase));
+                        if (resumed != null) return (resumed.CreatedBy, resumed.CreatedByProfileId);
+                        name = LastPersonToWrite(runs.Select(r => r.SenderName));
+                    }
+                }
+                catch { }
+            }
+            if (string.Equals(name, "Scheduler", StringComparison.Ordinal) && currentFiring is { } parent)
+                return (parent.CreatedBy, parent.CreatedByProfileId);
+            if (string.IsNullOrWhiteSpace(name)) return (null, null);
+
+            var profiles = service.GetActiveServices().OfType<Omnipotent.Profiles.KMProfileManager>().FirstOrDefault();
+            var profile = profiles?.Profiles.FirstOrDefault(p => string.Equals(p.Name, name, StringComparison.OrdinalIgnoreCase));
+            return (name, profile?.UserID);
+        }
+
+        /// <summary>The newest sender that is a person rather than the platform itself; null if there is none.</summary>
+        internal static string? LastPersonToWrite(IEnumerable<string?> sendersNewestFirst) =>
+            sendersNewestFirst.FirstOrDefault(s => !string.IsNullOrWhiteSpace(s) && s is not ("System" or "Scheduler"));
 
         public async Task<string> CancelAsync(string idOrPrefix)
         {
@@ -238,6 +456,9 @@ namespace Omnipotent.Services.KliveAgent
                 foreach (var t in active)
                     sb.AppendLine($"[{ShortId(t.Id)}] due {TemporalFormat.StampWithAge(t.DueAtUtc)}" +
                         (t.RepeatEvery.HasValue ? $" · repeats every {TemporalFormat.Span(t.RepeatEvery.Value)}" : "") +
+                        (t.RepeatEvery.HasValue && t.EndsAtUtc.HasValue ? $" until {TemporalFormat.Stamp(t.EndsAtUtc.Value)}" : "") +
+                        (t.RepeatEvery.HasValue && t.MaxFires.HasValue ? $" (at most {t.MaxFires}×)" : "") +
+                        (string.IsNullOrWhiteSpace(t.CreatedBy) ? "" : $" · for {t.CreatedBy}") +
                         (t.FiredCount > 0 ? $" · fired {t.FiredCount}× (last {TemporalFormat.StampWithAge(t.LastFiredAt!.Value)})" : "") +
                         $" — {Truncate(t.Instruction, 140)}");
             }
@@ -274,6 +495,9 @@ namespace Omnipotent.Services.KliveAgent
                 lastFiredAt = t.LastFiredAt,
                 firedCount = t.FiredCount,
                 lastOutcome = t.LastOutcome,
+                createdBy = t.CreatedBy,
+                endsAtUtc = t.EndsAtUtc,
+                maxFires = t.MaxFires,
             };
             return new
             {

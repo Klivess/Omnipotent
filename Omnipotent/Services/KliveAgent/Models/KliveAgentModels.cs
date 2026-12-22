@@ -717,6 +717,24 @@ namespace Omnipotent.Services.KliveAgent.Models
         /// <summary>Truncated final answer of the most recent firing (or "cancelled").</summary>
         [JsonProperty("lastOutcome")]
         public string LastOutcome { get; set; }
+
+        /// <summary>Who asked for the task: the sender of the run that scheduled it (a profile name, or a
+        /// channel such as "Klives" on Discord). Null on tasks saved before this was recorded.</summary>
+        [JsonProperty("createdBy")]
+        public string? CreatedBy { get; set; }
+
+        /// <summary>The profile behind <see cref="CreatedBy"/>, when it is one. The task is switched off at
+        /// fire time once that profile is gone or no longer has kliveagent.chat.use.</summary>
+        [JsonProperty("createdByProfileId")]
+        public string? CreatedByProfileId { get; set; }
+
+        /// <summary>A recurring task stops after this instant (null = no end date).</summary>
+        [JsonProperty("endsAtUtc")]
+        public DateTime? EndsAtUtc { get; set; }
+
+        /// <summary>A recurring task stops after this many firings (null = no limit).</summary>
+        [JsonProperty("maxFires")]
+        public int? MaxFires { get; set; }
     }
 
     public class AgentMemoryEntry

@@ -153,11 +153,11 @@ namespace Omnipotent.Services.KliveAgent
                         .ToList();
                 }
 
-                var queryTerms = query.ToLowerInvariant()
-                    .Split(new[] { ' ', ',', '.', ';', ':', '?' }, StringSplitOptions.RemoveEmptyEntries)
-                    .Where(t => t.Length >= 2).ToList();
+                var queryTerms = QueryTerms(query);
+                if (queryTerms.Count == 0) return new List<AgentMemoryEntry>();
+
                 var corpus = candidates.Select(m =>
-                    ((m.Content ?? "") + " " + string.Join(" ", m.Tags ?? new List<string>())).ToLowerInvariant()).ToList();
+                    (m.Content ?? "") + " " + string.Join(" ", m.Tags ?? new List<string>())).ToList();
                 double avgLen = corpus.Count == 0 ? 1 : corpus.Average(c => c.Length);
                 int N = corpus.Count;
                 var df = BuildDocFrequencies(queryTerms, corpus);
@@ -167,9 +167,11 @@ namespace Omnipotent.Services.KliveAgent
                     {
                         var doc = corpus[i];
                         double bm25 = Bm25Score(queryTerms, doc, N, df, avgLen);
-                        return new { Memory = m, Score = bm25 + m.Importance * 0.5 + RecencyBoost(m.CreatedAt) };
+                        return new { Memory = m, Bm25 = bm25, Score = bm25 + m.Importance * 0.5 + RecencyBoost(m.CreatedAt) };
                     })
-                    .Where(x => x.Score > 0)
+                    // Importance and recency only rank memories the query matched; on their own they
+                    // would let every memory through as "recalled".
+                    .Where(x => x.Bm25 > 0)
                     .OrderByDescending(x => x.Score)
                     .ThenByDescending(x => x.Memory.CreatedAt)
                     .Take(maxResults)
@@ -227,9 +229,22 @@ namespace Omnipotent.Services.KliveAgent
 
         public async Task<bool> DeleteMemoryAsync(string id)
         {
-            var path = Path.Combine(
-                OmniPaths.GetPath(OmniPaths.GlobalPaths.KliveAgentMemoriesDirectory),
-                $"{id}.json");
+            if (string.IsNullOrWhiteSpace(id)) return false;
+            if (!cacheLoaded) await LoadCacheAsync();
+
+            // The id arrives from a route body: only a memory this store loaded may be deleted, and the
+            // resolved file must stay inside the memories folder (a '..' or rooted id would escape it).
+            await cacheLock.WaitAsync();
+            try
+            {
+                if (!cachedMemories.Any(m => m.Id == id)) return false;
+            }
+            finally { cacheLock.Release(); }
+
+            var dir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(
+                OmniPaths.GetPath(OmniPaths.GlobalPaths.KliveAgentMemoriesDirectory)));
+            var path = Path.GetFullPath(Path.Combine(dir, $"{id}.json"));
+            if (!string.Equals(Path.GetDirectoryName(path), dir, StringComparison.OrdinalIgnoreCase)) return false;
 
             if (!File.Exists(path)) return false;
 
@@ -268,12 +283,12 @@ namespace Omnipotent.Services.KliveAgent
                         .ToList();
                 }
 
-                var queryTerms = query.ToLowerInvariant()
-                    .Split(new[] { ' ', ',', '.', ';', ':', '?' }, StringSplitOptions.RemoveEmptyEntries)
-                    .Where(t => t.Length >= 2).ToList();
+                var queryTerms = QueryTerms(query);
+                if (queryTerms.Count == 0) return new List<AgentMemoryEntry>();
+
                 var corpus = shortcuts.Select(m =>
-                    ((m.Title ?? "") + " " + (m.Content ?? "") + " " +
-                     string.Join(" ", m.Tags ?? new List<string>())).ToLowerInvariant()).ToList();
+                    (m.Title ?? "") + " " + (m.Content ?? "") + " " +
+                     string.Join(" ", m.Tags ?? new List<string>())).ToList();
                 double avgLen = corpus.Count == 0 ? 1 : corpus.Average(c => c.Length);
                 int N = corpus.Count;
                 var df = BuildDocFrequencies(queryTerms, corpus);
@@ -283,9 +298,9 @@ namespace Omnipotent.Services.KliveAgent
                     {
                         var doc = corpus[i];
                         double bm25 = Bm25Score(queryTerms, doc, N, df, avgLen);
-                        return new { Memory = m, Score = bm25 + m.Importance * 0.5 };
+                        return new { Memory = m, Bm25 = bm25, Score = bm25 + m.Importance * 0.5 };
                     })
-                    .Where(x => x.Score > 0)
+                    .Where(x => x.Bm25 > 0)
                     .OrderByDescending(x => x.Score)
                     .ThenByDescending(x => x.Memory.CreatedAt)
                     .Take(maxResults)
@@ -416,7 +431,7 @@ namespace Omnipotent.Services.KliveAgent
         {
             var df = new Dictionary<string, int>(StringComparer.Ordinal);
             foreach (var term in queryTerms.Distinct(StringComparer.Ordinal))
-                df[term] = corpus.Count(d => d.Contains(term, StringComparison.Ordinal));
+                df[term] = corpus.Count(d => CountOccurrences(d, term) > 0);
             return df;
         }
 
@@ -449,13 +464,61 @@ namespace Omnipotent.Services.KliveAgent
             return score;
         }
 
-        private static int CountOccurrences(string haystack, string needle)
+        /// <summary>How often a query term starts a word of the document (case ignored). "deploy" matches
+        /// "deployment"; a term of up to three characters must be the whole word, or its plural. A capital
+        /// after a lower-case letter also starts a word, so "trader" matches "OmniTrader".</summary>
+        private static int CountOccurrences(string document, string term)
         {
-            if (string.IsNullOrEmpty(needle)) return 0;
+            if (string.IsNullOrEmpty(term)) return 0;
             int count = 0, index = 0;
-            while ((index = haystack.IndexOf(needle, index, StringComparison.Ordinal)) >= 0)
-            { count++; index += needle.Length; }
+            while ((index = document.IndexOf(term, index, StringComparison.OrdinalIgnoreCase)) >= 0)
+            {
+                int end = index + term.Length;
+                if (StartsWordAt(document, index)
+                    && (term.Length > 3 || EndsWordAt(document, end)
+                        || (document[end] is 's' or 'S' && EndsWordAt(document, end + 1))))
+                    count++;
+                index = end;
+            }
             return count;
         }
+
+        private static bool StartsWordAt(string text, int index) =>
+            index == 0 || !char.IsLetterOrDigit(text[index - 1])
+            || (char.IsUpper(text[index]) && char.IsLower(text[index - 1]));
+
+        private static bool EndsWordAt(string text, int index) =>
+            index >= text.Length || !char.IsLetterOrDigit(text[index])
+            || (char.IsUpper(text[index]) && !char.IsUpper(text[index - 1]));
+
+        // Words that say nothing about the subject. Recall is given whole chat messages, and these occur in
+        // almost every memory, so counting them would match everything.
+        private static readonly HashSet<string> StopWords = new(StringComparer.Ordinal)
+        {
+            "an", "the", "and", "or", "but", "nor", "if", "then", "else", "than", "so", "as", "at", "by", "for", "from", "in",
+            "into", "of", "off", "on", "onto", "out", "over", "to", "up", "down", "with", "without", "about", "after", "before",
+            "between", "during", "through", "until", "under", "via", "per",
+            "is", "am", "are", "was", "were", "be", "been", "being", "do", "does", "did", "done", "doing", "has", "have", "had",
+            "having", "can", "could", "will", "would", "shall", "should", "may", "might", "must",
+            "don", "doesn", "didn", "isn", "aren", "wasn", "weren", "won", "wouldn", "couldn", "shouldn", "hasn", "haven", "hadn", "ain",
+            "ll", "re", "ve",
+            "it", "its", "he", "him", "his", "she", "her", "hers", "we", "us", "our", "ours", "you", "your", "yours", "they", "them",
+            "their", "theirs", "me", "my", "mine", "this", "that", "these", "those", "there", "here", "who", "whom", "whose",
+            "what", "which", "when", "where", "why", "how",
+            "not", "no", "yes", "any", "some", "all", "each", "every", "both", "few", "more", "most", "much", "many", "other",
+            "such", "own", "same", "only", "just", "also", "too", "very", "again", "still", "ever", "never", "now", "today",
+            "please", "ok", "okay", "hey", "hi", "hello", "thanks", "thank", "let", "lets", "get", "got", "go", "going", "want",
+            "need", "like", "tell", "know", "make", "give",
+        };
+
+        private static readonly System.Text.RegularExpressions.Regex WordPattern = new(
+            @"[\p{L}\p{N}]+[#+]*", System.Text.RegularExpressions.RegexOptions.Compiled);
+
+        /// <summary>The words of a query worth matching: lower-cased, two or more characters, no stop words.</summary>
+        private static List<string> QueryTerms(string query) =>
+            WordPattern.Matches(query.ToLowerInvariant())
+                .Select(match => match.Value)
+                .Where(word => word.Length >= 2 && !StopWords.Contains(word))
+                .ToList();
     }
 }
