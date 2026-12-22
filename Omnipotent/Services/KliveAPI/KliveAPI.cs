@@ -852,6 +852,9 @@ namespace Omnipotent.Services.KliveAPI
         {
             name = "KliveAPI";
             threadAnteriority = ThreadAnteriority.Critical;
+            pfxStore = new PfxStore(CertificateInstaller.saveDir, message => _ = ServiceLog(message),
+                (ex, message) => _ = ex == null ? ServiceLogError(message) : ServiceLogError(ex, message));
+            createCertificateInstaller = () => new CertificateInstaller(this);
             ControllerLookup = new ConcurrentDictionary<string, RouteInfo>(StringComparer.OrdinalIgnoreCase);
             AdditionalMethodRoutes = new ConcurrentDictionary<string, RouteInfo>(StringComparer.OrdinalIgnoreCase);
             WebSocketRouteLookup = new ConcurrentDictionary<string, WebSocketRouteInfo>(StringComparer.OrdinalIgnoreCase);
@@ -966,9 +969,7 @@ namespace Omnipotent.Services.KliveAPI
             StartTelemetry();
 
             ServiceLog($"Checking SSL Certificates ");
-            await CheckForSSLCertificate(stopping);
-            stopping.ThrowIfCancellationRequested();
-            await LinkSSLCertificate(certInstaller.rootAuthorityPfxPath);
+            await InstallCertificateAsync(stopping);
 
             HttpListener started = await StartListenerWithRetry(CreateConfiguredListener, stopping);
 
@@ -1651,214 +1652,48 @@ namespace Omnipotent.Services.KliveAPI
             try { _ = apiStatistics?.FlushAsync(); } catch { }
         }
 
+        /// <summary>Chooses the certificate for this start and binds it on :443.</summary>
+        internal async Task InstallCertificateAsync(CancellationToken stopping)
+        {
+            await CheckForSSLCertificate(stopping);
+            stopping.ThrowIfCancellationRequested();
+            await LinkSSLCertificate();
+        }
+
         private async Task CheckForSSLCertificate(CancellationToken stopping)
         {
-            certInstaller = new(this);
-            await SetAsideUnusablePfxFilesAsync(certInstaller.rootAuthorityPfxPath, TimeSpan.FromSeconds(2), stopping);
-            if (!(await certInstaller.IsCertificateCreated()))
+            CertificateInstaller installer = createCertificateInstaller();
+            certInstaller = installer;
+            await pfxStore.SetAsideUnusableFilesAsync(installer.rootAuthorityPfxPath, TimeSpan.FromSeconds(2), stopping);
+            if (!(await installer.IsCertificateCreated()))
             {
-                await certInstaller.CreateInstallCert(10, GetPfxPassword(), "KliveAPI");
+                await installer.CreateInstallCert(10, "KliveAPI");
             }
 
         }
 
-        // The password every PFX was written with before it was generated per machine. It is in the
-        // public source, so it is only used to open such a file once and write it again under the new one.
-        private const string LegacyPfxPassword = "klives";
-        private static readonly byte[] PfxPasswordEntropy = Encoding.UTF8.GetBytes("KliveAPI PFX password");
-        private readonly object pfxPasswordGate = new();
-        private string? pfxPassword;
+        /// <summary>Decides and stores the PFX password; everything that opens or saves a PFX goes through it.</summary>
+        internal PfxStore pfxStore;
+        internal Func<CertificateInstaller> createCertificateInstaller;
 
-        /// <summary>Holds the PFX password, DPAPI-protected for this machine, next to the certificates.</summary>
-        internal string pfxPasswordPath = Path.Combine(CertificateInstaller.saveDir, "KliveAPI.pfx.key");
-
-        /// <summary>
-        /// The password that protects KliveAPI's PFX files: random, made on first use and kept
-        /// DPAPI-protected, so a copy of the certificate folder (a backup, a share, an agent's file read)
-        /// no longer opens with a password published in the repository.
-        /// </summary>
-        private string GetPfxPassword()
-        {
-            lock (pfxPasswordGate)
-            {
-                if (pfxPassword != null) return pfxPassword;
-                string path = pfxPasswordPath;
-                if (File.Exists(path))
-                {
-                    // Never replaced here when it cannot be read: see SetAsideUnusablePfxFilesAsync.
-                    byte[] stored = ProtectedData.Unprotect(File.ReadAllBytes(path), PfxPasswordEntropy, DataProtectionScope.LocalMachine);
-                    return pfxPassword = Encoding.UTF8.GetString(stored);
-                }
-                string fresh = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32)).TrimEnd('=').Replace('+', '-').Replace('/', '_');
-                WriteFileDurably(path, ProtectedData.Protect(Encoding.UTF8.GetBytes(fresh), PfxPasswordEntropy, DataProtectionScope.LocalMachine));
-                return pfxPassword = fresh;
-            }
-        }
-
-        /// <summary>
-        /// Clears the way for a new certificate when the stored password is lost: DPAPI data cannot be read
-        /// after a Windows reinstall or on another machine, and every start would fail on it for good. The
-        /// key file is renamed, and so is the PFX unless the legacy password still opens it. Nothing is
-        /// deleted. A file that is only locked right now is left for a later start.
-        /// </summary>
-        internal async Task SetAsideUnusablePfxFilesAsync(string pfxPath, TimeSpan retryDelay, CancellationToken stopping = default)
-        {
-            if (pfxPassword != null) return;
-            Exception? keyFault = null;
-            if (File.Exists(pfxPasswordPath))
-            {
-                // Read three times, so a passing DPAPI fault does not cost a working certificate.
-                for (int attempt = 1; ; attempt++)
-                {
-                    try
-                    {
-                        GetPfxPassword();
-                        return;
-                    }
-                    catch (CryptographicException ex) { keyFault = ex; }
-                    catch (Exception ex)
-                    {
-                        _ = ServiceLogError(ex, "The stored PFX password could not be read; trying again at the next start.");
-                        return;
-                    }
-                    if (attempt >= 3) break;
-                    await Task.Delay(retryDelay, stopping);
-                }
-            }
-
-            string suffix = ".unusable-" + DateTime.UtcNow.ToString("yyyyMMddHHmmss");
-            if (File.Exists(pfxPath))
-            {
-                byte[] pfx;
-                try { pfx = File.ReadAllBytes(pfxPath); }
-                catch (Exception ex)
-                {
-                    _ = ServiceLogError(ex, $"{Path.GetFileName(pfxPath)} could not be read; trying again at the next start.");
-                    return;
-                }
-                if (!OpensWith(pfx, LegacyPfxPassword))
-                {
-                    File.Move(pfxPath, pfxPath + suffix);
-                    _ = ServiceLogError($"{Path.GetFileName(pfxPath)} cannot be opened because its password is lost (key file missing, or from another Windows installation). " +
-                        $"It was renamed to {Path.GetFileName(pfxPath)}{suffix} and a new certificate will be created.");
-                }
-            }
-            if (keyFault != null)
-            {
-                File.Move(pfxPasswordPath, pfxPasswordPath + suffix);
-                _ = ServiceLogError(keyFault, $"{Path.GetFileName(pfxPasswordPath)} cannot be decrypted on this machine. It was renamed to {Path.GetFileName(pfxPasswordPath)}{suffix} and a new password will be generated.");
-            }
-        }
-
-        private static bool OpensWith(byte[] pfx, string password)
-        {
-            if (pfx.Length == 0) return false;
-            foreach (var flags in new[] { X509KeyStorageFlags.EphemeralKeySet, X509KeyStorageFlags.UserKeySet })
-            {
-                try
-                {
-                    using var probe = new X509Certificate2(pfx, password, flags);
-                    return true;
-                }
-                catch (CryptographicException) { }
-            }
-            return false;
-        }
-
-        /// <summary>
-        /// Opens a PFX with the generated password, first re-protecting one still under the legacy password.
-        /// Re-protecting is best effort: when it fails for any reason the legacy password still opens the file,
-        /// so a full disk or a locked file never keeps the API from starting.
-        /// </summary>
-        internal X509Certificate2 OpenPfx(string path, X509KeyStorageFlags flags)
-        {
-            string? password = null;
-            try { password = GetPfxPassword(); }
-            catch (Exception ex) { _ = ServiceLogError(ex, "The generated PFX password is unavailable; trying the old one."); }
-
-            if (password != null)
-            {
-                try { return new X509Certificate2(path, password, flags); }
-                catch (CryptographicException) { }
-                bool reprotected = false;
-                try { reprotected = ReprotectLegacyPfx(path, password); }
-                catch (Exception ex) { _ = ServiceLogError(ex, $"{Path.GetFileName(path)} could not be re-protected; it stays under the old password for now."); }
-                if (reprotected) return new X509Certificate2(path, password, flags);
-            }
-            return new X509Certificate2(path, LegacyPfxPassword, flags);
-        }
-
-        private bool ReprotectLegacyPfx(string path, string password)
-        {
-            lock (pfxPasswordGate)
-            {
-                try
-                {
-                    // Another caller may have re-protected it while this one waited.
-                    using var probe = new X509Certificate2(path, password, X509KeyStorageFlags.EphemeralKeySet);
-                    return true;
-                }
-                catch (CryptographicException) { }
-
-                var certificates = new X509Certificate2Collection();
-                try
-                {
-                    certificates.Import(path, LegacyPfxPassword, X509KeyStorageFlags.Exportable | X509KeyStorageFlags.UserKeySet);
-                }
-                catch (CryptographicException)
-                {
-                    return false;
-                }
-                try
-                {
-                    byte[] pfx = certificates.Export(X509ContentType.Pfx, password)
-                        ?? throw new CryptographicException("The PFX could not be exported.");
-                    WriteFileDurably(path, pfx);
-                }
-                finally
-                {
-                    foreach (X509Certificate2 certificate in certificates) certificate.Dispose();
-                }
-                _ = ServiceLog($"Re-protected {Path.GetFileName(path)} with this machine's generated password (it was under the password in the source code).");
-                return true;
-            }
-        }
-
-        /// <summary>Writes a temp file beside <paramref name="path"/>, flushes it to disk, then swaps it in.</summary>
-        private static void WriteFileDurably(string path, byte[] bytes)
-        {
-            string temp = path + ".tmp";
-            using (var stream = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough))
-            {
-                stream.Write(bytes, 0, bytes.Length);
-                stream.Flush(true);
-            }
-            File.Move(temp, path, overwrite: true);
-        }
-        private async Task LinkSSLCertificate(string pathToPfx)
+        private async Task LinkSSLCertificate()
         {
             string logDirectory = OmniPaths.GetPath(OmniPaths.GlobalPaths.KlivesCertificateLinkingLogsDirectory);
             string logFilePath = Path.Combine(logDirectory, $"CertificateLinkingLog_{DateTime.Now:yyyy-MM-dd_HH-mm-ss}.txt");
 
+            // Opened and installed first: if either fails, the certificate :443 has now stays bound.
+            var certificate = certInstaller.OpenServingCertificate(certInstaller.bindKeyFlags)
+                ?? throw new FileNotFoundException("There is no certificate to serve on.", certInstaller.rootAuthorityPfxPath);
+            certInstaller.addToMachineStore(certificate);
+
             //Delete existing SSL certificate linkage
-            string deleteOutput = ExistentialBotUtilities.SendTerminalCommand("netsh", "http delete sslcert hostnameport=klive.dev:443");
+            string deleteOutput = certInstaller.netsh("http delete sslcert hostnameport=klive.dev:443");
             // Log output to a file
             File.AppendAllText(logFilePath, $"[{DateTime.Now}] Delete Output:\n{deleteOutput}\n\n");
 
-            var certificate = OpenPfx(
-                pathToPfx,
-                X509KeyStorageFlags.MachineKeySet |  // Critical for system-wide access  
-                X509KeyStorageFlags.PersistKeySet
-            );
             //(serviceManager.GetKliveBotDiscordService()).SendMessageToKlives("Linking Certificate with Thumbprint: " + certificate.Thumbprint);
-            using (var store = new X509Store(StoreName.My, StoreLocation.LocalMachine))
-            {
-                store.Open(OpenFlags.ReadWrite);
-                store.Add(certificate); // Install to Local Machine store  
-                store.Close();
-            }
             string script;
-            if (OmniPaths.CheckIfOnServer())
+            if (certInstaller.onServer)
             {
                 script = $"http add sslcert hostnameport={domainName}:{apiPORT} certhash={certificate.Thumbprint} appid={{86476d42-f4f3-48f5-9367-ff60f2ed2cdc}} certstorename=MY";
             }
@@ -1867,7 +1702,7 @@ namespace Omnipotent.Services.KliveAPI
                 script = $"http add sslcert ipport=0.0.0.0:{apiPORT} certhash={certificate.Thumbprint} appid={{86476d42-f4f3-48f5-9367-ff60f2ed2cdc}}";
             }
             ServiceLog("Running terminal command: " + script);
-            string output = ExistentialBotUtilities.SendTerminalCommand("netsh", script);
+            string output = certInstaller.netsh(script);
             // Log output to a file          
             File.AppendAllText(logFilePath, $"[{DateTime.Now}] Output:\n{output}\n\n");
             DiscordMessageBuilder builder = new DiscordMessageBuilder();
@@ -1885,12 +1720,8 @@ namespace Omnipotent.Services.KliveAPI
         {
             try
             {
-                if (certInstaller == null) return null;
-                string pfxPath = certInstaller.rootAuthorityPfxPath;
-                if (string.IsNullOrEmpty(pfxPath) || !File.Exists(pfxPath)) return null;
-                return OpenPfx(
-                    pfxPath,
-                    X509KeyStorageFlags.MachineKeySet | X509KeyStorageFlags.PersistKeySet | X509KeyStorageFlags.Exportable);
+                CertificateInstaller installer = certInstaller;
+                return installer?.OpenServingCertificate(installer.bindKeyFlags | X509KeyStorageFlags.Exportable);
             }
             catch (Exception ex)
             {

@@ -28,24 +28,29 @@ public sealed class CertificateRenewalTests
         Assert.True(CertificateInstaller.OrderAllowed(Now.AddHours(-24), Now));
     }
 
-    [Fact]
-    public void ReadNotAfterUtc_ReadsThePfx_AndIsNullWhenMissingOrCorrupt()
+    [WindowsDpapiFact]
+    public void TheExpiryIsReadFromThePfx_AndIsNullWhenMissingOrCorrupt()
     {
         string dir = Directory.CreateTempSubdirectory("cert-renewal-").FullName;
         try
         {
+            var store = new PfxStore(dir, _ => { }, (_, _) => { });
+            string password = store.GetPassword();
             string pfx = Path.Combine(dir, "a.pfx");
-            Assert.Null(CertificateInstaller.ReadNotAfterUtc(pfx, "pw"));
+            Assert.Null(store.NotAfterUtc(pfx, out _));
 
             File.WriteAllBytes(pfx, Array.Empty<byte>());
-            Assert.Null(CertificateInstaller.ReadNotAfterUtc(pfx, "pw"));
+            Assert.Null(store.NotAfterUtc(pfx, out _));
 
             using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
             var request = new CertificateRequest("CN=renewal.test", key, HashAlgorithmName.SHA256);
             using X509Certificate2 cert = request.CreateSelfSigned(Now.AddDays(-1), Now.AddDays(89));
-            File.WriteAllBytes(pfx, cert.Export(X509ContentType.Pfx, "pw"));
-            Assert.Equal(Now.AddDays(89), CertificateInstaller.ReadNotAfterUtc(pfx, "pw"));
-            Assert.Null(CertificateInstaller.ReadNotAfterUtc(pfx, "wrong"));
+            File.WriteAllBytes(pfx, cert.Export(X509ContentType.Pfx, password));
+            Assert.Equal(Now.AddDays(89), store.NotAfterUtc(pfx, out Exception? fault));
+            Assert.Null(fault);
+
+            File.WriteAllBytes(pfx, cert.Export(X509ContentType.Pfx, "wrong"));
+            Assert.Null(store.NotAfterUtc(pfx, out _));
         }
         finally { Directory.Delete(dir, recursive: true); }
     }
