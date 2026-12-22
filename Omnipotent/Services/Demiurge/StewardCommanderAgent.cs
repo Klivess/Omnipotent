@@ -390,7 +390,7 @@ Token budget: ${steward.TokenBudgetUsd:0.##}. Real-money budget: ${steward.Money
                         to = Str("Recipient address, or several separated by commas."),
                         subject = Str("Subject line. Required — empty subjects get filtered."),
                         body = Str("Message body."),
-                        from = Str("Optional @klive.dev sender; defaults to the relay's verified sender address."),
+                        from = Str("Optional @klive.dev sender: a mailbox of yours or an unused address. Defaults to the relay's verified sender address."),
                         cc = Str("Optional cc recipients, comma separated."),
                         replyTo = Str("Optional Reply-To address."),
                         html = Bool("Send the body as HTML (default false, plain text)."),

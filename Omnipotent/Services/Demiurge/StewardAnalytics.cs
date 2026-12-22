@@ -165,8 +165,8 @@ public sealed class StewardAnalyticsService
                 steward,
                 ledger,
                 // Lifecycle reconstruction needs the status immediately before the selected range.
-                // Read from creation through the range end once; BuildSteward still limits every
-                // ordinary activity/spend metric to the requested window.
+                // The log hands over the range's events plus the earlier transitions, without reading
+                // the history in between.
                 events.EnumerateForAnalytics(stewardID, range.FromUtc, range.ToUtc),
                 agents.ListActive(stewardID),
                 councils.ListForAnalytics(stewardID),
@@ -704,7 +704,7 @@ internal static class StewardAnalyticsCalculator
         IEnumerable<StewardTokenUsageRecord>? sourceUsage = null,
         DateTime? usageCutoverUtc = null)
     {
-        // The service streams history from Steward creation so range-start state can be seeded.
+        // The service adds the lifecycle transitions before the range so its start state can be seeded.
         // Retain only lifecycle transitions before the requested window; old ordinary activity
         // must not turn a long-lived Steward's analytics request into an unbounded allocation.
         var eventList = new List<StewardEvent>();

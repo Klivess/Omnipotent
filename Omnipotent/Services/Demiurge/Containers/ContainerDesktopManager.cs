@@ -303,7 +303,7 @@ namespace Omnipotent.Services.Demiurge.Containers
                 {
                     if (!await HasFreeDesktopSlotAsync(ct)) throw new InvalidOperationException("no free desktop slot to start the rebuilt one in");
                     await reconcileGate.WaitAsync(ct);
-                    try { replacement = await orchestrator.ReplaceWithCoveredMountsAsync(record, image, ct); }
+                    try { replacement = await orchestrator.ReplaceWithCoveredMountsAsync(record, image, ResolveBuildContextDirectory(), ct); }
                     finally { reconcileGate.Release(); }
                 }
                 finally { admissionGate.Release(); }
@@ -1419,7 +1419,8 @@ namespace Omnipotent.Services.Demiurge.Containers
             if (transports.TryGetValue(record.ContainerID, out var existing) && existing.Port != record.VncHostPort)
                 if (transports.TryRemove(new KeyValuePair<string, VncTransport>(record.ContainerID, existing))) existing.Dispose();
             return transports.GetOrAdd(record.ContainerID,
-                _ => new VncTransport(vncHost, record.VncHostPort, log));
+                _ => new VncTransport(vncHost, record.VncHostPort, log,
+                    () => ComputerDaemonToken.VncPasswordFor(record.ContainerID)));
         }
 
         private async Task RestartDesktopAsync(DesktopContainerRecord record, string agentID, CancellationToken ct)
@@ -1523,15 +1524,27 @@ namespace Omnipotent.Services.Demiurge.Containers
             catch (Exception ex) { log($"Desktop lifecycle notification failed for {record.ContainerID}: {ex.Message}"); }
         }
 
-        /// <summary>Wake cancellation/retirement cleanup for a shared desktop lease. Input events
-        /// are released by the active adapter; this guarantees no expired wake still owns the lock.</summary>
+        /// <summary>Wake cancellation/retirement cleanup: gives back the shared desktop's input lock and
+        /// releases the keys and buttons still held on the desktops this agent uses, whichever route
+        /// pressed them. A peer's own desktop is left alone.</summary>
         public async Task ReleaseAgentInputsAsync(string stewardID, string agentID)
         {
             foreach (var record in registry.ForSteward(stewardID))
             {
                 inputLock.Release(record.ContainerID, agentID);
-                if (transports.TryGetValue(record.ContainerID, out var transport) && transport.Connected)
-                    try { await transport.ReleaseAllAsync(CancellationToken.None); } catch { }
+                if (record.Suspended || record.AgentID != null && record.AgentID != agentID) continue;
+                // Between actions, not in the middle of a peer's drag on a shared desktop; an action that
+                // takes longer than this does not keep the input pressed.
+                var actionGate = actionGates.GetOrAdd(record.ContainerID, _ => new SemaphoreSlim(1, 1));
+                bool gated = false;
+                try { gated = await actionGate.WaitAsync(TimeSpan.FromSeconds(5)); } catch (ObjectDisposedException) { }
+                try
+                {
+                    await ContainerToolAdapter.ReleaseDaemonInputsAsync(record.ContainerID);
+                    if (transports.TryGetValue(record.ContainerID, out var transport) && transport.Connected)
+                        try { await transport.ReleaseAllAsync(CancellationToken.None); } catch { }
+                }
+                finally { if (gated) try { actionGate.Release(); } catch (ObjectDisposedException) { } }
             }
         }
     }

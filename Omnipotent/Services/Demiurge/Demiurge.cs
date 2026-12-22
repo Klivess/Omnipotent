@@ -2556,7 +2556,7 @@ namespace Omnipotent.Services.Demiurge
             string? encoded = payload == null ? null
                 : Convert.ToBase64String(Encoding.UTF8.GetBytes(System.Text.Json.JsonSerializer.Serialize(payload)))
                     .TrimEnd('=').Replace('+', '-').Replace('/', '_');
-            var answer = await new BrowserServiceClient("127.0.0.1", record.BrowserServiceHostPort).RunAsync(mode, encoded, helperArgs, 8, ct);
+            var answer = await new BrowserServiceClient("127.0.0.1", record.BrowserServiceHostPort, record.ContainerID).RunAsync(mode, encoded, helperArgs, 8, ct);
             return answer is { Ok: true } ok ? ok.Stdout : null;
         }
 

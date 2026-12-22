@@ -124,6 +124,10 @@ namespace Omnipotent.Services.Demiurge.Containers
         /// <summary>One daemon input route per desktop, so its pointer position carries across actions.</summary>
         private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, DaemonDesktopInput> DaemonInputs = new(StringComparer.Ordinal);
 
+        /// <summary>Releases what the control daemon's route still holds down on a desktop. Best effort.</summary>
+        internal static Task ReleaseDaemonInputsAsync(string containerID) =>
+            DaemonInputs.TryGetValue(containerID, out var route) ? route.ReleaseHeldAsync() : Task.CompletedTask;
+
         private static readonly HashSet<string> Tools = new(StringComparer.Ordinal)
         {
             "computer_screenshot", "computer_find_text", "computer_click_text", "computer_window_state", "computer_read_screen",
@@ -258,7 +262,7 @@ namespace Omnipotent.Services.Demiurge.Containers
             int height = health.Screen?.Height > 0 ? health.Screen.Height : FramebufferSize().Height;
             var route = DaemonInputs.AddOrUpdate(containerID,
                 _ => new DaemonDesktopInput(daemon, width, height, transport.PointerX, transport.PointerY),
-                (_, existing) => existing.Width == width && existing.Height == height
+                (_, existing) => existing.Width == width && existing.Height == height && existing.Reaches(daemon)
                     ? existing : new DaemonDesktopInput(daemon, width, height, existing.PointerX, existing.PointerY));
             return route;
         }

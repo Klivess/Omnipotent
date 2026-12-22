@@ -22,7 +22,7 @@ Surface
 -------
   GET  /health            public. Superset of the original {ok, browserUp}: every desktop
                           component, browser state, cgroup memory + OOM kills, recent events.
-  POST /run               public. The browser-inspect.py front door, unchanged contract.
+  POST /run               token, once one is configured. The browser-inspect.py front door.
   POST /exec              token. Bounded command execution as the desktop user.
   POST /input             token. Pointer/keyboard events through XTEST (xdotool).
   GET  /screenshot        token. The X display as jpeg/png/raw BGRA, captured locally.
@@ -33,12 +33,12 @@ Surface
 
 Trust boundary
 --------------
-ContainerOrchestrator publishes this port to 127.0.0.1 on the Docker host only — the same
-confinement as the container's passwordless VNC port, which can already type anything into a
-terminal. The /run surface keeps its strict allowlist. Everything that executes or injects input
-additionally needs the per-container token the harness writes to /etc/klive-computerd.token (or the
-KLIVE_COMPUTERD_TOKEN environment variable); with no token configured those routes refuse, and the
-harness falls back to the paths it used before this daemon existed.
+ContainerOrchestrator publishes this port to 127.0.0.1 on the Docker host only, but another desktop
+can still reach it (over a shared bridge, or through the host's own address), so everything except
+/health needs the per-container token the harness writes to /etc/klive-computerd.token (or the
+KLIVE_COMPUTERD_TOKEN environment variable). With no token configured, the routes that execute or
+inject input refuse and the harness falls back to the paths it used before this daemon existed; /run,
+which has its own strict allowlist, stays open so a desktop the token has not reached yet keeps working.
 
 Stdlib only, and importable on Windows: the harness's own test-suite runs this file directly.
 """
@@ -1145,7 +1145,19 @@ class Handler(BaseHTTPRequestHandler):
         problem = check_token(self.headers)
         if problem is None:
             return True
-        self._reply(401 if problem != "no-token-configured" else 403, {"error": problem})
+        # A refused request's body is dropped, not kept: left unread it would be taken for the next
+        # request on this connection, and closing over it could lose the answer.
+        try:
+            unread = min(int(self.headers.get("Content-Length") or 0), MAX_BODY_BYTES)
+        except ValueError:
+            unread = 0
+        while unread > 0:
+            chunk = self.rfile.read(min(unread, 65536))
+            if not chunk:
+                break
+            unread -= len(chunk)
+        self._reply_bytes(401 if problem != "no-token-configured" else 403,
+                          json.dumps({"error": problem}).encode("utf-8"), "application/json", {"Connection": "close"})
         return False
 
     def do_GET(self):
@@ -1237,6 +1249,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         path, _ = self._split_path()
         if path == "/run":
+            if configured_tokens() and not self._authorize():
+                return
             request = self._json_body()
             if request is None:
                 return
@@ -1277,8 +1291,8 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     # Binds the container's own interfaces, NOT its loopback: a published port arrives over the
     # bridge, so a 127.0.0.1 bind in here is unreachable from the host no matter how it is mapped.
-    # Confinement is the HOST-side binding, which ContainerOrchestrator pins to 127.0.0.1 — exactly
-    # how the passwordless VNC port is already handled.
+    # Confinement is the HOST-side binding, which ContainerOrchestrator pins to 127.0.0.1, and the
+    # token.
     #
     # Threaded: an agent's action and the harness's readiness probe must not queue behind each
     # other, or the probe reports a wedged desktop whenever one is simply busy.
