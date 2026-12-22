@@ -757,7 +757,7 @@ namespace Omnipotent.Services.Demiurge
             // message into that wake and return its receipt so the durable envelope is claimed.
             // Other stimulus kinds remain queued until they can start their own bounded wake.
             return Task.FromResult(SubAgentRunner.Wake(steward, agent, trigger,
-                queueIfBusy: env.SourceKind == "inter-agent"));
+                queueIfBusy: env.SourceKind == "inter-agent", fromStimulusQueue: true));
         }
 
         /// <summary>What the woken agent reads. For an outside source the triage verdict is fenced with the

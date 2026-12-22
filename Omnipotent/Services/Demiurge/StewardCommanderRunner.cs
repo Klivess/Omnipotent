@@ -45,6 +45,8 @@ namespace Omnipotent.Services.Demiurge
         private sealed record InstantReplyNote(string Text, DateTime At);
         private readonly ConcurrentDictionary<string, ConcurrentQueue<InstantReplyNote>> instantReplies = new(StringComparer.Ordinal);
 
+        private readonly StewardStimulusReceipts stimulusReceipts = new();
+
         /// <summary>Model turns sent at interactive priority after Klives speaks, until the Commander answers
         /// him. Bounded: a wake can run for hours and must not hold the front of the queue that long.</summary>
         internal const int KlivesInteractiveTurns = 3;
@@ -159,6 +161,7 @@ namespace Omnipotent.Services.Demiurge
                 var digest = parent.Digests.GetDigest(steward.StewardID);
                 if (string.IsNullOrWhiteSpace(digest.ActiveWakeID))
                     return WakeForStimulusLocked(steward, trigger);
+                if (stimulusReceipts.Take(steward.StewardID, trigger, digest.ActiveWakeID) is { } receipt) return receipt;
 
                 var q = agentSteerQueue.GetOrAdd(steward.StewardID, _ => new ConcurrentQueue<string>());
                 if (q.Contains(trigger)) return digest.ActiveWakeID;
@@ -249,7 +252,8 @@ namespace Omnipotent.Services.Demiurge
         /// <summary>
         /// Wakes the Commander for a stimulus the queue keeps until a wake has taken it. The wake ID returned
         /// is the queue's receipt, so it is null when the wake that started runs an older inbox item instead:
-        /// the queue then offers the stimulus again.
+        /// the queue then offers the stimulus again. A wake that already carries the stimulus (it was held for
+        /// capacity and has since been resumed) is its receipt, and no other is started.
         /// </summary>
         public string? WakeForStimulus(Steward steward, string trigger)
         {
@@ -260,8 +264,10 @@ namespace Omnipotent.Services.Demiurge
 
         private string? WakeForStimulusLocked(Steward steward, string trigger)
         {
-            string? wakeID = WakeLocked(steward, trigger, queueIfBusy: false, out string ranTrigger);
-            return wakeID != null && SameStimulus(ranTrigger, trigger) ? wakeID : null;
+            if (stimulusReceipts.Take(steward.StewardID, trigger, parent.Digests.GetDigest(steward.StewardID).ActiveWakeID)
+                is { } receipt) return receipt;
+            string? wakeID = WakeLocked(steward, trigger, queueIfBusy: false);
+            return wakeID == null ? null : stimulusReceipts.Take(steward.StewardID, trigger, wakeID);
         }
 
         // The age in a stimulus's header ("received 2026-12-01 09:00 UTC (5m ago)") is written at each attempt, so the
@@ -273,21 +279,14 @@ namespace Omnipotent.Services.Demiurge
             string.Equals(left, right, StringComparison.Ordinal)
             || string.Equals(StimulusAge.Replace(left, "", 1), StimulusAge.Replace(right, "", 1), StringComparison.Ordinal);
 
-        private string? WakeLocked(Steward steward, string triggerDescription, bool queueIfBusy, bool urgent = false,
-            bool fromKlives = false) =>
-            WakeLocked(steward, triggerDescription, queueIfBusy, out _, urgent, fromKlives);
-
-        /// <param name="ranTrigger">What the started wake was given. An older item of the durable inbox goes before
-        /// <paramref name="triggerDescription"/>, which that wake then never sees.</param>
         /// <param name="fromKlives">
         /// Set only by the paths that carry Klives' own words (<see cref="Steer"/> and inbox items stored
         /// as <see cref="StewardWakeTriggerKind.HumanMessage"/>). Never inferred from the trigger text,
         /// which embeds Discord messages, webhook bodies and sub-agent reports verbatim.
         /// </param>
-        private string? WakeLocked(Steward steward, string triggerDescription, bool queueIfBusy, out string ranTrigger,
-            bool urgent = false, bool fromKlives = false)
+        private string? WakeLocked(Steward steward, string triggerDescription, bool queueIfBusy, bool urgent = false,
+            bool fromKlives = false)
         {
-            ranTrigger = triggerDescription;
             if (retired)
             {
                 if (queueIfBusy) HoldTrigger(steward.StewardID, triggerDescription, fromKlives);
@@ -386,7 +385,6 @@ namespace Omnipotent.Services.Demiurge
             string effectiveTrigger = claimed.Claimed && claimed.Trigger != null
                 ? claimed.Trigger.Payload
                 : triggerDescription;
-            ranTrigger = effectiveTrigger;
             string? claimedTriggerID = claimed.Claimed ? claimed.Trigger?.TriggerID : null;
             // The claimed item may not be the one passed in; its stored kind says who it came from.
             bool klivesTrigger = claimed.Claimed && claimed.Trigger != null
@@ -429,6 +427,7 @@ namespace Omnipotent.Services.Demiurge
                 throw;
             }
 
+            stimulusReceipts.Started(steward.StewardID, wakeID, effectiveTrigger);
             _ = Task.Run(() => ExecuteWakeAsync(steward, wakeID, acquired.Lease.Generation, effectiveTrigger, claimedTriggerID,
                 klivesTrigger, urgent));
             return wakeID;
@@ -1337,6 +1336,7 @@ namespace Omnipotent.Services.Demiurge
                 {
                     lock (WakeGate(stewardID))
                     {
+                        stimulusReceipts.Ended(wakeID, outcome == StewardEventTypes.WakeCompleted);
                         parent.Digests.Update(stewardID, digest =>
                         {
                             if (digest.ActiveWakeID != wakeID) return; // another wake's marker by now
