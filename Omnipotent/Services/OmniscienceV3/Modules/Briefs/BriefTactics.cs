@@ -36,21 +36,32 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Briefs
             using var corpus = ctx.Stores.Corpus.OpenRead();
             const string Columns = BriefsModule.MessageColumns, Readable = BriefsModule.Readable;
             static BriefsModule.SourceMessage Read(Microsoft.Data.Sqlite.SqliteDataReader r) => BriefsModule.ReadMessage(r);
-            List<BriefsModule.SourceMessage> rows;
-            if (messageIds.Count > 0)
-                rows = corpus.QueryInWith("SELECT " + Columns + " WHERE m.message_id IN ({keys}) AND m.sent_at_ms <= $asof AND " + Readable, messageIds, Read, ("$asof", context.AsOfMs));
-            else if (conversations.Count > 0)
-                rows = corpus.QueryInWith("SELECT " + Columns + " WHERE m.conversation_id IN ({keys}) AND m.sent_at_ms >= $f AND m.sent_at_ms < $t AND " + Readable, conversations, Read, ("$f", from), ("$t", to));
-            else if (guilds.Count > 0)
-                rows = corpus.QueryInWith("SELECT " + Columns + " WHERE m.guild_id IN ({keys}) AND m.sent_at_ms >= $f AND m.sent_at_ms < $t AND " + Readable, guilds, Read, ("$f", from), ("$t", to));
-            else
-                rows = corpus.Query(null, "SELECT " + Columns + " WHERE m.sent_at_ms >= $f AND m.sent_at_ms < $t AND " + Readable + " ORDER BY m.sent_at_ms DESC LIMIT $l", Read, ("$f", from), ("$t", to), ("$l", cap + 1));
-            // Analysis switched off for someone (N20): what they wrote is not summarised.
+            string scope;
+            IReadOnlyCollection<string>? keys;
+            var args = new List<(string, object?)>();
+            if (messageIds.Count > 0) { scope = "m.message_id IN ({keys}) AND m.sent_at_ms <= $asof"; keys = messageIds; args.Add(("$asof", context.AsOfMs)); }
+            else if (conversations.Count > 0) { scope = "m.conversation_id IN ({keys}) AND m.sent_at_ms >= $f AND m.sent_at_ms < $t"; keys = conversations; }
+            else if (guilds.Count > 0) { scope = "m.guild_id IN ({keys}) AND m.sent_at_ms >= $f AND m.sent_at_ms < $t"; keys = guilds; }
+            else { scope = "m.sent_at_ms >= $f AND m.sent_at_ms < $t"; keys = null; }
+            if (messageIds.Count == 0) args.AddRange(new (string, object?)[] { ("$f", from), ("$t", to) });
+            // Analysis switched off for someone (N20): what they wrote is neither summarised nor counted.
             var off = Storage.AnalysisOff.Load(ctx.Stores);
-            if (off.Any) rows.RemoveAll(m => off.Author(m.AuthorIdentity));
-            int total = rows.Count;
+            string where = " WHERE " + scope + " AND " + Readable;
+            if (off.Identities.Count > 0)
+            {
+                var (list, offArgs) = SqlHelpers.InList(off.Identities.ToList(), "$off");
+                where += " AND m.author_identity_id NOT IN (" + list + ")";
+                args.AddRange(offArgs);
+            }
+            List<T> Run<T>(string sql, Func<Microsoft.Data.Sqlite.SqliteDataReader, T> map, params (string, object?)[] extra) => keys == null
+                ? corpus.Query(null, sql, map, args.Concat(extra).ToArray())
+                : corpus.QueryInWith(sql, keys, map, args.Concat(extra).ToArray());
+            // Only the newest `cap` are read (per key chunk) and the total is counted, rather than every message of a server or
+            // a long range being loaded to keep a few thousand.
+            long total = Run("SELECT COUNT(*) FROM messages m LEFT JOIN identities i ON i.identity_id=m.author_identity_id" + where, r => r.GetInt64(0)).Sum();
+            var rows = Run("SELECT " + Columns + where + " ORDER BY m.sent_at_ms DESC, m.message_id DESC LIMIT $l", Read, ("$l", cap));
             var kept = rows.OrderByDescending(m => m.AtMs).ThenByDescending(m => m.Id, StringComparer.Ordinal).Take(cap).Reverse().ToList();
-            return new Loaded(kept, total);
+            return new Loaded(kept, (int)Math.Min(total, int.MaxValue));
         }
 
         /// <summary>One group per conversation, in the order of their first message; the overall points span them.</summary>

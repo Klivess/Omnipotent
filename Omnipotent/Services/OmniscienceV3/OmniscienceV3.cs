@@ -1,3 +1,5 @@
+using Omnipotent.Profiles;
+using Omnipotent.Profiles.Permissions;
 using Omnipotent.Service_Manager;
 using Omnipotent.Services.OmniscienceV3.Agent;
 using Omnipotent.Services.OmniscienceV3.Api;
@@ -123,6 +125,7 @@ namespace Omnipotent.Services.OmniscienceV3
                 LogError = LogErrorSync,
                 Modules = BuildModules(),
                 EncoderFactory = Ml.Encoders.SharedEncoder.Production(LogSync),
+                ActorPermissions = PermissionsOf,
             }, Stage, stopping).ConfigureAwait(false);
             Stage("Ready");
 
@@ -132,6 +135,16 @@ namespace Omnipotent.Services.OmniscienceV3
                 return;
             }
             await ServiceLog($"OmniscienceV3 ready in shadow mode: {runtime.Host.Modules.Count} module(s), {registrar.Registered.Count} route(s).").ConfigureAwait(false);
+        }
+
+        /// <summary>What the person behind a run may read: KliveAgent works for Klives, a signed-in profile has its own permissions
+        /// (none once it is gone), and any other actor (a playbook with no recorded saver) is nobody's.</summary>
+        private Func<string, bool>? PermissionsOf(string actor)
+        {
+            if (actor == OmniscienceV3AgentTools.Actor) return _ => true;
+            if (ApiBody.ActorUserId(actor) is not { } userId) return null;
+            var profile = GetActiveServices().OfType<KMProfileManager>().FirstOrDefault()?.GetProfileByIDFast(userId);
+            return key => PermissionCatalog.Get(key) is { } permission && AccessEvaluator.Can(profile, permission);
         }
 
         /// <summary>The modules this build runs. Workstreams add theirs here.</summary>

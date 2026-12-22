@@ -351,6 +351,11 @@ UPDATE kn_assertion_dims SET occurred_at_ms=COALESCE(first_evidence_at_ms, recor
 INSERT OR IGNORE INTO module_dirty(module_id, subject_kind, subject_id, dirty_since_seq, dirty_at_ms)
 VALUES('{DeductionModule}', '{HandlesDirtyKind}', 'all', 0, CAST(strftime('%s','now') AS INTEGER) * 1000);
 """),
+            // As-known-at asks for the versions that died after an instant; without these it read every dead version of a person.
+            new Migration(DeductionModule, 5, "dead fact versions by when they died", """
+CREATE INDEX ix_kn_assertions_superseded ON assertions(subject_kind, subject_id, superseded_at_ms) WHERE superseded_at_ms IS NOT NULL;
+CREATE INDEX ix_kn_assertions_retracted ON assertions(subject_kind, subject_id, retracted_at_ms) WHERE retracted_at_ms IS NOT NULL;
+"""),
         };
 
         /// <summary>The dirty kind that asks for a person's views to be built again from the facts as they are stored

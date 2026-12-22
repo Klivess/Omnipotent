@@ -49,8 +49,20 @@ namespace Omnipotent.Services.OmniscienceV3.Ml
             this.log = log;
         }
 
-        public SharedOnnxSession Get(string modelPath, int maxConcurrentRuns = 1) =>
-            sessions.GetOrAdd(modelPath, p => new Lazy<SharedOnnxSession>(() => Create(p, maxConcurrentRuns))).Value;
+        public SharedOnnxSession Get(string modelPath, int maxConcurrentRuns = 1)
+        {
+            var lazy = sessions.GetOrAdd(modelPath, p => new Lazy<SharedOnnxSession>(() => Create(p, maxConcurrentRuns)));
+            try
+            {
+                return lazy.Value;
+            }
+            catch
+            {
+                // The Lazy caches its exception: forget it, so the next call tries the load again.
+                sessions.TryRemove(new KeyValuePair<string, Lazy<SharedOnnxSession>>(modelPath, lazy));
+                throw;
+            }
+        }
 
         private SharedOnnxSession Create(string modelPath, int maxConcurrentRuns)
         {

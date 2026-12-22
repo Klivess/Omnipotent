@@ -69,6 +69,9 @@ namespace Omnipotent.Services.OmniscienceV3.Kernel.Modules
         public Ml.IEmbeddingEncoder? Encoder { get; init; }
         /// <summary>vectors.db: int8 vectors with partitioned and IVF search (null in kernels started without one).</summary>
         public Ml.Vectors.VectorStore? Vectors { get; init; }
+        /// <summary>What an actor, as recorded on a run, may read now: a check on permission keys, or null when the actor is no
+        /// signed-in person. Null in kernels started without one.</summary>
+        public Func<string, Func<string, bool>?>? ActorPermissions { get; init; }
     }
 
     /// <summary>Shared services the kernel hands every module (built by the runtime).</summary>
@@ -79,6 +82,7 @@ namespace Omnipotent.Services.OmniscienceV3.Kernel.Modules
         public Knowledge.Policy.IPolicyOracle? Policy { get; init; }
         public Ml.IEmbeddingEncoder? Encoder { get; init; }
         public Ml.Vectors.VectorStore? Vectors { get; init; }
+        public Func<string, Func<string, bool>?>? ActorPermissions { get; init; }
     }
 
     /// <summary>Input to a planning pass.</summary>

@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
+using Omnipotent.Profiles.Permissions;
 using Omnipotent.Services.KliveLLM;
 using Omnipotent.Services.OmniscienceV3.Kernel.Jobs;
 using Omnipotent.Services.OmniscienceV3.Kernel.Tactics;
@@ -12,6 +13,7 @@ using Omnipotent.Services.OmniscienceV3.Knowledge.Retrieval;
 using Omnipotent.Services.OmniscienceV3.Knowledge.Store;
 using Omnipotent.Services.OmniscienceV3.Storage.Sqlite;
 using Omnipotent.Services.OmniscienceV3.Temporal;
+using ApiException = Omnipotent.Services.OmniscienceV3.Api.ApiException;
 
 namespace Omnipotent.Services.OmniscienceV3.Knowledge.Tactics
 {
@@ -26,6 +28,22 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Tactics
         // Declared before All: static fields are initialised in the order they are written, and every tactic's descriptor
         // reads this one while All is being built (declared after it, every tactic accepted "null").
         internal static readonly SelectionKind[] PersonOrQuestion = { SelectionKind.Person, SelectionKind.Question };
+
+        /// <summary>
+        /// The newest <paramref name="limit"/> messages of a conversation in [<paramref name="fromMs"/>, <paramref name="toMs"/>], by
+        /// anyone or by the given identities, oldest first. ConversationRange reads from the oldest end and knows no author, so in a
+        /// busy conversation the recent messages of the people asked about were never reached.
+        /// </summary>
+        internal static List<CorpusMessage> NewestInRange(KnowledgeKit kit, string conversationId, long fromMs, long toMs, int limit, IReadOnlyCollection<string>? authorIdentities = null)
+        {
+            var (authors, args) = Modules.SqlHelpers.InList(authorIdentities?.Distinct(StringComparer.Ordinal).ToList() ?? new List<string>(), "$a");
+            List<string> ids;
+            using (var c = kit.Context.Stores.Corpus.OpenRead())
+                ids = c.Query(null, "SELECT message_id FROM messages WHERE conversation_id=$c AND sent_at_ms BETWEEN $f AND $t" +
+                                    (authorIdentities == null ? "" : $" AND author_identity_id IN ({authors})") + " ORDER BY sent_at_ms DESC, order_key DESC LIMIT $l",
+                    r => r.GetString(0), args.Concat(new (string, object?)[] { ("$c", conversationId), ("$f", fromMs), ("$t", toMs), ("$l", limit) }).ToArray());
+            return CorpusReader.Ordered(kit.Corpus.Messages(ids)).ToList();
+        }
 
         public static IReadOnlyList<ITactic> All { get; } = new ITactic[]
         {
@@ -271,7 +289,7 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Tactics
                 var latencies = new List<double>();
                 foreach (var conv in conversations)
                 {
-                    var msgs = kit.Corpus.ConversationRange(conv, asOfMs - 180 * 86_400_000L, asOfMs, 5_000);
+                    var msgs = ReasoningTactics.NewestInRange(kit, conv, asOfMs - 180 * 86_400_000L, asOfMs, 5_000);
                     for (int i = 0; i < msgs.Count; i++)
                     {
                         if (!selfIdentities.Contains(msgs[i].AuthorIdentityId)) continue;
@@ -382,7 +400,15 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Tactics
             var kit = KnowledgeKit.For(ctx.Module);
             var engine = kit.Explore ?? throw new TacticRefusedException("The Explore engine is not installed in this build, so chart points cannot be explained yet.");
             string token = ctx.Input.Selections.First(s => s.Kind == SelectionKind.ExploreDrill).Items[0].Id;
-            var records = await ctx.StageAsync("records", async ct => (await engine.RecordsAsync(new Kernel.Explore.ExploreRecordsRequest(token, null, 200), _ => true, ct).ConfigureAwait(false)).Records.ToList()).ConfigureAwait(false);
+            // The drill token is the caller's own text, not a capability: the records are read with the permissions of
+            // the person behind the run or, when there is none, only with what starting this tactic needs.
+            var proven = PermissionCatalog.Expand(new[] { OmniscienceV3Perms.TacticsRun.Key, Descriptor.RequiredPermission });
+            var mayRead = ctx.MayReadPermission() ?? proven.Contains;
+            var records = await ctx.StageAsync("records", async ct =>
+            {
+                try { return (await engine.RecordsAsync(new Kernel.Explore.ExploreRecordsRequest(token, null, 200), mayRead, ct).ConfigureAwait(false)).Records.ToList(); }
+                catch (ApiException ex) when (ex.Status == System.Net.HttpStatusCode.Forbidden) { throw new TacticRefusedException(ex.Message); } // anything else (too slow, a failed query) is tried again
+            }).ConfigureAwait(false);
             // Explore's records carry the mirror's column names (message_id); the camel-case spelling is accepted too.
             var messageIds = records.Select(r => r.ValueKind != JsonValueKind.Object ? null
                     : r.TryGetProperty("message_id", out var m) && m.ValueKind == JsonValueKind.String ? m.GetString()
@@ -462,7 +488,7 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Tactics
                 var kinds = kit.Corpus.Conversations(shared);
                 foreach (var conv in shared)
                 {
-                    var theirs = kit.Corpus.ConversationRange(conv, from, to, 2_000).Where(m => a.Contains(m.AuthorIdentityId) || b.Contains(m.AuthorIdentityId)).ToList();
+                    var theirs = ReasoningTactics.NewestInRange(kit, conv, from, to, 2_000, a.Concat(b).ToList());
                     // A conversation of just the two of them is read whole. In a group or a server channel only the parts where
                     // they are talking to each other count: a reply to the other, or a message within ten minutes of one of
                     // the other's (what each said to everyone else there is not "between them").
@@ -649,10 +675,17 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Tactics
                 var supported = new List<string>();
                 if (cited.Count > 0 && final?.Answer != null)
                 {
-                    var checks = await StructuredLlm.AskAsync<CitationVerdicts>(s, InquiryPrompts.VerifyQuestion(cited.Select(c => (c, $"supports the answer \"{final.Answer}\"")).ToList()),
+                    // The check rewinds to the stable prefix, which never held the search results: the cited messages go with
+                    // the question, or the model would judge ids it cannot see.
+                    var verify = new StringBuilder(InquiryPrompts.VerifyQuestion(cited.Select(c => (c, $"supports the answer \"{EvidenceRenderer.Sanitize(final.Answer)}\"")).ToList()))
+                        .Append("CITED MESSAGES\n").Append(EvidenceRenderer.FenceOpen).Append('\n');
+                    foreach (var c in cited) verify.Append(Render(found[ids[c]])).Append('\n');
+                    verify.Append(EvidenceRenderer.FenceClose);
+                    var checks = await StructuredLlm.AskAsync<CitationVerdicts>(s, verify.ToString(),
                         InquiryPrompts.VerifySchema, 1_500, new ModelSamplingParameters(Temperature: 0.0, Seed: 1), x => x.Checks == null ? "checks required" : null, ct).ConfigureAwait(false);
-                    var rejected = checks.Value?.Checks.Where(c => !c.Supports && c.Id != null).Select(c => c.Id!.Trim().ToUpperInvariant()).ToHashSet() ?? new HashSet<string>();
-                    supported = cited.Where(c => !rejected.Contains(c)).ToList();
+                    // Only what the check confirmed counts: a failed check, or one that skips a citation, verifies nothing.
+                    var confirmed = checks.Value?.Checks.Where(c => c.Supports && c.Id != null).Select(c => c.Id!.Trim('[', ']', ' ').ToUpperInvariant()).ToHashSet() ?? new HashSet<string>();
+                    supported = cited.Where(confirmed.Contains).ToList();
                 }
                 return new
                 {

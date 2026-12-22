@@ -236,6 +236,13 @@ namespace Omnipotent.Services.OmniscienceV3.Api
         /// <summary>Who did it, for audit rows: the signed-in profile's name and id.</summary>
         public static string Actor(UserRequest req) =>
             req.user == null ? "unknown" : $"{req.user.Name} ({req.user.UserID})";
+
+        /// <summary>The profile id an <see cref="Actor"/> string ends in; null for any other actor ("playbook:…", "schedule").</summary>
+        public static string? ActorUserId(string actor)
+        {
+            int open = actor.LastIndexOf(" (", StringComparison.Ordinal);
+            return open >= 0 && actor.EndsWith(')') && !actor.StartsWith("playbook:", StringComparison.Ordinal) ? actor[(open + 2)..^1] : null;
+        }
     }
 
     /// <summary>

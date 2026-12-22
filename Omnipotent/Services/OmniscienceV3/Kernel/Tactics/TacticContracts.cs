@@ -2,6 +2,7 @@ using System.Text.Json;
 using Omnipotent.Services.OmniscienceV3.Kernel.Jobs;
 using Omnipotent.Services.OmniscienceV3.Kernel.Modules;
 using Omnipotent.Services.OmniscienceV3.Knowledge.Policy;
+using Omnipotent.Services.OmniscienceV3.Storage.Sqlite;
 using Omnipotent.Services.OmniscienceV3.Temporal;
 
 namespace Omnipotent.Services.OmniscienceV3.Kernel.Tactics
@@ -127,6 +128,18 @@ namespace Omnipotent.Services.OmniscienceV3.Kernel.Tactics
         public Func<string, string> CanonicalPerson { get; }
         /// <summary>Signalled on cancel, pause, lease loss and shutdown.</summary>
         public CancellationToken Cancellation { get; }
+        /// <summary>Whether the person behind the run holds a permission, for reads a tactic does on their behalf (Explore records):
+        /// who started it or, for a playbook's step, who last saved the playbook. Null when that is no signed-in person: a tactic
+        /// then assumes only what starting it needs.</summary>
+        public Func<string, bool>? MayReadPermission() => Module.ActorPermissions?.Invoke(PersonBehind(Actor));
+
+        private string PersonBehind(string actor)
+        {
+            const string playbook = "playbook:";
+            if (!actor.StartsWith(playbook, StringComparison.Ordinal)) return actor;
+            using var c = Module.Stores.Operator.OpenRead();
+            return c.Scalar<string>(null, "SELECT actor FROM audit_log WHERE action='playbook.save' AND target=$id ORDER BY id DESC LIMIT 1", ("$id", actor[playbook.Length..])) ?? actor;
+        }
 
         /// <summary>
         /// Runs a named stage once: the result is stored with the run, and a resumed run returns it instead of redoing
