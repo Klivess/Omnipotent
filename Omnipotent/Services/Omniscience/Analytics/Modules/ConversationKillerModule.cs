@@ -22,63 +22,21 @@ namespace Omnipotent.Services.Omniscience.Analytics.Modules
         public Task<JObject> ComputeAsync(string personId, OmniscienceDb db, CancellationToken ct)
         {
             using var conn = db.Open();
-            var idents = new HashSet<string>(AnalyticHelpers.GetPersonIdentityIds(conn, personId));
-            if (idents.Count == 0) return Task.FromResult(new JObject(new JProperty("messages_analysed", 0)));
-
-            var convs = new Dictionary<string, string>(); // conversation → facet
-            using (var cmd = conn.CreateCommand())
-            {
-                string inC = AnalyticHelpers.BindInClause(cmd, "i", idents.ToList());
-                cmd.CommandText = $@"SELECT DISTINCT m.conversation_id, c.kind, c.guild_name, c.guild_id
-                    FROM messages m LEFT JOIN conversations c ON c.conversation_id = m.conversation_id
-                    WHERE m.author_identity_id IN ({inC})";
-                using var r = cmd.ExecuteReader();
-                while (r.Read())
-                {
-                    string kind = r.IsDBNull(1) ? "" : r.GetString(1);
-                    convs[r.GetString(0)] = kind switch
-                    {
-                        "dm" => "dm",
-                        "group_dm" => "group_dm",
-                        _ => "server:" + (r.IsDBNull(2) ? (r.IsDBNull(3) ? "unknown" : r.GetString(3)) : r.GetString(2)),
-                    };
-                }
-            }
+            if (AnalyticHelpers.GetPersonIdentityIds(conn, personId).Count == 0)
+                return Task.FromResult(new JObject(new JProperty("messages_analysed", 0)));
 
             int total = 0, killed = 0;
             var byFacet = new Dictionary<string, (int Total, int Killed)>();
-            foreach (var (convId, facet) in convs)
+            foreach (var t in AnalyticHelpers.LoadTurns(conn, personId, ct))
             {
-                ct.ThrowIfCancellationRequested();
-                using var cmd = conn.CreateCommand();
-                cmd.CommandText = "SELECT author_identity_id, sent_at FROM messages WHERE conversation_id=$c ORDER BY sent_at ASC";
-                cmd.Parameters.AddWithValue("$c", convId);
-                using var r = cmd.ExecuteReader();
-                string? prevAuthor = null;
-                long prevTs = 0;
-                while (r.Read())
-                {
-                    string author = r.GetString(0);
-                    long ts = r.GetInt64(1);
-                    if (prevAuthor != null && idents.Contains(prevAuthor) && !idents.Contains(author))
-                    {
-                        // Someone replied to them — count whether it took dead-air long.
-                        total++;
-                        bool died = ts - prevTs > DeadAirMs;
-                        if (died) killed++;
-                        var cur = byFacet.GetValueOrDefault(facet);
-                        byFacet[facet] = (cur.Total + 1, cur.Killed + (died ? 1 : 0));
-                    }
-                    prevAuthor = author;
-                    prevTs = ts;
-                }
-                // A conversation that ENDS on their message is the strongest kill signal.
-                if (prevAuthor != null && idents.Contains(prevAuthor))
-                {
-                    total++; killed++;
-                    var cur = byFacet.GetValueOrDefault(facet);
-                    byFacet[facet] = (cur.Total + 1, cur.Killed + 1);
-                }
+                if (t.NextAt.HasValue && t.NextIsOwn) continue; // they carried on themselves
+                // Someone replied: count whether it took dead-air long. A conversation that
+                // ENDS on their message is the strongest kill signal.
+                bool died = !t.NextAt.HasValue || t.NextAt.Value - t.SentAt > DeadAirMs;
+                total++;
+                if (died) killed++;
+                var cur = byFacet.GetValueOrDefault(t.Facet);
+                byFacet[t.Facet] = (cur.Total + 1, cur.Killed + (died ? 1 : 0));
             }
 
             var facets = new JObject();

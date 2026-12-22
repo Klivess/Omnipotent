@@ -22,60 +22,38 @@ namespace Omnipotent.Services.Omniscience.Analytics.Modules
         public Task<JObject> ComputeAsync(string personId, OmniscienceDb db, CancellationToken ct)
         {
             using var conn = db.Open();
-            var idents = new HashSet<string>(AnalyticHelpers.GetPersonIdentityIds(conn, personId));
-            if (idents.Count == 0) return Task.FromResult(new JObject(new JProperty("bursts", 0)));
-
-            var convs = new List<string>();
-            using (var cmd = conn.CreateCommand())
-            {
-                string inC = AnalyticHelpers.BindInClause(cmd, "i", idents.ToList());
-                cmd.CommandText = $"SELECT DISTINCT conversation_id FROM messages WHERE author_identity_id IN ({inC})";
-                using var r = cmd.ExecuteReader();
-                while (r.Read()) convs.Add(r.GetString(0));
-            }
+            if (AnalyticHelpers.GetPersonIdentityIds(conn, personId).Count == 0)
+                return Task.FromResult(new JObject(new JProperty("bursts", 0)));
 
             int bursts = 0;
             long totalBurstMessages = 0;
             int maxBurst = 0;
             var burstLengthCounts = new Dictionary<int, int>();
-            foreach (var convId in convs)
+            int currentRun = 0;
+            void Close()
             {
-                ct.ThrowIfCancellationRequested();
-                using var cmd = conn.CreateCommand();
-                cmd.CommandText = "SELECT author_identity_id, sent_at FROM messages WHERE conversation_id=$c ORDER BY sent_at ASC";
-                cmd.Parameters.AddWithValue("$c", convId);
-                using var r = cmd.ExecuteReader();
-                int currentRun = 0;
-                long lastTs = 0;
-                bool lastWasMine = false;
-                void Close()
-                {
-                    if (currentRun <= 0) return;
-                    bursts++;
-                    totalBurstMessages += currentRun;
-                    maxBurst = Math.Max(maxBurst, currentRun);
-                    int bucket = Math.Min(currentRun, 6);
-                    burstLengthCounts.TryGetValue(bucket, out int n);
-                    burstLengthCounts[bucket] = n + 1;
-                }
-                while (r.Read())
-                {
-                    bool mine = idents.Contains(r.GetString(0));
-                    long ts = r.GetInt64(1);
-                    if (mine && lastWasMine && ts - lastTs <= BurstGapMs)
-                    {
-                        currentRun++;
-                    }
-                    else
-                    {
-                        if (lastWasMine) Close();
-                        currentRun = mine ? 1 : 0;
-                    }
-                    lastWasMine = mine;
-                    lastTs = ts;
-                }
-                if (lastWasMine) Close();
+                if (currentRun <= 0) return;
+                bursts++;
+                totalBurstMessages += currentRun;
+                maxBurst = Math.Max(maxBurst, currentRun);
+                int bucket = Math.Min(currentRun, 6);
+                burstLengthCounts.TryGetValue(bucket, out int n);
+                burstLengthCounts[bucket] = n + 1;
             }
+            foreach (var t in AnalyticHelpers.LoadTurns(conn, personId, ct))
+            {
+                // Turns come conversation by conversation, so an own previous message is the turn just seen.
+                if (t.PreviousAt.HasValue && t.PreviousIsOwn && t.SentAt - t.PreviousAt.Value <= BurstGapMs)
+                {
+                    currentRun++;
+                }
+                else
+                {
+                    Close();
+                    currentRun = 1;
+                }
+            }
+            Close();
 
             double avgBurst = bursts == 0 ? 0 : (double)totalBurstMessages / bursts;
             return Task.FromResult(new JObject(

@@ -45,30 +45,37 @@ namespace Omnipotent.Services.Omniscience.Analytics.Modules
                     new JProperty("days_with_data", days.Count),
                     new JProperty("anomalies", new JArray())));
 
-            // Rolling stats: for each day, 7d window vs trailing 90d baseline.
-            var anomalies = new JArray();
+            // Rolling stats: for each day, 7d window vs trailing 90d baseline (ages 7 to 96 days).
+            // Days are in date order, so every bound only ever moves forward.
+            var dates = days.Select(x => DateTime.Parse(x.Day)).ToArray();
+            var anomalies = new List<(DateTime Date, JObject Entry)>();
             double currentZ = 0;
+            int winStart = 0, baseStart = 0; // the baseline ends where the 7d window starts
             for (int i = 0; i < days.Count; i++)
             {
-                var d = DateTime.Parse(days[i].Day);
-                var win7 = days.Where(x => { var xd = DateTime.Parse(x.Day); return xd <= d && (d - xd).TotalDays < 7; }).ToList();
-                var base90 = days.Where(x => { var xd = DateTime.Parse(x.Day); return xd < d && (d - xd).TotalDays is >= 7 and < 97; }).ToList();
-                if (win7.Count < 3 || base90.Count < 14) continue;
+                var d = dates[i];
+                while ((d - dates[winStart]).TotalDays >= 7) winStart++;
+                while (baseStart < winStart && (d - dates[baseStart]).TotalDays >= 97) baseStart++;
+                int winCount = i - winStart + 1, baseCount = winStart - baseStart;
+                if (winCount < 3 || baseCount < 14) continue;
 
-                double winAvg = win7.Average(x => x.Avg);
-                double baseAvg = base90.Average(x => x.Avg);
-                double baseStd = Math.Sqrt(base90.Average(x => Math.Pow(x.Avg - baseAvg, 2)));
+                double winSum = 0, baseSum = 0, baseSquares = 0;
+                for (int k = winStart; k <= i; k++) winSum += days[k].Avg;
+                for (int k = baseStart; k < winStart; k++) baseSum += days[k].Avg;
+                double winAvg = winSum / winCount;
+                double baseAvg = baseSum / baseCount;
+                for (int k = baseStart; k < winStart; k++) baseSquares += Math.Pow(days[k].Avg - baseAvg, 2);
+                double baseStd = Math.Sqrt(baseSquares / baseCount);
                 if (baseStd < 0.05) baseStd = 0.05;
                 double z = (winAvg - baseAvg) / baseStd;
                 if (i == days.Count - 1) currentZ = z;
 
-                if (Math.Abs(z) >= 1.5 && (anomalies.Count == 0 ||
-                    (DateTime.Parse(days[i].Day) - DateTime.Parse(anomalies.Last!.Value<string>("date")!)).TotalDays > 7))
+                if (Math.Abs(z) >= 1.5 && (anomalies.Count == 0 || (d - anomalies[^1].Date).TotalDays > 7))
                 {
-                    anomalies.Add(new JObject(
+                    anomalies.Add((d, new JObject(
                         new JProperty("date", days[i].Day),
                         new JProperty("direction", z > 0 ? "high" : "low"),
-                        new JProperty("z_score", Math.Round(z, 2))));
+                        new JProperty("z_score", Math.Round(z, 2)))));
                 }
             }
 
@@ -82,7 +89,7 @@ namespace Omnipotent.Services.Omniscience.Analytics.Modules
                 new JProperty("days_with_data", days.Count),
                 new JProperty("current_mood_z_score", Math.Round(currentZ, 2)),
                 new JProperty("current_mood_flag", currentZ <= -1.5 ? "low" : currentZ >= 1.5 ? "high" : "normal"),
-                new JProperty("anomalies", new JArray(anomalies.Reverse().Take(10).Reverse())),
+                new JProperty("anomalies", new JArray(anomalies.TakeLast(10).Select(a => a.Entry))),
                 new JProperty("daily_series", series)
             ));
         }

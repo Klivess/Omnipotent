@@ -64,6 +64,8 @@ namespace Omnipotent.Services.Omniscience.Analytics
 
         public async Task RunForPersonAsync(string personId, CancellationToken ct)
         {
+            // About 20 modules start from the person's full message history: read it once per run.
+            using var run = AnalyticRunScope.Begin(personId);
             foreach (var m in Modules)
             {
                 ct.ThrowIfCancellationRequested();

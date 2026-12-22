@@ -164,13 +164,14 @@ namespace Omnipotent.Services.Omniscience.Radar
         }
 
         /// <summary>
-        /// Merges aliases learned by the alias graph (nicknames people invent for Klives)
-        /// into the live set — radar v2: learned, not configured.
+        /// Replaces the aliases learned by the alias graph (nicknames people invent for Klives)
+        /// — radar v2: learned, not configured. One the graph no longer stands behind drops out.
         /// </summary>
-        public void AddLearnedAliases(IEnumerable<string> aliases)
+        public void SetLearnedAliases(IEnumerable<string> aliases)
         {
             lock (learnedAliases)
             {
+                learnedAliases.Clear();
                 foreach (var a in aliases)
                     if (!string.IsNullOrWhiteSpace(a)) learnedAliases.Add(a.Trim());
             }

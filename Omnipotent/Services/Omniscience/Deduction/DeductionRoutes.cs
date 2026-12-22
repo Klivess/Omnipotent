@@ -163,8 +163,13 @@ namespace Omnipotent.Services.Omniscience.Deduction
                     string action = body.Value<string>("action") ?? "";
                     if (suggestionId.Length == 0 || action is not ("accept" or "reject"))
                     { await req.ReturnResponse("suggestionId and action(accept|reject) required", code: HttpStatusCode.BadRequest); return; }
-                    await ResolveMergeSuggestionAsync(suggestionId, action == "accept");
+                    bool resolved = await ResolveMergeSuggestionAsync(service.Db, suggestionId, action == "accept");
                     OmniscienceRoutes.InvalidateCachePrefix("review/queue");
+                    if (!resolved)
+                    {
+                        await req.ReturnResponse("This suggestion is no longer open: it was already answered, or one of its entities has been merged away.", code: HttpStatusCode.Conflict);
+                        return;
+                    }
                     await req.ReturnResponse("{\"ok\":true}");
                 }
                 catch (Exception ex) { await Err(req, ex); }
@@ -300,9 +305,15 @@ namespace Omnipotent.Services.Omniscience.Deduction
                     string action = body.Value<string>("action") ?? "";
                     if (suggestionId.Length == 0 || action is not ("accept" or "reject"))
                     { await req.ReturnResponse("suggestionId and action(accept|reject) required", code: HttpStatusCode.BadRequest); return; }
-                    await ResolveLinkSuggestionAsync(suggestionId, action == "accept");
+                    await ResolveLinkSuggestionAsync(service.Db, suggestionId, action == "accept");
                     OmniscienceRoutes.InvalidateCachePrefix("identity-links");
                     OmniscienceRoutes.InvalidateCachePrefix("persons|");
+                    if (action == "accept")
+                    {
+                        OmniscienceRoutes.InvalidateCachePrefix("profile-targets");
+                        OmniscienceRoutes.InvalidateCachePrefix("stats/overview");
+                        service.RouteSnapshots.MarkDirty("stats/overview");
+                    }
                     await req.ReturnResponse("{\"ok\":true}");
                 }
                 catch (Exception ex) { await Err(req, ex); }
@@ -583,8 +594,8 @@ namespace Omnipotent.Services.Omniscience.Deduction
                        ea.canonical_name, ea.kind, eb.canonical_name, s.score, s.reason, s.created_at
                 FROM entity_merge_suggestions s
                 LEFT JOIN persons p ON p.person_id = s.owner_person_id
-                LEFT JOIN entities ea ON ea.entity_id = s.entity_id_a
-                LEFT JOIN entities eb ON eb.entity_id = s.entity_id_b
+                JOIN entities ea ON ea.entity_id = s.entity_id_a
+                JOIN entities eb ON eb.entity_id = s.entity_id_b
                 WHERE s.status='pending' ORDER BY s.score DESC, s.created_at DESC LIMIT 60";
             using var r = cmd.ExecuteReader();
             while (r.Read())
@@ -702,13 +713,13 @@ namespace Omnipotent.Services.Omniscience.Deduction
 
         // Accept = merge the two person records (keeping the lower id, the convention the
         // existing /persons/merge route uses) and recompute the kept person next pass.
-        private async Task ResolveLinkSuggestionAsync(string suggestionId, bool accept)
+        internal static async Task ResolveLinkSuggestionAsync(OmniscienceDb db, string suggestionId, bool accept)
         {
             string? a = null, b = null;
-            await service.Db.WriteLock.WaitAsync();
+            await db.WriteLock.WaitAsync();
             try
             {
-                using var conn = service.Db.Open();
+                using var conn = db.Open();
                 using var tx = conn.BeginTransaction();
                 using (var get = conn.CreateCommand())
                 {
@@ -747,6 +758,10 @@ namespace Omnipotent.Services.Omniscience.Deduction
                         c3.Parameters.AddWithValue("$drop", drop);
                         c3.ExecuteNonQuery();
                     }
+                    // person_message_counts only ever grows with new messages, so the moved ones are counted here.
+                    long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                    Analytics.ActivitySummaryStore.RebuildPerson(conn, tx, keep, now);
+                    Analytics.ActivitySummaryStore.RebuildPerson(conn, tx, drop, now);
                 }
 
                 using (var mark = conn.CreateCommand())
@@ -759,15 +774,19 @@ namespace Omnipotent.Services.Omniscience.Deduction
                 }
                 tx.Commit();
             }
-            finally { service.Db.WriteLock.Release(); }
+            finally { db.WriteLock.Release(); }
         }
 
-        private async Task ResolveMergeSuggestionAsync(string suggestionId, bool accept)
+        /// <summary>
+        /// Accept folds entity B into A. Returns false, changing nothing but the suggestion itself,
+        /// when it is no longer pending or one of its entities is already gone.
+        /// </summary>
+        internal static async Task<bool> ResolveMergeSuggestionAsync(OmniscienceDb db, string suggestionId, bool accept)
         {
-            await service.Db.WriteLock.WaitAsync();
+            await db.WriteLock.WaitAsync();
             try
             {
-                using var conn = service.Db.Open();
+                using var conn = db.Open();
                 using var tx = conn.BeginTransaction();
 
                 string? entityA = null, entityB = null;
@@ -780,7 +799,20 @@ namespace Omnipotent.Services.Omniscience.Deduction
                     if (r.Read()) { entityA = r.GetString(0); entityB = r.GetString(1); }
                 }
 
-                if (accept && entityA != null && entityB != null)
+                if (entityA == null || entityB == null) return false;
+
+                bool mergeable = true;
+                if (accept)
+                {
+                    using var exist = conn.CreateCommand();
+                    exist.Transaction = tx;
+                    exist.CommandText = "SELECT COUNT(*) FROM entities WHERE entity_id IN ($a,$b)";
+                    exist.Parameters.AddWithValue("$a", entityA);
+                    exist.Parameters.AddWithValue("$b", entityB);
+                    mergeable = Convert.ToInt64(exist.ExecuteScalar()) == 2; // also false when A is B
+                }
+
+                if (accept && mergeable)
                 {
                     // Fold B into A: combine mention counts/descriptors, repoint relationships.
                     using (var upd = conn.CreateCommand())
@@ -811,19 +843,58 @@ namespace Omnipotent.Services.Omniscience.Deduction
                         del.Parameters.AddWithValue("$b", entityB);
                         del.ExecuteNonQuery();
                     }
+                    RepointPendingMerges(conn, tx, suggestionId, entityB, entityA);
                 }
 
                 using (var mark = conn.CreateCommand())
                 {
                     mark.Transaction = tx;
                     mark.CommandText = "UPDATE entity_merge_suggestions SET status=$s WHERE suggestion_id=$id";
-                    mark.Parameters.AddWithValue("$s", accept ? "accepted" : "rejected");
+                    mark.Parameters.AddWithValue("$s", accept && mergeable ? "accepted" : "rejected");
                     mark.Parameters.AddWithValue("$id", suggestionId);
                     mark.ExecuteNonQuery();
                 }
                 tx.Commit();
+                return mergeable;
             }
-            finally { service.Db.WriteLock.Release(); }
+            finally { db.WriteLock.Release(); }
+        }
+
+        // The other pending suggestions that name the merged-away entity now concern the entity that
+        // took it over. One whose pair already has a suggestion, open or answered, is closed instead.
+        private static void RepointPendingMerges(Microsoft.Data.Sqlite.SqliteConnection conn,
+            Microsoft.Data.Sqlite.SqliteTransaction tx, string resolvedSuggestionId, string gone, string survivor)
+        {
+            var open = new List<(string Id, string Other)>();
+            using (var get = conn.CreateCommand())
+            {
+                get.Transaction = tx;
+                get.CommandText = @"SELECT suggestion_id, CASE WHEN entity_id_a=$gone THEN entity_id_b ELSE entity_id_a END
+                    FROM entity_merge_suggestions
+                    WHERE status='pending' AND suggestion_id<>$id AND (entity_id_a=$gone OR entity_id_b=$gone)";
+                get.Parameters.AddWithValue("$gone", gone);
+                get.Parameters.AddWithValue("$id", resolvedSuggestionId);
+                using var r = get.ExecuteReader();
+                while (r.Read()) open.Add((r.GetString(0), r.GetString(1)));
+            }
+
+            foreach (var (id, other) in open)
+            {
+                // Pairs are stored lower id first (GraphAssembler.SuggestEntityMergesAsync looks them up that way).
+                bool survivorFirst = string.CompareOrdinal(survivor, other) < 0;
+                using var upd = conn.CreateCommand();
+                upd.Transaction = tx;
+                upd.CommandText = @"UPDATE entity_merge_suggestions SET entity_id_a=$a, entity_id_b=$b,
+                        status=CASE WHEN $a=$b OR EXISTS (SELECT 1 FROM entity_merge_suggestions s
+                                WHERE s.suggestion_id<>$id
+                                  AND ((s.entity_id_a=$a AND s.entity_id_b=$b) OR (s.entity_id_a=$b AND s.entity_id_b=$a)))
+                            THEN 'rejected' ELSE status END
+                    WHERE suggestion_id=$id";
+                upd.Parameters.AddWithValue("$a", survivorFirst ? survivor : other);
+                upd.Parameters.AddWithValue("$b", survivorFirst ? other : survivor);
+                upd.Parameters.AddWithValue("$id", id);
+                upd.ExecuteNonQuery();
+            }
         }
 
         private async Task SetTierAsync(string personId, string tier)

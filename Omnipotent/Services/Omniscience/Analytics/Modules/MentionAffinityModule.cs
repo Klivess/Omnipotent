@@ -3,7 +3,6 @@ using Newtonsoft.Json.Linq;
 using System;
 using System.Collections.Generic;
 using System.Linq;
-using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -36,35 +35,72 @@ namespace Omnipotent.Services.Omniscience.Analytics.Modules
             var stats = new Dictionary<string, Stat>();
             var statsRecent = new Dictionary<string, Stat>();
             var cutoff90 = DateTime.UtcNow.AddDays(-90);
-            // Pre-compile regex per candidate name (cap to avoid pathological regex sets).
-            var regexes = candidates
-                .SelectMany(p => p.Names.Select(n => (p.PersonId, p.DisplayName, Name: n)))
-                .Where(x => x.Name.Length >= 3 && x.Name.Length <= 32)
-                .GroupBy(x => x.Name.ToLowerInvariant())
-                .Select(g => g.First())
-                .ToList();
+            var names = new NameMatcher(candidates
+                .SelectMany(p => p.Names.Select(n => (p.PersonId, p.DisplayName, Name: n))));
 
+            var hits = new SortedSet<int>();
             foreach (var m in msgs)
             {
                 if (string.IsNullOrWhiteSpace(m.Content)) continue;
-                string low = m.Content.ToLowerInvariant();
+                ct.ThrowIfCancellationRequested();
+                hits.Clear();
+                names.Find(m.Content.ToLowerInvariant(), hits);
+                if (hits.Count == 0) continue;
                 // Sentence-level sentiment of this message.
                 double sent = ScoreSentiment(m.Content);
-                foreach (var c in regexes)
+                foreach (int hit in hits)
                 {
-                    string needle = c.Name.ToLowerInvariant();
-                    if (!low.Contains(needle)) continue;
-                    if (!Regex.IsMatch(low, "(^|[^a-z0-9_])" + Regex.Escape(needle) + "($|[^a-z0-9_])")) continue;
-
-                    UpdateStat(stats, c.PersonId, c.DisplayName, sent, m.Content);
+                    var (id, displayName) = names.Owner(hit);
+                    UpdateStat(stats, id, displayName, sent, m.Content);
                     if (m.SentAt >= cutoff90)
-                        UpdateStat(statsRecent, c.PersonId, c.DisplayName, sent, m.Content);
+                        UpdateStat(statsRecent, id, displayName, sent, m.Content);
                 }
             }
 
             return Task.FromResult(new JObject(
                 new JProperty("liked_people", Rank(stats, 20)),
                 new JProperty("liked_people_recent_90d", Rank(statsRecent, 10))));
+        }
+
+        /// <summary>
+        /// Finds whole-word names in lower-cased text by looking up the text's own word-bounded
+        /// spans, so the cost depends on the message's length and not on how many names exist.
+        /// The first person to hold a name owns it.
+        /// </summary>
+        internal sealed class NameMatcher
+        {
+            private const int MinLength = 3, MaxLength = 32;
+            private readonly Dictionary<string, int> indexByName = new(StringComparer.Ordinal);
+            private readonly List<(string PersonId, string DisplayName)> owners = new();
+
+            internal NameMatcher(IEnumerable<(string PersonId, string DisplayName, string Name)> names)
+            {
+                foreach (var (personId, displayName, name) in names)
+                {
+                    if (name.Length is < MinLength or > MaxLength) continue;
+                    if (indexByName.TryAdd(name.ToLowerInvariant(), owners.Count)) owners.Add((personId, displayName));
+                }
+            }
+
+            internal (string PersonId, string DisplayName) Owner(int index) => owners[index];
+
+            internal void Find(string lowered, ISet<int> hits)
+            {
+                var lookup = indexByName.GetAlternateLookup<ReadOnlySpan<char>>();
+                for (int start = 0; start + MinLength <= lowered.Length; start++)
+                {
+                    if (start > 0 && IsWordChar(lowered[start - 1])) continue;
+                    int longest = Math.Min(MaxLength, lowered.Length - start);
+                    for (int length = MinLength; length <= longest; length++)
+                    {
+                        int end = start + length;
+                        if (end < lowered.Length && IsWordChar(lowered[end])) continue;
+                        if (lookup.TryGetValue(lowered.AsSpan(start, length), out int index)) hits.Add(index);
+                    }
+                }
+            }
+
+            private static bool IsWordChar(char c) => c is >= 'a' and <= 'z' or >= '0' and <= '9' or '_';
         }
 
         private static void UpdateStat(Dictionary<string, Stat> stats, string personId, string displayName, double sent, string content)

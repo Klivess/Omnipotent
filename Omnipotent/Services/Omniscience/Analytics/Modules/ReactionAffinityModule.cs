@@ -11,12 +11,14 @@ namespace Omnipotent.Services.Omniscience.Analytics.Modules
     /// <summary>
     /// Reaction affinity: who the person reacts to, who reacts to them, and with what.
     /// Reactions are emotional currency — a cheap, honest signal of who pays attention
-    /// to whom. Data comes from reaction_events (live capture + raw_json backfill).
+    /// to whom. Data comes from reaction_events (live capture + raw_json backfill), an
+    /// append-only log: a reaction counts only if the last event for that reactor,
+    /// message and emoji is not a removal.
     /// </summary>
     public class ReactionAffinityModule : IPersonAnalyticModule
     {
         public string Name => "reaction_affinity";
-        public int Version => 1;
+        public int Version => 2;
 
         public Task<JObject> ComputeAsync(string personId, OmniscienceDb db, CancellationToken ct)
         {
@@ -31,11 +33,15 @@ namespace Omnipotent.Services.Omniscience.Analytics.Modules
             using (var cmd = conn.CreateCommand())
             {
                 string inC = AnalyticHelpers.BindInClause(cmd, "u", userIds);
-                cmd.CommandText = $@"SELECT m.author_identity_id, r.emoji, COUNT(*)
-                    FROM reaction_events r
-                    JOIN messages m ON m.platform_message_id = r.platform_message_id AND m.platform = r.platform
-                    WHERE r.reactor_platform_user_id IN ({inC}) AND r.action != 'remove'
-                    GROUP BY m.author_identity_id, r.emoji";
+                // SQLite takes the other selected columns from the row that holds MAX(event_id).
+                cmd.CommandText = $@"SELECT m.author_identity_id, latest.emoji, COUNT(*)
+                    FROM (SELECT r.platform, r.platform_message_id, r.emoji, r.action, MAX(r.event_id)
+                          FROM reaction_events r
+                          WHERE r.reactor_platform_user_id IN ({inC})
+                          GROUP BY r.platform, r.platform_message_id, r.reactor_platform_user_id, r.emoji) latest
+                    JOIN messages m ON m.platform_message_id = latest.platform_message_id AND m.platform = latest.platform
+                    WHERE latest.action != 'remove'
+                    GROUP BY m.author_identity_id, latest.emoji";
                 using var r = cmd.ExecuteReader();
                 while (r.Read())
                 {
@@ -59,11 +65,14 @@ namespace Omnipotent.Services.Omniscience.Analytics.Modules
                 if (identIds.Count > 0)
                 {
                     string inI = AnalyticHelpers.BindInClause(cmd, "i", identIds);
-                    cmd.CommandText = $@"SELECT r.reactor_platform_user_id, r.emoji, SUM(r.count)
-                        FROM reaction_events r
-                        JOIN messages m ON m.platform_message_id = r.platform_message_id AND m.platform = r.platform
-                        WHERE m.author_identity_id IN ({inI}) AND r.action != 'remove'
-                        GROUP BY r.reactor_platform_user_id, r.emoji";
+                    cmd.CommandText = $@"SELECT latest.reactor_platform_user_id, latest.emoji, SUM(latest.count)
+                        FROM (SELECT r.reactor_platform_user_id, r.emoji, r.action, r.count, MAX(r.event_id)
+                              FROM reaction_events r
+                              JOIN messages m ON m.platform_message_id = r.platform_message_id AND m.platform = r.platform
+                              WHERE m.author_identity_id IN ({inI})
+                              GROUP BY r.platform, r.platform_message_id, r.reactor_platform_user_id, r.emoji) latest
+                        WHERE latest.action != 'remove'
+                        GROUP BY latest.reactor_platform_user_id, latest.emoji";
                     using var r = cmd.ExecuteReader();
                     while (r.Read())
                     {
