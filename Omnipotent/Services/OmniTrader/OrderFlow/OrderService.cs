@@ -398,7 +398,7 @@ namespace Omnipotent.Services.OmniTrader.OrderFlow
         {
             emergency.EnterSafeMode(
                 $"Order {order.ClientReference} has an unproven outcome at {order.Venue}",
-                "order-service", automatic: true);
+                "order-service", automatic: true, trigger: EmergencyControls.UnknownOrders);
             await alerts.CriticalAsync("orders", "Unknown live order outcome",
                 $"{order.Side} {order.Quantity} {order.VenueSymbol} at {order.Venue} could not be resolved: {reason}. "
                 + "Automation is blocked and this order will NOT be retried.",
@@ -968,9 +968,7 @@ namespace Omnipotent.Services.OmniTrader.OrderFlow
                     $"{order.ClientReference} resolved to {order.State}", null, ct);
                 // Automation stays blocked until *every* unknown clears, not just this one.
                 var remaining = await orderRepo.ListUnknownAsync(ct);
-                if (remaining.Count == 0 && emergency.SafeModeActive
-                    && (emergency.SafeModeReason?.Contains("unproven outcome", StringComparison.OrdinalIgnoreCase) ?? false))
-                    emergency.ExitSafeMode("reconciliation");
+                if (remaining.Count == 0) emergency.ConditionCleared(EmergencyControls.UnknownOrders, "reconciliation");
             }
 
             return order;

@@ -156,7 +156,7 @@ namespace Omnipotent.Services.OmniTrader.Ledger
                 // found; if the operator has since cleared safe mode, that was their decision.
                 if (freshMaterial > 0)
                     emergency.EnterSafeMode($"{run.MaterialBreaks} unresolved reconciliation break(s) at {adapter.Venue}",
-                        "reconciliation", automatic: true);
+                        "reconciliation", automatic: true, trigger: EmergencyControls.ReconciliationBreaks);
             }
             else
             {
@@ -594,9 +594,7 @@ namespace Omnipotent.Services.OmniTrader.Ledger
         {
             await repo.ResolveBreakAsync(breakId, $"{resolution} (by {who})", ct);
             int remaining = await ledger.CountMaterialBreaksAsync(ct);
-            if (remaining == 0 && emergency.SafeModeActive
-                && (emergency.SafeModeReason?.Contains("reconciliation break", StringComparison.OrdinalIgnoreCase) ?? false))
-                emergency.ExitSafeMode(who);
+            if (remaining == 0) emergency.ConditionCleared(EmergencyControls.ReconciliationBreaks, who);
             return true;
         }
 

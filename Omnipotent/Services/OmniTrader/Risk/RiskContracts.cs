@@ -150,6 +150,9 @@ namespace Omnipotent.Services.OmniTrader.Risk
         public decimal NetExposure { get; init; }
         public decimal Equity { get; init; }
         public decimal PeakEquity { get; init; }
+        /// <summary>False when part of the firm could not be valued, so <see cref="DrawdownPercent"/> says nothing:
+        /// it is then no proof that a drawdown is over.</summary>
+        public bool DrawdownMeasured { get; init; } = true;
         public decimal DailyRealizedPnL { get; init; }
         public Dictionary<string, decimal> ExposureByInstrument { get; init; } = new(StringComparer.OrdinalIgnoreCase);
         public Dictionary<VenueId, decimal> ExposureByVenue { get; init; } = new();

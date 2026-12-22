@@ -678,6 +678,7 @@ namespace Omnipotent.Services.OmniTrader.Portfolio
                 NetExposure = view.NetExposure,
                 Equity = view.TotalValue,
                 PeakEquity = view.DrawdownUnmeasured ? view.TotalValue : Math.Max(PeakEquity, view.TotalValue),
+                DrawdownMeasured = view.ValuationComplete && !view.DrawdownUnmeasured,
                 DailyRealizedPnL = view.RealizedPnLToday + view.CostsToday,
                 ExposureByInstrument = exposureByInstrument,
                 ExposureByVenue = byVenue,

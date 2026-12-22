@@ -94,7 +94,7 @@ namespace Omnipotent.Services.OmniTrader.Execution
                 if (errors != null && errors.Count > 0)
                 {
                     cause = string.Join(", ", errors);
-                    if (!errors.Any(e => IsAmbiguousError((string?)e)))
+                    if (errors.All(e => IsRefusal((string?)e)))
                     {
                         intent.Status = OrderStatus.Rejected;
                         intent.Error = cause;
@@ -111,7 +111,7 @@ namespace Omnipotent.Services.OmniTrader.Execution
                     return intent;
                 }
             }
-            catch (KrakenHttpException ex) when ((int)ex.StatusCode < 500)
+            catch (KrakenHttpException ex) when (IsRefusal(ex.StatusCode))
             {
                 // Refused before the matching engine saw it (auth, rate limit at the edge).
                 intent.Status = OrderStatus.Rejected;
@@ -129,18 +129,28 @@ namespace Omnipotent.Services.OmniTrader.Execution
                 cause = ex.Message;
             }
 
-            // Timeout, dropped connection, 5xx or EService:Unavailable: Kraken may have placed the
+            // Timeout, dropped connection, 408, 5xx or an error like EService:Unavailable: Kraken may have placed the
             // order. Never call that a rejection; look it up by cl_ord_id instead.
             return await ResolveAmbiguousSubmitAsync(intent, cause);
         }
 
-        // Kraken documents these as "the order may or may not have been placed".
-        private static bool IsAmbiguousError(string? error)
-            => error != null && (error.StartsWith("EService:Unavailable", StringComparison.OrdinalIgnoreCase)
-                || error.StartsWith("EService:Busy", StringComparison.OrdinalIgnoreCase)
-                || error.StartsWith("EGeneral:Internal error", StringComparison.OrdinalIgnoreCase));
+        /// <summary>Error categories Kraken puts in the <c>error</c> array of an answer it actually gave.</summary>
+        private static readonly System.Text.RegularExpressions.Regex KrakenError =
+            new(@"^E(General|API|Query|Order|Trade|Funding|Service|Session|Database|Auth):", System.Text.RegularExpressions.RegexOptions.Compiled);
 
-        private static readonly TimeSpan[] AmbiguousLookupDelays = { TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(3), TimeSpan.FromSeconds(6) };
+        /// <summary>Answers where Kraken itself does not know whether the order was placed.</summary>
+        private static readonly string[] AmbiguousErrors =
+            { "EGeneral:Internal", "EService:Timeout", "EService:Unavailable", "EService:Busy", "EDatabase:" };
+
+        /// <summary>Whether one error of an AddOrder answer proves that nothing was placed. The firm's venue
+        /// adapter judges by this too, so both treat the same answer alike.</summary>
+        internal static bool IsRefusal(string? error)
+            => error?.Trim() is { } e && KrakenError.IsMatch(e) && !AmbiguousErrors.Any(a => e.StartsWith(a, StringComparison.OrdinalIgnoreCase));
+
+        /// <summary>Whether an HTTP status proves the same: a 4xx, except 408, which may follow an order that was taken.</summary>
+        internal static bool IsRefusal(System.Net.HttpStatusCode status) => (int)status is >= 400 and < 500 and not 408;
+
+        internal TimeSpan[] AmbiguousLookupDelays { get; set; } = { TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(3), TimeSpan.FromSeconds(6) };
 
         private async Task<OrderIntent> ResolveAmbiguousSubmitAsync(OrderIntent intent, string cause)
         {

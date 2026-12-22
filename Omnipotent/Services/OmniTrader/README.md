@@ -733,7 +733,9 @@ proves which controls ran.
 
 `EmergencyControls` owns **safe mode** (firm-wide stop on new automated proposals) and scoped
 **kill switches** (`Firm | Venue | Account | Strategy`). `EvaluateAutomaticTriggers` trips safe mode on
-daily loss, drawdown, unknown orders, unresolved breaks or repeated rejections. Both are stored
+daily loss, drawdown, unknown orders, unresolved breaks or repeated rejections, and clears a safe mode it
+tripped once none of them is measured any more (a drawdown that cannot be measured stays). Safe mode set by
+hand, and every kill switch, stays until it is cleared by hand. Both are stored
 (`Risk/EmergencyStateStore.cs`) and put back as the first step of a start; when they cannot be read, the
 firm starts in safe mode.
 
@@ -742,15 +744,19 @@ sent, and with no stop or target attached) passes them, and is measured again wh
 when it is sent. For live sessions:
 
 - **Safe mode a check tripped** leaves a session armed. Entries are refused, exits and stops go out, and
-  entries resume when safe mode clears (`Execution/FirmGatedOrderRouter.cs`).
+  entries resume when safe mode clears (`Execution/FirmGatedOrderRouter.cs`). A drawdown alone does not refuse
+  them: it is measured on everything Klives owns, and sessions have their own loss and size caps.
 - **A kill switch, or safe mode set by hand,** disarms the sessions it covers; they stay disarmed until
   armed again. Stops resting at Kraken stay, but the strategy's own exits no longer go out, so a session that
   still holds something raises an alert naming the deployment and what it holds.
 - **An order that turns a position over** sends only the part that closes it when a limit, or a safe mode a
-  check tripped, refuses the rest. A close already sent and not booked yet is not closed again.
+  check tripped, refuses the rest, and sends it reduce-only. A close already sent and not booked yet is not
+  closed again.
 - **Firm gross and Kraken exposure limits** cover session orders that add exposure, by the net increase
-  (`Risk/SessionExposureGuard.cs`; setting `OmniTrader.FirmLimitsCoverLiveSessions`, on by default). Kraken
-  margin positions and session orders resting at Kraken are counted too. While Kraken cannot be read, what
+  (`Risk/SessionExposureGuard.cs`; setting `OmniTrader.FirmLimitsCoverLiveSessions`, on by default). They count
+  positions the platform has booked fills on and what live sessions hold (`Risk/PlatformExposure.cs`), not the
+  coins and shares Klives owns anyway. Kraken margin positions and session orders resting at Kraken are counted
+  too. While Kraken cannot be read, what
   sessions sent keeps counting, and after 20 minutes entries are refused until it can be.
 
 It deliberately **does not close positions**. Killing automation and unwinding a book are different

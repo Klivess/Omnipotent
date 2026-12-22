@@ -11,9 +11,9 @@ namespace Omnipotent.Services.OmniTrader.Sessions
     /// trading every bar after Klives stopped trading on the Risk page. Each session asks here before
     /// every order and disarms itself when it was stopped on purpose: by a kill switch that covers it, or by
     /// safe mode set by hand.
-    /// <para>Safe mode a check tripped does not disarm anything. It often clears itself minutes later, and a
+    /// <para>Safe mode a check tripped does not disarm anything. It clears itself once its cause is gone, and a
     /// disarmed deployment can neither exit nor resume. <see cref="Execution.FirmGatedOrderRouter"/> holds back
-    /// what adds exposure while it lasts.</para>
+    /// what adds exposure while it lasts, except for a drawdown of the whole firm, which stops no session.</para>
     /// <para>The firm layer attaches its controls when it is built; until then nothing is blocked, as before.</para>
     /// </summary>
     public static class LiveOrderGate

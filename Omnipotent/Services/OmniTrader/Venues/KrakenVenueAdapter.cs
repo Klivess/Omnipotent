@@ -428,7 +428,7 @@ namespace Omnipotent.Services.OmniTrader.Venues
                 }
                 MarkChannel(privateHealth, true, null);
                 if (string.IsNullOrWhiteSpace(intent.ExchangeOrderId))
-                    return VenueSubmissionResult.Unknown("Kraken accepted the request but returned no txid", clientReference);
+                    return VenueSubmissionResult.Unknown(intent.Error ?? "Kraken accepted the request but returned no txid", clientReference);
                 return VenueSubmissionResult.Accepted(intent.ExchangeOrderId!, clientReference);
             }
             catch (Exception ex)
@@ -573,16 +573,6 @@ namespace Omnipotent.Services.OmniTrader.Venues
             return null;
         }
 
-        /// <summary>
-        /// Error categories Kraken puts in the <c>error</c> array of an answer it actually gave.
-        /// </summary>
-        private static readonly System.Text.RegularExpressions.Regex KrakenError =
-            new(@"^E(General|API|Query|Order|Trade|Funding|Service|Session|Database|Auth):", System.Text.RegularExpressions.RegexOptions.Compiled);
-
-        /// <summary>Answers where Kraken itself does not know whether the order was placed.</summary>
-        private static readonly string[] AmbiguousKrakenErrors =
-            { "EGeneral:Internal", "EService:Timeout", "EService:Unavailable", "EService:Busy", "EDatabase:" };
-
         /// <summary>The message KrakenOrderRouter gives a non-2xx answer to AddOrder; the group is the
         /// <see cref="System.Net.HttpStatusCode"/>.</summary>
         private static readonly System.Text.RegularExpressions.Regex AddOrderHttpFailure =
@@ -597,15 +587,8 @@ namespace Omnipotent.Services.OmniTrader.Venues
             var http = AddOrderHttpFailure.Match(error);
             if (http.Success)
                 return Enum.TryParse<System.Net.HttpStatusCode>(http.Groups[1].Value, out var status)
-                    && (int)status is >= 400 and < 500 and not 408;
-            foreach (var part in error.Split(", ", StringSplitOptions.RemoveEmptyEntries))
-            {
-                string e = part.Trim();
-                if (!KrakenError.IsMatch(e)) return false;
-                if (AmbiguousKrakenErrors.Any(a => e.StartsWith(a, StringComparison.OrdinalIgnoreCase)))
-                    return false;
-            }
-            return true;
+                    && KrakenOrderRouter.IsRefusal(status);
+            return error.Split(", ", StringSplitOptions.RemoveEmptyEntries).All(KrakenOrderRouter.IsRefusal);
         }
 
         /// <summary>USD value of one unit of a cash currency, or 0 when no rate can be found. Dollar

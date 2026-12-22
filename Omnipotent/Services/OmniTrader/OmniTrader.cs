@@ -63,6 +63,9 @@ namespace Omnipotent.Services.OmniTrader
         // switches. firmReady is false until the firm layer has started, and again once it stops.
         private FirmGatedOrderRouter? sessionRouter;
         private volatile bool firmReady;
+        private readonly object firmLock = new();
+        /// <summary>Cancelled as soon as what this start built is being stopped.</summary>
+        private CancellationTokenSource? engineLifetime;
 
         /// <summary>The trading operating system layered over the strategy engine: venues, instruments,
         /// risk, order flow, ledger, reconciliation, journal, research and operations.</summary>
@@ -185,6 +188,8 @@ namespace Omnipotent.Services.OmniTrader
                 // sessions above all) is stopped before a new engine recovers the same deployments,
                 // and the quit hook stops it on the way down.
                 await ShutdownEngineAsync();
+                var lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken.Token);
+                lock (firmLock) engineLifetime = lifetime;
                 ServiceQuitRequest += OnQuit;
 
                 Db = new OmniTraderDb();
@@ -268,16 +273,14 @@ namespace Omnipotent.Services.OmniTrader
                 Firm.Reconciliation.Engine = new EngineActivity(OrderRepo, Firm.Instruments);
                 firmRoutes = new FirmRoutes(this);
                 await firmRoutes.RegisterAsync();
+                var firm = Firm;
                 bool firmStarted = false;
-                try
-                {
-                    await Firm.StartAsync();
-                    firmStarted = true;
-                    firmReady = true;
-                }
+                try { firmStarted = await StartFirmAsync(firm, lifetime.Token); }
                 catch (Exception ex)
                 {
-                    await ServiceLogError(ex, "Firm layer failed to start, trading authority is unavailable");
+                    await ServiceLogError(ex, "Firm layer failed to start: live sessions cannot open positions until it has. Trying again in the background");
+                    _ = RetryAsync(async ct => { if (await StartFirmAsync(firm, ct)) { StartFirmSnapshots(); await ServiceLog("Firm layer started."); } },
+                        e => _ = ServiceLogError(e, "Firm layer failed to start again"), Task.Delay, lifetime.Token);
                 }
 
                 terminalRoutes = new TerminalRoutes(this);
@@ -285,13 +288,10 @@ namespace Omnipotent.Services.OmniTrader
 
                 // The command-centre view is built independently of HTTP requests. Keep
                 // the last completed snapshot available while the next refresh runs.
-                if (firmStarted)
-                {
-                    firmRoutes.StartOverviewSnapshotLoop(cancellationToken.Token);
-                    firmRoutes.StartRiskSnapshotLoop(cancellationToken.Token);
-                }
+                if (firmStarted) StartFirmSnapshots();
 
                 await SessionManager.RecoverAsync(cancellationToken.Token);
+                _ = PrepareSessionLimitsAsync(firm, lifetime.Token);
                 routes.StartListSnapshotLoops(cancellationToken.Token);
                 AlphaLab?.Start(cancellationToken.Token);
                 MarketAlerts.Start(cancellationToken.Token);
@@ -305,6 +305,52 @@ namespace Omnipotent.Services.OmniTrader
             {
                 await ServiceLogError(ex, "OmniTrader startup failed");
             }
+        }
+
+        // ── starting the firm layer ───────────────────────────────────────────────
+
+        /// <summary>Starts the firm layer and lets sessions trade under it. False when it was stopped meanwhile.</summary>
+        private async Task<bool> StartFirmAsync(FirmContext firm, CancellationToken ct)
+        {
+            await firm.StartAsync(ct);
+            lock (firmLock)
+                if (!ct.IsCancellationRequested && ReferenceEquals(Firm, firm)) return firmReady = true;
+            await firm.DisposeAsync();
+            return false;
+        }
+
+        private void StartFirmSnapshots()
+        {
+            firmRoutes.StartOverviewSnapshotLoop(cancellationToken.Token);
+            firmRoutes.StartRiskSnapshotLoop(cancellationToken.Token);
+        }
+
+        private static readonly TimeSpan[] FirmRetryDelays = { TimeSpan.FromSeconds(30), TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(5) };
+
+        /// <summary>Tries again after 30 seconds, a minute, and then every five minutes until it succeeds or is cancelled.</summary>
+        internal static async Task RetryAsync(Func<CancellationToken, Task> attempt, Action<Exception> failed,
+            Func<TimeSpan, CancellationToken, Task> delay, CancellationToken ct)
+        {
+            for (int i = 0; !ct.IsCancellationRequested; i++)
+            {
+                try
+                {
+                    await delay(FirmRetryDelays[Math.Min(i, FirmRetryDelays.Length - 1)], ct);
+                    await attempt(ct);
+                    return;
+                }
+                catch (Exception) when (ct.IsCancellationRequested) { return; }
+                catch (Exception ex) { failed(ex); }
+            }
+        }
+
+        /// <summary>The recovered sessions' holdings are known from here on, so the limits they trade under can be read.</summary>
+        private async Task PrepareSessionLimitsAsync(FirmContext firm, CancellationToken ct)
+        {
+            if (!firmReady) return; // its start takes the reading
+            try { await firm.SessionLimits.PrepareAsync(ct); }
+            catch (Exception ex) when (!ct.IsCancellationRequested) { await ServiceLogError(ex, "the live sessions' exposure limits could not be read yet"); }
+            catch (Exception) { }
         }
 
         /// <summary>The firm's exposure limits for live sessions, or null when Klives has taken sessions out of them.</summary>
@@ -340,7 +386,11 @@ namespace Omnipotent.Services.OmniTrader
         /// </summary>
         private async Task ShutdownEngineAsync()
         {
-            firmReady = false;
+            lock (firmLock)
+            {
+                firmReady = false;
+                engineLifetime?.Cancel();
+            }
             var sessions = SessionManager;
             if (sessions != null)
             {

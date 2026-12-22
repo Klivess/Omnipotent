@@ -12,7 +12,8 @@ namespace Omnipotent.Services.OmniTrader.Risk
     /// Only the part of an order that adds exposure is measured, and only the order that would pass a limit
     /// is refused: the session stays armed. It works from the last reading (<see cref="Observe"/>) plus what
     /// sessions have sent since, because reading every venue takes longer than a strategy may wait. A
-    /// reading is the firm's valuation and what that does not contain: Kraken's margin positions, and the
+    /// reading is what the platform itself holds (<see cref="PlatformExposure"/>; Klives's own coins and shares are
+    /// not the sessions' to be limited by) and what that does not contain: Kraken's margin positions, and the
     /// orders sessions have resting there. Where timing leaves a doubt, something is counted twice until the
     /// next reading rather than not at all. Cash is not checked here: Kraken refuses an order the account
     /// cannot pay for. Loss and drawdown limits reach sessions through safe mode.
@@ -55,7 +56,7 @@ namespace Omnipotent.Services.OmniTrader.Risk
             internal decimal Counted => Freed > 0m ? -Freed : UnitValue * Math.Max(0m, HeldAfter(Fills) - HeldAfter(FilledAtReading));
         }
 
-        private sealed record Reading(RiskPortfolioState Portfolio, DateTime TakenUtc,
+        private sealed record Reading(RiskPortfolioState Portfolio, decimal Gross, decimal AtKraken, DateTime TakenUtc,
             IReadOnlyList<(string Currency, decimal Amount)> Beyond, IReadOnlyList<OrderRequest> Resting);
 
         /// <param name="read">Reads everything now and hands it to <see cref="Observe"/>, for when the
@@ -77,13 +78,14 @@ namespace Omnipotent.Services.OmniTrader.Risk
         /// what sessions sent goes on counting. An order is dropped once it was answered before the
         /// reconciliation began and is not working any more, because what it filled is in what was read since.
         /// </summary>
-        public bool Observe(RiskPortfolioState portfolio, ReconciliationRun? kraken, IReadOnlyList<VenueMarginPosition>? margin)
+        /// <param name="platform">What the platform holds of the valuation; without it the whole valuation counts.</param>
+        public bool Observe(RiskPortfolioState portfolio, ReconciliationRun? kraken, IReadOnlyList<VenueMarginPosition>? margin, PlatformExposure? platform = null)
         {
             if (kraken == null || kraken.Error != null || margin == null
                 || !kraken.CheckedKinds.Contains(BreakKind.Position) || !kraken.CheckedKinds.Contains(BreakKind.Order)) return false;
 
             var beyond = margin.Select(p => (p.QuoteCurrency, p.Notional)).ToList();
-            foreach (var (instrumentId, value) in kraken.UnbookedValue)
+            foreach (var (instrumentId, value) in kraken.UnbookedValue.Where(u => platform == null || platform.IsTraded(u.Key)))
                 beyond.Add((instruments.Get(instrumentId)?.QuoteCurrency ?? "USD", value));
 
             lock (sync)
@@ -98,11 +100,28 @@ namespace Omnipotent.Services.OmniTrader.Risk
                         c.FilledAtReading = Math.Min(c.Fills, working.FilledQuantity);
                         return false;
                     }
-                    if (c.AnsweredUtc is not { } answered || answered >= kraken.StartedUtc) return false;
-                    return c.ExchangeOrderId != null || answered + LateArrival < kraken.StartedUtc;
+                    if (c.AnsweredUtc is { } answered && answered < kraken.StartedUtc
+                        && (c.ExchangeOrderId != null || answered + LateArrival < kraken.StartedUtc)) return true;
+                    c.FilledAtReading = 0m; // counted in full from here on
+                    return false;
                 });
                 var resting = kraken.EngineWorking.Where(o => !changes.Any(c => IsOrder(o, c)));
-                last = new Reading(portfolio, DateTime.UtcNow, beyond, AddingExposure(resting, margin));
+                var adding = AddingExposure(resting, margin);
+                decimal gross = portfolio.GrossExposure, atKraken = portfolio.ExposureByVenue.GetValueOrDefault(VenueId.Kraken);
+                if (platform != null)
+                {
+                    (gross, atKraken) = (platform.Gross, platform.AtKraken);
+                    foreach (var (symbol, quantity, unitValue) in platform.HeldBySessions(kraken.Working,
+                        id => changes.Any(c => c.IntentId == id), kraken.UnbookedValue.Keys))
+                    {
+                        gross += quantity * unitValue;
+                        atKraken += quantity * unitValue;
+                        // Not valued with the rest: priced when an order is measured.
+                        if (unitValue <= 0m)
+                            adding.Add(new OrderRequest { IntentId = "held:" + symbol, Side = OrderSide.Buy, Type = OrderType.Market, Symbol = symbol, Qty = quantity });
+                    }
+                }
+                last = new Reading(portfolio, gross, atKraken, DateTime.UtcNow, beyond, adding);
             }
             return true;
         }
@@ -179,11 +198,11 @@ namespace Omnipotent.Services.OmniTrader.Risk
                     // A reading that came in meanwhile dropped changes that this one does not contain.
                     if (!ReferenceEquals(last, current)) continue;
                     var cap = limits();
-                    decimal atVenue = current.Portfolio.ExposureByVenue.GetValueOrDefault(VenueId.Kraken);
+                    decimal atVenue = current.AtKraken;
                     // Closes make no more room than there was exposure at Kraken.
                     var change = new Change { IntentId = request.IntentId, Closing = closingQuantity, Fills = request.Qty, UnitValue = unitValue.Value };
                     decimal more = Math.Max(-atVenue, beyond.Value + changes.Sum(c => c.Counted)) + change.Counted;
-                    decimal gross = current.Portfolio.GrossExposure + more;
+                    decimal gross = current.Gross + more;
                     decimal venue = atVenue + more;
                     if (gross <= cap.MaxGrossExposure && venue <= cap.MaxVenueExposure)
                     {
@@ -242,6 +261,9 @@ namespace Omnipotent.Services.OmniTrader.Risk
             }
             catch (Exception) { /* the next reading shows it */ }
         }
+
+        /// <summary>Take a reading now if there is none, so that the first order does not have to wait for it.</summary>
+        public Task PrepareAsync(CancellationToken ct = default) => CurrentAsync(ct);
 
         private async Task<Reading?> CurrentAsync(CancellationToken ct)
         {

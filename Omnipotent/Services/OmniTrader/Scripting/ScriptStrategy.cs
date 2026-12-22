@@ -130,6 +130,10 @@ namespace Omnipotent.Services.OmniTrader.Scripting
         private Dictionary<DateTime, int>? primedIndex;
         private BarSeries? bars;
         private int i;
+        // Bars seen so far. The same as i in a backtest; paper and live keep a capped history (oldest bars dropped
+        // past 5,000), where i stops growing.
+        private int clock;
+        private DateTime? clockBar;
         private readonly Dictionary<string, double[]> cache = new(StringComparer.Ordinal);
         private readonly Dictionary<string, CompiledFormula> formulas = new(StringComparer.Ordinal);
         private readonly List<OrderRequest> pending = new();
@@ -162,25 +166,40 @@ namespace Omnipotent.Services.OmniTrader.Scripting
             if (primedBars != null && primedIndex != null && primedIndex.TryGetValue(candle.Timestamp, out var idx))
             {
                 if (!ReferenceEquals(bars, primedBars)) { bars = primedBars; cache.Clear(); }
-                i = idx;
+                i = clock = idx;
             }
             else
             {
                 bars = BarSeries.From(History, CandleClock.BarsPerYear(interval, !MarketDataRouter.UsesEquityFeed(TradeSymbol, Venues.AssetClass.Unknown)));
                 cache.Clear();
                 i = bars.Count - 1;
+                AdvanceClock();
             }
             if (IsFlat) entryBar = -1;
-            else if (entryBar < 0) entryBar = i;
+            else if (entryBar < 0) entryBar = clock;
 
             pending.Clear();
             ScriptGuard.Run(OnBar);
             foreach (var order in pending.ToList())
             {
                 var intent = await SubmitOrder(order, ct);
-                if (intent.Status != OrderStatus.Rejected && order.Type == OrderType.Market && IsEntry(order)) entryBar = i;
+                if (intent.Status != OrderStatus.Rejected && order.Type == OrderType.Market && IsEntry(order)) entryBar = clock;
             }
             pending.Clear();
+        }
+
+        private void AdvanceClock()
+        {
+            if (History.Count == 0) return;
+            var last = History[^1].Timestamp;
+            if (clockBar is not { } seen) clock = History.Count - 1;
+            else if (seen != last)
+            {
+                int at = History.Count - 1;
+                while (at >= 0 && History[at].Timestamp > seen) at--;
+                clock += at >= 0 ? History.Count - 1 - at : 1;
+            }
+            clockBar = last;
         }
 
         public sealed override Task OnOrderFilled(FillEvent fill, CancellationToken ct)
@@ -196,7 +215,8 @@ namespace Omnipotent.Services.OmniTrader.Scripting
         private BarSeries B => bars ?? throw new InvalidOperationException("No bars yet.");
         private double Ago(double[] s, int ago) => ago < 0 ? throw new ArgumentException("ago must be ≥ 0") : i - ago >= 0 ? s[i - ago] : double.NaN;
 
-        protected int CurrentBar => i;
+        protected int CurrentBar => clock;
+        /// <summary>Bars available to look back on.</summary>
         protected int BarCount => i + 1;
         protected DateTime Time => B.Time[i];
         protected double Open => B.Open[i];
@@ -277,7 +297,7 @@ namespace Omnipotent.Services.OmniTrader.Scripting
         protected bool IsShort => PositionSize < 0;
         protected bool IsFlat => PositionSize == 0;
         protected double EntryPrice => (double)(Position?.AveragePrice ?? 0m);
-        protected int BarsInTrade => IsFlat || entryBar < 0 ? 0 : i - entryBar;
+        protected int BarsInTrade => IsFlat || entryBar < 0 ? 0 : clock - entryBar;
         protected double OpenProfitPct => IsFlat || EntryPrice <= 0 ? 0 : (Close / EntryPrice - 1) * 100 * Math.Sign(PositionSize);
         protected double Cash => (double)QuoteBalance;
         protected double AccountEquity => (double)Equity;

@@ -237,6 +237,7 @@ namespace Omnipotent.Services.OmniTrader.Sessions
             return adopted;
         }
 
+        LiveBook ILiveSession.CaptureBook() => CaptureBook();
         internal LiveBook CaptureBook()
         {
             lock (desk!.BookLock)

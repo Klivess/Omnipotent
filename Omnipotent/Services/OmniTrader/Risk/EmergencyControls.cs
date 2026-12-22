@@ -29,6 +29,8 @@ namespace Omnipotent.Services.OmniTrader.Risk
         public string? SafeModeTrigger { get; set; }
         /// <summary>Automatic checks already recorded in this safe-mode episode.</summary>
         public List<string> SafeModeKinds { get; set; } = new();
+        /// <summary>The automatic checks still breached, and why.</summary>
+        public Dictionary<string, string> SafeModeConditions { get; set; } = new();
     }
 
     /// <summary>
@@ -51,6 +53,17 @@ namespace Omnipotent.Services.OmniTrader.Risk
         /// <summary>Which automatic check the reason came from ("daily_loss", "drawdown", …); null when set by hand.</summary>
         public string? SafeModeTrigger { get; private set; }
         private readonly HashSet<string> safeModeKinds = new(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>The checks in <see cref="EvaluateAutomaticTriggers"/>. Whoever finds one of them breached first
+        /// passes the same name, so that the check can later say it no longer is.</summary>
+        public const string DailyLoss = "daily_loss", Drawdown = "drawdown", UnknownOrders = "unknown_orders",
+            ReconciliationBreaks = "reconciliation_breaks", RepeatedRejections = "repeated_rejections";
+
+        private sealed record Condition(string Reason, string By, DateTime SeenUtc);
+        /// <summary>The automatic checks breached right now. <see cref="SafeModeReason"/> names only one of them.</summary>
+        private readonly Dictionary<string, Condition> conditions = new(StringComparer.OrdinalIgnoreCase);
+        /// <summary>Whether one of them stops live sessions too (see <see cref="IsSessionBlocked"/>); stored when it changes.</summary>
+        private bool HoldsSessions => conditions.Keys.Any(k => !string.Equals(k, Drawdown, StringComparison.OrdinalIgnoreCase));
         private readonly object safeModeLock = new();
 
         /// <summary>
@@ -74,7 +87,8 @@ namespace Omnipotent.Services.OmniTrader.Risk
                     SafeModeSinceUtc = SafeModeSinceUtc,
                     SafeModeTriggeredBy = SafeModeTriggeredBy,
                     SafeModeTrigger = SafeModeTrigger,
-                    SafeModeKinds = safeModeKinds.ToList()
+                    SafeModeKinds = safeModeKinds.ToList(),
+                    SafeModeConditions = conditions.ToDictionary(c => c.Key, c => c.Value.Reason)
                 };
         }
 
@@ -84,7 +98,8 @@ namespace Omnipotent.Services.OmniTrader.Risk
             foreach (var s in state.Switches) switches.TryAdd(s.Key, s);
             lock (safeModeLock)
             {
-                if (state.SafeModeActive && !SafeModeActive)
+                // A stored hold set by hand takes the place of an automatic one, which would clear itself.
+                if (state.SafeModeActive && (!SafeModeActive || state.SafeModeTrigger == null && SafeModeTrigger != null))
                 {
                     SafeModeActive = true;
                     SafeModeReason = state.SafeModeReason;
@@ -92,6 +107,10 @@ namespace Omnipotent.Services.OmniTrader.Risk
                     SafeModeTriggeredBy = state.SafeModeTriggeredBy;
                     SafeModeTrigger = state.SafeModeTrigger;
                     safeModeKinds.UnionWith(state.SafeModeKinds);
+                    foreach (var (kind, reason) in state.SafeModeConditions)
+                        conditions.TryAdd(kind, new Condition(reason, state.SafeModeTriggeredBy ?? "", DateTime.MinValue));
+                    if (state.SafeModeTrigger != null) // stored before the conditions were
+                        conditions.TryAdd(state.SafeModeTrigger, new Condition(state.SafeModeReason ?? "", state.SafeModeTriggeredBy ?? "", DateTime.MinValue));
                 }
             }
             if (state.Switches.Count > 0 || state.SafeModeActive)
@@ -117,7 +136,8 @@ namespace Omnipotent.Services.OmniTrader.Risk
         public IReadOnlyList<KillSwitch> Active => switches.Values.OrderByDescending(s => s.TriggeredUtc).ToList();
 
         /// <summary>
-        /// Trip safe mode. Automated proposals stop firm-wide until it is explicitly cleared.
+        /// Trip safe mode. Automated proposals stop firm-wide until it is cleared: by hand when it was set by
+        /// hand, otherwise as soon as no automatic check is breached any more.
         ///
         /// Several automatic checks repeat for as long as their condition lasts, some describing the
         /// same condition in different words. While safe mode is on, each kind of check
@@ -129,8 +149,15 @@ namespace Omnipotent.Services.OmniTrader.Risk
         {
             lock (safeModeLock)
             {
-                if (SafeModeActive && SafeModeReason == reason) return;
                 string? kind = automatic ? trigger ?? triggeredBy : null;
+                if (kind != null)
+                {
+                    bool held = HoldsSessions;
+                    conditions[kind] = new Condition(reason, triggeredBy, DateTime.UtcNow);
+                    if (SafeModeActive && held != HoldsSessions) QueuePersist();
+                }
+                // Set by hand over an automatic hold, the same words still make it a hold that stays.
+                if (SafeModeActive && SafeModeReason == reason && (kind != null || SafeModeTrigger == null)) return;
                 if (SafeModeActive && kind != null)
                 {
                     bool firstOfKind = safeModeKinds.Add(kind);
@@ -162,13 +189,53 @@ namespace Omnipotent.Services.OmniTrader.Risk
             lock (safeModeLock)
             {
                 if (!SafeModeActive) return;
-                SafeModeActive = false;
-                was = SafeModeReason ?? "";
-                SafeModeReason = null;
-                SafeModeSinceUtc = null;
-                SafeModeTriggeredBy = null;
-                SafeModeTrigger = null;
-                safeModeKinds.Clear();
+                was = Clear();
+            }
+            onChange?.Invoke("safe_mode_cleared", $"cleared by {clearedBy} (was: {was})");
+            QueuePersist();
+        }
+
+        // Call under the lock. Returns the reason it had.
+        private string Clear()
+        {
+            string was = SafeModeReason ?? "";
+            SafeModeActive = false;
+            SafeModeReason = null;
+            SafeModeSinceUtc = null;
+            SafeModeTriggeredBy = null;
+            SafeModeTrigger = null;
+            safeModeKinds.Clear();
+            conditions.Clear();
+            return was;
+        }
+
+        /// <summary>One automatic check is known not to be breached any more. Safe mode ends with the last of
+        /// them; one set by hand stays.</summary>
+        public void ConditionCleared(string trigger, string clearedBy)
+            => DropConditions((kind, _) => string.Equals(kind, trigger, StringComparison.OrdinalIgnoreCase), clearedBy);
+
+        private void DropConditions(Func<string, Condition, bool> gone, string clearedBy)
+        {
+            string was;
+            lock (safeModeLock)
+            {
+                bool held = HoldsSessions;
+                foreach (var kind in conditions.Where(c => gone(c.Key, c.Value)).Select(c => c.Key).ToList()) conditions.Remove(kind);
+                if (!SafeModeActive) return;
+                if (SafeModeTrigger == null || conditions.Count > 0)
+                {
+                    // The reason shown is one that still holds.
+                    if (SafeModeTrigger != null && !conditions.ContainsKey(SafeModeTrigger))
+                    {
+                        var (kind, left) = conditions.First();
+                        SafeModeTrigger = kind;
+                        SafeModeReason = left.Reason;
+                        SafeModeTriggeredBy = left.By;
+                    }
+                    if (held != HoldsSessions) QueuePersist();
+                    return;
+                }
+                was = Clear();
             }
             onChange?.Invoke("safe_mode_cleared", $"cleared by {clearedBy} (was: {was})");
             QueuePersist();
@@ -209,6 +276,23 @@ namespace Omnipotent.Services.OmniTrader.Risk
         }
 
         /// <summary>
+        /// Whether a live engine session may not open or add exposure. As <see cref="IsBlocked(VenueId, string?, string?, out string?)"/>,
+        /// except that drawdown alone does not stop one: it is measured on everything Klives owns, his own coins
+        /// and shares included, and can last for months, while a session has its own loss and size caps.
+        /// </summary>
+        public bool IsSessionBlocked(VenueId venue, string? accountId, string? strategyId, out string? reason)
+        {
+            lock (safeModeLock)
+                if (SafeModeActive)
+                {
+                    if (SafeModeTrigger == null || conditions.Count == 0) { reason = SafeModeReason ?? "safe mode active"; return true; }
+                    foreach (var (kind, condition) in conditions)
+                        if (!string.Equals(kind, Drawdown, StringComparison.OrdinalIgnoreCase)) { reason = condition.Reason; return true; }
+                }
+            return IsSwitchedOff(venue, accountId, strategyId, out reason);
+        }
+
+        /// <summary>
         /// Whether someone stopped this scope on purpose: a kill switch that covers it, or safe mode set by
         /// hand. Safe mode a check tripped does not count: it comes and goes with its condition, so it
         /// holds back new exposure while it lasts and switches nothing off.
@@ -239,26 +323,33 @@ namespace Omnipotent.Services.OmniTrader.Risk
             return false;
         }
 
-        /// <summary>Evaluate the automatic safe-mode triggers (the scheduled reconciliation pass calls
-        /// it); trips once per check while that check stays breached.</summary>
-        public void EvaluateAutomaticTriggers(RiskPortfolioState portfolio, RiskOperationalState ops, RiskLimits limits)
+        /// <summary>
+        /// Evaluate the automatic safe-mode triggers (the scheduled reconciliation pass calls it). Trips once per
+        /// check while that check stays breached, and ends an automatic safe mode when none is breached any more.
+        /// </summary>
+        /// <param name="measuredFromUtc">When reading these figures began. What was reported breached after that
+        /// is not in them, so it stays.</param>
+        public void EvaluateAutomaticTriggers(RiskPortfolioState portfolio, RiskOperationalState ops, RiskLimits limits, DateTime? measuredFromUtc = null)
         {
+            var breached = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             if (portfolio.DailyRealizedPnL <= -Math.Abs(limits.MaxFirmDailyLoss))
-                EnterSafeMode($"Daily loss {portfolio.DailyRealizedPnL:F2} breached the {limits.MaxFirmDailyLoss:F2} firm limit",
-                    "risk-engine", automatic: true, trigger: "daily_loss");
+                breached[DailyLoss] = $"Daily loss {portfolio.DailyRealizedPnL:F2} breached the {limits.MaxFirmDailyLoss:F2} firm limit";
+            if (portfolio.DrawdownPercent > limits.MaxDrawdownPercent)
+                breached[Drawdown] = $"Drawdown {portfolio.DrawdownPercent:F2}% breached the {limits.MaxDrawdownPercent:F2}% limit";
+            if (ops.UnknownOrders > limits.MaxUnresolvedUnknownOrders)
+                breached[UnknownOrders] = $"{ops.UnknownOrders} order(s) with an unproven outcome";
+            if (ops.UnreconciledBreaks > limits.MaxUnreconciledBreaks)
+                breached[ReconciliationBreaks] = $"{ops.UnreconciledBreaks} unresolved reconciliation break(s)";
+            if (ops.RecentRejections >= limits.RepeatedRejectionThreshold)
+                breached[RepeatedRejections] = $"{ops.RecentRejections} repeated broker rejections";
 
-            else if (portfolio.DrawdownPercent > limits.MaxDrawdownPercent)
-                EnterSafeMode($"Drawdown {portfolio.DrawdownPercent:F2}% breached the {limits.MaxDrawdownPercent:F2}% limit",
-                    "risk-engine", automatic: true, trigger: "drawdown");
+            foreach (var (trigger, reason) in breached)
+                EnterSafeMode(reason, "risk-engine", automatic: true, trigger: trigger);
 
-            else if (ops.UnknownOrders > limits.MaxUnresolvedUnknownOrders)
-                EnterSafeMode($"{ops.UnknownOrders} order(s) with an unproven outcome", "risk-engine", automatic: true, trigger: "unknown_orders");
-
-            else if (ops.UnreconciledBreaks > limits.MaxUnreconciledBreaks)
-                EnterSafeMode($"{ops.UnreconciledBreaks} unresolved reconciliation break(s)", "risk-engine", automatic: true, trigger: "reconciliation_breaks");
-
-            else if (ops.RecentRejections >= limits.RepeatedRejectionThreshold)
-                EnterSafeMode($"{ops.RecentRejections} repeated broker rejections", "risk-engine", automatic: true, trigger: "repeated_rejections");
+            DropConditions((kind, condition) => !breached.ContainsKey(kind)
+                && (measuredFromUtc == null || condition.SeenUtc < measuredFromUtc)
+                // A drawdown that cannot be measured reads as none.
+                && (portfolio.DrawdownMeasured || !string.Equals(kind, Drawdown, StringComparison.OrdinalIgnoreCase)), "risk-engine");
         }
     }
 }

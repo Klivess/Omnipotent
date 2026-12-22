@@ -63,6 +63,7 @@ namespace Omnipotent.Services.OmniTrader
         public SessionExposureGuard SessionLimits { get; }
 
         public RiskLimits Limits => limits;
+        private bool venuesRegistered;
 
         public FirmContext(OmniTrader parent)
         {
@@ -100,7 +101,7 @@ namespace Omnipotent.Services.OmniTrader
                 _ = parent.ServiceLog($"[emergency] {action}: {detail}");
                 if (action == "safe_mode_entered")
                     LogIfFaulted(Alerts.CriticalAsync("risk", "Safe mode engaged", detail, dedupeKey: "safe-mode",
-                        recoveryHint: "Resolve the underlying condition, then clear safe mode on the Risk page."), "safe-mode alert failed");
+                        recoveryHint: "Set by an automatic check, it clears itself once the cause is gone. Set by hand or at start-up, clear it on the Risk page."), "safe-mode alert failed");
                 else if (action == "safe_mode_cleared")
                     LogIfFaulted(Alerts.ResolveByDedupeAsync("safe-mode"), "safe-mode alert resolve failed");
                 else if (action == "emergency_state_persist_failed")
@@ -136,7 +137,8 @@ namespace Omnipotent.Services.OmniTrader
         /// <summary>
         /// Bring the firm layer up. Order matters: venues before instruments (the master folds their
         /// directories), ledger before reconciliation (there must be something to compare), and
-        /// reconciliation before anything is allowed to trade.
+        /// reconciliation before anything is allowed to trade. When it throws nothing is left running, and it can
+        /// be called again.
         /// </summary>
         public async Task StartAsync(CancellationToken ct = default)
         {
@@ -145,7 +147,8 @@ namespace Omnipotent.Services.OmniTrader
             LiveOrderGate.Attach(Emergency, Alerts);
             await emergencyStore.RestoreAsync(ct);
             await LoadSettingsAsync(ct);
-            await RegisterVenuesAsync(ct);
+            if (!venuesRegistered) await RegisterVenuesAsync(ct);
+            venuesRegistered = true;
             await Instruments.LoadAsync(ct);
             await EnsureAccountsAsync(ct);
             await Watchlists.EnsureDefaultAsync(ct);
@@ -167,30 +170,40 @@ namespace Omnipotent.Services.OmniTrader
             {
                 var view = await Portfolio.BuildAsync(ct);
                 await Portfolio.RecordValuePointAsync(view, ct);
-                await ObserveSessionLimitsAsync(await Portfolio.BuildRiskStateAsync(view, ct), runs, ct);
+                await ObserveSessionLimitsAsync(view, await Portfolio.BuildRiskStateAsync(view, ct), runs, ct);
             }
             catch (Exception ex) { await parent.ServiceLogError(ex, "recording startup firm value failed"); }
 
-            await Audit.AppendAsync("system", "firm.started", "firm",
-                $"{Venues.All.Count} venue(s), {Instruments.Count} instrument(s)", ct: ct);
+            try
+            {
+                await Audit.AppendAsync("system", "firm.started", "firm",
+                    $"{Venues.All.Count} venue(s), {Instruments.Count} instrument(s)", ct: ct);
+            }
+            catch (Exception ex) { await parent.ServiceLogError(ex, "the firm's start was not written to the audit log"); }
 
+            ct.ThrowIfCancellationRequested();
             StartBackgroundLoops();
         }
 
         /// <summary>Hand the live sessions' limits a new reading: the valuation, the Kraken run its book comes
-        /// from, and the margin positions, read last so that a fill in between is counted twice, not missed.</summary>
-        private async Task ObserveSessionLimitsAsync(RiskPortfolioState state, IEnumerable<ReconciliationRun> runs, CancellationToken ct)
+        /// from, then the margin positions and what the sessions hold, read last so that a fill in between is
+        /// counted twice, not missed. Before the sessions are back after a restart there is nothing to take:
+        /// what they hold would be missing from it.</summary>
+        private async Task ObserveSessionLimitsAsync(FirmPortfolioView view, RiskPortfolioState state, IEnumerable<ReconciliationRun> runs, CancellationToken ct)
         {
+            if (parent.SessionManager is not { Recovered: true } sessions) return;
             if (Venues.Resolve(VenueId.Kraken, TradingEnvironment.Live) is not KrakenVenueAdapter kraken) return;
             var margin = await kraken.GetMarginPositionsAsync(ct);
-            SessionLimits.Observe(state, runs.FirstOrDefault(r => r.Venue == VenueId.Kraken && r.Environment == TradingEnvironment.Live), margin);
+            SessionLimits.Observe(state, runs.FirstOrDefault(r => r.Venue == VenueId.Kraken && r.Environment == TradingEnvironment.Live), margin,
+                PlatformExposure.From(view, Ledger, Instruments, sessions.SpotBooks()));
         }
 
         private async Task ReadSessionLimitsAsync(CancellationToken ct)
         {
             if (Venues.Resolve(VenueId.Kraken, TradingEnvironment.Live) is not { } kraken) return;
             var run = await Reconciliation.ReconcileVenueAsync(kraken, "session-limits", ct);
-            await ObserveSessionLimitsAsync(await Portfolio.BuildRiskStateAsync(ct), new[] { run }, ct);
+            var view = await Portfolio.BuildAsync(ct);
+            await ObserveSessionLimitsAsync(view, await Portfolio.BuildRiskStateAsync(view, ct), new[] { run }, ct);
         }
 
         private async Task LoadSettingsAsync(CancellationToken ct)
@@ -407,12 +420,13 @@ namespace Omnipotent.Services.OmniTrader
 
                         // One valuation serves both jobs: it is what risk measures against, and it is
                         // the point that goes into firm value history.
+                        var measuredFrom = DateTime.UtcNow;
                         var view = await Portfolio.BuildAsync(ct);
                         await Portfolio.RecordValuePointAsync(view, ct);
                         var state = await Portfolio.BuildRiskStateAsync(view, ct);
                         var operations = await Orders.BuildOperationalStateAsync(null, ct);
-                        Emergency.EvaluateAutomaticTriggers(state, operations, limits);
-                        await ObserveSessionLimitsAsync(state, runs, ct);
+                        Emergency.EvaluateAutomaticTriggers(state, operations, limits, measuredFrom);
+                        await ObserveSessionLimitsAsync(view, state, runs, ct);
                     }
                     catch (OperationCanceledException) { return; }
                     catch (Exception ex) { await parent.ServiceLogError(ex, "scheduled reconciliation loop"); }

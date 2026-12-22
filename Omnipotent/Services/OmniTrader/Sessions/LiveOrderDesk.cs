@@ -592,6 +592,7 @@ namespace Omnipotent.Services.OmniTrader.Sessions
                 u.Order.ExchangeOrderId = id;
                 u.Order.Status = id == null ? OrderStatus.Rejected : OrderStatus.Open;
                 if (id != null) Track(u.Order, u.Order.Request, u.Closes);
+                else (exchange as FirmGatedOrderRouter)?.NeverPlaced(u.Order.IntentId);
                 lock (sync)
                 {
                     // A replacement stop that never got there leaves the position bare: it is placed again.

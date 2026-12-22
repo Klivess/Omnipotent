@@ -30,6 +30,8 @@ namespace Omnipotent.Services.OmniTrader.Sessions
         void MarkVerified();
         /// <summary>Checks the restored book against the venue; returns why they disagree, or null.</summary>
         Func<CancellationToken, Task<string?>>? Verify { get; set; }
+        /// <summary>What it holds and what of its orders it has not booked yet, taken at one moment.</summary>
+        LiveBook CaptureBook();
         int AdoptUnknownRows(IEnumerable<OrderRecord> rows, DateTime savedUtc);
     }
 }
