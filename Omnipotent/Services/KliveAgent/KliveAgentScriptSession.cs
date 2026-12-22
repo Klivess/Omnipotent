@@ -43,6 +43,16 @@ namespace Omnipotent.Services.KliveAgent
         /// <summary>How many kept conversation sessions the engine holds at once.</summary>
         internal const int MaxKeptSessions = 6;
 
+        /// <summary>Scripts the watchdog gave up on that are still running. .NET cannot kill one, so each
+        /// holds a pool thread (spinning or blocked) until it ends; past this many, new scripts are refused
+        /// rather than starving the services that share the process.</summary>
+        internal const int MaxAbandonedScripts = 4;
+
+        private static int abandonedScriptsRunning;
+
+        /// <summary>How many abandoned scripts are still running, for the script-health route.</summary>
+        public static int AbandonedScriptsRunning => Volatile.Read(ref abandonedScriptsRunning);
+
         private const int MaxRepairRounds = 3;
 
         /// <summary>
@@ -172,7 +182,11 @@ namespace Omnipotent.Services.KliveAgent
             string conversationId, Func<ScriptGlobals> createGlobals, ScriptSessionOptions options, TimeSpan keepFor)
         {
             var now = DateTime.UtcNow;
-            foreach (var stale in keptSessions.Where(kv => keepFor <= TimeSpan.Zero || now - kv.Value.LastUsedUtc > keepFor).ToList())
+            // Idle time counts from the later of the last acquire/touch and the session's last script, and
+            // a session with a script running is never idle: a long run that only acquired at its start
+            // used to lose its variables to the next acquire.
+            foreach (var stale in keptSessions.Where(kv => keepFor <= TimeSpan.Zero
+                         || (!kv.Value.Session.IsRunning && now - LastActive(kv.Value) > keepFor)).ToList())
                 keptSessions.TryRemove(stale.Key, out _);
 
             if (keepFor > TimeSpan.Zero && keptSessions.TryGetValue(conversationId, out var kept) && kept.Session.HasState)
@@ -187,11 +201,18 @@ namespace Omnipotent.Services.KliveAgent
             if (keepFor > TimeSpan.Zero)
             {
                 keptSessions[conversationId] = new KeptSession { Session = session, Globals = globals, LastUsedUtc = now };
-                foreach (var extra in keptSessions.OrderByDescending(kv => kv.Value.LastUsedUtc).Skip(MaxKeptSessions).ToList())
+                // This conversation's place is taken; of the others, running ones always stay and the least
+                // recently active go first.
+                foreach (var extra in keptSessions.Where(kv => kv.Key != conversationId)
+                             .OrderByDescending(kv => kv.Value.Session.IsRunning).ThenByDescending(kv => LastActive(kv.Value))
+                             .Skip(MaxKeptSessions - 1).Where(kv => !kv.Value.Session.IsRunning).ToList())
                     keptSessions.TryRemove(extra.Key, out _);
             }
             return (session, globals, false);
         }
+
+        private static DateTime LastActive(KeptSession kept)
+            => kept.Session.LastActiveUtc > kept.LastUsedUtc ? kept.Session.LastActiveUtc : kept.LastUsedUtc;
 
         /// <summary>Marks a conversation's session as just used, so its idle time counts from the end of the run.</summary>
         public void TouchConversationSession(string conversationId)
@@ -224,10 +245,34 @@ namespace Omnipotent.Services.KliveAgent
             /// <summary>True once a script has run in this session (so it holds variables).</summary>
             public bool HasState => state != null;
 
+            private int running;
+            private long lastActiveTicks;
+
+            /// <summary>True while a script of this session is executing.</summary>
+            internal bool IsRunning => Volatile.Read(ref running) > 0;
+
+            /// <summary>When a script of this session last finished (or started), UTC.</summary>
+            internal DateTime LastActiveUtc => new(Interlocked.Read(ref lastActiveTicks), DateTimeKind.Utc);
+
             private sealed record Compiled(Script<object>? Script, string Code, List<string> Notes,
                 List<Diagnostic> Errors, Compilation? Compilation);
 
             public async Task<AgentScriptResult> ExecuteAsync(string code, TimeSpan? timeout = null)
+            {
+                Interlocked.Increment(ref running);
+                Interlocked.Exchange(ref lastActiveTicks, DateTime.UtcNow.Ticks);
+                try
+                {
+                    return await ExecuteCoreAsync(code, timeout).ConfigureAwait(false);
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref lastActiveTicks, DateTime.UtcNow.Ticks);
+                    Interlocked.Decrement(ref running);
+                }
+            }
+
+            private async Task<AgentScriptResult> ExecuteCoreAsync(string code, TimeSpan? timeout)
             {
                 code ??= string.Empty;
                 var runBudget = timeout ?? DefaultRunBudget;
@@ -305,6 +350,11 @@ namespace Omnipotent.Services.KliveAgent
                         compiled.Code, compiled.Errors, compiled.Compilation, KliveAgentTypeIndex.Shared, compiled.Notes));
 
                 // ── run ──
+                if (AbandonedScriptsRunning >= MaxAbandonedScripts)
+                    return Finish("runtime",
+                        $"Not run: {AbandonedScriptsRunning} earlier scripts timed out and are still running (each holds a server thread until it ends), "
+                        + "so no more scripts start until they finish. Use a native tool instead, or wait. Scripts must not block: await with CancellationToken, never .Result/.Wait() or a spin loop.");
+
                 var runTimer = Stopwatch.StartNew();
                 using var cts = CancellationTokenSource.CreateLinkedTokenSource(stop);
                 cts.CancelAfter(runBudget);
@@ -315,13 +365,28 @@ namespace Omnipotent.Services.KliveAgent
                 // script's error: let it through to be reported as a timeout or a stop.
                 bool KeepState(Exception ex) => !(ex is OperationCanceledException && cts.IsCancellationRequested);
 
+                // This run's own output: a run the watchdog abandons keeps writing here, not into the buffer the
+                // kept session's later scripts read.
+                var runOutput = new System.Text.StringBuilder();
+                string TakeRunOutput()
+                {
+                    string own;
+                    lock (runOutput) { own = runOutput.ToString().TrimEnd(); runOutput.Clear(); }
+                    string rest = globals.TakeOutput();
+                    return own.Length == 0 ? rest : rest.Length == 0 ? own : own + "\n" + rest;
+                }
+
                 Task<ScriptState<object>> scriptTask;
                 try
                 {
                     // On a worker thread so the wall-clock guard below can win against a script that blocks.
-                    scriptTask = Task.Run(() => previous == null
-                        ? script.RunAsync(globals, KeepState, cts.Token)
-                        : script.RunFromAsync(previous, KeepState, cts.Token), cts.Token);
+                    scriptTask = Task.Run(() =>
+                    {
+                        ScriptGlobals.BindRunOutput(runOutput);
+                        return previous == null
+                            ? script.RunAsync(globals, KeepState, cts.Token)
+                            : script.RunFromAsync(previous, KeepState, cts.Token);
+                    }, cts.Token);
                 }
                 catch (OperationCanceledException)
                 {
@@ -339,11 +404,12 @@ namespace Omnipotent.Services.KliveAgent
                 if (!ReferenceEquals(completed, scriptTask))
                 {
                     try { cts.Cancel(); } catch { } // nudge well-behaved scripts to unwind
-                    // Observe the abandoned task's eventual exception. `state` is deliberately NOT updated,
-                    // so the session continues from the last good state.
-                    _ = scriptTask.ContinueWith(t => { _ = t.Exception; }, TaskScheduler.Default);
+                    // Observe the abandoned task's eventual exception, and count it until it really ends. `state`
+                    // is deliberately NOT updated, so the session continues from the last good state.
+                    Interlocked.Increment(ref abandonedScriptsRunning);
+                    _ = scriptTask.ContinueWith(t => { _ = t.Exception; Interlocked.Decrement(ref abandonedScriptsRunning); }, TaskScheduler.Default);
                     result.RunMs = runTimer.ElapsedMilliseconds;
-                    result.Output = globals.TakeOutput();
+                    result.Output = TakeRunOutput();
                     return stop.IsCancellationRequested
                         ? Finish("stopped", "Script was stopped before it finished.")
                         : Finish("timeout", AbandonedMessage(runBudget));
@@ -357,7 +423,7 @@ namespace Omnipotent.Services.KliveAgent
                 catch (OperationCanceledException)
                 {
                     result.RunMs = runTimer.ElapsedMilliseconds;
-                    result.Output = globals.TakeOutput();
+                    result.Output = TakeRunOutput();
                     return stop.IsCancellationRequested
                         ? Finish("stopped", "Script was stopped before it finished.")
                         : Finish("timeout", $"Script execution timed out after {runBudget.TotalSeconds:0}s. If it was waiting for something, use the wait_for tool; if it needs longer, pass timeoutSeconds (up to 300) with the script.");
@@ -365,13 +431,13 @@ namespace Omnipotent.Services.KliveAgent
                 catch (Exception ex)
                 {
                     result.RunMs = runTimer.ElapsedMilliseconds;
-                    result.Output = globals.TakeOutput();
+                    result.Output = TakeRunOutput();
                     return Finish("runtime", KliveAgentScriptDiagnostics.FormatRuntimeError(ex, compiled.Code));
                 }
 
                 state = next;
                 result.RunMs = runTimer.ElapsedMilliseconds;
-                var output = globals.TakeOutput();
+                var output = TakeRunOutput();
 
                 if (next.Exception != null)
                 {

@@ -225,6 +225,7 @@ namespace Omnipotent.Services.KliveAgent
                 slowTools = slow.Select(t => new { at = t.AtUtc, tool = t.Tool, operation = t.Operation, durationMs = t.DurationMs, timedOut = t.TimedOut }).ToList(),
                 compileBucketsMs = CompileBucketsMs,
                 watch = BuildWatch(),
+                abandonedScriptsRunning = KliveAgentScriptEngine.AbandonedScriptsRunning,
             };
         }
 

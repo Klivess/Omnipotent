@@ -14,7 +14,7 @@ namespace Omnipotent.Services.KliveAgent;
 /// "where is X used" cost a page of lines, and other file types needed a script. This keeps the same
 /// "path:line: text" output and adds what an agent searching code needs: a files-only and a count mode,
 /// context lines, a file glob, case folding, a 250 ms limit per regex match and a 15 s limit per search.
-/// The script helpers are unchanged.
+/// The script helpers SearchCode and SearchCodeRegex search through it too.
 /// </summary>
 internal static class KliveAgentCodeSearch
 {

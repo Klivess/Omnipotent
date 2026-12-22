@@ -372,6 +372,8 @@ namespace Omnipotent.Services.KliveAgent.Models
         public double FailureRatePct { get; set; }
         public long CompileFailures { get; set; }
         public long RuntimeFailures { get; set; }
+        /// <summary>Failures counted in TotalFailures that carry no error code.</summary>
+        public long UncategorizedFailures { get; set; }
         public List<ErrorCodeCount> TopErrorCodes { get; set; } = new();
     }
 

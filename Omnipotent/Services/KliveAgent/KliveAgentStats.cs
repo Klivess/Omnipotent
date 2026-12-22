@@ -63,6 +63,10 @@ namespace Omnipotent.Services.KliveAgent
         private long _performanceSucceeded;
         private long _performanceStopped;
 
+        // Set when the stats file exists but could not be loaded and could not be copied aside either:
+        // saving then would overwrite the only copy of the history with the empty in-memory state.
+        private volatile bool savesBlocked;
+
         public async Task InitializeAsync()
         {
             try
@@ -72,12 +76,9 @@ namespace Omnipotent.Services.KliveAgent
                     return;
                 }
 
-                string json = await File.ReadAllTextAsync(persistencePath);
-                var snapshot = JsonConvert.DeserializeObject<StatsSnapshot>(json);
-                if (snapshot == null)
-                {
-                    return;
-                }
+                string json = await ReadWithRetryAsync(persistencePath);
+                var snapshot = JsonConvert.DeserializeObject<StatsSnapshot>(json)
+                    ?? throw new InvalidDataException("The stats file holds no snapshot.");
 
                 lock (_lock)
                 {
@@ -150,8 +151,38 @@ namespace Omnipotent.Services.KliveAgent
                     _recentPerformance.AddRange((snapshot.RecentPerformance ?? new()).TakeLast(100));
                 }
             }
-            catch
+            catch (Exception ex)
             {
+                // The file was there but did not load. Keep it: copy it aside before any save replaces it,
+                // and if even that fails, save nothing this process rather than write empty stats over it.
+                if (!File.Exists(persistencePath)) return;
+                string aside = $"{persistencePath}.unreadable-{DateTime.UtcNow:yyyyMMdd-HHmmss}";
+                try
+                {
+                    File.Copy(persistencePath, aside, overwrite: false);
+                    ErrorLogger?.Invoke(ex, $"[KliveAgent] Stats did not load; the file was kept as {aside} and counting starts again.");
+                }
+                catch (Exception copyEx)
+                {
+                    savesBlocked = true;
+                    ErrorLogger?.Invoke(ex, $"[KliveAgent] Stats did not load and could not be copied aside ({copyEx.Message}); stats will not be saved until a restart loads them.");
+                }
+            }
+        }
+
+        /// <summary>Reads the stats file, waiting out a brief lock (antivirus, backup) at start.</summary>
+        private static async Task<string> ReadWithRetryAsync(string path)
+        {
+            for (int attempt = 1; ; attempt++)
+            {
+                try
+                {
+                    return await File.ReadAllTextAsync(path);
+                }
+                catch (IOException) when (attempt < 4 && File.Exists(path))
+                {
+                    await Task.Delay(500 * attempt);
+                }
             }
         }
 
@@ -395,6 +426,7 @@ namespace Omnipotent.Services.KliveAgent
 
         private async Task PersistAsync()
         {
+            if (savesBlocked) return;
             try
             {
                 string? directory = Path.GetDirectoryName(persistencePath);
@@ -457,7 +489,7 @@ namespace Omnipotent.Services.KliveAgent
 
                 if (File.Exists(persistencePath))
                 {
-                    File.Replace(tempPath, persistencePath, null);
+                    File.Replace(tempPath, persistencePath, persistencePath + ".bak");
                 }
                 else
                 {
@@ -641,15 +673,26 @@ namespace Omnipotent.Services.KliveAgent
             long categorized = codes.Sum(kv => kv.Value);
             long compile = codes.Where(kv => IsCompileCode(kv.Key)).Sum(kv => kv.Value);
 
+            // One source for the count and the rate: the per-turn totals. The error codes are written per
+            // failure and the totals only when a turn ends, so they drift apart (a turn lost to an exception
+            // or a restart); the split is fitted to the total, and failures without a code are shown as such.
+            long total = TotalScriptFailures;
+            if (categorized > total && categorized > 0)
+            {
+                compile = (long)Math.Round((double)compile * total / categorized);
+                categorized = total;
+            }
+
             return new AgentScriptFailureBreakdown
             {
                 TotalScripts = TotalScriptsRun,
-                TotalFailures = categorized,
+                TotalFailures = total,
                 FailureRatePct = TotalScriptsRun > 0
-                    ? Math.Round((double)TotalScriptFailures / TotalScriptsRun * 100.0, 1)
+                    ? Math.Round((double)total / TotalScriptsRun * 100.0, 1)
                     : 0.0,
                 CompileFailures = compile,
                 RuntimeFailures = categorized - compile,
+                UncategorizedFailures = total - categorized,
                 TopErrorCodes = codes
                     .OrderByDescending(kv => kv.Value)
                     .ThenBy(kv => kv.Key, StringComparer.Ordinal)
