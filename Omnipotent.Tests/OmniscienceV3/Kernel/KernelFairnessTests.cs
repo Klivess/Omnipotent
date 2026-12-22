@@ -13,6 +13,8 @@ namespace Omnipotent.Tests.OmniscienceV3.Kernel
     /// per request. These tests hold the queue to: modules take turns, one module cannot occupy every worker, a job that
     /// makes no progress is stopped, and the counts a page shows come from a small table that stays exact.
     /// </summary>
+    /// <remarks>Some of them turn <see cref="LaneWorkers.StallGrace"/> and measure real time, so they run beside nothing else.</remarks>
+    [Collection(nameof(EngineKnobsCollection))]
     public class KernelFairnessTests : IAsyncLifetime
     {
         private readonly string root = Path.Combine(Path.GetTempPath(), "omniv3_fair_" + Guid.NewGuid().ToString("N"));
@@ -291,13 +293,13 @@ namespace Omnipotent.Tests.OmniscienceV3.Kernel
                 {
                     if (ctx.Job.Kind == "mirror" && ctx.Job.SubjectId == "block")
                         while (!release.IsSet) await Task.Delay(20, ctx.Cancellation);
-                    else if (ctx.Job.Kind == "mirror") await Task.Delay(400, ctx.Cancellation); // long enough to be known as a long kind
+                    else if (ctx.Job.Kind == "mirror") await Task.Delay(1200, ctx.Cancellation); // long enough to be known as a long kind
                     return "{}";
                 },
             };
             var lane = new LaneOptions(Lane.Cpu, 1, TimeSpan.FromMinutes(1), TimeSpan.FromMilliseconds(20), TimeSpan.FromMinutes(1), MaxPerModule: 5)
             {
-                Express = 1, ExpressLimit = TimeSpan.FromMilliseconds(150),
+                Express = 1, ExpressLimit = TimeSpan.FromSeconds(1),
             };
             await using var w = new LaneWorkers(queue, d, clock, new[] { lane }, Log);
             w.Start();
@@ -343,13 +345,13 @@ namespace Omnipotent.Tests.OmniscienceV3.Kernel
         {
             var lane = new LaneOptions(Lane.Cpu, 1, TimeSpan.FromMinutes(1), TimeSpan.FromMilliseconds(20), TimeSpan.FromMinutes(1), MaxPerModule: 5)
             {
-                Express = 1, ExpressLimit = TimeSpan.FromMilliseconds(150),
+                Express = 1, ExpressLimit = TimeSpan.FromSeconds(1),
             };
             var first = new Dispatcher
             {
                 Handler = async ctx =>
                 {
-                    if (ctx.Job.Kind == "backup") await Task.Delay(400, ctx.Cancellation);
+                    if (ctx.Job.Kind == "backup") await Task.Delay(1200, ctx.Cancellation);
                     return "{}";
                 },
             };
@@ -368,8 +370,8 @@ namespace Omnipotent.Tests.OmniscienceV3.Kernel
             }
             // Both are written down: the long kind is what an express worker leaves alone, the short one what it may take.
             var kept = Learned().ToDictionary(p => p.Module + "/" + p.Kind, p => p.TypicalMs, StringComparer.Ordinal);
-            Assert.True(kept["test.archive/backup"] >= 150, $"{kept["test.archive/backup"]} ms");
-            Assert.True(kept["ingest.legacy/sync"] < 150, $"{kept["ingest.legacy/sync"]} ms");
+            Assert.True(kept["test.archive/backup"] >= 1000, $"{kept["test.archive/backup"]} ms");
+            Assert.True(kept["ingest.legacy/sync"] < 1000, $"{kept["ingest.legacy/sync"]} ms");
 
             // The next process, with work already waiting when it starts: two long jobs ahead of a short one.
             var release = new ManualResetEventSlim(false);
@@ -510,7 +512,7 @@ namespace Omnipotent.Tests.OmniscienceV3.Kernel
             };
             long hang = await queue.EnqueueAsync(Req("media.text", "hang", lane: Lane.Io, maxAttempts: 1));
             long next = await queue.EnqueueAsync(Req("ingest.legacy", "sync", lane: Lane.Io));
-            await using var w = Workers(d, 1, TimeSpan.FromMilliseconds(300));
+            await using var w = Workers(d, 1, TimeSpan.FromSeconds(1));
             w.Start();
             await WaitUntil(() => queue.Get(next)!.State == JobStates.Succeeded && queue.Get(hang)!.State == JobStates.Dead);
             Assert.Contains("Made no progress", queue.Get(hang)!.ErrorMessage);
@@ -536,7 +538,7 @@ namespace Omnipotent.Tests.OmniscienceV3.Kernel
                 };
                 long wedged = await queue.EnqueueAsync(Req("media.text", "wedged", lane: Lane.Io, maxAttempts: 1));
                 long next = await queue.EnqueueAsync(Req("ingest.legacy", "sync", lane: Lane.Io));
-                await using var w = Workers(d, 1, TimeSpan.FromMilliseconds(300));
+                await using var w = Workers(d, 1, TimeSpan.FromSeconds(1));
                 w.Start();
                 await WaitUntil(() => queue.Get(next)!.State == JobStates.Succeeded && queue.Get(wedged)!.State == JobStates.Dead);
                 Assert.Contains("did not stop when asked", queue.Get(wedged)!.ErrorMessage);
@@ -556,8 +558,8 @@ namespace Omnipotent.Tests.OmniscienceV3.Kernel
             {
                 Handler = async ctx =>
                 {
-                    // Runs four times as long as the limit, and says so as it goes (an import, a training run).
-                    for (int i = 0; i < 12; i++)
+                    // Runs longer than the limit in all, never near it between two reports, and says so as it goes (an import, a training run).
+                    for (int i = 0; i < 30; i++)
                     {
                         await Task.Delay(100, ctx.Cancellation);
                         await ctx.ReportProgressAsync(new { step = i });
@@ -566,7 +568,7 @@ namespace Omnipotent.Tests.OmniscienceV3.Kernel
                 },
             };
             long id = await queue.EnqueueAsync(Req("ingest.legacy", "sync", lane: Lane.Io, maxAttempts: 1));
-            await using var w = Workers(d, 1, TimeSpan.FromMilliseconds(300));
+            await using var w = Workers(d, 1, TimeSpan.FromSeconds(2));
             w.Start();
             await WaitUntil(() => JobStates.IsTerminal(queue.Get(id)!.State));
             Assert.Equal(JobStates.Succeeded, queue.Get(id)!.State);

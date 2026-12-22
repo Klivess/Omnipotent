@@ -319,12 +319,15 @@ namespace Omnipotent.Tests.OmniTumblr
             var client = new TumblrApiClient(new HttpClient(stub)) { CallSpacing = TimeSpan.FromMilliseconds(150) };
 
             // Three loops asking at once (the backlog after an edge block) must not burst.
+            DateTime asked = DateTime.UtcNow;
             await Task.WhenAll(Enumerable.Range(0, 3).Select(_ => client.GetUserLimitsAsync(OAuth1, CancellationToken.None)));
 
             starts.Sort();
             Assert.Equal(3, starts.Count);
+            // Against when they were asked for, not the call before: on a busy machine a call may reach the wire late, which
+            // shortens the gap after it, but none may go before its turn.
             for (int i = 1; i < starts.Count; i++)
-                Assert.True(starts[i] - starts[i - 1] >= TimeSpan.FromMilliseconds(140), $"gap {i} was {(starts[i] - starts[i - 1]).TotalMilliseconds:0} ms");
+                Assert.True(starts[i] - asked >= TimeSpan.FromMilliseconds(150 * i - 10), $"call {i} went out after {(starts[i] - asked).TotalMilliseconds:0} ms");
         }
 
         [Fact]

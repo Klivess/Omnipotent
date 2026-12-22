@@ -154,6 +154,21 @@ namespace Omnipotent.Tests.OmniscienceV3.Kernel
             }
         }
 
+        /// <summary>
+        /// Waits until the playbook tick has run once more from start to end, so whatever it would still start for what has
+        /// happened so far is started: a tick writes the runs it starts before it ends.
+        /// </summary>
+        private async Task AnotherPlaybookTick()
+        {
+            long Newest(string and)
+            {
+                using var c = rt.Stores.Intel.OpenRead();
+                return c.Scalar<long?>(null, $"SELECT MAX(job_id) FROM jobs WHERE module_id=$m AND kind=$k {and}", ("$m", TacticRunner.ModuleId), ("$k", TacticRunner.PlaybookTickKind)) ?? 0;
+            }
+            long sofar = Newest("");
+            await AdvanceUntil(() => Newest("AND state='succeeded'") > sofar);
+        }
+
         private async Task<TacticRunRecord> Finished(string runId)
         {
             await Until(() => rt.Tactics.Get(runId) is { } r && TacticRunStates.IsTerminal(r.State));
@@ -390,7 +405,7 @@ namespace Omnipotent.Tests.OmniscienceV3.Kernel
             await rt.Host.Events.PublishAsync("live.message", new { personId = "p-a" });
             await rt.Host.Events.PublishAsync("live.message", new { personId = "p-c" });
             await AdvanceUntil(() => engine.Runs(playbook.Id).Any(r => r.State is "succeeded" or "failed")); // playbook ticks come due
-            await Task.Delay(300);
+            await AnotherPlaybookTick();
             var run = Assert.Single(engine.Runs(playbook.Id)); // one matching event, one run
             Assert.Equal("succeeded", run.State);
             Assert.Equal(new[] { "p-c" }, Assert.Single(Cohorts.List(rt.Stores)).Members);
@@ -407,7 +422,7 @@ namespace Omnipotent.Tests.OmniscienceV3.Kernel
             }), new PlaybookTrigger(PlaybookTriggerKind.Daily, At: "10:00"), true, "tester");
             clock.Advance(TimeSpan.FromDays(3)); // three 10:00s pass while "down"
             await AdvanceUntil(() => engine.Runs(playbook.Id).Any(r => r.State == "succeeded"));
-            await Task.Delay(300);
+            await AnotherPlaybookTick();
             Assert.Single(engine.Runs(playbook.Id)); // three missed 10:00s → one late run
             long next = PlaybookEngine.NextDue(engine.Get(playbook.Id)!, rt.Host.Settings.KlivesZone)!.Value;
             Assert.True(next > clock.NowMs, "nothing further is due until the next 10:00");
@@ -419,33 +434,38 @@ namespace Omnipotent.Tests.OmniscienceV3.Kernel
         {
             // One CPU worker: a playbook waiting on a CPU step must not be holding it.
             string other = Path.Combine(Path.GetTempPath(), "omniv3_tactics1_" + Guid.NewGuid().ToString("N"));
-            var lease = TimeSpan.FromSeconds(3);
-            var poll = TimeSpan.FromMilliseconds(25);
-            await using var single = await V3Runtime.StartAsync(new V3RuntimeOptions
+            try
             {
-                Paths = new StorePaths(other), Clock = clock, LlmClient = new NoLlm(), Log = _ => { }, LogError = (_, _) => { },
-                Kernel = new KernelOptions
+                var lease = TimeSpan.FromSeconds(3);
+                var poll = TimeSpan.FromMilliseconds(25);
+                await using var single = await V3Runtime.StartAsync(new V3RuntimeOptions
                 {
-                    LoopInterval = poll,
-                    Lanes = new[]
+                    Paths = new StorePaths(other), Clock = clock, LlmClient = new NoLlm(), Log = _ => { }, LogError = (_, _) => { },
+                    Kernel = new KernelOptions
                     {
-                        new LaneOptions(Lane.Cpu, 1, lease, poll), new LaneOptions(Lane.Io, 1, lease, poll), new LaneOptions(Lane.LlmBackground, 1, lease, poll),
-                        new LaneOptions(Lane.LlmInteractive, 1, lease, poll), new LaneOptions(Lane.Coordinator, 1, lease, poll),
+                        LoopInterval = poll,
+                        Lanes = new[]
+                        {
+                            new LaneOptions(Lane.Cpu, 1, lease, poll), new LaneOptions(Lane.Io, 1, lease, poll), new LaneOptions(Lane.LlmBackground, 1, lease, poll),
+                            new LaneOptions(Lane.LlmInteractive, 1, lease, poll), new LaneOptions(Lane.Coordinator, 1, lease, poll),
+                        },
                     },
-                },
-            });
-            var engine = single.Tactics.Playbooks;
-            var playbook = await engine.SaveAsync(null, "Two CPU steps", new PlaybookDefinition(new[]
+                });
+                var engine = single.Tactics.Playbooks;
+                var playbook = await engine.SaveAsync(null, "Two CPU steps", new PlaybookDefinition(new[]
+                {
+                    new PlaybookStep(SetAlgebraTactic.Key, Params(new { op = "sort" }), new PlaybookStepInput(PlaybookStepInput.FromLiteral, Selections: new[] { People("p-a", "p-c") })),
+                    new PlaybookStep(SetAlgebraTactic.Key, Params(new { op = "topk", k = 1 }), new PlaybookStepInput(PlaybookStepInput.FromStep, Step: 0)),
+                }), new PlaybookTrigger(PlaybookTriggerKind.Manual), true, "tester");
+                string runId = await engine.StartAsync(playbook.Id, "tester");
+                await Until(() => engine.GetRun(runId)?.State is "succeeded" or "failed");
+                Assert.Equal("succeeded", engine.GetRun(runId)!.State);
+            }
+            finally
             {
-                new PlaybookStep(SetAlgebraTactic.Key, Params(new { op = "sort" }), new PlaybookStepInput(PlaybookStepInput.FromLiteral, Selections: new[] { People("p-a", "p-c") })),
-                new PlaybookStep(SetAlgebraTactic.Key, Params(new { op = "topk", k = 1 }), new PlaybookStepInput(PlaybookStepInput.FromStep, Step: 0)),
-            }), new PlaybookTrigger(PlaybookTriggerKind.Manual), true, "tester");
-            string runId = await engine.StartAsync(playbook.Id, "tester");
-            await Until(() => engine.GetRun(runId)?.State is "succeeded" or "failed");
-            Assert.Equal("succeeded", engine.GetRun(runId)!.State);
-            await single.DisposeAsync();
-            try { Directory.Delete(other, true); }
-            catch (IOException) { /* lingering handle on Windows; unique temp dir */ }
+                try { Directory.Delete(other, true); }
+                catch (IOException) { /* never made, or a lingering handle on Windows; unique temp dir */ }
+            }
         }
 
         // ── Explore contract ─────────────────────────────────────────────────────

@@ -148,12 +148,15 @@ namespace Omnipotent.Tests.OmniscienceV3.Ingest
         private Handle? handle;
         public volatile Action<BotEvent>? Sink;
         public bool Connected = true;
+        /// <summary>How often something asked to listen, connected or not.</summary>
+        public int AttachCalls;
         public List<DiscordChannelInfo> ChannelList { get; } = new();
 
         public BotSelf? Self { get; set; } = new(DiscordFixtures.Bot, ContentIntent: true, PresenceIntent: true, MembersIntent: true);
 
         public IDisposable? Attach(Action<BotEvent> sink, Action<string, Exception> onError)
         {
+            Interlocked.Increment(ref AttachCalls);
             if (!Connected) return null;
             handle = new Handle();
             Sink = sink;

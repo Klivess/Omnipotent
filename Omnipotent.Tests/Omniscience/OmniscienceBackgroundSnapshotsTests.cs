@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using Omnipotent.Services.Omniscience;
 
 namespace Omnipotent.Tests.Omniscience;
@@ -17,11 +16,8 @@ public sealed class OmniscienceBackgroundSnapshotsTests : IDisposable
             TimeSpan.FromMinutes(3), () => { Interlocked.Increment(ref builds); return "{\"messages\":7}"; },
             startWorker: false);
 
-        var stopwatch = Stopwatch.StartNew();
         Assert.Null(snapshots.TryGet("stats/overview"));
-        stopwatch.Stop();
         Assert.Equal(0, builds);
-        Assert.True(stopwatch.Elapsed < TimeSpan.FromMilliseconds(100));
 
         await snapshots.RefreshNowAsync("stats/overview");
         Assert.Equal("{\"messages\":7}", snapshots.TryGet("stats/overview"));

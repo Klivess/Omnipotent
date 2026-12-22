@@ -165,24 +165,32 @@ namespace Omnipotent.Tests.OmniscienceV3.Api
         [Fact]
         public async Task AHandlerThatWritesItsOwnResponse_IsLeftToIt()
         {
-            var guard = Guard();
+            var timeIsUp = new TaskCompletionSource();
+            var streaming = new AnswerGuard { Deadline = _ => timeIsUp.Task };
+            var started = new TaskCompletionSource();
             var gate = new TaskCompletionSource();
             var request = new Request();
             bool direct = false, afterDeadline = true;
             // A stream claims the response as it starts; the guard never answers over it, however long it runs.
-            var run = guard.RunAsync("k", async () =>
+            var run = streaming.RunAsync("k", async () =>
             {
                 direct = ApiResponses.BeginDirect();
+                started.SetResult();
                 await gate.Task;
             }, request.Write, request.Pending);
-            await Task.Delay(400);
+            await started.Task;
             Assert.False(run.IsCompleted);
-            Assert.Empty(request.Written);
+            // The time runs out while the stream is still going, and only then does the stream end: the guard sees the
+            // deadline pass first, whatever the machine is doing.
+            timeIsUp.SetResult();
             gate.SetResult();
             await run;
             Assert.True(direct);
+            Assert.Empty(request.Written);
+            Assert.Equal((0L, 0), (streaming.Deferred, streaming.Waiting));
 
             // One that is slow to start its stream finds the request answered, and writes nothing.
+            var guard = Guard();
             var slowToStart = new TaskCompletionSource();
             var second = new Request();
             var done = new TaskCompletionSource();

@@ -401,6 +401,28 @@ namespace Omnipotent.Tests.OmniscienceV3.Ingest
             Assert.Equal(0L, One<long>("SELECT COUNT(*) FROM ingest_cursors"));     // no channel was marked finished or refused
         }
 
+        /// <summary>
+        /// Waits until the module's loop has gone round. It empties the inbox each time it does, so an inbox that was full,
+        /// and stayed full for a moment (the loop was in its wait, not emptying it), and then has room again shows a new round.
+        /// </summary>
+        private static async Task ALookByTheLoop(DiscordBotModule module)
+        {
+            var e = new BotConnected("nobody is listening");
+            bool Full(int offered)
+            {
+                long dropped = module.Status().EventsDropped;
+                for (int i = 0; i < offered; i++) module.Accept(e);
+                return module.Status().EventsDropped != dropped;
+            }
+            do
+            {
+                while (!Full(5000)) { }
+                await Task.Delay(100);
+            }
+            while (!Full(1));
+            await Until(() => !Full(1), "the module's loop to go round");
+        }
+
         [Fact]
         public async Task SwitchedOff_ItDoesNotListen()
         {
@@ -409,7 +431,10 @@ namespace Omnipotent.Tests.OmniscienceV3.Ingest
             var (host, module) = await StartAsync(enabled: false);
             await using var owned = host;
 
-            await Task.Delay(300);
+            // Twice, so that the wait the loop makes between two looks at the switch is over as well.
+            await ALookByTheLoop(module);
+            await ALookByTheLoop(module);
+            Assert.Equal(0, feed.AttachCalls);
             Assert.Null(feed.Sink);
             Assert.False(module.Status().Attached);
             Assert.Equal(0L, One<long>("SELECT COUNT(*) FROM messages"));
