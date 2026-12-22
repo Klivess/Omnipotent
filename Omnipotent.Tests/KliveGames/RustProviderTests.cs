@@ -63,7 +63,7 @@ public sealed class RustProviderTests
             var spec = await provider.BuildLaunchSpecAsync(instance, CancellationToken.None);
 
             Assert.Equal(instance.LaunchTarget, spec.Executable);
-            Assert.Equal("quit", spec.GracefulStopCommand);
+            Assert.Equal("quit", provider.GetGracefulStopCommand());
             AssertArgumentPair(spec.Arguments, "+server.port", "28015");
             AssertArgumentPair(spec.Arguments, "+server.queryport", "28016");
             AssertArgumentPair(spec.Arguments, "+server.identity", "klivegames-rusttest");

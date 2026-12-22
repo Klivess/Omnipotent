@@ -8,13 +8,8 @@ namespace Omnipotent.Services.Stratum
     /// </summary>
     internal static class ProcessRunner
     {
-        public static Task<(int exit, string stdout, string stderr)> RunAsync(
-            string exe, string[] args, string? workDir, TimeSpan timeout, Action<string>? onStdoutLine, CancellationToken ct)
-            => RunAsync(exe, args, workDir, timeout, onStdoutLine, null, ct);
-
-        public static async Task<(int exit, string stdout, string stderr)> RunAsync(
-            string exe, string[] args, string? workDir, TimeSpan timeout,
-            Action<string>? onStdoutLine, Action<string>? onStderrLine, CancellationToken ct)
+        /// <summary>Starts a tool with no window and both outputs redirected; the caller reads them.</summary>
+        public static Process Start(string exe, string[] args, string? workDir)
         {
             var psi = new ProcessStartInfo
             {
@@ -26,7 +21,18 @@ namespace Omnipotent.Services.Stratum
                 WorkingDirectory = workDir ?? Environment.CurrentDirectory,
             };
             foreach (var a in args) psi.ArgumentList.Add(a);
-            using var p = Process.Start(psi) ?? throw new Exception($"Failed to start {exe}");
+            return Process.Start(psi) ?? throw new Exception($"Failed to start {exe}");
+        }
+
+        public static Task<(int exit, string stdout, string stderr)> RunAsync(
+            string exe, string[] args, string? workDir, TimeSpan timeout, Action<string>? onStdoutLine, CancellationToken ct)
+            => RunAsync(exe, args, workDir, timeout, onStdoutLine, null, ct);
+
+        public static async Task<(int exit, string stdout, string stderr)> RunAsync(
+            string exe, string[] args, string? workDir, TimeSpan timeout,
+            Action<string>? onStdoutLine, Action<string>? onStderrLine, CancellationToken ct)
+        {
+            using var p = Start(exe, args, workDir);
 
             var stdoutSb = new System.Text.StringBuilder();
             var stderrSb = new System.Text.StringBuilder();

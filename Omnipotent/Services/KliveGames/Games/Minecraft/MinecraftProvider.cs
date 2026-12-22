@@ -138,7 +138,6 @@ namespace Omnipotent.Services.KliveGames.Games.Minecraft
                 Executable = javaExe,
                 Arguments = args,
                 WorkingDirectory = inst.ServerDirectory,
-                GracefulStopCommand = "stop",
             };
         }
 

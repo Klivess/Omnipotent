@@ -386,7 +386,7 @@ namespace Omnipotent.Services.OmniBlox.Pipeline.Tools
                         foreach (var o in scene.Objects.Where(o => o.Folder.Equals(request.Folder, StringComparison.OrdinalIgnoreCase) || o.Folder.StartsWith(request.Folder + "/", StringComparison.OrdinalIgnoreCase)))
                             replaced.Add(o.Id);
                     int removed = scene.Objects.RemoveAll(o => replaced.Contains(o.Id));
-                    var compiled = ctx.Compile(gameId); // the saved scene, old layer included: its parts are left out below
+                    var compiled = ctx.Compile(gameId, placeFile: false); // the saved scene, old layer included: its parts are left out below
                     var standing = replaced.Count == 0 ? compiled.Parts : compiled.Parts.Where(p => !replaced.Contains(p.ObjectId)).ToList();
                     int seed = args["seed"] != null ? Args.Int(args, "seed", 1) : scene.Objects.Count * 7919 + kind.Length * 31 + 7;
                     var l = new Landscaper(scene, terrain, ctx.Catalog(), WorldOps.Footprints(standing), seed);
@@ -747,7 +747,7 @@ namespace Omnipotent.Services.OmniBlox.Pipeline.Tools
                     var keepout = WorldOps.DefaultKeepout(scene);
                     foreach (var zid in Args.List(args, "avoid_zones"))
                         if (scene.Layout.Zones.FirstOrDefault(z => z.Id.Equals(zid, StringComparison.OrdinalIgnoreCase)) is { } zone) keepout.Rectangles.Add(zone.Area);
-                    var compiled = ctx.Compile(gameId);
+                    var compiled = ctx.Compile(gameId, placeFile: false);
                     var occupied = WorldOps.Footprints(compiled.Parts);
                     int seed = args["seed"] != null ? Args.Int(args, "seed", 1) : scene.Objects.Count * 7919 + 13;
                     var spots = WorldOps.Scatter(scene, terrain, area, count, spacing, typical / 2, occupied, keepout, seed, randomYaw: Args.Bool(args, "random_yaw", true));

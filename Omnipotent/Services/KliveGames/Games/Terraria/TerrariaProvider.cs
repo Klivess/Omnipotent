@@ -108,7 +108,6 @@ namespace Omnipotent.Services.KliveGames.Games.Terraria
                         "-tmlsavedirectory", inst.ServerDirectory,
                     },
                     WorkingDirectory = inst.ServerDirectory,
-                    GracefulStopCommand = "exit",
                 };
             }
             else
@@ -118,7 +117,6 @@ namespace Omnipotent.Services.KliveGames.Games.Terraria
                     Executable = inst.LaunchTarget, // absolute path to TerrariaServer.exe
                     Arguments = new List<string> { "-config", TerrariaServerConfig.FileName },
                     WorkingDirectory = inst.ServerDirectory,
-                    GracefulStopCommand = "exit",
                 };
             }
             return Task.FromResult(spec);

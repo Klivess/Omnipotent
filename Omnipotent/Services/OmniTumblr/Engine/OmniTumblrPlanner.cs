@@ -306,6 +306,8 @@ namespace Omnipotent.Services.OmniTumblr.Engine
         private static string DescribeShortage(OmniTumblrStrategy strategy) => strategy.Source switch
         {
             ContentSourceKind.MemeScraper => "Ran out of unused MemeScraper reels matching this blog's filters. Loosen the filters (niches, sources, age, duration) or add MemeScraper sources.",
+            ContentSourceKind.Folder when !OmniTumblrStrategyRules.IsAllowedFolder(strategy.Folder.Path) =>
+                $"The folder \"{strategy.Folder.Path}\" is not in a folder blogs may post from. Add it, or a folder above it, to the OmniSetting OmniTumblr_ContentRoots.",
             ContentSourceKind.Folder => $"No unused media left in the folder \"{strategy.Folder.Path}\".",
             ContentSourceKind.Library => "The blog's content library has no unused media left. Upload more.",
             _ => "No content source is configured.",

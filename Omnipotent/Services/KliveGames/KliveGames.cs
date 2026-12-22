@@ -59,8 +59,13 @@ namespace Omnipotent.Services.KliveGames
         private GameProviderRegistry _providers = null!;
         private readonly BackupManager _backups = new();
 
+        /// <summary>Calls a PortForwardManager method by name. Tests replace it: services are found by their exact type, so nothing can stand in for that one.</summary>
+        internal delegate Task<object?> RouterCall(string method, params object[] args);
+        internal RouterCall AskRouter;
+
         public KliveGames()
         {
+            AskRouter = ExecuteServiceMethod<global::Omnipotent.Services.PortForwardManager.PortForwardManager>;
             name = "KliveGames";
             threadAnteriority = ThreadAnteriority.Standard; // never Critical: must not auto-restart ServiceMain and orphan game processes
             _activity = new ServerActivityLog(id => Path.Combine(InstanceDir(id), "activity.jsonl"),
@@ -1138,14 +1143,14 @@ namespace Omnipotent.Services.KliveGames
             inst.PublicJoinAddress = $"klive.dev:{inst.Port}";
             try
             {
-                var availableObj = await ExecuteServiceMethod<global::Omnipotent.Services.PortForwardManager.PortForwardManager>("IsUpnpAvailable");
+                var availableObj = await AskRouter("IsUpnpAvailable");
                 bool available = availableObj is bool b && b;
                 if (available)
                 {
                     foreach (var binding in _providers.Get(inst.GameType).GetNetworkPorts(inst.Port))
                     {
                         if (!IsCurrent(inst)) break;
-                        await ExecuteServiceMethod<global::Omnipotent.Services.PortForwardManager.PortForwardManager>(
+                        await AskRouter(
                             "EnsurePortForwarded", binding.Port, binding.Port, binding.Protocol,
                             $"KliveGames: {inst.Name} ({binding.Purpose})");
                     }
@@ -1228,7 +1233,7 @@ namespace Omnipotent.Services.KliveGames
                         && used.Protocol.Equals(binding.Protocol, StringComparison.OrdinalIgnoreCase)))) continue;
                 try
                 {
-                    await ExecuteServiceMethod<global::Omnipotent.Services.PortForwardManager.PortForwardManager>(
+                    await AskRouter(
                         "RemovePortForward", binding.Port, binding.Protocol);
                 }
                 catch { }

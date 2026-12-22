@@ -243,7 +243,7 @@ namespace Omnipotent.Services.OmniBlox.Pipeline.Tools
                 var sources = scripts.ToDictionary(x => x.RelativePath, x => x.Source, StringComparer.Ordinal);
                 return hit.Scripts.Select(p => p.WorkspaceFile is string file && sources.TryGetValue(file, out var source) ? p with { Source = source } : p).ToList();
             }
-            var compiled = ctx.Compile(gameId);
+            var compiled = ctx.Compile(gameId, placeFile: false);
             if (compiled.Scripts.Count == 0)
             {
                 cache.TryRemove(gameId, out _);

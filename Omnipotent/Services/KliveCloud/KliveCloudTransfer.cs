@@ -30,6 +30,11 @@ namespace Omnipotent.Services.KliveCloud
         internal static string StrongETag(long length, DateTime lastWriteUtc)
             => "\"" + length.ToString("x", CultureInfo.InvariantCulture) + "-" + lastWriteUtc.Ticks.ToString("x", CultureInfo.InvariantCulture) + "\"";
 
+        /// <summary>Opens a file to send it. FileShare.Delete lets the file be deleted meanwhile (KliveCloud renames it
+        /// into the trash); this copy is still sent to the end.</summary>
+        internal static FileStream OpenToSend(string path)
+            => new(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete, BufferBytes, FileOptions.Asynchronous | FileOptions.SequentialScan);
+
         /// <summary>RFC 1123, which is all Last-Modified / If-Range dates may be.</summary>
         internal static string HttpDate(DateTime utc) => utc.ToUniversalTime().ToString("r", CultureInfo.InvariantCulture);
 

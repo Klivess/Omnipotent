@@ -217,7 +217,7 @@ namespace Omnipotent.Services.KliveCloud
             FileStream fs;
             try
             {
-                fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read, KliveCloudTransfer.BufferBytes, FileOptions.Asynchronous | FileOptions.SequentialScan);
+                fs = KliveCloudTransfer.OpenToSend(filePath);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {

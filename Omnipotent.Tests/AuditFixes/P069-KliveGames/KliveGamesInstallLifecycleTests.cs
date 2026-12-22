@@ -1,7 +1,6 @@
 using System.Collections;
 using System.Diagnostics;
 using System.Reflection;
-using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
 using Newtonsoft.Json;
 using Omnipotent.Data_Handling;
@@ -58,7 +57,7 @@ public sealed class KliveGamesInstallLifecycleTests : IDisposable
     public async Task DeletingAPublicServerLateInItsInstall_NeverStartsIt()
     {
         var installing = new TaskCompletionSource();
-        var ports = NewPorts();
+        var ports = new PortsStandIn();
         ports.RemoveDelay = TimeSpan.FromSeconds(2); // the router is slow, so the install ends while it is asked
         var service = NewService(async (_, ct) =>
         {
@@ -85,7 +84,7 @@ public sealed class KliveGamesInstallLifecycleTests : IDisposable
     public async Task DeletingAPublicServerThatJustStarted_KillsItAndClosesItsPort()
     {
         if (!OperatingSystem.IsWindows()) return;
-        var ports = NewPorts();
+        var ports = new PortsStandIn();
         ports.EnsureGate = new TaskCompletionSource(); // the start's own port forward is still on its way to the router
         var service = NewService((_, _) => Task.CompletedTask, ports);
         StandIn(service).Launch = Ping;
@@ -248,20 +247,8 @@ public sealed class KliveGamesInstallLifecycleTests : IDisposable
         return spec;
     }
 
-    /// <summary>Services are looked up by full type name, so the stand-in needs the real one's.</summary>
-    private static PortsStandIn NewPorts()
-    {
-        var type = AssemblyBuilder.DefineDynamicAssembly(new AssemblyName("P069Ports"), AssemblyBuilderAccess.Run)
-            .DefineDynamicModule("m")
-            .DefineType("Omnipotent.Services.PortForwardManager.PortForwardManager", TypeAttributes.Public, typeof(PortsStandIn));
-        type.DefineDefaultConstructor(MethodAttributes.Public);
-        var ports = (PortsStandIn)Activator.CreateInstance(type.CreateType()!)!;
-        Field(typeof(OmniService), "ServiceActive").SetValue(ports, true);
-        return ports;
-    }
-
     /// <summary>A router with nothing behind it: remembers which ports are open.</summary>
-    public class PortsStandIn : OmniService
+    private sealed class PortsStandIn
     {
         public readonly System.Collections.Concurrent.ConcurrentDictionary<int, bool> Open = new();
         public readonly TaskCompletionSource EnsureCalled = new();
@@ -269,16 +256,22 @@ public sealed class KliveGamesInstallLifecycleTests : IDisposable
         public TimeSpan RemoveDelay;
         public int Removals;
 
-        public Task<bool> IsUpnpAvailable() => Task.FromResult(true);
+        public async Task<object?> Ask(string method, params object[] args) => method switch
+        {
+            "IsUpnpAvailable" => true,
+            "EnsurePortForwarded" => await EnsurePortForwarded((int)args[0]),
+            "RemovePortForward" => await RemovePortForward((int)args[0]),
+            _ => throw new ArgumentException(method),
+        };
 
-        public async Task<bool> EnsurePortForwarded(int publicPort, int privatePort, string protocol, string description)
+        private async Task<bool> EnsurePortForwarded(int publicPort)
         {
             EnsureCalled.TrySetResult();
             if (EnsureGate != null) await EnsureGate.Task;
             return Open.TryAdd(publicPort, true);
         }
 
-        public async Task<bool> RemovePortForward(int publicPort, string protocol)
+        private async Task<bool> RemovePortForward(int publicPort)
         {
             await Task.Delay(RemoveDelay);
             Open.TryRemove(publicPort, out _);
@@ -287,7 +280,7 @@ public sealed class KliveGamesInstallLifecycleTests : IDisposable
         }
     }
 
-    private static KG NewService(Func<GameServerInstance, CancellationToken, Task> install, OmniService? ports = null)
+    private static KG NewService(Func<GameServerInstance, CancellationToken, Task> install, PortsStandIn? ports = null)
     {
         // Only the two services the orchestrator needs here: a logger that just queues, and the file writer.
         var manager = (OmniServiceManager)RuntimeHelpers.GetUninitializedObject(typeof(OmniServiceManager));
@@ -298,7 +291,6 @@ public sealed class KliveGamesInstallLifecycleTests : IDisposable
         files.ReplaceDataManager(manager);
         manager.fileHandlerService = files;
         manager.activeServices = new List<OmniService>();
-        if (ports != null) manager.activeServices.Add(ports);
         files.ServiceStart();
 
         var providers = new GameProviderRegistry(_ => Task.CompletedTask);
@@ -309,6 +301,7 @@ public sealed class KliveGamesInstallLifecycleTests : IDisposable
         var service = new KG();
         service.ReplaceDataManager(manager);
         Field(typeof(KG), "_providers").SetValue(service, providers);
+        if (ports != null) service.AskRouter = ports.Ask;
         return service;
     }
 

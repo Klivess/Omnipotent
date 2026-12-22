@@ -76,11 +76,11 @@ namespace Omnipotent.Services.Stratum
                 if (Status().cadqueryInstalled)
                 {
                     // Venv predates the matplotlib requirement (render pipeline)? Top it up in place.
-                    var (mplExit, _, _) = await RunAsync(venvPython, new[] { "-c", "import matplotlib" }, null, TimeSpan.FromSeconds(30), null, null, ct);
+                    var (mplExit, _, _) = await ProcessRunner.RunAsync(venvPython, new[] { "-c", "import matplotlib" }, null, TimeSpan.FromSeconds(30), null, null, ct);
                     if (mplExit != 0)
                     {
                         progress("Installing matplotlib for headless part renders…");
-                        var (mplInstExit, _, mplErr) = await RunAsync(venvPython, new[] { "-m", "pip", "install", "matplotlib>=3.8,<4" }, null, TimeSpan.FromMinutes(5),
+                        var (mplInstExit, _, mplErr) = await ProcessRunner.RunAsync(venvPython, new[] { "-m", "pip", "install", "matplotlib>=3.8,<4" }, null, TimeSpan.FromMinutes(5),
                             line => progress($"pip: {line}"), ct);
                         if (mplInstExit != 0)
                         {
@@ -98,16 +98,16 @@ namespace Omnipotent.Services.Stratum
                 File.WriteAllText(requirementsPath, BuildRequirements());
 
                 progress("Upgrading pip…");
-                var (pipExit, _, pipErr) = await RunAsync(venvPython, new[] { "-m", "pip", "install", "--upgrade", "pip", "wheel", "setuptools" }, null, TimeSpan.FromMinutes(5), null, ct);
+                var (pipExit, _, pipErr) = await ProcessRunner.RunAsync(venvPython, new[] { "-m", "pip", "install", "--upgrade", "pip", "wheel", "setuptools" }, null, TimeSpan.FromMinutes(5), null, ct);
                 if (pipExit != 0) throw new Exception($"pip upgrade failed: {pipErr}");
 
                 progress("Installing CadQuery + dependencies (this can take several minutes the first time)…");
-                var (instExit, _, instErr) = await RunAsync(venvPython, new[] { "-m", "pip", "install", "-r", requirementsPath }, null, TimeSpan.FromMinutes(20),
+                var (instExit, _, instErr) = await ProcessRunner.RunAsync(venvPython, new[] { "-m", "pip", "install", "-r", requirementsPath }, null, TimeSpan.FromMinutes(20),
                     line => progress($"pip: {line}"), ct);
                 if (instExit != 0) throw new Exception($"pip install failed: {instErr}");
 
                 progress("Verifying CadQuery import…");
-                var (vExit, vOut, vErr) = await RunAsync(
+                var (vExit, vOut, vErr) = await ProcessRunner.RunAsync(
                     venvPython,
                     new[] { "-c", "import sys, cadquery; print('cq', cadquery.__version__); print('py', sys.version)" },
                     null, TimeSpan.FromMinutes(1),
@@ -122,7 +122,7 @@ namespace Omnipotent.Services.Stratum
                 if (vExit != 0)
                 {
                     progress("Import failed — checking installed numpy version…");
-                    var (npExit, npOut, _) = await RunAsync(
+                    var (npExit, npOut, _) = await ProcessRunner.RunAsync(
                         venvPython,
                         new[] { "-c", "import numpy; print(numpy.__version__)" },
                         null, TimeSpan.FromSeconds(30), null, null, ct);
@@ -130,7 +130,7 @@ namespace Omnipotent.Services.Stratum
                     if (npExit == 0 && npVer.StartsWith("2."))
                     {
                         progress($"Detected numpy {npVer} (incompatible with cadquery-ocp 7.7.x on Python 3.9). Downgrading to numpy<2…");
-                        var (fixExit, _, fixErr) = await RunAsync(
+                        var (fixExit, _, fixErr) = await ProcessRunner.RunAsync(
                             venvPython,
                             new[] { "-m", "pip", "install", "--upgrade", "--force-reinstall", "numpy<2" },
                             null, TimeSpan.FromMinutes(5),
@@ -140,7 +140,7 @@ namespace Omnipotent.Services.Stratum
                         if (fixExit != 0) throw new Exception($"numpy downgrade failed: {fixErr}");
 
                         progress("Retrying CadQuery import…");
-                        (vExit, vOut, vErr) = await RunAsync(
+                        (vExit, vOut, vErr) = await ProcessRunner.RunAsync(
                             venvPython,
                             new[] { "-c", "import sys, cadquery; print('cq', cadquery.__version__); print('py', sys.version)" },
                             null, TimeSpan.FromMinutes(1),
@@ -174,7 +174,7 @@ namespace Omnipotent.Services.Stratum
             string hostPython = await ResolveOrInstallHostPythonAsync(progress, ct);
             progress($"Using host Python: {hostPython}");
             progress("Creating virtual environment (one-time, ~30 seconds)…");
-            var (exit, _, stderr) = await RunAsync(hostPython, new[] { "-m", "venv", venvRoot }, null, TimeSpan.FromMinutes(3), null, ct);
+            var (exit, _, stderr) = await ProcessRunner.RunAsync(hostPython, new[] { "-m", "venv", venvRoot }, null, TimeSpan.FromMinutes(3), null, ct);
             if (exit != 0) throw new Exception($"Failed to create venv: {stderr}");
         }
 
@@ -188,15 +188,15 @@ namespace Omnipotent.Services.Stratum
                 if (IsPlatformIOInstalledNoLock()) { progress("PlatformIO already installed."); return; }
 
                 progress("Upgrading pip (for PlatformIO install)…");
-                var (pipExit, _, pipErr) = await RunAsync(venvPython, new[] { "-m", "pip", "install", "--upgrade", "pip", "wheel", "setuptools" }, null, TimeSpan.FromMinutes(5), null, ct);
+                var (pipExit, _, pipErr) = await ProcessRunner.RunAsync(venvPython, new[] { "-m", "pip", "install", "--upgrade", "pip", "wheel", "setuptools" }, null, TimeSpan.FromMinutes(5), null, ct);
                 if (pipExit != 0) throw new Exception($"pip upgrade failed: {pipErr}");
 
                 progress("Installing PlatformIO Core (one-time, a few minutes)…");
-                var (instExit, _, instErr) = await RunAsync(venvPython, new[] { "-m", "pip", "install", "platformio" }, null, TimeSpan.FromMinutes(15),
+                var (instExit, _, instErr) = await ProcessRunner.RunAsync(venvPython, new[] { "-m", "pip", "install", "platformio" }, null, TimeSpan.FromMinutes(15),
                     line => progress($"pip: {line}"), ct);
                 if (instExit != 0) throw new Exception($"pip install platformio failed: {instErr}");
 
-                var (vExit, vOut, vErr) = await RunAsync(venvPython, new[] { "-m", "platformio", "--version" }, null, TimeSpan.FromMinutes(1), null, ct);
+                var (vExit, vOut, vErr) = await ProcessRunner.RunAsync(venvPython, new[] { "-m", "platformio", "--version" }, null, TimeSpan.FromMinutes(1), null, ct);
                 if (vExit != 0) throw new Exception($"platformio --version failed: {vErr}");
                 progress($"PlatformIO ready: {vOut.Trim()}");
             }
@@ -225,7 +225,7 @@ namespace Omnipotent.Services.Stratum
                 throw new InvalidOperationException("Venv not bootstrapped; call EnsurePlatformIOAsync first.");
             var full = new List<string> { "-m", "platformio" };
             full.AddRange(args);
-            return RunAsync(venvPython, full.ToArray(), workDir, timeout, onStdoutLine, ct);
+            return ProcessRunner.RunAsync(venvPython, full.ToArray(), workDir, timeout, onStdoutLine, ct);
         }
 
         /// <summary>
@@ -255,7 +255,7 @@ namespace Omnipotent.Services.Stratum
             // Snapshot files before run so we can detect new ones.
             var before = new HashSet<string>(Directory.EnumerateFiles(workDir).Select(Path.GetFileName)!);
 
-            var (exit, stdout, stderr) = await RunAsync(venvPython, new[] { "-u", scriptPath }, workDir, timeout, onStdoutLine, ct);
+            var (exit, stdout, stderr) = await ProcessRunner.RunAsync(venvPython, new[] { "-u", scriptPath }, workDir, timeout, onStdoutLine, ct);
 
             var producedFiles = Directory.EnumerateFiles(workDir)
                 .Where(f => !before.Contains(Path.GetFileName(f)) && Path.GetFileName(f) != "script.py")
@@ -370,7 +370,7 @@ namespace Omnipotent.Services.Stratum
             string stdout, stderr;
             try
             {
-                (exit, stdout, stderr) = await RunAsync(installerPath, args, null, TimeSpan.FromMinutes(15), null, ct);
+                (exit, stdout, stderr) = await ProcessRunner.RunAsync(installerPath, args, null, TimeSpan.FromMinutes(15), null, ct);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
@@ -429,7 +429,7 @@ namespace Omnipotent.Services.Stratum
 
         private static (int exit, string stdout, string stderr) RunSync(string exe, string[] args, string? workDir, TimeSpan timeout)
         {
-            using var p = StartProcess(exe, args, workDir);
+            using var p = ProcessRunner.Start(exe, args, workDir);
             var stdoutTask = p.StandardOutput.ReadToEndAsync();
             var stderrTask = p.StandardError.ReadToEndAsync();
             if (!p.WaitForExit((int)timeout.TotalMilliseconds))
@@ -438,70 +438,6 @@ namespace Omnipotent.Services.Stratum
                 throw new TimeoutException($"Process {exe} timed out after {timeout.TotalSeconds}s");
             }
             return (p.ExitCode, stdoutTask.GetAwaiter().GetResult(), stderrTask.GetAwaiter().GetResult());
-        }
-
-        private static Task<(int exit, string stdout, string stderr)> RunAsync(
-            string exe, string[] args, string? workDir, TimeSpan timeout, Action<string>? onStdoutLine, CancellationToken ct)
-            => RunAsync(exe, args, workDir, timeout, onStdoutLine, null, ct);
-
-        private static async Task<(int exit, string stdout, string stderr)> RunAsync(
-            string exe, string[] args, string? workDir, TimeSpan timeout,
-            Action<string>? onStdoutLine, Action<string>? onStderrLine, CancellationToken ct)
-        {
-            using var p = StartProcess(exe, args, workDir);
-            var stdoutSb = new System.Text.StringBuilder();
-            var stderrSb = new System.Text.StringBuilder();
-            var stdoutDone = new TaskCompletionSource<bool>();
-            var stderrDone = new TaskCompletionSource<bool>();
-
-            p.OutputDataReceived += (_, e) =>
-            {
-                if (e.Data == null) { stdoutDone.TrySetResult(true); return; }
-                stdoutSb.AppendLine(e.Data);
-                try { onStdoutLine?.Invoke(e.Data); } catch { }
-            };
-            p.ErrorDataReceived += (_, e) =>
-            {
-                if (e.Data == null) { stderrDone.TrySetResult(true); return; }
-                stderrSb.AppendLine(e.Data);
-                try { onStderrLine?.Invoke(e.Data); } catch { }
-            };
-            p.BeginOutputReadLine();
-            p.BeginErrorReadLine();
-
-            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            cts.CancelAfter(timeout);
-
-            try
-            {
-                await p.WaitForExitAsync(cts.Token);
-            }
-            catch (OperationCanceledException)
-            {
-                try { p.Kill(true); } catch { }
-                if (ct.IsCancellationRequested) throw;
-                throw new TimeoutException($"Process {exe} exceeded timeout {timeout.TotalSeconds}s");
-            }
-
-            await Task.WhenAny(Task.WhenAll(stdoutDone.Task, stderrDone.Task), Task.Delay(2000));
-            return (p.ExitCode, stdoutSb.ToString(), stderrSb.ToString());
-        }
-
-        private static Process StartProcess(string exe, string[] args, string? workDir)
-        {
-            var psi = new ProcessStartInfo
-            {
-                FileName = exe,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                WorkingDirectory = workDir ?? Environment.CurrentDirectory,
-            };
-            foreach (var a in args) psi.ArgumentList.Add(a);
-            // Ensure venv-activated PATH-like behaviour: prepend Scripts/bin so any
-            // cadquery sub-tools the script invokes resolve to the venv.
-            return Process.Start(psi) ?? throw new Exception($"Failed to start {exe}");
         }
     }
 
