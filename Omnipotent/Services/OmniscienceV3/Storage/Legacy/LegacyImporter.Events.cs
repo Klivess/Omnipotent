@@ -407,13 +407,32 @@ namespace Omnipotent.Services.OmniscienceV3.Storage.Legacy
                 $"{legacy.ColumnOrNull(table, "fully_backfilled")}, {legacy.ColumnOrNull(table, "last_synced_at")}",
                 r => (Source: r.Text(1), Conv: r.Text(2), Earliest: NullIfBlank(r.Text(3)), Latest: NullIfBlank(r.Text(4)), Full: r.Number(5) ?? 0, Synced: r.Raw(6)));
             if (rows.Count == 0) return;
+            // Compared outside the writer first (the tail runs every two minutes): only new and changed cursors go to it.
+            Dictionary<(string Source, string Conversation), (string? Oldest, string? Newest, int Complete, string? State)> seen;
+            using (var corpus = stores.Corpus.OpenRead())
+                seen = corpus.Query(null, "SELECT source_id, conversation_id, oldest_platform_id, newest_platform_id, backward_complete, state FROM ingest_cursors",
+                        r => (Key: (r.GetString(0), r.GetString(1)), Value: (r.GetStringOrNull(2), r.GetStringOrNull(3), r.GetInt32(4), r.GetStringOrNull(5))))
+                    .ToDictionary(x => x.Key, x => x.Value);
+            var pending = rows.Where(r =>
+            {
+                var x = r.Row;
+                if (x.Conv != null && ctx.ForgottenConversations.Contains(x.Conv)) return false;
+                if (x.Source == null || x.Conv == null || !ctx.Conversations.TryGetValue(x.Conv, out var conv) || !seen.TryGetValue((x.Source, conv.ConversationId), out var cur)) return true;
+                return cur.State == "legacy" && (cur.Oldest != (x.Earliest == null ? null : CorpusIds.Native(x.Earliest)) || cur.Newest != (x.Latest == null ? null : CorpusIds.Native(x.Latest))
+                                                 || cur.Complete != (x.Full != 0 ? 1 : 0));
+            }).ToList();
+            var unchanged = new BatchCounts(0, 0, rows.Count - pending.Count, 0);
+            if (pending.Count == 0)
+            {
+                report.Table(table).Add(unchanged, rows.Count);
+                return;
+            }
             long now = clock.NowMs;
             var counts = await stores.Corpus.WriteAsync((c, tx) =>
             {
-                var bc = new BatchCounts();
-                foreach (var (rowid, x) in rows)
+                var bc = unchanged;
+                foreach (var (rowid, x) in pending)
                 {
-                    if (x.Conv != null && ctx.ForgottenConversations.Contains(x.Conv)) { bc += new BatchCounts(0, 0, 1, 0); continue; }
                     if (x.Source == null || x.Conv == null || !ctx.Conversations.TryGetValue(x.Conv, out var conv))
                     {
                         if (Quarantine(c, tx, table, rowid.ToString(CultureInfo.InvariantCulture), "cursor for an unknown source or conversation", x, now)) bc += new BatchCounts(0, 0, 0, 1);

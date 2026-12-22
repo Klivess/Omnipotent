@@ -27,6 +27,10 @@ namespace Omnipotent.Services.OmniscienceV3
     {
         public const string ShadowEnabledSetting = "OmniscienceV3_ShadowEnabled";
 
+        /// <summary>The folder that should hold v3's databases (a full local path, for example on a faster drive). The next start
+        /// moves them there (<see cref="StoreLocation"/>). Empty (the default): they stay where they are.</summary>
+        public const string StoresFolderSetting = "OmniscienceV3_StoresFolder";
+
         /// <summary>
         /// Whether v3 feeds KliveRAG's "omniscience" source instead of v2 (off in shadow mode; on at cutover). The engine that
         /// does not feed it has its documents removed from the index (KliveRAG's <c>OmniscienceV3Connector</c>).
@@ -123,6 +127,7 @@ namespace Omnipotent.Services.OmniscienceV3
                 LogError = LogErrorSync,
                 Modules = BuildModules(),
                 EncoderFactory = Ml.Encoders.SharedEncoder.Production(LogSync),
+                StoresFolder = await GetStringOmniSetting(StoresFolderSetting, "").ConfigureAwait(false),
             }, Stage, stopping).ConfigureAwait(false);
             Stage("Ready");
 

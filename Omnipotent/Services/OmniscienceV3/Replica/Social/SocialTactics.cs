@@ -10,8 +10,9 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
 {
     // The planning & social tactics for Klives to act on (plan X53–X65). Every LLM step sees stamped, referenced real
     // messages fenced as data and answers in a schema; citations that are not in the evidence, or misquote it, are dropped.
-    // Predictions are labelled as predictions; MinorGuard refuses the person-profiling ones for (likely) minors and filters
-    // minors out of the people lists.
+    // Predictions are labelled as predictions; the person-profiling ones and the people lists ask MinorGuard about (likely)
+    // minors, which since 21 Nov 2026 restricts nobody. People whose analysis is switched off (N20) are left out of the lists and their
+    // messages out of what the model reads (TacticRunner refuses them only when they are selected by name).
 
     // ── X53 Best time to reach ───────────────────────────────────────────────────
 
@@ -46,6 +47,7 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
         private Result Compute(string personId, int days, long asOf)
         {
             var person = SocialKit.Person(S, personId);
+            SocialKit.RefuseMinor(S, person, asOf);
             var klives = S.Kernel.Settings.KlivesZone;
             var (theirZone, _) = S.Zones.ZoneAt(person.CanonicalId, person.IsSelf, asOf);
             long from = asOf - days * 86_400_000L;
@@ -179,6 +181,7 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
         {
             int days = Math.Clamp(ctx.Input.Param<int?>("days") ?? 60, 7, 365), count = Math.Clamp(ctx.Input.Param<int?>("count") ?? 5, 1, 10);
             var person = SocialKit.Person(S, ctx.Input.Selections[0].Items[0].Id);
+            SocialKit.RefuseMinor(S, person, ctx.AsOfMs);
             var starters = await ctx.StageAsync("starters", async ct =>
             {
                 var theirs = SocialKit.Authored(S, person, ctx.AsOfMs - days * 86_400_000L, ctx.AsOfMs, 300);
@@ -226,10 +229,11 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
         {
             string draft = Text(ctx.Input, "draft", 4000)!;
             var person = SocialKit.Person(S, ctx.Input.Selections[0].Items[0].Id);
+            SocialKit.RefuseMinor(S, person, ctx.AsOfMs);
             var result = await ctx.StageAsync("assess", async ct =>
             {
                 string? conversation = Text(ctx.Input, "conversationId", 256) ?? SocialKit.DirectConversation(S, person);
-                var recent = conversation == null ? new List<ConvMessage>() : SocialKit.Recent(S, conversation, ctx.AsOfMs, 50).ToList();
+                var recent = conversation == null ? new List<ConvMessage>() : SocialKit.Readable(SocialKit.LoadAnalysisOff(S), SocialKit.Recent(S, conversation, ctx.AsOfMs, 50));
                 var (pack, text, _) = await PackAsync(recent, "Recent real conversation", 0.4, ct).ConfigureAwait(false);
                 var style = S.Versions.Person(person.CanonicalId)?.ServingVersionId is { } v
                     ? RJson.Read<ReplicaStyleDto>(S.Versions.Version(v)?.StyleJson) : null;
@@ -275,6 +279,7 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
         public override async Task<IReadOnlyList<TacticOutput>> RunAsync(TacticRunContext ctx)
         {
             var person = SocialKit.Person(S, ctx.Input.Selections[0].Items[0].Id);
+            SocialKit.RefuseMinor(S, person, ctx.AsOfMs);
             int count = Math.Clamp(ctx.Input.Param<int?>("count") ?? 6, 1, 12);
             var ideas = await ctx.StageAsync("ideas", async ct =>
             {
@@ -325,6 +330,7 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
         {
             string evt = Text(ctx.Input, "event", 500)!;
             var people = ctx.Input.Selections[0].Items.Select(i => SocialKit.Person(S, i.Id)).DistinctBy(p => p.CanonicalId).ToList();
+            foreach (var p in people) SocialKit.RefuseMinor(S, p, ctx.AsOfMs);
             var plan = await ctx.StageAsync("plan", async ct =>
             {
                 var messages = people.SelectMany(p => SocialKit.Authored(S, p, ctx.AsOfMs - 180L * 86_400_000L, ctx.AsOfMs, Math.Max(40, 600 / people.Count))).OrderBy(m => m.SentAtMs);
@@ -401,6 +407,7 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
             var selfIds = SocialKit.SelfIdentities(S);
             if (selfIds.Count == 0) yield break;
             long recentFrom = asOf - 90L * 86_400_000L, pastFrom = recentFrom - 365L * 86_400_000L;
+            var off = SocialKit.LoadAnalysisOff(S);
             using var corpus = S.Stores.Corpus.OpenRead();
             var conversations = selfIds.SelectMany(i => corpus.Query(null, "SELECT DISTINCT conversation_id FROM messages WHERE author_identity_id=$i AND sent_at_ms >= $f ORDER BY sent_at_ms DESC LIMIT 500",
                 r => r.GetString(0), ("$i", i), ("$f", pastFrom))).Distinct(StringComparer.Ordinal).ToList();
@@ -416,6 +423,7 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
                 var other = others.Select(directory.Get).OfType<IdentityDirectory.Entry>().FirstOrDefault(e => !e.IsSelf && !e.IsBot);
                 if (other == null || (restrictTo != null && !restrictTo.Contains(other.PersonId))) continue;
                 if (MinorGuard.IsRestricted(S.Kernel.Policy.BandOf(other.PersonId, asOf))) continue; // no tracking suggestions about minors
+                if (off.Person(other.PersonId)) continue; // analysis switched off (N20): not ranked, not recapped
                 int past = (int)corpus.Scalar<long>(null, "SELECT COUNT(*) FROM messages WHERE conversation_id=$c AND sent_at_ms >= $f AND sent_at_ms < $t", ("$c", conv), ("$f", pastFrom), ("$t", recentFrom));
                 int recent = (int)corpus.Scalar<long>(null, "SELECT COUNT(*) FROM messages WHERE conversation_id=$c AND sent_at_ms >= $f AND sent_at_ms <= $t", ("$c", conv), ("$f", recentFrom), ("$t", asOf));
                 if (past < minPast) continue;
@@ -459,6 +467,7 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
         {
             int days = Math.Clamp(ctx.Input.Param<int?>("days") ?? 60, 7, 365);
             var people = ctx.Input.Selections[0].Items.Select(i => SocialKit.Person(S, i.Id)).DistinctBy(p => p.CanonicalId).ToList();
+            foreach (var p in people) SocialKit.RefuseMinor(S, p, ctx.AsOfMs);
             var brief = await ctx.StageAsync("brief", async ct =>
             {
                 var messages = new List<ConvMessage>();
@@ -495,7 +504,8 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
             Description = "Promises you made in your messages and whether you followed through, with the messages that show it.",
             Accepts = new[] { SelectionKind.TimeRange }, MinSelections = 0, MaxSelections = 1,
             ParameterSchemaJson = """{"type":"object","properties":{"days":{"type":"integer","minimum":1,"maximum":180,"default":30}}}""",
-            Outputs = new[] { TacticOutputKind.Report }, Lane = Lane.LlmInteractive, RequiredPermission = "omniscience.persons.read", TypicalDurationMs = 40_000, TypicalLlmCalls = 2,
+            // It reads and quotes the other side of Klives's conversations too: raw messages.
+            Outputs = new[] { TacticOutputKind.Report }, Lane = Lane.LlmInteractive, RequiredPermission = "omniscience.messages.read", TypicalDurationMs = 40_000, TypicalLlmCalls = 2,
         };
 
         private sealed record Answer(List<PromiseItem>? Promises);
@@ -522,6 +532,7 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
                     // Klives's messages with what came after them in each conversation (so follow-through is visible).
                     foreach (var c in convs) messages.AddRange(conv.Range(c, from, ctx.AsOfMs + 1, 300));
                 }
+                messages = SocialKit.Readable(SocialKit.LoadAnalysisOff(S), messages);
                 var (pack, text, _) = await PackAsync(messages.OrderBy(m => m.SentAtMs), "Klives's conversations in the window (his lines and what followed)", 0.75, ct).ConfigureAwait(false);
                 var outcome = await SocialKit.AskAsync<Answer>(S, ctx, "replica.x62",
                     "You find commitments Klives himself made (\"I'll send it tomorrow\", \"let's do Saturday\") and judge from later messages whether he followed through. Only Klives's own promises. " + EvidenceRules,
@@ -610,9 +621,10 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
             };
         }
 
-        /// <summary>Full-text hits per author (excluding Klives, bots and minors), with how much they talk to Klives.</summary>
+        /// <summary>Full-text hits per author (excluding Klives, bots, minors and people whose analysis is off), with how much they talk to Klives.</summary>
         private List<Found> Search(IReadOnlyList<string> terms, long asOf)
         {
+            var off = SocialKit.LoadAnalysisOff(S);
             using var corpus = S.Stores.Corpus.OpenRead();
             var selfIds = SocialKit.SelfIdentities(S).ToHashSet(StringComparer.Ordinal);
             var hits = new Dictionary<string, List<string>>(StringComparer.Ordinal);
@@ -629,7 +641,7 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
                 {
                     if (selfIds.Contains(author)) continue;
                     var e = directory.Get(author);
-                    if (e == null || e.IsBot || e.IsSelf) continue;
+                    if (e == null || e.IsBot || e.IsSelf || off.Author(author) || off.Person(e.PersonId)) continue; // analysis off (N20): not a candidate
                     if (!hits.TryGetValue(e.PersonId, out var list)) hits[e.PersonId] = list = new List<string>();
                     if (!list.Contains(id)) list.Add(id);
                 }
@@ -662,7 +674,8 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
             Description = "For a dispute: each side's position summarised fairly with their own words, where they misunderstand each other, and ways to de-escalate.",
             Accepts = new[] { SelectionKind.Conversation, SelectionKind.Message, SelectionKind.TimeRange }, MinSelections = 1, MaxSelections = 2,
             ParameterSchemaJson = """{"type":"object","properties":{"fromMs":{"type":"integer"},"toMs":{"type":"integer"}}}""",
-            Outputs = new[] { TacticOutputKind.Report }, Lane = Lane.LlmInteractive, RequiredPermission = "omniscience.persons.read", TypicalDurationMs = 30_000, TypicalLlmCalls = 1,
+            // Any conversation or messages, summarised and quoted: raw messages.
+            Outputs = new[] { TacticOutputKind.Report }, Lane = Lane.LlmInteractive, RequiredPermission = "omniscience.messages.read", TypicalDurationMs = 30_000, TypicalLlmCalls = 1,
         };
 
         private sealed record Answer(string? Summary, List<Side>? Sides, List<string>? Misunderstandings, List<string>? Deescalation);
@@ -677,8 +690,8 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
         {
             var result = await ctx.StageAsync("mediate", async ct =>
             {
-                var messages = Messages(ctx);
-                if (messages.Count == 0) throw new TacticRefusedException("No messages in that selection.");
+                var messages = SocialKit.Readable(SocialKit.LoadAnalysisOff(S), Messages(ctx));
+                if (messages.Count == 0) throw new TacticRefusedException("No messages in that selection (or only by people whose analysis is switched off).");
                 var (pack, text, _) = await PackAsync(messages, "The dispute", 0.75, ct).ConfigureAwait(false);
                 var outcome = await SocialKit.AskAsync<Answer>(S, ctx, "replica.x65",
                     "You help resolve a dispute. Summarise each side's position fairly and charitably in their own words, name misunderstandings, and suggest concrete de-escalation steps. Take no side. " + EvidenceRules,

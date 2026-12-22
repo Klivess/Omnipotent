@@ -21,6 +21,8 @@ namespace Omnipotent.Services.OmniscienceV3
         public KernelOptions Kernel { get; init; } = new();
         public IReadOnlyList<IIntelModule> Modules { get; init; } = Array.Empty<IIntelModule>();
         public TimeSpan? LockWait { get; init; }
+        /// <summary>Where the databases should be (<see cref="StoreLocation"/>); empty leaves them where they are.</summary>
+        public string? StoresFolder { get; init; }
         /// <summary>A ready encoder (tests pass <see cref="Ml.Encoders.HashingTextEncoder"/>); wins over <see cref="EncoderFactory"/>.</summary>
         public IEmbeddingEncoder? Encoder { get; init; }
         /// <summary>Builds the shared encoder once the model store and settings exist (the service passes
@@ -77,7 +79,7 @@ namespace Omnipotent.Services.OmniscienceV3
         {
             long started = options.Clock.NowMs;
             stage?.Invoke("Opening stores");
-            var stores = await OmniscienceStores.OpenAsync(options.Paths, options.Clock, ct, options.LockWait, options.Log).ConfigureAwait(false);
+            var stores = await OmniscienceStores.OpenAsync(options.Paths, options.Clock, ct, options.LockWait, options.Log, options.StoresFolder, stage).ConfigureAwait(false);
             ModuleHost? host = null;
             IEmbeddingEncoder? encoder = null;
             IDisposable? ownedEncoder = null;

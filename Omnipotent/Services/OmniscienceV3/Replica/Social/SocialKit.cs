@@ -5,6 +5,7 @@ using Microsoft.Data.Sqlite;
 using Omnipotent.Services.KliveLLM;
 using Omnipotent.Services.OmniscienceV3.Kernel.Tactics;
 using Omnipotent.Services.OmniscienceV3.Knowledge.Policy;
+using Omnipotent.Services.OmniscienceV3.Storage;
 using Omnipotent.Services.OmniscienceV3.Storage.Sqlite;
 using Omnipotent.Services.OmniscienceV3.Temporal;
 
@@ -131,6 +132,26 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
             var messages = new Conversations(corpus).ByIds(ids, toMs);
             return messages.OrderByDescending(m => m.SentAtMs).Take(limit).OrderBy(m => m.SentAtMs).ToList();
         }
+
+        /// <summary>
+        /// MinorGuard for the person-profiling tactics, asked before any of the person's messages are read, as the other person
+        /// tactics ask it: refused when it restricts their age band at the as-of or now. MinorGuard decides; since 21 Nov 2026
+        /// it restricts no band.
+        /// </summary>
+        public static void RefuseMinor(ReplicaServices s, PersonScope person, long asOfMs)
+        {
+            var band = s.Kernel.Policy.BandOf(person.CanonicalId, asOfMs);
+            if (!MinorGuard.IsRestricted(band)) band = s.Kernel.Policy.BandOf(person.CanonicalId, s.Clock.NowMs);
+            if (MinorGuard.IsRestricted(band))
+                throw new TacticRefusedException($"Not available for {person.DisplayName}: the evidence says they are, or may be, under 18 ({band}). Omniscience does not profile minors.");
+        }
+
+        /// <summary>Analysis switched off (N20): the people Klives asked Omniscience to stop analysing, by person and by identity.</summary>
+        public static AnalysisOffSet LoadAnalysisOff(ReplicaServices s) => Storage.AnalysisOff.Load(s.Stores);
+
+        /// <summary>The messages a tactic may read: none written by someone whose analysis is switched off.</summary>
+        public static List<ConvMessage> Readable(AnalysisOffSet off, IEnumerable<ConvMessage> messages) =>
+            off.Any ? messages.Where(m => !off.Author(m.AuthorIdentity) && !off.Person(m.AuthorPersonId)).ToList() : messages.ToList();
 
         public static IReadOnlyList<PersonaFacts.Fact> Facts(ReplicaServices s, PersonScope person, long asOfMs, AgeBand band)
         {

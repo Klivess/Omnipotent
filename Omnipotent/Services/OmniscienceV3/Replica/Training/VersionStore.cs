@@ -337,7 +337,10 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
                         ("$t", now), ("$to", toPersonId));
                     c.Exec(tx, "DELETE FROM replica_persons WHERE person_id=$from", ("$from", fromPersonId));
                 }
-                c.Exec(tx, "UPDATE replica_versions SET person_id=$to WHERE person_id=$from AND state IN ('ready','retired','building')", ("$to", toPersonId), ("$from", fromPersonId));
+                // Every version moves (failed and blocked ones too, so none is left under an id that no longer exists), numbered
+                // after the target's own: both people usually have a v1, and (person_id, number) is unique.
+                long offset = c.Scalar<long?>(tx, "SELECT MAX(number) FROM replica_versions WHERE person_id=$to", ("$to", toPersonId)) ?? 0;
+                c.Exec(tx, "UPDATE replica_versions SET person_id=$to, number=number+$o WHERE person_id=$from", ("$to", toPersonId), ("$o", offset), ("$from", fromPersonId));
             }, ct);
 
         /// <summary>

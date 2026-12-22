@@ -9,14 +9,20 @@ namespace Omnipotent.Services.OmniscienceV3.Storage
     /// cutover never moves data).</summary>
     public sealed class StorePaths
     {
-        public StorePaths(string root) => Root = root;
+        public StorePaths(string root, string? databases = null)
+        {
+            Root = root;
+            Databases = databases ?? root;
+        }
 
         public string Root { get; }
-        public string Corpus => Path.Combine(Root, "corpus.db");
-        public string Intel => Path.Combine(Root, "intel.db");
-        public string Operator => Path.Combine(Root, "operator.db");
-        public string Vectors => Path.Combine(Root, "vectors.db");
-        public string Analytics => Path.Combine(Root, "analytics.duckdb");
+        /// <summary>The folder that holds the databases: the root, unless <see cref="StoreLocation"/> has put them on another drive.</summary>
+        public string Databases { get; }
+        public string Corpus => Path.Combine(Databases, "corpus.db");
+        public string Intel => Path.Combine(Databases, "intel.db");
+        public string Operator => Path.Combine(Databases, "operator.db");
+        public string Vectors => Path.Combine(Databases, "vectors.db");
+        public string Analytics => Path.Combine(Databases, "analytics.duckdb");
         /// <summary>Content-addressed media store (attachments, avatars, face crops, thumbnails).</summary>
         public string Media => Path.Combine(Root, "media");
         /// <summary>ONNX models and tokenizers managed by ModelHub.</summary>
@@ -63,7 +69,10 @@ namespace Omnipotent.Services.OmniscienceV3.Storage
         public IEnumerable<SqliteStore> All => new[] { Corpus, Intel, Operator, Vectors };
 
         /// <param name="log">Told when opening one store (its write-ahead log read back, its migrations applied) took long.</param>
-        public static async Task<OmniscienceStores> OpenAsync(StorePaths paths, IClock clock, CancellationToken ct = default, TimeSpan? lockWait = null, Action<string>? log = null)
+        /// <param name="storesFolder">Where the databases should be (<see cref="StoreLocation"/>); empty leaves them where they are.</param>
+        /// <param name="progress">Told how far a move of the databases has got.</param>
+        public static async Task<OmniscienceStores> OpenAsync(StorePaths paths, IClock clock, CancellationToken ct = default, TimeSpan? lockWait = null, Action<string>? log = null,
+            string? storesFolder = null, Action<string>? progress = null)
         {
             Directory.CreateDirectory(paths.Root);
             Directory.CreateDirectory(paths.Media);
@@ -71,6 +80,18 @@ namespace Omnipotent.Services.OmniscienceV3.Storage
 
             // Ownership first: nothing below may touch the files while another kernel works them.
             var instanceLock = await InstanceLock.AcquireAsync(paths.Root, lockWait ?? DefaultLockWait, ct).ConfigureAwait(false);
+            try
+            {
+                var location = await StoreLocation.ResolveAsync(paths.Root, storesFolder, clock, progress, log, ct).ConfigureAwait(false);
+                if (location.Problem != null) log?.Invoke($"[OmniscienceV3] {location.Problem}");
+                paths = new StorePaths(paths.Root, location.Folder);
+                Directory.CreateDirectory(paths.Databases);
+            }
+            catch
+            {
+                instanceLock.Dispose();
+                throw;
+            }
             var corpus = new SqliteStore("corpus", paths.Corpus, clock);
             var intel = new SqliteStore("intel", paths.Intel, clock);
             var op = new SqliteStore("operator", paths.Operator, clock);

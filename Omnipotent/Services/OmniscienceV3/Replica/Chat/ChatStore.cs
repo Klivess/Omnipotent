@@ -186,11 +186,16 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
         public Task UpdateContextAsync(string chatId, ChatContext context, CancellationToken ct) =>
             op.WriteAsync((c, tx) => c.Exec(tx, "UPDATE replica_chats SET context_json=$x WHERE chat_id=$c", ("$x", RJson.Write(context)), ("$c", chatId)), ct);
 
-        public Task<bool> DeleteAsync(string chatId, CancellationToken ct) =>
+        public Task<bool> DeleteAsync(string chatId, long nowMs, CancellationToken ct) =>
             op.WriteAsync((c, tx) =>
             {
                 c.Exec(tx, "DELETE FROM replica_chat_messages WHERE chat_id=$c", ("$c", chatId));
-                return c.Exec(tx, "DELETE FROM replica_chats WHERE chat_id=$c", ("$c", chatId)) == 1;
+                bool deleted = c.Exec(tx, "DELETE FROM replica_chats WHERE chat_id=$c", ("$c", chatId)) == 1;
+                // A chat migrated from v2 is still in v2's database: the tombstone keeps the v2 import from bringing it back.
+                if (deleted && chatId.StartsWith(Storage.Legacy.LegacyImporter.ChatIdPrefix, StringComparison.Ordinal))
+                    c.Exec(tx, "INSERT OR IGNORE INTO dismissals(kind, key, until_ms, at_ms) VALUES($k,$c,NULL,$t)",
+                        ("$k", Storage.Legacy.LegacyImporter.DeletedChatKind), ("$c", chatId), ("$t", nowMs));
+                return deleted;
             }, ct);
 
         public static ReplicaChatDto Dto(ChatRecord c) => new(c.ChatId, c.Context.Kind, c.PersonId, c.Title, c.AsOfMs, ContextKinds.Normalize(c.Context.ContextKind),

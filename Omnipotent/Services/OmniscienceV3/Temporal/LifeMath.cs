@@ -120,19 +120,21 @@ namespace Omnipotent.Services.OmniscienceV3.Temporal
                 }
                 case EducationSystem.NorthernIreland:
                 {
-                    // Same shape; birthday cut-off 1 July: born 2 Jul (startYear − N − 5) .. 1 Jul (startYear − N − 4).
+                    // Year 1 is P1, the first school year (England's Reception): Year N children turn N+4 during it.
+                    // Birthday cut-off 1 July: born 2 Jul (startYear − N − 4) .. 1 Jul (startYear − N − 3).
                     int startYear = t.Month >= 9 ? t.Year : t.Year - 1;
-                    var from = new DateTime(startYear - level - 5, 7, 2, 0, 0, 0, DateTimeKind.Utc);
-                    var to = new DateTime(startYear - level - 4, 7, 2, 0, 0, 0, DateTimeKind.Utc);
+                    var from = new DateTime(startYear - level - 4, 7, 2, 0, 0, 0, DateTimeKind.Utc);
+                    var to = new DateTime(startYear - level - 3, 7, 2, 0, 0, 0, DateTimeKind.Utc);
                     return new TimeInterval(Instant.FromUtc(from), Instant.FromUtc(to) - 1);
                 }
                 case EducationSystem.Scotland:
                 {
                     // Session starts mid-August. P1 children are ~4.5–5.5 at entry (cut-off 1 March, deferrals
-                    // common): treat "P{n}" as level n and "S{n}" callers pass n + 7. Widen by 6 months each side.
+                    // common): treat "P{n}" as level n and "S{n}" callers pass n + 7. P1 is born 1 Mar (startYear − 5) ..
+                    // end Feb (startYear − 4), so level N: 1 Mar (startYear − N − 4) .. (startYear − N − 3). Widen by 6 months each side.
                     int startYear = t.Month >= 8 ? t.Year : t.Year - 1;
-                    var from = new DateTime(startYear - level - 5, 3, 1, 0, 0, 0, DateTimeKind.Utc);
-                    var to = new DateTime(startYear - level - 4, 3, 1, 0, 0, 0, DateTimeKind.Utc);
+                    var from = new DateTime(startYear - level - 4, 3, 1, 0, 0, 0, DateTimeKind.Utc);
+                    var to = new DateTime(startYear - level - 3, 3, 1, 0, 0, 0, DateTimeKind.Utc);
                     return new TimeInterval(Instant.FromUtc(from), Instant.FromUtc(to) - 1).Widen(TimeSpan.FromDays(183));
                 }
                 case EducationSystem.UnitedStates:

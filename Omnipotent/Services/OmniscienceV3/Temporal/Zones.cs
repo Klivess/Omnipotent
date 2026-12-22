@@ -25,24 +25,44 @@ namespace Omnipotent.Services.OmniscienceV3.Temporal
         public const string Utc = "Etc/UTC";
         public const string DefaultKlivesZone = "Europe/London";
 
-        private static readonly ConcurrentDictionary<string, TimeZoneInfo?> cache = new(StringComparer.OrdinalIgnoreCase);
+        /// <summary>Longer than any IANA (or Windows) zone id; a longer string is refused before any lookup.</summary>
+        public const int MaxIdLength = 64;
+        private const int MaxCachedMisses = 1_024;
+
+        private static readonly ConcurrentDictionary<string, TimeZoneInfo> cache = new(StringComparer.OrdinalIgnoreCase);
+        // Unknown ids are remembered only up to a bound: callers (Explore queries) can send any string.
+        private static readonly ConcurrentDictionary<string, byte> misses = new(StringComparer.OrdinalIgnoreCase);
 
         public static bool TryGet(string? ianaId, out TimeZoneInfo zone)
         {
             zone = TimeZoneInfo.Utc;
             if (string.IsNullOrWhiteSpace(ianaId)) return false;
-            var found = cache.GetOrAdd(ianaId.Trim(), static id =>
+            string id = ianaId.Trim();
+            if (id.Length > MaxIdLength) return false;
+            if (cache.TryGetValue(id, out var cached))
             {
-                if (id.Equals("UTC", StringComparison.OrdinalIgnoreCase) || id.Equals(Utc, StringComparison.OrdinalIgnoreCase))
-                    return TimeZoneInfo.Utc;
-                // .NET resolves IANA ids through ICU on Windows; fall back to the Windows id mapping when
-                // ICU is unavailable (invariant globalization).
-                return FindOrNull(id)
-                       ?? (TimeZoneInfo.TryConvertIanaIdToWindowsId(id, out string? windowsId) ? FindOrNull(windowsId) : null);
-            });
-            if (found == null) return false;
-            zone = found;
+                zone = cached;
+                return true;
+            }
+            if (misses.ContainsKey(id)) return false;
+            var found = Resolve(id);
+            if (found == null)
+            {
+                if (misses.Count < MaxCachedMisses) misses.TryAdd(id, 0);
+                return false;
+            }
+            zone = cache.GetOrAdd(id, found);
             return true;
+        }
+
+        private static TimeZoneInfo? Resolve(string id)
+        {
+            if (id.Equals("UTC", StringComparison.OrdinalIgnoreCase) || id.Equals(Utc, StringComparison.OrdinalIgnoreCase))
+                return TimeZoneInfo.Utc;
+            // .NET resolves IANA ids through ICU on Windows; fall back to the Windows id mapping when
+            // ICU is unavailable (invariant globalization).
+            return FindOrNull(id)
+                   ?? (TimeZoneInfo.TryConvertIanaIdToWindowsId(id, out string? windowsId) ? FindOrNull(windowsId) : null);
         }
 
         private static TimeZoneInfo? FindOrNull(string id)

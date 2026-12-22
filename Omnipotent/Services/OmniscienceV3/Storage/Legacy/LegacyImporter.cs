@@ -214,6 +214,9 @@ namespace Omnipotent.Services.OmniscienceV3.Storage.Legacy
             /// <summary>v2 conversation id → v3 conversation id, v3 guild id (or null) and platform.</summary>
             public Dictionary<string, (string ConversationId, string? GuildId, string Platform)> Conversations { get; } = new(StringComparer.Ordinal);
 
+            /// <summary>v3 conversation id → v3 guild id (or null), for lookups by the v3 id.</summary>
+            public Dictionary<string, string?> GuildByConversation { get; } = new(StringComparer.Ordinal);
+
             /// <summary>v2 persons by id (for operator data: tiers, notes).</summary>
             public Dictionary<string, LegacyPerson> Persons { get; } = new(StringComparer.Ordinal);
 
@@ -223,8 +226,15 @@ namespace Omnipotent.Services.OmniscienceV3.Storage.Legacy
             /// <summary>"platform:userId" of every account a v2 harvest source logged in as.</summary>
             public HashSet<string> SelfIdentities { get; } = new(StringComparer.Ordinal);
 
+            /// <summary>Person id → canonical person id in v3, where merges and unmerges made in v3 count (filled once the people are imported).</summary>
+            public Dictionary<string, string> CanonicalInV3 { get; } = new(StringComparer.Ordinal);
+
+            /// <summary>The highest conversation_participants rowid when this run started to read v2: every participant up to
+            /// here belongs to an identity and a conversation that are read afterwards.</summary>
+            public long ParticipantsUpTo { get; set; }
+
             public string? CanonicalOf(string? personId) =>
-                personId == null ? null : Canonical.TryGetValue(personId, out var c) ? c : personId;
+                personId == null ? null : CanonicalInV3.TryGetValue(personId, out var v3) ? v3 : Canonical.TryGetValue(personId, out var c) ? c : personId;
         }
 
         // ── shared helpers ───────────────────────────────────────────────────────
