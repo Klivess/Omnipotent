@@ -39,6 +39,9 @@ namespace Omnipotent.Services.Omniscience.Search
             search = new EmbeddingSearch(db, cts.Token);
         }
 
+        /// <summary>True while the vectors are being read into memory.</summary>
+        internal bool IsLoading => search.IsLoading;
+
         public void Dispose()
         {
             cts.Cancel();

@@ -71,13 +71,17 @@ namespace Omnipotent.Services.Omniscience.Search
             }, HttpMethod.Post, OmnisciencePerms.PersonsAsk);
         }
 
-        private static async Task Err(KliveAPI.KliveAPI.UserRequest req, Exception ex)
+        private async Task Err(KliveAPI.KliveAPI.UserRequest req, Exception ex)
         {
             bool tooSlow = ex is OperationCanceledException;
-            string message = tooSlow ? "The message index is still being read into memory. Try again in a minute." : ex.Message;
+            string message = tooSlow ? TooSlowMessage(service.SearchIndex.IsLoading) : ex.Message;
             try { await req.ReturnResponse(new JObject(new JProperty("error", message)).ToString(Formatting.None), code: tooSlow ? HttpStatusCode.ServiceUnavailable : HttpStatusCode.InternalServerError); }
             catch { }
         }
+
+        internal static string TooSlowMessage(bool indexLoading) => indexLoading
+            ? "The message index is still being read into memory. Try again in a minute."
+            : "The search took too long and was stopped.";
 
         // Resolve hit message ids to content + author + conversation context.
         private JArray HydrateHits(List<(string MessageId, float Score)> hits)

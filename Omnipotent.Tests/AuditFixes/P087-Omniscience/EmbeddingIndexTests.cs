@@ -133,7 +133,7 @@ INSERT INTO platform_identities(identity_id,person_id,platform,platform_user_id)
 
     [Theory]
     [InlineData(5)]       // reads the person's own messages
-    [InlineData(50_000)]  // walks the index, best first
+    [InlineData(50_000)]  // reads the index in memory
     public async Task Search_ForOnePerson_ReturnsOnlyTheirMessages(long countedMessages)
     {
         var random = new Random(11);
@@ -150,6 +150,64 @@ INSERT INTO platform_identities(identity_id,person_id,platform,platform_user_id)
         var all = await new EmbeddingSearch(db).SearchAsync(query, null, 900, default);
         Assert.Equal(all.Where(h => int.Parse(h.MessageId[1..]) % 100 == 0).Take(5), hits);
         Assert.Empty(await new EmbeddingSearch(db).SearchAsync(query, "nobody", 5, default));
+    }
+
+    [Theory]
+    [InlineData(0, 0)]     // counted, but nothing of theirs is embedded yet
+    [InlineData(7, 7)]     // fewer than asked for: all of them, and nobody else's
+    [InlineData(200, 70)]  // more than needed: only the best limit*4+50
+    public async Task Search_ForSomeoneWithManyMessages_LooksUpOnlyTheirBestRows(int embedded, int lookedUp)
+    {
+        var random = new Random(5);
+        var query = Unit(random);
+        var theirs = new Dictionary<string, float[]>();
+        using (var conn = db.Open())
+        using (var tx = conn.BeginTransaction())
+        {
+            for (int i = 0; i < 9000; i++) // several pages, so authors carry over from one to the next
+            {
+                bool own = embedded > 0 && i % (9000 / embedded) == 0 && theirs.Count < embedded;
+                var vector = Unit(random);
+                if (own) theirs["m" + i] = vector;
+                Message(conn, tx, "m" + i, own ? "i2" : i % 2 == 0 ? "i1" : "i3", i, "text number " + i);
+                Embed(conn, tx, "m" + i, vector);
+            }
+            Embed(conn, tx, "gone", query); // its message no longer exists: nobody's
+            tx.Commit();
+        }
+        Run("INSERT INTO person_message_counts(person_id,message_count,updated_at) VALUES('p2',50000,0)");
+        var search = new EmbeddingSearch(db);
+
+        var hits = await search.SearchAsync(query, "p2", 5, default);
+
+        var expected = theirs.Select(v => (v.Key, ReplicaEmbedder.CosineSimilarity(query, v.Value))).OrderByDescending(v => v.Item2).Take(5);
+        Assert.Equal(expected, hits);
+        Assert.Equal(9001, search.LoadedCount);
+        Assert.Equal(lookedUp, search.LookedUpRows);
+    }
+
+    [Fact]
+    public async Task Search_ForOnePerson_FindsWhatWasEmbeddedAfterTheIndexWasRead()
+    {
+        var query = Unit(new Random(4));
+        Message("a", "i1", 1, "by somebody else");
+        Embed("a", query);
+        Run("INSERT INTO person_message_counts(person_id,message_count,updated_at) VALUES('p2',50000,0)");
+        var search = new EmbeddingSearch(db);
+        Assert.Empty(await search.SearchAsync(query, "p2", 5, default));
+
+        Message("b", "i2", 2, "their first embedded message");
+        Embed("b", query);
+        Assert.Equal("b", Assert.Single(await search.SearchAsync(query, "p2", 5, default)).MessageId);
+        Assert.False(search.IsLoading);
+    }
+
+    [Fact]
+    public void TimeoutText_SaysTheIndexIsLoadingOnlyWhileItIs()
+    {
+        Assert.Contains("still being read into memory", SearchRoutes.TooSlowMessage(true));
+        Assert.DoesNotContain("still being read", SearchRoutes.TooSlowMessage(false));
+        Assert.Contains("took too long", SearchRoutes.TooSlowMessage(false));
     }
 
     [Fact]
@@ -196,13 +254,25 @@ INSERT INTO platform_identities(identity_id,person_id,platform,platform_user_id)
         cmd.ExecuteNonQuery();
     }
 
-    private void Message(string id, string author, long sentAt, string content) =>
-        Run($"INSERT INTO messages(message_id,platform,platform_message_id,conversation_id,author_identity_id,sent_at,content,captured_at) VALUES('{id}','test','{id}','c1','{author}',{sentAt},'{content}',0)");
+    private void Message(string id, string author, long sentAt, string content)
+    {
+        using var conn = db.Open();
+        Message(conn, null, id, author, sentAt, content);
+    }
+
+    private static void Message(SqliteConnection conn, SqliteTransaction? tx, string id, string author, long sentAt, string content) =>
+        Run(conn, tx, $"INSERT INTO messages(message_id,platform,platform_message_id,conversation_id,author_identity_id,sent_at,content,captured_at) VALUES('{id}','test','{id}','c1','{author}',{sentAt},'{content}',0)");
 
     private void Run(string sql)
     {
         using var conn = db.Open();
+        Run(conn, null, sql);
+    }
+
+    private static void Run(SqliteConnection conn, SqliteTransaction? tx, string sql)
+    {
         using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
         cmd.CommandText = sql;
         cmd.ExecuteNonQuery();
     }

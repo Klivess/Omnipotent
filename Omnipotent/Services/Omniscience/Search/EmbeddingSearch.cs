@@ -3,6 +3,7 @@ using Omnipotent.Services.Omniscience.Analytics;
 using Omnipotent.Services.Omniscience.Replica;
 using System;
 using System.Collections.Generic;
+using System.Collections.Immutable;
 using System.Linq;
 using System.Numerics;
 using System.Runtime.InteropServices;
@@ -22,13 +23,15 @@ namespace Omnipotent.Services.Omniscience.Search
     {
         private const int Dim = ReplicaEmbedder.EmbeddingDim;
         private const int ChunkRows = 4096;
-        private const int LookupRows = 400;
         /// <summary>Someone with this few messages is searched through their own messages, not the whole index.</summary>
         private const long OwnMessagesScan = 20_000;
 
-        private sealed record Vectors(sbyte[][] Values, float[][] InverseNorms, long[][] RowIds, int Count, long LastRowId)
+        /// <summary>Authors holds, for each vector, the number AuthorNumbers gives the identity that wrote the message (-1 if the message is gone).</summary>
+        private sealed record Vectors(sbyte[][] Values, float[][] InverseNorms, long[][] RowIds, int[][] Authors,
+            ImmutableDictionary<string, int> AuthorNumbers, int Count, long LastRowId)
         {
-            public static readonly Vectors None = new(Array.Empty<sbyte[]>(), Array.Empty<float[]>(), Array.Empty<long[]>(), 0, 0);
+            public static readonly Vectors None = new(Array.Empty<sbyte[]>(), Array.Empty<float[]>(), Array.Empty<long[]>(), Array.Empty<int[]>(),
+                ImmutableDictionary<string, int>.Empty, 0, 0);
         }
 
         private readonly OmniscienceDb db;
@@ -45,6 +48,11 @@ namespace Omnipotent.Services.Omniscience.Search
         }
 
         internal int LoadedCount { get { lock (gate) return vectors.Count; } }
+        /// <summary>True while vectors are being read into memory.</summary>
+        internal bool IsLoading { get { lock (gate) return refresh is { IsCompleted: false }; } }
+        /// <summary>How many stored vectors searches over the index have asked the database for.</summary>
+        internal long LookedUpRows => Interlocked.Read(ref lookedUpRows);
+        private long lookedUpRows;
 
         internal async Task<List<(string MessageId, float Score)>> SearchAsync(float[] query, string? personId, int limit, CancellationToken ct)
         {
@@ -58,19 +66,30 @@ namespace Omnipotent.Services.Omniscience.Search
             }
 
             var all = await GetVectorsAsync().WaitAsync(ct);
+            HashSet<int>? authors = null;
+            if (identities != null)
+            {
+                authors = new();
+                foreach (var identity in identities)
+                    if (all.AuthorNumbers.TryGetValue(identity, out int number)) authors.Add(number);
+                if (authors.Count == 0) return new(); // nothing of theirs is embedded
+            }
             // Rounding to a byte moves scores by well under 0.01, so a few spare candidates hold every true hit.
             int wanted = limit * 4 + 50;
-            var (rows, scores) = Score(all, query, ct);
+            var (rows, scores) = Score(all, query, authors, ct);
             Array.Sort(scores, rows);
             Array.Reverse(rows);
 
             var found = new List<(string MessageId, float Score)>();
             using (var conn = db.Open())
             {
-                for (int start = 0; start < rows.Length && found.Count < wanted; start += LookupRows)
+                // One round, unless some of the rows were embedded again since the read.
+                for (int start = 0; start < rows.Length && found.Count < wanted; start += wanted)
                 {
                     ct.ThrowIfCancellationRequested();
-                    Lookup(conn, query, rows.AsSpan(start, Math.Min(LookupRows, rows.Length - start)), identities, found);
+                    var candidates = rows.AsSpan(start, Math.Min(wanted, rows.Length - start));
+                    Interlocked.Add(ref lookedUpRows, candidates.Length);
+                    Lookup(conn, query, candidates, found);
                 }
             }
             return Best(found, limit);
@@ -130,10 +149,13 @@ namespace Omnipotent.Services.Omniscience.Search
         {
             using var conn = db.Open();
             using var cmd = conn.CreateCommand();
-            cmd.CommandText = "SELECT rowid, embedding FROM message_embeddings WHERE rowid > $after ORDER BY rowid LIMIT $n";
+            cmd.CommandText = @"SELECT e.rowid, e.embedding, m.author_identity_id FROM message_embeddings e
+                LEFT JOIN messages m ON m.message_id = e.message_id
+                WHERE e.rowid > $after ORDER BY e.rowid LIMIT $n";
             cmd.Parameters.AddWithValue("$after", have.LastRowId);
             cmd.Parameters.AddWithValue("$n", ChunkRows);
-            var (values, norms, rowIds, count, last) = have;
+            var (values, norms, rowIds, authors, authorNumbers, count, last) = have;
+            var numbers = authorNumbers.ToBuilder();
             using var r = cmd.ExecuteReader();
             while (r.Read())
             {
@@ -146,27 +168,36 @@ namespace Omnipotent.Services.Omniscience.Search
                     values = values.Append(new sbyte[ChunkRows * Dim]).ToArray();
                     norms = norms.Append(new float[ChunkRows]).ToArray();
                     rowIds = rowIds.Append(new long[ChunkRows]).ToArray();
+                    authors = authors.Append(new int[ChunkRows]).ToArray();
                 }
                 norms[chunk][slot] = Quantise(MemoryMarshal.Cast<byte, float>(blob), values[chunk].AsSpan(slot * Dim, Dim));
                 rowIds[chunk][slot] = last;
+                int author = -1;
+                if (!r.IsDBNull(2) && !numbers.TryGetValue(r.GetString(2), out author)) numbers.Add(r.GetString(2), author = numbers.Count);
+                authors[chunk][slot] = author;
                 count++;
             }
-            return new Vectors(values, norms, rowIds, count, last);
+            return new Vectors(values, norms, rowIds, authors, numbers.ToImmutable(), count, last);
         }
 
-        private static (long[] Rows, float[] Scores) Score(Vectors all, float[] query, CancellationToken ct)
+        /// <summary>Scores every vector, or only those written by <paramref name="authors"/>.</summary>
+        private static (long[] Rows, float[] Scores) Score(Vectors all, float[] query, HashSet<int>? authors, CancellationToken ct)
         {
             var q = new sbyte[Dim];
             Quantise(query, q);
             var rows = new long[all.Count];
             var scores = new float[all.Count];
+            int kept = 0;
             for (int i = 0; i < all.Count; i++)
             {
                 int chunk = i / ChunkRows, slot = i % ChunkRows;
                 if (slot == 0) ct.ThrowIfCancellationRequested();
-                rows[i] = all.RowIds[chunk][slot];
-                scores[i] = Dot(q, all.Values[chunk].AsSpan(slot * Dim, Dim)) * all.InverseNorms[chunk][slot];
+                if (authors != null && !authors.Contains(all.Authors[chunk][slot])) continue;
+                rows[kept] = all.RowIds[chunk][slot];
+                scores[kept++] = Dot(q, all.Values[chunk].AsSpan(slot * Dim, Dim)) * all.InverseNorms[chunk][slot];
             }
+            Array.Resize(ref rows, kept); // no copy when nothing was left out
+            Array.Resize(ref scores, kept);
             return (rows, scores);
         }
 
@@ -204,15 +235,10 @@ namespace Omnipotent.Services.Omniscience.Search
         }
 
         // A vector embedded again since the read has a new row, so its old rowid simply finds nothing.
-        private static void Lookup(SqliteConnection conn, float[] query, ReadOnlySpan<long> rowIds, List<string>? identities,
-            List<(string MessageId, float Score)> found)
+        private static void Lookup(SqliteConnection conn, float[] query, ReadOnlySpan<long> rowIds, List<(string MessageId, float Score)> found)
         {
             using var cmd = conn.CreateCommand();
-            string ids = string.Join(',', rowIds.ToArray());
-            cmd.CommandText = identities == null
-                ? $"SELECT e.message_id, e.embedding FROM message_embeddings e WHERE e.rowid IN ({ids})"
-                : $@"SELECT e.message_id, e.embedding FROM message_embeddings e CROSS JOIN messages m ON m.message_id = e.message_id
-                     WHERE e.rowid IN ({ids}) AND +m.author_identity_id IN ({AnalyticHelpers.BindInClause(cmd, "i", identities)})";
+            cmd.CommandText = $"SELECT message_id, embedding FROM message_embeddings WHERE rowid IN ({string.Join(',', rowIds.ToArray())})";
             ReadScores(cmd, query, found, default);
         }
 
