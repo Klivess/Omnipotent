@@ -68,6 +68,12 @@ namespace Omnipotent.Services.KliveCloud
                 WorkingDirectory = OmniPaths.GetPath(OmniPaths.GlobalPaths.FFMpegWorkingDirectory),
             });
 
+            EmptyTrash();
+            string embedsPath = OmniPaths.GetPath(OmniPaths.GlobalPaths.KliveCloudVideoEmbedsDirectory);
+            DeleteMedia(thumbnailsPath, UnfinishedMedia);
+            DeleteMedia(embedsPath, UnfinishedMedia);
+            DeleteMedia(embedsPath, LegacyVideoEmbeds);
+
             await LoadMetadata();
             await LoadShareLinks();
             await MigrateLegacyAccessAsync();
@@ -541,9 +547,57 @@ namespace Omnipotent.Services.KliveCloud
             if (!IsItemWithinSharedScope(link, item)) return false;
             if (link.CreatedByUserID != null && link.CreatedByUserID.StartsWith("shared:", StringComparison.Ordinal)) return true;
             var creator = GetProfile(link.CreatedByUserID);
-            if (creator == null) return false;
+            if (creator == null || !InGoodStanding(creator)) return false;
             bool allFiles = AccessEvaluator.Can(creator, KliveCloudPerms.FilesAll);
             return CanView(item, creator, allFiles);
+        }
+
+        /// <summary>A disabled or suspended profile's links serve nothing until it is restored.</summary>
+        private static bool InGoodStanding(KMProfile profile)
+            => profile.CanLogin && (profile.IsOwner || !profile.IsSuspended(DateTime.UtcNow));
+
+        /// <summary>
+        /// Whether a visitor holding the link may change <paramref name="item"/>: upload or create
+        /// folders in it (<see cref="KliveCloudPerms.FilesUpload"/>), move it
+        /// (<see cref="KliveCloudPerms.FilesOrganize"/>) or delete it (<see cref="KliveCloudPerms.FilesDelete"/>).
+        /// Never more than the link's creator could do signed in today: the link's mode must allow it,
+        /// the creator must still hold that permission (so not suspended, disabled or read-only) and
+        /// must still be an Editor of the item. Editor rights checked when the link was made don't count.
+        /// </summary>
+        public bool LinkCanWrite(ShareLink link, CloudItem item, PermissionDef action) => LinkCanWrite(link, item, action, 0);
+
+        private bool LinkCanWrite(ShareLink link, CloudItem item, PermissionDef action, int depth)
+        {
+            if (link == null || item == null || depth > 8) return false;
+            if (link.ExpirationDate.HasValue && link.ExpirationDate.Value < DateTime.Now) return false;
+            bool modeAllows = action == KliveCloudPerms.FilesDelete ? CanDeleteThroughShareLink(link) : CanWriteThroughShareLink(link);
+            if (!modeAllows || !IsItemWithinSharedScope(link, item)) return false;
+            if (link.CreatedByUserID != null && link.CreatedByUserID.StartsWith("shared:", StringComparison.Ordinal))
+            {
+                // Made through another link: it may write only what that link still may.
+                var origin = GetShareLinkByCode(link.CreatedByUserID.Substring("shared:".Length));
+                return origin != null && LinkCanWrite(origin, item, action, depth + 1);
+            }
+            var creator = GetProfile(link.CreatedByUserID);
+            if (creator == null || !AccessEvaluator.Can(creator, action)) return false;
+            bool allFiles = AccessEvaluator.Can(creator, KliveCloudPerms.FilesAll);
+            return CanEdit(item, creator, allFiles);
+        }
+
+        /// <summary>
+        /// Changes made through a share link name it as their actor ("shared:{code}"). Each one is
+        /// checked here as well as in its route, so no path can change more than the link may.
+        /// Signed-in actors are checked by their routes. Call under the metadata lock.
+        /// </summary>
+        private void RequireLinkMayWrite(string? actor, PermissionDef action, IEnumerable<CloudItem?> targets)
+        {
+            if (actor == null || !actor.StartsWith("shared:", StringComparison.Ordinal)) return;
+            var link = GetShareLinkByCode(actor.Substring("shared:".Length));
+            foreach (var target in targets)
+            {
+                if (link == null || target == null || !LinkCanWrite(link, target, action))
+                    throw new UnauthorizedAccessException("This share link may not change that: its creator can't edit it any more, or the link doesn't allow it.");
+            }
         }
 
         public ShareLink GetShareLinkByCode(string shareCode)
@@ -716,7 +770,9 @@ namespace Omnipotent.Services.KliveCloud
                 entry.LastWriteTime = ZipTimestamp(source.Modified);
                 await using var target = entry.Open();
                 if (source.SourcePath == null) continue;
-                await using var file = new FileStream(source.SourcePath, FileMode.Open, FileAccess.Read, FileShare.Read,
+                // FileShare.Delete: the file being zipped can still be deleted (renamed into the trash) by itself.
+                // Windows still refuses to rename a folder while any file inside it is open.
+                await using var file = new FileStream(source.SourcePath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete,
                     TransferBufferBytes, FileOptions.Asynchronous | FileOptions.SequentialScan);
                 await file.CopyToAsync(target, TransferBufferBytes, cancellationToken);
             }
@@ -744,7 +800,18 @@ namespace Omnipotent.Services.KliveCloud
                 throw new ArgumentException("Name contains invalid characters.");
             if (name.Contains("..") || name == "." || name == "..")
                 throw new ArgumentException("Name contains path traversal sequences.");
+            if (string.Equals(name.Trim(), TrashFolderName, StringComparison.OrdinalIgnoreCase))
+                throw new ArgumentException("That name is reserved.");
         }
+
+        /// <summary>
+        /// Deleted items are moved here in one step and erased in the background (see
+        /// <see cref="DeleteItemInternal"/>). Inside the storage folder so the move never crosses a
+        /// volume; never listed, because listing goes by metadata.
+        /// </summary>
+        internal const string TrashFolderName = ".klivecloud-trash";
+
+        private string GetTrashPath() => Path.Combine(GetStorageBasePath(), TrashFolderName);
 
         private string GetStorageBasePath()
         {
@@ -853,6 +920,7 @@ namespace Omnipotent.Services.KliveCloud
             await metadataLock.WaitAsync();
             try
             {
+                RequireLinkMayWrite(createdByUserID, KliveCloudPerms.FilesUpload, new[] { GetItemByID(parentFolderID) });
                 string parentPath = ParentRelativePath(parentFolderID);
                 name = UniqueSiblingName(name, parentFolderID, CloudItemType.Folder, parentPath);
                 string relativePath = string.IsNullOrEmpty(parentPath) ? name : Path.Combine(parentPath, name);
@@ -906,6 +974,35 @@ namespace Omnipotent.Services.KliveCloud
         /// </summary>
         public const long MaxUploadBytes = 64L * 1024 * 1024 * 1024;
 
+        /// <summary>Free space an upload must leave on the drive, which the whole server writes to.</summary>
+        internal const long MinFreeBytesAfterUpload = 2L * 1024 * 1024 * 1024;
+
+        /// <summary>
+        /// How often a running upload looks at free space again. Small, because uploads running side
+        /// by side can each write this much past the floor before they notice.
+        /// </summary>
+        internal const long FreeSpaceCheckEveryBytes = 16L * 1024 * 1024;
+
+        /// <summary>Free bytes on the drive holding a folder, or null when that can't be read (test seam).</summary>
+        internal static Func<string, long?> FreeBytesAt = folder =>
+        {
+            try { return new DriveInfo(Path.GetPathRoot(Path.GetFullPath(folder))!).AvailableFreeSpace; }
+            catch { return null; }
+        };
+
+        /// <summary>An upload was refused because it would leave the server's drive too full.</summary>
+        public sealed class InsufficientStorageException : IOException
+        {
+            public InsufficientStorageException(string message) : base(message) { }
+        }
+
+        private static void RequireFreeSpace(string folder, long moreBytes)
+        {
+            long? free = FreeBytesAt(folder);
+            if (free is long bytes && bytes - moreBytes < MinFreeBytesAfterUpload)
+                throw new InsufficientStorageException("There isn't enough free space on the server for this upload.");
+        }
+
         /// <summary>
         /// Copies an upload straight from the request socket to disk, one buffer at a
         /// time, and only then records it. Holds one buffer regardless of file size and
@@ -927,6 +1024,7 @@ namespace Omnipotent.Services.KliveCloud
             await metadataLock.WaitAsync(cancellationToken);
             try
             {
+                RequireLinkMayWrite(createdByUserID, KliveCloudPerms.FilesUpload, new[] { GetItemByID(parentFolderID) });
                 string parentPath = ParentRelativePath(parentFolderID);
                 fileName = UniqueSiblingName(fileName, parentFolderID, CloudItemType.File, parentPath);
                 relativePath = string.IsNullOrEmpty(parentPath) ? fileName : Path.Combine(parentPath, fileName);
@@ -955,6 +1053,22 @@ namespace Omnipotent.Services.KliveCloud
             await metadataLock.WaitAsync(CancellationToken.None);
             try
             {
+                // The folder may have been deleted, moved or renamed since the name was reserved.
+                string currentParentPath;
+                try { currentParentPath = ParentRelativePath(parentFolderID); }
+                catch
+                {
+                    try { if (File.Exists(fullPath)) File.Delete(fullPath); } catch { }
+                    throw new IOException("The folder was deleted while the file was uploading.");
+                }
+                string currentRelativePath = string.IsNullOrEmpty(currentParentPath) ? fileName : Path.Combine(currentParentPath, fileName);
+                if (!string.Equals(currentRelativePath, relativePath, StringComparison.OrdinalIgnoreCase))
+                {
+                    string movedPath = Path.GetFullPath(Path.Combine(GetStorageBasePath(), currentRelativePath));
+                    if (!File.Exists(movedPath)) throw new IOException("The folder changed while the file was uploading.");
+                    relativePath = currentRelativePath;
+                }
+
                 CloudItem file = new CloudItem
                 {
                     ItemID = NewItemId(),
@@ -983,8 +1097,13 @@ namespace Omnipotent.Services.KliveCloud
         /// aborted transfer leaves the previous file (or no file) rather than a truncated one.
         ///
         /// <paramref name="declaredLength"/> is the sender's Content-Length, or a negative
-        /// value when the length is unknown (a chunked upload). When it is known it both
-        /// preallocates the file and is enforced as an exact byte count on completion.
+        /// value when the length is unknown (a chunked upload). When it is known it is
+        /// enforced as an exact byte count on completion.
+        ///
+        /// Nothing is reserved on disk ahead of the bytes: preallocating the declared length let a
+        /// caller claim up to 64 GB with a header and then trickle the body, filling the drive every
+        /// other service writes to. An upload that would leave less than
+        /// <see cref="MinFreeBytesAfterUpload"/> free is refused, before and while it is written.
         /// </summary>
         internal static async Task<long> StreamToFileAtomically(
             string destinationPath, Stream source, long declaredLength,
@@ -994,6 +1113,8 @@ namespace Omnipotent.Services.KliveCloud
             string tempPath = Path.Combine(
                 directory, "." + Path.GetFileName(destinationPath) + "." + Guid.NewGuid().ToString("N") + ".uploading");
 
+            RequireFreeSpace(directory, Math.Max(0, declaredLength)); // a chunked upload declares -1
+
             long written = 0;
             try
             {
@@ -1001,25 +1122,20 @@ namespace Omnipotent.Services.KliveCloud
                     tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None,
                     TransferBufferBytes, FileOptions.Asynchronous | FileOptions.SequentialScan))
                 {
-                    // Preallocating stops NTFS extending (and fragmenting) the file on
-                    // every buffer when the client told us how big the payload is.
-                    if (declaredLength > TransferBufferBytes)
-                    {
-                        try { destination.SetLength(declaredLength); } catch { }
-                    }
-
                     byte[] buffer = new byte[TransferBufferBytes];
+                    long nextSpaceCheck = FreeSpaceCheckEveryBytes;
                     while (true)
                     {
                         int read = await source.ReadAsync(buffer, cancellationToken);
                         if (read == 0) break;
                         await destination.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
                         written += read;
+                        if (written >= nextSpaceCheck)
+                        {
+                            RequireFreeSpace(directory, 0);
+                            nextSpaceCheck = written + FreeSpaceCheckEveryBytes;
+                        }
                     }
-
-                    // A short upload must not leave the preallocated tail behind as
-                    // trailing zero bytes.
-                    if (destination.Length != written) destination.SetLength(written);
                 }
 
                 if (written == 0)
@@ -1059,12 +1175,19 @@ namespace Omnipotent.Services.KliveCloud
         /// <summary>
         /// Deletes an item and everything under it, together with its thumbnails, video embeds
         /// and share links. Callers check the caller may edit every descendant first.
+        ///
+        /// The item is renamed into the trash in one step and erased after the lock is released.
+        /// A recursive delete in place stopped at the first file someone had open, leaving the
+        /// folder half gone while its metadata still listed everything, and a file being streamed
+        /// held every KliveCloud write for up to 60 s while the delete retried. Now the rename
+        /// either moves all of it or none of it, and nothing slow runs under the lock.
         /// </summary>
         private async Task<bool> DeleteItemInternal(string itemID, string deletedByLabel)
         {
             await metadataLock.WaitAsync();
             CloudItem? item;
             List<CloudItem> removed;
+            string? trashed;
             try
             {
                 item = GetItemByID(itemID);
@@ -1072,21 +1195,26 @@ namespace Omnipotent.Services.KliveCloud
 
                 removed = new List<CloudItem> { item };
                 if (item.ItemType == CloudItemType.Folder) removed.AddRange(CloudItems.Where(k => IsDescendantOfFolder(itemID, k)));
+                RequireLinkMayWrite(deletedByLabel, KliveCloudPerms.FilesDelete, removed);
 
                 string fullPath = GetFullItemPath(item);
-                if (item.ItemType == CloudItemType.Folder)
-                {
-                    if (Directory.Exists(fullPath)) Directory.Delete(fullPath, true);
-                    DataUtil.NoteExternalFileWrite(fullPath);
-                }
-                else if (File.Exists(fullPath))
-                {
-                    await GetDataHandler().DeleteFile(fullPath);
-                }
+                trashed = MoveToTrash(item, fullPath);
+                DataUtil.NoteExternalFileWrite(fullPath);
 
+                var before = CloudItems;
                 var removedIds = new HashSet<string>(removed.Select(r => r.ItemID), StringComparer.OrdinalIgnoreCase);
                 PublishItems(CloudItems.Where(k => !removedIds.Contains(k.ItemID)).ToList());
-                await SaveMetadata();
+                try
+                {
+                    await SaveMetadata();
+                }
+                catch
+                {
+                    // Not recorded, so not deleted: put it back.
+                    PublishItems(before);
+                    try { if (trashed != null) MoveOutOfTrash(item, trashed, fullPath); } catch { }
+                    throw;
+                }
 
                 var goneLinks = ShareLinks.Where(l => removedIds.Contains(l.ItemID)).Select(l => l.ShareCode).ToList();
                 if (goneLinks.Count > 0)
@@ -1098,9 +1226,82 @@ namespace Omnipotent.Services.KliveCloud
             }
             finally { metadataLock.Release(); }
 
+            if (trashed != null) EraseInBackground(trashed);
             foreach (var gone in removed) DeleteDerivedFiles(gone.ItemID);
             ServiceLog($"Item '{item.Name}' deleted by {deletedByLabel} ({removed.Count} item(s)).");
             return true;
+        }
+
+        /// <summary>
+        /// Renames the item's file or folder into the trash and returns where it went (null when it
+        /// was not on disk). Throws, with nothing changed, when something inside is held open.
+        /// </summary>
+        private string? MoveToTrash(CloudItem item, string fullPath)
+        {
+            bool isFolder = item.ItemType == CloudItemType.Folder;
+            if (isFolder ? !Directory.Exists(fullPath) : !File.Exists(fullPath)) return null;
+            string trash = GetTrashPath();
+            Directory.CreateDirectory(trash);
+            string target = Path.Combine(trash, Guid.NewGuid().ToString("N"));
+            try
+            {
+                if (isFolder) Directory.Move(fullPath, target); else File.Move(fullPath, target);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                throw new IOException($"'{item.Name}' was not deleted because something in it is open (a download, stream or upload). Try again when that finishes.", ex);
+            }
+            return target;
+        }
+
+        private static void MoveOutOfTrash(CloudItem item, string trashed, string fullPath)
+        {
+            if (item.ItemType == CloudItemType.Folder) Directory.Move(trashed, fullPath); else File.Move(trashed, fullPath);
+        }
+
+        /// <summary>Erases something in the trash, retrying while a reader still holds a file in it.</summary>
+        private void EraseInBackground(string trashed)
+        {
+            _ = Task.Run(async () =>
+            {
+                for (int attempt = 1; ; attempt++)
+                {
+                    try
+                    {
+                        if (Directory.Exists(trashed)) Directory.Delete(trashed, true);
+                        else if (File.Exists(trashed)) File.Delete(trashed);
+                        return;
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        if (attempt >= 20)
+                        {
+                            await ServiceLogError(ex, $"Could not erase deleted KliveCloud data at {trashed}; it is erased at the next start.");
+                            return;
+                        }
+                        await Task.Delay(TimeSpan.FromSeconds(30));
+                    }
+                }
+            });
+        }
+
+        /// <summary>At start: erase whatever a previous run left in the trash.</summary>
+        private void EmptyTrash()
+        {
+            try
+            {
+                string trash = GetTrashPath();
+                Directory.CreateDirectory(trash); // so no item can take its name (see UniqueSiblingName)
+                foreach (string entry in Directory.EnumerateFileSystemEntries(trash))
+                {
+                    // Only what MoveToTrash put there.
+                    if (Guid.TryParseExact(Path.GetFileName(entry), "N", out _)) EraseInBackground(entry);
+                }
+            }
+            catch (Exception ex)
+            {
+                ServiceLogError(ex, "Could not empty the KliveCloud trash.");
+            }
         }
 
         /// <summary>Thumbnails and Discord embeds are derived from an item and go with it.</summary>
@@ -1168,6 +1369,15 @@ namespace Omnipotent.Services.KliveCloud
                     newRelativePath = Path.Combine(newParent.RelativePath, item.Name);
                 }
 
+                // Descendants are collected before the item's own parent changes.
+                var descendants = item.ItemType == CloudItemType.Folder
+                    ? CloudItems.Where(k => IsDescendantOfFolder(itemID, k)).ToList()
+                    : new List<CloudItem>();
+                RequireLinkMayWrite(userID, KliveCloudPerms.FilesOrganize,
+                    descendants.Prepend(item).Append(GetItemByID(newParentFolderID)));
+                // Worked out before the disk changes, so nothing after the move can fail half way.
+                var (_, relocatedItems) = Relocated(item, descendants, newParentFolderID, item.Name, newRelativePath);
+
                 string basePath = GetStorageBasePath();
                 string oldFullPath = Path.GetFullPath(Path.Combine(basePath, oldRelativePath));
                 string newFullPath = Path.GetFullPath(Path.Combine(basePath, newRelativePath));
@@ -1208,34 +1418,53 @@ namespace Omnipotent.Services.KliveCloud
                     }
                 }
 
-                // Descendants are collected before the item's own parent changes.
-                var descendants = item.ItemType == CloudItemType.Folder
-                    ? CloudItems.Where(k => IsDescendantOfFolder(itemID, k)).ToList()
-                    : new List<CloudItem>();
-
-                // Update item metadata
-                item.ParentFolderID = newParentFolderID;
-                item.RelativePath = newRelativePath;
-                item.ModifiedDate = DateTime.Now;
-
-                // If it is a folder, update all descendant relative paths
-                foreach (var descendant in descendants)
-                {
-                    // Find the subpath from the old folder root
-                    string relativeSubPath = descendant.RelativePath.Substring(oldRelativePath.Length);
-                    if (relativeSubPath.StartsWith(Path.DirectorySeparatorChar.ToString()) || relativeSubPath.StartsWith("/"))
-                    {
-                        relativeSubPath = relativeSubPath.Substring(1);
-                    }
-                    descendant.RelativePath = Path.Combine(newRelativePath, relativeSubPath);
-                }
-
-                PublishItems(CloudItems.ToList());
+                PublishItems(relocatedItems);
                 await SaveMetadata();
                 ServiceLog($"Item '{item.Name}' moved to parent '{newParentFolderID}' by user {userID}.");
                 return true;
             }
             finally { metadataLock.Release(); }
+        }
+
+        /// <summary>
+        /// The item list after <paramref name="item"/> takes a new parent, name and path, with the
+        /// path of everything inside it rewritten below the new one. Changed items are copies, so
+        /// readers of the current list never see a half-applied move or rename.
+        /// </summary>
+        private (CloudItem Item, List<CloudItem> Items) Relocated(CloudItem item, List<CloudItem> descendants,
+            string newParentFolderID, string newName, string newRelativePath)
+        {
+            var now = DateTime.Now;
+            var changed = new Dictionary<string, CloudItem>(StringComparer.OrdinalIgnoreCase);
+            var moved = item.Clone();
+            moved.ParentFolderID = newParentFolderID;
+            moved.Name = newName;
+            moved.RelativePath = newRelativePath;
+            moved.ModifiedDate = now;
+            changed[item.ItemID] = moved;
+
+            string oldPrefix = (item.RelativePath ?? "").TrimEnd('\\', '/');
+            foreach (var descendant in descendants)
+            {
+                string old = descendant.RelativePath ?? "";
+                string rest;
+                if (old.Length > oldPrefix.Length && old.StartsWith(oldPrefix, StringComparison.OrdinalIgnoreCase)
+                    && (old[oldPrefix.Length] == '\\' || old[oldPrefix.Length] == '/'))
+                {
+                    rest = old.Substring(oldPrefix.Length).TrimStart('\\', '/');
+                }
+                else
+                {
+                    // A path that doesn't sit under the folder's own (older metadata): rebuild it from names.
+                    rest = (PathWithin(item, descendant) ?? descendant.Name).Replace('/', Path.DirectorySeparatorChar);
+                }
+                var copy = descendant.Clone();
+                copy.RelativePath = rest.Length == 0 ? newRelativePath : Path.Combine(newRelativePath, rest);
+                changed[descendant.ItemID] = copy;
+            }
+
+            var items = CloudItems.Select(k => k.ItemID != null && changed.TryGetValue(k.ItemID, out var c) ? c : k).ToList();
+            return (moved, items);
         }
 
         /// <summary>
@@ -1275,6 +1504,9 @@ namespace Omnipotent.Services.KliveCloud
                     throw new IOException($"Something called '{newName}' is already in this folder.");
 
                 bool isFolder = item.ItemType == CloudItemType.Folder;
+                var descendants = isFolder ? CloudItems.Where(k => IsDescendantOfFolder(itemID, k)).ToList() : new List<CloudItem>();
+                var (relocated, relocatedItems) = Relocated(item, descendants, item.ParentFolderID ?? "", newName, newRelativePath);
+
                 bool onDisk = isFolder ? Directory.Exists(oldFullPath) : File.Exists(oldFullPath);
                 if (onDisk)
                 {
@@ -1289,22 +1521,10 @@ namespace Omnipotent.Services.KliveCloud
                     DataUtil.NoteExternalFileWrite(newFullPath);
                 }
 
-                var descendants = isFolder ? CloudItems.Where(k => IsDescendantOfFolder(itemID, k)).ToList() : new List<CloudItem>();
-                item.Name = newName;
-                item.RelativePath = newRelativePath;
-                item.ModifiedDate = DateTime.Now;
-                foreach (var descendant in descendants)
-                {
-                    string rest = descendant.RelativePath.Length > oldRelativePath.Length
-                        ? descendant.RelativePath.Substring(oldRelativePath.Length).TrimStart('\\', '/')
-                        : "";
-                    descendant.RelativePath = rest.Length == 0 ? newRelativePath : Path.Combine(newRelativePath, rest);
-                }
-
-                PublishItems(CloudItems.ToList());
+                PublishItems(relocatedItems);
                 await SaveMetadata();
                 ServiceLog($"Item '{oldRelativePath}' renamed to '{newName}' by {renamedBy}.");
-                return item;
+                return relocated;
             }
             finally { metadataLock.Release(); }
         }
@@ -1424,27 +1644,134 @@ namespace Omnipotent.Services.KliveCloud
         {
             string embedsDir = OmniPaths.GetPath(OmniPaths.GlobalPaths.KliveCloudVideoEmbedsDirectory);
             Directory.CreateDirectory(embedsDir);
-            return Path.Combine(embedsDir, $"{itemID}_discord.mp4");
+            return Path.Combine(embedsDir, $"{itemID}_discord2.mp4");
         }
 
-        private Task RemuxDiscordOptimizedMp4(string sourcePath, string cachePath)
+        /// <summary>
+        /// Conversions from before they were written aside (see <see cref="UnfinishedPath"/>). Some are
+        /// what a failed run left behind and nothing tells those apart, so all are deleted at start and
+        /// made again when next asked for.
+        /// </summary>
+        internal const string LegacyVideoEmbeds = "*_discord.mp4";
+
+        /// <summary>
+        /// The only demuxers ffmpeg may pick for an uploaded file. Left to guess, ffmpeg reads a file
+        /// that begins "ffconcat version 1.0" as a playlist (whatever its extension) and opens the
+        /// other files it names, so a "video" could hand back someone else's private photos or videos.
+        /// Playlist and script formats (concat, hls, dash...) are not on this list, and only local
+        /// files may be opened.
+        /// </summary>
+        internal const string MediaInputFormats =
+            "mov,matroska,avi,flv,asf,mpeg,mpegts,mpegvideo,m4v,h264,hevc,ogg,mxf,dv," +
+            "image2,jpeg_pipe,png_pipe,apng,gif,webp_pipe,bmp_pipe,tiff_pipe,ico,svg_pipe";
+
+        /// <summary>
+        /// ffmpeg input options for an uploaded file. A "%d" in a path makes the image reader open a
+        /// numbered series of files beside it, so a path with '%' in it is read as exactly that one file.
+        /// </summary>
+        internal static string MediaInputArguments(string sourcePath, bool image)
         {
+            string args = $"-protocol_whitelist file -format_whitelist {MediaInputFormats}";
+            if (image && sourcePath.Contains('%')) args = "-f image2 -pattern_type none " + args;
+            return args;
+        }
+
+        /// <summary>
+        /// Video transcodes running at once, across every item. Each is a full ffmpeg run that can
+        /// take many minutes, and a public share link can ask for one per video in its folder.
+        /// </summary>
+        private readonly SemaphoreSlim videoEmbedSlots = new(1, 1);
+        private int videoEmbedWaiting;
+        internal const int VideoEmbedQueueLimit = 6;
+        internal static readonly TimeSpan VideoEmbedQueueWait = TimeSpan.FromMinutes(10);
+        internal static readonly TimeSpan VideoEmbedTimeout = TimeSpan.FromMinutes(90);
+
+        /// <summary>
+        /// MP4s are only copied into a new container, which normally takes seconds, so they have slots of
+        /// their own and never wait for a transcode. The limit leaves room for the largest uploads.
+        /// </summary>
+        private readonly SemaphoreSlim videoRemuxSlots = new(2, 2);
+        internal static readonly TimeSpan VideoRemuxTimeout = TimeSpan.FromMinutes(20);
+
+        /// <summary>Test seams: stand in for the two ffmpeg runs (source, output, cancellation).</summary>
+        internal Func<string, string, CancellationToken, Task>? RemuxForTests, TranscodeForTests;
+
+        /// <summary>Half the cores at most, so a conversion never starves the rest of the server.</summary>
+        private static readonly int VideoEmbedThreads = Math.Max(1, Environment.ProcessorCount / 2);
+
+        private Task RemuxDiscordOptimizedMp4(string sourcePath, string outputPath, CancellationToken cancellationToken)
+        {
+            if (RemuxForTests != null) return RemuxForTests(sourcePath, outputPath, cancellationToken);
             return FFMpegArguments
-                .FromFileInput(sourcePath)
-                .OutputToFile(cachePath, true, options => options
+                .FromFileInput(sourcePath, true, options => options.WithCustomArgument(MediaInputArguments(sourcePath, image: false)))
+                .OutputToFile(outputPath, true, options => options
                     .WithCustomArgument("-map 0:v:0 -map 0:a? -c copy -movflags +faststart")
                     .ForceFormat("mp4"))
+                .CancellableThrough(cancellationToken, 5000)
                 .ProcessAsynchronously();
         }
 
-        private Task TranscodeDiscordOptimizedMp4(string sourcePath, string cachePath)
+        private Task TranscodeDiscordOptimizedMp4(string sourcePath, string outputPath, CancellationToken cancellationToken)
         {
+            if (TranscodeForTests != null) return TranscodeForTests(sourcePath, outputPath, cancellationToken);
             return FFMpegArguments
-                .FromFileInput(sourcePath)
-                .OutputToFile(cachePath, true, options => options
-                    .WithCustomArgument("-map 0:v:0 -map 0:a? -vf \"scale='min(1280,iw)':'min(720,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2\" -c:v libx264 -preset veryfast -crf 23 -pix_fmt yuv420p -c:a aac -b:a 128k -movflags +faststart")
+                .FromFileInput(sourcePath, true, options => options.WithCustomArgument(MediaInputArguments(sourcePath, image: false)))
+                .OutputToFile(outputPath, true, options => options
+                    .WithCustomArgument($"-map 0:v:0 -map 0:a? -vf \"scale='min(1280,iw)':'min(720,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2\" -c:v libx264 -preset veryfast -crf 23 -pix_fmt yuv420p -threads {VideoEmbedThreads} -c:a aac -b:a 128k -movflags +faststart")
                     .ForceFormat("mp4"))
+                .CancellableThrough(cancellationToken, 5000)
                 .ProcessAsynchronously();
+        }
+
+        /// <summary>
+        /// A sibling of <paramref name="finalPath"/> for ffmpeg to write into. It is moved into place
+        /// only once ffmpeg finished, so a failed or killed run never leaves a broken file that is
+        /// then served as if it were complete. Keeps the extension, which ffmpeg's muxers go by.
+        /// </summary>
+        private static string UnfinishedPath(string finalPath)
+            => Path.Combine(Path.GetDirectoryName(finalPath)!,
+                Path.GetFileNameWithoutExtension(finalPath) + "." + Guid.NewGuid().ToString("N") + UnfinishedMarker + Path.GetExtension(finalPath));
+
+        private const string UnfinishedMarker = ".unfinished";
+
+        /// <summary>Outputs a previous run was still writing when it stopped.</summary>
+        private const string UnfinishedMedia = "*" + UnfinishedMarker + ".*";
+
+        /// <summary>Moves a finished output into place; false (and the output removed) when that fails.</summary>
+        private bool Promote(string unfinishedPath, string finalPath)
+        {
+            try
+            {
+                if (!File.Exists(unfinishedPath) || new FileInfo(unfinishedPath).Length == 0) return false;
+                File.Move(unfinishedPath, finalPath, overwrite: true);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                ServiceLogError(ex, $"Could not put {finalPath} in place.");
+                return false;
+            }
+            finally
+            {
+                try { if (File.Exists(unfinishedPath)) File.Delete(unfinishedPath); } catch { }
+            }
+        }
+
+        /// <summary>At start: clears derived files that must not be served.</summary>
+        internal void DeleteMedia(string folder, string pattern)
+        {
+            try
+            {
+                if (!Directory.Exists(folder)) return;
+                foreach (string file in Directory.EnumerateFiles(folder, pattern))
+                {
+                    try { File.Delete(file); } catch { }
+                }
+            }
+            catch (Exception ex)
+            {
+                ServiceLogError(ex, $"Could not clear old previews in {folder}.");
+            }
         }
 
         public async Task<string?> GetDiscordCompatibleVideoPath(CloudItem item)
@@ -1457,6 +1784,7 @@ namespace Omnipotent.Services.KliveCloud
 
             // Fast path: cache exists and is up-to-date - avoid acquiring transcode lock
             // so concurrent Range requests during playback don't serialize behind each other.
+            // Only finished conversions are ever at cachePath (see UnfinishedPath).
             if (File.Exists(cachePath) && File.GetLastWriteTimeUtc(cachePath) >= File.GetLastWriteTimeUtc(sourcePath))
             {
                 return cachePath;
@@ -1464,6 +1792,7 @@ namespace Omnipotent.Services.KliveCloud
 
             var transcodeLock = videoEmbedTranscodeLocks.GetOrAdd(item.ItemID, _ => new SemaphoreSlim(1, 1));
             await transcodeLock.WaitAsync();
+            string? unfinished = null;
             try
             {
                 var sourceWriteTime = File.GetLastWriteTimeUtc(sourcePath);
@@ -1472,29 +1801,13 @@ namespace Omnipotent.Services.KliveCloud
                     return cachePath;
                 }
 
-                if (string.Equals(sourceExtension, ".mp4", StringComparison.OrdinalIgnoreCase))
+                unfinished = UnfinishedPath(cachePath);
+                bool isMp4 = string.Equals(sourceExtension, ".mp4", StringComparison.OrdinalIgnoreCase);
+                if (!(isMp4 && await TryRemuxInSlot(sourcePath, unfinished)))
                 {
-                    try
-                    {
-                        await RemuxDiscordOptimizedMp4(sourcePath, cachePath);
-                    }
-                    catch (Exception ex)
-                    {
-                        ServiceLogError(ex, $"Failed to remux Discord MP4 for {sourcePath}; retrying with full transcode");
-                        if (File.Exists(cachePath))
-                        {
-                            File.Delete(cachePath);
-                        }
-
-                        await TranscodeDiscordOptimizedMp4(sourcePath, cachePath);
-                    }
+                    if (!await TranscodeInSlot(item, sourcePath, unfinished)) return null;
                 }
-                else
-                {
-                    await TranscodeDiscordOptimizedMp4(sourcePath, cachePath);
-                }
-
-                return File.Exists(cachePath) ? cachePath : null;
+                return Promote(unfinished, cachePath) ? cachePath : null;
             }
             catch (Exception ex)
             {
@@ -1503,8 +1816,68 @@ namespace Omnipotent.Services.KliveCloud
             }
             finally
             {
+                if (unfinished != null)
+                {
+                    try { if (File.Exists(unfinished)) File.Delete(unfinished); } catch { }
+                }
                 transcodeLock.Release();
             }
+        }
+
+        /// <summary>False when the video can't simply be copied and needs a transcode. Throws when it took too long.</summary>
+        private async Task<bool> TryRemuxInSlot(string sourcePath, string outputPath)
+        {
+            if (!await videoRemuxSlots.WaitAsync(VideoRemuxTimeout))
+                throw new TimeoutException($"Video remux gave up after waiting {VideoRemuxTimeout.TotalMinutes:0} minutes for others to finish.");
+            try
+            {
+                using var timeout = new CancellationTokenSource(VideoRemuxTimeout);
+                try
+                {
+                    await RemuxDiscordOptimizedMp4(sourcePath, outputPath, timeout.Token);
+                }
+                catch (Exception ex) when (!timeout.IsCancellationRequested)
+                {
+                    ServiceLogError(ex, $"Failed to remux Discord MP4 for {sourcePath}; retrying with full transcode");
+                    if (File.Exists(outputPath)) File.Delete(outputPath);
+                    return false;
+                }
+                if (timeout.IsCancellationRequested)
+                    throw new TimeoutException($"Video remux stopped after {VideoRemuxTimeout.TotalMinutes:0} minutes.");
+                return true;
+            }
+            finally { videoRemuxSlots.Release(); }
+        }
+
+        /// <summary>False when too many transcodes are already waiting, or the wait for one was too long.</summary>
+        private async Task<bool> TranscodeInSlot(CloudItem item, string sourcePath, string outputPath)
+        {
+            bool haveSlot;
+            try
+            {
+                if (Interlocked.Increment(ref videoEmbedWaiting) > VideoEmbedQueueLimit)
+                {
+                    ServiceLog($"Video conversion for '{item.Name}' refused: {VideoEmbedQueueLimit} are already waiting.");
+                    return false;
+                }
+                haveSlot = await videoEmbedSlots.WaitAsync(VideoEmbedQueueWait);
+            }
+            finally { Interlocked.Decrement(ref videoEmbedWaiting); }
+            if (!haveSlot)
+            {
+                ServiceLog($"Video conversion for '{item.Name}' gave up after waiting {VideoEmbedQueueWait.TotalMinutes:0} minutes for another to finish.");
+                return false;
+            }
+
+            try
+            {
+                using var timeout = new CancellationTokenSource(VideoEmbedTimeout);
+                await TranscodeDiscordOptimizedMp4(sourcePath, outputPath, timeout.Token);
+                if (timeout.IsCancellationRequested)
+                    throw new TimeoutException($"Video conversion stopped after {VideoEmbedTimeout.TotalMinutes:0} minutes.");
+                return true;
+            }
+            finally { videoEmbedSlots.Release(); }
         }
 
         /// <summary>
@@ -1536,8 +1909,27 @@ namespace Omnipotent.Services.KliveCloud
         public async Task<byte[]> GeneratePreview(CloudItem item, int maxWidth, int maxHeight)
             => (await GetPreviewAsync(item, maxWidth, maxHeight)).Data!;
 
+        /// <summary>
+        /// The box sizes thumbnails are made at. A request is served from the smallest box that holds
+        /// it (the picture keeps its shape and the page scales it down). Every size used to be made
+        /// and kept separately, so a public link could ask for millions of sizes of one photo, each an
+        /// ffmpeg run and a file kept until the item was deleted.
+        /// </summary>
+        internal static readonly int[] PreviewSizes = { 64, 160, 320, 640, 1280, 1920 };
+
+        internal static int SnapPreviewSize(int requested)
+        {
+            foreach (int size in PreviewSizes)
+            {
+                if (requested <= size) return size;
+            }
+            return PreviewSizes[^1];
+        }
+
         public async Task<PreviewResult> GetPreviewAsync(CloudItem item, int maxWidth, int maxHeight)
         {
+            maxWidth = SnapPreviewSize(maxWidth);
+            maxHeight = SnapPreviewSize(maxHeight);
             string memoryKey = $"{item.ItemID}_{maxWidth}x{maxHeight}";
             byte[]? remembered = thumbnailMemory.Get(memoryKey, item.FileSizeBytes);
             if (remembered != null)
@@ -1657,19 +2049,22 @@ namespace Omnipotent.Services.KliveCloud
 
         private async Task<byte[]> GenerateImageThumbnail(string sourcePath, string cachePath, int maxWidth, int maxHeight)
         {
+            string unfinished = UnfinishedPath(cachePath);
             try
             {
                 await FFMpegArguments
-                    .FromFileInput(sourcePath)
-                    .OutputToFile(cachePath, true, options => options
+                    .FromFileInput(sourcePath, true, options => options.WithCustomArgument(MediaInputArguments(sourcePath, image: true)))
+                    .OutputToFile(unfinished, true, options => options
                         .WithCustomArgument($"-vf \"scale='min({maxWidth},iw)':min'({maxHeight},ih)':force_original_aspect_ratio=decrease\"")
                         .WithFrameOutputCount(1)
                         .ForceFormat("image2"))
                     .ProcessAsynchronously();
 
-                if (File.Exists(cachePath))
+                if (File.Exists(unfinished) && new FileInfo(unfinished).Length > 0)
                 {
-                    return await File.ReadAllBytesAsync(cachePath);
+                    byte[] made = await File.ReadAllBytesAsync(unfinished);
+                    Promote(unfinished, cachePath);
+                    return made;
                 }
             }
             catch (Exception ex)
@@ -1677,35 +2072,48 @@ namespace Omnipotent.Services.KliveCloud
                 // Gone while ffmpeg worked on it (moved or deleted): the caller says so, nothing failed.
                 if (File.Exists(sourcePath)) ServiceLogError(ex, $"Failed to generate image thumbnail for {sourcePath}");
             }
+            finally
+            {
+                try { if (File.Exists(unfinished)) File.Delete(unfinished); } catch { }
+            }
             return null;
         }
 
         private async Task<byte[]> GenerateVideoThumbnail(string sourcePath, string cachePath, int maxWidth, int maxHeight)
         {
+            string unfinished = UnfinishedPath(cachePath);
             try
             {
-                var mediaInfo = await FFProbe.AnalyseAsync(sourcePath);
+                string inputArguments = MediaInputArguments(sourcePath, image: false);
+                var mediaInfo = await FFProbe.AnalyseAsync(sourcePath, null, default, inputArguments);
                 TimeSpan captureTime = mediaInfo.Duration.TotalSeconds > 1
                     ? TimeSpan.FromSeconds(1)
                     : TimeSpan.Zero;
 
                 await FFMpegArguments
                     .FromFileInput(sourcePath, false, options => options
-                        .Seek(captureTime))
-                    .OutputToFile(cachePath, true, options => options
+                        .Seek(captureTime)
+                        .WithCustomArgument(inputArguments))
+                    .OutputToFile(unfinished, true, options => options
                         .WithCustomArgument($"-vf \"scale='min({maxWidth},iw)':min'({maxHeight},ih)':force_original_aspect_ratio=decrease\"")
                         .WithFrameOutputCount(1)
                         .ForceFormat("image2"))
                     .ProcessAsynchronously();
 
-                if (File.Exists(cachePath))
+                if (File.Exists(unfinished) && new FileInfo(unfinished).Length > 0)
                 {
-                    return await File.ReadAllBytesAsync(cachePath);
+                    byte[] made = await File.ReadAllBytesAsync(unfinished);
+                    Promote(unfinished, cachePath);
+                    return made;
                 }
             }
             catch (Exception ex)
             {
                 if (File.Exists(sourcePath)) ServiceLogError(ex, $"Failed to generate video thumbnail for {sourcePath}");
+            }
+            finally
+            {
+                try { if (File.Exists(unfinished)) File.Delete(unfinished); } catch { }
             }
             return null;
         }

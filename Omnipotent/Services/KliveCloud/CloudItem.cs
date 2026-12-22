@@ -30,6 +30,14 @@ namespace Omnipotent.Services.KliveCloud
         [JsonConverter(typeof(StringEnumConverter))]
         public LegacyRank? LegacyMinimumPermissionLevel;
 
+        /// <summary>A separate copy to change and publish, so readers of the current list never see a half-made change.</summary>
+        public CloudItem Clone()
+        {
+            var copy = (CloudItem)MemberwiseClone();
+            copy.Access = Access?.Clone() ?? new CloudAccess();
+            return copy;
+        }
+
         public enum CloudItemType
         {
             File,
