@@ -16,6 +16,7 @@ namespace Omnipotent.Services.KliveTechHub
         private const long MaximumProjectBytes = 64L * 1024 * 1024;
         private const int MaximumCompilerOutputCharacters = 128 * 1024;
         private const int MaximumRememberedFirmwareJobs = 100;
+        private const int MaximumKeptFirmwareBuilds = 10;
         private static readonly TimeSpan FirmwareRequestTimeout = TimeSpan.FromSeconds(30);
         private static readonly TimeSpan FirmwareCompleteTimeout = TimeSpan.FromSeconds(60);
         private static readonly TimeSpan FirmwareCompileTimeout = TimeSpan.FromMinutes(10);
@@ -24,6 +25,7 @@ namespace Omnipotent.Services.KliveTechHub
             new(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentDictionary<string, string> activeFirmwareJobsByGadget =
             new(StringComparer.OrdinalIgnoreCase);
+        private readonly object firmwareBuildCleanupLock = new();
         private string firmwareInboxDirectory = string.Empty;
         private string firmwareBuildsDirectory = string.Empty;
         private string arduinoCliPath = "arduino-cli";
@@ -98,6 +100,9 @@ namespace Omnipotent.Services.KliveTechHub
             }
             ValidateBoardValue(defaultFirmwareFqbn, "KliveTechFirmwareFqbn", allowColon: true);
             ValidateBoardValue(defaultPartitionScheme, "KliveTechFirmwarePartitionScheme", allowColon: false);
+
+            // Builds left by earlier runs of the server. In the background: there can be many GB of them.
+            _ = Task.Run(CleanFirmwareBuilds);
         }
 
         private void StopFirmwareJobs()
@@ -368,6 +373,7 @@ namespace Omnipotent.Services.KliveTechHub
                     }
                 }
                 job.Cancellation.Dispose();
+                CleanFirmwareBuilds();
             }
         }
 
@@ -750,6 +756,59 @@ namespace Omnipotent.Services.KliveTechHub
             foreach (FirmwareJob job in removable)
             {
                 firmwareJobs.TryRemove(job.jobID, out _);
+            }
+        }
+
+        private void CleanFirmwareBuilds()
+        {
+            lock (firmwareBuildCleanupLock)
+            {
+                CleanFirmwareBuildDirectories(
+                    firmwareBuildsDirectory,
+                    MaximumKeptFirmwareBuilds,
+                    jobId => firmwareJobs.TryGetValue(jobId, out FirmwareJob? job) && job.completedUtc == null);
+            }
+        }
+
+        /// <summary>
+        /// Deletes the compiler's work folder of every finished job, and the whole folder of all but the
+        /// newest <paramref name="keep"/>. Only folders named like a job ID are touched. A folder that
+        /// is still in use is left for the next pass.
+        /// </summary>
+        internal static void CleanFirmwareBuildDirectories(
+            string buildsDirectory,
+            int keep,
+            Func<string, bool> isActive)
+        {
+            try
+            {
+                List<DirectoryInfo> finished = new DirectoryInfo(buildsDirectory).EnumerateDirectories()
+                    .Where(directory => Guid.TryParseExact(directory.Name, "N", out _))
+                    .ToList()
+                    .Where(directory => !isActive(directory.Name))
+                    .OrderByDescending(directory => directory.CreationTimeUtc)
+                    .ToList();
+                for (int index = 0; index < finished.Count; index++)
+                {
+                    string path = index < keep
+                        ? Path.Combine(finished[index].FullName, "work")
+                        : finished[index].FullName;
+                    try
+                    {
+                        if (Directory.Exists(path))
+                        {
+                            Directory.Delete(path, recursive: true);
+                        }
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        // Still open somewhere, such as a compiler that is being killed.
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // The builds folder itself cannot be listed; the next job tries again.
             }
         }
 

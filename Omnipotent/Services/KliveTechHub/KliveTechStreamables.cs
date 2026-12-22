@@ -160,7 +160,6 @@ namespace Omnipotent.Services.KliveTechHub
             internal required Guid ID { get; init; }
             internal required string GadgetID { get; init; }
             internal required string StreamID { get; init; }
-            internal required WebSocket Socket { get; init; }
             internal required CancellationTokenSource Cancellation { get; init; }
             internal Channel<string> Messages { get; } = Channel.CreateBounded<string>(
                 new BoundedChannelOptions(LiveSubscriberQueueCapacity)
@@ -809,7 +808,20 @@ namespace Omnipotent.Services.KliveTechHub
             string gadgetId,
             string streamId,
             int limit,
-            ulong? afterSequence = null)
+            ulong? afterSequence = null) =>
+            GetStreamableHistory(gadgetId, streamId, limit, afterSequence, out _);
+
+        /// <summary>
+        /// Without a cursor: the newest samples. With <paramref name="afterSequence"/>: the first ones
+        /// after it, so a caller that continues from the last sequence it got back misses none;
+        /// <paramref name="hasMore"/> says whether newer retained samples were left out.
+        /// </summary>
+        public IReadOnlyList<StreamableSample> GetStreamableHistory(
+            string gadgetId,
+            string streamId,
+            int limit,
+            ulong? afterSequence,
+            out bool hasMore)
         {
             if (string.IsNullOrWhiteSpace(gadgetId) || !KliveTechStreamProtocol.IsValidStreamId(streamId))
             {
@@ -824,12 +836,19 @@ namespace Omnipotent.Services.KliveTechHub
                 {
                     throw new KeyNotFoundException("Streamable was not found.");
                 }
-                return state.Samples
-                    .Select(stored => stored.Value)
-                    .Where(sample => !afterSequence.HasValue || sample.sequence > afterSequence.Value)
-                    .TakeLast(boundedLimit)
-                    .Select(CloneSample)
+                IEnumerable<StreamableSample> samples = state.Samples.Select(stored => stored.Value);
+                if (!afterSequence.HasValue)
+                {
+                    hasMore = false;
+                    return samples.TakeLast(boundedLimit).Select(CloneSample).ToArray();
+                }
+
+                StreamableSample[] following = samples
+                    .Where(sample => sample.sequence > afterSequence.Value)
+                    .Take(boundedLimit + 1)
                     .ToArray();
+                hasMore = following.Length > boundedLimit;
+                return following.Take(boundedLimit).Select(CloneSample).ToArray();
             }
         }
 
@@ -930,11 +949,41 @@ namespace Omnipotent.Services.KliveTechHub
                         : parseError);
             }
 
+            return ApplyConfiguredStreamable(
+                gadget,
+                parsedDefinition,
+                responseData?["Revision"]?.Value<ulong?>());
+        }
+
+        /// <summary>Stores the definition a gadget confirmed after a configure request.</summary>
+        internal StreamableCatalogEntry ApplyConfiguredStreamable(
+            KliveTechGadget gadget,
+            KliveTechParsedStreamDefinition parsedDefinition,
+            ulong? revision)
+        {
             lock (streamableStateLock)
             {
-                StreamableState state = streamableStates[MakeStreamKey(gadget.gadgetID, streamId)];
+                if (!streamableStates.TryGetValue(
+                        MakeStreamKey(gadget.gadgetID, parsedDefinition.StreamID),
+                        out StreamableState? state))
+                {
+                    // A newer manifest dropped the stream while the request was in flight. The gadget
+                    // still applied the change, so the answer is what it confirmed.
+                    return new StreamableCatalogEntry
+                    {
+                        gadgetID = gadget.gadgetID,
+                        gadgetName = gadget.name,
+                        gadgetOnline = gadget.isOnline,
+                        streamID = parsedDefinition.StreamID,
+                        valueType = parsedDefinition.ValueType,
+                        mimeType = parsedDefinition.MimeType,
+                        mode = parsedDefinition.Mode,
+                        intervalMs = parsedDefinition.IntervalMs,
+                        enabled = parsedDefinition.Enabled,
+                        manifestRevision = revision ?? 0
+                    };
+                }
                 state.Definition = parsedDefinition;
-                ulong? revision = responseData?["Revision"]?.Value<ulong?>();
                 if (revision.HasValue)
                 {
                     state.ManifestRevision = revision.Value;
@@ -1048,17 +1097,36 @@ namespace Omnipotent.Services.KliveTechHub
         }
 
         /// <summary>
-        /// A browser cannot set an Authorization header on a WebSocket, so KliveAPI's
-        /// header-based gate can never pass for a viewer in a page: the route registers as
-        /// Anybody and the password arrives as ?authorization= to be checked here instead.
-        /// This mirrors Projects.AuthorizeWsAsKlivesAsync, where the same mismatch was the
-        /// reason its live view never connected.
+        /// Second check only. KliveAPI resolves the credential of the upgrade (the Authorization header,
+        /// or ?authorization= from a browser) and refuses callers without streamables.read before this
+        /// runs, because the route is registered with that permission. Nothing here reads a password,
+        /// so the route must never be registered as public.
         /// </summary>
-        private static Task<bool> AuthorizeStreamViewerAsync(
-            NameValueCollection query,
-            KMProfileManager.KMProfile? user)
+        private static bool MayViewStreams(KMProfileManager.KMProfile? user) =>
+            AccessEvaluator.Can(user, KliveTechPerms.StreamablesRead);
+
+        /// <summary>
+        /// Whether the credential a viewer connected with still opens the feed. It is resolved again
+        /// each time: a revoked session or changed grant never reaches the profile object the socket
+        /// started with. While profiles are not loaded nothing can be judged, so the viewer stays.
+        /// </summary>
+        internal bool StreamViewerStillAllowed(string? credential)
         {
-            return Task.FromResult(user != null && AccessEvaluator.Can(user, KliveTechPerms.StreamablesRead));
+            KMProfileManager? profiles;
+            try
+            {
+                // Not GetServicesByType: that waits for as long as the service is absent.
+                profiles = GetActiveServices().OfType<KMProfileManager>().FirstOrDefault();
+            }
+            catch (InvalidOperationException)
+            {
+                return true; // The service list changed while it was read; the next tick checks again.
+            }
+            if (profiles is not { IsLoaded: true })
+            {
+                return true;
+            }
+            return MayViewStreams(profiles.Authenticate(credential, touch: false).Profile);
         }
 
         internal async Task RegisterStreamableLiveRouteAsync()
@@ -1078,9 +1146,14 @@ namespace Omnipotent.Services.KliveTechHub
 
             await ((Omnipotent.Services.KliveAPI.KliveAPI)apis[0]).CreateWebSocketRoute(
                 "/klivetech/streamables/live",
-                async (_, socket, query, user) =>
+                async (context, socket, query, user) =>
                 {
-                    if (!await AuthorizeStreamViewerAsync(query, user))
+                    string? credential = context.Request.Headers["Authorization"];
+                    if (string.IsNullOrWhiteSpace(credential))
+                    {
+                        credential = query["authorization"];
+                    }
+                    if (!MayViewStreams(user))
                     {
                         await ServiceLogError("Rejected an unauthorized Streamables viewer.");
                         try
@@ -1093,12 +1166,18 @@ namespace Omnipotent.Services.KliveTechHub
                         catch { }
                         return;
                     }
-                    await HandleStreamLiveConnectionAsync(socket, query);
+                    await HandleStreamLiveConnectionAsync(
+                        socket,
+                        query,
+                        () => StreamViewerStillAllowed(credential));
                 },
                 KliveTechPerms.StreamablesRead);
         }
 
-        private async Task HandleStreamLiveConnectionAsync(WebSocket socket, NameValueCollection query)
+        private async Task HandleStreamLiveConnectionAsync(
+            WebSocket socket,
+            NameValueCollection query,
+            Func<bool> stillAllowed)
         {
             string gadgetId = query.Get("gadgetID")?.Trim() ?? string.Empty;
             string streamId = query.Get("streamID")?.Trim() ?? string.Empty;
@@ -1127,7 +1206,6 @@ namespace Omnipotent.Services.KliveTechHub
                 ID = Guid.NewGuid(),
                 GadgetID = gadgetId,
                 StreamID = streamId,
-                Socket = socket,
                 Cancellation = linked
             };
             if (!streamLiveSubscribers.TryAdd(subscriber.ID, subscriber))
@@ -1150,7 +1228,12 @@ namespace Omnipotent.Services.KliveTechHub
                         .ToArray()
                 });
                 subscriber.Messages.Writer.TryWrite(snapshot);
-                Task sender = SendStreamLiveMessagesAsync(subscriber, linked.Token);
+                Task sender = SendStreamLiveMessagesAsync(
+                    socket,
+                    subscriber.Messages.Reader,
+                    LiveKeepaliveInterval,
+                    stillAllowed,
+                    linked.Token);
                 Task receiver = ReceiveStreamLiveCloseAsync(socket, linked.Token);
                 await Task.WhenAny(sender, receiver);
                 linked.Cancel();
@@ -1178,35 +1261,53 @@ namespace Omnipotent.Services.KliveTechHub
             }
         }
 
-        private static async Task SendStreamLiveMessagesAsync(
-            StreamLiveSubscriber subscriber,
+        internal static async Task SendStreamLiveMessagesAsync(
+            WebSocket socket,
+            ChannelReader<string> reader,
+            TimeSpan keepaliveInterval,
+            Func<bool> stillAllowed,
             CancellationToken token)
         {
-            ChannelReader<string> reader = subscriber.Messages.Reader;
+            // One timer and one channel wait at a time, each replaced only once it has completed.
+            Task keepalive = Task.Delay(keepaliveInterval, token);
+            Task<bool> waitToRead = reader.WaitToReadAsync(token).AsTask();
             while (!token.IsCancellationRequested)
             {
-                Task<bool> waitToRead = reader.WaitToReadAsync(token).AsTask();
-                Task completed = await Task.WhenAny(
-                    waitToRead,
-                    Task.Delay(LiveKeepaliveInterval, token));
+                await Task.WhenAny(waitToRead, keepalive);
 
-                // A gadget with every Streamable disabled is legitimately silent, which
-                // leaves a socket that never writes for intermediaries to reap. The viewer
-                // then reconnects forever against a connection that was never broken.
-                if (!ReferenceEquals(completed, waitToRead))
+                if (keepalive.IsCompleted)
                 {
-                    await SendStreamLiveTextAsync(subscriber.Socket, "{\"type\":\"ping\"}", token);
-                    continue;
+                    await keepalive;
+                    if (!stillAllowed())
+                    {
+                        await socket.CloseOutputAsync(
+                            WebSocketCloseStatus.PolicyViolation,
+                            "Access ended",
+                            token);
+                        return;
+                    }
+
+                    // A gadget with every Streamable disabled is legitimately silent, which
+                    // leaves a socket that never writes for intermediaries to reap. The viewer
+                    // then reconnects forever against a connection that was never broken.
+                    await SendStreamLiveTextAsync(socket, "{\"type\":\"ping\"}", token);
+                    keepalive = Task.Delay(keepaliveInterval, token);
                 }
 
+                if (!waitToRead.IsCompleted)
+                {
+                    continue;
+                }
                 if (!await waitToRead)
                 {
                     return;
                 }
-                while (reader.TryRead(out string? message))
+                // At most one queue's worth per pass, so a busy feed cannot put off the check above.
+                for (int sent = 0; sent < LiveSubscriberQueueCapacity && reader.TryRead(out string? message); sent++)
                 {
-                    await SendStreamLiveTextAsync(subscriber.Socket, message, token);
+                    await SendStreamLiveTextAsync(socket, message, token);
                 }
+                waitToRead = reader.WaitToReadAsync(token).AsTask();
             }
         }
 

@@ -1,5 +1,6 @@
 using Newtonsoft.Json.Linq;
 using Omnipotent.Profiles;
+using Omnipotent.Services.OmniDefence;
 using System.Collections.Concurrent;
 using System.Collections.Specialized;
 using System.Net;
@@ -7,6 +8,7 @@ using System.Net.WebSockets;
 using System.Security.Cryptography;
 using System.Text;
 using Omnipotent.Profiles.Permissions;
+using Omnipotent.Services.OmniDefence.Fingerprint;
 
 namespace Omnipotent.Services.KliveTechHub
 {
@@ -14,6 +16,10 @@ namespace Omnipotent.Services.KliveTechHub
     {
         private readonly ConcurrentDictionary<string, RelayHubConnection> relayHubConnections =
             new(StringComparer.OrdinalIgnoreCase);
+        private static readonly TimeSpan RelayCloseTimeout = TimeSpan.FromSeconds(2);
+        private static readonly TimeSpan MinimumHubRecoveryDelay = TimeSpan.FromSeconds(30);
+        private static readonly TimeSpan MaximumHubRecoveryDelay = TimeSpan.FromMinutes(10);
+        private readonly KliveTechRelayGate relayGate = new();
         private string relayAccessToken = string.Empty;
 
         internal sealed class RelayHubConnection
@@ -34,6 +40,8 @@ namespace Omnipotent.Services.KliveTechHub
             internal string HubName { get; }
             internal WebSocket Socket { get; }
             internal DateTime LastMessageReceived { get; set; }
+            internal DateTime LastHubRecoveryUtc { get; set; } = DateTime.MinValue;
+            internal TimeSpan HubRecoveryDelay { get; set; } = MinimumHubRecoveryDelay;
             internal ConcurrentDictionary<string, byte> DeviceIds { get; } =
                 new(StringComparer.OrdinalIgnoreCase);
 
@@ -75,23 +83,8 @@ namespace Omnipotent.Services.KliveTechHub
                 }
             }
 
-            internal async Task CloseAsync(string reason)
-            {
-                try
-                {
-                    if (Socket.State is WebSocketState.Open or WebSocketState.CloseReceived)
-                    {
-                        await Socket.CloseAsync(
-                            WebSocketCloseStatus.NormalClosure,
-                            reason,
-                            CancellationToken.None);
-                    }
-                }
-                catch
-                {
-                    // The transport may already have disappeared.
-                }
-            }
+            internal Task CloseAsync(string reason) =>
+                CloseRelaySocketAsync(Socket, WebSocketCloseStatus.NormalClosure, reason);
         }
 
         private async Task InitializeRelayAccessTokenAsync()
@@ -114,17 +107,45 @@ namespace Omnipotent.Services.KliveTechHub
                 "CreateWebSocketRoute",
                 KliveTechRelayProtocol.WebSocketRoute,
                 (Func<HttpListenerContext, WebSocket, NameValueCollection, KMProfileManager.KMProfile?, Task>)
-                    (async (_, socket, _, _) => await HandleRelayHubConnectionAsync(socket)),
+                    (async (context, socket, _, _) => await HandleRelayHubConnectionAsync(
+                        socket,
+                        Omnipotent.Services.OmniDefence.OmniDefence.ExtractClientIp(context.Request),
+                        context.Request.UserAgent)),
                 // Hubs authenticate with the relay token inside the socket, not with a profile.
                 Perms.Public);
         }
 
-        private async Task HandleRelayHubConnectionAsync(WebSocket socket)
+        internal async Task HandleRelayHubConnectionAsync(WebSocket socket, string ip, string? userAgent)
         {
+            // Anyone can open this socket, so until a hello is accepted it is held to the gate's limits.
+            KliveTechRelayGate.Entry entry = relayGate.TryEnter(ip, DateTime.UtcNow);
+            if (entry != KliveTechRelayGate.Entry.Allowed)
+            {
+                CountRelayRefusal();
+                bool abusive = entry == KliveTechRelayGate.Entry.TooManyRefusals;
+                ReportRefusedRelay(
+                    ip,
+                    userAgent,
+                    abusive ? "RelayTooManyRefusals" : "RelayHandshakesBusy",
+                    abusive ? RequestOutcome.UnauthRoute : RequestOutcome.ClientError);
+                await CloseRelaySocketAsync(socket, WebSocketCloseStatus.PolicyViolation, "Try again later");
+                return;
+            }
+
+            bool handshakePending = true;
+            void EndHandshake()
+            {
+                if (handshakePending)
+                {
+                    handshakePending = false;
+                    relayGate.Leave(ip);
+                }
+            }
+
             RelayHubConnection? connection = null;
             // Every attempt is recorded, including the ones turned away before the hub said who it
             // was: those used to close silently, so a hub that could not get in left no trace here.
-            RelayAttempt attempt = BeginRelayAttempt();
+            RelayAttempt attempt = BeginRelayAttempt(ip);
             string endOutcome = "closed";
             string endDetail = "The hub closed the connection.";
             try
@@ -141,29 +162,40 @@ namespace Omnipotent.Services.KliveTechHub
                         out helloError) ||
                     hello == null)
                 {
-                    FinishRelayAttempt(attempt, "bad-hello", helloError);
+                    RefuseRelayAttempt(attempt, "bad-hello", helloError, userAgent, RequestOutcome.UnauthRoute);
                     await CloseRelaySocketAsync(socket, WebSocketCloseStatus.PolicyViolation, helloError);
                     return;
                 }
 
                 if (!KliveTechRelayProtocol.TokensEqual(relayAccessToken, hello.Token))
                 {
-                    FinishRelayAttempt(
+                    RefuseRelayAttempt(
                         attempt,
                         "refused",
                         "Its access token does not match KliveTechHubAccessToken.",
+                        userAgent,
+                        RequestOutcome.InvalidPassword,
                         hello.HubId,
                         hello.HubName);
                     await CloseRelaySocketAsync(socket, WebSocketCloseStatus.PolicyViolation, "Unauthorized");
-                    await ServiceLogError("Rejected an unauthorized KliveTech relay hub connection.");
+                    int refusals = TakeRelayRefusalsToLog(DateTime.UtcNow);
+                    if (refusals > 0)
+                    {
+                        await ServiceLogError(
+                            "Rejected an unauthorized KliveTech relay hub connection" +
+                            (refusals > 1 ? $" ({refusals} since the last line)." : "."));
+                    }
                     return;
                 }
 
+                EndHandshake();
                 connection = new RelayHubConnection(hello.HubId, hello.HubName, socket);
                 if (relayHubConnections.TryGetValue(hello.HubId, out RelayHubConnection? previous))
                 {
                     relayHubConnections[hello.HubId] = connection;
-                    await previous.CloseAsync("Replaced by a newer hub connection");
+                    // Not awaited: a hub reconnects because the old link died, so nothing may answer
+                    // the close, and its gadgets must not wait for that.
+                    _ = previous.CloseAsync("Replaced by a newer hub connection");
                 }
                 else if (!relayHubConnections.TryAdd(hello.HubId, connection))
                 {
@@ -194,6 +226,10 @@ namespace Omnipotent.Services.KliveTechHub
                         }
                         break;
                     }
+                    if (!IsCurrentRelayConnection(connection))
+                    {
+                        break;
+                    }
                     connection.LastMessageReceived = DateTime.UtcNow;
                     await ProcessRelayHubMessageAsync(connection, message);
                 }
@@ -207,7 +243,13 @@ namespace Omnipotent.Services.KliveTechHub
             {
                 if (attempt.outcome == "pending")
                 {
-                    FinishRelayAttempt(attempt, "handshake-timeout", "It opened the socket but sent no hello within 10 s.");
+                    // Recorded but not scored: a real hub on slow Wi-Fi does this too.
+                    RefuseRelayAttempt(
+                        attempt,
+                        "handshake-timeout",
+                        "It opened the socket but sent no hello within 10 s.",
+                        userAgent,
+                        RequestOutcome.ClientError);
                 }
                 await CloseRelaySocketAsync(socket, WebSocketCloseStatus.PolicyViolation, "Handshake timeout");
             }
@@ -216,6 +258,11 @@ namespace Omnipotent.Services.KliveTechHub
                 // The hub disconnected without a close frame.
                 endOutcome = "failed";
                 endDetail = "The connection dropped without a close frame (Wi-Fi or power loss on the hub).";
+            }
+            catch (InvalidDataException ex) when (connection == null)
+            {
+                RefuseRelayAttempt(attempt, "bad-hello", ex.Message, userAgent, RequestOutcome.UnauthRoute);
+                await CloseRelaySocketAsync(socket, WebSocketCloseStatus.PolicyViolation, ex.Message);
             }
             catch (Exception ex)
             {
@@ -226,9 +273,8 @@ namespace Omnipotent.Services.KliveTechHub
             }
             finally
             {
-                bool replaced = connection != null &&
-                    (!relayHubConnections.TryGetValue(connection.HubId, out RelayHubConnection? current) ||
-                     !ReferenceEquals(current, connection));
+                EndHandshake();
+                bool replaced = connection != null && !IsCurrentRelayConnection(connection);
                 if (attempt.outcome is "pending" or "connected")
                 {
                     FinishRelayAttempt(
@@ -237,9 +283,7 @@ namespace Omnipotent.Services.KliveTechHub
                         replaced ? "Replaced by a newer connection from the same hub." : endDetail);
                 }
 
-                if (connection != null &&
-                    relayHubConnections.TryGetValue(connection.HubId, out RelayHubConnection? active) &&
-                    ReferenceEquals(active, connection))
+                if (connection != null && !replaced)
                 {
                     relayHubConnections.TryRemove(connection.HubId, out _);
                     MarkRelayConnectionOffline(
@@ -250,7 +294,107 @@ namespace Omnipotent.Services.KliveTechHub
             }
         }
 
-        private async Task ProcessRelayHubMessageAsync(RelayHubConnection connection, string message)
+        private bool IsCurrentRelayConnection(RelayHubConnection connection) =>
+            relayHubConnections.TryGetValue(connection.HubId, out RelayHubConnection? current) &&
+            ReferenceEquals(current, connection);
+
+        /// <summary>Ends an attempt that never proved it was a hub, and tells OmniDefence about it.</summary>
+        private void RefuseRelayAttempt(
+            RelayAttempt attempt,
+            string outcome,
+            string detail,
+            string? userAgent,
+            RequestOutcome defenceOutcome,
+            string hubId = "",
+            string hubName = "")
+        {
+            relayGate.NoteRefusal(attempt.Address, DateTime.UtcNow);
+            FinishRelayAttempt(attempt, outcome, detail, hubId, hubName);
+            ReportRefusedRelay(attempt.Address, userAgent, $"Relay {outcome}: {detail}", defenceOutcome);
+        }
+
+        /// <summary>
+        /// KliveAPI does not record WebSocket upgrades, so a refused hello is reported here as the failed
+        /// request it is. A caller on the home network is recorded but not scored: a hub there with an
+        /// old token is a mistake, not an attack.
+        /// </summary>
+        private void ReportRefusedRelay(string ip, string? userAgent, string reason, RequestOutcome outcome)
+        {
+            try
+            {
+                Omnipotent.Services.OmniDefence.OmniDefence? defence = GetActiveServices()
+                    .OfType<Omnipotent.Services.OmniDefence.OmniDefence>()
+                    .FirstOrDefault();
+                if (defence == null || string.IsNullOrEmpty(ip))
+                {
+                    return;
+                }
+                _ = defence.RecordRequestAsync(
+                    BuildRefusedRelayRow(ip, userAgent, reason),
+                    DefenceOutcomeFor(ip, outcome));
+            }
+            catch
+            {
+                // Refusing the socket must not depend on OmniDefence.
+            }
+        }
+
+        internal static RequestRow BuildRefusedRelayRow(string ip, string? userAgent, string reason) => new()
+        {
+            UtcTimestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
+            Ip = ip,
+            Method = "GET",
+            Route = KliveTechRelayProtocol.WebSocketRoute,
+            StatusCode = (int)HttpStatusCode.Unauthorized,
+            PermKey = Perms.Public.Key,
+            MatchedRoute = true,
+            UserAgent = userAgent,
+            DenyReason = reason,
+            RequestOrigin = "DirectApi"
+        };
+
+        internal static RequestOutcome DefenceOutcomeFor(string ip, RequestOutcome outcome) =>
+            IPAddress.TryParse(ip, out IPAddress? address) && IpIntelService.IsPrivate(address)
+                ? RequestOutcome.ClientError
+                : outcome;
+
+        /// <summary>
+        /// Brings the hub's own gadget back while its socket is open. Presence and inventory only ever
+        /// name the gadgets behind the hub, so after a Wi-Fi stall failed its pings it used to stay
+        /// offline until the hub reconnected. Any message proves the hub is there again. A hub that
+        /// talks but never answers its pings is tried less and less often.
+        /// </summary>
+        private async Task RecoverHubGadgetAsync(RelayHubConnection connection)
+        {
+            gadgetsByAddress.TryGetValue(connection.HubId, out KliveTechGadget? hub);
+            if (hub?.isOnline == true ||
+                (hub == null && !rememberedDevices.ContainsKey(connection.HubId)))
+            {
+                return;
+            }
+
+            DateTime now = DateTime.UtcNow;
+            TimeSpan sinceLast = now - connection.LastHubRecoveryUtc;
+            if (sinceLast > MaximumHubRecoveryDelay * 2)
+            {
+                connection.HubRecoveryDelay = MinimumHubRecoveryDelay;
+            }
+            if (sinceLast < connection.HubRecoveryDelay)
+            {
+                return;
+            }
+            connection.LastHubRecoveryUtc = now;
+            TimeSpan next = connection.HubRecoveryDelay * 2;
+            connection.HubRecoveryDelay = next < MaximumHubRecoveryDelay ? next : MaximumHubRecoveryDelay;
+            await UpsertRelayedGadgetAsync(
+                connection,
+                connection.HubId,
+                hub?.name ?? connection.HubName,
+                isHub: true,
+                announce: false);
+        }
+
+        internal async Task ProcessRelayHubMessageAsync(RelayHubConnection connection, string message)
         {
             if (!KliveTechRelayProtocol.TryParseEnvelope(message, out JObject? envelope) || envelope == null)
             {
@@ -266,6 +410,8 @@ namespace Omnipotent.Services.KliveTechHub
                 await ServiceLogError($"Ignored a relay message with the wrong hub ID from {connection.HubName}.");
                 return;
             }
+
+            await RecoverHubGadgetAsync(connection);
 
             switch (envelope.Value<string>("Type"))
             {
@@ -400,55 +546,60 @@ namespace Omnipotent.Services.KliveTechHub
             RelayHubConnection connection,
             string deviceId,
             string gadgetName,
-            bool isHub)
+            bool isHub,
+            bool announce = true)
         {
-            if (gadgetsByAddress.TryGetValue(deviceId, out KliveTechGadget? current) &&
-                current.isOnline && ReferenceEquals(current.RelayConnection, connection))
+            KliveTechGadget gadget;
+            lock (gadgetRegistrationLock)
             {
-                current.name = KliveTechRelayProtocol.NormalizeName(
-                    gadgetName,
-                    $"KliveTech-{deviceId}");
-                if (isHub)
+                if (gadgetsByAddress.TryGetValue(deviceId, out KliveTechGadget? current) &&
+                    current.isOnline && ReferenceEquals(current.RelayConnection, connection))
                 {
-                    current.connectedGadgetCount = Math.Max(0, connection.DeviceIds.Count - 1);
+                    current.name = KliveTechRelayProtocol.NormalizeName(
+                        gadgetName,
+                        $"KliveTech-{deviceId}");
+                    if (isHub)
+                    {
+                        current.connectedGadgetCount = Math.Max(0, connection.DeviceIds.Count - 1);
+                    }
+                    return current;
                 }
-                return current;
-            }
 
-            if (gadgetsByAddress.TryGetValue(deviceId, out KliveTechGadget? existing) &&
-                existing.isOnline && existing.RelayConnection == null)
-            {
-                // A local Bluetooth path is already active and has lower latency. The relay
-                // remains inventoried and will take over if that direct path disappears.
-                return existing;
-            }
+                if (gadgetsByAddress.TryGetValue(deviceId, out KliveTechGadget? existing) &&
+                    existing.isOnline && existing.RelayConnection == null)
+                {
+                    // A local Bluetooth path is already active and has lower latency. The relay
+                    // remains inventoried and will take over if that direct path disappears.
+                    return existing;
+                }
 
-            existing?.DisconnectDevice();
-            rememberedDevices.TryGetValue(deviceId, out RememberedGadget? remembered);
-            KliveTechGadget gadget = existing ?? new KliveTechGadget();
-            gadget.name = KliveTechRelayProtocol.NormalizeName(gadgetName, $"KliveTech-{deviceId}");
-            gadget.IPAddress = deviceId;
-            gadget.IPAddressLong = Convert.ToInt64(deviceId, 16);
-            gadget.gadgetID = string.IsNullOrWhiteSpace(existing?.gadgetID)
-                ? string.IsNullOrWhiteSpace(remembered?.gadgetID)
-                    ? Guid.NewGuid().ToString("N")
-                    : remembered.gadgetID
-                : existing.gadgetID;
-            gadget.isOnline = true;
-            gadget.timeConnected = DateTime.UtcNow;
-            gadget.lastMessageReceived = DateTime.MinValue;
-            gadget.connectionType = isHub ? "Hub" : "Relayed";
-            gadget.isHub = isHub;
-            gadget.hubID = isHub ? connection.HubId : string.Empty;
-            gadget.connectedViaHubID = isHub ? string.Empty : connection.HubId;
-            gadget.connectedGadgetCount = isHub
-                ? Math.Max(0, connection.DeviceIds.Count - 1)
-                : 0;
-            gadget.RelayDeviceID = deviceId;
-            gadget.RelayConnection = connection;
-            gadget.ConnectionCancellation =
-                CancellationTokenSource.CreateLinkedTokenSource(cancellationToken.Token);
-            gadgetsByAddress[deviceId] = gadget;
+                existing?.DisconnectDevice();
+                rememberedDevices.TryGetValue(deviceId, out RememberedGadget? remembered);
+                gadget = existing ?? new KliveTechGadget();
+                gadget.name = KliveTechRelayProtocol.NormalizeName(gadgetName, $"KliveTech-{deviceId}");
+                gadget.IPAddress = deviceId;
+                gadget.IPAddressLong = Convert.ToInt64(deviceId, 16);
+                gadget.gadgetID = string.IsNullOrWhiteSpace(existing?.gadgetID)
+                    ? string.IsNullOrWhiteSpace(remembered?.gadgetID)
+                        ? Guid.NewGuid().ToString("N")
+                        : remembered.gadgetID
+                    : existing.gadgetID;
+                gadget.isOnline = true;
+                gadget.timeConnected = DateTime.UtcNow;
+                gadget.lastMessageReceived = DateTime.MinValue;
+                gadget.connectionType = isHub ? "Hub" : "Relayed";
+                gadget.isHub = isHub;
+                gadget.hubID = isHub ? connection.HubId : string.Empty;
+                gadget.connectedViaHubID = isHub ? string.Empty : connection.HubId;
+                gadget.connectedGadgetCount = isHub
+                    ? Math.Max(0, connection.DeviceIds.Count - 1)
+                    : 0;
+                gadget.RelayDeviceID = deviceId;
+                gadget.RelayConnection = connection;
+                gadget.ConnectionCancellation =
+                    CancellationTokenSource.CreateLinkedTokenSource(cancellationToken.Token);
+                gadgetsByAddress[deviceId] = gadget;
+            }
 
             try
             {
@@ -491,7 +642,10 @@ namespace Omnipotent.Services.KliveTechHub
                 isHub
                     ? $"Registered KliveTech hub gadget: {gadget.name}."
                     : $"Connected to KliveTech gadget {gadget.name} through {connection.HubName}.");
-            _ = NotifyGadgetConnected(gadget.name);
+            if (announce)
+            {
+                _ = NotifyGadgetConnected(gadget.name);
+            }
             return gadget;
         }
 
@@ -579,12 +733,16 @@ namespace Omnipotent.Services.KliveTechHub
                 if (socket.State is WebSocketState.Open or WebSocketState.CloseReceived)
                 {
                     string safeReason = string.IsNullOrWhiteSpace(reason) ? "Invalid relay connection" : reason;
-                    await socket.CloseAsync(status, safeReason[..Math.Min(safeReason.Length, 120)], CancellationToken.None);
+                    // Bounded: a dead or unwilling peer never answers the close handshake.
+                    using CancellationTokenSource deadline = new(RelayCloseTimeout);
+                    await socket.CloseAsync(status, safeReason[..Math.Min(safeReason.Length, 120)], deadline.Token)
+                        .WaitAsync(deadline.Token);
                 }
             }
             catch
             {
                 // The peer may already be gone.
+                try { socket.Abort(); } catch { }
             }
         }
     }

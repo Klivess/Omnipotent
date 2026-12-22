@@ -26,6 +26,10 @@ namespace Omnipotent.Services.KliveTechHub
         private const int MaximumHubEvents = 200;
         private const int MaximumRelayAttempts = 50;
         private const int MaximumNearbyDevices = 32;
+        /// <summary>How much of the two histories above callers that never proved to be a hub may fill.</summary>
+        private const int MaximumUnprovenRelayEntries = 20;
+        private static readonly TimeSpan RelayRefusalMergeWindow = TimeSpan.FromHours(1);
+        private static readonly TimeSpan RelayRefusalLogInterval = TimeSpan.FromMinutes(1);
         private static readonly TimeSpan NearbyDeviceLifetime = TimeSpan.FromMinutes(15);
         private static readonly TimeSpan EnrolmentWindow = TimeSpan.FromMinutes(10);
         private static readonly TimeSpan ToolchainProbeLifetime = TimeSpan.FromMinutes(10);
@@ -46,6 +50,8 @@ namespace Omnipotent.Services.KliveTechHub
         private long hubEventSequence;
         private long relayConnectedTotal;
         private long relayRefusedTotal;
+        private DateTime relayRefusalLoggedUtc = DateTime.MinValue;
+        private int relayRefusalsUnlogged;
         private ToolchainStatus? toolchainStatus;
         private Task? toolchainProbe;
 
@@ -64,6 +70,8 @@ namespace Omnipotent.Services.KliveTechHub
             public string gadgetName { get; init; } = string.Empty;
             public string text { get; init; } = string.Empty;
             public string by { get; init; } = string.Empty;
+            /// <summary>Set on relay attempts that never proved to be a hub.</summary>
+            internal string? UnprovenRelayKey { get; init; }
         }
 
         public sealed class RelayAttempt
@@ -75,6 +83,10 @@ namespace Omnipotent.Services.KliveTechHub
             public string outcome { get; internal set; } = "pending";
             public string detail { get; internal set; } = string.Empty;
             public DateTime? endedUtc { get; internal set; }
+            /// <summary>How many attempts this entry stands for: a caller's repeated refusals share one.</summary>
+            public int count { get; internal set; } = 1;
+            internal string Address { get; init; } = string.Empty;
+            internal string? UnprovenKey { get; set; }
         }
 
         public sealed class RememberedStatus
@@ -193,6 +205,8 @@ namespace Omnipotent.Services.KliveTechHub
                 hubBluetoothAvailable = bluetoothAvailable;
                 relayConnectedTotal = 0;
                 relayRefusedTotal = 0;
+                relayRefusalLoggedUtc = DateTime.MinValue;
+                relayRefusalsUnlogged = 0;
             }
             enrolmentAllowances.Clear();
         }
@@ -202,7 +216,8 @@ namespace Omnipotent.Services.KliveTechHub
             string tone,
             string text,
             KliveTechGadget? gadget = null,
-            string by = "")
+            string by = "",
+            string? unprovenRelayKey = null)
         {
             HubEvent entry = new()
             {
@@ -213,10 +228,19 @@ namespace Omnipotent.Services.KliveTechHub
                 gadgetID = gadget?.gadgetID ?? string.Empty,
                 gadgetName = gadget?.name ?? string.Empty,
                 text = Truncate(text, 300),
-                by = by ?? string.Empty
+                by = by ?? string.Empty,
+                UnprovenRelayKey = unprovenRelayKey
             };
             lock (hubStatusLock)
             {
+                if (unprovenRelayKey != null)
+                {
+                    RemoveUnproven(
+                        hubEvents,
+                        existing => existing.UnprovenRelayKey,
+                        existing => existing.UnprovenRelayKey == unprovenRelayKey &&
+                            entry.atUtc - existing.atUtc < RelayRefusalMergeWindow);
+                }
                 hubEvents.AddFirst(entry);
                 while (hubEvents.Count > MaximumHubEvents)
                 {
@@ -413,19 +437,62 @@ namespace Omnipotent.Services.KliveTechHub
             }
         }
 
-        internal RelayAttempt BeginRelayAttempt()
+        /// <summary>
+        /// Drops the entries of unproven relay callers that <paramref name="superseded"/> selects, then
+        /// the oldest of the rest, so that one more fits within their share of the list.
+        /// </summary>
+        private static void RemoveUnproven<T>(
+            LinkedList<T> entries,
+            Func<T, string?> keyOf,
+            Func<T, bool> superseded)
         {
-            RelayAttempt attempt = new();
+            int kept = 0;
+            for (LinkedListNode<T>? node = entries.First; node != null;)
+            {
+                LinkedListNode<T>? next = node.Next;
+                if (keyOf(node.Value) != null &&
+                    (superseded(node.Value) || ++kept >= MaximumUnprovenRelayEntries))
+                {
+                    entries.Remove(node);
+                }
+                node = next;
+            }
+        }
+
+        /// <summary>Counts a relay socket turned away before it was listed as an attempt.</summary>
+        private void CountRelayRefusal()
+        {
             lock (hubStatusLock)
             {
-                relayAttempts.AddFirst(attempt);
-                while (relayAttempts.Count > MaximumRelayAttempts)
-                {
-                    relayAttempts.RemoveLast();
-                }
+                relayRefusedTotal++;
             }
-            return attempt;
         }
+
+        /// <summary>
+        /// How many wrong-token refusals the next log line stands for, or 0 when one was written less
+        /// than a minute ago.
+        /// </summary>
+        internal int TakeRelayRefusalsToLog(DateTime now)
+        {
+            lock (hubStatusLock)
+            {
+                relayRefusalsUnlogged++;
+                if (now - relayRefusalLoggedUtc < RelayRefusalLogInterval)
+                {
+                    return 0;
+                }
+                int refusals = relayRefusalsUnlogged;
+                relayRefusalsUnlogged = 0;
+                relayRefusalLoggedUtc = now;
+                return refusals;
+            }
+        }
+
+        /// <summary>
+        /// Starts an attempt. It is listed once its handshake ends (10 s at most), so handshakes that
+        /// anyone can hold open do not push finished attempts out of the list.
+        /// </summary>
+        internal RelayAttempt BeginRelayAttempt(string address = "") => new() { Address = address };
 
         internal void FinishRelayAttempt(
             RelayAttempt attempt,
@@ -436,8 +503,12 @@ namespace Omnipotent.Services.KliveTechHub
         {
             bool connected = outcome == "connected";
             bool refused = outcome is "refused" or "bad-hello" or "handshake-timeout";
+            string? unprovenKey = null;
+            int count;
             lock (hubStatusLock)
             {
+                bool handshakeEnded = attempt.outcome == "pending";
+                bool unproven = handshakeEnded && !connected;
                 if (!string.IsNullOrWhiteSpace(hubId)) attempt.hubID = hubId;
                 if (!string.IsNullOrWhiteSpace(hubName)) attempt.hubName = hubName;
                 attempt.outcome = outcome;
@@ -448,9 +519,37 @@ namespace Omnipotent.Services.KliveTechHub
                 }
                 if (connected) relayConnectedTotal++;
                 if (refused) relayRefusedTotal++;
+                if (unproven)
+                {
+                    unprovenKey = $"{attempt.Address}|{outcome}|{attempt.hubID}";
+                    RemoveUnproven(
+                        relayAttempts,
+                        existing => existing.UnprovenKey,
+                        existing =>
+                        {
+                            if (existing.UnprovenKey != unprovenKey ||
+                                attempt.endedUtc - existing.endedUtc >= RelayRefusalMergeWindow)
+                            {
+                                return false;
+                            }
+                            attempt.count += existing.count;
+                            return true;
+                        });
+                    attempt.UnprovenKey = unprovenKey;
+                }
+                if (handshakeEnded)
+                {
+                    relayAttempts.AddFirst(attempt);
+                    while (relayAttempts.Count > MaximumRelayAttempts)
+                    {
+                        relayAttempts.RemoveLast();
+                    }
+                }
+                count = attempt.count;
             }
 
             string who = string.IsNullOrWhiteSpace(attempt.hubName) ? "A relay hub" : attempt.hubName;
+            string times = count > 1 ? $" {count} times" : string.Empty;
             switch (outcome)
             {
                 case "connected":
@@ -458,10 +557,10 @@ namespace Omnipotent.Services.KliveTechHub
                     break;
                 case "closed":
                 case "failed":
-                    RecordHubEvent("relay-closed", "warn", $"{who} disconnected: {attempt.detail}");
+                    RecordHubEvent("relay-closed", "warn", $"{who} disconnected{times}: {attempt.detail}", unprovenRelayKey: unprovenKey);
                     break;
                 default:
-                    RecordHubEvent("relay-refused", "crit", $"{who} was turned away: {attempt.detail}");
+                    RecordHubEvent("relay-refused", "crit", $"{who} was turned away{times}: {attempt.detail}", unprovenRelayKey: unprovenKey);
                     break;
             }
         }
@@ -694,7 +793,8 @@ namespace Omnipotent.Services.KliveTechHub
             hubName = attempt.hubName,
             outcome = attempt.outcome,
             detail = attempt.detail,
-            endedUtc = attempt.endedUtc
+            endedUtc = attempt.endedUtc,
+            count = attempt.count
         };
 
         /* -------------------------------------------------------- firmware toolchain -- */
