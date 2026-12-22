@@ -13,7 +13,7 @@ namespace Omnipotent.Services.OmniTrader.Execution
             symbol = symbol.ToUpperInvariant().Replace("/", "");
             (string baseAsset, string quote) = Split(symbol);
             if (BaseAliases.TryGetValue(baseAsset, out var alias)) baseAsset = alias;
-            if (string.Equals(quote, "USDT", StringComparison.OrdinalIgnoreCase)) quote = "USDT";
+            // The quote passes through unchanged: Kraken lists USDT pairs as USDT (XBTUSDT), not USD.
             return baseAsset + quote;
         }
 

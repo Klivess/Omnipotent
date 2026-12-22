@@ -108,7 +108,10 @@ namespace Omnipotent.Services.OmniTrader.Journal
         /// <summary>Create the journal record for a completed order. Idempotent on the order id.</summary>
         public async Task<JournalRecord> RecordOrderAsync(FirmOrder order, CancellationToken ct = default)
         {
-            var existing = (await repo.ListAsync(limit: 500, ct: ct)).FirstOrDefault(r => r.OrderId == order.Id);
+            // The record id is derived from the order id, so the lookup is by key and a repeat upsert
+            // overwrites rather than duplicates. Records written before that carry a random id.
+            string recordId = "order-" + order.Id;
+            var existing = await repo.GetAsync(recordId, ct) ?? await repo.FindByOrderIdAsync(order.Id, ct);
             if (existing != null) return existing;
 
             var decision = await riskRepo.GetAsync(order.RiskDecisionId, ct);
@@ -116,7 +119,7 @@ namespace Omnipotent.Services.OmniTrader.Journal
 
             var record = new JournalRecord
             {
-                Id = Guid.NewGuid().ToString("N"),
+                Id = recordId,
                 Ts = order.CreatedUtc,
                 InstrumentId = order.InstrumentId,
                 Venue = order.Venue,
@@ -197,9 +200,11 @@ namespace Omnipotent.Services.OmniTrader.Journal
                 if (window.Count == 0) return (null, null);
 
                 decimal entry = record.ActualPrice.Value;
-                decimal direction = record.Side == OrderSide.Buy ? 1m : -1m;
-                decimal best = window.Max(c => (direction > 0 ? c.High : entry - (c.Low - entry)) - entry) * direction;
-                decimal worst = window.Min(c => (direction > 0 ? c.Low : entry + (entry - c.High)) - entry) * direction;
+                // Per-unit move in the trade's favour (best) and against it (worst): a long gains as
+                // price rises, a short as it falls.
+                bool isLong = record.Side == OrderSide.Buy;
+                decimal best = isLong ? window.Max(c => c.High) - entry : entry - window.Min(c => c.Low);
+                decimal worst = isLong ? window.Min(c => c.Low) - entry : entry - window.Max(c => c.High);
 
                 decimal qty = record.FilledQuantity;
                 return (Math.Max(0m, best) * qty, Math.Min(0m, worst) * qty);

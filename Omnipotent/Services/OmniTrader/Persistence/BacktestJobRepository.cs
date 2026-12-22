@@ -164,6 +164,36 @@ namespace Omnipotent.Services.OmniTrader.Persistence
             CacheDeps.Bump(CacheKey);
         }, ct);
 
+        /// <summary>
+        /// Claims a queued job for one worker: moves it to running only if it is still queued. False
+        /// when another worker (or a queue left over from before a restart) already took it.
+        /// </summary>
+        public Task<bool> TryStartAsync(string id, DateTime startedUtc, CancellationToken ct = default) => db.WithWriteLockAsync(async conn =>
+        {
+            await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct);
+            int claimed;
+            await using (var cmd = conn.CreateCommand())
+            {
+                cmd.Transaction = tx;
+                cmd.CommandText = "UPDATE backtest_jobs SET status='running', started_utc=$t WHERE id=$id AND status='queued'";
+                cmd.Parameters.AddWithValue("$t", startedUtc.ToString("o"));
+                cmd.Parameters.AddWithValue("$id", id);
+                claimed = await cmd.ExecuteNonQueryAsync(ct);
+            }
+            if (claimed > 0)
+            {
+                await using var cmd = conn.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = "UPDATE backtest_job_list SET started_utc=$t WHERE id=$id";
+                cmd.Parameters.AddWithValue("$t", startedUtc.ToString("o"));
+                cmd.Parameters.AddWithValue("$id", id);
+                await cmd.ExecuteNonQueryAsync(ct);
+            }
+            await tx.CommitAsync(ct);
+            if (claimed > 0) CacheDeps.Bump(CacheKey);
+            return claimed > 0;
+        }, ct);
+
         public Task CompleteAsync(string id, BacktestJobStatus status, BacktestResult? result, string? error, DateTime finishedUtc, CancellationToken ct = default) => db.WithWriteLockAsync(async conn =>
         {
             await ExecuteInTransactionAsync(conn, @"

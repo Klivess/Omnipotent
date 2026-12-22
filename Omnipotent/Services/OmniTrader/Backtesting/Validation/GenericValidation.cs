@@ -20,8 +20,14 @@ namespace Omnipotent.Services.OmniTrader.Backtesting.Validation
             Func<IReadOnlyDictionary<string, object?>, TradingStrategy> makeStrategy,
             BacktestResult primary,
             ValidationSettings settings,
-            CancellationToken ct = default)
+            CancellationToken ct = default,
+            Func<Task<bool>>? cancellationCheck = null)
         {
+            // The settings can come straight from a request body: bound the work they can ask for.
+            var multipliers = (settings.CostMultipliers ?? Array.Empty<double>())
+                .Where(m => double.IsFinite(m) && m >= 0 && m <= 100).Take(10).ToList();
+            int maxCombos = Math.Clamp(settings.MaxGridCombos, 1, 100);
+
             var report = new ValidationReport
             {
                 NetPnLPercent = primary.TotalPnLPercent,
@@ -32,15 +38,15 @@ namespace Omnipotent.Services.OmniTrader.Backtesting.Validation
 
             // Cost sensitivity — base params, scaled fee + slippage.
             report.CostSensitivity = await CostSensitivity.RunAsync(
-                cfg => new BacktestSession(makeStrategy(baseParams), input, cfg),
-                config, settings.CostMultipliers, ct);
+                cfg => new BacktestSession(makeStrategy(baseParams), input, cfg, null, cancellationCheck),
+                config, multipliers, ct);
 
             // Walk-forward over a sweep grid built from the strategy's [Param] ranges.
-            var grid = ParamGrid.Build(schema, baseParams, settings.MaxGridCombos);
+            var grid = ParamGrid.Build(schema, baseParams, maxCombos);
             var wf = await WalkForward.RunAsync(
                 input, grid,
-                (p, slice) => new BacktestSession(makeStrategy(p), slice, config),
-                config.InitialQuoteBalance, settings.InSampleBars, settings.OosBars, settings.WarmupBars, ct);
+                (p, slice) => new BacktestSession(makeStrategy(p), slice, config, null, cancellationCheck),
+                config.InitialQuoteBalance, settings.InSampleBars, settings.OosBars, settings.WarmupBars, ct, cancellationCheck);
 
             report.WalkForwardOosPnLPercent = wf.OosPnLPercent;
             report.WalkForwardOosSharpe = wf.OosSharpe;

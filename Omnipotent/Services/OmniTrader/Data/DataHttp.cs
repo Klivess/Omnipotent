@@ -28,8 +28,10 @@ namespace Omnipotent.Services.OmniTrader.Data
             return client;
         }
 
+        /// <param name="badRequestIsAnswer">A 400 says something about this request (an unknown symbol),
+        /// not about the source: it still throws, but does not push the source toward back-off.</param>
         public static async Task<string> GetStringAsync(string source, string category, string url, HttpClient? client = null,
-            CancellationToken ct = default)
+            CancellationToken ct = default, bool badRequestIsAnswer = false)
         {
             var sw = Stopwatch.StartNew();
             try
@@ -37,11 +39,16 @@ namespace Omnipotent.Services.OmniTrader.Data
                 using var resp = await (client ?? Browser).GetAsync(url, ct);
                 string body = await resp.Content.ReadAsStringAsync(ct);
                 if (!resp.IsSuccessStatusCode)
-                    throw new HttpRequestException($"{source} {(int)resp.StatusCode}");
+                    throw new HttpRequestException($"{source} {(int)resp.StatusCode}", null, resp.StatusCode);
                 SourceHealth.Success(source, sw.Elapsed.TotalMilliseconds, category);
                 return body;
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (HttpRequestException ex) when (badRequestIsAnswer && ex.StatusCode == HttpStatusCode.BadRequest)
+            {
+                SourceHealth.Success(source, sw.Elapsed.TotalMilliseconds, category);
+                throw;
+            }
             catch (Exception ex)
             {
                 SourceHealth.Failure(source, ex.Message, category);
@@ -50,8 +57,8 @@ namespace Omnipotent.Services.OmniTrader.Data
         }
 
         public static async Task<JToken> GetJsonAsync(string source, string category, string url, HttpClient? client = null,
-            CancellationToken ct = default)
-            => JToken.Parse(await GetStringAsync(source, category, url, client, ct));
+            CancellationToken ct = default, bool badRequestIsAnswer = false)
+            => JToken.Parse(await GetStringAsync(source, category, url, client, ct, badRequestIsAnswer));
 
         public static async Task<string> PostJsonAsync(string source, string category, string url, string json, HttpClient? client = null,
             CancellationToken ct = default)
@@ -62,7 +69,7 @@ namespace Omnipotent.Services.OmniTrader.Data
                 using var content = new StringContent(json, System.Text.Encoding.UTF8, "application/json");
                 using var resp = await (client ?? Research).PostAsync(url, content, ct);
                 string body = await resp.Content.ReadAsStringAsync(ct);
-                if (!resp.IsSuccessStatusCode) throw new HttpRequestException($"{source} {(int)resp.StatusCode}");
+                if (!resp.IsSuccessStatusCode) throw new HttpRequestException($"{source} {(int)resp.StatusCode}", null, resp.StatusCode);
                 SourceHealth.Success(source, sw.Elapsed.TotalMilliseconds, category);
                 return body;
             }

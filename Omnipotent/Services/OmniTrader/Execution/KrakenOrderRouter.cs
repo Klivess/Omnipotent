@@ -12,13 +12,17 @@ namespace Omnipotent.Services.OmniTrader.Execution
     public sealed class KrakenOrderRouter : IOrderRouter
     {
         private const string ApiBase = "https://api.kraken.com";
-        private readonly HttpClient httpClient = new();
+        private readonly HttpClient httpClient;
         private readonly string apiKey;
         private readonly byte[] apiSecret;
         private readonly KrakenNonceStore nonceStore;
 
         public KrakenOrderRouter(string apiKey, string apiSecretBase64, KrakenNonceStore nonceStore)
+            : this(apiKey, apiSecretBase64, nonceStore, new HttpClientHandler()) { }
+
+        internal KrakenOrderRouter(string apiKey, string apiSecretBase64, KrakenNonceStore nonceStore, HttpMessageHandler handler)
         {
+            httpClient = new HttpClient(handler);
             this.apiKey = apiKey;
             this.apiSecret = Convert.FromBase64String(apiSecretBase64);
             this.nonceStore = nonceStore;
@@ -78,38 +82,137 @@ namespace Omnipotent.Services.OmniTrader.Execution
                 PlacedUtc = DateTime.UtcNow
             };
 
+            bool sent = false;
+            string cause;
             try
             {
-                JObject response = await SendPrivateAsync("/0/private/AddOrder", parameters, ct);
+                JObject response = await SendPrivateAsync("/0/private/AddOrder", parameters, ct, () => sent = true);
                 var errors = response["error"] as JArray;
                 if (errors != null && errors.Count > 0)
                 {
-                    intent.Status = OrderStatus.Rejected;
-                    intent.Error = string.Join(", ", errors);
+                    cause = string.Join(", ", errors);
+                    if (!errors.Any(e => IsAmbiguousError((string?)e)))
+                    {
+                        intent.Status = OrderStatus.Rejected;
+                        intent.Error = cause;
+                        return intent;
+                    }
+                }
+                else
+                {
+                    var result = response["result"];
+                    var txids = result?["txid"] as JArray;
+                    if (txids != null && txids.Count > 0)
+                        intent.ExchangeOrderId = (string?)txids[0];
+                    intent.Status = OrderStatus.Open;
                     return intent;
                 }
-                var result = response["result"];
-                var txids = result?["txid"] as JArray;
-                if (txids != null && txids.Count > 0)
-                    intent.ExchangeOrderId = (string?)txids[0];
-                intent.Status = OrderStatus.Open;
+            }
+            catch (KrakenHttpException ex) when ((int)ex.StatusCode < 500)
+            {
+                // Refused before the matching engine saw it (auth, rate limit at the edge).
+                intent.Status = OrderStatus.Rejected;
+                intent.Error = ex.Message;
+                return intent;
             }
             catch (Exception ex)
             {
-                intent.Status = OrderStatus.Rejected;
-                intent.Error = ex.Message;
+                if (!sent)
+                {
+                    intent.Status = OrderStatus.Rejected;
+                    intent.Error = ex.Message;
+                    return intent;
+                }
+                cause = ex.Message;
             }
 
+            // Timeout, dropped connection, 5xx or EService:Unavailable: Kraken may have placed the
+            // order. Never call that a rejection; look it up by cl_ord_id instead.
+            return await ResolveAmbiguousSubmitAsync(intent, cause);
+        }
+
+        // Kraken documents these as "the order may or may not have been placed".
+        private static bool IsAmbiguousError(string? error)
+            => error != null && (error.StartsWith("EService:Unavailable", StringComparison.OrdinalIgnoreCase)
+                || error.StartsWith("EService:Busy", StringComparison.OrdinalIgnoreCase)
+                || error.StartsWith("EGeneral:Internal error", StringComparison.OrdinalIgnoreCase));
+
+        private static readonly TimeSpan[] AmbiguousLookupDelays = { TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(3), TimeSpan.FromSeconds(6) };
+
+        private async Task<OrderIntent> ResolveAmbiguousSubmitAsync(OrderIntent intent, string cause)
+        {
+            // Own deadline: the caller's token may be the one that cut the submit short.
+            using var lookupCts = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+            string? lookupError = null;
+            foreach (var delay in AmbiguousLookupDelays)
+            {
+                try
+                {
+                    await Task.Delay(delay, lookupCts.Token);
+                    var found = await FindByClientOrderIdAsync(intent.IntentId, lookupCts.Token);
+                    lookupError = null;
+                    if (found is JProperty order && order.Value is JObject o)
+                    {
+                        string status = (string?)o["status"] ?? "";
+                        bool unfilled = ParseDecimal(o["vol_exec"]) <= 0m;
+                        intent.ExchangeOrderId = order.Name;
+                        intent.Status = status is "canceled" or "expired" && unfilled ? OrderStatus.Cancelled : OrderStatus.Open;
+                        intent.Error = $"Kraken reply lost ({cause}); order found by cl_ord_id";
+                        return intent;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    lookupError = ex.Message;
+                    if (lookupCts.IsCancellationRequested) break;
+                }
+            }
+
+            // Still not seen, or Kraken could not be asked: the order may yet exist, so it stays
+            // Pending with no txid (the venue adapter reports that as Unknown), never Rejected.
+            intent.Status = OrderStatus.Pending;
+            intent.Error = lookupError == null
+                ? $"Kraken outcome unknown ({cause}); not found by cl_ord_id"
+                : $"Kraken outcome unknown ({cause}); lookup failed: {lookupError}";
             return intent;
         }
 
+        // Searches open, then closed orders for the client order id. Throws when Kraken cannot be asked.
+        private async Task<JProperty?> FindByClientOrderIdAsync(string clOrdId, CancellationToken ct)
+        {
+            foreach (var (path, key) in new[] { ("/0/private/OpenOrders", "open"), ("/0/private/ClosedOrders", "closed") })
+            {
+                var response = await SendPrivateAsync(path, new Dictionary<string, string> { ["cl_ord_id"] = clOrdId }, ct);
+                if (response["error"] is JArray errors && errors.Count > 0)
+                    throw new Exception($"Kraken {path}: {string.Join(", ", errors)}");
+                if (response["result"]?[key] is not JObject orders) continue;
+                foreach (var prop in orders.Properties())
+                    if (prop.Value is JObject o && string.Equals((string?)o["cl_ord_id"], clOrdId, StringComparison.Ordinal))
+                        return prop;
+            }
+            return null;
+        }
+
+        /// <summary>
+        /// Cancels on Kraken. Returns only once Kraken confirms the order is no longer working
+        /// (Status Cancelled, or Filled if it completed first); throws when that cannot be confirmed,
+        /// so the caller does not record a cancel that did not happen.
+        /// </summary>
         public async Task CancelOrderAsync(OrderIntent intent, CancellationToken ct = default)
         {
             if (string.IsNullOrEmpty(intent.ExchangeOrderId))
             {
-                intent.Status = OrderStatus.Cancelled;
-                return;
+                // No txid means the submit's outcome was unknown, not that nothing was placed.
+                string why = "not found by cl_ord_id";
+                try { intent.ExchangeOrderId = (await FindByClientOrderIdAsync(intent.IntentId, ct))?.Name; }
+                catch (Exception ex) { why = "lookup failed: " + ex.Message; }
+                if (string.IsNullOrEmpty(intent.ExchangeOrderId))
+                {
+                    intent.Error = why;
+                    throw new InvalidOperationException($"Kraken cancel of {intent.IntentId} not confirmed ({why}); the order may still be working");
+                }
             }
+            string failure;
             try
             {
                 var parameters = new Dictionary<string, string>
@@ -119,12 +222,36 @@ namespace Omnipotent.Services.OmniTrader.Execution
                 JObject response = await SendPrivateAsync("/0/private/CancelOrder", parameters, ct);
                 var errors = response["error"] as JArray;
                 if (errors == null || errors.Count == 0)
+                {
                     intent.Status = OrderStatus.Cancelled;
+                    return;
+                }
+                failure = string.Join(", ", errors);
             }
             catch (Exception ex)
             {
-                intent.Error = ex.Message;
+                failure = ex.Message;
             }
+
+            // The cancel was refused or its reply lost: the order may already be gone, or may still rest.
+            string? state = null;
+            try
+            {
+                var response = await QueryOrdersAsync(new[] { intent.ExchangeOrderId! }, ct);
+                if (response?["error"] is JArray qErrors && qErrors.Count > 0)
+                    failure += "; status lookup: " + string.Join(", ", qErrors);
+                else
+                    state = (string?)response?["result"]?[intent.ExchangeOrderId!]?["status"];
+            }
+            catch (Exception ex)
+            {
+                failure += "; status lookup failed: " + ex.Message;
+            }
+
+            intent.Error = failure;
+            if (state is "canceled" or "expired") { intent.Status = OrderStatus.Cancelled; return; }
+            if (state == "closed") { intent.Status = OrderStatus.Filled; return; }
+            throw new InvalidOperationException($"Kraken cancel of {intent.ExchangeOrderId} not confirmed ({failure}); the order may still be working");
         }
 
         /// <summary>
@@ -195,7 +322,13 @@ namespace Omnipotent.Services.OmniTrader.Execution
                 System.Globalization.CultureInfo.InvariantCulture, out var d) ? d : 0m;
         }
 
-        private async Task<JObject> SendPrivateAsync(string path, Dictionary<string, string> parameters, CancellationToken ct)
+        private sealed class KrakenHttpException : Exception
+        {
+            public System.Net.HttpStatusCode StatusCode { get; }
+            public KrakenHttpException(System.Net.HttpStatusCode status, string message) : base(message) { StatusCode = status; }
+        }
+
+        private async Task<JObject> SendPrivateAsync(string path, Dictionary<string, string> parameters, CancellationToken ct, Action? onSending = null)
         {
             long nonce = await nonceStore.NextAsync(ct);
             parameters["nonce"] = nonce.ToString();
@@ -216,10 +349,11 @@ namespace Omnipotent.Services.OmniTrader.Execution
             req.Headers.Add("API-Sign", signature);
             req.Content = new StringContent(postData, Encoding.UTF8, "application/x-www-form-urlencoded");
 
+            onSending?.Invoke();
             var resp = await httpClient.SendAsync(req, ct);
             string body = await resp.Content.ReadAsStringAsync(ct);
             if (!resp.IsSuccessStatusCode)
-                throw new Exception($"Kraken {path} {resp.StatusCode}: {body}");
+                throw new KrakenHttpException(resp.StatusCode, $"Kraken {path} {resp.StatusCode}: {body}");
             return JObject.Parse(body);
         }
     }

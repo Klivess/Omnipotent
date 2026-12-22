@@ -61,7 +61,7 @@ namespace Omnipotent.Services.OmniTrader.Data
 
         public YahooData Yahoo { get; }
         public SecEdgar Sec { get; } = new();
-        public CryptoData Crypto { get; } = new();
+        public CryptoData Crypto { get; internal init; } = new();
         public MacroData Macro { get; } = new();
         public NewsData News { get; } = new();
         public UniverseCatalog Universes { get; }
@@ -90,18 +90,7 @@ namespace Omnipotent.Services.OmniTrader.Data
             if (crypto.Count > 0)
             {
                 string key = "q:c:" + string.Join(",", crypto.OrderBy(s => s));
-                var tickers = await Cached(key, TimeSpan.FromSeconds(8), async () =>
-                {
-                    try { return await Crypto.GetTickersAsync(crypto, ct); }
-                    catch
-                    {
-                        // One unknown symbol fails Binance's whole batch; retry individually.
-                        var single = new List<CryptoTicker>();
-                        foreach (var s in crypto)
-                            try { single.AddRange(await Crypto.GetTickersAsync(new[] { s }, ct)); } catch { }
-                        return single;
-                    }
-                }) ?? new List<CryptoTicker>();
+                var tickers = await Cached(key, TimeSpan.FromSeconds(8), () => FetchCryptoTickersAsync(key, crypto, ct)) ?? new List<CryptoTicker>();
                 rows.AddRange(tickers.Select(t => new QuoteRow
                 {
                     Symbol = t.Symbol, Name = t.Symbol, QuoteType = "CRYPTOCURRENCY", Exchange = "Binance", Currency = QuoteOf(t.Symbol),
@@ -119,6 +108,45 @@ namespace Omnipotent.Services.OmniTrader.Data
             // Preserve the caller's order.
             var order = list.Select((s, i) => (s, i)).ToDictionary(x => x.s.ToUpperInvariant(), x => x.i);
             return rows.OrderBy(r => order.TryGetValue(r.Symbol.ToUpperInvariant(), out var i) ? i : int.MaxValue).ToList();
+        }
+
+        private const string BinanceSource = "binance-spot";
+        // Pairs Binance answered 400 for on their own (delisted, mistyped), left out of batches for a while.
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<string, DateTime> unknownCrypto = new(StringComparer.OrdinalIgnoreCase);
+        private static readonly TimeSpan UnknownCryptoHold = TimeSpan.FromHours(1);
+
+        // Null on failure, so the cache keeps serving the last good answer.
+        private async Task<List<CryptoTicker>?> FetchCryptoTickersAsync(string cacheKey, List<string> crypto, CancellationToken ct)
+        {
+            var now = DateTime.UtcNow;
+            var wanted = crypto.Where(s => !(unknownCrypto.TryGetValue(s, out var until) && until > now)).ToList();
+            if (wanted.Count == 0) return new List<CryptoTicker>();
+            if (SourceHealth.IsBackingOff(BinanceSource)) return null;
+            try { return await Crypto.GetTickersAsync(wanted, ct); }
+            catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.BadRequest)
+            {
+                // One unknown symbol fails Binance's whole batch: find it one symbol at a time, but stop
+                // at the first failure that is not a 400 (rate limit, ban, timeout) rather than repeat it.
+                var single = new List<CryptoTicker>();
+                foreach (var s in wanted)
+                {
+                    if (wanted.Count == 1) { unknownCrypto[s] = DateTime.UtcNow + UnknownCryptoHold; break; }
+                    try { single.AddRange(await Crypto.GetTickersAsync(new[] { s }, ct)); }
+                    catch (HttpRequestException one) when (one.StatusCode == System.Net.HttpStatusCode.BadRequest)
+                    {
+                        unknownCrypto[s] = DateTime.UtcNow + UnknownCryptoHold;
+                    }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+                    catch
+                    {
+                        // Cut short: a partial list must not replace an earlier full one.
+                        return cache.TryGetStale<List<CryptoTicker>>(cacheKey, out _) ? null : single;
+                    }
+                }
+                return single;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch { return null; }
         }
 
         private static string QuoteOf(string pair)
