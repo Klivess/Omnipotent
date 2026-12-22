@@ -12,7 +12,7 @@ public sealed class OmniGlobalSettingsSecurityTests
     private const string ServiceId = "test-service";
     private const string ServiceName = "Security test service";
 
-    [WindowsFact]
+    [WindowsDpapiFact]
     public async Task LegacySecretsAndCredentialNames_AreEncryptedBeforeBecomingAvailable()
     {
         using var fixture = new Fixture();
@@ -39,7 +39,7 @@ public sealed class OmniGlobalSettingsSecurityTests
         Assert.DoesNotContain("legacy-auto-secret", JsonConvert.SerializeObject(StoredRecords(fixture.Manager)));
     }
 
-    [WindowsFact]
+    [WindowsDpapiFact]
     public async Task LegacySensitivity_PropagatesAcrossSameNameServiceRegistrations()
     {
         using var fixture = new Fixture();
@@ -60,7 +60,7 @@ public sealed class OmniGlobalSettingsSecurityTests
             parentServiceId: "service-b", parentServiceName: ServiceName));
     }
 
-    [WindowsFact]
+    [WindowsDpapiFact]
     public async Task PromotingSensitivity_EncryptsPreviouslyPublicSameNameSiblingsAtomically()
     {
         using var fixture = new Fixture();
@@ -80,7 +80,7 @@ public sealed class OmniGlobalSettingsSecurityTests
             parentServiceId: "service-b", parentServiceName: ServiceName));
     }
 
-    [WindowsTheory]
+    [WindowsDpapiTheory]
     [InlineData("ciphertext")]
     [InlineData("Name")]
     [InlineData("ParentServiceId")]
@@ -124,7 +124,7 @@ public sealed class OmniGlobalSettingsSecurityTests
         Assert.Equal(originalBytes, File.ReadAllBytes(fixture.SettingsPath));
     }
 
-    [WindowsFact]
+    [WindowsDpapiFact]
     public async Task EarlierVersionOnePayload_WithoutOwnerBindingRemainsReadableAndIsUpgraded()
     {
         using var fixture = new Fixture();
@@ -145,7 +145,7 @@ public sealed class OmniGlobalSettingsSecurityTests
         Assert.Equal("previous-v1-private-value", await GetString(restarted, "Private field"));
     }
 
-    [WindowsFact]
+    [WindowsDpapiFact]
     public async Task VersionedSensitivePlaintext_IsRejectedInsteadOfMigrated()
     {
         using var fixture = new Fixture();
@@ -160,7 +160,7 @@ public sealed class OmniGlobalSettingsSecurityTests
         Assert.Equal(original, File.ReadAllBytes(fixture.SettingsPath));
     }
 
-    [WindowsFact]
+    [WindowsDpapiFact]
     public async Task VersionedCredentialNamedPlaintext_CannotDowngradeSensitivity()
     {
         using var fixture = new Fixture();
@@ -174,7 +174,7 @@ public sealed class OmniGlobalSettingsSecurityTests
         Assert.Equal(original, File.ReadAllBytes(fixture.SettingsPath));
     }
 
-    [WindowsTheory]
+    [WindowsDpapiTheory]
     [InlineData("missing")]
     [InlineData("string")]
     [InlineData("future")]
@@ -190,7 +190,7 @@ public sealed class OmniGlobalSettingsSecurityTests
         Assert.Equal(original, File.ReadAllBytes(fixture.SettingsPath));
     }
 
-    [WindowsFact]
+    [WindowsDpapiFact]
     public async Task Sensitivity_RemainsStickyAcrossDefaultGettersAndSetters()
     {
         using var fixture = new Fixture();
@@ -206,7 +206,7 @@ public sealed class OmniGlobalSettingsSecurityTests
         Assert.True(OmniSettingsProtector.IsProtected(StoredRecords(fixture.Manager).Single().Value));
     }
 
-    [WindowsFact]
+    [WindowsDpapiFact]
     public async Task EverySettingType_RoundTripsWithSensitiveDropdownOptionsEncrypted()
     {
         using var fixture = new Fixture();
@@ -241,7 +241,7 @@ public sealed class OmniGlobalSettingsSecurityTests
         Assert.Equal(entries, await reloaded.GetStringListOmniSetting("Private list", parentServiceId: ServiceId, parentServiceName: ServiceName));
     }
 
-    [WindowsFact]
+    [WindowsDpapiFact]
     public async Task FindAndEvents_RedactCurrentAndPreviousValuesAndReturnIsolatedSnapshots()
     {
         using var fixture = new Fixture();
@@ -274,7 +274,7 @@ public sealed class OmniGlobalSettingsSecurityTests
         Assert.True(fixture.Manager.FindExistingSetting("Private field", ServiceId)!.Sensitive);
     }
 
-    [WindowsFact]
+    [WindowsDpapiFact]
     public async Task FailedPersistence_ReturnsFailureAndPreservesCommittedStateAndFile()
     {
         using var fixture = new Fixture();
@@ -291,7 +291,7 @@ public sealed class OmniGlobalSettingsSecurityTests
         Assert.Empty(Directory.GetFiles(fixture.SettingsDirectory, "*.tmp"));
     }
 
-    [WindowsFact]
+    [WindowsDpapiFact]
     public async Task ApiView_UsesConstantMaskWithoutSecretLengthSuffixOrDropdownChoices()
     {
         using var fixture = new Fixture();
@@ -310,7 +310,7 @@ public sealed class OmniGlobalSettingsSecurityTests
         });
     }
 
-    [WindowsFact]
+    [WindowsDpapiFact]
     public async Task Resolver_RejectsUnscopedAmbiguityAndHonorsExplicitServiceIdentity()
     {
         using var fixture = new Fixture();
@@ -326,7 +326,7 @@ public sealed class OmniGlobalSettingsSecurityTests
         Assert.Equal("service-b", fixture.Manager.FindExistingSetting("Shared private field")!.ParentServiceId);
     }
 
-    [WindowsFact]
+    [WindowsDpapiFact]
     public async Task ExplicitGlobalApiScope_DoesNotOverwriteUniqueServiceSetting()
     {
         using var fixture = new Fixture();
@@ -339,7 +339,7 @@ public sealed class OmniGlobalSettingsSecurityTests
             parentServiceId: "0", parentServiceName: "API/Global"));
     }
 
-    [WindowsTheory]
+    [WindowsDpapiTheory]
     [InlineData(OmniSettingType.Bool, "True", "not-a-boolean")]
     [InlineData(OmniSettingType.Int, "42", "not-an-integer")]
     [InlineData(OmniSettingType.Dropdown, "choice-a", "not-a-choice")]
@@ -362,7 +362,7 @@ public sealed class OmniGlobalSettingsSecurityTests
         Assert.Equal(OmniGlobalSettingsManager.SecretMask, fixture.Manager.FindExistingSetting("Private field", ServiceId)!.Value);
     }
 
-    [WindowsFact]
+    [WindowsDpapiFact]
     public async Task LegacyArrayDowngrade_IsRejectedAfterMigrationAcrossProtectorInstances()
     {
         using var fixture = new Fixture(useDpapi: true);
@@ -379,7 +379,7 @@ public sealed class OmniGlobalSettingsSecurityTests
         Assert.Equal(legacy, File.ReadAllBytes(fixture.SettingsPath));
     }
 
-    [WindowsTheory]
+    [WindowsDpapiTheory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task UnavailableMigrationMarker_PreventsFailedWriteFromChangingDiskOrCommittedState(bool corrupted)
@@ -414,7 +414,7 @@ public sealed class OmniGlobalSettingsSecurityTests
         }
     }
 
-    [WindowsTheory]
+    [WindowsDpapiTheory]
     [InlineData("omni-secret:")]
     [InlineData("omni-secret:v1:invalid")]
     [InlineData("omni-secret:v9:future")]
@@ -436,7 +436,7 @@ public sealed class OmniGlobalSettingsSecurityTests
         Assert.Equal("ordinary public value", await GetString(reloaded, "Ordinary field"));
     }
 
-    [WindowsFact]
+    [WindowsDpapiFact]
     public async Task SensitiveReservedPrefix_IsSafelyWrappedAndRoundTrips()
     {
         using var fixture = new Fixture();
@@ -450,7 +450,7 @@ public sealed class OmniGlobalSettingsSecurityTests
         Assert.Equal(literal, await GetString(reloaded, "Private field"));
     }
 
-    [WindowsTheory]
+    [WindowsDpapiTheory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task MigratedSettingsFileDeletion_CannotResetStoreOrRegenerateMissingKey(bool deleteKey)
@@ -476,7 +476,7 @@ public sealed class OmniGlobalSettingsSecurityTests
         Assert.Single(Directory.GetFiles(fixture.KeyDirectory, "settings-*.v1"));
     }
 
-    [WindowsFact]
+    [WindowsDpapiFact]
     public async Task FreshStore_IsPersistedAsEmptyProtectedDocumentBeforeAvailability()
     {
         using var fixture = new Fixture(useDpapi: true);
@@ -491,7 +491,7 @@ public sealed class OmniGlobalSettingsSecurityTests
         Assert.Empty(StoredRecords(reloaded));
     }
 
-    [WindowsFact]
+    [WindowsDpapiFact]
     public async Task LostDpapiKey_FailsStartupWithoutReplacingKeyOrSettings()
     {
         using var fixture = new Fixture(useDpapi: true);
@@ -508,7 +508,7 @@ public sealed class OmniGlobalSettingsSecurityTests
         Assert.Equal(original, File.ReadAllBytes(fixture.SettingsPath));
     }
 
-    [WindowsFact]
+    [WindowsDpapiFact]
     public async Task InterruptedLegacyFirstSave_IsRecoveredAndEncryptedBeforeStagingIsRemoved()
     {
         using var fixture = new Fixture(useDpapi: true);
@@ -524,7 +524,7 @@ public sealed class OmniGlobalSettingsSecurityTests
         Assert.Single(Directory.GetFiles(fixture.KeyDirectory, "settings-*.v1"));
     }
 
-    [WindowsFact]
+    [WindowsDpapiFact]
     public async Task CorruptLegacyStaging_IsPreservedWithoutCreatingEmptySettingsOrMarker()
     {
         using var fixture = new Fixture(useDpapi: true);

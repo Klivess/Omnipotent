@@ -20,7 +20,7 @@ public sealed class OmniSettingsBoardTests
 
     public OmniSettingsBoardTests(ITestOutputHelper output) => this.output = output;
 
-    [WindowsFact]
+    [WindowsDpapiFact]
     public async Task Board_ShowsTheCodeDefault_AndWhetherTheStoredValueStillMatchesIt()
     {
         using var fixture = new Fixture();
@@ -61,7 +61,7 @@ public sealed class OmniSettingsBoardTests
         Assert.False(OmniGlobalSettingsManager.SameSettingValue(OmniSettingType.String, "Medium", "medium"));
     }
 
-    [WindowsFact]
+    [WindowsDpapiFact]
     public async Task Board_NeverCarriesASecretOrItsDefault()
     {
         using var fixture = new Fixture();
@@ -85,7 +85,7 @@ public sealed class OmniSettingsBoardTests
         Assert.True((bool)row["ReadThisSession"]!);
     }
 
-    [WindowsFact]
+    [WindowsDpapiFact]
     public async Task ReadThisSession_CountsServiceReads_NotSavesFromThePage()
     {
         using var fixture = new Fixture();
@@ -106,7 +106,7 @@ public sealed class OmniSettingsBoardTests
         Assert.False((bool)row["MatchesDefault"]!);
     }
 
-    [WindowsFact]
+    [WindowsDpapiFact]
     public async Task ReadTimes_AreWrittenCoarsely_AndOutliveARestart()
     {
         using var fixture = new Fixture();
@@ -143,7 +143,7 @@ public sealed class OmniSettingsBoardTests
         Assert.Equal(t0, Board(reloaded)["ReadTrackingSinceUtc"]!.Value<DateTime>());
     }
 
-    [WindowsFact]
+    [WindowsDpapiFact]
     public async Task AServiceWaitingForASecret_IsShownUntilTheValueArrives()
     {
         using var fixture = new Fixture();
@@ -166,7 +166,7 @@ public sealed class OmniSettingsBoardTests
         Assert.DoesNotContain("supplied-secret-value", manager.BuildBoardJson());
     }
 
-    [WindowsFact]
+    [WindowsDpapiFact]
     public async Task ChangeStamps_ArePersistedBesideProtectedValues_WithoutTouchingTheirEncryption()
     {
         using var fixture = new Fixture();
@@ -193,7 +193,7 @@ public sealed class OmniSettingsBoardTests
         Assert.Null(legacyRow["LastReadUtc"]);
     }
 
-    [WindowsFact]
+    [WindowsDpapiFact]
     public async Task ASave_IsTimedStepByStepOnItsRequestTrace()
     {
         // The real key directory and ACLs, as on the server.

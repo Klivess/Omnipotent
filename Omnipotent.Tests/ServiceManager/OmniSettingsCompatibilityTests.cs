@@ -10,7 +10,7 @@ public sealed class OmniSettingsCompatibilityTests
     private const string ServiceId = "legacy-service-id";
     private const string ServiceName = "Legacy service";
 
-    [WindowsTheory]
+    [WindowsDpapiTheory]
     [InlineData("legacy-api-key")]
     [InlineData("omni-secret:v1:this-is-a-literal-existing-api-key")]
     [InlineData("omni-secret:v99:literal-future-prefix")]
@@ -29,7 +29,7 @@ public sealed class OmniSettingsCompatibilityTests
         Assert.True(restarted.FindExistingSetting("Legacy API Key", ServiceId)!.Sensitive);
     }
 
-    [WindowsFact]
+    [WindowsDpapiFact]
     public async Task LegacyLargeSecret_TrustedReadsAndUpdatesKeepHistoricalValueCapacity()
     {
         using var fixture = new Fixture();
@@ -47,7 +47,7 @@ public sealed class OmniSettingsCompatibilityTests
         Assert.Equal(updatedValue, await GetString(restarted, "Large private field", "code-default"));
     }
 
-    [WindowsFact]
+    [WindowsDpapiFact]
     public async Task LegacyNormalizedDuplicateIdentities_PreserveLastSavedValue()
     {
         using var fixture = new Fixture();
@@ -64,7 +64,7 @@ public sealed class OmniSettingsCompatibilityTests
         Assert.Equal("last-saved-secret", await GetString(restarted, "Private field", "code-default"));
     }
 
-    [WindowsTheory]
+    [WindowsDpapiTheory]
     [InlineData("")]
     [InlineData(null)]
     public async Task LegacyDuplicateWithLastValueCleared_DoesNotResurrectEarlierCredential(string? latestValue)
@@ -83,7 +83,7 @@ public sealed class OmniSettingsCompatibilityTests
         Assert.Equal("code-default", await GetString(restarted, "Private field", "code-default"));
     }
 
-    [WindowsTheory]
+    [WindowsDpapiTheory]
     [InlineData("")]
     [InlineData("new-code-default")]
     public async Task ChangedServiceId_UsesSameNamedOwnersSavedCredentialBeforeOtherOwnersOrDefaults(string defaultValue)
@@ -107,7 +107,7 @@ public sealed class OmniSettingsCompatibilityTests
             parentServiceId: "another-new-service-id", parentServiceName: ServiceName));
     }
 
-    [WindowsFact]
+    [WindowsDpapiFact]
     public async Task ChangedServiceId_TrustedUpdateTargetsThePreviouslyResolvedOwnerWithoutCreatingDuplicate()
     {
         using var fixture = new Fixture();
@@ -144,7 +144,7 @@ public sealed class OmniSettingsCompatibilityTests
         }
     }
 
-    [WindowsFact]
+    [WindowsDpapiFact]
     public async Task ChangedServiceId_TrustedUpdateSynchronizesEquivalentHistoricalOwnerCopies()
     {
         using var fixture = new Fixture();
@@ -174,7 +174,7 @@ public sealed class OmniSettingsCompatibilityTests
         }
     }
 
-    [WindowsFact]
+    [WindowsDpapiFact]
     public async Task ChangedServiceId_AliasUpdateRejectsDivergedHistoricalCopiesWithoutWriting()
     {
         using var fixture = new Fixture();
@@ -203,7 +203,7 @@ public sealed class OmniSettingsCompatibilityTests
         Assert.Equal(committed, File.ReadAllBytes(fixture.SettingsPath));
     }
 
-    [WindowsFact]
+    [WindowsDpapiFact]
     public async Task ApiScopedUpdate_IgnoresTrustedRuntimeAliasAndPreservesHistoricalScope()
     {
         using var fixture = new Fixture();
@@ -228,7 +228,7 @@ public sealed class OmniSettingsCompatibilityTests
         Assert.Equal(2, ReadRows(fixture.SettingsPath).Count);
     }
 
-    [WindowsFact]
+    [WindowsDpapiFact]
     public async Task ChangedServiceId_AppendingStringListUpdatesThePreviouslyResolvedOwnerAndSurvivesRestart()
     {
         using var fixture = new Fixture();
@@ -257,7 +257,7 @@ public sealed class OmniSettingsCompatibilityTests
         Assert.Single(ReadRows(fixture.SettingsPath).Where(row => row.ParentServiceName == ServiceName));
     }
 
-    [WindowsFact]
+    [WindowsDpapiFact]
     public async Task SharedStringList_EmptyDefaultOnNewRegistrationRetainsSavedEntries()
     {
         using var fixture = new Fixture();
@@ -274,7 +274,7 @@ public sealed class OmniSettingsCompatibilityTests
             parentServiceId: "next-list-service", parentServiceName: "Next list consumer"));
     }
 
-    [WindowsFact]
+    [WindowsDpapiFact]
     public async Task UnknownCaller_IdenticalSharedSecretsExposeRedactedMetadataWhileDeletionRequiresOwner()
     {
         using var fixture = new Fixture();
@@ -296,7 +296,7 @@ public sealed class OmniSettingsCompatibilityTests
         await Assert.ThrowsAsync<ArgumentException>(() => fixture.Manager.DeleteOmniSetting("Shared private field"));
     }
 
-    [WindowsTheory]
+    [WindowsDpapiTheory]
     [InlineData(OmniSettingType.String)]
     [InlineData(OmniSettingType.StringList)]
     public async Task ExistingEmptyStringRegistration_RecoversPreviousOwnersValueAndPreservesOtherService(OmniSettingType type)
@@ -339,7 +339,7 @@ public sealed class OmniSettingsCompatibilityTests
         }
     }
 
-    [WindowsFact]
+    [WindowsDpapiFact]
     public async Task PersistedEmptyStringList_RemainsClearedDespitePopulatedSiblingAndNonemptyDefault()
     {
         using var fixture = new Fixture();
@@ -366,7 +366,7 @@ public sealed class OmniSettingsCompatibilityTests
             .Single(row => row.ParentServiceId == "current-service-id"))["Value"]!.Value<string>()!;
     }
 
-    [WindowsFact]
+    [WindowsDpapiFact]
     public async Task LegacyLongIdentityAndLargeDropdownOptions_RetainSavedChoiceOnMigrationAndRestart()
     {
         using var fixture = new Fixture();
@@ -391,7 +391,7 @@ public sealed class OmniSettingsCompatibilityTests
         Assert.Equal(options, fixture.ReadPayload(Assert.Single(ReadRows(fixture.SettingsPath)))["DropdownOptions"]!.ToObject<string[]>());
     }
 
-    [WindowsFact]
+    [WindowsDpapiFact]
     public async Task EveryLegacySensitiveType_PreservesSavedValuesInsteadOfNewDefaultsOnMigrationAndRestart()
     {
         using var fixture = new Fixture(useDpapi: true);
@@ -434,7 +434,7 @@ public sealed class OmniSettingsCompatibilityTests
         }
     }
 
-    [WindowsFact]
+    [WindowsDpapiFact]
     public async Task LegacyDropdownWithoutOptions_MigrationPreservesTheSavedValue()
     {
         using var fixture = new Fixture();
@@ -451,7 +451,7 @@ public sealed class OmniSettingsCompatibilityTests
             new[] { "code-default", "saved-choice-before-options-registration" }, parentServiceId: ServiceId, parentServiceName: ServiceName));
     }
 
-    [WindowsFact]
+    [WindowsDpapiFact]
     public async Task LegacyMissingOptionalFieldsAndNamelessRows_DoNotBlockOtherCredentials()
     {
         using var fixture = new Fixture();
@@ -482,7 +482,7 @@ public sealed class OmniSettingsCompatibilityTests
             parentServiceId: "0", parentServiceName: "UnknownService"));
     }
 
-    [WindowsFact]
+    [WindowsDpapiFact]
     public async Task FailedMigrationWrite_PreservesTheOriginalLegacyFileAndAllowsRetry()
     {
         using var fixture = new Fixture(useDpapi: true);
@@ -502,7 +502,7 @@ public sealed class OmniSettingsCompatibilityTests
         Assert.DoesNotContain("saved-secret-before-failed-migration", File.ReadAllText(fixture.SettingsPath));
     }
 
-    [WindowsFact]
+    [WindowsDpapiFact]
     public async Task SettingsOfARenamedService_KeepTheirValues_UnderTheNewNames()
     {
         using var fixture = new Fixture();

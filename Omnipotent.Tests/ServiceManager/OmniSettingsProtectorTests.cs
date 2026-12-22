@@ -125,7 +125,7 @@ public sealed class OmniSettingsProtectorTests
         Assert.Throws<ObjectDisposedException>(() => protector.Unprotect(encrypted, Identity()));
     }
 
-    [WindowsFact]
+    [WindowsDpapiFact]
     public void PersistedKey_IsDpapiWrappedAndReusableAcrossInstances()
     {
         using var directory = new PrivateTestDirectory();
@@ -141,7 +141,7 @@ public sealed class OmniSettingsProtectorTests
         Assert.Empty(Directory.GetFiles(directory.Path, "*.tmp"));
     }
 
-    [WindowsFact]
+    [WindowsDpapiFact]
     public void MissingKey_DecryptAndSubsequentEncryptNeverRegenerateIt()
     {
         using var directory = new PrivateTestDirectory();
@@ -156,7 +156,7 @@ public sealed class OmniSettingsProtectorTests
         Assert.False(File.Exists(keyPath));
     }
 
-    [WindowsFact]
+    [WindowsDpapiFact]
     public void ExistingInstance_RefusesKeyReplacementAfterDeletion()
     {
         using var directory = new PrivateTestDirectory();
@@ -168,7 +168,7 @@ public sealed class OmniSettingsProtectorTests
         Assert.False(File.Exists(keyPath));
     }
 
-    [WindowsFact]
+    [WindowsDpapiFact]
     public void CorruptedKey_IsNeverReplaced()
     {
         using var directory = new PrivateTestDirectory();
@@ -183,7 +183,7 @@ public sealed class OmniSettingsProtectorTests
         Assert.Equal(damaged, File.ReadAllBytes(keyPath));
     }
 
-    [WindowsFact]
+    [WindowsDpapiFact]
     public void HardenFile_RemovesExistingBroadAccessRules()
     {
         using var directory = new PrivateTestDirectory();
@@ -200,7 +200,7 @@ public sealed class OmniSettingsProtectorTests
         AssertPrivateAcl(new DirectoryInfo(directory.Path).GetAccessControl());
     }
 
-    [WindowsTheory]
+    [WindowsDpapiTheory]
     [InlineData(@"\\server\share\settings.json")]
     [InlineData(@"C:\settings.json:alternate")]
     public void ValidatePath_RejectsNetworkPathsAndAlternateStreams(string path)
@@ -208,7 +208,7 @@ public sealed class OmniSettingsProtectorTests
         Assert.Throws<IOException>(() => OmniSettingsProtector.ValidatePath(path));
     }
 
-    [WindowsFact]
+    [WindowsDpapiFact]
     public void ValidatePath_RejectsDirectoryJunctionAndItsDescendants()
     {
         using var directory = new PrivateTestDirectory();
@@ -244,7 +244,7 @@ public sealed class OmniSettingsProtectorTests
         }
     }
 
-    [WindowsFact]
+    [WindowsDpapiFact]
     public void MigrationMarkers_ArePathSpecificAndPersistentWithoutCreatingCryptoKey()
     {
         using var directory = new PrivateTestDirectory();
@@ -267,7 +267,7 @@ public sealed class OmniSettingsProtectorTests
         Assert.Empty(Directory.GetFiles(directory.Path, "*.tmp"));
     }
 
-    [WindowsFact]
+    [WindowsDpapiFact]
     public void CorruptedMigrationMarker_FailsClosedWithoutOverwriting()
     {
         using var directory = new PrivateTestDirectory();

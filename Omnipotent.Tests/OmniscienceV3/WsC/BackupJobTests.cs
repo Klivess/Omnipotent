@@ -23,7 +23,7 @@ namespace Omnipotent.Tests.OmniscienceV3.WsC
             return c.Scalar<long>(null, sql);
         }
 
-        [WindowsFact] // the key is protected with Windows DPAPI
+        [WindowsDpapiFact] // the key is protected with Windows DPAPI
         public async Task WithNoRoom_TheBackupIsNotStarted_TheJobEnds_AndTheHealthCheckSaysWhatItNeeds()
         {
             await using var h = await SignalsHarness.StartAsync(datacontrols: true, monitors: true);
@@ -76,7 +76,7 @@ namespace Omnipotent.Tests.OmniscienceV3.WsC
             Assert.Equal(1 * Gb + 2 * 15 * Gb + margin, DataControlsModule.BytesNeeded(new[] { 1 * Gb, 15 * Gb }));
         }
 
-        [WindowsFact]
+        [WindowsDpapiFact]
         public async Task TheCopyIsOneMoment_HoweverManyStepsItTakes_AndSaysHowFarItIs()
         {
             await using var h = await SignalsHarness.StartAsync(datacontrols: true);
@@ -118,7 +118,7 @@ namespace Omnipotent.Tests.OmniscienceV3.WsC
             }
         }
 
-        [WindowsFact]
+        [WindowsDpapiFact]
         public async Task ABackupToldToStop_Stops_AndLeavesNoCopyBehind()
         {
             await using var h = await SignalsHarness.StartAsync(datacontrols: true);
@@ -148,7 +148,7 @@ namespace Omnipotent.Tests.OmniscienceV3.WsC
             }
         }
 
-        [WindowsFact]
+        [WindowsDpapiFact]
         public async Task BackupsGoToTheFolderKlivesNames_AndTheOnesTakenBeforeAreStillListed()
         {
             await using var h = await SignalsHarness.StartAsync(datacontrols: true);

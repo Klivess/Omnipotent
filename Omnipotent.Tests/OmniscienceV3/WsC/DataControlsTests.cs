@@ -536,7 +536,7 @@ namespace Omnipotent.Tests.OmniscienceV3.WsC
 
         // ── backups ──────────────────────────────────────────────────────────────
 
-        [WindowsFact] // the key is protected with Windows DPAPI
+        [WindowsDpapiFact] // the key is protected with Windows DPAPI
         public async Task Backups_AreEncrypted_RestoreVerified_RejectDamage_AndTheKeyMovesWithAPassphrase()
         {
             await using var h = await SignalsHarness.StartAsync(datacontrols: true);
