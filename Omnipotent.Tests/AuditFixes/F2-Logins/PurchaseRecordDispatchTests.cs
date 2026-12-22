@@ -87,6 +87,24 @@ public sealed class PurchaseRecordDispatchTests : IDisposable
         Assert.Equal(0, svc.Budget.GetSpend(steward.StewardID).MoneySpendUsd);
     }
 
+    [Theory]
+    [InlineData(GateDecision.Deny, false, 20)]   // nothing was recorded, although another agent's charge came in meanwhile
+    [InlineData(GateDecision.Approve, true, 0)] // recorded, although another charge was taken back meanwhile
+    public async Task OnlyASpendThatWasBooked_PaysForThePressThatFollows(GateDecision decision, bool takenBack, double due)
+    {
+        steward.MoneyBudgetUsd = 500;
+        svc.Store.SaveSteward(steward);
+        svc.Budget.RecordMoneySpend(steward.StewardID, 25, "earlier");
+        var recording = Record("commander", 20);
+        while (svc.Gates.ListPending(steward.StewardID).Count == 0 && !recording.IsCompleted) await Task.WhenAny(Task.Delay(10), recording);
+        Assert.False(recording.IsCompleted);
+        if (takenBack) svc.Budget.TakeBackMoneySpend(steward.StewardID, 25, "taken back");
+        else svc.Budget.RecordMoneySpend(steward.StewardID, 25, "bought by worker-1");
+        Assert.True(svc.Gates.ResolveGate(steward.StewardID, svc.Gates.ListPending(steward.StewardID).Single().GateID, new GateResolution(decision, "", "Klives")));
+        Assert.Equal(decision == GateDecision.Approve, (await recording).MoneyRecorded);
+        Assert.Equal(due, purchases.Outstanding(steward.StewardID, new("worker-1", "shop.example", "t"), 20, false, DateTime.UtcNow));
+    }
+
     [Fact]
     public async Task ATestOrder_IsTakenBack_AndStaysSoWhenTheBudgetIsAddedUpAgain()
     {

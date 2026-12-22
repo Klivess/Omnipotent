@@ -2568,10 +2568,8 @@ namespace Omnipotent.Services.Demiurge
             };
             if (toolName != "record_money_spend") return await tools.DispatchAsync(toolName, argsJson, ct);
             // An agent that records a purchase first and places it afterwards has already counted it.
-            double spentBefore = Budget.GetSpend(steward.StewardID).MoneySpendUsd;
             var recorded = await tools.DispatchAsync(toolName, argsJson, ct);
-            if (StewardPurchaseRecorder.Read(argsJson) is { } record
-                && Budget.GetSpend(steward.StewardID).MoneySpendUsd - spentBefore >= record.Usd - 0.005)
+            if (recorded.MoneyRecorded && StewardPurchaseRecorder.Read(argsJson) is { } record)
                 PurchaseLedger.RememberRecorded(steward.StewardID, actingAgentID, record.Usd, record.Description, DateTime.UtcNow, record.Separate);
             return recorded;
         }

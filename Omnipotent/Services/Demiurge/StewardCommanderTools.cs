@@ -24,6 +24,8 @@ namespace Omnipotent.Services.Demiurge
         public string? AuditText { get; init; }
         /// <summary>When set, the wake ends after this tool (e.g. a denied gate the Commander must respect).</summary>
         public bool EndWake { get; init; }
+        /// <summary>record_money_spend put the amount on the money budget.</summary>
+        public bool MoneyRecorded { get; init; }
         /// <summary>Optional frame (screenshot after a computer_* action) for the vision return path.</summary>
         public byte[]? Jpeg { get; init; }
         /// <summary>Ordered visual action frames. The final entry is gridded and current; earlier
@@ -1303,7 +1305,7 @@ namespace Omnipotent.Services.Demiurge
                     if (budget.IsMoneySpendAutonomous(steward.StewardID, amount))
                     {
                         budget.RecordMoneySpend(steward.StewardID, amount, description);
-                        return new CommanderToolResult($"Recorded autonomous spend ${amount:0.##}: {description}. {budget.DescribeState(steward.StewardID)}");
+                        return new CommanderToolResult($"Recorded autonomous spend ${amount:0.##}: {description}. {budget.DescribeState(steward.StewardID)}") { MoneyRecorded = true };
                     }
 
                     var p = stewardStore.GetSteward(steward.StewardID);
@@ -1322,7 +1324,7 @@ namespace Omnipotent.Services.Demiurge
                     if (res.Decision != GateDecision.Approve)
                         return new CommanderToolResult($"Klives {res.Decision}: {res.Comment} — spend NOT recorded.");
                     budget.RecordMoneySpend(steward.StewardID, amount, description);
-                    return new CommanderToolResult($"Approved and recorded ${amount:0.##}: {description}. {budget.DescribeState(steward.StewardID)}");
+                    return new CommanderToolResult($"Approved and recorded ${amount:0.##}: {description}. {budget.DescribeState(steward.StewardID)}") { MoneyRecorded = true };
                 }
 
                 case "vault_save":
