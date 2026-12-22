@@ -33,7 +33,12 @@ namespace Omnipotent.Service_Manager
 
         protected event Action ServiceQuitRequest;
 
-        private bool ServiceActive;
+        private volatile bool ServiceActive;
+        // Counts ServiceStart calls, so a thread left over from an earlier run cannot mark the current one stopped.
+        private int serviceGeneration;
+        private readonly object runStateLock = new object();
+        // Overlapping restarts run one after the other: a second one could interrupt the thread the first had just started.
+        private readonly SemaphoreSlim restartGate = new SemaphoreSlim(1, 1);
         protected CancellationTokenSource cancellationToken;
         public void ReplaceDataManager(OmniServiceManager manager)
         {
@@ -79,7 +84,7 @@ namespace Omnipotent.Service_Manager
         }
         public ref DataUtil GetDataHandler()
         {
-            while (serviceManager.fileHandlerService.IsServiceActive() == false) { Task.Delay(100); }
+            while (serviceManager.fileHandlerService.IsServiceActive() == false) { Task.Delay(100).Wait(); }
             return ref serviceManager.fileHandlerService;
         }
 
@@ -151,8 +156,21 @@ namespace Omnipotent.Service_Manager
 
         public async Task<SeleniumManager> GetSeleniumManager()
         {
-            while ((await serviceManager.GetServiceByClassType<SeleniumManager>()) == null) { Task.Delay(100); }
-            return (SeleniumManager)(await serviceManager.GetServiceByClassType<SeleniumManager>())[0];
+            // An inactive service comes back as an empty array, not null: give a restart time to finish, then fail clearly.
+            var deadline = Stopwatch.StartNew();
+            while (true)
+            {
+                var services = await serviceManager.GetServiceByClassType<SeleniumManager>();
+                if (services.Length > 0)
+                {
+                    return (SeleniumManager)services[0];
+                }
+                if (deadline.Elapsed > TimeSpan.FromSeconds(30))
+                {
+                    throw new InvalidOperationException("Selenium Manager is not running.");
+                }
+                await Task.Delay(100);
+            }
         }
 
         // Service manager internal access helpers
@@ -217,12 +235,6 @@ namespace Omnipotent.Service_Manager
             return (bool)res;
         }
 
-        public async Task<bool> GetBoolOmniSetting(bool defaultValue = false, bool sensitive = false, bool askKlivesForFulfillment = false)
-        {
-            var res = await ExecuteServiceMethod<OmniGlobalSettingsManager>("GetBoolOmniSetting", defaultValue, sensitive, askKlivesForFulfillment, this.serviceID, this.name);
-            return (bool)res;
-        }
-
         public async Task<int> GetIntOmniSetting(string name, int defaultValue = 0, bool sensitive = false, bool askKlivesForFulfillment = false)
         {
             var res = await ExecuteServiceMethod<OmniGlobalSettingsManager>("GetIntOmniSetting", name, defaultValue, sensitive, askKlivesForFulfillment, this.serviceID, this.name);
@@ -230,22 +242,9 @@ namespace Omnipotent.Service_Manager
             return (int)res;
         }
 
-        public async Task<int> GetIntOmniSetting(bool sensitive = false, bool askKlivesForFulfillment = false, int defaultValue = 0)
-        {
-            var res = await ExecuteServiceMethod<OmniGlobalSettingsManager>("GetIntOmniSetting", sensitive, askKlivesForFulfillment, defaultValue, this.serviceID, this.name);
-            if (res == null) return defaultValue;
-            return (int)res;
-        }
-
         public async Task<string> GetStringOmniSetting(string name, string defaultValue = null, bool sensitive = false, bool askKlivesForFulfillment = false)
         {
             var res = await ExecuteServiceMethod<OmniGlobalSettingsManager>("GetStringOmniSetting", name, defaultValue, sensitive, askKlivesForFulfillment, this.serviceID, this.name);
-            return res as string ?? defaultValue;
-        }
-
-        public async Task<string> GetStringOmniSetting(bool sensitive = false, bool askKlivesForFulfillment = false, string defaultValue = null)
-        {
-            var res = await ExecuteServiceMethod<OmniGlobalSettingsManager>("GetStringOmniSetting", sensitive, askKlivesForFulfillment, defaultValue, this.serviceID, this.name);
             return res as string ?? defaultValue;
         }
 
@@ -298,7 +297,7 @@ namespace Omnipotent.Service_Manager
         }
 
         //intialise OmniService, don't actually use this here this class is meant to be a "template" to derive from.
-        public OmniService(string name, ThreadAnteriority anteriority)
+        public OmniService(string name, ThreadAnteriority anteriority) : this()
         {
             this.serviceID = RandomGeneration.GenerateRandomLengthOfNumbers(8);
             this.name = name;
@@ -334,10 +333,11 @@ namespace Omnipotent.Service_Manager
                 }
                 //serviceTask = Task.Run(ServiceMain, cancellationToken.Token);
                 serviceUptime = Stopwatch.StartNew();
+                int generation = serviceGeneration + 1;
                 serviceThread = new Thread(() =>
                 {
                     var previousContext = SynchronizationContext.Current;
-                    var serviceExceptionContext = new ServiceExceptionSynchronizationContext(HandleUnhandledServiceException);
+                    var serviceExceptionContext = new ServiceExceptionSynchronizationContext(ex => HandleUnhandledServiceException(ex, generation));
                     SynchronizationContext.SetSynchronizationContext(serviceExceptionContext);
                     try
                     {
@@ -347,12 +347,13 @@ namespace Omnipotent.Service_Manager
                         }
                         catch (ThreadInterruptedException)
                         {
-                            ServiceActive = false;
+                            // A restart may already have started a new thread; only the current run may clear the flag.
+                            MarkRunStopped(generation);
                         }
                     }
                     catch (Exception ex)
                     {
-                        HandleUnhandledServiceException(ex);
+                        HandleUnhandledServiceException(ex, generation);
                     }
                     finally
                     {
@@ -364,7 +365,11 @@ namespace Omnipotent.Service_Manager
                 // Otherwise a fast-completing ServiceMain (e.g. OmniStartupManager) can call
                 // TerminateService() (which sets ServiceActive = false) before this line runs,
                 // and we'd then overwrite it back to true permanently, hanging startup.
-                ServiceActive = true;
+                lock (runStateLock)
+                {
+                    serviceGeneration = generation;
+                    ServiceActive = true;
+                }
                 serviceThread.Priority = (ThreadPriority)(threadAnteriority + 1);
                 serviceThread.Start();
                 ServiceLog("Started service.");
@@ -380,11 +385,31 @@ namespace Omnipotent.Service_Manager
             ServiceLogError(new Exception($"ERROR! Task {name} has crashed due to: " + ex.Message.ToString()));
         }
 
-        private void HandleUnhandledServiceException(Exception ex)
+        /// <summary>Marks the service stopped, unless the given run has since been replaced by a restart.</summary>
+        private bool MarkRunStopped(int generation)
         {
+            lock (runStateLock)
+            {
+                if (generation != serviceGeneration)
+                {
+                    return false;
+                }
+                ServiceActive = false;
+                return true;
+            }
+        }
+
+        private void HandleUnhandledServiceException(Exception ex, int generation)
+        {
+            if (!MarkRunStopped(generation))
+            {
+                // Left over from a run that has since been restarted: record it, but leave the current run alone.
+                try { ServiceLogError(ex, $"Unhandled error from a previous run of {name} service.").GetAwaiter().GetResult(); } catch { }
+                return;
+            }
+
             if (ex is ThreadInterruptedException)
             {
-                ServiceActive = false;
                 return;
             }
 
@@ -392,8 +417,6 @@ namespace Omnipotent.Service_Manager
             {
                 return;
             }
-
-            ServiceActive = false;
 
             try
             {
@@ -408,6 +431,12 @@ namespace Omnipotent.Service_Manager
                     new ErrorInformation(ex).FullFormattedMessage, DSharpPlus.Entities.DiscordColor.Red)).GetAwaiter().GetResult();
             }
             catch { }
+
+            // Reporting can take a while; a restart in the meantime means there is nothing left to clean up.
+            if (!MarkRunStopped(generation))
+            {
+                return;
+            }
 
             try
             {
@@ -444,17 +473,22 @@ namespace Omnipotent.Service_Manager
                     return true;
                 }
 
+                // A restart can replace the thread during the wait below; only this one is to be stopped.
+                var stoppingThread = serviceThread;
                 ServiceActive = false;
                 try { cancellationToken.Cancel(); } catch { }
                 ServiceQuitRequest?.Invoke();
                 await Task.Delay(500);
                 await ServiceLog("Ending " + name + " service.");
                 GC.Collect();
-                if (serviceThread != null && serviceThread.IsAlive && Thread.CurrentThread.ManagedThreadId != serviceThread.ManagedThreadId)
+                if (stoppingThread != null && stoppingThread.IsAlive && Thread.CurrentThread.ManagedThreadId != stoppingThread.ManagedThreadId)
                 {
-                    serviceThread.Interrupt();
+                    stoppingThread.Interrupt();
                 }
-                serviceUptime = new Stopwatch();
+                if (ReferenceEquals(stoppingThread, serviceThread))
+                {
+                    serviceUptime = new Stopwatch();
+                }
                 return true;
             }
             catch (Exception ex)
@@ -466,6 +500,7 @@ namespace Omnipotent.Service_Manager
 
         public async Task<bool> RestartService()
         {
+            await restartGate.WaitAsync();
             try
             {
                 await TerminateService();
@@ -477,6 +512,10 @@ namespace Omnipotent.Service_Manager
             {
                 CatchError(ex);
                 return false;
+            }
+            finally
+            {
+                restartGate.Release();
             }
         }
 
