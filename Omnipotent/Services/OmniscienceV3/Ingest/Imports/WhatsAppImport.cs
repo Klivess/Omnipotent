@@ -101,7 +101,8 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest.Imports
             var zone = Zones.GetOrThrow(options.Zone ?? throw new ImportDecisionNeededException("WhatsApp exports carry no time zone: choose the zone the exporting phone was in."));
             diagnostics.ZoneUsed = options.Zone;
 
-            var raw = Parse(input.ReadText(chat));
+            List<RawLine> raw;
+            using (var text = input.OpenText(chat)) raw = Parse(text);
             if (raw.Count == 0) yield break;
 
             string order = DateOrder(raw);
@@ -250,12 +251,33 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest.Imports
                      || DeletedTexts.Contains(text, StringComparer.Ordinal));
         }
 
-        private static List<RawLine> Parse(string text)
+        /// <summary>The lines of a file, ended by a line feed alone: a lone carriage return belongs to the message it is in.</summary>
+        private static IEnumerable<string> Lines(TextReader text)
+        {
+            var line = new StringBuilder();
+            char[] buffer = new char[1 << 14];
+            int read;
+            while ((read = text.Read(buffer, 0, buffer.Length)) > 0)
+            {
+                int start = 0;
+                for (int i = 0; i < read; i++)
+                {
+                    if (buffer[i] != '\n') continue;
+                    yield return line.Append(buffer, start, i - start).ToString();
+                    line.Clear();
+                    start = i + 1;
+                }
+                line.Append(buffer, start, read - start);
+            }
+            yield return line.ToString();
+        }
+
+        private static List<RawLine> Parse(TextReader text)
         {
             var result = new List<RawLine>();
             RawLine? current = null;
             DateTime? previous = null;
-            foreach (var rawLine in text.Split('\n'))
+            foreach (var rawLine in Lines(text))
             {
                 string line = rawLine.TrimEnd('\r');
                 var m = Header.Match(line);

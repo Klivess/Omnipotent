@@ -80,6 +80,9 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest.Media
     public sealed class MediaTextProcessor
     {
         private const double NoSpeechThreshold = 0.6;
+        /// <summary>The most pixels one frame is read at (4,000 × 4,000, any shape, so a long screenshot keeps its width):
+        /// recognition time grows with the area, and print is legible well below this.</summary>
+        internal const long OcrMaxPixels = 16_000_000;
         private static readonly TimeSpan SegmentLength = TimeSpan.FromSeconds(50);
 
         private readonly OmniscienceStores stores;
@@ -191,7 +194,7 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest.Media
 
         private static async Task<MediaTextResult> ReadImageAsync(IOcrEngine engine, string path, MediaTextSettings cfg, CancellationToken ct)
         {
-            var frames = ImageProbe.LoadFrames(path);
+            var frames = ImageProbe.LoadFrames(path, maxPixels: OcrMaxPixels);
             try
             {
                 var result = await engine.ReadAsync(frames, ct).ConfigureAwait(false);
@@ -337,19 +340,45 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest.Media
         private readonly ModelHub hub;
         private readonly IReadOnlyList<string> languages;
         private readonly SemaphoreSlim gate = new(1, 1);
-        private Tesseract.TesseractEngine? engine;
+        private IRecogniser? engine;
         private int abandoned;
+        private long lastAbandoned;
+
+        /// <summary>One loaded engine: reads the frames of one image at a time, and cannot be interrupted while it does.</summary>
+        internal interface IRecogniser : IDisposable
+        {
+            MediaTextResult Read(IReadOnlyList<byte[]> images, CancellationToken ct);
+        }
+
+        /// <summary>Loads an engine in place of Tesseract (tests).</summary>
+        internal Func<IRecogniser>? Loader { get; init; }
 
         /// <summary>How long one image may take. Tesseract cannot be interrupted, and on some images it does not come back:
         /// on 19 Nov 2026 one of them held the engine, and so every worker waiting for it, from 16:27 until the service
         /// was restarted.</summary>
         public TimeSpan PerImageLimit { get; init; } = TimeSpan.FromSeconds(90);
 
-        /// <summary>After this many images that never came back, OCR stops until the next start: each one left a thread running.</summary>
+        /// <summary>While this many images are still running past their limit, OCR rests: each one holds a thread.</summary>
         public const int MaxAbandoned = 3;
 
-        /// <summary>Images the engine did not come back from since this engine was created.</summary>
+        /// <summary>How long OCR rests when the images it left behind do not end. Twice as long for each one more, at most a day.</summary>
+        public TimeSpan Rest { get; init; } = TimeSpan.FromHours(1);
+
+        /// <summary>Images that ran past their limit and are still running.</summary>
         public int Abandoned => Volatile.Read(ref abandoned);
+
+        /// <summary>OCR would turn away an image now.</summary>
+        public bool Resting => RestLeft() > TimeSpan.Zero;
+
+        /// <summary>How long until OCR may read again (zero or less: now).</summary>
+        private TimeSpan RestLeft()
+        {
+            int stuck = Abandoned;
+            if (stuck < MaxAbandoned) return TimeSpan.Zero;
+            var rest = Rest * Math.Pow(2, Math.Min(stuck - MaxAbandoned, 10));
+            if (rest > TimeSpan.FromDays(1)) rest = TimeSpan.FromDays(1);
+            return rest - System.Diagnostics.Stopwatch.GetElapsedTime(Volatile.Read(ref lastAbandoned));
+        }
 
         /// <param name="languages">Tesseract language codes ("eng", "nld", "deu"…); the first is the primary one.</param>
         public TesseractOcr(ModelHub hub, IReadOnlyList<string> languages)
@@ -372,8 +401,9 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest.Media
             await gate.WaitAsync(ct).ConfigureAwait(false);
             try
             {
-                if (Abandoned >= MaxAbandoned)
-                    throw new MediaTextUnavailableException($"OCR has stopped for now: {Abandoned} images never came back from the engine. It starts again with the service.");
+                if (RestLeft() is var rest && rest > TimeSpan.Zero)
+                    throw new MediaTextUnavailableException($"OCR is resting: {Abandoned} images have not come back from the engine. It reads again when they do, or in {Math.Ceiling(rest.TotalMinutes):0} minutes.");
+                if (engine == null && Loader != null) engine = Loader();
                 if (engine == null)
                 {
                     string? folder = null;
@@ -381,7 +411,7 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest.Media
                     {
                         foreach (var language in languages)
                             folder = Path.GetDirectoryName(await hub.EnsureAsync(Data(language), ct).ConfigureAwait(false));
-                        engine = new Tesseract.TesseractEngine(folder!, string.Join('+', languages), Tesseract.EngineMode.Default);
+                        engine = new TesseractRecogniser(new Tesseract.TesseractEngine(folder!, string.Join('+', languages), Tesseract.EngineMode.Default), languages[0]);
                     }
                     catch (Exception ex) when (ex is HttpRequestException or IOException or ModelIntegrityException or Tesseract.TesseractException or DllNotFoundException)
                     {
@@ -398,21 +428,13 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest.Media
                     if (png != null) images.Add(png.ToArray());
                 }
                 var current = engine;
-                var work = Task.Run(() => Recognise(current, images, languages[0], ct), CancellationToken.None);
-                bool finished;
-                try
+                var work = Task.Run(() => current.Read(images, ct), CancellationToken.None);
+                // WhenAny does not throw when the wait is cancelled: it hands back the cancelled delay.
+                if (await Task.WhenAny(work, Task.Delay(PerImageLimit, ct)).ConfigureAwait(false) != work)
                 {
-                    finished = await Task.WhenAny(work, Task.Delay(PerImageLimit, ct)).ConfigureAwait(false) == work;
-                }
-                catch (OperationCanceledException)
-                {
-                    finished = work.IsCompleted;
-                    if (!finished) LeaveBehind(work);
-                    throw;
-                }
-                if (!finished)
-                {
-                    LeaveBehind(work);
+                    engine = null; // still inside the image: the next one gets a new engine
+                    _ = LeaveBehindAsync(work, current, overdue: !ct.IsCancellationRequested);
+                    ct.ThrowIfCancellationRequested();
                     throw new ImageUnreadableException($"OCR did not finish within {PerImageLimit.TotalSeconds:0} seconds; the image is skipped.");
                 }
                 return await work.ConfigureAwait(false);
@@ -423,32 +445,52 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest.Media
             }
         }
 
-        /// <summary>The engine is still inside the image and cannot be stopped: it is never used again, and the next image
-        /// gets a new one.</summary>
-        private void LeaveBehind(Task work)
+        /// <summary>The engine is still inside the image and cannot be stopped: it is let go of when it comes back. One whose
+        /// job was cancelled counts as hung only once it has had the time any image gets.</summary>
+        private async Task LeaveBehindAsync(Task work, IRecogniser used, bool overdue)
         {
-            engine = null;
-            Interlocked.Increment(ref abandoned);
-            _ = work.ContinueWith(t => _ = t.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
+            if (!overdue) overdue = await Task.WhenAny(work, Task.Delay(PerImageLimit)).ConfigureAwait(false) != work;
+            if (overdue)
+            {
+                Volatile.Write(ref lastAbandoned, System.Diagnostics.Stopwatch.GetTimestamp());
+                Interlocked.Increment(ref abandoned);
+            }
+            await work.ContinueWith(t => _ = t.Exception, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default).ConfigureAwait(false);
+            if (overdue) Interlocked.Decrement(ref abandoned);
+            used.Dispose();
         }
 
-        private static MediaTextResult Recognise(Tesseract.TesseractEngine engine, IReadOnlyList<byte[]> images, string language, CancellationToken ct)
+        private sealed class TesseractRecogniser : IRecogniser
         {
-            var texts = new List<string>();
-            double confidence = 0;
-            int read = 0;
-            foreach (var image in images)
+            private readonly Tesseract.TesseractEngine engine;
+            private readonly string language;
+
+            public TesseractRecogniser(Tesseract.TesseractEngine engine, string language)
             {
-                if (ct.IsCancellationRequested) break;
-                using var pix = Tesseract.Pix.LoadFromMemory(image);
-                using var page = engine.Process(pix);
-                string text = (page.GetText() ?? "").Trim();
-                confidence += page.GetMeanConfidence();
-                read++;
-                // Frames of an animation mostly repeat each other's text.
-                if (text.Length > 0 && !texts.Contains(text)) texts.Add(text);
+                this.engine = engine;
+                this.language = language;
             }
-            return new MediaTextResult(string.Join("\n", texts), read == 0 ? 0 : confidence / read, language);
+
+            public MediaTextResult Read(IReadOnlyList<byte[]> images, CancellationToken ct)
+            {
+                var texts = new List<string>();
+                double confidence = 0;
+                int read = 0;
+                foreach (var image in images)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    using var pix = Tesseract.Pix.LoadFromMemory(image);
+                    using var page = engine.Process(pix);
+                    string text = (page.GetText() ?? "").Trim();
+                    confidence += page.GetMeanConfidence();
+                    read++;
+                    // Frames of an animation mostly repeat each other's text.
+                    if (text.Length > 0 && !texts.Contains(text)) texts.Add(text);
+                }
+                return new MediaTextResult(string.Join("\n", texts), read == 0 ? 0 : confidence / read, language);
+            }
+
+            public void Dispose() => engine.Dispose();
         }
 
         public void Dispose()

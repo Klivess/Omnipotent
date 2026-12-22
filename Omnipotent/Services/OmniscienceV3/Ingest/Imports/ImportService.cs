@@ -136,6 +136,50 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest.Imports
             return best.Format;
         }
 
+        /// <summary>The export's messages. A table that does not say which chat it is continues the one its rows are already in.</summary>
+        private IEnumerable<IngestMessage> Messages(IImportFormat format, ImportInput input, ImportOptions options, ImportDiagnostics diagnostics, CancellationToken ct) =>
+            format is TableImport table ? table.Read(input, options, diagnostics, KnownChat(input, options, ct)) : format.Read(input, options, diagnostics);
+
+        /// <summary>
+        /// The imported chat this table is another export of: the one that already holds the most of a sample of its rows
+        /// (same author, words and time). Null when none holds three of them, or everything it has when that is less.
+        /// </summary>
+        private TableImport.KnownChat? KnownChat(ImportInput input, ImportOptions options, CancellationToken ct)
+        {
+            const int MaxSample = 512, MaxLookups = 200_000;
+            string platform = TableImport.PlatformOf(options);
+            string first = CorpusIds.Conversation(platform, "chat:0"), prefix = first[..^1];
+            using var c = stores.Corpus.OpenRead();
+            var chats = c.Query(null, "SELECT conversation_id, title FROM conversations WHERE conversation_id >= $a AND conversation_id < $b",
+                r => (Id: r.GetString(0), Title: r.GetStringOrNull(1)), ("$a", prefix), ("$b", prefix[..^1] + ";"));
+            if (chats.Count == 0) return null;
+            var sample = TableImport.Sample(input, options, Math.Clamp(MaxLookups / chats.Count, 16, MaxSample), ct);
+            if (sample.Count == 0) return null;
+
+            string usual = CorpusIds.Conversation(platform, TableImport.DefaultKey(input, options));
+            (string Id, string? Title)? best = null;
+            int bestHits = 0;
+            // The chat of this title or file name comes first, so it is kept when another holds just as much.
+            foreach (var chat in chats.OrderByDescending(x => x.Id == usual).ThenBy(x => x.Id, StringComparer.Ordinal))
+            {
+                ct.ThrowIfCancellationRequested();
+                string key = CorpusIds.Native(chat.Id);
+                var rows = new Dictionary<string, TableImport.SampleRow>(StringComparer.Ordinal);
+                foreach (var row in sample) rows.TryAdd(CorpusIds.Message(platform, row.MessageId(key)), row);
+                int hits = c.QueryIn(null, "SELECT message_id, author_identity_id, sent_at_ms, content FROM messages WHERE message_id IN ({keys})", rows.Keys,
+                    r => (Id: r.GetString(0), Author: r.GetStringOrNull(1), Sent: r.GetInt64(2), Text: r.GetStringOrNull(3))).Count(m => Same(m.Author, m.Sent, m.Text, rows[m.Id]));
+                if (hits <= bestHits) continue;
+                if (hits < 3 && hits < Math.Min(rows.Count, c.Scalar<long>(null, "SELECT COUNT(*) FROM (SELECT 1 FROM messages WHERE conversation_id=$c LIMIT 3)", ("$c", chat.Id)))) continue;
+                (best, bestHits) = (chat, hits);
+            }
+            return best is { } found ? new TableImport.KnownChat(CorpusIds.Native(found.Id), found.Title) : null;
+
+            // A table's own row numbers repeat from one chat to the next, so an id alone says nothing. Times may differ by a zone's
+            // offset, which is a whole number of quarters of an hour.
+            bool Same(string? author, long sent, string? text, TableImport.SampleRow row) =>
+                author == CorpusIds.Identity(platform, row.UserId) && (text ?? "") == (row.Text ?? "") && Math.Abs(sent - row.NearMs) <= 15 * 3_600_000L && (sent - row.NearMs) % 900_000 == 0;
+        }
+
         /// <summary>Times without a zone default to Klives's own, shown in the preview so it can be changed before commit.</summary>
         private ImportOptions WithDefaults(ImportOptions options) => options.Zone != null ? options : options with { Zone = klivesZone() };
 
@@ -164,7 +208,7 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest.Imports
 
             try
             {
-                foreach (var m in format.Read(input, options, diagnostics))
+                foreach (var m in Messages(format, input, options, diagnostics, ct))
                 {
                     ct.ThrowIfCancellationRequested();
                     messages++;
@@ -306,7 +350,7 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest.Imports
                     if (progress != null) await progress(Snapshot()).ConfigureAwait(false);
                 }
 
-                foreach (var m in format.Read(input, options, diagnostics))
+                foreach (var m in Messages(format, input, options, diagnostics, ct))
                 {
                     ct.ThrowIfCancellationRequested();
                     batch.Add(m);

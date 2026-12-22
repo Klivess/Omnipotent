@@ -82,6 +82,13 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest.Imports
             return matches.Count == 1 ? matches[0] : null;
         }
 
+        /// <summary>An entry whose path ends with this one: an export rooted some folders above where its own paths begin.</summary>
+        public ImportEntry? FindBySuffix(string relativePath)
+        {
+            string wanted = "/" + relativePath.Replace('\\', '/');
+            return byName[wanted[(wanted.LastIndexOf('/') + 1)..]].FirstOrDefault(e => e.Path.EndsWith(wanted, StringComparison.OrdinalIgnoreCase));
+        }
+
         public Stream OpenEntry(ImportEntry entry)
         {
             if (zip != null)
@@ -93,11 +100,38 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest.Imports
         /// <summary>All of a text entry, decoded (BOMs honoured, UTF-16 detected).</summary>
         public string ReadText(ImportEntry entry)
         {
-            if (entry.Length > MaxTextEntryBytes) throw new InvalidDataException($"{entry.Path} is {entry.Length / (1024 * 1024)} MB of text: too large to be a chat export.");
+            RefuseOversize(entry);
             using var s = OpenEntry(entry);
             using var buffer = new MemoryStream();
             s.CopyTo(buffer);
             return TextDecoding.Decode(buffer.GetBuffer().AsSpan(0, (int)buffer.Length));
+        }
+
+        /// <summary>
+        /// A text entry as a reader, decoded as <see cref="ReadText"/> would but never held whole. The entry is read through
+        /// once beforehand, because only the whole of it says whether it is UTF-8.
+        /// </summary>
+        public TextReader OpenText(ImportEntry entry)
+        {
+            RefuseOversize(entry);
+            Encoding encoding;
+            using (var s = OpenEntry(entry)) encoding = TextDecoding.DetectEncoding(s);
+            return new StreamReader(OpenEntry(entry), encoding, detectEncodingFromByteOrderMarks: true, bufferSize: 1 << 16);
+        }
+
+        /// <summary>The start of a text entry, decoded: enough to tell what the file is.</summary>
+        public string ReadHead(ImportEntry entry, int maxBytes)
+        {
+            RefuseOversize(entry);
+            using var s = OpenEntry(entry);
+            byte[] buffer = new byte[(int)Math.Min(maxBytes, Math.Max(entry.Length, 0))];
+            int read = s.ReadAtLeast(buffer, buffer.Length, throwOnEndOfStream: false);
+            return TextDecoding.Decode(buffer.AsSpan(0, read));
+        }
+
+        private static void RefuseOversize(ImportEntry entry)
+        {
+            if (entry.Length > MaxTextEntryBytes) throw new InvalidDataException($"{entry.Path} is {entry.Length / (1024 * 1024)} MB of text: too large to be a chat export.");
         }
 
         /// <summary>
@@ -251,18 +285,7 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest.Imports
             if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF) return Encoding.UTF8.GetString(bytes[3..]);
             if (bytes.Length >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE) return Encoding.Unicode.GetString(bytes[2..]);
             if (bytes.Length >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF) return Encoding.BigEndianUnicode.GetString(bytes[2..]);
-            // UTF-16 without a BOM: ASCII-range text has a zero in every other byte.
-            if (bytes.Length >= 64)
-            {
-                int evenZeros = 0, oddZeros = 0, sample = Math.Min(bytes.Length & ~1, 4096);
-                for (int i = 0; i < sample; i += 2)
-                {
-                    if (bytes[i] == 0) evenZeros++;
-                    if (bytes[i + 1] == 0) oddZeros++;
-                }
-                if (oddZeros > sample / 4 && evenZeros < sample / 64) return Encoding.Unicode.GetString(bytes);
-                if (evenZeros > sample / 4 && oddZeros < sample / 64) return Encoding.BigEndianUnicode.GetString(bytes);
-            }
+            if (Utf16WithoutMark(bytes) is { } utf16) return utf16.GetString(bytes);
             try
             {
                 return StrictUtf8.GetString(bytes);
@@ -271,6 +294,49 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest.Imports
             {
                 // Not UTF-8: an old export in the system code page. Latin-1 maps every byte, so nothing is lost.
                 return Latin1.GetString(bytes);
+            }
+        }
+
+        /// <summary>UTF-16 without a byte-order mark: ASCII-range text has a zero in every other byte. Null when it is not that.</summary>
+        private static Encoding? Utf16WithoutMark(ReadOnlySpan<byte> bytes)
+        {
+            if (bytes.Length < 64) return null;
+            int evenZeros = 0, oddZeros = 0, sample = Math.Min(bytes.Length & ~1, 4096);
+            for (int i = 0; i < sample; i += 2)
+            {
+                if (bytes[i] == 0) evenZeros++;
+                if (bytes[i + 1] == 0) oddZeros++;
+            }
+            if (oddZeros > sample / 4 && evenZeros < sample / 64) return Encoding.Unicode;
+            if (evenZeros > sample / 4 && oddZeros < sample / 64) return Encoding.BigEndianUnicode;
+            return null;
+        }
+
+        /// <summary>The encoding <see cref="Decode"/> would settle on for a whole stream, found without holding it.</summary>
+        internal static Encoding DetectEncoding(Stream stream)
+        {
+            byte[] buffer = new byte[1 << 16];
+            char[] chars = new char[StrictUtf8.GetMaxCharCount(buffer.Length)];
+            int read = stream.ReadAtLeast(buffer, buffer.Length, throwOnEndOfStream: false);
+            var head = buffer.AsSpan(0, read);
+            if (head.StartsWith(Encoding.UTF8.Preamble)) return Encoding.UTF8;
+            if (head.StartsWith(Encoding.Unicode.Preamble)) return Encoding.Unicode;
+            if (head.StartsWith(Encoding.BigEndianUnicode.Preamble)) return Encoding.BigEndianUnicode;
+            if (Utf16WithoutMark(head) is { } utf16) return utf16;
+            var decoder = StrictUtf8.GetDecoder();
+            try
+            {
+                while (read > 0)
+                {
+                    decoder.GetChars(buffer, 0, read, chars, 0, flush: false);
+                    read = stream.Read(buffer, 0, buffer.Length);
+                }
+                decoder.GetChars(buffer, 0, 0, chars, 0, flush: true); // a character cut off at the very end
+                return Encoding.UTF8;
+            }
+            catch (DecoderFallbackException)
+            {
+                return Latin1;
             }
         }
 

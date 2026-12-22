@@ -52,7 +52,8 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest.Media
         /// Upright frames for vision steps: the image itself, or for an animation up to <paramref name="maxFrames"/>
         /// spread from first to last (a reaction GIF is judged on three frames, not three hundred). The caller disposes them.
         /// </summary>
-        public static IReadOnlyList<SKBitmap> LoadFrames(string path, int maxFrames = 3)
+        /// <param name="maxPixels">Frames with more pixels than this are scaled down to it, keeping their shape.</param>
+        public static IReadOnlyList<SKBitmap> LoadFrames(string path, int maxFrames = 3, long maxPixels = MaxPixels)
         {
             using var codec = Open(path);
             int frames = Math.Max(1, codec.FrameCount);
@@ -65,7 +66,8 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest.Media
                 foreach (int index in picks)
                 {
                     using var raw = Decode(codec, index);
-                    result.Add(Upright(raw, codec.EncodedOrigin, copy: true));
+                    using var smaller = Shrink(raw, maxPixels);
+                    result.Add(Upright(smaller ?? raw, codec.EncodedOrigin, copy: true));
                 }
                 return result;
             }
@@ -74,6 +76,17 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest.Media
                 foreach (var b in result) b.Dispose();
                 throw;
             }
+        }
+
+        /// <summary>The image scaled down to <paramref name="maxPixels"/>, or null when it is no larger than that.</summary>
+        private static SKBitmap? Shrink(SKBitmap source, long maxPixels)
+        {
+            double pixels = (double)source.Width * source.Height;
+            if (pixels <= maxPixels) return null;
+            double scale = Math.Sqrt(maxPixels / pixels);
+            int w = Math.Max(1, (int)(source.Width * scale)), h = Math.Max(1, (int)(source.Height * scale));
+            return source.Resize(new SKImageInfo(w, h, SKColorType.Rgba8888, SKAlphaType.Premul), new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.Linear))
+                   ?? throw new ImageUnreadableException("The image could not be scaled.");
         }
 
         private static SKCodec Open(string path)
@@ -249,9 +262,9 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest.Media
                 int read = f.Read(head, 0, head.Length);
                 return TakenAt(head.AsSpan(0, read));
             }
-            catch (IOException)
+            catch (Exception ex) when (ex is IOException or ArgumentOutOfRangeException)
             {
-                return (null, null);
+                return (null, null); // metadata that points outside itself says nothing; the picture may still be fine
             }
         }
 
@@ -302,7 +315,7 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest.Media
         private static List<(ushort Tag, ushort Type, uint Count, uint Value)> Entries(ReadOnlySpan<byte> tiff, uint offset, bool little)
         {
             var result = new List<(ushort, ushort, uint, uint)>();
-            if (offset + 2 > tiff.Length) return result;
+            if ((long)offset + 2 > tiff.Length) return result; // in long: an offset near 2^32 wraps round as a uint
             int count = U16(tiff, (int)offset, little);
             for (int i = 0; i < count && i < 512; i++)
             {
@@ -315,7 +328,7 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest.Media
 
         private static string? Ascii(ReadOnlySpan<byte> tiff, ushort type, uint count, uint valueOffset)
         {
-            if (type != 2 || count == 0 || count > 64 || valueOffset + count > tiff.Length) return null;
+            if (type != 2 || count == 0 || count > 64 || (long)valueOffset + count > tiff.Length) return null;
             return Encoding.ASCII.GetString(tiff.Slice((int)valueOffset, (int)count)).TrimEnd('\0', ' ');
         }
 

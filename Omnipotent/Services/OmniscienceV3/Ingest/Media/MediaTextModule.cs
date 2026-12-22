@@ -169,7 +169,7 @@ CREATE TABLE media_text(
         {
             var ct = job.Cancellation;
             var cfg = ReadSettings();
-            bool images = cfg.OcrEnabled && Ocr() != null;
+            bool images = cfg.OcrEnabled && Ocr() is { } engine && engine is not TesseractOcr { Resting: true };
             bool sound = cfg.TranscribeEnabled && await transcriber().ConfigureAwait(false) != null;
             if (!images && !sound) return new { queued = 0, reason = "no engine is available" };
 
@@ -188,12 +188,11 @@ CREATE TABLE media_text(
                     ct.ThrowIfCancellationRequested();
                     await job.ReportProgressAsync(new { stage = "priority", pages, queued }).ConfigureAwait(false);
                     var page = Page(priorityCursor, images, sound);
-                    var theirs = page.Where(p => p.Author != null && authors.ContainsKey(p.Author)).Select(p => p.Id).ToList();
-                    var labelled = Labelled(theirs);
-                    foreach (var (id, author) in page)
+                    var read = Read(page.Where(p => p.Author != null && authors.ContainsKey(p.Author)).ToList());
+                    foreach (var (id, author, _) in page)
                     {
                         priorityCursor = id;
-                        if (author == null || !authors.TryGetValue(author, out int priority) || labelled.Contains(id)) continue;
+                        if (author == null || !authors.TryGetValue(author, out int priority) || read.Contains(id)) continue;
                         await Context.Jobs.EnqueueAsync(Job(ExtractKind, "attachment", id, priority: priority), ct).ConfigureAwait(false);
                         first++;
                         if (++queued >= budget) break;
@@ -218,16 +217,17 @@ CREATE TABLE media_text(
                 var page = Page(sweepCursor, images, sound);
                 if (page.Count > 0)
                 {
-                    var labelled = Labelled(page.Select(p => p.Id).ToList());
-                    foreach (var (id, _) in page)
+                    var read = Read(page);
+                    foreach (var (id, _, _) in page)
                     {
                         sweepCursor = id;
-                        if (labelled.Contains(id)) continue;
+                        if (read.Contains(id)) continue;
                         await Context.Jobs.EnqueueAsync(Job(ExtractKind, "attachment", id, priority: BacklogPriority), ct).ConfigureAwait(false);
                         if (++queued >= budget) break;
                     }
                 }
-                if (page.Count < PageSize)
+                // A budget that ran out part-way down the last page leaves the rest of it to the next sweep.
+                if (page.Count < PageSize && (page.Count == 0 || sweepCursor == page[^1].Id))
                 {
                     sweepCursor = "";
                     if (wrapped) break;
@@ -237,24 +237,31 @@ CREATE TABLE media_text(
             return new { queued, first };
         }
 
-        /// <summary>One page of stored media of the kinds an engine can read now, with the identity that posted it.</summary>
-        private List<(string Id, string? Author)> Page(string after, bool images, bool sound)
+        /// <summary>One page of stored media of the kinds an engine can read now, with the identity that posted it and the file's hash.</summary>
+        private List<(string Id, string? Author, string Sha)> Page(string after, bool images, bool sound)
         {
             using var c = Context.Stores.Corpus.OpenRead();
             return c.Query(null, $"""
-                SELECT a.attachment_id, m.author_identity_id FROM attachments a LEFT JOIN messages m ON m.message_id = a.message_id
+                SELECT a.attachment_id, m.author_identity_id, a.cas_sha256 FROM attachments a LEFT JOIN messages m ON m.message_id = a.message_id
                 WHERE a.attachment_id > $after AND a.download_state='done' AND a.cas_sha256 IS NOT NULL
                   AND (($images = 1 AND a.media_kind = 'image') OR ($sound = 1 AND a.media_kind IN ('audio', 'voice', 'video')))
                 ORDER BY a.attachment_id LIMIT {PageSize}
-                """, r => (r.GetString(0), r.GetStringOrNull(1)), ("$after", after), ("$images", images ? 1 : 0), ("$sound", sound ? 1 : 0));
+                """, r => (r.GetString(0), r.GetStringOrNull(1), r.GetString(2)), ("$after", after), ("$images", images ? 1 : 0), ("$sound", sound ? 1 : 0));
         }
 
-        private HashSet<string> Labelled(List<string> ids)
+        /// <summary>The attachments there is nothing left to do for: those with a label, and those whose file was found
+        /// unreadable (which gives no label, only the verdict kept with the file).</summary>
+        private HashSet<string> Read(List<(string Id, string? Author, string Sha)> items)
         {
-            if (ids.Count == 0) return new HashSet<string>(StringComparer.Ordinal);
+            if (items.Count == 0) return new HashSet<string>(StringComparer.Ordinal);
             using var c = Context.Stores.Intel.OpenRead();
-            return c.QueryIn(null, "SELECT DISTINCT item_id FROM labels WHERE item_kind='attachment' AND task IN ('ocr','transcript') AND item_id IN ({keys})",
-                ids, r => r.GetString(0)).ToHashSet(StringComparer.Ordinal);
+            var done = c.QueryIn(null, "SELECT DISTINCT item_id FROM labels WHERE item_kind='attachment' AND task IN ('ocr','transcript') AND item_id IN ({keys})",
+                items.Select(i => i.Id).ToList(), r => r.GetString(0)).ToHashSet(StringComparer.Ordinal);
+            var left = items.Where(i => !done.Contains(i.Id)).ToList();
+            var unreadable = c.QueryIn(null, "SELECT DISTINCT sha256 FROM media_text WHERE state <> 'ok' AND sha256 IN ({keys})",
+                left.Select(i => i.Sha).Distinct(StringComparer.Ordinal).ToList(), r => r.GetString(0)).ToHashSet(StringComparer.Ordinal);
+            done.UnionWith(left.Where(i => unreadable.Contains(i.Sha)).Select(i => i.Id));
+            return done;
         }
 
         /// <summary>
@@ -277,8 +284,13 @@ CREATE TABLE media_text(
             {
                 foreach (string self in c.Query(null, "SELECT person_id FROM persons WHERE is_self=1", r => r.GetString(0))) Rank(self, TrackedPriority);
                 if (people.Count == 0) return (identities, "");
-                foreach (var (identity, person) in c.Query(null, "SELECT identity_id, person_id FROM identities", r => (r.GetString(0), r.GetString(1))))
-                    if (people.TryGetValue(Context.Policy.Canonical(person), out int priority)) identities[identity] = priority;
+                // Their identities, and those of anyone merged into them: two lookups by person, not a pass over every identity.
+                var ids = new Dictionary<string, int>(people, StringComparer.Ordinal);
+                foreach (var (merged, canonical) in c.QueryIn(null, "SELECT person_id, canonical_id FROM person_canonical WHERE canonical_id IN ({keys})", people.Keys,
+                             r => (r.GetString(0), r.GetString(1))))
+                    ids[merged] = people[canonical];
+                foreach (var (identity, person) in c.QueryIn(null, "SELECT identity_id, person_id FROM identities WHERE person_id IN ({keys})", ids.Keys, r => (r.GetString(0), r.GetString(1))))
+                    identities[identity] = ids[person];
             }
             string key = (images ? "i" : "-") + (sound ? "s" : "-") + "|" + string.Join(",", identities.OrderBy(x => x.Key, StringComparer.Ordinal).Select(x => x.Key + "=" + x.Value));
             return (identities, key);

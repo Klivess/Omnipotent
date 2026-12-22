@@ -158,7 +158,41 @@ CREATE TRIGGER trg_media_words_delete AFTER DELETE ON labels WHEN OLD.item_kind=
   DELETE FROM media_words WHERE rowid = OLD.rowid;
 END;
 """),
+            // Which images have text in them (task 'ocr') and which are marked not safe for work (task 'caption'), one row
+            // each, kept by triggers: those two filters read the JSON of every such label on each search.
+            new Migration(ModuleId, 2, "which images have text or are marked, and files that cannot be embedded", $"""
+CREATE TABLE media_marks(
+  task TEXT NOT NULL,
+  item_id TEXT NOT NULL,
+  model_version TEXT NOT NULL,
+  PRIMARY KEY(task, item_id, model_version)
+) WITHOUT ROWID;
+INSERT INTO media_marks(task, item_id, model_version)
+  SELECT l.task, l.item_id, l.model_version FROM labels l WHERE l.task IN ('caption','ocr') AND l.item_kind='attachment' AND l.abstained=0 AND {MarkedSql("l")};
+CREATE TRIGGER trg_media_marks_insert AFTER INSERT ON labels WHEN NEW.item_kind='attachment' AND NEW.task IN ('caption','ocr') BEGIN
+  DELETE FROM media_marks WHERE task = NEW.task AND item_id = NEW.item_id AND model_version = NEW.model_version;
+  INSERT INTO media_marks(task, item_id, model_version) SELECT NEW.task, NEW.item_id, NEW.model_version WHERE NEW.abstained=0 AND {MarkedSql("NEW")};
+END;
+CREATE TRIGGER trg_media_marks_update AFTER UPDATE ON labels WHEN NEW.item_kind='attachment' AND NEW.task IN ('caption','ocr') BEGIN
+  DELETE FROM media_marks WHERE task = OLD.task AND item_id = OLD.item_id AND model_version = OLD.model_version;
+  INSERT INTO media_marks(task, item_id, model_version) SELECT NEW.task, NEW.item_id, NEW.model_version WHERE NEW.abstained=0 AND {MarkedSql("NEW")};
+END;
+CREATE TRIGGER trg_media_marks_delete AFTER DELETE ON labels WHEN OLD.item_kind='attachment' AND OLD.task IN ('caption','ocr') BEGIN
+  DELETE FROM media_marks WHERE task = OLD.task AND item_id = OLD.item_id AND model_version = OLD.model_version;
+END;
+CREATE TABLE media_unembeddable(
+  sha256 TEXT NOT NULL,
+  model_version TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  at_ms INTEGER NOT NULL,
+  PRIMARY KEY(sha256, model_version)
+) WITHOUT ROWID;
+"""),
         };
+
+        /// <summary>Whether an OCR label holds any text, or a caption label the "not safe for work" mark.</summary>
+        private static string MarkedSql(string row) =>
+            $"CASE WHEN NOT json_valid({row}.signals_json) THEN 0 WHEN {row}.task='ocr' THEN COALESCE(json_extract({row}.signals_json,'$.text'),'') <> '' ELSE COALESCE(json_extract({row}.signals_json,'$.nsfw'),0) = 1 END";
 
         public override async Task InitializeAsync(ModuleContext context, CancellationToken ct)
         {
@@ -242,11 +276,16 @@ END;
             }
             catch (ImageUnreadableException ex)
             {
+                await NoteUnembeddableAsync(row.Sha, ex.Message, ct).ConfigureAwait(false);
                 return "unreadable: " + ex.Message;
             }
             try
             {
-                if (frames.Count == 0) return "unreadable: no frame";
+                if (frames.Count == 0)
+                {
+                    await NoteUnembeddableAsync(row.Sha, "no frame", ct).ConfigureAwait(false);
+                    return "unreadable: no frame";
+                }
                 var vector = (await embedder.EmbedImagesAsync(new[] { frames[0] }, ct).ConfigureAwait(false))[0];
                 await Context.Vectors.UpsertAsync(VectorSpaces.Image, embedder.ModelVersion, new[] { new VectorItem(attachmentId, vector, 1, row.ConversationId) }, ct).ConfigureAwait(false);
                 return "embedded";
@@ -257,30 +296,43 @@ END;
             }
         }
 
+        /// <summary>Remembers that this model cannot embed the file, so the sweep does not offer it again.</summary>
+        private Task NoteUnembeddableAsync(string sha, string reason, CancellationToken ct) =>
+            Context.Stores.Intel.WriteAsync((c, tx) => c.Exec(tx, "INSERT OR REPLACE INTO media_unembeddable(sha256, model_version, reason, at_ms) VALUES($s,$v,$r,$t)",
+                ("$s", sha), ("$v", embedder!.ModelVersion), ("$r", reason), ("$t", Context.Clock.NowMs)), ct);
+
         private async Task<object> SweepAsync(CancellationToken ct)
         {
             if (!Context.Settings.Get(EnabledSetting, true)) return new { queued = 0, reason = "visual search is off" };
             if (embedder == null || Context.Vectors == null) return new { queued = 0, reason = "no image model in this engine" };
             int budget = Math.Clamp(Context.Settings.Get(SweepBatchSetting, 500), 10, 20000), queued = 0;
+            var off = AnalysisOff.Load(Context.Stores);
             bool wrapped = sweepCursor.Length == 0;
             while (queued < budget)
             {
                 ct.ThrowIfCancellationRequested();
-                List<string> page;
+                List<(string Id, string? Author, string Sha)> page;
                 using (var c = Context.Stores.Corpus.OpenRead())
                     page = c.Query(null, $"""
-                        SELECT attachment_id FROM attachments WHERE attachment_id > $after AND media_kind='image' AND download_state='done' AND cas_sha256 IS NOT NULL
-                        ORDER BY attachment_id LIMIT {PageSize}
-                        """, r => r.GetString(0), ("$after", sweepCursor));
-                var have = Context.Vectors.Get(VectorSpaces.Image, embedder.ModelVersion, page);
-                foreach (var id in page)
+                        SELECT a.attachment_id, m.author_identity_id, a.cas_sha256 FROM attachments a LEFT JOIN messages m ON m.message_id = a.message_id
+                        WHERE a.attachment_id > $after AND a.media_kind='image' AND a.download_state='done' AND a.cas_sha256 IS NOT NULL
+                        ORDER BY a.attachment_id LIMIT {PageSize}
+                        """, r => (r.GetString(0), r.GetStringOrNull(1), r.GetString(2)), ("$after", sweepCursor));
+                var have = Context.Vectors.Get(VectorSpaces.Image, embedder.ModelVersion, page.Select(p => p.Id).ToList());
+                HashSet<string> cannot;
+                using (var c = Context.Stores.Intel.OpenRead())
+                    cannot = c.QueryIn(null, "SELECT sha256 FROM media_unembeddable WHERE model_version=$v AND sha256 IN ({keys})", page.Select(p => p.Sha).Distinct(StringComparer.Ordinal).ToList(),
+                        r => r.GetString(0), extra: ("$v", embedder.ModelVersion)).ToHashSet(StringComparer.Ordinal);
+                foreach (var (id, author, sha) in page)
                 {
                     sweepCursor = id;
-                    if (have.ContainsKey(id)) continue;
+                    // Embedded, or a job would only say it cannot be: the file is unreadable, or analysis is off for its poster.
+                    if (have.ContainsKey(id) || cannot.Contains(sha) || off.Author(author)) continue;
                     await Context.Jobs.EnqueueAsync(Job(EmbedKind, "attachment", id, priority: 90), ct).ConfigureAwait(false);
                     if (++queued >= budget) break;
                 }
-                if (page.Count < PageSize)
+                // A budget that ran out part-way down the last page leaves the rest of it to the next sweep.
+                if (page.Count < PageSize && (page.Count == 0 || sweepCursor == page[^1].Id))
                 {
                     sweepCursor = "";
                     if (wrapped) break;
@@ -372,19 +424,13 @@ END;
                     Keep(intel.QueryIn(null, "SELECT item_id FROM labels WHERE task='caption' AND label IN ({keys}) AND item_kind='attachment' AND abstained=0", kinds, r => r.GetString(0)));
                 if (q.HasText != null)
                 {
-                    var withText = intel.Query(null, """
-                        SELECT item_id FROM labels WHERE task='ocr' AND item_kind='attachment' AND abstained=0
-                          AND json_valid(signals_json) AND COALESCE(json_extract(signals_json,'$.text'),'') <> ''
-                        """, r => r.GetString(0));
+                    var withText = intel.Query(null, "SELECT item_id FROM media_marks WHERE task='ocr'", r => r.GetString(0));
                     if (q.HasText == true) Keep(withText);
                     else Drop(withText);
                 }
                 if (q.Nsfw != null)
                 {
-                    var marked = intel.Query(null, """
-                        SELECT item_id FROM labels WHERE task='caption' AND item_kind='attachment' AND abstained=0
-                          AND json_valid(signals_json) AND json_extract(signals_json,'$.nsfw') = 1
-                        """, r => r.GetString(0));
+                    var marked = intel.Query(null, "SELECT item_id FROM media_marks WHERE task='caption'", r => r.GetString(0));
                     if (q.Nsfw == true) Keep(marked);
                     else Drop(marked);
                 }

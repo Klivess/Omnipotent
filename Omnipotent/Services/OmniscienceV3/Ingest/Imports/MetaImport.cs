@@ -212,7 +212,7 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest.Imports
             if (uri.StartsWith("http://", StringComparison.OrdinalIgnoreCase) || uri.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
                 return new IngestAttachment(name, MediaKind: kind, SourceUrl: uri);
             // The export may be rooted one level above the path the URI assumes.
-            var entry = input.Find(uri) ?? input.Entries.FirstOrDefault(x => x.Path.EndsWith("/" + uri, StringComparison.OrdinalIgnoreCase));
+            var entry = input.Find(uri) ?? input.FindBySuffix(uri);
             if (entry == null)
             {
                 diagnostics.MediaMissing++;
