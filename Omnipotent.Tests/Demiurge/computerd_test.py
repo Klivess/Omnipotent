@@ -4,8 +4,9 @@ The X11-facing routes (screenshot, input execution, clipboard, windows) need a r
 exercised in a desktop container; everything here — the HTTP surface, token handling, bounded exec,
 the unchanged /run contract and the input-plan compiler — runs on the Windows dev box too.
 
-    python -I Omnipotent.Tests/Projects/computerd_test.py
+    python -I Omnipotent.Tests/Demiurge/computerd_test.py
 """
+import http.client
 import importlib.util
 import json
 import os
@@ -19,7 +20,7 @@ import urllib.error
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SERVICE = os.path.normpath(os.path.join(HERE, "..", "..", "Omnipotent", "Services", "Projects", "Containers",
+SERVICE = os.path.normpath(os.path.join(HERE, "..", "..", "Omnipotent", "Services", "Demiurge", "Containers",
                                         "browser-service.py"))
 
 
@@ -211,6 +212,23 @@ class HttpSurfaceTests(unittest.TestCase):
         self.assertEqual(400, self.daemon.post("/run", {"mode": "dom", "payload": "$(whoami)"})[0])
         self.assertEqual(400, self.daemon.post("/run", {"mode": "dom", "args": ["a b"]})[0])
 
+    def test_run_needs_the_token_once_there_is_one(self):
+        self.daemon.write_token("tok")
+        self.assertEqual(401, self.daemon.post("/run", {"mode": "exec", "payload": ""})[0])
+        self.assertEqual(401, self.daemon.post("/run", {"mode": "exec", "payload": ""}, token="other")[0])
+        self.assertEqual(400, self.daemon.post("/run", {"mode": "exec", "payload": ""}, token="tok")[0])
+
+    def test_a_refused_request_does_not_spoil_the_next_one_on_its_connection(self):
+        self.daemon.write_token("tok")
+        connection = http.client.HTTPConnection("127.0.0.1", self.daemon.port, timeout=10)
+        for path, token, expected in (("/run", "other", 401), ("/exec", "other", 401), ("/run", "tok", 400)):
+            connection.request("POST", path, json.dumps({"mode": "exec", "payload": ""}),
+                               {"Content-Type": "application/json", "X-Klive-Token": token})
+            answer = connection.getresponse()
+            self.assertEqual(expected, answer.status)
+            answer.read()
+        connection.close()
+
     def test_unknown_routes_are_404(self):
         self.assertEqual(404, self.daemon.get("/nope")[0])
         self.assertEqual(404, self.daemon.post("/nope", {})[0])
@@ -259,6 +277,11 @@ class InputPlanTests(unittest.TestCase):
         self.assertEqual("ctrl+a", commands[1][-1])
         self.assertEqual(["xdotool", "type", "--delay", "12", "--", "-not an option"], commands[2])
         self.assertEqual(["xdotool", "mousemove", "3", "4"], commands[3])
+
+    def test_keys_get_names_xdotool_knows(self):
+        for key, name in (("w", "w"), ("7", "7"), ("W", "W"), ("/", "slash"), ("pagedown", "Next"),
+                          ("!", "U0021"), ("\u00e9", "U00E9"), ("\u20ac", "U20AC")):
+            self.assertEqual([["xdotool", "keyup", name]], self.m.build_input_commands([{"t": "keyup", "k": key}]))
 
     def test_scroll_maps_to_wheel_buttons(self):
         commands = self.m.build_input_commands([{"t": "scroll", "dy": -3}, {"t": "scroll", "dy": 2, "dx": 1}])

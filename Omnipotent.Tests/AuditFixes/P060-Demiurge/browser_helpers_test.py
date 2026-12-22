@@ -4,10 +4,12 @@
 """
 import hashlib
 import importlib.util
+import json
 import os
 import sys
 import types
 import unittest
+import unittest.mock
 
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -24,6 +26,24 @@ def load(name, filename):
 
 inspect = load("browser_inspect", "browser-inspect.py")
 service = load("browser_service", "browser-service.py")
+
+
+class CdpSend(unittest.TestCase):
+    def send(self, method, params):
+        with unittest.mock.patch.object(inspect, "list_tabs", lambda: []):
+            return inspect.do_cdp({"action": "send", "method": method, "params": params})
+
+    def test_file_addresses_are_refused(self):
+        for method, params in (("Page.navigate", {"url": "file:///etc/passwd"}), ("Page.navigate", {"url": " \tFI\nLE:///x"}),
+                               ("Target.createTarget", {"url": "view-source:file:///etc/passwd"})):
+            result = self.send(method, params)
+            self.assertIn("file: addresses", json.dumps(result))
+            self.assertIn("http.server", json.dumps(result))
+
+    def test_other_text_and_addresses_are_not(self):
+        for method, params in (("Page.navigate", {"url": "https://example.com/?u=file:///x"}),
+                               ("Input.insertText", {"text": "file: the report"}), ("Page.reload", None)):
+            self.assertNotIn("file: addresses", json.dumps(self.send(method, params)))
 
 
 class TypedText(unittest.TestCase):
@@ -55,6 +75,20 @@ class TypedText(unittest.TestCase):
         self.assertTrue(self.landed("New", "New York, NY", None, " York"))
         digest = hashlib.sha256(b"pw").hexdigest()
         self.assertTrue(inspect.typed_landed("", "pw", None, expected_hash=digest, expected_length=2)["landed"])
+
+    def test_a_value_typed_again_over_itself_lands_when_the_page_took_the_typing(self):
+        def verdicts(before, after, selection, typed, received):
+            digest = hashlib.sha256(typed.encode("utf-8")).hexdigest()
+            return {inspect.typed_landed(before, after, selection, expected=typed, received=received)["landed"],
+                    inspect.typed_landed(before, after, selection, expected_hash=digest, expected_length=len(typed),
+                                         received=received)["landed"]}
+        for selection in ([None, None], None):
+            self.assertEqual({True}, verdicts("a@b.com", "a@b.com", selection, "a@b.com", True))
+            self.assertEqual({False}, verdicts("a@b.com", "a@b.com", selection, "a@b.com", False))
+            for received in (True, False):
+                self.assertEqual({False}, verdicts("10", "10", selection, "1", received))
+        # Where the caret is reported, it still decides.
+        self.assertEqual({False}, verdicts("10", "10", [2, 2], "10", True))
 
     def test_a_secret_typed_again_over_itself_lands(self):
         def verdict(before, after, selection, typed):

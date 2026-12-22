@@ -3526,10 +3526,11 @@ def do_preflight(payload):
         result["elapsedMs"] = int((time.time() - started) * 1000)
 
 
-def typed_landed(before, after, selection, expected=None, expected_hash=None, expected_length=None):
+def typed_landed(before, after, selection, expected=None, expected_hash=None, expected_length=None, received=False):
     """Whether typed text is now in the field. Exact (inserted at the caret, replacing any
     selection), contained, or contained once the page's own formatting is stripped (card numbers,
-    phone masks). A secret is compared by hash, so its value never leaves the container."""
+    phone masks). A secret is compared by hash, so its value never leaves the container.
+    received: the page itself counted input events while the text was typed."""
     before, after = before or "", after or ""
     start, end = (list(selection if isinstance(selection, list) else []) + [None, None])[:2]
     selected = isinstance(start, int) and isinstance(end, int) and 0 <= start < end <= len(before)
@@ -3538,6 +3539,9 @@ def typed_landed(before, after, selection, expected=None, expected_hash=None, ex
     # selection), so a lost keystroke is never reported as landed. Number and email inputs and
     # contenteditable report no selection, so a changed field that now holds just the typed text
     # counts as a replaced selection.
+    # Typing a value again over itself changes nothing at all; there the page's own input count is the
+    # proof, and only when the field holds exactly the typed text.
+    retyped = received and after == before and not (isinstance(start, int) and isinstance(end, int))
     def added(old, new, needle):
         return bool(needle) and new != old and needle in new and (
             new.count(needle) > old.count(needle) or selected)
@@ -3545,7 +3549,7 @@ def typed_landed(before, after, selection, expected=None, expected_hash=None, ex
         candidates = [before + expected]
         if isinstance(start, int) and isinstance(end, int) and 0 <= start <= end <= len(before):
             candidates.insert(0, before[:start] + expected + before[end:])
-        exact = after in candidates
+        exact = after in candidates or (retyped and bool(expected) and after == expected)
         contained = added(before, after, expected) or (after != before and after == expected)
         strip = lambda value: re.sub(r"[\s\-().]", "", value)
         reformatted = not (exact or contained) and (
@@ -3566,6 +3570,8 @@ def typed_landed(before, after, selection, expected=None, expected_hash=None, ex
                 and len(after) == len(before) - (end - start) + length
                 and after[:start] == before[:start] and after[start + length:] == before[end:]
                 and hashlib.sha256(after[start:start + length].encode("utf-8")).hexdigest() == expected_hash)
+    replaced = replaced or (retyped and len(after) == length
+                            and hashlib.sha256(after.encode("utf-8")).hexdigest() == expected_hash)
     return {"landed": found or replaced,
             "exact": replaced or (found and len(after) == len(before) + length), "reformatted": False}
 
@@ -3639,7 +3645,8 @@ def do_receipt(payload):
             secret = bool(payload.get("secret"))
             verdict = typed_landed(focus.get("before"), focus.get("after"), focus.get("sel"),
                                    payload.get("expected") if not secret else None,
-                                   payload.get("expectedHash"), payload.get("expectedLength"))
+                                   payload.get("expectedHash"), payload.get("expectedLength"),
+                                   received=int(value.get("inputs") or 0) > 0)
             typed = {"connected": focus.get("connected"), "stillFocused": focus.get("stillFocused"),
                      "beforeLength": len(focus.get("before") or ""), "afterLength": len(focus.get("after") or "")}
             typed.update(verdict)
@@ -3669,6 +3676,23 @@ CDP_REFUSED = {
     "Storage.clearDataForOrigin": "it would wipe a site's sign-in and storage",
     "Storage.clearDataForStorageKey": "it would wipe a site's sign-in and storage",
 }
+
+
+def names_local_file(value):
+    """Whether a command's url parameter, at any depth, is a file: address (view-source: and spacing included)."""
+    if isinstance(value, dict):
+        return any(is_file_url(item) if key.lower() == "url" else names_local_file(item) for key, item in value.items())
+    return isinstance(value, list) and any(names_local_file(item) for item in value)
+
+
+def is_file_url(value):
+    if not isinstance(value, str):
+        return False
+    # Browsers drop leading control characters and any tab or newline inside a URL.
+    address = re.sub(r"[\t\r\n]", "", value).lstrip("".join(map(chr, range(33)))).lower()
+    return re.match(r"(view-source:\s*)*file:", address) is not None
+
+
 COOKIE_METHODS = ("Network.getCookies", "Network.getAllCookies", "Storage.getCookies")
 
 
@@ -3851,6 +3875,10 @@ def do_cdp(payload):
         if method in CDP_REFUSED:
             return error_result("refused", "%s is refused: %s, and this browser's sign-ins are a persistent asset."
                                 % (method, CDP_REFUSED[method]))
+        if names_local_file(payload.get("params")):
+            return error_result("refused", "send does not take file: addresses. Read the file with computer_terminal, or "
+                                "to see it in the browser run 'python3 -m http.server 8000 --bind 127.0.0.1' in its "
+                                "folder and open http://127.0.0.1:8000/.")
     session = None
     owned = []
     try:
@@ -3879,7 +3907,8 @@ def do_cdp(payload):
             focus = value.get("focus") or {}
             verdict = typed_landed(focus.get("before"), focus.get("after"), focus.get("sel"),
                                    None if payload.get("secret") else text,
-                                   payload.get("expectedHash"), payload.get("expectedLength"))
+                                   payload.get("expectedHash"), payload.get("expectedLength"),
+                                   received=int(value.get("inputs") or 0) > 0)
             result = {"ok": bool(verdict["landed"]), "action": action, "mechanism": "insert-text",
                       "typed": dict(verdict, afterLength=len(focus.get("after") or ""))}
             if not verdict["landed"]:

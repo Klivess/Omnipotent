@@ -1,12 +1,13 @@
 using System.Buffers.Binary;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 
 namespace Omnipotent.Services.Demiurge.Containers
 {
     /// <summary>
     /// Minimal in-house RFB 3.8 client — the container-native sibling of HostControl's Win32
-    /// transport. Speaks exactly the subset the platform needs: security type None (the port is
-    /// loopback-bound on the Docker host; isolation is the auth boundary), Raw encoding into an
+    /// transport. Speaks exactly the subset the platform needs: VNC authentication with the desktop's
+    /// own password, or security type None from a desktop whose entrypoint predates it, Raw encoding into an
     /// in-memory BGRA framebuffer, PointerEvent/KeyEvent for input. Existing .NET VNC libraries
     /// are viewer-oriented WinForms relics; this focused transport keeps the protocol surface small.
     ///
@@ -19,6 +20,7 @@ namespace Omnipotent.Services.Demiurge.Containers
         private readonly string host;
         private readonly int port;
         private readonly Action<string> log;
+        private readonly Func<string>? password;
 
         private TcpClient? tcp;
         private NetworkStream? stream;
@@ -61,6 +63,9 @@ namespace Omnipotent.Services.Demiurge.Containers
         // Every keysym sent down and not yet up (key_down, or a chord/keystroke cut off by
         // cancellation), so wake cleanup can release it and not just the modifiers.
         private readonly HashSet<uint> heldKeysyms = new();
+        // The same for buttons, as an RFB mask. Unlike buttonMask both outlive the connection: closing it
+        // releases nothing on the display. Guarded by heldKeysyms.
+        private byte heldButtons;
         private string clipboardText = string.Empty;
 
         /// <summary>Last pointer position the transport sent, so a humanised movement layer can plan
@@ -68,8 +73,10 @@ namespace Omnipotent.Services.Demiurge.Containers
         public int PointerX => pointerX;
         public int PointerY => pointerY;
 
-        public VncTransport(string host, int port, Action<string> log)
+        /// <param name="password">The desktop's VNC password, asked for only when its server wants one.</param>
+        public VncTransport(string host, int port, Action<string> log, Func<string>? password = null)
         {
+            this.password = password;
             this.host = host;
             this.port = port;
             this.log = log ?? (_ => { });
@@ -108,7 +115,7 @@ namespace Omnipotent.Services.Demiurge.Containers
                 if (!serverVersion.StartsWith("RFB ")) throw new InvalidOperationException($"Not an RFB server: '{serverVersion}'");
                 await newStream.WriteAsync(System.Text.Encoding.ASCII.GetBytes("RFB 003.008\n"), hct);
 
-                // Security: server lists types; we require None (1).
+                // Security: server lists types; VNC authentication (2) is used when offered, else None (1).
                 byte nTypes = (await ReadExactAsync(newStream, 1, hct))[0];
                 if (nTypes == 0)
                 {
@@ -116,9 +123,14 @@ namespace Omnipotent.Services.Demiurge.Containers
                     throw new InvalidOperationException($"RFB handshake refused: {reason}");
                 }
                 byte[] types = await ReadExactAsync(newStream, nTypes, hct);
-                if (!types.Contains((byte)1))
-                    throw new InvalidOperationException("RFB server does not offer security type None — desktop containers must run x11vnc -nopw on a loopback-bound port.");
-                await newStream.WriteAsync(new byte[] { 1 }, hct);
+                if (types.Contains((byte)2) && password != null)
+                {
+                    await newStream.WriteAsync(new byte[] { 2 }, hct);
+                    byte[] challenge = await ReadExactAsync(newStream, 16, hct);
+                    await newStream.WriteAsync(AnswerChallenge(challenge, password()), hct);
+                }
+                else if (types.Contains((byte)1)) await newStream.WriteAsync(new byte[] { 1 }, hct);
+                else throw new InvalidOperationException($"RFB server offers no security type this client can use ({string.Join(", ", types)}).");
 
                 // SecurityResult (3.8 sends it for None too).
                 byte[] secResult = await ReadExactAsync(newStream, 4, hct);
@@ -212,6 +224,20 @@ namespace Omnipotent.Services.Demiurge.Containers
                 try { newTcp?.Dispose(); } catch { }
                 connectGate.Release();
             }
+        }
+
+        /// <summary>RFB VNC authentication: the challenge encrypted with DES under the password's first
+        /// eight characters, each key byte with its bits in reverse order.</summary>
+        internal static byte[] AnswerChallenge(byte[] challenge, string password)
+        {
+            var key = new byte[8];
+            byte[] secret = System.Text.Encoding.Latin1.GetBytes(password);
+            for (int i = 0; i < Math.Min(8, secret.Length); i++)
+                for (int bit = 0; bit < 8; bit++)
+                    if ((secret[i] & (1 << bit)) != 0) key[i] |= (byte)(0x80 >> bit);
+            using var des = DES.Create();
+            des.Key = key;
+            return des.EncryptEcb(challenge, PaddingMode.None);
         }
 
         // ── capture ──
@@ -402,7 +428,7 @@ namespace Omnipotent.Services.Demiurge.Containers
                 for (int i = 0; i < count; i++)
                 {
                     await SendPointerAsync(x, y, (byte)(buttonMask | bit), ct);
-                    await SendPointerAsync(x, y, buttonMask, ct);
+                    await SendPointerAsync(x, y, (byte)(buttonMask & ~bit), ct);
                     await Task.Delay(25, ct);
                 }
             }
@@ -475,14 +501,50 @@ namespace Omnipotent.Services.Demiurge.Containers
         /// and the modifiers — the container analog of computer_release_all.</summary>
         public async Task ReleaseAllAsync(CancellationToken ct = default)
         {
-            // A disconnected RFB session cannot retain input, and reconnecting solely to release
-            // keys would make terminal-only wakes depend on a healthy framebuffer server.
+            // Reconnecting solely to release keys would make terminal-only wakes depend on a healthy
+            // framebuffer server. The display still holds what a dropped connection pressed: it stays
+            // recorded for ReleaseHeldThroughAsync, or for the next release over VNC.
             if (!Connected) { buttonMask = 0; return; }
             await SendPointerAsync(pointerX, pointerY, 0, ct);
             uint[] held;
             lock (heldKeysyms) held = heldKeysyms.ToArray();
             foreach (var keysym in held.Concat(new[] { VncKeysyms.ShiftL, VncKeysyms.ControlL, VncKeysyms.AltL, VncKeysyms.SuperL }).Distinct())
                 await SendKeyAsync(keysym, false, ct);
+        }
+
+        /// <summary>True while something this transport pressed is not known to be released.</summary>
+        internal bool HoldsInput { get { lock (heldKeysyms) return heldButtons != 0 || heldKeysyms.Count > 0; } }
+
+        /// <summary>Releases through the control daemon, which drives the same display, what VNC pressed and
+        /// could not release because its connection dropped. Sends nothing when nothing is held, is bounded in
+        /// time, and keeps whatever the daemon did not confirm for the next release.</summary>
+        internal async Task ReleaseHeldThroughAsync(ComputerDaemonClient daemon)
+        {
+            byte buttons;
+            uint[] keys;
+            lock (heldKeysyms) { buttons = heldButtons; keys = heldKeysyms.ToArray(); }
+            if (buttons == 0 && keys.Length == 0) return;
+
+            var releases = new List<(DesktopInputEvent Event, Action Forget)>();
+            for (int bit = 0; bit < 8; bit++)
+            {
+                byte mask = (byte)(1 << bit);
+                if ((buttons & mask) != 0) releases.Add((DesktopInputEvent.Up(bit + 1), () => heldButtons &= (byte)~mask));
+            }
+            foreach (uint keysym in keys)
+                if (VncKeysyms.ToName(keysym) is { } name) releases.Add((DesktopInputEvent.KeyUp(name), () => heldKeysyms.Remove(keysym)));
+
+            using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            try
+            {
+                // One request each, so an input the daemon refuses does not keep the others down.
+                foreach (var (release, forget) in releases)
+                {
+                    if (await daemon.InputAsync(new[] { release }, budget.Token) is not { Unconfirmed: false } outcome) return;
+                    if (outcome.Ok) lock (heldKeysyms) forget();
+                }
+            }
+            catch (OperationCanceledException) { }
         }
 
         /// <summary>RFB ClientCutText. The VNC server mirrors it into the container X selection;
@@ -524,7 +586,12 @@ namespace Omnipotent.Services.Demiurge.Containers
             msg[1] = mask;
             BinaryPrimitives.WriteUInt16BigEndian(msg.AsSpan(2), (ushort)Math.Clamp(x, 0, Math.Max(0, Width - 1)));
             BinaryPrimitives.WriteUInt16BigEndian(msg.AsSpan(4), (ushort)Math.Clamp(y, 0, Math.Max(0, Height - 1)));
+            // Recorded before the send, like keys below.
+            lock (heldKeysyms) heldButtons |= mask;
             await SendAsync(msg, ct);
+            // A button an earlier connection left down is not this mask's to release: the server may take a
+            // new connection's 0 for no change. It stays recorded until the daemon has released it.
+            lock (heldKeysyms) heldButtons &= (byte)~(buttonMask & ~mask);
             buttonMask = mask;
             pointerX = x; pointerY = y;
         }

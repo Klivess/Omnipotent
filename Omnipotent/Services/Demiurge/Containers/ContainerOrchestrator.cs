@@ -54,9 +54,10 @@ namespace Omnipotent.Services.Demiurge.Containers
         /// can be compared against its image for staleness.</summary>
         private const string ContextHashLabel = ContainerLabels.ContextHash;
         private static readonly TimeSpan ImageBuildTimeout = TimeSpan.FromMinutes(30);
+        private const string EntrypointFile = "desktop-entrypoint.sh";
         internal static readonly string[] DesktopBuildContextFiles =
         {
-            "desktop.Dockerfile", "desktop-entrypoint.sh", "browser-inspect.py", "browser-service.py",
+            "desktop.Dockerfile", EntrypointFile, "browser-inspect.py", "browser-service.py",
             "klive-fp-manifest.json", "klive-fp-patch.js", "klive-cdp",
         };
 
@@ -946,7 +947,8 @@ namespace Omnipotent.Services.Demiurge.Containers
             var shipped = ShippedHelperHashes(contextDir);
             var probe = await ExecuteDesktopShellAsync(containerID,
                 "sha256sum " + string.Join(" ", LiveHelperFiles.Select(name => "/usr/local/bin/" + name))
-                    + " " + ComputerDaemonToken.ContainerTokenPath + " 2>/dev/null; true",
+                    + " " + ComputerDaemonToken.ContainerTokenPath
+                    + " " + ComputerDaemonToken.ContainerTokenDirectory + "/" + ComputerDaemonToken.VncPasswordFileName + " 2>/dev/null; true",
                 "/home/agent", 15, idempotent: true, ct);
             if (probe.TimedOut)
                 throw new ContainerDaemonTimeoutException("The helper version probe timed out.");
@@ -954,7 +956,8 @@ namespace Omnipotent.Services.Demiurge.Containers
             // The daemon's credential travels with the helpers: a desktop that predates it, was adopted,
             // or was rebuilt gets its token here, and the daemon reads it on the next request.
             bool tokenDelivered = false;
-            if (!HasToken(probe.Stdout, ComputerDaemonToken.For(containerID)))
+            if (!HasToken(probe.Stdout, ComputerDaemonToken.For(containerID))
+                || !HoldsSecret(probe.Stdout, ComputerDaemonToken.VncPasswordFileName, ComputerDaemonToken.VncPasswordFor(containerID)))
             {
                 await DeliverComputerTokenAsync(containerID, ct);
                 tokenDelivered = true;
@@ -963,30 +966,8 @@ namespace Omnipotent.Services.Demiurge.Containers
             var stale = StaleHelpers(probe.Stdout, shipped);
             if (stale.Count == 0) return tokenDelivered ? "delivered the computer-daemon token" : null;
 
-            using var archive = new MemoryStream();
-            using (var writer = new System.Formats.Tar.TarWriter(archive, System.Formats.Tar.TarEntryFormat.Pax, leaveOpen: true))
-            {
-                foreach (string name in stale)
-                {
-                    writer.WriteEntry(new System.Formats.Tar.PaxTarEntry(System.Formats.Tar.TarEntryType.RegularFile, name)
-                    {
-                        DataStream = new MemoryStream(ReadContextFile(Path.Combine(contextDir, name))),
-                        Mode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
-                             | UnixFileMode.GroupRead | UnixFileMode.GroupExecute
-                             | UnixFileMode.OtherRead | UnixFileMode.OtherExecute,
-                        Uid = 0,
-                        Gid = 0,
-                    });
-                }
-            }
-            archive.Position = 0;
-            await WithDeadlineAsync(async token =>
-            {
-                var docker = await GetClientAsync(token);
-                await docker.Containers.ExtractArchiveToContainerAsync(containerID,
-                    new ContainerPathStatParameters { Path = "/usr/local/bin", AllowOverwriteDirWithFile = false }, archive, token);
-                return true;
-            }, TimeSpan.FromSeconds(30), $"helper refresh in container {containerID[..Math.Min(12, containerID.Length)]}", ct);
+            await WriteContainerFilesAsync(containerID, HelperDirectory,
+                stale.Select(name => (name, ReadContextFile(Path.Combine(contextDir, name)))), ExecutableFile, "helper refresh", ct);
 
             if (stale.Contains("browser-service.py"))
             {
@@ -1000,45 +981,61 @@ namespace Omnipotent.Services.Demiurge.Containers
         }
 
         /// <summary>Whether `sha256sum` output shows the container already holds this token.</summary>
-        internal static bool HasToken(string sha256sumOutput, string token)
+        internal static bool HasToken(string sha256sumOutput, string token) =>
+            HoldsSecret(sha256sumOutput, ComputerDaemonToken.ContainerTokenFileName, token);
+
+        private static bool HoldsSecret(string sha256sumOutput, string fileName, string token)
         {
             string expected = ComputerDaemonToken.FileHash(token);
             foreach (string line in (sha256sumOutput ?? "").Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
             {
                 int space = line.IndexOf(' ');
                 if (space <= 0) continue;
-                if (line[(space + 1)..].Trim().TrimStart('*').EndsWith(ComputerDaemonToken.ContainerTokenFileName, StringComparison.Ordinal)
+                if (line[(space + 1)..].Trim().TrimStart('*').EndsWith(fileName, StringComparison.Ordinal)
                     && string.Equals(line[..space].Trim(), expected, StringComparison.OrdinalIgnoreCase))
                     return true;
             }
             return false;
         }
 
-        /// <summary>Writes the desktop's daemon token into it through the Docker archive API (no exec).</summary>
+        /// <summary>Writes the desktop's daemon token and VNC password into it through the Docker archive API
+        /// (no exec). A desktop whose entrypoint predates the password ignores it and serves VNC without one.</summary>
         public async Task DeliverComputerTokenAsync(string containerID, CancellationToken ct = default)
+        {
+            static byte[] Line(string text) => System.Text.Encoding.UTF8.GetBytes(text + "\n");
+            await WriteContainerFilesAsync(containerID, ComputerDaemonToken.ContainerTokenDirectory, new[]
+            {
+                (ComputerDaemonToken.ContainerTokenFileName, Line(ComputerDaemonToken.For(containerID))),
+                (ComputerDaemonToken.VncPasswordFileName, Line(ComputerDaemonToken.VncPasswordFor(containerID))),
+            }, ReadableFile, "computer credential delivery", ct);
+            Daemon(containerID).Forget();
+        }
+
+        private const string HelperDirectory = "/usr/local/bin";
+        private const UnixFileMode ReadableFile = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead | UnixFileMode.OtherRead;
+        private const UnixFileMode ExecutableFile = ReadableFile | UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute;
+
+        /// <summary>Writes root-owned files into a container, running or not, through the Docker archive API.</summary>
+        private async Task WriteContainerFilesAsync(string containerID, string directory, IEnumerable<(string Name, byte[] Content)> files,
+            UnixFileMode mode, string what, CancellationToken ct)
         {
             using var archive = new MemoryStream();
             using (var writer = new System.Formats.Tar.TarWriter(archive, System.Formats.Tar.TarEntryFormat.Pax, leaveOpen: true))
             {
-                writer.WriteEntry(new System.Formats.Tar.PaxTarEntry(System.Formats.Tar.TarEntryType.RegularFile,
-                    ComputerDaemonToken.ContainerTokenFileName)
-                {
-                    DataStream = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(ComputerDaemonToken.For(containerID) + "\n")),
-                    Mode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead | UnixFileMode.OtherRead,
-                    Uid = 0,
-                    Gid = 0,
-                });
+                foreach (var (name, content) in files)
+                    writer.WriteEntry(new System.Formats.Tar.PaxTarEntry(System.Formats.Tar.TarEntryType.RegularFile, name)
+                    {
+                        DataStream = new MemoryStream(content), Mode = mode, Uid = 0, Gid = 0,
+                    });
             }
             archive.Position = 0;
             await WithDeadlineAsync(async token =>
             {
                 var docker = await GetClientAsync(token);
                 await docker.Containers.ExtractArchiveToContainerAsync(containerID,
-                    new ContainerPathStatParameters { Path = ComputerDaemonToken.ContainerTokenDirectory, AllowOverwriteDirWithFile = false },
-                    archive, token);
+                    new ContainerPathStatParameters { Path = directory, AllowOverwriteDirWithFile = false }, archive, token);
                 return true;
-            }, TimeSpan.FromSeconds(30), $"computer-daemon token delivery to {containerID[..Math.Min(12, containerID.Length)]}", ct);
-            Daemon(containerID).Forget();
+            }, TimeSpan.FromSeconds(30), $"{what} in container {ShortID(containerID)}", ct);
         }
 
         /// <summary>A command through docker exec only — for the few calls that must not go through the
@@ -1087,7 +1084,7 @@ namespace Omnipotent.Services.Demiurge.Containers
         /// <summary>
         /// The network every desktop joins instead of Docker's default bridge. Inter-container
         /// traffic is off on it, so one desktop (whose agent has a sudo shell) cannot open another
-        /// desktop's passwordless VNC or its browser service over the bridge; outbound internet and
+        /// desktop's VNC or its browser service over the bridge; outbound internet and
         /// the loopback-published ports still work.
         /// </summary>
         internal const string DesktopNetworkName = "demiurge-desktops";
@@ -1252,8 +1249,19 @@ namespace Omnipotent.Services.Demiurge.Containers
             }, ct);
 
             DesktopContainerRecord record;
+            bool credentialsDelivered = false;
             try
             {
+                // Before the first start: x11vnc asks for the password only if it is there when it starts.
+                try
+                {
+                    await DeliverComputerTokenAsync(create.ID, ct);
+                    credentialsDelivered = true;
+                }
+                catch (Exception ex) when (!ct.IsCancellationRequested)
+                {
+                    log($"Could not write the computer credentials into {ShortID(create.ID)} before its first start: {ex.Message}");
+                }
                 await docker.Containers.StartContainerAsync(create.ID, new ContainerStartParameters(), ct);
 
                 // Docker Desktop's WSL2 backend often returns from StartContainerAsync before the
@@ -1300,7 +1308,7 @@ namespace Omnipotent.Services.Demiurge.Containers
                 throw;
             }
             log($"Created desktop container {create.ID[..12]} for Steward {stewardID}{(agentID == null ? " (shared)" : $" agent {agentID}")} on 127.0.0.1:{record.VncHostPort}.");
-            try { await DeliverComputerTokenAsync(create.ID, ct); }
+            try { if (!credentialsDelivered) await DeliverComputerTokenAsync(create.ID, ct); }
             catch (Exception ex) when (!ct.IsCancellationRequested)
             {
                 // Not fatal: the first helper sync delivers it, and docker exec serves until then.
@@ -1421,7 +1429,7 @@ namespace Omnipotent.Services.Demiurge.Containers
         /// registered one. The caller keeps reconcile and other users of this desktop out meanwhile.
         /// </summary>
         public async Task<DesktopContainerRecord> ReplaceWithCoveredMountsAsync(DesktopContainerRecord record, string keptImage,
-            CancellationToken ct = default)
+            string contextDir, CancellationToken ct = default)
         {
             var docker = await GetClientAsync(ct);
             string? replacementID = null;
@@ -1446,6 +1454,14 @@ namespace Omnipotent.Services.Demiurge.Containers
                     };
                     return (await docker.Containers.CreateContainerAsync(parameters, token)).ID;
                 }, TimeSpan.FromSeconds(45), "creating a replacement desktop", ct);
+
+                // The saved filesystem holds the old container's credentials, which the new one's differ
+                // from, and an entrypoint that may predate the VNC password.
+                await DeliverComputerTokenAsync(replacementID, ct);
+                string entrypoint = Path.Combine(contextDir, EntrypointFile);
+                if (File.Exists(entrypoint))
+                    await WriteContainerFilesAsync(replacementID, HelperDirectory, new[] { (EntrypointFile, ReadContextFile(entrypoint)) },
+                        ExecutableFile, "entrypoint refresh", ct);
 
                 await WithDeadlineAsync(async token =>
                 {
@@ -1488,8 +1504,6 @@ namespace Omnipotent.Services.Demiurge.Containers
             }
 
             log($"Desktop {ShortID(record.ContainerID)} ({record.StewardID}/{record.AgentID ?? "shared"}) was rebuilt as {ShortID(replacement.ContainerID)} with its own files and apps; it no longer sees other agents' browser profiles.");
-            try { await DeliverComputerTokenAsync(replacement.ContainerID, CancellationToken.None); }
-            catch (Exception ex) { log($"Could not deliver the computer-daemon token to {ShortID(replacement.ContainerID)} yet: {ex.Message}"); }
             try { await StopContainerAsync(record.ContainerID, CancellationToken.None); }
             catch (Exception ex) { log($"Could not remove the replaced desktop {ShortID(record.ContainerID)} yet; the next reconcile does: {ex.Message}"); }
             return replacement;

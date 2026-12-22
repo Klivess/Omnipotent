@@ -215,11 +215,11 @@ namespace Omnipotent.Tests.AuditFixes.P003Demiurge
         }
 
         [Fact]
-        public async Task SendingFromSomeoneElsesAddress_StillSends_ButOpensNothing()
+        public async Task TheRelaysOwnSenderAndReplyTo_MayBeSomeoneElses_ButOpenNothing()
         {
             await MailAsync("old", "private@klive.dev", TimeSpan.FromDays(30), body: "the old secret");
             relaySender = "private@klive.dev";
-            foreach (var sent in new[] { await SendAsync("private@klive.dev"), await SendAsync(""), await SendAsync("fresh@klive.dev", "private@klive.dev") })
+            foreach (var sent in new[] { await SendAsync(""), await SendAsync("fresh@klive.dev", "private@klive.dev") })
             {
                 Assert.True(sent.Succeeded, sent.ResultText);
                 Assert.Contains("Replies to private@klive.dev cannot be read", sent.ResultText);
@@ -234,6 +234,67 @@ namespace Omnipotent.Tests.AuditFixes.P003Demiurge
             var outside = await SendAsync("");
             Assert.True(outside.Succeeded);
             Assert.Contains("team@example.com, which is not a KliveMail address", outside.ResultText);
+        }
+
+        [Fact]
+        public async Task SendingAsAnAddressThatIsNotItsOwn_IsRefusedAndNothingIsSent()
+        {
+            var sentFrom = new List<string>();
+            tools.SendMailOverride = (from, to, _) => { sentFrom.Add(from); return Task.FromResult($"Sent to {to} from {from} via smtp.example.com."); };
+            await MailAsync("old", "private@klive.dev", TimeSpan.FromDays(30));
+            await repo.CreateMailboxAsync("empty@klive.dev", "Klives", CancellationToken.None);
+            foreach (string from in new[] { "private@klive.dev", "Private@Klive.dev", "empty@klive.dev" })
+            {
+                var refused = await SendAsync(from);
+                Assert.False(refused.Succeeded);
+                Assert.Contains("SENDER_NOT_OWNED: nothing was sent", refused.ResultText);
+                Assert.Contains("klivemail_create_mailbox", refused.ResultText);
+            }
+            Assert.Empty(sentFrom);
+            Assert.Empty(MailFacts());
+
+            // Its own mailbox, an unused address, a registered account's inbox, and no address at all.
+            Assert.True((await CallAsync("klivemail_create_mailbox", new { address = "mine" })).Succeeded);
+            await MailAsync("reply", "mine@klive.dev", TimeSpan.FromDays(2));
+            accounts.Store.Register("example.com", "team", "shared@klive.dev", null, null, "KliveAgent", "KliveAgent", false, null);
+            await repo.CreateMailboxAsync("shared@klive.dev", null, CancellationToken.None);
+            await MailAsync("welcome", "shared@klive.dev", TimeSpan.FromDays(40));
+            string[] allowed = { "mine@klive.dev", "unused@klive.dev", "shared@klive.dev", "" };
+            foreach (string from in allowed)
+            {
+                var sent = await SendAsync(from);
+                Assert.True(sent.Succeeded, sent.ResultText);
+            }
+            Assert.Equal(allowed, sentFrom);
+        }
+
+        [Fact]
+        public async Task AMailboxStaysItsOwn_HoweverManyFactsAreRecordedLater()
+        {
+            Assert.True((await CallAsync("klivemail_create_mailbox", new { address = "outreach" })).Succeeded);
+            Assert.True((await CallAsync("klivemail_create_mailbox", new { address = "dropped" })).Succeeded);
+            runtime.InvalidateVerifiedFact(steward.StewardID, "klivemail.mailbox.dropped@klive.dev", "Invalidated by Steward agent.");
+            foreach (string mailbox in new[] { "outreach", "dropped" })
+                await MailAsync("in-" + mailbox, mailbox + "@klive.dev", TimeSpan.FromDays(60)); // inbound first
+
+            DateTime later = DateTime.UtcNow.AddMinutes(1);
+            for (int i = 0; i < StewardRuntimeStateStore.MaxVerifiedFacts + 20; i++)
+                runtime.UpsertVerifiedFact(steward.StewardID, new StewardVerifiedFact { Key = "fact-" + i, Value = "x", VerifiedAt = later.AddSeconds(i) });
+
+            var reloaded = new StewardRuntimeStateStore(_ => { }, Path.Combine(root, "runtime"));
+            tools.RuntimeState = reloaded;
+            var facts = reloaded.Get(steward.StewardID).Checkpoint.VerifiedFacts;
+            Assert.Equal(StewardRuntimeStateStore.MaxVerifiedFacts, facts.Count(f => f.Key.StartsWith("fact-")));
+            Assert.DoesNotContain(facts, f => f.Key == "fact-0");
+            Assert.Contains(facts, f => f.Key == "fact-" + (StewardRuntimeStateStore.MaxVerifiedFacts + 19));
+            foreach (string mailbox in new[] { "outreach", "dropped" })
+            {
+                var sent = await SendAsync(mailbox + "@klive.dev");
+                Assert.True(sent.Succeeded, sent.ResultText);
+                var list = await CallAsync("klivemail_list_messages", new { mailbox });
+                Assert.True(list.Succeeded, list.ResultText);
+                Assert.Contains("id=in-" + mailbox, list.ResultText);
+            }
         }
 
         [Fact]

@@ -58,8 +58,8 @@ namespace Omnipotent.Services.Demiurge.Containers
         private readonly string host;
         private readonly string? containerID;
 
-        /// <param name="containerID">When known, /run carries the desktop's computerd token, so the
-        /// service can require it there: the port is reachable from other desktops, not only this host.</param>
+        /// <param name="containerID">When known, /run carries the desktop's computerd token, which the
+        /// service requires once it has one: the port is reachable from other desktops, not only this host.</param>
         internal BrowserServiceClient(string host, int hostPort, string? containerID = null)
         {
             this.host = string.IsNullOrWhiteSpace(host) ? "127.0.0.1" : host;
@@ -92,6 +92,13 @@ namespace Omnipotent.Services.Demiurge.Containers
         }
 
         internal static void ResetRejectionsForTests() => Rejected.Clear();
+
+        /// <summary>Ask this service again at once: its token or its helpers were just replaced.</summary>
+        internal static void Forget(string endpoint)
+        {
+            foreach (string key in Rejected.Keys.Where(k => k.StartsWith(endpoint + "|", StringComparison.Ordinal)).ToList())
+                Rejected.TryRemove(key, out _);
+        }
 
         /// <summary>
         /// Whether Chromium's debugger is answering inside the container.

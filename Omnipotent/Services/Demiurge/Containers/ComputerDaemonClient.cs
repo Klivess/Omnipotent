@@ -19,8 +19,8 @@ namespace Omnipotent.Services.Demiurge.Containers
     /// it adopted — and the only secret to keep is that key. The container learns its token from a
     /// file the harness writes into it through the Docker archive API.
     ///
-    /// What it protects against is narrow on purpose: other processes on the Docker host reaching the
-    /// loopback-published port. Anything inside the container can read the file, which is fine — the
+    /// What it protects against is narrow on purpose: other processes on the Docker host, and other
+    /// desktops, reaching this desktop's ports. Anything inside the container can read the file, which is fine — the
     /// agent owns that computer outright (passwordless sudo) and the token grants nothing beyond it.
     /// </summary>
     public static class ComputerDaemonToken
@@ -30,6 +30,9 @@ namespace Omnipotent.Services.Demiurge.Containers
         internal const string ContainerTokenDirectory = "/etc";
         internal const string ContainerTokenFileName = "klive-computerd.token";
         internal const string ContainerTokenPath = ContainerTokenDirectory + "/" + ContainerTokenFileName;
+
+        /// <summary>The desktop's VNC password, where desktop-entrypoint.sh looks for it.</summary>
+        internal const string VncPasswordFileName = "klive-vnc.passwd";
 
         private static readonly object Gate = new();
         private static byte[]? hostKey;
@@ -42,6 +45,15 @@ namespace Omnipotent.Services.Demiurge.Containers
             byte[] key = KeyOverride?.Invoke() ?? HostKey();
             byte[] mac = HMACSHA256.HashData(key, Encoding.UTF8.GetBytes("klive-computerd|" + (containerID ?? "")));
             return Convert.ToHexString(mac).ToLowerInvariant()[..48];
+        }
+
+        /// <summary>The desktop's VNC password, derived like the token but independent of it. VNC reads
+        /// eight characters at most.</summary>
+        public static string VncPasswordFor(string containerID)
+        {
+            byte[] key = KeyOverride?.Invoke() ?? HostKey();
+            byte[] mac = HMACSHA256.HashData(key, Encoding.UTF8.GetBytes("klive-vnc|" + (containerID ?? "")));
+            return Convert.ToBase64String(mac)[..8];
         }
 
         /// <summary>SHA-256 of a token as <c>sha256sum</c> prints it, to compare against the file a
@@ -193,7 +205,7 @@ namespace Omnipotent.Services.Demiurge.Containers
         }
 
         public bool Configured => port > 0;
-        private string Endpoint => $"{host}:{port}";
+        internal string Endpoint => $"{host}:{port}";
         private string Token => ComputerDaemonToken.For(containerID);
 
         internal static void ResetForTests()
@@ -209,6 +221,7 @@ namespace Omnipotent.Services.Demiurge.Containers
             foreach (var key in Unusable.Keys.Where(k => k.StartsWith(Endpoint + "|", StringComparison.Ordinal)).ToList())
                 Unusable.TryRemove(key, out _);
             HealthCache.TryRemove(Endpoint, out _);
+            BrowserServiceClient.Forget(Endpoint);
         }
 
         private bool Skipping(string route, out string why)
@@ -467,7 +480,7 @@ namespace Omnipotent.Services.Demiurge.Containers
             }
             catch (Exception ex)
             {
-                return new InputOutcome(false, null, $"The desktop's control daemon did not confirm the input ({ex.GetType().Name}); it may have been applied.");
+                return new InputOutcome(false, null, $"The desktop's control daemon did not confirm the input ({ex.GetType().Name}); it may have been applied.", Unconfirmed: true);
             }
         }
 
@@ -565,7 +578,8 @@ namespace Omnipotent.Services.Demiurge.Containers
             catch { return null; }
         }
 
-        public readonly record struct InputOutcome(bool Ok, (int X, int Y)? Pointer, string? Error);
+        /// <param name="Unconfirmed">The request went out and no answer came back: the input may have been applied.</param>
+        public readonly record struct InputOutcome(bool Ok, (int X, int Y)? Pointer, string? Error, bool Unconfirmed = false);
 
         private sealed class ExecBody
         {

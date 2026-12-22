@@ -286,8 +286,8 @@ namespace Omnipotent.Services.Demiurge
 
         /// <summary>
         /// Analytics needs every event in the selected range plus the sparse lifecycle transitions
-        /// before it. Read only Timestamp/Type from the front of each old JSON row first, so years of
-        /// historical tool payloads are not fully deserialized merely to be discarded.
+        /// before it. Only the stretches of the log that hold events of the range are read; the earlier
+        /// transitions come from the time index, which is brought up to date first.
         /// </summary>
         public IEnumerable<StewardEvent> EnumerateForAnalytics(
             string stewardID,
@@ -300,31 +300,126 @@ namespace Omnipotent.Services.Demiurge
             DateTime from = fromUtc.ToUniversalTime();
             DateTime to = toUtc.ToUniversalTime();
 
-            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-            using var sr = new StreamReader(fs);
-            string? line;
-            while ((line = sr.ReadLine()) != null)
+            foreach (var block in TimeBlocks(stewardID, path))
             {
-                if (string.IsNullOrWhiteSpace(line)) continue;
-                if (TryReadAnalyticsEnvelope(line, out DateTime envelopeTimestamp, out string? envelopeType))
+                if (block.MaxUtc < from || block.MinUtc > to)
                 {
-                    if (envelopeTimestamp > to) continue;
-                    if (envelopeTimestamp < from
-                        && !StewardLifecycleEvents.IsLifecycleCapableType(envelopeType))
-                        continue;
+                    foreach (var transition in block.Lifecycle)
+                        if (transition.Timestamp.ToUniversalTime() < from) yield return transition;
+                    continue;
                 }
 
-                StewardEvent? evt = null;
-                try { evt = JsonConvert.DeserializeObject<StewardEvent>(line); }
-                catch { /* skip partial/corrupt line */ }
-                if (evt == null) continue;
-                DateTime timestamp = evt.Timestamp.ToUniversalTime();
-                if (timestamp > to) continue;
-                if (timestamp < from && !StewardLifecycleEvents.TryReadToStatus(evt, out _))
-                    continue;
-                yield return evt;
+                var found = new List<StewardEvent>();
+                ScanLines(path, block.Start, block.End, (bytes, offset) =>
+                {
+                    if (TryReadEnvelope(bytes, out DateTime envelopeTimestamp, out string? envelopeType)
+                        && (envelopeTimestamp > to || envelopeTimestamp < from
+                            && !StewardLifecycleEvents.IsLifecycleCapableType(envelopeType)))
+                        return;
+                    var evt = ParseLine(bytes);
+                    if (evt == null) return;
+                    DateTime timestamp = evt.Timestamp.ToUniversalTime();
+                    if (timestamp <= to && (timestamp >= from || StewardLifecycleEvents.TryReadToStatus(evt, out _)))
+                        found.Add(evt);
+                });
+                Interlocked.Add(ref analyticsBytesRead, block.End - block.Start);
+                foreach (var evt in found) yield return evt;
             }
         }
+
+        /// <summary>A stretch of whole records: where it lies, the span of its timestamps (not assumed
+        /// to be in order) and the lifecycle transitions in it. Never changed once in the index.</summary>
+        private sealed record TimeBlock(long Start, long End, DateTime MinUtc, DateTime MaxUtc, IReadOnlyList<StewardEvent> Lifecycle);
+
+        private sealed class TimeIndex
+        {
+            public readonly List<TimeBlock> Blocks = new();
+            public long End;
+        }
+
+        private readonly ConcurrentDictionary<string, TimeIndex> timeIndexes = new(StringComparer.Ordinal);
+        private const int TimeBlockBytes = 256 * 1024;
+
+        /// <summary>Test-only counters: log bytes read to index them, and to answer analytics reads.</summary>
+        internal long TimeIndexBytesRead => timeIndexBytesRead;
+        internal long AnalyticsBytesRead => analyticsBytesRead;
+        private long timeIndexBytesRead;
+        private long analyticsBytesRead;
+
+        /// <summary>
+        /// The log's blocks up to its current end. The first call per Steward reads the log once;
+        /// later ones read only what was appended since. Callers for the same Steward wait for each
+        /// other instead of scanning side by side; appends wait only for the length to be read.
+        /// </summary>
+        private TimeBlock[] TimeBlocks(string stewardID, string path)
+        {
+            var index = timeIndexes.GetOrAdd(stewardID, _ => new TimeIndex());
+            lock (index)
+            {
+                long end;
+                lock (LockFor(stewardID)) end = FileLength(path);
+                if (end < index.End) // replaced by a shorter file
+                {
+                    index.Blocks.Clear();
+                    index.End = 0;
+                }
+                if (end == index.End) return index.Blocks.ToArray();
+
+                // The last block is replaced, not extended: a reader may still hold it.
+                long start = index.End;
+                DateTime min = DateTime.MaxValue, max = DateTime.MinValue;
+                var lifecycle = new List<StewardEvent>();
+                var added = new List<TimeBlock>();
+                bool reopened = index.Blocks.Count > 0 && index.Blocks[^1].End - index.Blocks[^1].Start < TimeBlockBytes;
+                if (reopened)
+                {
+                    var open = index.Blocks[^1];
+                    (start, min, max) = (open.Start, open.MinUtc, open.MaxUtc);
+                    lifecycle.AddRange(open.Lifecycle);
+                }
+                ScanLines(path, index.End, end, (bytes, offset) =>
+                {
+                    if (offset - start >= TimeBlockBytes)
+                    {
+                        added.Add(new TimeBlock(start, offset, min, max, lifecycle));
+                        (start, min, max, lifecycle) = (offset, DateTime.MaxValue, DateTime.MinValue, new());
+                    }
+                    bool enveloped = TryReadEnvelope(bytes, out DateTime timestamp, out string? type);
+                    if (!enveloped || StewardLifecycleEvents.IsLifecycleCapableType(type))
+                    {
+                        var evt = ParseLine(bytes);
+                        if (evt == null) return;
+                        if (!enveloped)
+                        {
+                            // No stored time to go by, so this block is read for every range.
+                            (min, max) = (DateTime.MinValue, DateTime.MaxValue);
+                            return;
+                        }
+                        if (StewardLifecycleEvents.TryReadToStatus(evt, out _)) lifecycle.Add(evt);
+                    }
+                    if (timestamp < min) min = timestamp;
+                    if (timestamp > max) max = timestamp;
+                });
+                added.Add(new TimeBlock(start, end, min, max, lifecycle));
+                Interlocked.Add(ref timeIndexBytesRead, end - index.End);
+                if (reopened) index.Blocks.RemoveAt(index.Blocks.Count - 1);
+                index.Blocks.AddRange(added);
+                index.End = end;
+                return index.Blocks.ToArray();
+            }
+        }
+
+        /// <summary>The envelope from the front of a record: Timestamp and Type are written before the
+        /// large fields, so the rest is decoded only when they are not there.</summary>
+        private static bool TryReadEnvelope(ReadOnlySpan<byte> line, out DateTime timestamp, out string? type)
+        {
+            const int front = 1024;
+            return line.Length > front && TryReadAnalyticsEnvelope(Decode(line[..front]), out timestamp, out type)
+                || TryReadAnalyticsEnvelope(Decode(line), out timestamp, out type);
+        }
+
+        private static string Decode(ReadOnlySpan<byte> bytes) =>
+            System.Text.Encoding.UTF8.GetString(bytes).TrimEnd('\r').TrimStart('\uFEFF');
 
         private static bool TryReadAnalyticsEnvelope(
             string json,
@@ -636,7 +731,7 @@ namespace Omnipotent.Services.Demiurge
         {
             try
             {
-                string line = System.Text.Encoding.UTF8.GetString(bytes).TrimEnd('\r').TrimStart('\uFEFF');
+                string line = Decode(bytes);
                 return string.IsNullOrWhiteSpace(line) ? null : JsonConvert.DeserializeObject<StewardEvent>(line);
             }
             catch { return null; /* partial/corrupt record */ }

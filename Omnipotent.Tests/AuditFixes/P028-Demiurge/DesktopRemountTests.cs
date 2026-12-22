@@ -63,6 +63,8 @@ public sealed class DesktopRemountTests : IDisposable
         int stop = host.Requests.IndexOf($"POST /containers/{FakeHost.NewID}/stop");
         int removeOld = host.Requests.IndexOf($"DELETE /containers/{FakeHost.OldID}");
         Assert.True(commit >= 0 && create > commit && start > create && stop > start && removeOld > stop, log);
+        // The new container's credentials and the current entrypoint, before anything runs in it.
+        Assert.Equal(2, host.Requests.Take(start).Count(r => r == $"PUT /containers/{FakeHost.NewID}/archive"));
 
         using var body = JsonDocument.Parse(host.CreateBody);
         var root = body.RootElement;
@@ -94,6 +96,7 @@ public sealed class DesktopRemountTests : IDisposable
     [InlineData("commit")]
     [InlineData("create")]
     [InlineData("vnc")]
+    [InlineData("credentials")]
     public async Task AFailedRebuildLeavesTheOldDesktopRegisteredAndResumable(string failure)
     {
         host.Fail = failure;
@@ -268,6 +271,7 @@ public sealed class DesktopRemountTests : IDisposable
                 if (Fail == "delete") return Reply("{\"message\":\"busy\"}", HttpStatusCode.InternalServerError);
                 Containers.TryRemove(id, out _);
             }
+            if (route.EndsWith("/archive") && Fail == "credentials") return Reply("{\"message\":\"refused\"}", HttpStatusCode.InternalServerError);
             if (route.EndsWith("/start")) container.Running = true;
             if (route.EndsWith("/stop")) container.Running = false;
             if (!route.EndsWith("/json")) return Reply("{}");

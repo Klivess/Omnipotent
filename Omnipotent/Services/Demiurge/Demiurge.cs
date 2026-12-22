@@ -2667,7 +2667,7 @@ namespace Omnipotent.Services.Demiurge
             string? encoded = payload == null ? null
                 : Convert.ToBase64String(Encoding.UTF8.GetBytes(System.Text.Json.JsonSerializer.Serialize(payload)))
                     .TrimEnd('=').Replace('+', '-').Replace('/', '_');
-            var answer = await new BrowserServiceClient("127.0.0.1", record.BrowserServiceHostPort).RunAsync(mode, encoded, helperArgs, 8, ct);
+            var answer = await new BrowserServiceClient("127.0.0.1", record.BrowserServiceHostPort, record.ContainerID).RunAsync(mode, encoded, helperArgs, 8, ct);
             return answer is { Ok: true } ok ? ok.Stdout : null;
         }
 
@@ -4669,7 +4669,7 @@ namespace Omnipotent.Services.Demiurge
             finally
             {
                 // Never leave a human's half-finished drag or held modifier pinned on the desktop.
-                try { await transport.ReleaseAllAsync(CancellationToken.None); } catch { }
+                await Desktops!.ReleaseTransportInputsAsync(record.ContainerID, transport);
                 try { if (socket.State == WebSocketState.Open) await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, "bye", CancellationToken.None); } catch { }
                 ServiceLog($"Demiurge: remote-control session on container {shortID} ended ({applied} input event(s) applied).");
                 if (applied > 0)

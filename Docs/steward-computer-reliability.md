@@ -18,7 +18,7 @@
 
 - **klive-computerd.** `browser-service.py` is now a stdlib-only control daemon inside each
   desktop (protocol 2), on the same port 5902, published to `127.0.0.1` only. `/run` keeps its
-  allowlist. New routes: `/exec`, `/input`, `/screenshot`, `/clipboard`, `/windows`,
+  allowlist, and needs the token once one is configured. New routes: `/exec`, `/input`, `/screenshot`, `/clipboard`, `/windows`,
   `/browser/state`, `/diag`. `/health` is a superset of the old response (components, browser,
   memory/OOM, load, disk, image version, event journal).
 - **Per-container token.** Privileged routes need `X-Klive-Token` (or a bearer token): the
@@ -26,7 +26,12 @@
   key lives next to the containers file (`computerd.key`). The token is written to
   `/etc/klive-computerd.token` (root, 0644) through the Docker archive API, on creation and on
   every helper sync. The daemon re-reads it on demand, so rotation needs no restart. With no
-  token configured the privileged routes refuse (403) and the harness uses its pre-daemon paths.
+  token configured the privileged routes refuse (403) and the harness uses its pre-daemon paths;
+  `/run` stays open.
+- **Per-container VNC password.** Derived from the same host key and written beside the token as
+  `/etc/klive-vnc.passwd` before the first start; the entrypoint passes it to x11vnc. Desktops
+  with an older entrypoint serve VNC without one until they are rebuilt, and `VncTransport`
+  answers whichever the server offers.
 - **Exec without docker exec.** `/exec` runs an argv or `bash -lc` under a wall-clock budget,
   with bounded output and optional stdin. The client separates *not reached* (safe to fall back
   to `docker exec`) from *reached* (never re-run; the result or the timeout is final). Only

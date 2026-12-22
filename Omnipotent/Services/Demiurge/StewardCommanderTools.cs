@@ -1836,6 +1836,7 @@ namespace Omnipotent.Services.Demiurge
                     try
                     {
                         DateTime claimFloor = DateTime.UtcNow.AddSeconds(-MailboxClaimGraceSeconds);
+                        if (await SenderRefusalAsync(fromAddress, claimFloor, ct) is { } notSender) return FailedResult(notSender);
                         string outcome = mailService == null
                             ? await SendMailOverride!(fromAddress, to, subject)
                             : await mailService.SendMailAsync(
@@ -3902,7 +3903,7 @@ namespace Omnipotent.Services.Demiurge
             catch { }
         }
 
-        private const string MailboxFactPrefix = "klivemail.mailbox.";
+        internal const string MailboxFactPrefix = "klivemail.mailbox.";
         /// <summary>How recent a mailbox's oldest mail may be for a Steward to take it as its own: a
         /// signup's first mail can land a few minutes before the agent first looks.</summary>
         private const int MailboxClaimGraceSeconds = 600;
@@ -3948,6 +3949,29 @@ namespace Omnipotent.Services.Demiurge
             return $"MAILBOX_NOT_OWNED: {mailbox} holds mail from before this Steward used it, so it belongs to Klives or another Steward. " +
                    (own == null ? "" : $"The {own.ServiceKey} account {own.Username} this Steward registered at it does not change that, because the mail is older than the registration. ") +
                    "Use the email of an account in account_list, or a fresh address from klivemail_create_mailbox.";
+        }
+
+        /// <summary>
+        /// Null when this Steward may send as <paramref name="from"/>: a mailbox it owns or may take, that
+        /// is, the inbox of a registered account or an address nobody has used or created yet. Without a
+        /// 'from' the relay's own sender is used, and KliveMail judges an address outside its domain.
+        /// </summary>
+        private async Task<string?> SenderRefusalAsync(string from, DateTime claimFloor, CancellationToken ct)
+        {
+            if (!Omnipotent.Services.KliveMail.KliveMailSender.IsValidAddress(from)) return null;
+            string address = Omnipotent.Services.KliveMail.Persistence.KliveMailRepository.NormalizeAddress(from);
+            if (!address.EndsWith("@" + Omnipotent.Services.KliveMail.Persistence.KliveMailRepository.MailDomain, StringComparison.OrdinalIgnoreCase)
+                || OwnedMailboxes().Contains(address)) return null;
+            if (GetKliveMailRepo(out string? unavailable) is not { } repo) return unavailable;
+            bool registered = Accounts?.List().Any(x => !string.IsNullOrWhiteSpace(x.Email)
+                && Omnipotent.Services.KliveMail.Persistence.KliveMailRepository.NormalizeAddress(x.Email) == address) == true;
+            // An empty mailbox someone set up is theirs too, though no mail in it says so.
+            bool createdByOthers = !registered
+                && (await repo.ListMailboxesAsync(ct)).Any(m => string.Equals(m.Address, address, StringComparison.OrdinalIgnoreCase))
+                && !await BeganWithOwnSendAsync(repo, address, ct);
+            if (!createdByOthers && await MailboxAccessRefusalAsync(repo, address, claimFloor, ct) == null) return null;
+            return $"SENDER_NOT_OWNED: nothing was sent. {address} belongs to Klives or another Steward, so this Steward cannot send as it. " +
+                   "Leave 'from' out to send as the relay's own address, or use a mailbox of yours; klivemail_create_mailbox makes a fresh one.";
         }
 
         private static async Task<bool> HoldsMailFromBeforeAsync(Omnipotent.Services.KliveMail.Persistence.KliveMailRepository repo,

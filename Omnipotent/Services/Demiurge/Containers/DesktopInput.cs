@@ -61,13 +61,20 @@ namespace Omnipotent.Services.Demiurge.Containers
         public int PointerY => pointerY;
         public string Route => "computerd";
 
+        /// <summary>False once the desktop restarted: Docker then publishes its daemon on another port.</summary>
+        internal bool Reaches(ComputerDaemonClient current) => daemon.Endpoint == current.Endpoint;
+
         private int ClampX(int x) => Math.Clamp(x, 0, Width - 1);
         private int ClampY(int y) => Math.Clamp(y, 0, Height - 1);
+
+        /// <summary>The daemon was sent the input and did not answer: it may or may not have been applied.</summary>
+        private sealed class UnconfirmedInputException(string message) : InvalidOperationException(message);
 
         private async Task PlayAsync(List<DesktopInputEvent> events, CancellationToken ct)
         {
             var outcome = await daemon.InputAsync(events, ct)
                 ?? throw new InvalidOperationException("The desktop's control daemon could not take input (unreachable, outdated or not yet authorised).");
+            if (outcome.Unconfirmed) throw new UnconfirmedInputException(outcome.Error ?? "The input was not confirmed.");
             if (!outcome.Ok)
                 throw new InvalidOperationException("Desktop input failed inside the container: " + (outcome.Error ?? "unknown error"));
             if (outcome.Pointer is { } pointer)
@@ -179,12 +186,12 @@ namespace Omnipotent.Services.Demiurge.Containers
         public Task KeyDownAsync(string key, CancellationToken ct = default) =>
             PressAsync(new() { DesktopInputEvent.KeyDown(key) }, () => heldKeys.Add(key), ct);
 
-        /// <summary>A press cancelled half-way may still have reached the display, so it is recorded
-        /// as held too; one the daemon refused was never pressed.</summary>
+        /// <summary>A press cancelled half-way or never confirmed may still have reached the display, so it
+        /// is recorded as held too; one the daemon refused was never pressed.</summary>
         private async Task PressAsync(List<DesktopInputEvent> events, Action record, CancellationToken ct)
         {
             try { await PlayAsync(events, ct); }
-            catch (OperationCanceledException) { lock (held) record(); throw; }
+            catch (Exception ex) when (ex is OperationCanceledException or UnconfirmedInputException) { lock (held) record(); throw; }
             lock (held) record();
         }
 
@@ -196,16 +203,32 @@ namespace Omnipotent.Services.Demiurge.Containers
 
         public async Task ReleaseAllAsync(CancellationToken ct = default)
         {
-            var events = new List<DesktopInputEvent>();
+            int[] buttons;
+            string[] keys;
             lock (held)
             {
-                foreach (int button in heldButtons) events.Add(DesktopInputEvent.Up(button));
-                foreach (string key in new[] { "shift", "ctrl", "alt", "super" }.Concat(heldKeys).Distinct(StringComparer.OrdinalIgnoreCase))
-                    events.Add(DesktopInputEvent.KeyUp(key));
-                heldButtons.Clear();
-                heldKeys.Clear();
+                buttons = heldButtons.ToArray();
+                keys = heldKeys.ToArray();
             }
-            try { await PlayAsync(events, ct); } catch { /* releasing is best effort by definition */ }
+            var events = buttons.Select(DesktopInputEvent.Up)
+                .Concat(new[] { "shift", "ctrl", "alt", "super" }.Concat(keys).Distinct(StringComparer.OrdinalIgnoreCase)
+                    .Select(DesktopInputEvent.KeyUp)).ToList();
+            try { await PlayAsync(events, ct); }
+            catch { return; /* best effort by definition; what was held is still recorded for the next release */ }
+            lock (held)
+            {
+                heldButtons.ExceptWith(buttons);
+                heldKeys.ExceptWith(keys);
+            }
+        }
+
+        /// <summary>End-of-wake release: nothing is sent when nothing is held, and a daemon that does not
+        /// answer cannot hold the wake's cleanup up for long.</summary>
+        internal async Task ReleaseHeldAsync()
+        {
+            lock (held) if (heldButtons.Count == 0 && heldKeys.Count == 0) return;
+            using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            await ReleaseAllAsync(budget.Token);
         }
     }
 }

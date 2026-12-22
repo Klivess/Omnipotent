@@ -3,9 +3,9 @@
 # Design note: the plan named KasmVNC, but the KM website's live view reuses Omnipotent's
 # existing JPEG-over-WebSocket pattern (the host-side VncTransport streams frames), so a
 # web-native VNC server buys nothing here. A classic RFB server (x11vnc over Xvfb) is what
-# the in-house VncTransport RFB client speaks, with zero protocol wrapping. Security type is
-# None by design: the port is only ever bound to the Docker host's 127.0.0.1 — network
-# isolation is the auth boundary (see ContainerOrchestrator).
+# the in-house VncTransport RFB client speaks, with zero protocol wrapping. The port is only
+# ever bound to the Docker host's 127.0.0.1, and x11vnc asks for the per-desktop password
+# ContainerOrchestrator writes to /etc/klive-vnc.passwd before the first start.
 #
 # Build:  docker build -t omnipotent/projects-desktop:latest -f desktop.Dockerfile .
 # The image is shared by all projects; project-specific software is installed post-boot by

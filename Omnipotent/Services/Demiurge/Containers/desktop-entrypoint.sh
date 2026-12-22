@@ -4,7 +4,7 @@
 # x11vnc is the critical foreground process. XFCE components are supervised separately so a
 # panel or desktop crash cannot tear down the display, and a VNC failure still lets Docker's
 # restart policy recover the container. The VNC port is bound to the Docker host's loopback
-# interface by ContainerOrchestrator, so passwordless RFB is not exposed to the network.
+# interface by ContainerOrchestrator, and needs the desktop's own password (see the end).
 set -uo pipefail
 
 W="${DISPLAY_WIDTH:-1920}"
@@ -126,5 +126,13 @@ start_browser_service
     done
 ) &
 
-exec x11vnc -display :1 -rfbport 5901 -shared -forever -nopw -noxdamage \
+# The harness writes this desktop's VNC password into /etc before the first start. "read:" makes
+# x11vnc reread it for every new client, so a replaced one needs no restart. Without the file VNC runs
+# open, as it always did, rather than leaving the desktop with no screen.
+VNC_AUTH=(-nopw)
+if [ -s /etc/klive-vnc.passwd ] && [ -r /etc/klive-vnc.passwd ]; then
+    VNC_AUTH=(-passwdfile read:/etc/klive-vnc.passwd)
+fi
+
+exec x11vnc -display :1 -rfbport 5901 -shared -forever "${VNC_AUTH[@]}" -noxdamage \
     -wait 10 -defer 10 -xkb -repeat -ncache 0 -o /tmp/x11vnc.log

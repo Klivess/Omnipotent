@@ -334,6 +334,10 @@ namespace Omnipotent.Tests.Demiurge
             public Func<string, (int Status, string Body)>? OnExec { get; set; }
             public int ExecCalls;
             public int InputCalls;
+            /// <summary>Takes /input but closes the connection without an answer.</summary>
+            public volatile bool DropInput;
+            /// <summary>Refuses /input with this status.</summary>
+            public volatile int RefuseInput;
             public int ScreenshotCalls;
             public readonly List<string> InputEvents = new();
 
@@ -392,6 +396,8 @@ namespace Omnipotent.Tests.Demiurge
                         case "/input":
                             Interlocked.Increment(ref InputCalls);
                             lock (InputEvents) InputEvents.Add(body);
+                            if (DropInput) { context.Response.Abort(); return; }
+                            if (RefuseInput != 0) { Reply(context, RefuseInput, "{\"error\":\"refused\"}"); return; }
                             Reply(context, 200, "{\"ok\":true,\"durationMs\":3,\"pointer\":{\"x\":200,\"y\":150}}");
                             return;
                         case "/screenshot":

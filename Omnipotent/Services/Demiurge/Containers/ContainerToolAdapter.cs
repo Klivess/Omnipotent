@@ -124,6 +124,10 @@ namespace Omnipotent.Services.Demiurge.Containers
         /// <summary>One daemon input route per desktop, so its pointer position carries across actions.</summary>
         private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, DaemonDesktopInput> DaemonInputs = new(StringComparer.Ordinal);
 
+        /// <summary>Releases what the control daemon's route still holds down on a desktop. Best effort.</summary>
+        internal static Task ReleaseDaemonInputsAsync(string containerID) =>
+            DaemonInputs.TryGetValue(containerID, out var route) ? route.ReleaseHeldAsync() : Task.CompletedTask;
+
         private static readonly HashSet<string> Tools = new(StringComparer.Ordinal)
         {
             "computer_screenshot", "computer_find_text", "computer_click_text", "computer_window_state", "computer_read_screen",
@@ -258,7 +262,7 @@ namespace Omnipotent.Services.Demiurge.Containers
             int height = health.Screen?.Height > 0 ? health.Screen.Height : FramebufferSize().Height;
             var route = DaemonInputs.AddOrUpdate(containerID,
                 _ => new DaemonDesktopInput(daemon, width, height, transport.PointerX, transport.PointerY),
-                (_, existing) => existing.Width == width && existing.Height == height
+                (_, existing) => existing.Width == width && existing.Height == height && existing.Reaches(daemon)
                     ? existing : new DaemonDesktopInput(daemon, width, height, existing.PointerX, existing.PointerY));
             return route;
         }
@@ -465,7 +469,9 @@ namespace Omnipotent.Services.Demiurge.Containers
                     return await MutateAsync($"Released {Str(a, "key")}.", () => input.KeyUpAsync(Str(a, "key") ?? throw new ArgumentException("Provide 'key'."), ct), ct);
                 case "computer_release_all":
                     await ReleaseWakeInputsAsync();
-                    return await ScreenshotAsync("Released all held inputs and the desktop lease.", ct);
+                    return await ScreenshotAsync(transport is { HoldsInput: true, Connected: false }
+                        ? "Released the desktop lease, but the desktop did not confirm that every held key and button is up. Call computer_release_all again once it answers."
+                        : "Released all held inputs and the desktop lease.", ct);
                 case "computer_wait": return await WaitAsync(a, ct);
                 case "computer_open_browser":
                     return await OpenBrowserAsync(Str(a, "url"), ct);
@@ -2641,9 +2647,12 @@ namespace Omnipotent.Services.Demiurge.Containers
 
         private async Task TryReleaseAsync()
         {
+            // Both routes press on the same display, and VNC may have dropped or come back since a key went down.
             try { await input.ReleaseAllAsync(CancellationToken.None); } catch { }
-            if (!ReferenceEquals(input, transport) && transport.Connected)
+            if (ReferenceEquals(input, transport)) await ReleaseDaemonInputsAsync(containerID);
+            else if (transport.Connected)
                 try { await transport.ReleaseAllAsync(CancellationToken.None); } catch { }
+            await transport.ReleaseHeldThroughAsync(daemon);
         }
 
         // This predicate controls the shared *input* lease. Terminal execution is independently
