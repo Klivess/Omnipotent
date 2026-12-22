@@ -13,14 +13,16 @@ namespace Omnipotent.Services.OmniTrader.Risk
         internal const string SettingKey = "risk.emergency";
         private readonly EmergencyControls controls;
         private readonly FirmSettingsRepository settings;
-        private readonly SemaphoreSlim gate = new(1, 1);
+        internal readonly SemaphoreSlim gate = new(1, 1);
         private bool storedRead;
 
         public EmergencyStateStore(EmergencyControls controls, FirmSettingsRepository settings)
         {
             this.controls = controls;
             this.settings = settings;
-            controls.Persist = SaveAsync;
+            // The state it is given was taken before the wait for the gate, and what is stored may have been
+            // put back since; saving it would drop that. So it is taken again inside.
+            controls.Persist = _ => SaveAsync();
         }
 
         /// <summary>Put back what was set before the restart. When it cannot be read, safe mode goes on:
@@ -48,7 +50,7 @@ namespace Omnipotent.Services.OmniTrader.Risk
             storedRead = true;
         }
 
-        private async Task SaveAsync(EmergencyControlsState state)
+        private async Task SaveAsync()
         {
             await gate.WaitAsync();
             try
@@ -62,9 +64,8 @@ namespace Omnipotent.Services.OmniTrader.Risk
                         await settings.SetAsideAsync(SettingKey);
                         storedRead = true;
                     }
-                    state = controls.ExportState();
                 }
-                await settings.SetAsync(SettingKey, state);
+                await settings.SetAsync(SettingKey, controls.ExportState());
             }
             finally { gate.Release(); }
         }

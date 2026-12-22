@@ -455,6 +455,69 @@ namespace Omnipotent.Services.OmniTrader.OrderFlow
         }
 
         /// <summary>
+        /// The firm's own orders that already speak for part of a holding: approved, sent or resting closes, and
+        /// closes whose outcome is unknown. One waiting for approval holds nothing back.
+        /// </summary>
+        public async Task<List<FirmOrder>> ListClosesAsync(string instrumentId, VenueId venue, TradingEnvironment environment,
+            decimal held, CancellationToken ct = default)
+        {
+            var side = held > 0m ? OrderSide.Sell : OrderSide.Buy;
+            string key = HeldKey(instrumentId, venue, environment);
+            return (await orderRepo.ListByStateAsync(new[]
+                {
+                    FirmOrderState.RiskApproved, FirmOrderState.Submitting, FirmOrderState.Acknowledged,
+                    FirmOrderState.Working, FirmOrderState.PartiallyFilled, FirmOrderState.Unknown
+                }, 2000, ct))
+                .Where(o => o.Side == side && o.RemainingQuantity > 0m && !IsSettledIgDeal(o)
+                    && string.Equals(HeldKey(o.InstrumentId, o.Venue, o.Environment), key, StringComparison.OrdinalIgnoreCase))
+                .ToList();
+        }
+
+        /// <summary>How often, and how far apart, a venue is asked whether a cancelled order is gone.</summary>
+        internal int CancelChecks { get; set; } = 6;
+        internal TimeSpan CancelCheckInterval { get; set; } = TimeSpan.FromSeconds(1);
+
+        /// <summary>
+        /// Close a holding now, for the emergency reduction. The firm's own resting closes of it are taken
+        /// back first: left there, they would speak for the quantity, and once this close had filled they could
+        /// sell what is no longer held. Nothing is sent until the venue shows each of them gone, and what they
+        /// filled meanwhile comes off this order. Returns why nothing was sent, or the order's own result.
+        /// </summary>
+        public async Task<(OrderSubmissionResult? Result, string? Refusal)> ReduceAsync(FirmPosition position, decimal quantity,
+            Func<decimal, TradeProposal> close, string actor, CancellationToken ct = default)
+        {
+            decimal before = position.Quantity;
+            var closes = await ListClosesAsync(position.InstrumentId, position.Venue, position.Environment, before, ct);
+            var unknown = closes.Where(o => o.State == FirmOrderState.Unknown).ToList();
+            foreach (var order in closes.Except(unknown))
+            {
+                await CancelAsync(order.Id, actor, ct);
+                var now = await orderRepo.GetAsync(order.Id, ct) ?? order;
+                var adapter = venues.Resolve(order.Venue, order.Environment);
+                for (int i = 0; i < CancelChecks && !now.IsTerminal && adapter != null; i++)
+                {
+                    await Task.Delay(CancelCheckInterval, ct);
+                    // Again: the order may have been on its way when it was first cancelled.
+                    if (now.IsLive && !string.IsNullOrWhiteSpace(now.VenueOrderId)) await CancelAsync(order.Id, actor, ct);
+                    now = await ReconcileOrderAsync(await orderRepo.GetAsync(order.Id, ct) ?? now, adapter, ct);
+                }
+                if (!now.IsTerminal)
+                    return (null, $"{order.Venue} has not confirmed that the {order.Side} order {order.ClientReference} for {order.RemainingQuantity:0.########}, "
+                        + "which already closes this, is cancelled. Nothing was sent; check it on the Execution page and run the preview again.");
+            }
+
+            decimal after = ledger.GetPosition(position.AccountId, position.InstrumentId)?.Quantity ?? 0m;
+            if (Math.Sign(after) != Math.Sign(before)) after = 0m;
+            decimal left = Math.Min(quantity - Math.Max(0m, Math.Abs(before) - Math.Abs(after)),
+                Math.Abs(after) - unknown.Sum(o => o.RemainingQuantity));
+            if (left <= 0m)
+                return (null, unknown.Count > 0 ? UnknownCloseReason : "An order that was already closing this filled first; nothing is left to close.");
+            return (await SubmitProposalAsync(close(left), actor, ct), null);
+        }
+
+        public const string UnknownCloseReason = "A closing order for this was sent and its outcome is unknown; it may have filled. Resolve it on the Execution page first.";
+
+        /// <summary>
         /// Pull broker truth for one order and fold it in. This is the only way an order leaves
         /// <see cref="FirmOrderState.Unknown"/>, and the only place fills are booked to the ledger.
         /// </summary>

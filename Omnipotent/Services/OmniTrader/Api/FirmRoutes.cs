@@ -847,7 +847,7 @@ namespace Omnipotent.Services.OmniTrader.Api
                 var results = new List<object>();
                 foreach (var line in affected)
                 {
-                    var proposal = new TradeProposal
+                    var (result, refusal) = await Firm.Orders.ReduceAsync(line.Position, Math.Abs(line.Quantity), quantity => new TradeProposal
                     {
                         Id = Guid.NewGuid().ToString("N"),
                         InstrumentId = line.Position.InstrumentId,
@@ -857,21 +857,20 @@ namespace Omnipotent.Services.OmniTrader.Api
                         AccountId = line.Position.AccountId,
                         Side = line.Quantity > 0 ? OrderSide.Sell : OrderSide.Buy,
                         Type = OrderType.Market,
-                        Quantity = Math.Abs(line.Quantity),
+                        Quantity = quantity,
                         Authority = ExecutionAuthority.Automated,
                         DecisionPrice = line.Price,
                         Rationale = "Emergency exposure reduction",
                         ExpiresUtc = DateTime.UtcNow.AddMinutes(2)
-                    };
-                    var result = await Firm.Orders.SubmitProposalAsync(proposal, Actor(req));
+                    }, Actor(req));
                     results.Add(new
                     {
                         line.Position.InstrumentId,
                         line.Position.AccountId,
-                        Submitted = result.Submitted,
-                        State = result.Order?.State.ToString(),
-                        Verdict = result.Decision.Verdict.ToString(),
-                        result.Message
+                        Submitted = result?.Submitted ?? false,
+                        State = result?.Order?.State.ToString(),
+                        Verdict = result?.Decision.Verdict.ToString(),
+                        Message = refusal ?? result?.Message
                     });
                 }
                 await Firm.Audit.AppendAsync(Actor(req), "risk.exposure_reduced", venueFilter ?? "firm",
@@ -991,6 +990,8 @@ namespace Omnipotent.Services.OmniTrader.Api
             public decimal Notional { get; init; }
             public decimal UnrealizedPnL { get; init; }
             public decimal SessionHeld { get; init; }
+            /// <summary>The firm's own orders already closing this, which are cancelled before it is closed.</summary>
+            public IReadOnlyList<FirmOrder> Cancels { get; init; } = Array.Empty<FirmOrder>();
             /// <summary>Why this line is left open, or null when it will be closed.</summary>
             public string? Skip { get; init; }
         }
@@ -1009,6 +1010,7 @@ namespace Omnipotent.Services.OmniTrader.Api
             l.Notional,
             l.UnrealizedPnL,
             l.SessionHeld,
+            Cancels = l.Cancels.Select(o => new { o.Id, o.ClientReference, Side = o.Side.ToString(), Type = o.Type.ToString(), Quantity = o.RemainingQuantity, o.LimitPrice, o.StopPrice }),
             l.Skip
         };
 
@@ -1027,6 +1029,10 @@ namespace Omnipotent.Services.OmniTrader.Api
             if (partial.Count > 0)
                 parts.Add("Held by live engine sessions and left open: " + string.Join("; ",
                     partial.Select(l => $"{l.SessionHeld.ToString(CultureInfo.InvariantCulture)} of {l.DisplayName} on {l.Position.AccountId}")) + ".");
+            var cancels = plan.Where(l => l.Skip == null && l.Cancels.Count > 0).ToList();
+            if (cancels.Count > 0)
+                parts.Add("Orders already closing these are cancelled first: " + string.Join("; ", cancels.Select(l =>
+                    $"{l.Cancels.Count} for {l.Cancels.Sum(o => o.RemainingQuantity).ToString("0.########", CultureInfo.InvariantCulture)} of {l.DisplayName} on {l.Position.AccountId}")) + ".");
             parts.Add(plan.Count > 0 && skipped.Count == plan.Count
                 ? "Nothing can be closed from here."
                 : "This submits real closing orders through the risk engine. Review each line before confirming.");
@@ -1072,8 +1078,16 @@ namespace Omnipotent.Services.OmniTrader.Api
                     quantity -= held;
                 }
 
+                // What a close of unknown outcome may have sold already is not sold again.
+                var closes = await Firm.Orders.ListClosesAsync(position.InstrumentId, position.Venue, position.Environment, position.Quantity);
+                bool sessionHoldsAll = quantity == 0m;
+                decimal free = Math.Max(0m, Math.Abs(position.Quantity)
+                    - closes.Where(o => o.State == FirmOrderState.Unknown).Sum(o => o.RemainingQuantity));
+                quantity = Math.Sign(quantity) * Math.Min(Math.Abs(quantity), free);
+
                 accounts.TryGetValue(position.AccountId, out var account);
-                string? skip = quantity == 0m ? "Held by a live engine session."
+                string? skip = sessionHoldsAll ? "Held by a live engine session."
+                    : quantity == 0m ? OrderService.UnknownCloseReason
                     : TradingRefusal(account, position.AccountId, position.Venue, position.Environment);
 
                 plan.Add(new ReducePlanLine
@@ -1086,6 +1100,7 @@ namespace Omnipotent.Services.OmniTrader.Api
                     Notional = Math.Abs(quantity) * price * rate,
                     UnrealizedPnL = price > 0m ? (price - position.AveragePrice) * quantity * rate : 0m,
                     SessionHeld = held,
+                    Cancels = closes.Where(o => o.State != FirmOrderState.Unknown).ToList(),
                     Skip = skip
                 });
             }
@@ -2012,13 +2027,14 @@ namespace Omnipotent.Services.OmniTrader.Api
             };
         }
 
-        /// <summary>Deterministic token over the accounts, instruments and quantities in the preview, so
-        /// confirming after the book changed fails while a price tick alone does not.</summary>
+        /// <summary>Deterministic token over the accounts, instruments and quantities in the preview and the
+        /// orders it cancels, so confirming after those changed fails while a price tick alone does not.</summary>
         internal static string ReduceToken(string? venueFilter, IReadOnlyList<ReducePlanLine> lines)
         {
             string material = string.Join(";", lines
                 .Select(l => $"{l.Position.AccountId.ToLowerInvariant()}|{l.Position.InstrumentId.ToLowerInvariant()}|"
-                           + l.Quantity.ToString("0.############################", CultureInfo.InvariantCulture))
+                           + l.Quantity.ToString("0.############################", CultureInfo.InvariantCulture)
+                           + string.Concat(l.Cancels.Select(o => $"|{o.Id}").OrderBy(id => id, StringComparer.Ordinal)))
                 .OrderBy(s => s, StringComparer.Ordinal));
             byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes($"{venueFilter?.Trim().ToLowerInvariant()}#{material}"));
             return $"REDUCE-{lines.Count}-{Convert.ToHexString(hash)[..6]}";

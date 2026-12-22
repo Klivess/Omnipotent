@@ -124,6 +124,95 @@ namespace Omnipotent.Tests.AuditFixes.R04_FirmCore
             Assert.Equal(1, venue.Submissions);
         }
 
+        private VenueOrderSnapshot AtVenue(string id, decimal quantity, decimal filled, OrderStatus status) => new()
+        {
+            Venue = VenueId.Trading212, VenueOrderId = id, VenueSymbol = "AAPL_US_EQ", Side = OrderSide.Sell,
+            Quantity = quantity, FilledQuantity = filled, AverageFillPrice = filled > 0m ? 100m : null, Status = status
+        };
+
+        private async Task<FirmPosition> HoldWithARestingExitAsync()
+        {
+            await HoldAsync(5m);
+            var exit = Stored("exit", OrderSide.Sell, 5m, FirmOrderState.Working);
+            exit.VenueOrderId = "v-exit";
+            await orders.UpsertAsync(exit);
+            service.CancelCheckInterval = TimeSpan.Zero;
+            emergency.EnterSafeMode("breach", "risk-engine", automatic: true);
+            return Assert.Single(ledger.Positions);
+        }
+
+        private Task<(OrderSubmissionResult? Result, string? Refusal)> ReduceAsync(FirmPosition position) => service.ReduceAsync(position, 5m, quantity => new TradeProposal
+        {
+            Id = Guid.NewGuid().ToString("N"), InstrumentId = apple, Venue = VenueId.Trading212, Environment = TradingEnvironment.Live,
+            AccountId = "trading212-live", Side = OrderSide.Sell, Type = OrderType.Market, Quantity = quantity, DecisionPrice = 40m,
+            Authority = ExecutionAuthority.Automated
+        }, "klives");
+
+        [Fact]
+        public async Task TheReductionTakesARestingExitBack_ThenCloses()
+        {
+            var position = await HoldWithARestingExitAsync();
+            Assert.Equal("exit", Assert.Single(await service.ListClosesAsync(apple, VenueId.Trading212, TradingEnvironment.Live, 5m)).Id);
+            // The venue takes a moment to show it gone, and nothing may be sent before that.
+            int asked = 0;
+            venue.Snapshot = id =>
+            {
+                if (id != "v-exit") return AtVenue(id, 5m, 0m, OrderStatus.Open);
+                Assert.Equal(0, venue.Submissions);
+                return AtVenue(id, 5m, 0m, ++asked < 3 ? OrderStatus.Open : OrderStatus.Cancelled);
+            };
+            var (result, refusal) = await ReduceAsync(position);
+            Assert.Null(refusal);
+            Assert.True(result!.Submitted, result.Decision.Summary);
+            Assert.Equal(5m, result.Order!.Quantity);
+            Assert.Equal(1, venue.Submissions);
+            Assert.Equal(FirmOrderState.Cancelled, (await orders.GetAsync("exit"))!.State);
+        }
+
+        [Fact]
+        public async Task TheReductionClosesOnlyWhatACancelledExitLeft()
+        {
+            var position = await HoldWithARestingExitAsync();
+            venue.Snapshot = id => id == "v-exit" ? AtVenue(id, 5m, 2m, OrderStatus.Cancelled) : AtVenue(id, 3m, 0m, OrderStatus.Open);
+            var (result, refusal) = await ReduceAsync(position);
+            Assert.Null(refusal);
+            Assert.True(result!.Submitted, result.Decision.Summary);
+            Assert.Equal(3m, result.Order!.Quantity);
+        }
+
+        [Fact]
+        public async Task TheReductionSendsNothing_WhileAnExitMayStillFill()
+        {
+            var position = await HoldWithARestingExitAsync();
+            venue.Snapshot = id => AtVenue(id, 5m, 0m, OrderStatus.Open);
+            var (result, refusal) = await ReduceAsync(position);
+            Assert.Null(result);
+            Assert.Contains("not confirmed", refusal);
+            Assert.Equal(0, venue.Submissions);
+
+            // One whose outcome is unknown may have sold it all already.
+            var lost = (await orders.GetAsync("exit"))!;
+            lost.State = FirmOrderState.Unknown;
+            await orders.UpsertAsync(lost);
+            (result, refusal) = await ReduceAsync(position);
+            Assert.Null(result);
+            Assert.Contains("outcome is unknown", refusal);
+            Assert.Equal(0, venue.Submissions);
+        }
+
+        [Fact]
+        public async Task TheReducePreviewNamesTheOrdersItCancels()
+        {
+            var position = await HoldWithARestingExitAsync();
+            FirmRoutes.ReducePlanLine Line(params FirmOrder[] cancels) => new()
+            {
+                Position = position, DisplayName = "AAPL", Quantity = 5m, Price = 100m, Cancels = cancels
+            };
+            var with = new[] { Line((await orders.GetAsync("exit"))!) };
+            Assert.Contains("cancelled first: 1 for 5 of AAPL on trading212-live", FirmRoutes.ReduceWarning(with));
+            Assert.NotEqual(FirmRoutes.ReduceToken(null, with), FirmRoutes.ReduceToken(null, new[] { Line() }));
+        }
+
         // ── I0385: controls across a restart ──────────────────────────────────────
 
         private static async Task UntilAsync(Func<Task<bool>> met)
@@ -190,6 +279,38 @@ namespace Omnipotent.Tests.AuditFixes.R04_FirmCore
             Assert.Equal("old", Assert.Single(controls.Active).Reason);
         }
 
+        [Fact]
+        public async Task AChangeQueuedWhileTheStoredControlsAreRead_KeepsThem()
+        {
+            var settings = new FirmSettingsRepository(db);
+            await settings.SetAsync(EmergencyStateStore.SettingKey, new EmergencyControlsState
+            {
+                Switches = { new KillSwitch { Kind = KillScopeKind.Firm, Reason = "old", TriggeredBy = "klives" } }
+            });
+            var controls = new EmergencyControls();
+            var store = new EmergencyStateStore(controls, settings);
+            var save = controls.Persist!;
+            var saved = new TaskCompletionSource();
+            controls.Persist = async state =>
+            {
+                // Starts, and waits for the gate, with a state taken before the stored one was restored.
+                var saving = save(state);
+                saved.TrySetResult();
+                await saving;
+            };
+
+            await store.gate.WaitAsync();
+            var restoring = store.RestoreAsync();
+            controls.Engage(new KillSwitch { Kind = KillScopeKind.Venue, Scope = "Kraken", Reason = "new", TriggeredBy = "klives" });
+            await saved.Task;
+            store.gate.Release();
+            await restoring;
+
+            await UntilAsync(async () => (await settings.GetAsync<EmergencyControlsState>(EmergencyStateStore.SettingKey))!.Switches.Any(s => s.Reason == "new"));
+            Assert.Equal(new[] { "new", "old" },
+                (await settings.GetAsync<EmergencyControlsState>(EmergencyStateStore.SettingKey))!.Switches.Select(s => s.Reason).Order());
+        }
+
         // ── I0367: firm limits over live sessions ─────────────────────────────────
 
         private sealed class Router : IOrderRouter
@@ -202,7 +323,8 @@ namespace Omnipotent.Tests.AuditFixes.R04_FirmCore
                 return Task.FromResult(new OrderIntent
                 {
                     Id = Guid.NewGuid().ToString("N"), IntentId = request.IntentId, DeploymentId = deploymentId,
-                    Request = request, Status = Answer, PlacedUtc = DateTime.UtcNow
+                    Request = request, Status = Answer, PlacedUtc = DateTime.UtcNow,
+                    ExchangeOrderId = Answer == OrderStatus.Rejected ? null : "T" + Placed.Count
                 });
             }
             public Task CancelOrderAsync(OrderIntent intent, CancellationToken ct = default) => Task.CompletedTask;
@@ -222,7 +344,9 @@ namespace Omnipotent.Tests.AuditFixes.R04_FirmCore
                 GrossExposure = 2_000m, ExposureByVenue = new() { [VenueId.Kraken] = 500m }, RatesToReporting = new() { ["USD"] = 0.5m }
             };
             var refused = new List<string>();
-            var guard = new SessionExposureGuard(() => limits, instruments, (_, _) => Task.FromResult(100m), _ => Task.FromResult(firm),
+            SessionExposureGuard guard = null!;
+            guard = new SessionExposureGuard(() => limits, instruments, (_, _) => Task.FromResult(100m),
+                _ => { guard.Observe(firm, SessionLimitsTests.KrakenRead(), Array.Empty<VenueMarginPosition>()); return Task.CompletedTask; },
                 what => { refused.Add(what); return Task.CompletedTask; });
             var inner = new Router();
             var controls = new EmergencyControls();
@@ -250,8 +374,8 @@ namespace Omnipotent.Tests.AuditFixes.R04_FirmCore
             Assert.Equal(OrderStatus.Open, await Send(OrderSide.Buy, 4m));
             Assert.Equal(OrderStatus.Rejected, await Send(OrderSide.Buy, 1m));
 
-            // A valuation that includes all of that replaces the running count.
-            guard.Observe(firm, DateTime.UtcNow.AddSeconds(1));
+            // A reading that includes all of that replaces the running count.
+            Assert.True(guard.Observe(firm, SessionLimitsTests.KrakenRead(DateTime.UtcNow.AddSeconds(1)), Array.Empty<VenueMarginPosition>()));
             Assert.Equal(OrderStatus.Open, await Send(OrderSide.Buy, 4m));
         }
 

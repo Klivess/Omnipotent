@@ -1,5 +1,6 @@
 using Omnipotent.Services.OmniTrader.Contracts;
 using Omnipotent.Services.OmniTrader.Instruments;
+using Omnipotent.Services.OmniTrader.Ledger;
 using Omnipotent.Services.OmniTrader.Venues;
 
 namespace Omnipotent.Services.OmniTrader.Risk
@@ -9,130 +10,266 @@ namespace Omnipotent.Services.OmniTrader.Risk
     /// go straight to Kraken rather than through the order service, so those limits never saw them.
     ///
     /// Only the part of an order that adds exposure is measured, and only the order that would pass a limit
-    /// is refused: the session stays armed. It works from the firm's last scheduled valuation plus what
-    /// sessions have sent since, because valuing every venue takes longer than a strategy may wait. Cash is
-    /// not checked here: Kraken refuses an order the account cannot pay for. Loss and drawdown limits
-    /// reach sessions through safe mode.
+    /// is refused: the session stays armed. It works from the last reading (<see cref="Observe"/>) plus what
+    /// sessions have sent since, because reading every venue takes longer than a strategy may wait. A
+    /// reading is the firm's valuation and what that does not contain: Kraken's margin positions, and the
+    /// orders sessions have resting there. Where timing leaves a doubt, something is counted twice until the
+    /// next reading rather than not at all. Cash is not checked here: Kraken refuses an order the account
+    /// cannot pay for. Loss and drawdown limits reach sessions through safe mode.
     /// </summary>
     public sealed class SessionExposureGuard
     {
-        /// <summary>Valuations come every five minutes; one much older is no longer a measurement.</summary>
-        private static readonly TimeSpan MaxStateAge = TimeSpan.FromMinutes(20);
+        /// <summary>Readings come every five minutes; one much older is no longer a measurement.</summary>
+        private static readonly TimeSpan MaxReadingAge = TimeSpan.FromMinutes(20);
+        /// <summary>How long after its answer was lost an order may still turn up at the venue.</summary>
+        private static readonly TimeSpan LateArrival = TimeSpan.FromMinutes(2);
 
         private readonly Func<RiskLimits> limits;
         private readonly InstrumentMaster instruments;
         private readonly Func<string, CancellationToken, Task<decimal>> price;
-        private readonly Func<CancellationToken, Task<RiskPortfolioState>> value;
+        private readonly Func<CancellationToken, Task> read;
         private readonly Func<string, Task>? onRefused;
-        private readonly SemaphoreSlim valuing = new(1, 1);
+        private readonly SemaphoreSlim reading = new(1, 1);
         private readonly object sync = new();
-        private (RiskPortfolioState Portfolio, DateTime AtUtc)? last;
+        private Reading? last;
         private readonly List<Change> changes = new();
 
-        /// <summary>Exposure an order added or took off that the last valuation may not include.</summary>
+        /// <summary>Exposure an order added or took off since the last reading.</summary>
         public sealed class Change
         {
-            internal DateTime AtUtc { get; init; }
+            internal string IntentId { get; init; } = "";
+            /// <summary>What the order adds, and what that is worth in the reporting currency; negative for a close.</summary>
+            internal decimal Quantity { get; init; }
             internal decimal Notional { get; init; }
+            /// <summary>Null while the order is on its way.</summary>
+            internal DateTime? AnsweredUtc { get; set; }
+            internal string? ExchangeOrderId { get; set; }
+            /// <summary>How much of <see cref="Quantity"/> the last reading does not have.</summary>
+            internal decimal Remaining { get; set; }
+            internal decimal FilledAtReading { get; set; }
+            internal decimal Counted => Quantity == 0m ? Notional : Notional * Remaining / Quantity;
         }
 
+        private sealed record Reading(RiskPortfolioState Portfolio, DateTime TakenUtc,
+            IReadOnlyList<(string Currency, decimal Amount)> Beyond, IReadOnlyList<OrderRequest> Resting);
+
+        /// <param name="read">Reads everything now and hands it to <see cref="Observe"/>, for when the
+        /// scheduled readings have stopped or failed.</param>
         public SessionExposureGuard(Func<RiskLimits> limits, InstrumentMaster instruments,
-            Func<string, CancellationToken, Task<decimal>> price, Func<CancellationToken, Task<RiskPortfolioState>> value,
+            Func<string, CancellationToken, Task<decimal>> price, Func<CancellationToken, Task> read,
             Func<string, Task>? onRefused = null)
         {
             this.limits = limits;
             this.instruments = instruments;
             this.price = price;
-            this.value = value;
+            this.read = read;
             this.onRefused = onRefused;
         }
 
-        /// <summary>Take a valuation built after a reconciliation that started at <paramref name="reconciledFromUtc"/>:
-        /// what sessions did before then is in the book it values.</summary>
-        public void Observe(RiskPortfolioState portfolio, DateTime reconciledFromUtc)
+        /// <summary>
+        /// Take a new reading: a valuation, the Kraken reconciliation its book comes from, and the margin
+        /// positions read after that. False, and nothing changes, when Kraken did not tell everything: then
+        /// what sessions sent goes on counting. An order is dropped once it was answered before the
+        /// reconciliation began and is not working any more, because what it filled is in what was read since.
+        /// </summary>
+        public bool Observe(RiskPortfolioState portfolio, ReconciliationRun? kraken, IReadOnlyList<VenueMarginPosition>? margin)
         {
+            if (kraken == null || kraken.Error != null || margin == null
+                || !kraken.CheckedKinds.Contains(BreakKind.Position) || !kraken.CheckedKinds.Contains(BreakKind.Order)) return false;
+
+            var beyond = margin.Select(p => (p.QuoteCurrency, p.Notional)).ToList();
+            foreach (var (instrumentId, value) in kraken.UnbookedValue)
+                beyond.Add((instruments.Get(instrumentId)?.QuoteCurrency ?? "USD", value));
+
             lock (sync)
             {
-                last = (portfolio, DateTime.UtcNow);
-                changes.RemoveAll(c => c.AtUtc < reconciledFromUtc);
+                changes.RemoveAll(c =>
+                {
+                    // Closes: the positions may have been read after one, so none is taken off twice.
+                    if (c.Notional < 0m) return true;
+                    if (kraken.Working.FirstOrDefault(o => IsOrder(o, c)) is { } working)
+                    {
+                        c.FilledAtReading = working.FilledQuantity;
+                        c.Remaining = Math.Min(c.Quantity, Math.Max(0m, working.Quantity - working.FilledQuantity));
+                        return false;
+                    }
+                    if (c.AnsweredUtc is not { } answered || answered >= kraken.StartedUtc) return false;
+                    return c.ExchangeOrderId != null || answered + LateArrival < kraken.StartedUtc;
+                });
+                var resting = kraken.EngineWorking.Where(o => !changes.Any(c => IsOrder(o, c)));
+                last = new Reading(portfolio, DateTime.UtcNow, beyond, AddingExposure(resting, margin));
             }
+            return true;
+        }
+
+        private static bool IsOrder(VenueOrderSnapshot order, Change change)
+        {
+            // Kraken may give a client id back with dashes.
+            static string Bare(string? id) => (id ?? "").Replace("-", "").ToLowerInvariant();
+            return change.ExchangeOrderId != null ? order.VenueOrderId == change.ExchangeOrderId
+                : Bare(order.ClientReference) == Bare(change.IntentId);
+        }
+
+        /// <summary>
+        /// The parts of resting orders that would add exposure, for orders that were not admitted here: those
+        /// from before a restart, and stops. On spot that is every buy. On margin it is what goes beyond
+        /// closing the open position.
+        /// </summary>
+        private static List<OrderRequest> AddingExposure(IEnumerable<VenueOrderSnapshot> resting, IReadOnlyList<VenueMarginPosition> margin)
+        {
+            var open = margin.GroupBy(p => (p.BaseAsset, p.QuoteCurrency)).ToDictionary(g => g.Key, g => g.Sum(p => p.Quantity));
+            var adding = new List<OrderRequest>();
+            foreach (var order in resting)
+            {
+                decimal left = order.Quantity - order.FilledQuantity;
+                var pair = KrakenVenueAdapter.SplitPair(order.VenueSymbol);
+                if (order.OnMargin)
+                {
+                    decimal position = open.GetValueOrDefault(pair);
+                    decimal closing = Math.Min(left, Math.Max(0m, order.Side == OrderSide.Sell ? position : -position));
+                    if (closing > 0m) open[pair] = position + (order.Side == OrderSide.Sell ? -closing : closing);
+                    left -= closing;
+                }
+                else if (order.Side == OrderSide.Sell) continue;
+                if (left <= 0m) continue;
+                adding.Add(new OrderRequest
+                {
+                    IntentId = order.VenueOrderId, Side = order.Side, Type = OrderType.Limit, Qty = left, LimitPrice = order.Price,
+                    Symbol = pair.BaseAsset + (pair.Quote == "USD" ? "USDT" : pair.Quote)
+                });
+            }
+            return adding;
         }
 
         /// <summary>
         /// Admit an order that adds <paramref name="addedQuantity"/> to what its session holds, or say why
-        /// not. An admitted order counts until a valuation includes it; <see cref="Release"/> takes it back
-        /// when the venue refuses it.
+        /// not. The caller reports what became of an admitted order with <see cref="Answered"/>.
         /// </summary>
         public async Task<(Change? Admitted, string? Refusal)> AdmitAsync(OrderRequest request, decimal addedQuantity, CancellationToken ct = default)
         {
             if (addedQuantity <= 0m) return (null, null);
-            decimal? notional;
-            RiskPortfolioState? portfolio;
-            try
+            string? refusal = null;
+            while (refusal == null)
             {
-                portfolio = await CurrentAsync(ct);
-                notional = portfolio == null ? null : await NotionalAsync(request, addedQuantity, portfolio, ct);
-            }
-            catch (Exception) when (!ct.IsCancellationRequested) { portfolio = null; notional = null; }
-            if (portfolio == null || notional == null)
-                return (null, "the firm's exposure cannot be measured right now, so its limits cannot be checked");
-
-            string refusal;
-            lock (sync)
-            {
-                var cap = limits();
-                decimal since = changes.Sum(c => c.Notional);
-                decimal gross = portfolio.GrossExposure + since + notional.Value;
-                decimal venue = portfolio.ExposureByVenue.GetValueOrDefault(VenueId.Kraken) + since + notional.Value;
-                if (gross <= cap.MaxGrossExposure && venue <= cap.MaxVenueExposure)
+                Reading? current = null;
+                decimal? notional = null, beyond = null;
+                string why = "";
+                try
                 {
-                    var change = new Change { AtUtc = DateTime.UtcNow, Notional = notional.Value };
-                    changes.Add(change);
-                    return (change, null);
+                    current = await CurrentAsync(ct);
+                    if (current != null)
+                    {
+                        notional = await NotionalAsync(request, addedQuantity, current.Portfolio, ct);
+                        beyond = await BeyondAsync(current, ct);
+                    }
                 }
-                refusal = gross > cap.MaxGrossExposure
-                    ? $"gross exposure would reach {gross:F2} (firm limit {cap.MaxGrossExposure:F2})"
-                    : $"exposure at Kraken would reach {venue:F2} (firm limit {cap.MaxVenueExposure:F2})";
+                catch (Exception ex) when (!ct.IsCancellationRequested) { why = $" ({ex.Message})"; }
+                if (current == null || notional == null || beyond == null)
+                    return (null, "the firm's exposure cannot be measured right now, so its limits cannot be checked" + why);
+
+                lock (sync)
+                {
+                    // A reading that came in meanwhile dropped changes that this one does not contain.
+                    if (!ReferenceEquals(last, current)) continue;
+                    var cap = limits();
+                    decimal atVenue = current.Portfolio.ExposureByVenue.GetValueOrDefault(VenueId.Kraken);
+                    // Closes make no more room than there was exposure at Kraken.
+                    decimal more = Math.Max(-atVenue, beyond.Value + changes.Sum(c => c.Counted)) + notional.Value;
+                    decimal gross = current.Portfolio.GrossExposure + more;
+                    decimal venue = atVenue + more;
+                    if (gross <= cap.MaxGrossExposure && venue <= cap.MaxVenueExposure)
+                    {
+                        var change = new Change { IntentId = request.IntentId, Quantity = addedQuantity, Remaining = addedQuantity, Notional = notional.Value };
+                        changes.Add(change);
+                        return (change, null);
+                    }
+                    refusal = gross > cap.MaxGrossExposure
+                        ? $"gross exposure would reach {gross:F2} (firm limit {cap.MaxGrossExposure:F2})"
+                        : $"exposure at Kraken would reach {venue:F2} (firm limit {cap.MaxVenueExposure:F2})";
+                }
             }
             if (onRefused != null) try { await onRefused($"{request.Side} {addedQuantity:0.########} {request.Symbol}: {refusal}"); } catch { }
             return (null, refusal);
         }
 
-        public void Release(Change change) { lock (sync) changes.Remove(change); }
-
-        /// <summary>A market order that closed exposure makes room at once. A resting stop or limit has not
-        /// closed anything yet, so it does not.</summary>
-        public async Task NoteReductionAsync(OrderRequest request, CancellationToken ct = default)
+        /// <summary>What became of an admitted order; null when that is unknown. One the venue refused gives its
+        /// room back, any other counts until a reading shows where it went.</summary>
+        public void Answered(Change change, OrderIntent? answer)
         {
-            if (request.Type != OrderType.Market) return;
-            RiskPortfolioState? portfolio;
-            lock (sync) portfolio = last?.Portfolio;
-            if (portfolio == null) return;
-            try
+            lock (sync)
             {
-                if (await NotionalAsync(request, request.Qty, portfolio, ct) is { } notional)
-                    lock (sync) changes.Add(new Change { AtUtc = DateTime.UtcNow, Notional = -notional });
+                if (answer?.Status is OrderStatus.Rejected or OrderStatus.Cancelled) { changes.Remove(change); return; }
+                change.ExchangeOrderId = string.IsNullOrEmpty(answer?.ExchangeOrderId) ? null : answer.ExchangeOrderId;
+                change.AnsweredUtc = DateTime.UtcNow;
             }
-            catch (Exception) { /* the next valuation shows it */ }
         }
 
-        private async Task<RiskPortfolioState?> CurrentAsync(CancellationToken ct)
+        public bool Counts(string? exchangeOrderId)
+        {
+            lock (sync) return exchangeOrderId != null && changes.Any(c => c.ExchangeOrderId == exchangeOrderId);
+        }
+
+        /// <summary>An order was cancelled after <paramref name="filledQuantity"/> of it had filled: only what
+        /// filled since the last reading still counts.</summary>
+        public void Cancelled(string exchangeOrderId, decimal filledQuantity)
+        {
+            lock (sync)
+                foreach (var c in changes.Where(c => c.ExchangeOrderId == exchangeOrderId))
+                    c.Remaining = Math.Min(c.Remaining, Math.Max(0m, filledQuantity - c.FilledAtReading));
+        }
+
+        /// <summary>A market order that closed exposure makes room at once. A resting stop or limit has not
+        /// closed anything yet, so it does not; nor does one sent before the last reading, which may
+        /// show the position without it already.</summary>
+        public async Task NoteReductionAsync(OrderRequest request, DateTime sentUtc, CancellationToken ct = default)
+        {
+            if (request.Type != OrderType.Market) return;
+            Reading? current;
+            lock (sync) current = last;
+            if (current == null || sentUtc <= current.TakenUtc) return;
+            try
+            {
+                if (await NotionalAsync(request, request.Qty, current.Portfolio, ct) is { } notional)
+                    lock (sync)
+                        if (ReferenceEquals(last, current)) changes.Add(new Change { IntentId = request.IntentId, Notional = -notional });
+            }
+            catch (Exception) { /* the next reading shows it */ }
+        }
+
+        private async Task<Reading?> CurrentAsync(CancellationToken ct)
         {
             if (Fresh() is { } known) return known;
-            await valuing.WaitAsync(ct);
+            await reading.WaitAsync(ct);
             try
             {
                 if (Fresh() is { } since) return since;
-                var portfolio = await value(ct);
-                lock (sync) last = (portfolio, DateTime.UtcNow);
-                return portfolio;
+                await read(ct);
+                return Fresh();
             }
-            finally { valuing.Release(); }
+            finally { reading.Release(); }
         }
 
-        private RiskPortfolioState? Fresh()
+        private Reading? Fresh()
         {
-            lock (sync) return last is { } l && DateTime.UtcNow - l.AtUtc < MaxStateAge ? l.Portfolio : null;
+            lock (sync) return last is { } l && DateTime.UtcNow - l.TakenUtc < MaxReadingAge ? l : null;
+        }
+
+        /// <summary>What a reading holds that its valuation does not, in the reporting currency; null when a part
+        /// cannot be priced or converted.</summary>
+        private async Task<decimal?> BeyondAsync(Reading current, CancellationToken ct)
+        {
+            decimal total = 0m;
+            foreach (var (currency, amount) in current.Beyond)
+            {
+                if (await ConvertAsync(amount, currency, current.Portfolio, ct) is not { } converted) return null;
+                total += converted;
+            }
+            foreach (var order in current.Resting)
+            {
+                if (await NotionalAsync(order, order.Qty, current.Portfolio, ct) is not { } notional) return null;
+                total += notional;
+            }
+            return total;
         }
 
         /// <summary>In the reporting currency, as the limits are; null when it cannot be priced or converted.</summary>
@@ -144,10 +281,16 @@ namespace Omnipotent.Services.OmniTrader.Risk
             if (unit <= 0m) return null;
             string quote = instruments.Resolve(request.Symbol, VenueId.Kraken)?.QuoteCurrency
                 ?? InstrumentMaster.SplitEnginePair(request.Symbol).Quote;
+            return await ConvertAsync(quantity * unit, quote, portfolio, ct);
+        }
+
+        private async Task<decimal?> ConvertAsync(decimal amount, string quote, RiskPortfolioState portfolio, CancellationToken ct)
+        {
+            if (amount == 0m) return 0m;
             // The valuation carries money rates only, so a pair quoted in bitcoin goes through dollars.
-            if (quote == "BTC") { unit *= await price("BTCUSDT", ct); quote = "USD"; }
-            return unit > 0m && portfolio.RatesToReporting.TryGetValue(RiskPortfolioState.CurrencyKey(quote), out var rate) && rate > 0m
-                ? quantity * unit * rate : null;
+            if (quote == "BTC") { amount *= await price("BTCUSDT", ct); quote = "USD"; }
+            return amount > 0m && portfolio.RatesToReporting.TryGetValue(RiskPortfolioState.CurrencyKey(quote), out var rate) && rate > 0m
+                ? amount * rate : null;
         }
     }
 }

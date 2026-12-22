@@ -255,6 +255,18 @@ namespace Omnipotent.Services.OmniTrader.Ledger
         /// </summary>
         public HashSet<BreakKind> CheckedKinds { get; init; } = new();
 
+        /// <summary>Every order the venue had working, read before its positions: one that is not here had
+        /// filled or gone by then. Filled only when <see cref="CheckedKinds"/> has Order.</summary>
+        [Newtonsoft.Json.JsonIgnore]
+        public List<VenueOrderSnapshot> Working { get; } = new();
+        /// <summary>Those of <see cref="Working"/> that live engine sessions placed.</summary>
+        [Newtonsoft.Json.JsonIgnore]
+        public List<VenueOrderSnapshot> EngineWorking { get; } = new();
+        /// <summary>What the venue holds beyond a book quantity this run left as it was, by instrument, at
+        /// the current price in the instrument's quote currency.</summary>
+        [Newtonsoft.Json.JsonIgnore]
+        public Dictionary<string, decimal> UnbookedValue { get; } = new(StringComparer.OrdinalIgnoreCase);
+
         public int MaterialBreaks => Breaks.Count(b => b.Material) + CarriedMaterialBreaks;
     }
 }

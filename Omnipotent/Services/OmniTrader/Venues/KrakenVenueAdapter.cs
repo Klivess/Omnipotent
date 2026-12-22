@@ -285,6 +285,10 @@ namespace Omnipotent.Services.OmniTrader.Venues
             try
             {
                 var open = await router.QueryPrivateAsync("/0/private/OpenOrders", null, ct);
+                // An error answer lists no orders. Reported as an empty book, everything resting would be
+                // taken for filled or gone.
+                if (open["error"] is JArray { Count: > 0 } errors)
+                    throw new InvalidOperationException("Kraken OpenOrders: " + string.Join(", ", errors));
                 if (open["result"]?["open"] is JObject orders)
                     foreach (var p in orders.Properties())
                         if (p.Value is JObject o) list.Add(ToSnapshot(p.Name, o));
@@ -293,6 +297,43 @@ namespace Omnipotent.Services.OmniTrader.Venues
             catch (Exception ex) { MarkChannel(privateHealth, false, ex.Message); throw; }
             return list;
         }
+
+        /// <summary>The account's open margin positions, which only leveraged live sessions open. They are no part
+        /// of the balances, so <see cref="GetPositionsAsync"/> does not have them.</summary>
+        public async Task<IReadOnlyList<VenueMarginPosition>> GetMarginPositionsAsync(CancellationToken ct = default)
+            => ParseMarginPositions(await router.QueryPrivateAsync("/0/private/OpenPositions",
+                new Dictionary<string, string> { ["docalcs"] = "true" }, ct));
+
+        /// <summary>An OpenPositions answer. Pure, for tests. Throws when it is an error.</summary>
+        internal static IReadOnlyList<VenueMarginPosition> ParseMarginPositions(JObject response)
+        {
+            if (response["error"] is JArray { Count: > 0 } errors)
+                throw new InvalidOperationException("Kraken OpenPositions: " + string.Join(", ", errors));
+            // An account with none may answer with an empty list instead of an object.
+            if (response["result"] is JArray { Count: 0 }) return Array.Empty<VenueMarginPosition>();
+            if (response["result"] is not JObject result) throw new InvalidOperationException("Kraken OpenPositions: the answer has no result");
+            var list = new List<VenueMarginPosition>();
+            foreach (var o in result.Properties().Select(p => p.Value).OfType<JObject>())
+            {
+                decimal volume = ParseDec(o["vol"]), left = volume - ParseDec(o["vol_closed"]);
+                if (left <= 0m) continue;
+                var (asset, quote) = SplitPair((string?)o["pair"] ?? "");
+                decimal value = Math.Abs(ParseDec(o["value"]));
+                list.Add(new VenueMarginPosition
+                {
+                    BaseAsset = asset,
+                    QuoteCurrency = quote,
+                    Quantity = string.Equals((string?)o["type"], "sell", StringComparison.OrdinalIgnoreCase) ? -left : left,
+                    // Without a current value, what it was opened at.
+                    Notional = value > 0m ? value : ParseDec(o["cost"]) * left / volume
+                });
+            }
+            return list;
+        }
+
+        /// <summary>A pair in any of Kraken's spellings (XBTUSD, XXBTZUSD) as base asset and quote currency.</summary>
+        internal static (string BaseAsset, string Quote) SplitPair(string pair)
+            => (NormalizeAsset(GuessBaseAsset(pair)), NormalizeAsset(GuessQuoteAsset(pair) ?? "USD"));
 
         /// <summary>
         /// Orders by Kraken txid, or — for a submission whose outcome is unknown and so has no txid —
@@ -444,7 +485,9 @@ namespace Omnipotent.Services.OmniTrader.Venues
                 ClientReference = (string?)o["cl_ord_id"] ?? (string?)o["userref"],
                 ParentVenueOrderId = (string?)o["refid"],
                 CreatedUtc = ParseKrakenTime(o["opentm"]),
-                Reason = (string?)o["reason"]
+                Reason = (string?)o["reason"],
+                Price = ParseDec(descr?["price"]) is > 0m and var price ? price : null,
+                OnMargin = (string?)descr?["leverage"] is { Length: > 0 } leverage && leverage != "none"
             };
         }
 

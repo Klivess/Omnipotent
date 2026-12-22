@@ -63,10 +63,13 @@ namespace Omnipotent.Services.OmniTrader.Execution
             var (admitted, refusal) = await guard.AdmitAsync(request, added, ct);
             if (refusal != null) return Refuse(deploymentId, request, "Blocked by firm limits", refusal);
 
-            // A throw leaves the order's outcome unknown, so it goes on counting.
-            var intent = await inner.PlaceOrderAsync(deploymentId, request, ct);
-            if (intent.Status == OrderStatus.Rejected) { if (admitted != null) guard.Release(admitted); }
-            else if (added == 0m) await guard.NoteReductionAsync(request, ct);
+            var sentUtc = DateTime.UtcNow;
+            OrderIntent? intent = null;
+            try { intent = await inner.PlaceOrderAsync(deploymentId, request, ct); }
+            finally { if (admitted != null) guard.Answered(admitted, intent); }
+            // A close whose outcome is unknown has made no room yet.
+            if (added == 0m && intent.Status is not (OrderStatus.Rejected or OrderStatus.Cancelled or OrderStatus.Pending))
+                await guard.NoteReductionAsync(request, sentUtc, ct);
             return intent;
         }
 
@@ -85,8 +88,20 @@ namespace Omnipotent.Services.OmniTrader.Execution
             };
         }
 
-        public Task CancelOrderAsync(OrderIntent intent, CancellationToken ct = default)
-            => inner.CancelOrderAsync(intent, ct);
+        public async Task CancelOrderAsync(OrderIntent intent, CancellationToken ct = default)
+        {
+            await inner.CancelOrderAsync(intent, ct);
+            if (intent.Status != OrderStatus.Cancelled || exposure == null) return;
+            // Its room is free again, less what filled before the cancel. If that cannot be read, the next
+            // scheduled reading of the account settles it.
+            try
+            {
+                if (await exposure(ct) is { } guard && guard.Counts(intent.ExchangeOrderId)
+                    && (await inner.QueryFillsAsync(new[] { intent.ExchangeOrderId! }, ct)).FirstOrDefault(f => f.ExchangeOrderId == intent.ExchangeOrderId) is { } fill)
+                    guard.Cancelled(fill.ExchangeOrderId, fill.CumulativeQty);
+            }
+            catch (Exception ex) { log?.Invoke($"[{intent.DeploymentId}] fills of cancelled order {intent.ExchangeOrderId} could not be read: {ex.Message}"); }
+        }
 
         public Task<IReadOnlyList<ExchangeFill>> QueryFillsAsync(IEnumerable<string> exchangeOrderIds, CancellationToken ct = default)
             => inner.QueryFillsAsync(exchangeOrderIds, ct);
