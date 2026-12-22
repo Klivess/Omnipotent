@@ -319,6 +319,32 @@ public sealed class KliveAgentServiceTools
         return sb.ToString();
     }
 
+    /// <summary>Whether a run allowed <paramref name="allowed"/> may make this service or route call, by the class the v2
+    /// engine gives it. Not a service tool's call, or one that names nothing known: allowed, the call itself says what is wrong.</summary>
+    internal static PolicyDecision PolicyFor(string tool, string? argumentsJson, ActionKinds allowed,
+        Func<string, string, (string Path, PermissionDef Permission)?> findRoute)
+    {
+        if (!IsHandled(tool)) return PolicyDecision.Allowed;
+        if (tool == OmniToolCatalog.UniversalApiTool)
+        {
+            string method = (ReadString(argumentsJson, "method") ?? "GET").Trim().ToUpperInvariant();
+            string path = RoutePathOf(ReadString(argumentsJson, "path"));
+            return path.Length > 0 && findRoute(method, path) is { } route
+                ? ActionPolicy.ForSafety(RouteCatalog.Classify(method, route.Path, route.Permission?.Tier ?? PermissionTier.Critical, route.Permission?.Key ?? ""),
+                    $"{method} {route.Path}", "deletes or resets data", allowed)
+                : PolicyDecision.Allowed;
+        }
+        var operation = tool != OmniToolCatalog.UniversalServiceTool
+            ? OmniToolRegistry.Shared.FindOnTool(tool, ReadString(argumentsJson, "op") ?? "")
+            : string.Equals(ReadString(argumentsJson, "op"), "call", StringComparison.OrdinalIgnoreCase)
+                ? OmniToolRegistry.Shared.FindOnService(ReadString(argumentsJson, "service") ?? "", ReadString(argumentsJson, "method") ?? "")
+                : null;
+        return operation == null ? PolicyDecision.Allowed
+            : ActionPolicy.ForOperation(operation.ToolName, operation.Op, operation.Mutating, operation.Destructive, allowed);
+    }
+
+    internal PolicyDecision PolicyFor(string tool, string? argumentsJson, ActionKinds allowed) => PolicyFor(tool, argumentsJson, allowed, FindRoute);
+
     private (string Path, PermissionDef Permission)? FindRoute(string method, string path)
     {
         try
@@ -414,7 +440,7 @@ public sealed class KliveAgentServiceTools
 
     private static readonly AsyncLocal<bool> preApproved = new();
 
-    /// <summary>Around a service call a v2 run's policy already allowed (Klives, 29 Nov 2026: his request is the
+    /// <summary>Around a service call a run's policy already allowed (Klives, 29 Nov 2026: his request is the
     /// approval; ask only before deleting, spending or messaging someone he didn't name), so the bridge doesn't
     /// ask him again for an op he asked for. Flows only into the calls awaited inside the scope.</summary>
     internal static IDisposable PreApprove()

@@ -19,12 +19,10 @@ internal sealed record PolicyDecision(PolicyVerdict Verdict, string? Reason)
 /// v1 stopped to ask about everything ("Want me to…?" ended 30 % of its replies) while its real gates
 /// blocked things he had asked for.
 ///
-/// Asking means an instruction: a clause that starts with the verb ("delete the old logs", "can you sell it"),
-/// not the word anywhere ("how are my orders doing?" asks for nothing), nor one in a question or a ban
-/// (<see cref="InstructionReader"/>). Whose words the goal holds, what a scheduled instruction asks for, and what a
-/// "yes" to a held action allows, is <see cref="V2RunAuthority"/>'s part.
+/// What a run was asked for is a set of <see cref="ActionKinds"/>: what Klives typed in it, or what the scheduled task
+/// behind it was given when it was made (<see cref="V2RunAuthority"/>). The policy never reads text for permission.
 ///
-/// Hard lines that no goal unlocks: writing under the source tree or the server build (he said: no editing
+/// Hard lines that no request unlocks: writing under the source tree or the server build (he said: no editing
 /// source and rebuilding), starting the update that rebuilds and restarts the server, changing KliveAgent's own permissions, policy or audit, and serving anything on
 /// all network interfaces (in October a password was served that way).
 /// </summary>
@@ -32,63 +30,31 @@ internal static class ActionPolicy
 {
     private const RegexOptions Words = RegexOptions.IgnoreCase | RegexOptions.Compiled;
 
-    // After a verb that is also a noun, words that make it the noun ("order history", "sell pressure", "post count").
-    private const string NotANoun = @"(?!\s+(?:history|counts?|status(?:es)?|lists?|logs?|values?|rates?|volumes?|sizes?|ids?|numbers?|stats|statistics|flow|details?|limits?|types?|signals?|orders|pressure|side|walls?"
-        + @"|prices?|performance|records?|reports?|summary|summaries|ideas?|engine|is|are|was|were|has|have|had|of|from)\b(?!.*\bto\b))";
-    private static readonly Regex DeleteVerb = new(
-        @"^(?:(?:delete|remove|wipe|purge|uninstall|erase|destroy|revoke|get rid of|free up|nuke|prune|trash|reset|clean(?: up| out)?)\b"
-        + @"|clear\b(?!\s+(?:explanation|answer|summary|up (?:what|why|how)|enough)\b)|drop\b(?!\s+(?:me|us|in|rate|off|\w+ an? (?:message|note|line|dm|e-?mail))\b)|empty (?:the|my|all|out|it|that|this)\b"
-        + @"|(?:start|keep|finish) (?:deleting|removing|clearing|wiping|cleaning)\b|(?:get|i want|i need|have)\b(?!.*\bbeen\b)(?!\s+(?:you|they|we|i|it)\b).{1,60}\b(?:deleted|removed|cleared|wiped)\b)", Words);
-    private static readonly Regex SpendVerb = new(
-        @"^(?:(?:buy|sell|order(?!.*\bby\b)|trade|book|deposit|withdraw|purchase|relist|liquidate)\b" + NotANoun
-        + @"|pay\b(?!\s+attention)|spend\b(?!\s+(?:some |more |a few |an? |the )*(?:time|hours?|minutes?|days?|effort))|transfer\b(?!\s+(?:the |my |these |those |all )*(?:files?|photos?|folders?|images?|videos?|data|logs?))" + NotANoun
-        + @"|check ?out(?=\s+(?:the |my |your )?(?:cart|basket)|\s*$)|list\b.{1,60}?\b(?:for sale|at [£$€]?\d|on (?:steam|the market|csfloat|skinport|ebay|buff)\b)"
-        + @"|(?:start|keep) (?:buying|selling|trading)\b|(?:place|submit|put in|cancel|reject|propose|approve)\b.{1,40}?\b(?:orders?|trades?|bids?)\b|(?:place|submit|put in)\s+(?:(?:an?|the|my|another)\s+)?(?:\w+\s+)?(?:buy|sell)s?\b"
-        + @"|(?:halt|stop|pause|resume|start) (?:all |the |live )*trading\b|(?:hit|pull|trip|engage|release|reset|turn (?:on|off)|enable|disable|switch (?:on|off)|set|raise|lower|change|increase|reduce|enter|leave|exit)\b.{0,40}\b(?:kill ?switch|safe mode|risk limits?|exposure|positions?)\b"
-        + @"|close\b.{0,40}\bpositions?\b|connect\b.{0,40}\b(?:venue|exchange|broker)\b|arm\b|promote\b"
-        + @"|(?:go|(?:deploy|put|take|make|start|turn|set|run)\b.{1,60}?)\s+live\b(?=\s*$|\s+(?:trading|mode|now|again|on)\b))", Words);
-    private static readonly Regex MessageVerb = new(
-        @"^(?:send\b(?!\s+(?:me|us)\b(?!.*\b(?:discord|e-?mail|dm|telegram|whatsapp|sms|text|message|klivechat)\b))"
-        + @"|(?:message|dm|ping|post|email|e-mail|mail|contact|tweet)\b" + NotANoun + @"|text\b(?!\s+(?:in|on|files?|of|from|is|was)\b)"
-        + @"|(?:reply|respond)\b(?!\s+(?:with|in|only|just|briefly|using|as)\b(?!.*\bto (?!me\b|do\b)))" + NotANoun
-        + @"|tell (?!me\b|us\b)|ask (?!me\b|us\b|yourself\b)|let (?!me\b|us\b)\w+(?: \w+)? know\b|say\b(?!\s+(?:what|why|how|if|whether|which|when)\b)|remind (?!me\b|us\b)"
-        + @"|(?:announce|notify|inform|react|broadcast|forward|publish|share)\b|write to (?!(?:the |a |an |my )?(?:files?|disk|logs?|folder|database|db|json|csv|klivecloud)\b)|reach out to\b"
-        + @"|write\b.{0,60}\b(?:e-?mail|message|dm|reply)\b.{0,40}\bto\b|(?:start|keep) (?:sending|messaging|posting)\b|(?:get|have)\b(?!.*\bbeen\b)(?!\s+(?:you|they|we|i|it)\b).{1,60}\b(?:sent|posted)\b)", Words);
+    /// <summary>Holds an action of a kind the run was not asked for.</summary>
+    internal static PolicyDecision ForSafety(ActionSafety safety, string id, string deletes, ActionKinds allowed) => safety switch
+    {
+        ActionSafety.Destructive when !allowed.HasFlag(ActionKinds.Delete) => PolicyDecision.HoldFor($"{id} {deletes}, and the request didn't ask for that"),
+        ActionSafety.Money when !allowed.HasFlag(ActionKinds.Money) => PolicyDecision.HoldFor($"{id} spends or moves money, and the request didn't ask for that"),
+        ActionSafety.Messaging when !allowed.HasFlag(ActionKinds.Message) => PolicyDecision.HoldFor($"{id} sends a message, and the request didn't ask to message anyone"),
+        _ => PolicyDecision.Allowed,
+    };
 
-    internal static bool AsksToDelete(string? goal) => InstructionReader.AsksFor(DeleteVerb, goal);
-    internal static bool AsksToSpend(string? goal) => InstructionReader.AsksFor(SpendVerb, goal, money: true);
-    internal static bool AsksToMessage(string? goal) => InstructionReader.AsksFor(MessageVerb, goal);
-
-    /// <summary>For a route call, from the route's safety class and the goal's words.</summary>
-    public static PolicyDecision ForRoute(RouteEntry route, string goal)
+    /// <summary>For a route call, from the route's safety class and what the run was asked for.</summary>
+    public static PolicyDecision ForRoute(RouteEntry route, ActionKinds allowed)
     {
         if (route.Excluded != null) return PolicyDecision.RefuseFor(route.Excluded);
         if (TouchesOwnControls(route.Path)) return PolicyDecision.RefuseFor("it changes KliveAgent's own permissions, policy or audit");
-        return route.Safety switch
-        {
-            ActionSafety.Destructive when !AsksToDelete(goal) => PolicyDecision.HoldFor($"{route.Id} deletes or resets data, and the request didn't ask for that"),
-            ActionSafety.Money when !AsksToSpend(goal) => PolicyDecision.HoldFor($"{route.Id} spends or moves money, and the request didn't ask for that"),
-            ActionSafety.Messaging when !AsksToMessage(goal) => PolicyDecision.HoldFor($"{route.Id} sends a message, and the request didn't ask to message anyone"),
-            _ => PolicyDecision.Allowed,
-        };
+        return ForSafety(route.Safety, route.Id, "deletes or resets data", allowed);
     }
 
     /// <summary>For a typed service op: its tool and op words classify it as a route's path would, and one the
     /// registry marks irreversible is at least a delete. Reads always run.</summary>
-    public static PolicyDecision ForOperation(string toolName, string op, bool mutating, bool destructive, string goal)
+    public static PolicyDecision ForOperation(string toolName, string op, bool mutating, bool destructive, ActionKinds allowed)
     {
         if (!mutating && !destructive) return PolicyDecision.Allowed;
-        goal ??= string.Empty;
         var safety = RouteCatalog.Classify("POST", $"/{toolName}/{op}", Profiles.Permissions.PermissionTier.Act, toolName);
         if (destructive && safety is ActionSafety.Read or ActionSafety.Write) safety = ActionSafety.Destructive;
-        string id = $"{toolName} op={op}";
-        return safety switch
-        {
-            ActionSafety.Destructive when !AsksToDelete(goal) => PolicyDecision.HoldFor($"{id} can't be undone, and the request didn't ask for that"),
-            ActionSafety.Money when !AsksToSpend(goal) => PolicyDecision.HoldFor($"{id} spends or moves money, and the request didn't ask for that"),
-            ActionSafety.Messaging when !AsksToMessage(goal) => PolicyDecision.HoldFor($"{id} sends a message, and the request didn't ask to message anyone"),
-            _ => PolicyDecision.Allowed,
-        };
+        return ForSafety(safety, $"{toolName} op={op}", "can't be undone", allowed);
     }
 
     private static bool TouchesOwnControls(string path)
@@ -198,8 +164,8 @@ internal static class ActionPolicy
 
     /// <summary>For runtime C#, from what its text calls, the commands it hands a shell included. A script reaching
     /// through reflection can get past a scan, so every script is also logged and shown on the run.</summary>
-    public static PolicyDecision ForScript(string code, string goal) =>
-        ForText(code, ShellTextOf(code ?? string.Empty), goal, new[] { ScriptDeletes, ShellDeletes }, ScriptSpends, new[] { ScriptMessages, ShellMessages });
+    public static PolicyDecision ForScript(string code, ActionKinds allowed) =>
+        ForText(code, ShellTextOf(code ?? string.Empty), allowed, new[] { ScriptDeletes, ShellDeletes }, ScriptSpends, new[] { ScriptMessages, ShellMessages });
 
     private static readonly Regex ShellDeletes = new(
         @"\b(Remove-Item|rm\s+-|rmdir\b|rd\s+/s|del\s+/|erase\s+|Clear-RecycleBin|Format-Volume|diskpart|cipher\s+/w|Clear-Content)\b",
@@ -207,13 +173,12 @@ internal static class ActionPolicy
     private static readonly Regex ShellMessages = new(@"\bSend-MailMessage\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     /// <summary>For a shell command on the host or in the desktop container.</summary>
-    public static PolicyDecision ForShell(string command, string goal) =>
-        ForText(command, command ?? string.Empty, goal, new[] { ShellDeletes }, null, new[] { ShellMessages });
+    public static PolicyDecision ForShell(string command, ActionKinds allowed) =>
+        ForText(command, command ?? string.Empty, allowed, new[] { ShellDeletes }, null, new[] { ShellMessages });
 
-    private static PolicyDecision ForText(string text, string shellText, string goal, Regex[] deletes, Regex? spends, Regex[] messages)
+    private static PolicyDecision ForText(string text, string shellText, ActionKinds allowed, Regex[] deletes, Regex? spends, Regex[] messages)
     {
         text ??= string.Empty;
-        goal ??= string.Empty;
         if (StartsDeploy.IsMatch(text)) return PolicyDecision.RefuseFor(RouteCatalog.DeployRefusal);
         if (WritesSourceTree(text, shellText))
             return PolicyDecision.RefuseFor("it writes to Omnipotent's source or build; work at runtime instead (if it only reads there, write its output in a separate call)");
@@ -222,9 +187,9 @@ internal static class ActionPolicy
         if (OpensListenerEverywhere(text)) return PolicyDecision.RefuseFor("it opens a listener on every network interface");
         if (ChangesOwnControls.IsMatch(text) && Regex.IsMatch(text, @"Set\w*Setting|Update\w*Setting|=\s*", RegexOptions.IgnoreCase))
             return PolicyDecision.RefuseFor("it changes KliveAgent's own engine, policy or permissions");
-        if (deletes.Any(r => r.IsMatch(text)) && !AsksToDelete(goal)) return PolicyDecision.HoldFor("it deletes data, and the request didn't ask for that");
-        if (spends?.IsMatch(text) == true && !AsksToSpend(goal)) return PolicyDecision.HoldFor("it spends or moves money, and the request didn't ask for that");
-        if (messages.Any(r => r.IsMatch(text)) && !AsksToMessage(goal)) return PolicyDecision.HoldFor("it sends a message, and the request didn't ask to message anyone");
+        if (deletes.Any(r => r.IsMatch(text)) && !allowed.HasFlag(ActionKinds.Delete)) return PolicyDecision.HoldFor("it deletes data, and the request didn't ask for that");
+        if (spends?.IsMatch(text) == true && !allowed.HasFlag(ActionKinds.Money)) return PolicyDecision.HoldFor("it spends or moves money, and the request didn't ask for that");
+        if (messages.Any(r => r.IsMatch(text)) && !allowed.HasFlag(ActionKinds.Message)) return PolicyDecision.HoldFor("it sends a message, and the request didn't ask to message anyone");
         return PolicyDecision.Allowed;
     }
 

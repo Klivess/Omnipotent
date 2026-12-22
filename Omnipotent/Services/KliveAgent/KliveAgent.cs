@@ -768,7 +768,8 @@ namespace Omnipotent.Services.KliveAgent
             AgentPendingChatResponse? resumedFrom = null,
             bool background = false,
             bool allowAutoResume = true,
-            AgentSourceChannel sourceChannel = AgentSourceChannel.API)
+            AgentSourceChannel sourceChannel = AgentSourceChannel.API,
+            AgentScheduledTask? firedTask = null)
         {
             if (!TryGetApiAvailability(out _, out var availabilityMessage))
                 return new AgentChatResponse { Success = false, Response = availabilityMessage, ErrorMessage = availabilityMessage };
@@ -880,6 +881,13 @@ namespace Omnipotent.Services.KliveAgent
                 // concurrent brain that shares and resets the same provider session.
                 if (activeRunByConversation.TryGetValue(conversationId, out var activeRequestId))
                 {
+                    // A fired task has its own permission, so it is never mixed into someone else's run.
+                    if (firedTask != null)
+                        return new AgentChatResponse
+                        {
+                            Success = false, ConversationId = conversationId, ConversationBusy = true,
+                            Response = "Another run is working in this conversation.", ErrorMessage = "Conversation busy."
+                        };
                     if (messageAttachments?.Count > 0)
                         return new AgentChatResponse
                         {
@@ -911,6 +919,7 @@ namespace Omnipotent.Services.KliveAgent
                         ServiceToken = serviceToken, ResumesAfterShutdown = resumesAfterShutdown,
                         // A continuation keeps the notes of the run it continues.
                         Ledger = resumedFrom?.Ledger?.Copy() ?? new AgentRunLedger(),
+                        FiredTask = firedTask,
                     },
                     Ledger = resumedFrom?.Ledger?.Copy(),
                     ResumedFromRequestId = resumedFrom?.RequestId,
@@ -1183,10 +1192,11 @@ namespace Omnipotent.Services.KliveAgent
         /// </summary>
         public async Task<AgentChatResponse> RunDurableAsync(string message, string conversationId, string senderName,
             bool background = true, CancellationToken cancellationToken = default,
-            AgentSourceChannel sourceChannel = AgentSourceChannel.API, bool allowAutoResume = false)
+            AgentSourceChannel sourceChannel = AgentSourceChannel.API, bool allowAutoResume = false,
+            AgentScheduledTask? firedTask = null)
         {
             var receipt = await QueueIncomingApiMessageAsync(message, conversationId, senderName,
-                background: background, allowAutoResume: allowAutoResume, sourceChannel: sourceChannel);
+                background: background, allowAutoResume: allowAutoResume, sourceChannel: sourceChannel, firedTask: firedTask);
             if (!receipt.IsPending || string.IsNullOrEmpty(receipt.PendingRequestId)) return receipt;
             // A message sent while a run is already working in the conversation steers that run, whose own
             // caller gets its answer. Waiting here too would send the same answer twice (two Discord DMs).
@@ -2837,6 +2847,22 @@ namespace Omnipotent.Services.KliveAgent
             catch (Exception ex)
             {
                 try { await ServiceLogError(ex, "[KliveAgent] Could not send the run-finished Discord message.", false); } catch { }
+            }
+        }
+
+        /// <summary>Tells Klives once, after the run, which actions it left out because its request had no permission for them.</summary>
+        internal async Task ReportSkippedAsync(V2.V2RunAuthority? authority)
+        {
+            if (authority?.TakeSkippedNotice() is not { } notice) return;
+            try
+            {
+                notice = SecretGuard.MaskText(notice) ?? notice;
+                await ServiceLog("[KliveAgent] " + notice);
+                await SendDiscordToKlivesAsync(notice);
+            }
+            catch (Exception ex)
+            {
+                try { await ServiceLogError(ex, "[KliveAgent] Could not tell Klives what a run skipped.", false); } catch { }
             }
         }
 

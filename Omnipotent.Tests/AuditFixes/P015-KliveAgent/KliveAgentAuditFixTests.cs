@@ -4,6 +4,7 @@ using Omnipotent.Services.Demiurge.Containers;
 using Omnipotent.Services.HostControl;
 using Omnipotent.Services.KliveAgent;
 using Omnipotent.Services.KliveAgent.Models;
+using Omnipotent.Services.KliveAgent.V2;
 
 namespace Omnipotent.Tests.AuditFixes.P015KliveAgent;
 
@@ -282,12 +283,12 @@ public sealed class OutsideContentTests
     {
         const string script = "Remove-Item C:\\Temp\\old -Recurse";
         string args = System.Text.Json.JsonSerializer.Serialize(new { script });
-        Assert.Null(KliveAgentBrain.ShellRefusal(script, null, "check the disk"));
-        Assert.Contains("deletes data", KliveAgentBrain.PolicyNote("run_powershell", args, "check the disk"));
+        Assert.Null(KliveAgentBrain.ShellRefusal(script, null));
+        Assert.Contains("deletes data", KliveAgentBrain.PolicyNote("run_powershell", args, ActionKinds.None));
         Assert.Contains("deletes data", KliveAgentBrain.PolicyNote("start_background_tool",
-            System.Text.Json.JsonSerializer.Serialize(new { tool = "run_powershell", arguments = new { script } }), "check the disk"));
-        Assert.Null(KliveAgentBrain.PolicyNote("run_powershell", args, "delete the old temp files"));
-        Assert.NotNull(KliveAgentBrain.ShellRefusal("python -m http.server; # http://0.0.0.0:80/", null, "x"));
+            System.Text.Json.JsonSerializer.Serialize(new { tool = "run_powershell", arguments = new { script } }), ActionKinds.None));
+        Assert.Null(KliveAgentBrain.PolicyNote("run_powershell", args, ActionKinds.Delete));
+        Assert.NotNull(KliveAgentBrain.ShellRefusal("python -m http.server; # http://0.0.0.0:80/", null));
     }
 }
 
@@ -445,7 +446,7 @@ public sealed class ShellHardLineTests
                      $"System.IO.File.WriteAllText('{js}\\\\x.cs', 'evil')",
                      "System.IO.File.WriteAllText('C:/other/.git/hooks/post-merge', 'evil')",
                  })
-            Assert.True(KliveAgentBrain.ScriptRefusal(code, "x") != null, code);
+            Assert.True(KliveAgentBrain.ScriptRefusal(code) != null, code);
         foreach (string code in new[]
                  {
                      "const big = ListServices().filter(s => s.length > 3); big",
@@ -453,7 +454,7 @@ public sealed class ShellHardLineTests
                      "System.IO.File.WriteAllText('C:/Temp/x.txt', 'ok')",
                      $"const n = ReadFile('{js}\\\\x.cs'); n.length > 5",
                  })
-            Assert.True(KliveAgentBrain.ScriptRefusal(code, "x") == null, code);
+            Assert.True(KliveAgentBrain.ScriptRefusal(code) == null, code);
     }
 }
 

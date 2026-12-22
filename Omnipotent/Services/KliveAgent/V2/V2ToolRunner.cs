@@ -26,20 +26,20 @@ internal sealed class V2ToolRunner
     private readonly ScriptGlobals globals;
     private readonly KliveAgentScriptEngine.ScriptExecutionSession? scripts;
     private readonly AgentResultStore results;
-    private readonly Func<string> goal;
+    private readonly Func<ActionKinds> allowed;
     private readonly string conversationId;
     private readonly CancellationToken cancellationToken;
     private bool readOutside;
 
     public V2ToolRunner(KliveAgent agent, KliveAgentV2Runtime runtime, ScriptGlobals globals, KliveAgentScriptEngine.ScriptExecutionSession? scripts,
-        AgentResultStore results, Func<string> goal, string conversationId, CancellationToken cancellationToken)
+        AgentResultStore results, Func<ActionKinds> allowed, string conversationId, CancellationToken cancellationToken)
     {
         this.agent = agent;
         this.runtime = runtime;
         this.globals = globals;
         this.scripts = scripts;
         this.results = results;
-        this.goal = goal;
+        this.allowed = allowed;
         this.conversationId = conversationId;
         this.cancellationToken = cancellationToken;
         // A continuation starts with the notes of the interrupted run, which can quote what that run read.
@@ -196,7 +196,7 @@ internal sealed class V2ToolRunner
         }
         if (method != "GET" && route.Path.Equals("/kliveagent/memories/add", StringComparison.OrdinalIgnoreCase))
             return new ToolOutcome(false, "Not called: this route saves a memory as Klives's own. Save yours with memory action:\"remember\".", timer.ElapsedMilliseconds);
-        var decision = ActionPolicy.ForRoute(route, goal());
+        var decision = ActionPolicy.ForRoute(route, allowed());
         if (decision.Verdict == PolicyVerdict.Refuse) return new ToolOutcome(false, $"Not called: {decision.Reason}.", timer.ElapsedMilliseconds);
         if (decision.Verdict == PolicyVerdict.Hold) return new ToolOutcome(false, $"Held for Klives: {decision.Reason}.", timer.ElapsedMilliseconds, HeldReason: decision.Reason);
 
@@ -218,7 +218,7 @@ internal sealed class V2ToolRunner
         var operation = isTool ? registry.FindOnTool(service, op) : registry.FindOnService(service, op);
         if (operation != null)
         {
-            var decision = ActionPolicy.ForOperation(operation.ToolName, operation.Op, operation.Mutating, operation.Destructive, goal());
+            var decision = ActionPolicy.ForOperation(operation.ToolName, operation.Op, operation.Mutating, operation.Destructive, allowed());
             if (decision.Verdict == PolicyVerdict.Refuse) return new ToolOutcome(false, $"Not run: {decision.Reason}.", timer.ElapsedMilliseconds);
             if (decision.Verdict == PolicyVerdict.Hold) return new ToolOutcome(false, $"Held for Klives: {decision.Reason}.", timer.ElapsedMilliseconds, HeldReason: decision.Reason);
         }
@@ -238,13 +238,12 @@ internal sealed class V2ToolRunner
     {
         string code = S(a, "code") ?? "";
         if (scripts == null) return new ToolOutcome(false, "The C# script host is not available on this server.", 0);
-        var decision = ActionPolicy.ForScript(code, goal());
+        var decision = ActionPolicy.ForScript(code, allowed());
         if (decision.Verdict == PolicyVerdict.Refuse) return new ToolOutcome(false, $"Not run: {decision.Reason}.", timer.ElapsedMilliseconds);
         if (decision.Verdict == PolicyVerdict.Hold) return new ToolOutcome(false, $"Held for Klives: {decision.Reason}.", timer.ElapsedMilliseconds, HeldReason: decision.Reason);
 
-        if (Stopped(ForScriptHelpers(code, goal(), readOutside || ReadsOutside(V2Tools.RunCSharp, a)), timer) is { } stopped) return stopped;
+        if (Stopped(ForScriptHelpers(code, allowed(), readOutside || ReadsOutside(V2Tools.RunCSharp, a)), timer) is { } stopped) return stopped;
 
-        globals.PolicyGoal = goal();
         if (B(a, "compileOnly"))
         {
             var (_, repairs, errors) = KliveAgentScriptEngine.ScriptExecutionSession.CompileOnly(null, code, autoRepair: true);
@@ -358,7 +357,7 @@ internal sealed class V2ToolRunner
     private async Task<ToolOutcome> ShellAsync(JObject a, Stopwatch timer)
     {
         string command = S(a, "command") ?? "";
-        var decision = ActionPolicy.ForShell(command, goal());
+        var decision = ActionPolicy.ForShell(command, allowed());
         if (decision.Verdict == PolicyVerdict.Refuse) return new ToolOutcome(false, $"Not run: {decision.Reason}.", timer.ElapsedMilliseconds);
         if (decision.Verdict == PolicyVerdict.Hold) return new ToolOutcome(false, $"Held for Klives: {decision.Reason}.", timer.ElapsedMilliseconds, HeldReason: decision.Reason);
         int seconds = Math.Clamp(I(a, "timeoutSeconds", 120), 1, 900);
@@ -382,7 +381,7 @@ internal sealed class V2ToolRunner
             "computer_launch_app" => $"{S(args, "path")} {S(args, "shellName")} {S(args, "args")}",
             _ => null,
         };
-        if (command != null && Stopped(ActionPolicy.ForShell(command, goal()), timer) is { } stopped) return Task.FromResult(stopped);
+        if (command != null && Stopped(ActionPolicy.ForShell(command, allowed()), timer) is { } stopped) return Task.FromResult(stopped);
         return ComputerCallAsync(tool, args, timer);
     }
 
@@ -422,7 +421,7 @@ internal sealed class V2ToolRunner
             }
             case "forget":
             {
-                if (Stopped(ForRemoval("forgetting a memory", goal()), timer) is { } stopped) return stopped;
+                if (Stopped(ForRemoval("forgetting a memory", allowed()), timer) is { } stopped) return stopped;
                 return await NativeAsync("delete_memory", new JObject { ["id"] = S(a, "id") ?? text }, timer);
             }
             default:
@@ -445,75 +444,44 @@ internal sealed class V2ToolRunner
         var args = a["args"] as JObject ?? new JObject();
         var decision = name switch
         {
-            "notify_klives" => PolicyDecision.Allowed,   // messages Klives himself, who is always named
-            "schedule_task" => ForScheduledInstruction(S(args, "instruction") ?? "", goal(), runtime == null ? null : await runtime.GetCatalogAsync(cancellationToken)),
-            "cancel_scheduled_task" => ForCancelling(S(args, "id") ?? "", agent?.Scheduler?.ListActive(), conversationId, goal()),
+            // Messages to Klives himself; and a scheduled task gets this run's permission, so its text is not judged.
+            "notify_klives" or "schedule_task" => PolicyDecision.Allowed,
+            "cancel_scheduled_task" => ForCancelling(S(args, "id") ?? "", agent?.Scheduler?.ListActive(), conversationId, allowed()),
             _ when ReadOnlyHelpers.Contains(name) => PolicyDecision.Allowed,
-            _ => ActionPolicy.ForOperation("agent_tool", name, mutating: true, destructive: false, goal()),
+            _ => ActionPolicy.ForOperation("agent_tool", name, mutating: true, destructive: false, allowed()),
         };
         return Stopped(decision, timer) is { } stopped ? stopped : await NativeAsync(name, args, timer);
     }
 
-    private static readonly Regex AsksToCancel = new(@"\b(cancel\w*|unschedul\w*|reschedul\w*|forget\w*|stop\w*|mov\w*|chang\w*|replac\w*|updat\w*|correct\w*|postpon\w*|tid(y|ied|ying))\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
-
-    private static readonly Regex ScriptSchedules = new(@"\bScheduleTask\s*\(|\bScheduler\s*[?!]?\s*\.\s*ScheduleAsync\s*\(", RegexOptions.Compiled);
     private static readonly Regex ScriptRemembers = new(@"\b(SaveMemory(Async)?|SaveShortcut)\s*\(|/memories/add\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     private static readonly Regex ScriptCancels = new(@"\bCancelScheduledTask\s*\(", RegexOptions.Compiled);
     private static readonly Regex ScriptForgets = new(@"\bDeleteMemory(Async)?\s*\(", RegexOptions.Compiled);
 
-    /// <summary>The same helpers called from C#: a script's instruction or note can't be read reliably from its text,
-    /// so scheduling, and saving a memory after outside reads, go through the tools that check them.</summary>
-    internal static PolicyDecision ForScriptHelpers(string code, string goal, bool outside)
+    /// <summary>The same helpers called from C#: saving a memory after outside reads goes through the tool that marks it,
+    /// and a removal passes the same check.</summary>
+    internal static PolicyDecision ForScriptHelpers(string code, ActionKinds allowed, bool outside)
     {
-        if (ScriptSchedules.IsMatch(code)) return PolicyDecision.RefuseFor("tasks are scheduled with agent_tool name:\"schedule_task\", not from C#");
         if (outside && ScriptRemembers.IsMatch(code)) return PolicyDecision.RefuseFor("this run read outside content, so save memories with memory action:\"remember\", not from C#");
         // Which task a script cancels isn't known from its text; the helper sees the id, and lets a run cancel its own.
-        if (ScriptCancels.IsMatch(code) && ForRemoval("cancelling a scheduled task", goal).Verdict != PolicyVerdict.Allow)
+        if (ScriptCancels.IsMatch(code) && ForRemoval("cancelling a scheduled task", allowed).Verdict != PolicyVerdict.Allow)
             return PolicyDecision.RefuseFor("cancel a scheduled task with agent_tool name:\"cancel_scheduled_task\", not from C#");
-        return ScriptForgets.IsMatch(code) ? ForRemoval("forgetting a memory", goal) : PolicyDecision.Allowed;
+        return ScriptForgets.IsMatch(code) ? ForRemoval("forgetting a memory", allowed) : PolicyDecision.Allowed;
     }
 
     /// <summary>A removal (a scheduled task, a memory) runs when the request asks to cancel, change, forget or delete;
     /// else it is held, with a reason his "yes" turns into a delete approval.</summary>
-    internal static PolicyDecision ForRemoval(string what, string goal) =>
-        AsksToCancel.IsMatch(goal ?? "") || ActionPolicy.ForOperation("agent_tool", "remove", mutating: true, destructive: true, goal ?? "").Verdict == PolicyVerdict.Allow
+    internal static PolicyDecision ForRemoval(string what, ActionKinds allowed) =>
+        (allowed & (ActionKinds.Cancel | ActionKinds.Delete)) != 0
             ? PolicyDecision.Allowed
             : PolicyDecision.HoldFor($"{what} deletes it, and the request didn't ask for that");
 
     /// <summary>A run may always cancel a task of its own conversation, the one that fired it included: a recurring
     /// check ends itself once what it waits for has happened, and nobody is there to ask. Another task needs the request's word.</summary>
-    internal static PolicyDecision ForCancelling(string id, IReadOnlyList<AgentScheduledTask>? active, string conversationId, string goal)
+    internal static PolicyDecision ForCancelling(string id, IReadOnlyList<AgentScheduledTask>? active, string conversationId, ActionKinds allowed)
     {
         id = id.Trim();
         bool own = id.Length > 0 && active != null && active.Where(t => t.Id.StartsWith(id, StringComparison.OrdinalIgnoreCase))
-            .All(t => string.Equals(string.IsNullOrWhiteSpace(t.ConversationId) ? "scheduled-" + t.Id : t.ConversationId, conversationId, StringComparison.Ordinal));
-        return own ? PolicyDecision.Allowed : ForRemoval("cancelling a scheduled task", goal);
-    }
-
-    /// <summary>
-    /// A scheduled instruction becomes the request of the run that fires it, so its own words would approve
-    /// whatever it asks for. It may only carry a delete, a payment or a message the current request asked for,
-    /// passes the same command checks as shell and C#, and a route or operation it names counts as what that call does.
-    /// </summary>
-    internal static PolicyDecision ForScheduledInstruction(string instruction, string goal, OmniCatalog? catalog = null)
-    {
-        foreach (var check in new[] { ActionPolicy.ForShell(instruction, goal), ActionPolicy.ForScript(instruction, goal) })
-            if (check.Verdict != PolicyVerdict.Allow) return check;
-        var later = V2ScheduledInstruction.Read(instruction) | V2ScheduledInstruction.ReadCalls(instruction, catalog);
-        var now = V2ScheduledInstruction.Read(goal) | V2ScheduledInstruction.ReadCalls(goal, catalog);
-        foreach (var (action, safety, what) in new[]
-                 {
-                     (InstructedActions.Delete, ActionSafety.Destructive, "delete data"),
-                     (InstructedActions.Spend, ActionSafety.Money, "spend or move money"),
-                     (InstructedActions.Message, ActionSafety.Messaging, "message someone"),
-                 })
-        {
-            if (!later.HasFlag(action) || now.HasFlag(action)) continue;
-            // ActionPolicy reads a goal's words through ForRoute: a probe of the class asks whether the request asks for it.
-            var probe = new RouteEntry("/kliveagent/scheduled", "POST", "http", "", "", "", "", "", Profiles.Permissions.PermissionTier.Act, false, safety,
-                Array.Empty<RouteParameter>(), false, null, null, null, null, null);
-            if (ActionPolicy.ForRoute(probe, goal).Verdict != PolicyVerdict.Allow) return PolicyDecision.HoldFor($"the scheduled task would {what} when it fires, and the request didn't ask for that");
-        }
-        return PolicyDecision.Allowed;
+            .All(t => KliveAgentScheduler.IsConversationOf(t, conversationId));
+        return own ? PolicyDecision.Allowed : ForRemoval("cancelling a scheduled task", allowed);
     }
 }

@@ -1058,7 +1058,7 @@ namespace Omnipotent.Services.KliveAgent
                     var workingDirectory = Str("workingDirectory") ?? Str("cwd");
                     // Only the hard lines stop a command. One the policy would hold runs, and the run's record
                     // says why it stood out (PolicyNote).
-                    if (ShellRefusal(script, workingDirectory, globals.PolicyGoal) is { } refused)
+                    if (ShellRefusal(script, workingDirectory) is { } refused)
                         return $"Not run: {refused}.";
                     var timer = System.Diagnostics.Stopwatch.StartNew();
                     var shell = toolName == "run_bash"
@@ -1255,30 +1255,60 @@ namespace Omnipotent.Services.KliveAgent
         }
 
         /// <summary>Why a host command never runs (the hard lines and the action policy's refusals), or null.</summary>
-        internal static string? ShellRefusal(string? script, string? workingDirectory, string? goal)
+        internal static string? ShellRefusal(string? script, string? workingDirectory)
         {
             if (ShellHardLine(script ?? string.Empty, workingDirectory) is { } line) return line;
-            var decision = V2.ActionPolicy.ForShell(script ?? string.Empty, goal ?? string.Empty);
-            return decision.Verdict == V2.PolicyVerdict.Refuse ? decision.Reason : null;
+            var decision = V2.ActionPolicy.ForShell(script ?? string.Empty, V2.ActionKinds.All);
+            return decision.Verdict != V2.PolicyVerdict.Allow ? decision.Reason : null;
         }
 
         /// <summary>The same for a script (execute_js, or wait_for's check).</summary>
-        internal static string? ScriptRefusal(string? code, string? goal)
+        internal static string? ScriptRefusal(string? code)
         {
             if (ScriptHardLine(code) is { } line) return line;
-            var decision = V2.ActionPolicy.ForScript(code ?? string.Empty, goal ?? string.Empty);
-            return decision.Verdict == V2.PolicyVerdict.Refuse ? decision.Reason : null;
+            var decision = V2.ActionPolicy.ForScript(code ?? string.Empty, V2.ActionKinds.All);
+            return decision.Verdict != V2.PolicyVerdict.Allow ? decision.Reason : null;
         }
 
         /// <summary>
         /// The record of a command or script the action policy marks (it deletes, spends or messages, and the
-        /// request did not ask for that), or null. It runs all the same: Klives reads about it afterwards, and a
-        /// run is never left waiting for him.
+        /// request did not ask for that), or null. In a run Klives started it runs all the same: he reads about it
+        /// afterwards, and a run is never left waiting for him.
         /// </summary>
-        internal static string? PolicyNote(string tool, string? argsJson, string? goal)
+        internal static string? PolicyNote(string tool, string? argsJson, V2.ActionKinds allowed)
         {
             if (tool == "start_background_tool")
-                return KliveAgentOutsideContent.InnerTool(argsJson) is { } inner ? PolicyNote(inner.Name, inner.Args, goal) : null;
+                return KliveAgentOutsideContent.InnerTool(argsJson) is { } inner ? PolicyNote(inner.Name, inner.Args, allowed) : null;
+            return CodePolicy(tool, argsJson, allowed) is { Verdict: V2.PolicyVerdict.Hold } decision
+                ? $"worth a look, {decision.Reason} — {KliveAgentOutsideContent.Preview(tool, argsJson)}"
+                : null;
+        }
+
+        /// <summary>
+        /// Why a run nobody is waiting on (a fired scheduled task, a service's run) does not make this call: it is of a
+        /// kind the run was not given. Null when it may. Only that call is refused, and the run carries on.
+        /// </summary>
+        internal static string? UnattendedRefusal(string tool, string? argsJson, V2.ActionKinds allowed, string conversationId,
+            KliveAgentServiceTools? services, IReadOnlyList<AgentScheduledTask>? tasks)
+        {
+            if (tool == "start_background_tool")
+                return KliveAgentOutsideContent.InnerTool(argsJson) is { } inner ? UnattendedRefusal(inner.Name, inner.Args, allowed, conversationId, services, tasks) : null;
+            string Arg(string name) => KliveAgentOutsideContent.ReadString(argsJson, name) ?? "";
+            var decision = tool switch
+            {
+                "cancel_scheduled_task" => V2.V2ToolRunner.ForCancelling(Arg("id") is { Length: > 0 } id ? id : Arg("taskId"), tasks, conversationId, allowed),
+                "delete_memory" or "delete_encrypted_memory" => V2.V2ToolRunner.ForRemoval("forgetting a memory", allowed),
+                "computer_terminal" => V2.ActionPolicy.ForShell(Arg("command"), allowed),
+                "computer_launch_app" => V2.ActionPolicy.ForShell($"{Arg("path")} {Arg("shellName")} {Arg("args")}", allowed),
+                _ when KliveAgentServiceTools.IsHandled(tool) => services?.PolicyFor(tool, argsJson, allowed) ?? V2.PolicyDecision.Allowed,
+                _ => CodePolicy(tool, argsJson, allowed),
+            };
+            return decision.Verdict == V2.PolicyVerdict.Hold ? decision.Reason : null;
+        }
+
+        /// <summary>The action policy on the command or script a call runs; allowed when it runs neither.</summary>
+        private static V2.PolicyDecision CodePolicy(string tool, string? argsJson, V2.ActionKinds allowed)
+        {
             string? shell = tool is "run_powershell" or "run_bash"
                 ? KliveAgentOutsideContent.ReadString(argsJson, "script") ?? KliveAgentOutsideContent.ReadString(argsJson, "command") : null;
             string? script = tool switch
@@ -1287,12 +1317,9 @@ namespace Omnipotent.Services.KliveAgent
                 "wait_for" => KliveAgentOutsideContent.ReadString(argsJson, "check"),
                 _ => null,
             };
-            var decision = shell != null ? V2.ActionPolicy.ForShell(shell, goal ?? string.Empty)
-                : script != null ? V2.ActionPolicy.ForScript(script, goal ?? string.Empty)
+            return shell != null ? V2.ActionPolicy.ForShell(shell, allowed)
+                : script != null ? V2.ActionPolicy.ForScript(script, allowed)
                 : V2.PolicyDecision.Allowed;
-            return decision.Verdict == V2.PolicyVerdict.Hold
-                ? $"worth a look, {decision.Reason} — {KliveAgentOutsideContent.Preview(tool, argsJson)}"
-                : null;
         }
 
         // A git hook, fsmonitor or alias in the source repo runs with the elevated deploy's rights at the next
@@ -1728,7 +1755,7 @@ namespace Omnipotent.Services.KliveAgent
             var agent = globals.AgentService;
             var cancel = CancellationTokenSource.CreateLinkedTokenSource(globals.CancellationToken);
             if (!KliveAgentToolSpeed.IsWaitingTool(tool)) cancel.CancelAfter(BackgroundJobCeiling);
-            var jobGlobals = new ScriptGlobals(agent, cancel.Token) { ConversationId = globals.ConversationId, RunLedger = globals.RunLedger, PolicyGoal = globals.PolicyGoal };
+            var jobGlobals = new ScriptGlobals(agent, cancel.Token) { ConversationId = globals.ConversationId, RunLedger = globals.RunLedger, Authority = globals.Authority };
             var timer = System.Diagnostics.Stopwatch.StartNew();
             var work = Task.Run(() => RunNativeToolAsync(jobGlobals, tool, innerArgs));
             var job = globals.ToolJobs.Add(tool, innerArgs, work, DateTime.UtcNow, moved: false, cancel);
@@ -2059,6 +2086,7 @@ namespace Omnipotent.Services.KliveAgent
             int totalPromptTokens = 0;
             int totalCompletionTokens = 0;
             int iterationsDone = 0;
+            V2.V2RunAuthority? authority = null;
             try
             {
                 var turnStopwatch = System.Diagnostics.Stopwatch.StartNew();
@@ -2231,8 +2259,13 @@ namespace Omnipotent.Services.KliveAgent
                 bool ledgerDue = false;
                 bool ledgerNudged = false;
 
-                // What Klives asked for: the action policy reads it (a delete he asked for is not remarked on).
-                sharedGlobals.PolicyGoal = userMessage;
+                // What Klives asked for, or what the scheduled task behind this run was given: the action policy goes by
+                // it, and so do the tasks this run schedules. A run he started is only remarked on. One nobody is
+                // waiting on skips what it was not given (a task saved before tasks stored that runs as it did then).
+                var permission = new V2.V2RunAuthority(conversation, userMessage, senderName, background,
+                    agentService.V2Engine.IsKlives, _ => { }, runControl?.FiredTask);
+                sharedGlobals.Authority = authority = permission;
+                bool skipsUnasked = background && !(runControl?.FiredTask is { } fired && V2.TaskGrants.Predates(fired));
                 var outsideReads = new KliveAgentOutsideReads();
                 bool scriptsReadOutside = false;
                 // Before a call runs: null when this run may make it, else the refusal the model is given. A call
@@ -2240,7 +2273,10 @@ namespace Omnipotent.Services.KliveAgent
                 string? AdmitCall(string tool, string? args, int step)
                 {
                     if (KliveAgentToolProfiles.Refusal(toolProfile, tool, args) is { } refusal) return refusal;
-                    foreach (string? note in new[] { PolicyNote(tool, args, sharedGlobals.PolicyGoal), outsideReads.Describe(tool, args) })
+                    if (skipsUnasked && UnattendedRefusal(tool, args, permission.Allowed, conversation.ConversationId, agentService.ServiceTools,
+                            agentService.Scheduler?.ListActive()) is { } unasked)
+                        return permission.Skip(KliveAgentOutsideContent.Preview(tool, args), unasked);
+                    foreach (string? note in new[] { PolicyNote(tool, args, permission.Allowed), outsideReads.Describe(tool, args) })
                     {
                         if (note == null) continue;
                         string text = MaskForModel(sharedGlobals, note);
@@ -2561,6 +2597,7 @@ namespace Omnipotent.Services.KliveAgent
                         steering.AppliedAt = DateTime.UtcNow;
                         guidance.AppendLine(
                             $"[{Data_Handling.TemporalFormat.StampMinute(steering.CreatedAt)}] {steering.SenderName}: {steering.Message}");
+                        permission.Hear(steering.SenderName, steering.Message, null);
                         try { onSteeringApplied?.Invoke(steering); } catch { }
                         ReportProgress("steering", "_...applying new guidance_", new AgentActivityEvent
                         {
@@ -2729,7 +2766,9 @@ namespace Omnipotent.Services.KliveAgent
                         bool moved = false, stopped = false;
                         // An irreversible operation waits for Klives' approval inside the call, so its time
                         // is his, not the tool's: it gets the whole deadline and stays out of the record.
-                        bool awaitsApproval = KliveAgentServiceTools.MayAwaitApproval(name, content);
+                        bool awaitsApproval = !skipsUnasked && KliveAgentServiceTools.MayAwaitApproval(name, content);
+                        // Past AdmitCall, a run nobody is waiting on was given this kind of action: it doesn't stop to ask.
+                        using var given = skipsUnasked ? KliveAgentServiceTools.PreApprove() : null;
                         using (performance.Measure("nativeTool"))
                         {
                             if (settings.AdaptiveToolPatience && speed != null)
@@ -3362,7 +3401,7 @@ namespace Omnipotent.Services.KliveAgent
                                 string? check = KliveAgentOutsideContent.ReadString(segment.Content, "check");
                                 string? waitRefused = AdmitCall("wait_for", segment.Content, iteration + 1);
                                 if (waitRefused == null && !string.IsNullOrWhiteSpace(check)
-                                    && ScriptRefusal(check, sharedGlobals.PolicyGoal) is { } checkRefused)
+                                    && ScriptRefusal(check) is { } checkRefused)
                                     waitRefused = $"Not run: {checkRefused}.";
                                 bool waitReadsOutside = KliveAgentOutsideContent.IsOutsideSource("wait_for", segment.Content)
                                     || KliveAgentOutsideContent.ScriptMayReadOutside(check);
@@ -3433,7 +3472,7 @@ namespace Omnipotent.Services.KliveAgent
                             : scriptTimeout;
                         // Hard lines only: source and git-hook writes, listeners on every interface, KliveAgent's own
                         // controls, and a run whose tools leave scripts out.
-                        string? scriptHeld = ScriptRefusal(segment.Content, sharedGlobals.PolicyGoal) is { } scriptRefused
+                        string? scriptHeld = ScriptRefusal(segment.Content) is { } scriptRefused
                             ? $"Not run: {scriptRefused}."
                             : AdmitCall("execute_js", System.Text.Json.JsonSerializer.Serialize(new { code = segment.Content ?? string.Empty }), iteration + 1);
                         // Variables outlive a script, so once one has read the web or mail the later ones may print it.
@@ -3647,6 +3686,7 @@ namespace Omnipotent.Services.KliveAgent
                     try { KliveLLM.KliveLLM.AIRouterReleaseInteractiveReserve(reserveOwner); } catch { }
                 }
                 agentService.Stats.RecordPerformance(performance.Snapshot(iterationsDone, totalPromptTokens, totalCompletionTokens));
+                await agentService.ReportSkippedAsync(authority);
             }
         }
 

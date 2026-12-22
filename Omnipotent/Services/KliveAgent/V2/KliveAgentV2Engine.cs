@@ -100,9 +100,9 @@ internal sealed class KliveAgentV2Engine
         var results = new AgentResultStore();
         var catalogTask = runtime.GetCatalogAsync(cancellationToken);   // built in the background; tools await it
 
-        // Policy reads what Klives asked for in this run; a "yes" to what the last run held approves that call.
+        // What Klives asked for in this run, or what the task it fires was given; a "yes" to what the last run held approves that call.
         var authority = new V2RunAuthority(conversation, userMessage, senderName, background, IsKlives,
-            held => runtime.RecordHeld(conversation.ConversationId, held));
+            held => runtime.RecordHeld(conversation.ConversationId, held), runControl?.FiredTask);
         string? approval = HearKlives(senderName, userMessage, first: true);
         string? HearKlives(string? sender, string text, bool first = false) =>
             IsKlives(sender) ? authority.Hear(sender, text, runtime.TakeHeld(conversation.ConversationId), first) : null;
@@ -122,14 +122,10 @@ internal sealed class KliveAgentV2Engine
             globals = new ScriptGlobals(agent, cancellationToken) { ConversationId = conversation.ConversationId };
         }
         globals.CancellationToken = cancellationToken;
-        globals.PolicyGoal = authority.Goal;
+        globals.Authority = authority;
         globals.RunLedger = runControl?.Ledger;
-        var tools = new V2ToolRunner(agent, runtime, globals, scripts, results, () => authority.Goal, conversation.ConversationId, cancellationToken);
-        async Task<ToolOutcome> RunTool(string name, string? args)
-        {
-            try { return await authority.RunAsync(name, args, tools.RunAsync); }
-            finally { globals.PolicyGoal = authority.Goal; }   // an approved script's own approval ends with it
-        }
+        var tools = new V2ToolRunner(agent, runtime, globals, scripts, results, () => authority.AllowedNow, conversation.ConversationId, cancellationToken);
+        Task<ToolOutcome> RunTool(string name, string? args) => authority.RunAsync(name, args, tools.RunAsync);
 
         // Progress: every report goes to the run record, and the heartbeat repeats the current one while a step waits.
         V2RunState? live = null;
@@ -223,7 +219,6 @@ internal sealed class KliveAgentV2Engine
                 {
                     // What Klives says while it works widens what was asked; a "yes" after a held action approves it.
                     if (HearKlives(steer.SenderName, steer.Message) is { } yes) llm.AppendUserMessageToToolSession(sessionId, yes);
-                    globals.PolicyGoal = authority.Goal;
                     onSteeringApplied?.Invoke(steer);
                 },
                 OnAsked = reason => runtime.RecordHeld(conversation.ConversationId, new HeldAction(null, "", reason)),
@@ -233,6 +228,7 @@ internal sealed class KliveAgentV2Engine
         finally
         {
             llm.ResetSession(sessionId);
+            await agent.ReportSkippedAsync(authority);
         }
 
         runControl?.Seal();
@@ -296,7 +292,7 @@ internal sealed class KliveAgentV2Engine
 
     /// <summary>Whether a message's sender is Klives: the owner's profile on the website, or his own name as Discord,
     /// talk mode and the goal suite send it. Another person's profile is not, nor is a service.</summary>
-    private bool IsKlives(string? sender) =>
+    internal bool IsKlives(string? sender) =>
         IsKlives(sender, agent.GetActiveServices().OfType<Profiles.KMProfileManager>().FirstOrDefault()?.Profiles
             .Select(p => (p.Name, p.IsOwner)));
 

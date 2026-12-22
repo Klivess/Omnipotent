@@ -76,8 +76,9 @@ namespace Omnipotent.Services.KliveAgent
             throw new MissingMemberException($"{target.GetType().Name} has no field or property \"{member}\".");
         }
 
-        /// <summary>What the current request asked for, which the action policy reads (set by the v2 engine).</summary>
-        internal string? PolicyGoal { get; set; }
+        /// <summary>What the current run may do, which the action policy and the tasks it schedules go by (set by the
+        /// engines). Null in a script no agent run started: nothing was asked for.</summary>
+        internal V2.V2RunAuthority? Authority { get; set; }
 
         /// <summary>
         /// Calls an Omnipotent route as Klives: <c>var r = await Route("GET", "/api/omnitrader/deployments");</c>
@@ -91,9 +92,9 @@ namespace Omnipotent.Services.KliveAgent
             string verb = (method ?? "GET").Trim().ToUpperInvariant();
             var route = catalog.Route(verb, path)
                         ?? throw new InvalidOperationException($"No route {verb} {path}. Closest: {string.Join(", ", catalog.NearRoutes(path))}.");
-            var decision = V2.ActionPolicy.ForRoute(route, PolicyGoal ?? string.Empty);
+            var decision = V2.ActionPolicy.ForRoute(route, Authority?.AllowedNow ?? V2.ActionKinds.None);
             if (decision.Verdict != V2.PolicyVerdict.Allow)
-                throw new InvalidOperationException($"{route.Id} was not called: {decision.Reason}. Use the call_route tool, which can ask Klives.");
+                throw new InvalidOperationException($"{route.Id} was not called: {decision.Reason}. Use the call_route tool, which can ask Klives when he is waiting on the run.");
             return await runtime.Routes.CallAsync(verb, path.StartsWith('/') ? path : "/" + path,
                 query == null ? null : query as Newtonsoft.Json.Linq.JObject ?? Newtonsoft.Json.Linq.JObject.FromObject(query),
                 body == null ? null : body as Newtonsoft.Json.Linq.JToken ?? Newtonsoft.Json.Linq.JToken.FromObject(body),
@@ -1305,7 +1306,9 @@ namespace Omnipotent.Services.KliveAgent
         public async Task<string> ScheduleTask(string instruction, string dueAt, string? repeatEvery = null)
         {
             if (agentService.Scheduler == null) return "Scheduler unavailable.";
-            return await agentService.Scheduler.ScheduleAsync(instruction, dueAt, repeatEvery, ConversationId);
+            // The task may do later what this run may do, not what its text says or a yes to one call allowed.
+            return await agentService.Scheduler.ScheduleAsync(Authority?.Allowed ?? V2.ActionKinds.None, klivesWroteIt: false,
+                instruction, dueAt, repeatEvery, ConversationId);
         }
 
         /// <summary>List active scheduled tasks (with due times and ages) plus recent completed/cancelled ones.</summary>

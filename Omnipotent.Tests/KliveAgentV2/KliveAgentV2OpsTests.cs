@@ -51,14 +51,14 @@ public sealed class KliveAgentV2OpsTests
     [InlineData(true, true, "delete the rejected strategies", "Allow")]
     public void AnOperation_IsHeldOnlyWhenItCantBeUndone_AndTheRequestDidntAskForIt(bool mutating, bool destructive, string goal, string expected)
     {
-        var decision = ActionPolicy.ForOperation("omnitrader_studio", destructive ? "delete" : "update", mutating, destructive, goal);
+        var decision = ActionPolicy.ForOperation("omnitrader_studio", destructive ? "delete" : "update", mutating, destructive, ActionWords.Typed(goal));
         Assert.Equal(expected, decision.Verdict.ToString());
     }
 
     [Fact]
     public void AnOperationThatSendsAMessage_IsHeld_UnlessTheRequestAskedToMessage()
     {
-        Assert.Equal(PolicyVerdict.Hold, ActionPolicy.ForOperation("klivemail", "send_email", mutating: true, destructive: false, "Check my inbox").Verdict);
-        Assert.Equal(PolicyVerdict.Allow, ActionPolicy.ForOperation("klivemail", "send_email", mutating: true, destructive: false, "Email Sam the report").Verdict);
+        Assert.Equal(PolicyVerdict.Hold, ActionPolicy.ForOperation("klivemail", "send_email", mutating: true, destructive: false, ActionKinds.None).Verdict);
+        Assert.Equal(PolicyVerdict.Allow, ActionPolicy.ForOperation("klivemail", "send_email", mutating: true, destructive: false, ActionKinds.Message).Verdict);
     }
 }

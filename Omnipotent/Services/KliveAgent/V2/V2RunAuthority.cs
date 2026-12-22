@@ -11,41 +11,47 @@ namespace Omnipotent.Services.KliveAgent.V2;
 internal sealed record HeldAction(string? Tool, string Args, string Reason);
 
 /// <summary>
-/// Whose words approve a run's actions, and what a "yes" allows.
+/// What a run may do, and what a "yes" allows.
 ///
-/// Only what Klives typed for this run counts as asking. A service's brief can carry text strangers wrote (the
-/// Alpha Lab's embeds paper abstracts), and a "delete" from two messages back is not a request now. A scheduled
-/// task's instruction does count: it is what he asked to have done later, and schedule_task only takes a delete,
-/// payment or message his request asked for. KliveAgent worded it, so <see cref="ScheduledRequestReader"/> reads it.
+/// It goes by where the request came from. What Klives types in this run counts (<see cref="ActionWords.Typed"/>), older
+/// messages, other people, services and anything fetched do not. A fired scheduled task may do what was stored on it when
+/// it was made (<see cref="TaskGrants"/>), and its text is not read. A task a run schedules may do what that run may.
 ///
 /// A yes to a held action allows that one call once, not its whole category for the rest of the run. In a run
-/// nobody is waiting on, a held action is refused with its reason and the run carries on.
+/// nobody is waiting on, an action that was not asked for is skipped, the run carries on, and Klives gets one
+/// notice afterwards of what was skipped.
 /// </summary>
 internal sealed class V2RunAuthority
 {
     internal const string AlphaLab = "OmniTrader Alpha Lab";
-    private const string Scheduler = "Scheduler", Continuation = "System";
+    private const string Continuation = "System";
 
     private readonly Func<string?, bool> isKlives;
     private readonly Action<HeldAction> hold;
-    private readonly bool background;
+    private readonly bool background, firedTask;
     private readonly object gate = new();
-    private readonly AsyncLocal<string?> granted = new();
-    private string request;
+    private readonly AsyncLocal<ActionKinds> granted = new();
+    private readonly List<string> skipped = new();
+    private readonly string about;
+    private ActionKinds allowed;
     private bool klivesIsHere;
     private HeldAction? approvedCall;
     private bool pointedAtApproval;
-    private string? approvedQuestion, approvedKind, approvedKindWords;
+    private string? approvedQuestion, approvedKind;
+    private ActionKinds approvedKindAllows;
 
     public V2RunAuthority(AgentConversation? conversation, string message, string? sender, bool background,
-        Func<string?, bool> isKlives, Action<HeldAction> hold)
+        Func<string?, bool> isKlives, Action<HeldAction> hold, AgentScheduledTask? task = null)
     {
         this.isKlives = isKlives;
         this.hold = hold;
         this.background = background;
-        var asked = AskedBy(conversation, message, sender);
-        request = string.Join("\n", asked.Where(m => m.Sender == Scheduler || isKlives(m.Sender)).Select(m => m.Sender == Scheduler ? Scheduled(m.Text) : m.Text));
-        klivesIsHere = isKlives(sender);
+        firedTask = task != null;
+        about = task?.Instruction ?? message ?? "";
+        var asked = AskedBy(conversation, message ?? "", sender);
+        if (task != null) allowed = TaskGrants.Of(task);
+        else foreach (var (_, text) in asked.Where(m => isKlives(m.Sender))) allowed |= ActionWords.Typed(text);
+        klivesIsHere = task == null && isKlives(sender);
         ResearchOnly = asked.Count > 0 && asked.All(m => string.Equals(m.Sender, AlphaLab, StringComparison.OrdinalIgnoreCase));
     }
 
@@ -53,23 +59,11 @@ internal sealed class V2RunAuthority
     /// reaches the host, code, Klives's own routes, memory or another service.</summary>
     public bool ResearchOnly { get; }
 
-    /// <summary>What the policy reads as asked for: the request, and inside an approved call the words that allow it.</summary>
-    public string Goal
-    {
-        get
-        {
-            string words;
-            lock (gate) words = request;
-            return granted.Value is { } approved ? words + "\n" + approved : words;
-        }
-    }
+    /// <summary>What the run may do, and a task it schedules may do later.</summary>
+    public ActionKinds Allowed { get { lock (gate) return allowed; } }
 
-    /// <summary>A scheduled instruction, under the words that allow what it tells the run to do.</summary>
-    private static string Scheduled(string instruction)
-    {
-        var (delete, spend, message) = ScheduledRequestReader.Read(instruction);
-        return string.Concat(new[] { (delete, "delete"), (spend, "spend"), (message, "message_unnamed") }.Where(k => k.Item1).Select(k => WordsFor[k.Item2] + "\n")) + instruction;
-    }
+    /// <summary>What the policy goes by: the same, and inside a call he said yes to, what that yes allows.</summary>
+    public ActionKinds AllowedNow => Allowed | granted.Value;
 
     /// <summary>The messages a run answers: its own, or for a restart's continuation those of the run it continues.</summary>
     private static List<(string? Sender, string Text)> AskedBy(AgentConversation? conversation, string message, string? sender)
@@ -111,19 +105,19 @@ internal sealed class V2RunAuthority
     /// </summary>
     public string? Hear(string? sender, string message, HeldAction? held, bool first = false)
     {
-        bool his = isKlives(sender);
+        bool his = isKlives(sender) && !(first && firedTask);   // the scheduler starts a fired task, whatever his profile is called
         lock (gate)
         {
             if (!his) return null;
             klivesIsHere = true;
             var (approves, rest) = held == null ? (false, message) : ReadYes(message);
             // "yes, delete it" approves the held delete; read as a request it would allow every other one too.
-            if (first) request = rest;
-            else request += "\n" + rest;
+            var asks = ActionWords.Typed(rest);
+            allowed = first ? asks : allowed | asks;
             if (!approves || held == null) return null;
             if (held.Tool == null)
             {
-                if (!WordsFor.ContainsKey(held.Reason)) return null;   // a code or a human check: his answer is the thing itself
+                if (!KindsOf.ContainsKey(held.Reason)) return null;   // a code or a human check: his answer is the thing itself
                 approvedQuestion = held.Reason;
                 return "[Klives said yes to your question. Do that action now, as one call; it is approved for that action only.]";
             }
@@ -137,9 +131,10 @@ internal sealed class V2RunAuthority
 
     // ── Calls ──
 
-    private static readonly Dictionary<string, string> WordsFor = new(StringComparer.Ordinal)
+    /// <summary>What a yes to each of <see cref="ActionPolicy.AskReasons"/> allows. Removing a task or memory is held as a delete.</summary>
+    private static readonly Dictionary<string, ActionKinds> KindsOf = new(StringComparer.Ordinal)
     {
-        ["delete"] = "delete it", ["spend"] = "buy it", ["message_unnamed"] = "message them",
+        ["delete"] = ActionKinds.Delete | ActionKinds.Cancel, ["spend"] = ActionKinds.Money, ["message_unnamed"] = ActionKinds.Message,
     };
 
     private static string? CategoryOf(string reason) =>
@@ -155,18 +150,18 @@ internal sealed class V2RunAuthority
             return new ToolOutcome(false, $"Not run: {why}. This run reads papers for the Alpha Lab, so it has the web and OmniTrader's research tools only. "
                 + "Carry on with those and say in your summary what you could not do.", 0);
 
-        string? words = null;
+        var approval = ActionKinds.None;
         lock (gate)
         {
             if (approvedCall is { } approved && approved.Tool == tool && (Same(approved.Args, args) || V2Loop.Args(args)["approved"]?.ToString() is "True" or "true"))
             {
                 args = approved.Args;
                 approvedCall = null;
-                words = string.Join("\n", WordsFor.Values);
+                approval = ActionKinds.All;
             }
-            else if (approvedKind != null && approvedKind == KindOf(tool, args)) words = approvedKindWords;
+            else if (approvedKind != null && approvedKind == KindOf(tool, args)) approval = approvedKindAllows;
         }
-        var outcome = await AsAsync(words, tool, args, run);
+        var outcome = await AsAsync(approval, tool, args, run);
         if (outcome.HeldReason is not { } reason) return outcome;
 
         lock (gate)
@@ -183,19 +178,19 @@ internal sealed class V2RunAuthority
         string? category = CategoryOf(reason);
         lock (gate)
         {
-            words = null;
+            approval = ActionKinds.None;
             if (approvedQuestion != null && approvedQuestion == category)
             {
                 approvedQuestion = null;
-                words = WordsFor[category];
+                approval = KindsOf[category!];
                 // The same route or operation again is the same action on the next item; a script or command is not.
                 approvedKind = KindOf(tool, args);
-                approvedKindWords = words;
+                approvedKindAllows = approval;
             }
         }
-        if (words != null)
+        if (approval != ActionKinds.None)
         {
-            outcome = await AsAsync(words, tool, args, run);
+            outcome = await AsAsync(approval, tool, args, run);
             if (outcome.HeldReason == null) return outcome;
             reason = outcome.HeldReason;
         }
@@ -210,13 +205,45 @@ internal sealed class V2RunAuthority
         return outcome with
         {
             HeldReason = null,
-            Text = $"Not run: {reason}. Nobody is waiting on this run to approve it: do the rest of the request without it, and say in your summary if it still needs doing.",
+            Text = Skip(KliveAgentV2Engine.Describe(tool, args), reason),
         };
     }
 
-    private async Task<ToolOutcome> AsAsync(string? words, string tool, string? args, Func<string, string?, Task<ToolOutcome>> run)
+    // ── What an unattended run left out ──
+
+    private const int MaxShownSkips = 8;
+
+    /// <summary>Notes an action this run was not asked for and does not take, and returns what to tell the model.</summary>
+    public string Skip(string action, string reason)
     {
-        granted.Value = words;   // flows into this call only: a call the loop stopped waiting for keeps its own
+        string line = action.ReplaceLineEndings(" ").Trim();
+        line = (line.Length <= 140 ? line : line[..140] + "…") + $" ({reason})";
+        lock (skipped) if (!skipped.Contains(line)) skipped.Add(line);
+        return $"Not run: {reason}. This run has no permission for that and nobody is waiting on it to give it: don't try it another way, "
+            + "do the rest of the request without it, and say in your summary what you left out. Klives is told about it when the run ends.";
+    }
+
+    /// <summary>The run's one notice to Klives of what it left out, or null when that is nothing. A run he is waiting on
+    /// asked him instead.</summary>
+    public string? TakeSkippedNotice()
+    {
+        List<string> lines;
+        lock (skipped)
+        {
+            lines = skipped.ToList();
+            skipped.Clear();
+        }
+        if (lines.Count == 0 || !background) return null;
+        string task = about.ReplaceLineEndings(" ").Trim();
+        return $"KliveAgent carried on without {(lines.Count == 1 ? "an action" : $"{lines.Count} actions")} its request had no permission for (nothing is waiting on you). It was working on: "
+            + (task.Length <= 200 ? task : task[..200] + "…") + "\n" + string.Join("\n", lines.Take(MaxShownSkips).Select(l => "- " + (l.Length <= 180 ? l : l[..180] + "…")))
+            + (lines.Count > MaxShownSkips ? $"\n…and {lines.Count - MaxShownSkips} more, in the run's record." : "")
+            + "\nTo allow it, ask the agent yourself and name it, for example \"every Friday delete the old backups\".";
+    }
+
+    private async Task<ToolOutcome> AsAsync(ActionKinds approval, string tool, string? args, Func<string, string?, Task<ToolOutcome>> run)
+    {
+        granted.Value = approval;   // flows into this call only: a call the loop stopped waiting for keeps its own
         return await run(tool, args);
     }
 

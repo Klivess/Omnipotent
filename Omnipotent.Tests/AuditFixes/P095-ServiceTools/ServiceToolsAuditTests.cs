@@ -3,6 +3,7 @@ using System.Reflection;
 using Newtonsoft.Json.Linq;
 using Omnipotent.Profiles.Permissions;
 using Omnipotent.Service_Manager;
+using Omnipotent.Services.KliveAgent.V2;
 using Omnipotent.Services.ServiceTools;
 using RouteDescriptor = Omnipotent.Services.KliveAPI.KliveAPI.RouteDescriptor;
 
@@ -170,7 +171,7 @@ public class ServiceToolsAuditTests
     public void RoutesTheAgentMustNotReachAreRefusedWhateverTheGoal(string method, string path)
     {
         Assert.Contains("was not called", OmniApiClient.RouteRefusal(Routes, method, path));
-        Assert.Contains("was not called", OmniApiClient.RouteRefusal(Routes, method, path, "approve it, delete it, pay and send"));
+        Assert.Contains("was not called", OmniApiClient.RouteRefusal(Routes, method, path, ActionKinds.All));
     }
 
     [Theory]
@@ -191,9 +192,9 @@ public class ServiceToolsAuditTests
     {
         Assert.Null(OmniApiClient.RouteRefusal(Routes, "GET", "/accounts/list"));
         Assert.Null(OmniApiClient.RouteRefusal(Routes, "GET", "/demiurge/gates"));
-        Assert.Null(OmniApiClient.RouteRefusal(Routes, "POST", "/omniscience/review/resolve", "tidy the review queue"));
+        Assert.Null(OmniApiClient.RouteRefusal(Routes, "POST", "/omniscience/review/resolve", ActionKinds.None));
         Assert.Null(OmniApiClient.RouteRefusal(Routes, "POST", "/accounts/delete"));
-        Assert.Null(OmniApiClient.RouteRefusal(Routes, "POST", "/accounts/delete", "delete the old test account"));
-        Assert.NotNull(OmniApiClient.RouteRefusal(Routes, "POST", "/accounts/delete", "summarise my mail"));
+        Assert.Null(OmniApiClient.RouteRefusal(Routes, "POST", "/accounts/delete", ActionKinds.Delete));
+        Assert.NotNull(OmniApiClient.RouteRefusal(Routes, "POST", "/accounts/delete", ActionKinds.None));
     }
 }
