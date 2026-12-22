@@ -334,7 +334,7 @@ namespace Omnipotent.Tests.AuditFixes.P010_OmniTrader
                 string id = Share($"SHR{i}");
                 ids.Add(id);
                 free[$"SHR{i}"] = 2m;
-                await ledger.AdoptExternalHoldingAsync("trading212-live", VenueId.Trading212, TradingEnvironment.Live,
+                await ledger.AdoptExternalHoldingAsync(VenueId.Trading212, TradingEnvironment.Live,
                     id, ExposureKind.Inventory, 2m, 100m);
             }
             // 3,700 at the venue against a limit of 4,000: a second 200 close counted as new exposure would break it.
@@ -479,7 +479,7 @@ namespace Omnipotent.Tests.AuditFixes.P010_OmniTrader
             order.AcknowledgedUtc = DateTime.UtcNow.AddDays(-3);
             await orders.UpsertAsync(order);
             if (adopted)
-                await ledger.AdoptExternalHoldingAsync(order.AccountId, VenueId.IG, TradingEnvironment.Live,
+                await ledger.AdoptExternalHoldingAsync(VenueId.IG, TradingEnvironment.Live,
                     order.InstrumentId, ExposureKind.Derivative, 2m, 100m);
             venue.Snapshot = id => id == "DIAAAA123" ? Fill(VenueId.IG, 2m, 100m, 0m) : null;
 
@@ -512,7 +512,7 @@ namespace Omnipotent.Tests.AuditFixes.P010_OmniTrader
             };
             await orders.UpsertAsync(order);
             if (adopted > 0)
-                await ledger.AdoptExternalHoldingAsync(order.AccountId, VenueId.Trading212, TradingEnvironment.Live,
+                await ledger.AdoptExternalHoldingAsync(VenueId.Trading212, TradingEnvironment.Live,
                     id, ExposureKind.Inventory, adopted, 100m);
             venue.Snapshot = _ => Fill(VenueId.Trading212, 2m, 100m, 0m);
             venue.Holdings = () => atVenue is { } quantity

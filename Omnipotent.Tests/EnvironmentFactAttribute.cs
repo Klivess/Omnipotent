@@ -10,12 +10,3 @@ public sealed class EnvironmentFactAttribute : FactAttribute
             Skip = $"Set {variable} to {purpose}.";
     }
 }
-
-/// <summary>A test that starts real Windows programs (cmd.exe, PowerShell).</summary>
-public sealed class WindowsFactAttribute : FactAttribute
-{
-    public WindowsFactAttribute()
-    {
-        if (!OperatingSystem.IsWindows()) Skip = "Runs real Windows host shells.";
-    }
-}

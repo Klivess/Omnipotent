@@ -450,7 +450,7 @@ namespace Omnipotent.Tests.OmniTumblr
         /// <summary>A <see cref="FakeTumblrApi"/> whose tag listings answer when the test says so.</summary>
         public class SlowTags : DispatchProxy
         {
-            internal FakeTumblrApi Inner = new();
+            internal FakeTumblrApi Inner = new(() => DateTime.UtcNow);
             internal readonly TaskCompletionSource<List<TumblrPostSummary>> Answer = new(TaskCreationOptions.RunContinuationsAsynchronously);
             internal int Lookups;
 

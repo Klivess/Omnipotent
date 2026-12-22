@@ -716,7 +716,7 @@ namespace Omnipotent.Tests.AuditFixes.P002_OmniTrader
         }
 
         private Task HoldAsync(FirmLedger ledger, string instrumentId, decimal quantity)
-            => ledger.AdoptExternalHoldingAsync("trading212-live", VenueId.Trading212, TradingEnvironment.Live, instrumentId,
+            => ledger.AdoptExternalHoldingAsync(VenueId.Trading212, TradingEnvironment.Live, instrumentId,
                 ExposureKind.Inventory, quantity, venue.Marks[instrumentId == Apple ? "AAPL_US_EQ" : "TSLA_US_EQ"]);
 
         private static decimal Drawdown(PortfolioService p, FirmPortfolioView view)
