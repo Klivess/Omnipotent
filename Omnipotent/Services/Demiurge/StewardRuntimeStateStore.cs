@@ -484,6 +484,10 @@ namespace Omnipotent.Services.Demiurge
     public sealed class StewardRuntimeStateStore
     {
         public const int MaxPendingTriggersPerSteward = 512;
+        /// <summary>Retirement removes a sub-agent's success history; this bounds what a missed or late
+        /// removal leaves behind. Three times the default agent cap.</summary>
+        public const int MaxTrackedActors = 36;
+        public const int MaxVerifiedFacts = 256;
 
         private readonly string root;
         private readonly Action<string> log;
@@ -1759,7 +1763,12 @@ namespace Omnipotent.Services.Demiurge
             long? expectedRevision = null, DateTime? nowUtc = null) =>
             MutateCheckpoint(stewardID, expectedRevision, checkpoint =>
             {
-                if (!checkpoint.AgentResumeActions.TryGetValue(agentID, out var current)) return new(true, false);
+                // Without an expected action this is the retirement call: the agent ID is never reused,
+                // so its success history goes too.
+                bool historyRemoved = string.IsNullOrWhiteSpace(expectedActionID)
+                    && (checkpoint.RecentSuccessfulFingerprints.Remove(agentID.Trim())
+                        | checkpoint.AgentLastSuccessfulActions.Remove(agentID.Trim()));
+                if (!checkpoint.AgentResumeActions.TryGetValue(agentID, out var current)) return new(true, historyRemoved);
                 if (!string.IsNullOrWhiteSpace(expectedActionID) && current.ActionID != expectedActionID)
                     return new(false, false, "The current agent resume action does not match expectedActionID.");
                 checkpoint.AgentResumeActions.Remove(agentID);
@@ -2119,6 +2128,27 @@ namespace Omnipotent.Services.Demiurge
             Checkpoint = new StewardRuntimeCheckpoint { UpdatedAt = DateTime.UtcNow },
         };
 
+        /// <summary>Keeps the per-actor success history of the most recently active actors only; the
+        /// Commander's is always kept.</summary>
+        private static void PruneRetiredActors(StewardRuntimeCheckpoint checkpoint)
+        {
+            var actors = checkpoint.RecentSuccessfulFingerprints.Keys
+                .Union(checkpoint.AgentLastSuccessfulActions.Keys, StringComparer.Ordinal).ToList();
+            if (actors.Count <= MaxTrackedActors) return;
+            DateTime LastActive(string actor) =>
+                checkpoint.AgentLastSuccessfulActions.TryGetValue(actor, out var last) && last != null
+                    ? last.RecordedAt : DateTime.MinValue;
+            var keep = actors
+                .OrderByDescending(a => string.Equals(a, "commander", StringComparison.Ordinal))
+                .ThenByDescending(LastActive)
+                .Take(MaxTrackedActors).ToHashSet(StringComparer.Ordinal);
+            foreach (string actor in actors.Where(a => !keep.Contains(a)))
+            {
+                checkpoint.RecentSuccessfulFingerprints.Remove(actor);
+                checkpoint.AgentLastSuccessfulActions.Remove(actor);
+            }
+        }
+
         private static void Normalize(StewardRuntimeState state, string stewardID)
         {
             state.StewardID = stewardID;
@@ -2144,6 +2174,15 @@ namespace Omnipotent.Services.Demiurge
                 var recent = state.Checkpoint.RecentSuccessfulFingerprints[actor] ?? new();
                 state.Checkpoint.RecentSuccessfulFingerprints[actor] = recent
                     .Where(x => !string.IsNullOrWhiteSpace(x)).Distinct(StringComparer.Ordinal).TakeLast(128).ToList();
+            }
+            PruneRetiredActors(state.Checkpoint);
+            if (state.Checkpoint.VerifiedFacts.Count > MaxVerifiedFacts)
+            {
+                DateTime now = DateTime.UtcNow;
+                state.Checkpoint.VerifiedFacts = state.Checkpoint.VerifiedFacts
+                    .OrderByDescending(f => f != null && f.IsFreshAt(now))
+                    .ThenByDescending(f => f?.VerifiedAt ?? DateTime.MinValue)
+                    .Take(MaxVerifiedFacts).ToList();
             }
             state.ActiveAgentWakeLeases ??= new(StringComparer.Ordinal);
             state.PendingTriggers ??= new();

@@ -101,19 +101,19 @@ namespace Omnipotent.Services.Demiurge
         {
             string message = Safe(detail, 2_000);
             string lower = message.ToLowerInvariant();
+            int? code = ReadStatusCode(lower);
             RemoteLLMFailureKind kind = lower switch
             {
-                _ when lower.Contains("402", StringComparison.Ordinal)
+                _ when code == 402
                     || lower.Contains("payment required", StringComparison.Ordinal)
                     || lower.Contains("insufficient credit", StringComparison.Ordinal)
                     || lower.Contains("can afford", StringComparison.Ordinal)
                     => RemoteLLMFailureKind.InsufficientProviderCredit,
-                _ when lower.Contains("429", StringComparison.Ordinal)
+                _ when code == 429
                     || lower.Contains("rate limit", StringComparison.Ordinal)
                     || lower.Contains("throttl", StringComparison.Ordinal)
                     => RemoteLLMFailureKind.RateLimited,
-                _ when lower.Contains("401", StringComparison.Ordinal)
-                    || lower.Contains("403", StringComparison.Ordinal)
+                _ when code is 401 or 403
                     || lower.Contains("unauthor", StringComparison.Ordinal)
                     || lower.Contains("authentication", StringComparison.Ordinal)
                     || lower.Contains("api key", StringComparison.Ordinal)
@@ -129,7 +129,7 @@ namespace Omnipotent.Services.Demiurge
                     || lower.Contains("model not found", StringComparison.Ordinal)
                     || lower.Contains("local model not available", StringComparison.Ordinal)
                     => RemoteLLMFailureKind.ModelUnavailable,
-                _ when lower.Contains("400", StringComparison.Ordinal)
+                _ when code == 400
                     || lower.Contains("bad request", StringComparison.Ordinal)
                     || lower.Contains("invalid request", StringComparison.Ordinal)
                     || lower.Contains("tool session not found", StringComparison.Ordinal)
@@ -140,11 +140,7 @@ namespace Omnipotent.Services.Demiurge
                     => RemoteLLMFailureKind.Network,
                 _ => RemoteLLMFailureKind.ProviderUnavailable,
             };
-            HttpStatusCode? status = null;
-            var statusMatch = Regex.Match(lower, @"(?<!\d)(?<status>[45]\d{2})(?!\d)",
-                RegexOptions.CultureInvariant);
-            if (statusMatch.Success && int.TryParse(statusMatch.Groups["status"].Value, out int parsed))
-                status = (HttpStatusCode)parsed;
+            HttpStatusCode? status = code.HasValue ? (HttpStatusCode)code.Value : null;
             string provider = lower.Contains("openrouter", StringComparison.Ordinal) ? "OpenRouter"
                 : lower.Contains("custom openai", StringComparison.Ordinal) ? "CustomOpenAI"
                 : lower.Contains("huggingface", StringComparison.Ordinal) ? "HuggingFace"
@@ -152,6 +148,26 @@ namespace Omnipotent.Services.Demiurge
             return new RemoteLLMException(kind,
                 message.Length == 0 ? "KliveLLM returned Success=false without an error detail." : message,
                 provider, Safe(model, 240), status, requestedMaxTokens);
+        }
+
+        /// <summary>
+        /// Status codes only count as whole numbers that are not durations, counts, ports or positions:
+        /// "timed out after 14020 ms", "at character 402." or "429 tokens" must not read as a status.
+        /// A number named by "HTTP", "status" or "error" wins over a bare one, and within each a code
+        /// providers really send wins over any other 4xx/5xx.
+        /// </summary>
+        private static int? ReadStatusCode(string lower)
+        {
+            static bool Recognised(int code) => code is 400 or 401 or 402 or 403 or 429 or >= 500 and <= 504 or >= 520 and <= 530;
+            static List<int> Codes(Regex pattern, string text) => pattern.Matches(text)
+                .Select(m => int.Parse(m.Groups["status"].Value, System.Globalization.CultureInfo.InvariantCulture)).ToList();
+            foreach (var codes in new[] { Codes(LabelledStatusPattern(), lower), Codes(StatusCodePattern(), lower) })
+            {
+                if (codes.Count == 0) continue;
+                int preferred = codes.FirstOrDefault(Recognised);
+                return preferred != 0 ? preferred : codes[0];
+            }
+            return null;
         }
 
         private static string Safe(string? text, int max)
@@ -162,6 +178,18 @@ namespace Omnipotent.Services.Demiurge
             value = value.Replace('\r', ' ').Replace('\n', ' ').Trim();
             return value.Length <= max ? value : value[..Math.Max(0, max - 1)] + "…";
         }
+
+        // What may not follow a status: more of the same word or number, or a unit that makes it a count or duration.
+        private const string NotACount = @"(?!\w|[.,]\d)(?!\s*(?:(?:input|output|prompt|completion|total|max|new)\s+)?(?:ms|milliseconds?|s|secs?|seconds?|minutes?|bytes|kb|mb|chars?|characters?|tokens?)\b)";
+
+        // "HTTP 429", "HTTP/1.1 429", "status code: 401", "error 402", "error:429".
+        [GeneratedRegex(@"\b(?:http(?:/\d(?:\.\d)?)?|(?:status|error)(?:[ _]?code)?)[\W_]{0,4}(?<status>[45]\d{2})" + NotACount, RegexOptions.CultureInvariant)]
+        private static partial Regex LabelledStatusPattern();
+
+        // A bare 4xx/5xx that is not part of a word or longer number, a "line N"/"character N"/"max_tokens N"
+        // reference, or the port in "host:N".
+        [GeneratedRegex(@"(?<![\w.]|\d,|[\w\]]:)(?<!\b(?:line|port|position|pos|column|col|character|char|offset|index|\w*tokens?)(?:\s+(?:of|to|is|was))?[""']?[ =:]{1,3})(?<status>[45]\d{2})" + NotACount, RegexOptions.CultureInvariant)]
+        private static partial Regex StatusCodePattern();
 
         [GeneratedRegex(@"(?i)Bearer\s+[A-Za-z0-9._~+\-/=]+", RegexOptions.CultureInvariant)]
         private static partial Regex BearerPattern();

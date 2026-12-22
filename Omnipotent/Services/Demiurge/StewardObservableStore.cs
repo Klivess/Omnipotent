@@ -140,7 +140,7 @@ namespace Omnipotent.Services.Demiurge
 
             lock (LockFor(stewardID))
             {
-                var all = LoadLocked(stewardID);
+                var all = LoadLocked(stewardID, forWrite: true);
                 var o = FindLocked(all, name);
                 string? previousDisplay = null;
                 if (o == null)
@@ -198,7 +198,7 @@ namespace Omnipotent.Services.Demiurge
 
             lock (LockFor(stewardID))
             {
-                var all = LoadLocked(stewardID);
+                var all = LoadLocked(stewardID, forWrite: true);
                 var o = FindLocked(all, name)
                     ?? throw new InvalidOperationException($"No observable named '{name}'. Create it first with op 'set'.");
                 if (o.Type != ObservableType.Numeric)
@@ -235,7 +235,7 @@ namespace Omnipotent.Services.Demiurge
             name = NormalizeName(name);
             lock (LockFor(stewardID))
             {
-                var all = LoadLocked(stewardID);
+                var all = LoadLocked(stewardID, forWrite: true);
                 var o = FindLocked(all, name);
                 if (o == null) return false;
                 all.Remove(o);
@@ -343,33 +343,29 @@ namespace Omnipotent.Services.Demiurge
         private static StewardObservable Clone(StewardObservable o)
             => JsonConvert.DeserializeObject<StewardObservable>(JsonConvert.SerializeObject(o))!;
 
-        private List<StewardObservable> LoadLocked(string stewardID)
+        /// <summary>An unreadable file reads as empty, but writers are refused: saving that empty list
+        /// would erase every other observable and its history.</summary>
+        private List<StewardObservable> LoadLocked(string stewardID, bool forWrite = false)
         {
             string path = PathFor(stewardID);
-            if (!File.Exists(path)) return new();
-            try { return JsonConvert.DeserializeObject<List<StewardObservable>>(File.ReadAllText(path)) ?? new(); }
+            if (!StewardDurableFile.Exists(path)) return new();
+            try { return StewardDurableFile.ReadJson<List<StewardObservable>>(path); }
             catch (Exception ex)
             {
-                log($"StewardObservableStore: failed to load {path} ({ex.Message}) — starting empty, file preserved.");
+                string? kept = StewardDurableFile.PreserveUnreadable(path, log, "StewardObservableStore");
+                if (kept != null)
+                    log($"StewardObservableStore: failed to load {path} ({ex.Message}). Observable changes are refused until it is " +
+                        $"repaired or restored from its .bak; {kept}.");
+                if (forWrite)
+                    throw new InvalidOperationException(
+                        $"This Steward's observables could not be read ({ex.Message}); the file was preserved and nothing was changed.", ex);
                 return new();
             }
         }
 
         private void SaveLocked(string stewardID, List<StewardObservable> all)
         {
-            string path = PathFor(stewardID);
-            // Unique tmp name so concurrent writers never collide on a shared temp path.
-            string tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-            File.WriteAllText(tmp, JsonConvert.SerializeObject(all, Formatting.Indented));
-            for (int attempt = 0; ; attempt++)
-            {
-                try { File.Move(tmp, path, overwrite: true); break; }
-                catch (Exception ex) when (attempt < 5 &&
-                    (ex is IOException || ex is UnauthorizedAccessException))
-                {
-                    Thread.Sleep(15 * (attempt + 1));
-                }
-            }
+            StewardDurableFile.WriteAllText(PathFor(stewardID), JsonConvert.SerializeObject(all, Formatting.Indented), keepBackup: true);
         }
     }
 }

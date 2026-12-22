@@ -14,7 +14,11 @@ namespace Omnipotent.Services.Demiurge
         private const int SnippetChars = 400;
         private readonly StewardEventLogStore eventLog;
         private readonly string connectionString;
+        // Serialises writers only. WAL lets each search read on its own connection while a write
+        // commits, so a slow fleet-wide search never holds up an event append.
         private readonly object gate = new();
+        private readonly System.Collections.Concurrent.ConcurrentQueue<StewardEvent> pushed = new();
+        private int draining;
 
         public record RetrievalHit(long Sequence, string EventID, string Type, DateTime Timestamp, string Snippet, double Score);
 
@@ -48,16 +52,48 @@ namespace Omnipotent.Services.Demiurge
             }
         }
 
+        /// <summary>
+        /// Push path, raised from inside each Steward's event-append lock. It only queues the event:
+        /// the write happens on a pool thread, so an append never waits on the index. A queued event
+        /// not yet written is still found, because every search first pulls the log past the cursor.
+        /// </summary>
         public void Ingest(StewardEvent evt)
         {
             if (evt == null || string.IsNullOrWhiteSpace(evt.StewardID) || evt.Sequence <= 0) return;
-            lock (gate)
+            pushed.Enqueue(evt);
+            if (Interlocked.CompareExchange(ref draining, 1, 0) == 0)
+                ThreadPool.UnsafeQueueUserWorkItem(_ => DrainPushed(), null);
+        }
+
+        private void DrainPushed()
+        {
+            while (true)
             {
-                using var conn = Open();
-                using var tx = conn.BeginTransaction();
-                Insert(conn, tx, evt);
-                AdvanceContiguousCursor(conn, tx, evt.StewardID);
-                tx.Commit();
+                try
+                {
+                    var batch = new List<StewardEvent>();
+                    while (batch.Count < 500 && pushed.TryDequeue(out var evt)) batch.Add(evt);
+                    if (batch.Count > 0)
+                    {
+                        lock (gate)
+                        {
+                            using var conn = Open();
+                            using var tx = conn.BeginTransaction();
+                            foreach (var evt in batch) Insert(conn, tx, evt);
+                            foreach (string stewardID in batch.Select(e => e.StewardID).Distinct(StringComparer.Ordinal))
+                                AdvanceContiguousCursor(conn, tx, stewardID);
+                            tx.Commit();
+                        }
+                        continue;
+                    }
+                }
+                catch
+                {
+                    // The index is a rebuildable projection: an event lost here is pulled from the
+                    // log by the next EnsureFresh for its Steward.
+                }
+                Volatile.Write(ref draining, 0);
+                if (pushed.IsEmpty || Interlocked.CompareExchange(ref draining, 1, 0) != 0) return;
             }
         }
 
@@ -66,10 +102,7 @@ namespace Omnipotent.Services.Demiurge
             while (true)
             {
                 long cursor;
-                lock (gate)
-                {
-                    using (var conn = Open()) cursor = GetCursor(conn, stewardID);
-                }
+                using (var conn = Open()) cursor = GetCursor(conn, stewardID);
                 // Append publishes Ingest while holding the event-log lock. Never acquire that
                 // lock while holding gate, or a refresh and an append can deadlock the fleet.
                 var newer = eventLog.ReadSince(stewardID, cursor, max: 2000);
@@ -94,34 +127,31 @@ namespace Omnipotent.Services.Demiurge
             EnsureFresh(stewardID);
             var terms = Tokenize(query).Distinct(StringComparer.Ordinal).Take(24).ToList();
             if (terms.Count == 0) return new();
-            string ftsQuery = string.Join(" OR ", terms.Select(t => $"\"{t.Replace("\"", "\"\"")}\""));
+            string ftsQuery = BuildFtsQuery(terms);
 
-            lock (gate)
-            {
-                using var conn = Open();
-                using var cmd = conn.CreateCommand();
-                cmd.CommandText = @"
+            using var conn = Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = @"
 SELECT e.sequence, e.event_id, e.type, e.timestamp_utc, e.snippet, bm25(steward_event_fts) AS rank
 FROM steward_event_fts
 JOIN steward_events e ON e.id = steward_event_fts.rowid
 WHERE steward_event_fts MATCH $query AND e.steward_id = $steward
 ORDER BY rank
 LIMIT $limit;";
-                cmd.Parameters.AddWithValue("$query", ftsQuery);
-                cmd.Parameters.AddWithValue("$steward", stewardID);
-                cmd.Parameters.AddWithValue("$limit", Math.Clamp(topK, 1, 100));
-                using var reader = cmd.ExecuteReader();
-                var hits = new List<RetrievalHit>();
-                while (reader.Read())
-                {
-                    double rank = reader.IsDBNull(5) ? 0 : reader.GetDouble(5);
-                    hits.Add(new RetrievalHit(
-                        reader.GetInt64(0), reader.GetString(1), reader.GetString(2),
-                        DateTime.Parse(reader.GetString(3), null, System.Globalization.DateTimeStyles.RoundtripKind),
-                        reader.GetString(4), -rank));
-                }
-                return hits;
+            cmd.Parameters.AddWithValue("$query", ftsQuery);
+            cmd.Parameters.AddWithValue("$steward", stewardID);
+            cmd.Parameters.AddWithValue("$limit", Math.Clamp(topK, 1, 100));
+            using var reader = cmd.ExecuteReader();
+            var hits = new List<RetrievalHit>();
+            while (reader.Read())
+            {
+                double rank = reader.IsDBNull(5) ? 0 : reader.GetDouble(5);
+                hits.Add(new RetrievalHit(
+                    reader.GetInt64(0), reader.GetString(1), reader.GetString(2),
+                    DateTime.Parse(reader.GetString(3), null, System.Globalization.DateTimeStyles.RoundtripKind),
+                    reader.GetString(4), -rank));
             }
+            return hits;
         }
 
         /// <summary>Bring the shared index up to date for every Steward that has an event log (per-Steward cursors are preserved).</summary>
@@ -137,34 +167,35 @@ LIMIT $limit;";
             EnsureAllFresh();
             var terms = Tokenize(query).Distinct(StringComparer.Ordinal).Take(24).ToList();
             if (terms.Count == 0) return new();
-            string ftsQuery = string.Join(" OR ", terms.Select(t => $"""{t.Replace("\"", "\"\"")}"""));
-            lock (gate)
-            {
-                using var conn = Open();
-                using var cmd = conn.CreateCommand();
-                cmd.CommandText = @"
+            string ftsQuery = BuildFtsQuery(terms);
+            using var conn = Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = @"
 SELECT e.sequence, e.event_id, e.type, e.timestamp_utc, e.snippet, e.steward_id, bm25(steward_event_fts) AS rank
 FROM steward_event_fts
 JOIN steward_events e ON e.id = steward_event_fts.rowid
 WHERE steward_event_fts MATCH $query AND (e.timestamp_utc >= $since OR $since = '')
 ORDER BY rank
 LIMIT $limit;";
-                cmd.Parameters.AddWithValue("$query", ftsQuery);
-                cmd.Parameters.AddWithValue("$since", sinceUtc.HasValue ? sinceUtc.Value.ToUniversalTime().ToString("O") : "");
-                cmd.Parameters.AddWithValue("$limit", Math.Clamp(topK, 1, 100));
-                using var reader = cmd.ExecuteReader();
-                var hits = new List<SearchHit>();
-                while (reader.Read())
-                {
-                    double rank = reader.IsDBNull(6) ? 0 : reader.GetDouble(6);
-                    hits.Add(new SearchHit(
-                        reader.GetInt64(0), reader.GetString(1), reader.GetString(2),
-                        DateTime.Parse(reader.GetString(3), null, System.Globalization.DateTimeStyles.RoundtripKind),
-                        reader.GetString(4), -rank, reader.GetString(5)));
-                }
-                return hits;
+            cmd.Parameters.AddWithValue("$query", ftsQuery);
+            cmd.Parameters.AddWithValue("$since", sinceUtc.HasValue ? sinceUtc.Value.ToUniversalTime().ToString("O") : "");
+            cmd.Parameters.AddWithValue("$limit", Math.Clamp(topK, 1, 100));
+            using var reader = cmd.ExecuteReader();
+            var hits = new List<SearchHit>();
+            while (reader.Read())
+            {
+                double rank = reader.IsDBNull(6) ? 0 : reader.GetDouble(6);
+                hits.Add(new SearchHit(
+                    reader.GetInt64(0), reader.GetString(1), reader.GetString(2),
+                    DateTime.Parse(reader.GetString(3), null, System.Globalization.DateTimeStyles.RoundtripKind),
+                    reader.GetString(4), -rank, reader.GetString(5)));
             }
+            return hits;
         }
+
+        /// <summary>Each term as a quoted FTS5 phrase, so no token can be read as query syntax.</summary>
+        private static string BuildFtsQuery(IEnumerable<string> terms) =>
+            string.Join(" OR ", terms.Select(t => "\"" + t.Replace("\"", "\"\"") + "\""));
 
         private SqliteConnection Open()
         {

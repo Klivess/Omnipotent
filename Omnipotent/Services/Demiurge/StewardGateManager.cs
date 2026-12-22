@@ -92,7 +92,12 @@ namespace Omnipotent.Services.Demiurge
             if (string.IsNullOrWhiteSpace(gate.DedupeHash)) gate.DedupeHash = ComputeDedupeHash(gate.Kind, gate.Title, gate.Description);
             var tcs = new TaskCompletionSource<GateResolution>(TaskCreationOptions.RunContinuationsAsynchronously);
             waiters[gate.GateID] = tcs;
-            Persist(gate);
+            try { Persist(gate); }
+            catch
+            {
+                waiters.TryRemove(gate.GateID, out _);
+                throw;
+            }
 
             eventLog.Append(new StewardEvent
             {
@@ -123,7 +128,7 @@ namespace Omnipotent.Services.Demiurge
             StewardGate? gate;
             lock (LockFor(stewardID))
             {
-                var gates = LoadLocked(stewardID);
+                var gates = LoadLocked(stewardID, forWrite: true);
                 gate = gates.FirstOrDefault(g => g.GateID == gateID);
                 if (gate == null || gate.Resolved) return false;
                 gate.Resolved = true;
@@ -156,7 +161,7 @@ namespace Omnipotent.Services.Demiurge
             StewardGate? gate;
             lock (LockFor(stewardID))
             {
-                var gates = LoadLocked(stewardID);
+                var gates = LoadLocked(stewardID, forWrite: true);
                 gate = gates.FirstOrDefault(g => g.GateID == gateID && !g.Resolved);
                 if (gate == null) return false;
                 // Persist the discussion. It used to be released to the waiting agent and then dropped, so
@@ -289,20 +294,25 @@ namespace Omnipotent.Services.Demiurge
         {
             lock (LockFor(gate.StewardID))
             {
-                var gates = LoadLocked(gate.StewardID);
+                var gates = LoadLocked(gate.StewardID, forWrite: true);
                 gates.RemoveAll(g => g.GateID == gate.GateID);
                 gates.Add(gate);
                 SaveLocked(gate.StewardID, gates);
             }
         }
 
-        private List<StewardGate> LoadLocked(string stewardID)
+        /// <summary>
+        /// An unreadable gate file reads as empty, but writers are refused: persisting that empty list
+        /// would drop every pending approval. The file is re-read each time, so a repaired or restored
+        /// file is picked up without a restart.
+        /// </summary>
+        private List<StewardGate> LoadLocked(string stewardID, bool forWrite = false)
         {
             string path = GatePath(stewardID);
-            if (!File.Exists(path)) return new();
+            if (!StewardDurableFile.Exists(path)) return new();
             try
             {
-                var gates = JsonConvert.DeserializeObject<List<StewardGate>>(File.ReadAllText(path)) ?? new();
+                var gates = StewardDurableFile.ReadJson<List<StewardGate>>(path);
                 foreach (var gate in gates)
                 {
                     gate.DiscussionComments ??= new();
@@ -313,15 +323,32 @@ namespace Omnipotent.Services.Demiurge
                 }
                 return gates;
             }
-            catch { return new(); }
+            catch (Exception ex)
+            {
+                string? kept = StewardDurableFile.PreserveUnreadable(path, log, "StewardGateManager");
+                if (kept != null)
+                    log($"StewardGateManager: failed to load {path} ({ex.Message}). Approval changes are refused until it is " +
+                        $"repaired or restored from its .bak; {kept}.");
+                if (forWrite)
+                    throw new InvalidOperationException(
+                        $"This Steward's approvals could not be read ({ex.Message}); the file was preserved and no approval was changed.", ex);
+                return new();
+            }
         }
+
+        /// <summary>Resolved approvals older than this are dropped on the next write; the wake seed
+        /// recalls only the last few, and the event log keeps the full record.</summary>
+        private static readonly TimeSpan ResolvedGateRetention = TimeSpan.FromDays(30);
 
         private void SaveLocked(string stewardID, List<StewardGate> gates)
         {
             string path = GatePath(stewardID);
-            string tmp = path + ".tmp";
-            File.WriteAllText(tmp, JsonConvert.SerializeObject(gates, Formatting.Indented));
-            File.Move(tmp, path, overwrite: true);
+            DateTime cutoff = DateTime.UtcNow - ResolvedGateRetention;
+            var keepResolved = gates.Where(g => g.Resolved)
+                .OrderByDescending(g => g.ResolvedAt ?? g.CreatedAt).Take(SeededResolvedGates)
+                .ToHashSet();
+            gates.RemoveAll(g => g.Resolved && (g.ResolvedAt ?? g.CreatedAt) < cutoff && !keepResolved.Contains(g));
+            StewardDurableFile.WriteAllText(path, JsonConvert.SerializeObject(gates, Formatting.Indented), keepBackup: true);
             // Single write chokepoint: opening and resolving both land here, so the count and the
             // cached responses that show it are refreshed together.
             pendingCounts[stewardID] = gates.Count(g => !g.Resolved);

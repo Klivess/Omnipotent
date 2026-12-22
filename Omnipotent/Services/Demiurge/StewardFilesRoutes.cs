@@ -9,6 +9,7 @@ using Omnipotent.Profiles;
 using ApiService = Omnipotent.Services.KliveAPI.KliveAPI;
 using ApiUserRequest = Omnipotent.Services.KliveAPI.KliveAPI.UserRequest;
 using Omnipotent.Profiles.Permissions;
+using Omnipotent.Services.KliveAPI.Caching;
 
 namespace Omnipotent.Services.Demiurge;
 
@@ -194,6 +195,7 @@ public sealed class StewardFilesRoutes
     {
         try
         {
+            MarkLiveFileView();
             Steward steward = RequireSteward(req.userParameters?.Get("stewardID") ?? "");
             string cursor = req.userParameters?.Get("cursor") ?? "";
             int offset = DecodeCursor(cursor);
@@ -220,6 +222,7 @@ public sealed class StewardFilesRoutes
     {
         try
         {
+            MarkLiveFileView();
             Steward steward = RequireSteward(req.userParameters?.Get("stewardID") ?? "");
             string path = Required(req.userParameters?.Get("path"), "path");
             var entry = parent.Files.Stat(steward.StewardID, path)
@@ -256,6 +259,7 @@ public sealed class StewardFilesRoutes
     {
         try
         {
+            MarkLiveFileView();
             Steward steward = RequireSteward(req.userParameters?.Get("stewardID") ?? "");
             int limit = int.TryParse(req.userParameters?.Get("limit"), out int parsed)
                 ? Math.Clamp(parsed, 1, 1000) : 200;
@@ -364,6 +368,14 @@ public sealed class StewardFilesRoutes
         }
         catch (Exception ex) { await Error(req, ex); }
     }
+
+    /// <summary>
+    /// The file views read the shared filesystem and its index, which uploads, deletes, moves and
+    /// agent writes change without bumping any response-cache key, and a listing reconciles files
+    /// written straight into the volume. Their only noted dependency is the Steward index, so without
+    /// this the response cache served the listing from before the change.
+    /// </summary>
+    private static void MarkLiveFileView() => CacheDeps.MarkUncacheable("Steward shared files change outside the cache's version model");
 
     private Steward RequireSteward(string stewardID) => parent.Store.GetSteward(stewardID)
         ?? throw new FileNotFoundException("Unknown stewardID.", stewardID);

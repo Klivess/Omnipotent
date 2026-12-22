@@ -17,6 +17,7 @@ namespace Omnipotent.Services.Demiurge
         private readonly Action<string> log;
         private readonly object gate = new();
         private List<Steward> stewards = new();
+        private string? loadError;
 
         public StewardStore(Action<string> log, string? indexFilePath = null)
         {
@@ -28,37 +29,46 @@ namespace Omnipotent.Services.Demiurge
 
         private void Load()
         {
-            lock (gate)
+            lock (gate) LoadLocked();
+        }
+
+        private void LoadLocked()
+        {
+            if (!StewardDurableFile.Exists(indexPath)) { stewards = new List<Steward>(); loadError = null; return; }
+            try
             {
-                if (!File.Exists(indexPath)) { stewards = new List<Steward>(); return; }
-                try
-                {
-                    stewards = JsonConvert.DeserializeObject<List<Steward>>(File.ReadAllText(indexPath)) ?? new List<Steward>();
-                }
-                catch (Exception ex)
-                {
-                    log($"StewardStore: failed to load index ({ex.Message}) — starting empty, file preserved.");
-                    stewards = new List<Steward>();
-                }
+                stewards = StewardDurableFile.ReadJson<List<Steward>>(indexPath);
+                loadError = null;
             }
+            catch (Exception ex)
+            {
+                // Fail closed: saving anything now would replace every Steward record with this
+                // empty list. Writes are refused until the index loads again.
+                loadError = ex.Message;
+                stewards = new List<Steward>();
+                string? kept = StewardDurableFile.PreserveUnreadable(indexPath, log, "StewardStore");
+                log($"StewardStore: failed to load index ({ex.Message}). No Stewards are loaded and Steward changes are " +
+                    $"refused until {Path.GetFileName(indexPath)} is repaired or restored from its .bak" +
+                    (kept == null ? "." : $"; {kept}."));
+            }
+        }
+
+        /// <summary>Set while the index file exists but cannot be read; every mutation is refused.</summary>
+        public string? LoadError { get { lock (gate) return loadError; } }
+
+        private void EnsureWritableLocked()
+        {
+            if (loadError == null) return;
+            // The file may have been repaired since; retry before refusing.
+            LoadLocked();
+            if (loadError != null)
+                throw new InvalidOperationException(
+                    $"The Steward index could not be read ({loadError}); it was preserved and no Steward was changed.");
         }
 
         private void SaveLocked()
         {
-            // Unique tmp name so concurrent writers never collide on a shared temp path.
-            string tmp = indexPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
-            File.WriteAllText(tmp, JsonConvert.SerializeObject(stewards, Formatting.Indented));
-            // Retry the replace: on Windows a concurrent move to the same destination can briefly
-            // lock it. Production has a single store instance, but this keeps the write race-proof.
-            for (int attempt = 0; ; attempt++)
-            {
-                try { File.Move(tmp, indexPath, overwrite: true); break; }
-                catch (Exception ex) when (attempt < 5 &&
-                    (ex is IOException || ex is UnauthorizedAccessException))
-                {
-                    Thread.Sleep(15 * (attempt + 1));
-                }
-            }
+            StewardDurableFile.WriteAllText(indexPath, JsonConvert.SerializeObject(stewards, Formatting.Indented), keepBackup: true);
         }
 
         public Steward CreateSteward(string name, string goal, double tokenBudgetUsd, double moneyBudgetUsd,
@@ -76,6 +86,7 @@ namespace Omnipotent.Services.Demiurge
             };
             lock (gate)
             {
+                EnsureWritableLocked();
                 stewards.Add(p);
                 SaveLocked();
                 CacheDeps.Bump(CacheKey);
@@ -89,6 +100,7 @@ namespace Omnipotent.Services.Demiurge
         {
             lock (gate)
             {
+                EnsureWritableLocked();
                 int removed = stewards.RemoveAll(p => p.StewardID == stewardID);
                 if (removed > 0)
                 {
@@ -116,6 +128,7 @@ namespace Omnipotent.Services.Demiurge
         {
             lock (gate)
             {
+                EnsureWritableLocked();
                 int idx = stewards.FindIndex(p => p.StewardID == steward.StewardID);
                 if (idx < 0) throw new InvalidOperationException($"Unknown Steward {steward.StewardID}");
                 stewards[idx] = steward;
@@ -128,6 +141,7 @@ namespace Omnipotent.Services.Demiurge
         {
             lock (gate)
             {
+                EnsureWritableLocked();
                 var steward = stewards.FirstOrDefault(p => p.StewardID == stewardID)
                     ?? throw new ArgumentException("Unknown Steward.");
                 if (userPin) steward.PinnedResult = selection;
