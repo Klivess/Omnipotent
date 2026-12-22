@@ -157,9 +157,14 @@ namespace Omnipotent.Services.OmniDefence
                     try { headers = JsonConvert.DeserializeObject<Dictionary<string, string>>(hdrsStr); }
                     catch { headers = null; }
                 }
+                var (body, bodyRedacted) = OmniDefenceStore.RedactStoredBody(row.GetValueOrDefault("route") as string, row.GetValueOrDefault("body_text") as string,
+                    row.GetValueOrDefault("body_hash") as string);
                 var resp = new Dictionary<string, object?>(row)
                 {
                     ["query"] = OmniDefenceStore.RedactSensitiveQuery(row.GetValueOrDefault("query") as string),
+                    // A row the upkeep's body scrub has not reached yet is not served as it stands either.
+                    ["body_text"] = body,
+                    ["body_hash"] = bodyRedacted ? null : row.GetValueOrDefault("body_hash"),
                     ["headers"] = headers
                 };
                 await req.ReturnResponse(JsonConvert.SerializeObject(resp), "application/json");
@@ -222,6 +227,7 @@ namespace Omnipotent.Services.OmniDefence
                     await req.ReturnResponse("Missing or invalid ip", "text/plain", null, HttpStatusCode.BadRequest);
                     return;
                 }
+                ip = IpThreatTracker.NetworkKey(ip.Trim());
                 string key = OmniDefenceReadSnapshotCache.KeyFor("ip", ip);
                 ReadSnapshotReply reply = parent.ReadSnapshots.GetOrQueue(key, true, async ct =>
                 {
@@ -766,7 +772,14 @@ namespace Omnipotent.Services.OmniDefence
         {
             if (string.IsNullOrWhiteSpace(ip)) return;
             string text = ip.Trim();
-            if (IsWholeAddress(text))
+            // A record's own address stands for its /64 on public IPv6, while the logs keep each caller's
+            // full address: it finds them all. Any other address of the network finds its own rows only.
+            if (string.Equals(text, IpThreatTracker.NetworkKey(text), StringComparison.OrdinalIgnoreCase)
+                && IpThreatTracker.NetworkFilterSql(text, p) is { } network)
+            {
+                sb.Append(" AND ").Append(network);
+            }
+            else if (IsWholeAddress(text))
             {
                 sb.Append(" AND ip = $ip");
                 p["$ip"] = text.Contains(':') ? text.ToLowerInvariant() : text;

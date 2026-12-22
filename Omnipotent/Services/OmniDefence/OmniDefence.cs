@@ -476,9 +476,11 @@ namespace Omnipotent.Services.OmniDefence
             var records = tracker;
             if (string.IsNullOrEmpty(ip) || records is null) return IpThreatTracker.GateDecision.Allow;
             if (records.IsLinkedToKlives(ip)) return IpThreatTracker.GateDecision.Allow;
-            // Honeypot routes always honeypot regardless of IP status.
-            if (honeypotRoutes.ContainsKey(route)) return IpThreatTracker.GateDecision.Honeypot;
             var decision = records.Evaluate(ip);
+            // A blocked IP gets the plain 403 on a trap route too, not a junk body at the server's expense.
+            if (decision == IpThreatTracker.GateDecision.Block) return decision;
+            // For every other status a trap route is a trap.
+            if (honeypotRoutes.ContainsKey(route)) return IpThreatTracker.GateDecision.Honeypot;
             if (decision != IpThreatTracker.GateDecision.Allow) return decision;
 
             var rec = records.Get(ip);
@@ -1170,6 +1172,7 @@ namespace Omnipotent.Services.OmniDefence
         /// </summary>
         public bool TryAcquireScanSlot(string ip)
         {
+            ip = IpThreatTracker.NetworkKey(ip);
             var now = DateTime.UtcNow;
             if (lastScanByIp.TryGetValue(ip, out var last) && (now - last) < TimeSpan.FromHours(1))
             {

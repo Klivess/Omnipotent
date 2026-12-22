@@ -17,7 +17,9 @@ namespace Omnipotent.Services.KAPIReachabilityMonitor
 {
     // Continuously watches two things that silently break public reachability of the KliveAPI:
     //  1. The server's public (WAN) IP changing -> DNS needs updating (only Klives can fix this).
-    //  2. UPnP port mappings for 5000 (HTTP) / 443 (HTTPS) dropping -> auto re-forwarded + Klives notified.
+    //  2. The UPnP port mapping for 443 (HTTPS) dropping -> auto re-forwarded + Klives notified.
+    // Port 5000 (plain HTTP) is for this machine and the LAN: KliveAPI refuses it from the internet, so it is
+    // only forwarded while KliveAPIAllowPlainHttpFromInternet is on, and an older forward is taken down.
     public class KAPIReachabilityMonitor : OmniService
     {
         internal const string ResolvedButtonId = "KAPIReachabilityResolved";
@@ -246,14 +248,24 @@ namespace Omnipotent.Services.KAPIReachabilityMonitor
                 return;
             }
 
+            // Null when it could not be read: 5000 is then neither added nor removed.
+            bool? plainHttp = await PlainHttpFromInternetAsync();
+
             var added = new List<string>();
-            if (await portForwardManager.EnsurePortForwarded(KliveAPI.KliveAPI.apiHTTPPORT, KliveAPI.KliveAPI.apiHTTPPORT, "TCP", "KliveAPIHTTP"))
+            foreach (var (port, description) in ForwardsWanted(plainHttp == true))
             {
-                added.Add($"{KliveAPI.KliveAPI.apiHTTPPORT} (KliveAPIHTTP)");
+                if (await portForwardManager.EnsurePortForwarded(port, port, "TCP", description))
+                {
+                    added.Add($"{port} ({description})");
+                }
             }
-            if (await portForwardManager.EnsurePortForwarded(KliveAPI.KliveAPI.apiPORT, KliveAPI.KliveAPI.apiPORT, "TCP", "KliveAPIHTTPS"))
+            if (plainHttp == true)
             {
-                added.Add($"{KliveAPI.KliveAPI.apiPORT} (KliveAPIHTTPS)");
+                httpForwardGone = false;
+            }
+            else if (plainHttp == false)
+            {
+                await RemoveHttpForwardAsync();
             }
 
             if (added.Any())
@@ -268,6 +280,57 @@ namespace Omnipotent.Services.KAPIReachabilityMonitor
                 }
                 await ServiceLog("Re-added missing UPnP port forwards: " + string.Join(", ", added));
             }
+        }
+
+        private const string HttpForwardDescription = "KliveAPIHTTP";
+        private bool httpForwardGone;
+
+        internal static IReadOnlyList<(int Port, string Description)> ForwardsWanted(bool plainHttpFromInternet)
+        {
+            var https = (KliveAPI.KliveAPI.apiPORT, "KliveAPIHTTPS");
+            return plainHttpFromInternet ? new[] { (KliveAPI.KliveAPI.apiHTTPPORT, HttpForwardDescription), https } : new[] { https };
+        }
+
+        /// <summary>The forward this service used to make for port 5000. One Klives made himself has another description and stays.</summary>
+        internal static bool HasOwnHttpForward(IEnumerable<PortMappingModel> mappings) => mappings.Any(m =>
+            m.PublicPort == KliveAPI.KliveAPI.apiHTTPPORT && string.Equals(m.Protocol, "TCP", StringComparison.OrdinalIgnoreCase)
+            && m.Description == HttpForwardDescription);
+
+        private async Task<bool?> PlainHttpFromInternetAsync()
+        {
+            try
+            {
+                var api = GetActiveServices().OfType<KliveAPI.KliveAPI>().FirstOrDefault();
+                return api == null ? null : await api.ReadAllowPlainHttpFromInternetAsync();
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        // Mappings are permanent, so the one made by earlier versions stays on the router until it is deleted.
+        // Only on the server: another machine on the network sees the same router.
+        private async Task RemoveHttpForwardAsync()
+        {
+            if (httpForwardGone || !OmniPaths.CheckIfOnServer())
+            {
+                return;
+            }
+            var mappings = await portForwardManager.GetActiveMappings();
+            if (mappings == null)
+            {
+                return;
+            }
+            if (HasOwnHttpForward(mappings))
+            {
+                if (!await portForwardManager.RemovePortForward(KliveAPI.KliveAPI.apiHTTPPORT, "TCP"))
+                {
+                    return; // tried again on the next check
+                }
+                await ServiceLog($"Removed the port forward for {KliveAPI.KliveAPI.apiHTTPPORT} ({HttpForwardDescription}): plain HTTP is not served to the internet.");
+            }
+            httpForwardGone = true;
         }
 
         private async Task<ReachabilityState> LoadState()
