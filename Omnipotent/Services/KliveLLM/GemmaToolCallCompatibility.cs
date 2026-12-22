@@ -92,7 +92,8 @@ internal static class GemmaToolCallCompatibility
     /// fallback only when the provider returned no <c>tool_calls</c> array.
     /// </summary>
     /// <param name="finishReason">Why the generation ended. Left out, it is read from the response the
-    /// current call's trace holds; null when nothing says.</param>
+    /// current call's trace holds, where a response without one is a stream that ended early; null when
+    /// there is no response to ask.</param>
     internal static Result Normalize(
         string? content,
         List<HFWrapper.HFToolCall>? nativeToolCalls,
@@ -103,15 +104,23 @@ internal static class GemmaToolCallCompatibility
         if (nativeToolCalls is { Count: > 0 })
             return new Result(false, true, text, nativeToolCalls, null, false);
 
-        finishReason ??= KliveLLM.CurrentTrace?.LastResponse?.choices?.FirstOrDefault()?.finish_reason;
-        return ParseTextCalls(text, offeredTools, WasCutOff(finishReason));
+        if (finishReason == null && KliveLLM.CurrentTrace?.LastResponse?.choices?.FirstOrDefault() is { } choice)
+            finishReason = choice.finish_reason ?? string.Empty;
+        return ParseTextCalls(text, offeredTools, CutOffCause(finishReason));
     }
 
-    /// <summary>The generation ended somewhere other than where the model meant to stop.</summary>
-    private static bool WasCutOff(string? finishReason) =>
-        finishReason?.Trim().ToLowerInvariant() is "length" or "max_tokens" or "content_filter" or "error";
+    /// <summary>Null when the model ended its turn itself (or nothing is known about how it ended); else what
+    /// to tell it. An allow-list: a connection dropped mid-stream leaves no reason at all.</summary>
+    private static string? CutOffCause(string? finishReason) => finishReason?.Trim().ToLowerInvariant() switch
+    {
+        null or "stop" or "eos" or "eos_token" or "stop_sequence" or "end_turn"
+            or "tool_calls" or "tool_use" or "function_call" => null,
+        "length" or "max_tokens" => "the output limit was reached. Send it again, shorter or in parts.",
+        "" => "the reply ended early, without a finish reason. Send it again.",
+        var other => $"the reply ended with '{other}'. Send it again.",
+    };
 
-    private static Result ParseTextCalls(string text, IReadOnlyList<HFWrapper.HFTool> offeredTools, bool cutOff)
+    private static Result ParseTextCalls(string text, IReadOnlyList<HFWrapper.HFTool> offeredTools, string? cutOffCause)
     {
         MarkerMatch? first = FindNextMarker(text, 0);
         if (first == null)
@@ -149,10 +158,11 @@ internal static class GemmaToolCallCompatibility
                 // The provider swallows the stop sequence it matched (see StopSequences), so the final
                 // envelope of a correctly stopped generation legitimately has no closing sentinel. Only
                 // end-of-text may stand in for one, and only when a closing '}' is still present and the
-                // generation was not cut off: the last '}' of a call that ran into max_tokens can close a
-                // block inside the code it was writing, and half a code block must never be executed.
-                if (cutOff)
-                    return Failure(text, $"the tool call at character {marker.Index} was cut off before it was finished (output limit reached). Send it again, shorter or in parts.");
+                // model ended the turn itself: the last '}' of a call that ran into max_tokens or lost its
+                // connection can close a block inside the code it was writing, and half a code block must
+                // never be executed.
+                if (cutOffCause != null)
+                    return Failure(text, $"the tool call at character {marker.Index} was cut off before it was finished: {cutOffCause}");
                 if (FindNextMarker(text, bodyStart) != null || text.IndexOf('}', bodyStart) < 0)
                     return Failure(text, $"Gemma tool-call marker at character {marker.Index} has no closing sentinel.");
                 endIndex = text.Length;

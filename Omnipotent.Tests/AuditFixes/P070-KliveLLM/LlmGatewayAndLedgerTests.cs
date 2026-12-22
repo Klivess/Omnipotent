@@ -31,7 +31,7 @@ namespace Omnipotent.Tests.AuditFixes.P070KliveLLM
                 => new(HttpStatusCode.OK) { Content = new StringContent(await answer(await request.Content!.ReadAsStringAsync(cancellationToken)), Encoding.UTF8, "application/json") };
         }
 
-        private static string Reply(string content, string finish) => new JObject
+        private static string Reply(string content, string? finish) => new JObject
         {
             ["id"] = "gen-1", ["model"] = "m",
             ["choices"] = new JArray(new JObject { ["index"] = 0, ["finish_reason"] = finish, ["message"] = new JObject { ["role"] = "assistant", ["content"] = content } }),
@@ -61,8 +61,11 @@ namespace Omnipotent.Tests.AuditFixes.P070KliveLLM
         [Theory]
         [InlineData("length", false)]
         [InlineData("content_filter", false)]
+        [InlineData("abort", false)]
+        [InlineData(null, false)]
         [InlineData("stop", true)]
-        public async Task AToolCallWithoutItsClosingToken_RunsOnlyWhenTheModelStoppedByItself(string finish, bool runs)
+        [InlineData("eos", true)]
+        public async Task AToolCallWithoutItsClosingToken_RunsOnlyWhenTheModelStoppedByItself(string? finish, bool runs)
         {
             string content = runs ? "<|tool_call>call:execute_csharp{code:files.Count()}" : CutOffCall;
             var llm = Service(_ => Task.FromResult(Reply(content, finish)));
@@ -72,6 +75,61 @@ namespace Omnipotent.Tests.AuditFixes.P070KliveLLM
             Assert.Equal(runs, result.Success);
             Assert.Equal(runs ? 1 : 0, result.ToolCalls?.Count ?? 0);
             if (!runs) Assert.Contains("cut off", result.ErrorMessage);
+            Assert.Equal(finish == "length", result.ErrorMessage?.Contains("output limit") == true);
+        }
+
+        /// <summary>A body that gives its text and then ends, or fails as a dropped connection does.</summary>
+        private sealed class StreamedBody(string text, bool drops) : MemoryStream(Encoding.UTF8.GetBytes(text))
+        {
+            public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+            {
+                int read = await base.ReadAsync(buffer, cancellationToken);
+                return read == 0 && drops ? throw new IOException("The connection was reset.") : read;
+            }
+        }
+
+        private sealed class StreamingHandler(Func<Stream> body) : HttpMessageHandler
+        {
+            public int Requests;
+            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            {
+                Requests++;
+                var content = new StreamContent(body());
+                content.Headers.ContentType = new("text/event-stream");
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = content });
+            }
+        }
+
+        [Theory]
+        [InlineData(null, false, false)]
+        [InlineData(null, true, false)]
+        [InlineData("stop", false, true)]
+        public async Task AStreamedToolCall_IsRefusedWhenTheStreamEndsWithoutAFinishReason(string? finish, bool drops, bool runs)
+        {
+            string call = runs ? "<|tool_call>call:execute_csharp{code:files.Count()}" : CutOffCall;
+            string Chunk(string? text, string? reason) => "data: " + new JObject { ["id"] = "gen-1", ["model"] = "m",
+                ["choices"] = new JArray(new JObject { ["index"] = 0, ["finish_reason"] = reason, ["delta"] = new JObject { ["content"] = text } }) }
+                .ToString(Newtonsoft.Json.Formatting.None) + "\n\n";
+            string sse = Chunk(call[..30], null) + Chunk(call[30..], null) + (finish == null ? "" : Chunk(null, finish) + "data: [DONE]\n\n");
+            var handler = new StreamingHandler(() => new StreamedBody(sse, drops));
+            var llm = new Llm(new HttpClient(handler))
+            {
+                Routing = LlmRoutingStore.InMemory(new LlmRoutingDocument()),
+                ActiveProviderOverride = Llm.LLMProvider.CustomOpenAI,
+                RouterConfigurationOverride = router => new Llm.RemoteLLMProviderConfiguration(Llm.LLMProvider.CustomOpenAI, router.Name, $"https://{router.Id}.test/v1/chat/completions", "test-key", "m"),
+            };
+            llm.StartToolSession("s", "system");
+            llm.AppendUserMessageToToolSession("s", "go");
+            var streamed = new StringBuilder();
+            var result = await llm.QueryToolSessionAsync("s", Tools, maxTokensOverride: 50, onToken: t => streamed.Append(t));
+
+            Assert.Equal(call, streamed.ToString());
+            Assert.Equal(1, handler.Requests);
+            Assert.Equal(runs, result.Success);
+            Assert.Equal(runs ? 1 : 0, result.ToolCalls?.Count ?? 0);
+            if (runs) return;
+            Assert.Contains("cut off", result.ErrorMessage);
+            Assert.DoesNotContain("output limit", result.ErrorMessage);
         }
 
         [Fact]
