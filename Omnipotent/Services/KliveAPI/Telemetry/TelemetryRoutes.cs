@@ -290,7 +290,7 @@ namespace Omnipotent.Services.KliveAPI.Telemetry
                 using var doc = JsonDocument.Parse(req.userMessageContent ?? "");
                 JsonElement entries = doc.RootElement.ValueKind == JsonValueKind.Array
                     ? doc.RootElement
-                    : doc.RootElement.TryGetProperty("e", out var e) ? e : default;
+                    : doc.RootElement.ValueKind == JsonValueKind.Object && doc.RootElement.TryGetProperty("e", out var e) ? e : default;
                 if (entries.ValueKind != JsonValueKind.Array)
                 {
                     await req.ReturnResponse("{\"error\":\"Expected {\\\"e\\\":[...]}.\"}", "application/json", null, HttpStatusCode.BadRequest);
@@ -299,7 +299,11 @@ namespace Omnipotent.Services.KliveAPI.Telemetry
                 foreach (JsonElement item in entries.EnumerateArray())
                 {
                     if (!TakeRumBudget(who, minute)) { rejected++; continue; }
-                    RumSample? sample = ParseRum(item, tel.NowMs(), routeMethod);
+                    RumSample? sample;
+                    // One malformed entry is rejected on its own, not answered with a 500 after the
+                    // entries before it were already recorded.
+                    try { sample = ParseRum(item, tel.NowMs(), routeMethod); }
+                    catch (Exception ex) when (ex is InvalidOperationException or FormatException) { sample = null; }
                     if (sample == null || !tel.RecordRum(sample)) { rejected++; continue; }
                     accepted++;
                 }
@@ -340,9 +344,9 @@ namespace Omnipotent.Services.KliveAPI.Telemetry
             var s = new RumSample { Route = route, Method = method };
             if (item.TryGetProperty("t", out var t) && t.ValueKind == JsonValueKind.String
                 && long.TryParse(t.GetString(), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out long id)) s.TraceId = id;
-            s.TimestampUtcMs = item.TryGetProperty("ts", out var ts) && ts.TryGetInt64(out long tsv) ? Math.Clamp(tsv, nowMs - 3_600_000, nowMs + 60_000) : nowMs;
+            s.TimestampUtcMs = item.TryGetProperty("ts", out var ts) && ts.ValueKind == JsonValueKind.Number && ts.TryGetInt64(out long tsv) ? Math.Clamp(tsv, nowMs - 3_600_000, nowMs + 60_000) : nowMs;
             s.Reused = item.TryGetProperty("reuse", out var reuse) && (reuse.ValueKind == JsonValueKind.True || (reuse.ValueKind == JsonValueKind.Number && reuse.GetDouble() != 0));
-            s.TransferBytes = item.TryGetProperty("xfer", out var x) && x.TryGetInt64(out long xv) ? Math.Clamp(xv, 0, 1L << 32) : 0;
+            s.TransferBytes = item.TryGetProperty("xfer", out var x) && x.ValueKind == JsonValueKind.Number && x.TryGetInt64(out long xv) ? Math.Clamp(xv, 0, 1L << 32) : 0;
 
             string[] keys = { "b", "dns", "tcp", "tls", "net", "srv", "dl", "tot" };
             for (int i = 0; i < keys.Length; i++)

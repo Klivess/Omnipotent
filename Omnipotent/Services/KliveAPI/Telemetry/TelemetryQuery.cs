@@ -110,7 +110,14 @@ namespace Omnipotent.Services.KliveAPI.Telemetry
             string? bucket = p?["bucket"];
             if (!string.IsNullOrWhiteSpace(bucket) && !bucket.Equals("auto", StringComparison.OrdinalIgnoreCase))
             {
-                if (!TelemetryTiers.TryParseWidth(bucket, out long ms) || ms < 10_000) { error = "Invalid 'bucket' (minimum 10s)."; return false; }
+                // Binning steps through a bucket at its tier's width, so a huge width or one no tier
+                // divides would hold the engine thread for as long as it takes to walk it.
+                long maxBucketMs = TelemetryTiers.BucketWidthsMs[^1];
+                if (!TelemetryTiers.TryParseWidth(bucket, out long ms) || ms < 10_000 || ms > maxBucketMs || ms % 10_000 != 0)
+                {
+                    error = $"Invalid 'bucket' (a whole number of 10s, from 10s to {TelemetryTiers.FormatWidth(maxBucketMs)}).";
+                    return false;
+                }
                 query.BucketMs = ms;
             }
 

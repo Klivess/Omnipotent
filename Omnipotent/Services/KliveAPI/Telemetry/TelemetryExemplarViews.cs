@@ -82,7 +82,7 @@ namespace Omnipotent.Services.KliveAPI.Telemetry
                 try
                 {
                     var rows = _db.QueryTraces(job.Route, job.Method, null, null,
-                        job.From, job.To, "slowest", 12).ToArray();
+                        job.From, job.To, "slowest", 12, summaryOnly: true).ToArray();
                     long now = _nowMs();
                     _views[job.Key] = new Snapshot { Rows = rows, BuiltAtMs = now, AccessMs = now };
                     if (_views.Count > 128)
