@@ -1,3 +1,4 @@
+using Omnipotent.Data_Handling;
 using Omnipotent.Service_Manager;
 
 namespace Omnipotent.Services.Stratum
@@ -54,12 +55,13 @@ namespace Omnipotent.Services.Stratum
         protected override async void ServiceMain()
         {
             Storage = new StratumStorage(msg => ServiceLog(msg));
+            Storage.ProjectDeleted = RemoveDeletedProjectFiles;
             Storage.Load();
 
             RunStore = new StratumRunStore(msg => ServiceLog(msg));
             AgentManager = new StratumAgentManager(this, RunStore);
             PythonRunner = new StratumPythonRunner();
-            ToolManager = new StratumToolManager();
+            ToolManager = new StratumToolManager(() => GetStringOmniSetting(StratumToolManager.CalculixSha256Setting, ""));
             Timeline = new StratumTimelineStore(msg => ServiceLog(msg));
             EngineerTurnRunner = new StratumEngineerTurnRunner(this, Timeline);
 
@@ -67,9 +69,9 @@ namespace Omnipotent.Services.Stratum
             // their in-memory gate TCS is gone, so the user must start fresh.
             try
             {
+                EngineerTurnRunner.RecoverInterruptedTurns(); // first: it doesn't need the project index
                 var allProjectIDs = Storage.AllProjectIDsSnapshot();
                 AgentManager.RecoverInterruptedRuns(allProjectIDs);
-                EngineerTurnRunner.RecoverInterruptedTurns();
             }
             catch (Exception ex) { _ = ServiceLogError(ex, "Stratum: failed to recover interrupted runs"); }
 
@@ -79,6 +81,26 @@ namespace Omnipotent.Services.Stratum
             await conversationRoutes.RegisterRoutes();
 
             ServiceLog("Stratum service started.");
+        }
+
+        /// <summary>Stops the project's turn if one is running and deletes its timeline and runs. The turn's last
+        /// save would put its run file back, so the runs are deleted again once it has ended.</summary>
+        private void RemoveDeletedProjectFiles(string projectID)
+        {
+            string? turnID = Timeline.GetMeta(projectID).ActiveTurnID;
+            var turn = string.IsNullOrWhiteSpace(turnID) ? null : AgentManager.GetLiveRun(turnID);
+            if (turn != null) AgentManager.CancelRun(turnID!);
+
+            Timeline.DeleteProject(projectID);
+            DeleteRuns();
+            if (turn?.RunTask is { IsCompleted: false } running) _ = running.ContinueWith(_ => DeleteRuns(), TaskScheduler.Default);
+
+            void DeleteRuns()
+            {
+                string runs = OmniPaths.GetPath(Path.Combine(OmniPaths.GlobalPaths.StratumRunsDirectory, projectID));
+                try { if (Directory.Exists(runs)) Directory.Delete(runs, recursive: true); }
+                catch (Exception ex) { _ = ServiceLogError(ex, $"Stratum: failed to delete the runs of deleted project {projectID}"); }
+            }
         }
     }
 }

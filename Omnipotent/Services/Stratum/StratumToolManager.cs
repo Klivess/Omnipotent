@@ -1,5 +1,7 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO.Compression;
+using System.Security.Cryptography;
 using Omnipotent.Data_Handling;
 
 namespace Omnipotent.Services.Stratum
@@ -19,24 +21,33 @@ namespace Omnipotent.Services.Stratum
     {
         private const string GmshVersion = "4.13.1";
         private const string CalculixVersion = "2.20";
+        public const string CalculixSha256Setting = "StratumCalculixArchiveSha256";
 
         private static readonly string GmshWinUrl = $"https://gmsh.info/bin/Windows/gmsh-{GmshVersion}-Windows64.zip";
 
-        // SourceForge "direct download" URL via prdownloads (auto-picks a mirror).
-        private static readonly string CalculixWinUrl = $"https://prdownloads.sourceforge.net/calculix/ccx_{CalculixVersion}.win64.zip";
+        // The SHA-256 the Chocolatey gmsh 4.13.1 package pins for this same URL.
+        private const string GmshWinSha256 = "2a98173869aa2bab77b19be361cfa371f6e4e826535e6386768c1b34ba30cd2e";
 
+        // The CalculiX author's own site.
+        private static readonly string CalculixWinUrl = $"https://www.dhondt.de/calculix_{CalculixVersion}_4win.zip";
+
+        private readonly Func<Task<string>> calculixSha256;
+        private readonly ConcurrentDictionary<string, Lazy<Task<string?>>> versionProbes = new(StringComparer.OrdinalIgnoreCase);
         private readonly SemaphoreSlim installLock = new(1, 1);
 
-        public string ToolsRoot => OmniPaths.GlobalPaths.StratumToolsDirectory;
+        public string ToolsRoot { get; } = OmniPaths.GetPath(OmniPaths.GlobalPaths.StratumToolsDirectory);
         public string GmshDir => Path.Combine(ToolsRoot, "gmsh-" + GmshVersion);
         public string CalculixDir => Path.Combine(ToolsRoot, "calculix-" + CalculixVersion);
 
-        public StratumToolManager()
+        /// <param name="calculixSha256">The SHA-256 the CalculiX archive must have. Nobody publishes one, so without it the archive is not installed.</param>
+        public StratumToolManager(Func<Task<string>>? calculixSha256 = null)
         {
+            this.calculixSha256 = calculixSha256 ?? (() => Task.FromResult(""));
             Directory.CreateDirectory(ToolsRoot);
         }
 
         // ── status ──
+        /// <summary>Never waits for a tool to run: a version is null until its one background probe has answered.</summary>
         public ToolsStatus Status()
         {
             var gmsh = ResolveGmsh();
@@ -44,12 +55,19 @@ namespace Omnipotent.Services.Stratum
             return new ToolsStatus
             {
                 GmshPath = gmsh,
-                GmshVersion = gmsh != null ? TryGetVersion(gmsh, "--version") : null,
+                GmshVersion = gmsh != null ? KnownVersion(gmsh, exe => TryGetVersion(exe, "--version")) : null,
                 CalculixPath = ccx,
                 // ccx prints version banner to stdout/stderr when run with no input; bounded probe.
-                CalculixVersion = ccx != null ? TryGetCcxVersion(ccx) : null,
+                CalculixVersion = ccx != null ? KnownVersion(ccx, TryGetCcxVersion) : null,
                 OpenFoamConfigured = false, // Phase 4: not auto-installed.
             };
+        }
+
+        // One probe per executable, repeated only if the file changes.
+        internal string? KnownVersion(string exe, Func<string, string?> probe)
+        {
+            var task = versionProbes.GetOrAdd($"{exe}|{File.GetLastWriteTimeUtc(exe).Ticks}", _ => new(() => Task.Run(() => probe(exe)))).Value;
+            return task.IsCompletedSuccessfully ? task.Result : null;
         }
 
         public string ResolveGmshOrThrow() => ResolveGmsh() ?? throw new Exception("gmsh not installed. Trigger /stratum/tools/install or call EnsureGmshAsync first.");
@@ -70,6 +88,7 @@ namespace Omnipotent.Services.Stratum
                 progress($"Downloading gmsh {GmshVersion} (~25 MB)…");
                 string zip = Path.Combine(ToolsRoot, $"gmsh-{GmshVersion}.zip");
                 await DownloadAsync(GmshWinUrl, zip, ct);
+                await VerifyArchiveAsync(zip, GmshWinSha256, ct);
 
                 progress("Extracting gmsh…");
                 if (Directory.Exists(GmshDir)) Directory.Delete(GmshDir, true);
@@ -94,9 +113,14 @@ namespace Omnipotent.Services.Stratum
                 if (!OperatingSystem.IsWindows())
                     throw new Exception("CalculiX auto-install is only implemented on Windows. Install ccx via your package manager.");
 
+                string expectedHash = ((await calculixSha256()) ?? "").Trim();
+                if (expectedHash.Length == 0)
+                    throw new Exception($"CalculiX is not installed automatically: its author publishes no checksum to verify the download against. Put ccx.exe on PATH or under {CalculixDir}, or save the SHA-256 of {CalculixWinUrl} in the {CalculixSha256Setting} setting.");
+
                 progress($"Downloading CalculiX {CalculixVersion} (~30 MB)…");
                 string zip = Path.Combine(ToolsRoot, $"calculix-{CalculixVersion}.zip");
                 await DownloadAsync(CalculixWinUrl, zip, ct);
+                await VerifyArchiveAsync(zip, expectedHash, ct);
 
                 progress("Extracting CalculiX…");
                 if (Directory.Exists(CalculixDir)) Directory.Delete(CalculixDir, true);
@@ -174,6 +198,16 @@ namespace Omnipotent.Services.Stratum
             resp.EnsureSuccessStatusCode();
             await using var fs = File.Create(dest);
             await resp.Content.CopyToAsync(fs, ct);
+        }
+
+        /// <summary>Deletes the archive and throws unless its SHA-256 is the expected one. Runs before anything is extracted.</summary>
+        internal static async Task VerifyArchiveAsync(string path, string expectedSha256, CancellationToken ct)
+        {
+            string actual;
+            await using (var fs = File.OpenRead(path)) actual = Convert.ToHexString(await SHA256.HashDataAsync(fs, ct));
+            if (string.Equals(actual, expectedSha256, StringComparison.OrdinalIgnoreCase)) return;
+            File.Delete(path);
+            throw new Exception($"{Path.GetFileName(path)} was not installed: its SHA-256 is {actual.ToLowerInvariant()}, expected {expectedSha256.ToLowerInvariant()}.");
         }
 
         private static string? TryGetVersion(string exe, string arg)

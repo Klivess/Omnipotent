@@ -168,7 +168,8 @@ namespace Omnipotent.Data_Handling
             public static string OmniDefenceDatabaseFile = $"{OmniDefenceDirectory}/omnidefence.db";
 
             //Stratum (agentic CAD platform)
-            public static string StratumDirectory = $"{SavedDataDirectory}/Stratum";
+            // Absolute, unlike its neighbours: the tools and Python runtime are started with other working directories.
+            public static string StratumDirectory = GetPath($"{SavedDataDirectory}/Stratum");
             public static string StratumProjectsDirectory = $"{StratumDirectory}/Projects";
             public static string StratumArtifactsDirectory = $"{StratumDirectory}/Artifacts";
             public static string StratumAttachmentsDirectory = $"{StratumDirectory}/Attachments";
