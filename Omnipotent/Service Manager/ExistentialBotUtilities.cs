@@ -1,5 +1,6 @@
 ﻿using Omnipotent.Logging;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 
 namespace Omnipotent.Service_Manager
 {
@@ -10,8 +11,31 @@ namespace Omnipotent.Service_Manager
 
         public static void RestartBot()
         {
-            Process.Start("Omnipotent.exe");
+            // Before the new process starts: it opens the same files and ports. Game servers are left running
+            // for it to adopt, as a deploy does.
+            StopServices(ServiceManager?.activeServices, TimeSpan.FromSeconds(20), stopGameServers: false);
+            try { Process.Start("Omnipotent.exe"); }
+            catch (Exception ex) { OmniLogging.LogErrorStatic("Main Thread", ex, "Couldn't start Omnipotent again; the process monitor will."); }
             Environment.Exit(-1);
+        }
+
+        private static readonly List<PosixSignalRegistration> closeSignals = new();
+
+        /// <summary>
+        /// Lets the services save their state when the console window is closed, on Ctrl+C and when Windows
+        /// shuts down or restarts. Windows ends the process about five seconds after asking.
+        /// </summary>
+        internal static void StopServicesWhenConsoleCloses()
+        {
+            foreach (var signal in new[] { PosixSignal.SIGHUP, PosixSignal.SIGINT, PosixSignal.SIGTERM })
+            {
+                try
+                {
+                    closeSignals.Add(PosixSignalRegistration.Create(signal,
+                        _ => StopServices(ServiceManager?.activeServices, TimeSpan.FromSeconds(4), stopGameServers: false, inOrder: false)));
+                }
+                catch (Exception ex) { OmniLogging.LogErrorStatic("Main Thread", ex, $"Couldn't listen for {signal}."); }
+            }
         }
 
         public static string GetUpdateBotScriptPath()
@@ -66,22 +90,24 @@ namespace Omnipotent.Service_Manager
                 catch (Exception ex) { OmniLogging.LogErrorStatic("Main Thread", ex, "Couldn't stop the process monitor, so it will start Omnipotent again."); }
                 finally { monitorProcess.Dispose(); }
             }
-            StopAllServices(TimeSpan.FromSeconds(20));
+            StopServices(ServiceManager?.activeServices, TimeSpan.FromSeconds(20), stopGameServers: true);
             Environment.Exit(0);
         }
 
         // Runs every service's quit handlers (where they flush their state), bounded so a stuck service cannot block the exit.
-        private static void StopAllServices(TimeSpan deadline)
+        internal static void StopServices(IEnumerable<OmniService>? services, TimeSpan deadline, bool stopGameServers, bool inOrder = true)
         {
-            var manager = ServiceManager;
-            if (manager == null)
+            if (services == null)
             {
                 return;
             }
             try
             {
-                var stops = manager.activeServices.Select(service => Task.Run(() => service.TerminateService())).ToArray();
-                Task.WaitAll(stops, deadline);
+                // Off the caller's context, which may be a service's own. The model ledger and the request log
+                // also record what the other services do while stopping, so they go last when there is time for that.
+                Task.Run(() => GracefulShutdown.StopAllAsync(
+                    services.Where(s => stopGameServers || s is not Services.KliveGames.KliveGames), deadline,
+                    last: s => inOrder && s is (Services.KliveLLM.KliveLLM or Services.OmniDefence.OmniDefence))).GetAwaiter().GetResult();
             }
             catch { }
         }

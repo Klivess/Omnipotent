@@ -2530,12 +2530,15 @@ namespace Omnipotent.Services.KliveAPI
         /// <summary>
         /// Resolves a session token or password to its profile (and session). In memory and O(1);
         /// never waits on I/O. Before the profile manager has loaded, every credential is invalid.
+        /// <paramref name="retryAfter"/> is set when a password was refused unchecked, because too many
+        /// wrong ones came from this address.
         /// </summary>
-        private KMProfileManager.AuthResult ResolveCredential(string credential, string? ip)
+        private KMProfileManager.AuthResult ResolveCredential(string credential, string? ip, out TimeSpan? retryAfter)
         {
+            retryAfter = null;
             var manager = profileManager;
             if (manager == null) return new KMProfileManager.AuthResult(null, null, AccessDenyReason.InvalidCredential, null);
-            return manager.Authenticate(credential, ip);
+            return manager.AuthenticateCaller(credential, ip, out retryAfter);
         }
 
         private static readonly HashSet<string> SensitiveHeaderNames = new(StringComparer.OrdinalIgnoreCase)
@@ -3006,7 +3009,7 @@ namespace Omnipotent.Services.KliveAPI
 
                     cacheEnabled = !disabled;
                     cacheDenylistPrefixes = ParseDenylist(denylist);
-                    allowPlainHttpFromInternet = await GetBoolOmniSetting("KliveAPIAllowPlainHttpFromInternet", defaultValue: false);
+                    allowPlainHttpFromInternet = await ReadAllowPlainHttpFromInternetAsync();
                     responseCache.Configure((long)Math.Max(1, maxMB) * 1024 * 1024, 10_000);
 
                     // Telemetry kill switches are inverted (…Disabled) for the same reason.
@@ -3026,6 +3029,9 @@ namespace Omnipotent.Services.KliveAPI
                 catch (ObjectDisposedException) { return; }
             }
         }
+
+        /// <summary>The setting itself. KAPIReachabilityMonitor asks too: port 5000 is only forwarded while it is on.</summary>
+        internal Task<bool> ReadAllowPlainHttpFromInternetAsync() => GetBoolOmniSetting("KliveAPIAllowPlainHttpFromInternet", defaultValue: false);
 
         private static string[] ParseDenylist(string csv)
         {
@@ -3242,17 +3248,24 @@ namespace Omnipotent.Services.KliveAPI
                 }
 
                 // Credentials are resolved once, up front. Browsers cannot set headers on a
-                // WebSocket, so an upgrade may carry the token as ?authorization= instead.
+                // WebSocket, so an upgrade may carry the token as ?authorization= instead. Only a session
+                // token: a password there is never looked at, and refused below.
                 KMProfileManager.KMProfile? preResolvedUser = null;
                 Omnipotent.Profiles.Sessions.KMSession? preResolvedSession = null;
                 AccessDenyReason credentialFailure = AccessDenyReason.NoCredential;
                 string originWithoutProfile = defenceRequestOrigin;
                 string? credential = string.IsNullOrWhiteSpace(defenceAuthHeader) ? null : defenceAuthHeader;
-                if (credential == null && req.IsWebSocketRequest) credential = nameValueCollection["authorization"];
+                string? socketUrlCredential = req.IsWebSocketRequest ? nameValueCollection["authorization"] : null;
+                bool passwordInSocketUrl = IsPasswordCredential(socketUrlCredential);
+                if (credential == null && !passwordInSocketUrl) credential = socketUrlCredential;
+                // An agent's own token is not a password, and must not count as a wrong one.
+                if (req.IsWebSocketRequest && IsPasswordCredential(credential)
+                    && WebSocketRouteLookup.TryGetValue(route, out WebSocketRouteInfo socketRoute) && socketRoute.agentAuth) credential = null;
+                TimeSpan? credentialRetryAfter = null;
                 if (!string.IsNullOrWhiteSpace(credential))
                 {
                     trace?.Enter(TelemetryStage.Auth);
-                    var auth = ResolveCredential(credential, defenceIp);
+                    var auth = ResolveCredential(credential, defenceIp, out credentialRetryAfter);
                     trace?.Enter(TelemetryStage.Prologue);
                     preResolvedUser = auth.Profile;
                     preResolvedSession = auth.Session;
@@ -3324,6 +3337,57 @@ namespace Omnipotent.Services.KliveAPI
                     }
                 }
 
+                // Records, scores and (for repeat offenders) slows down a caller that no profile answers for.
+                async Task NoteUnauthenticatedAsync(PermissionDef needed, AccessDenyReason reason, string? used, bool notChecked = false)
+                {
+                    _ = ServiceLog($"Route {route} was requested without valid credentials.", false);
+                    // A wrong password is a guess wherever it claims to come from: the website headers
+                    // are set by the client, and used to cut its score from InvalidPassword to WebsiteNoProfile.
+                    // One that was never looked at told the caller nothing.
+                    bool isWebsiteNoProfile = defenceFromWebsite && (notChecked || !IsPasswordCredential(used));
+                    defenceOutcome = isWebsiteNoProfile ? RequestOutcome.WebsiteNoProfile : RequestOutcome.UnauthRoute;
+                    defenceDenyReason = isWebsiteNoProfile
+                        ? (string.IsNullOrWhiteSpace(used) ? "WebsiteNoProfile" : "WebsiteInvalidProfile")
+                        : "NoProfile";
+                    if (defence != null)
+                    {
+                        _ = defence.RecordAuthEventAsync(new AuthEventRow
+                        {
+                            UtcTimestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
+                            Ip = defenceIp,
+                            Type = isWebsiteNoProfile
+                                ? defenceDenyReason
+                                : string.IsNullOrWhiteSpace(used) ? "UnauthRoute" : "InvalidPassword",
+                            Route = route,
+                            UserAgent = defenceUserAgent,
+                            Detail = "Requires " + needed.Key + (reason is AccessDenyReason.SessionRevoked or AccessDenyReason.SessionExpired ? "; " + reason : "")
+                                + (notChecked ? "; password in a WebSocket URL, refused unchecked" : credentialRetryAfter != null ? "; too many attempts, refused unchecked" : "")
+                                + (string.IsNullOrWhiteSpace(defenceClientPage) ? "" : "; Page " + defenceClientPage)
+                        });
+                        if (!isWebsiteNoProfile && !string.IsNullOrWhiteSpace(used))
+                        {
+                            defenceOutcome = RequestOutcome.InvalidPassword;
+                            defenceDenyReason = "InvalidPassword";
+                        }
+                    }
+                    if (isWebsiteNoProfile || req.IsWebSocketRequest)
+                    {
+                        // Smart tarpit: the first few failures per IP fail fast so a
+                        // legitimate user with a stale cookie gets an instant logout
+                        // redirect instead of 6-9s hangs; repeat offenders (scanners)
+                        // still get the escalating delay. If OmniDefence is down we
+                        // fail fast rather than slow.
+                        const int FastFailAuthFailures = 3;
+                        int recentFailures = defence?.RegisterAuthFailure(defenceIp) ?? 0;
+                        if (recentFailures > FastFailAuthFailures)
+                        {
+                            trace?.Enter(TelemetryStage.DefenceDelay);
+                            try { await Task.Delay(TimeSpan.FromSeconds(6) + TimeSpan.FromMilliseconds(Random.Shared.Next(0, 3000)), cancellationToken.Token); } catch { }
+                            trace?.Enter(TelemetryStage.Prologue);
+                        }
+                    }
+                }
+
                 // --- WebSocket upgrade handling ---
                 if (req.IsWebSocketRequest && WebSocketRouteLookup.TryGetValue(route, out WebSocketRouteInfo wsRouteData))
                 {
@@ -3336,6 +3400,29 @@ namespace Omnipotent.Services.KliveAPI
                     request.user = preResolvedUser;
                     request.session = preResolvedSession;
                     request.permission = wsRouteData.permission;
+
+                    // A refused credential is recorded and scored as on any other route; an accepted
+                    // socket is not a request.
+                    async Task RefuseSocketCredentialAsync(string? used, int status, bool notChecked = false)
+                    {
+                        defenceSkipRecord = false;
+                        matchedRoute = true;
+                        defencePermKey = wsRouteData.permission.Key;
+                        defenceRequestOrigin = defenceFromWebsite ? "WebsiteInvalidProfile" : "DirectApi";
+                        await NoteUnauthenticatedAsync(wsRouteData.permission, credentialFailure, used, notChecked);
+                        context.Response.StatusCode = status;
+                        context.Response.Close();
+                    }
+
+                    // Accepted from the URL, a password made every socket route a place to test guesses:
+                    // 101 for a right one, 401 for a wrong one. The handlers of Public routes read the URL
+                    // themselves, so this comes before the permission. Agent sockets put their own token
+                    // there, and SessionWatch turns a password away itself, telling the tab to come back.
+                    if (passwordInSocketUrl && !wsRouteData.agentAuth && !SelfWatchedSocketRoutes.Contains(route))
+                    {
+                        await RefuseSocketCredentialAsync(socketUrlCredential, 401, notChecked: true);
+                        return;
+                    }
 
                     // Agent-token sockets authenticate inside the handler; they do not have a
                     // browser profile. Everything else goes through the normal access evaluator.
@@ -3354,6 +3441,10 @@ namespace Omnipotent.Services.KliveAPI
                         var wsContext = await context.AcceptWebSocketAsync(subProtocol: null);
                         using var accessWatch = WatchSocketAccess(wsContext.WebSocket, credential, defenceIp, wsRouteData, preResolvedUser, preResolvedSession, route);
                         await wsRouteData.handler(context, wsContext.WebSocket, nameValueCollection, preResolvedUser);
+                    }
+                    else if (preResolvedUser == null && credential != null && !authNotReady)
+                    {
+                        await RefuseSocketCredentialAsync(credential, credentialRetryAfter != null ? 429 : 401);
                     }
                     else
                     {
@@ -3484,49 +3575,17 @@ namespace Omnipotent.Services.KliveAPI
                         return;
                     }
 
-                    _ = ServiceLog($"Route {route} was requested without valid credentials.", false);
-                    // A wrong password is a guess wherever it claims to come from: the website headers
-                    // are set by the client, and used to cut its score from InvalidPassword to WebsiteNoProfile.
-                    bool isWebsiteNoProfile = defenceFromWebsite && !IsPasswordCredential(credential);
-                    defenceOutcome = isWebsiteNoProfile ? RequestOutcome.WebsiteNoProfile : RequestOutcome.UnauthRoute;
-                    defenceDenyReason = isWebsiteNoProfile
-                        ? (string.IsNullOrWhiteSpace(credential) ? "WebsiteNoProfile" : "WebsiteInvalidProfile")
-                        : "NoProfile";
-                    if (defence != null)
+                    await NoteUnauthenticatedAsync(routeData.permission, access.Reason, credential);
+                    if (credentialRetryAfter is TimeSpan wait)
                     {
-                        _ = defence.RecordAuthEventAsync(new AuthEventRow
+                        var throttledHeaders = new NameValueCollection
                         {
-                            UtcTimestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
-                            Ip = defenceIp,
-                            Type = isWebsiteNoProfile
-                                ? defenceDenyReason
-                                : string.IsNullOrWhiteSpace(credential) ? "UnauthRoute" : "InvalidPassword",
-                            Route = route,
-                            UserAgent = defenceUserAgent,
-                            Detail = "Requires " + routeData.permission.Key + (access.Reason is AccessDenyReason.SessionRevoked or AccessDenyReason.SessionExpired ? "; " + access.Reason : "")
-                                + (string.IsNullOrWhiteSpace(defenceClientPage) ? "" : "; Page " + defenceClientPage)
-                        });
-                        if (!isWebsiteNoProfile && !string.IsNullOrWhiteSpace(credential))
-                        {
-                            defenceOutcome = RequestOutcome.InvalidPassword;
-                            defenceDenyReason = "InvalidPassword";
-                        }
-                    }
-                    if (isWebsiteNoProfile)
-                    {
-                        // Smart tarpit: the first few failures per IP fail fast so a
-                        // legitimate user with a stale cookie gets an instant logout
-                        // redirect instead of 6-9s hangs; repeat offenders (scanners)
-                        // still get the escalating delay. If OmniDefence is down we
-                        // fail fast rather than slow.
-                        const int FastFailAuthFailures = 3;
-                        int recentFailures = defence?.RegisterAuthFailure(defenceIp) ?? 0;
-                        if (recentFailures > FastFailAuthFailures)
-                        {
-                            trace?.Enter(TelemetryStage.DefenceDelay);
-                            try { await Task.Delay(TimeSpan.FromSeconds(6) + TimeSpan.FromMilliseconds(Random.Shared.Next(0, 3000)), cancellationToken.Token); } catch { }
-                            trace?.Enter(TelemetryStage.Prologue);
-                        }
+                            { "Retry-After", Math.Max(1, (int)Math.Ceiling(wait.TotalSeconds)).ToString() },
+                            { "Cache-Control", "no-store" }
+                        };
+                        await request.ReturnResponse(JsonConvert.SerializeObject(new { error = "TooManyAttempts", message = "Too many wrong passwords from this address. Sign in for a session token, or wait and try again." }),
+                            "application/json", throttledHeaders, HttpStatusCode.TooManyRequests);
+                        return;
                     }
                     await DenyAccessAsync(request, access, route);
                 }

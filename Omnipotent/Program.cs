@@ -62,6 +62,7 @@ namespace Omnipotent
             OmniLogging.LogStatusStatic("Main Thread", $"Omnipotent last updated {File.GetLastWriteTime(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Omnipotent.exe")).Humanize()}");
             OmniServiceManager omniServiceManager = new OmniServiceManager();
             ExistentialBotUtilities.ServiceManager = omniServiceManager;
+            ExistentialBotUtilities.StopServicesWhenConsoleCloses();
             try
             {
 

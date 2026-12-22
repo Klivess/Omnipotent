@@ -61,6 +61,8 @@ namespace Omnipotent.Services.OmniDefence
 
         public static string KeyFor(string kind, string value)
         {
+            // One record, and so one detail, per IPv6 /64, whichever of its addresses is asked for or changed.
+            if (kind == "ip") value = IpThreatTracker.NetworkKey(value);
             byte[] bytes = SHA256.HashData(Encoding.UTF8.GetBytes(value));
             return kind + ":" + Convert.ToHexString(bytes);
         }

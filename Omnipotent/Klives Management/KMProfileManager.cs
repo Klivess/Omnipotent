@@ -34,6 +34,9 @@ namespace Omnipotent.Profiles
         private readonly HashSet<string> staleLookupIds = new(StringComparer.Ordinal);
         private readonly object staleLookupGate = new();
         private readonly LoginThrottle loginThrottle = new();
+        // Passwords sent as the Authorization of an ordinary request. Apart from loginThrottle, so a tab or
+        // script that keeps sending an old password cannot use up the attempts at the login page.
+        private readonly LoginThrottle bearerThrottle = new();
         /// <summary>
         /// Choosing a password (own change, or a chosen one at create/reset), per acting profile.
         /// Every attempt counts, not only refusals: a refusal says another profile uses the password.
@@ -302,6 +305,26 @@ namespace Omnipotent.Profiles
             if (!byPassword.AllowPasswordApiAccess && !acceptPasswordAsBearer)
                 return new AuthResult(null, null, AccessDenyReason.InvalidCredential, "password");
             return new AuthResult(byPassword, null, AccessDenyReason.None, "password");
+        }
+
+        /// <summary>
+        /// <see cref="Authenticate"/> for a caller's own Authorization value. A session token cannot be
+        /// guessed and is always checked; a password is a guess until it proves right, so it meets the same
+        /// limits as signing in. Past them it is refused unchecked, right or wrong, and
+        /// <paramref name="retryAfter"/> says when the next one is looked at.
+        /// </summary>
+        public AuthResult AuthenticateCaller(string? rawCredential, string? ip, out TimeSpan? retryAfter)
+        {
+            retryAfter = null;
+            string? credential = ProfileCredentials.NormalizeCredential(rawCredential);
+            if (credential == null || ProfileCredentials.IsSessionToken(credential) || !loaded) return Authenticate(rawCredential, ip);
+
+            AuthResult auth = default;
+            string from = ip ?? "";
+            if (bearerThrottle.TryAttempt(from, KnownProfileAt(from), credential, DateTime.UtcNow,
+                () => (auth = Authenticate(rawCredential, ip)).Profile != null, out var wait)) return auth;
+            retryAfter = wait;
+            return new AuthResult(null, null, AccessDenyReason.InvalidCredential, "password");
         }
 
         /// <summary>O(1): HMAC lookup. Falls back to plaintext only for a profile whose migration failed.</summary>
@@ -778,6 +801,7 @@ namespace Omnipotent.Profiles
                 {
                     DateTime now = DateTime.UtcNow;
                     loginThrottle.Sweep(now);
+                    bearerThrottle.Sweep(now);
                     passwordChoiceLimiter.Sweep(now);
                 }
                 catch { }
@@ -935,7 +959,8 @@ namespace Omnipotent.Profiles
         }
 
         /// <summary>
-        /// Login throttle, per address: the first few failures in ten minutes fail fast, after that
+        /// Login throttle, per address (public IPv6: per /64, which one line gets whole and can rotate
+        /// through): the first few failures in ten minutes fail fast, after that
         /// each attempt must wait an escalating delay (capped at five minutes). Each attempt takes
         /// its slot before the password is checked, so a burst of simultaneous guesses meets the
         /// limit too, and gives it back if the password was right. Across all addresses, failures
@@ -961,6 +986,7 @@ namespace Omnipotent.Profiles
                 public int Failures;
                 public DateTime WindowStart;
                 public DateTime BlockedUntil;
+                public HashSet<string>? Tried;
             }
 
             private readonly object gate = new();
@@ -980,7 +1006,7 @@ namespace Omnipotent.Profiles
             /// </summary>
             public bool TryBegin(string ip, string? knownProfileId, DateTime nowUtc, out TimeSpan retryAfter)
             {
-                ip ??= "";
+                ip = NetworkOf(ip);
                 lock (gate)
                 {
                     if (nowUtc - globalWindowStart > Window)
@@ -1032,7 +1058,7 @@ namespace Omnipotent.Profiles
             /// <summary>The attempt reserved by <see cref="TryBegin"/> was a correct password: it no longer counts.</summary>
             public void Succeeded(string ip, string? knownProfileId)
             {
-                ip ??= "";
+                ip = NetworkOf(ip);
                 lock (gate)
                 {
                     if (globalFailures > 0) globalFailures--;
@@ -1042,6 +1068,42 @@ namespace Omnipotent.Profiles
                     else if (s.Failures <= FreeFailures) s.BlockedUntil = s.WindowStart;
                 }
             }
+
+            /// <summary>
+            /// One attempt whose <paramref name="check"/> is quick: slot, check and outcome are a single step,
+            /// so a client that sends a right password on many requests at once is never refused for the ones
+            /// still being checked, and a right one leaves no delay behind for the next. The same wrong
+            /// <paramref name="password"/> again is not a new guess: a device that keeps sending an old one
+            /// counts once, and does not shut out the others behind its address. False when refused, without
+            /// running the check.
+            /// </summary>
+            public bool TryAttempt(string ip, string? knownProfileId, string password, DateTime nowUtc, Func<bool> check, out TimeSpan retryAfter)
+            {
+                string guess = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(password)));
+                lock (gate)
+                {
+                    if (state.TryGetValue(NetworkOf(ip), out var seen) && nowUtc - seen.WindowStart <= Window && seen.Tried?.Contains(guess) == true)
+                    {
+                        retryAfter = TimeSpan.Zero;
+                        check();
+                        return true;
+                    }
+                    DateTime globalNextBefore = globalNextAllowed;
+                    if (!TryBegin(ip, knownProfileId, nowUtc, out retryAfter)) return false;
+                    state.TryGetValue(NetworkOf(ip), out var s);
+                    if (!check())
+                    {
+                        if (s != null) (s.Tried ??= new(StringComparer.Ordinal)).Add(guess);
+                        return true;
+                    }
+                    Succeeded(ip, knownProfileId);
+                    if (s != null) s.BlockedUntil = nowUtc;
+                    if (globalNextBefore <= nowUtc) globalNextAllowed = nowUtc;
+                    return true;
+                }
+            }
+
+            private static string NetworkOf(string? ip) => Omnipotent.Services.OmniDefence.IpThreatTracker.NetworkKey(ip ?? "");
 
             /// <summary>Forgets addresses whose window has passed. Called by the maintenance loop.</summary>
             public void Sweep(DateTime nowUtc)
