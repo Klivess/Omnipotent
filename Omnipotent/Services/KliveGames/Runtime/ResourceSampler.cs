@@ -30,13 +30,11 @@ namespace Omnipotent.Services.KliveGames.Runtime
                     [(process.Id, rootStarted)] = process.TotalProcessorTime,
                 };
 
-                foreach (int childPid in DescendantPids(process.Id))
+                foreach (var (childPid, started) in Descendants(process.Id, rootStarted))
                 {
                     try
                     {
                         using var child = Process.GetProcessById(childPid);
-                        DateTime started = child.StartTime;
-                        if (started < rootStarted) continue; // a recycled PID whose recorded parent is long gone
                         ram += child.WorkingSet64;
                         cpuNow[(childPid, started)] = child.TotalProcessorTime;
                     }
@@ -69,20 +67,54 @@ namespace Omnipotent.Services.KliveGames.Runtime
             }
         }
 
-        /// <summary>Every process below <paramref name="rootPid"/>, from one Toolhelp snapshot. Empty off Windows
-        /// or when the snapshot fails, which leaves the sample at the root process alone.</summary>
-        internal static List<int> DescendantPids(int rootPid)
-        {
-            var result = new List<int>();
-            if (!OperatingSystem.IsWindows()) return result;
+        /// <summary>Every process <paramref name="rootPid"/> started, directly or not, with its start time.</summary>
+        internal static List<(int pid, DateTime started)> Descendants(int rootPid, DateTime rootStarted)
+            => WalkDescendants(rootPid, rootStarted, ChildrenByParent(), pid =>
+            {
+                try { using var process = Process.GetProcessById(pid); return process.StartTime; }
+                catch { return null; } // exited since the snapshot, or not ours to read
+            });
 
+        /// <summary>
+        /// Windows keeps a dead parent's PID on its children, so once that PID is reused they look like
+        /// children of the new process. A process older than its parent is such a leftover: it is left out
+        /// together with everything below it, as is one whose start time cannot be read.
+        /// </summary>
+        internal static List<(int pid, DateTime started)> WalkDescendants(int rootPid, DateTime rootStarted,
+            IReadOnlyDictionary<int, List<int>> children, Func<int, DateTime?> startedAt)
+        {
+            var result = new List<(int pid, DateTime started)>();
+            var seen = new HashSet<int> { rootPid };
+            var queue = new Queue<(int pid, DateTime started)>();
+            queue.Enqueue((rootPid, rootStarted));
+            while (queue.Count > 0)
+            {
+                var parent = queue.Dequeue();
+                if (!children.TryGetValue(parent.pid, out var list)) continue;
+                foreach (int child in list)
+                {
+                    if (!seen.Add(child)) continue;
+                    if (startedAt(child) is not DateTime started || started < parent.started) continue;
+                    result.Add((child, started));
+                    queue.Enqueue((child, started));
+                }
+            }
+            return result;
+        }
+
+        /// <summary>Parent PID to child PIDs, from one Toolhelp snapshot. Empty off Windows or when the
+        /// snapshot fails, which leaves the sample at the root process alone.</summary>
+        private static Dictionary<int, List<int>> ChildrenByParent()
+        {
             var children = new Dictionary<int, List<int>>();
+            if (!OperatingSystem.IsWindows()) return children;
+
             IntPtr snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-            if (snapshot == INVALID_HANDLE_VALUE) return result;
+            if (snapshot == INVALID_HANDLE_VALUE) return children;
             try
             {
                 var entry = new PROCESSENTRY32W { dwSize = (uint)Marshal.SizeOf<PROCESSENTRY32W>() };
-                if (!Process32FirstW(snapshot, ref entry)) return result;
+                if (!Process32FirstW(snapshot, ref entry)) return children;
                 do
                 {
                     int pid = (int)entry.th32ProcessID, parent = (int)entry.th32ParentProcessID;
@@ -94,21 +126,7 @@ namespace Omnipotent.Services.KliveGames.Runtime
                 } while (Process32NextW(snapshot, ref entry));
             }
             finally { CloseHandle(snapshot); }
-
-            var seen = new HashSet<int> { rootPid };
-            var queue = new Queue<int>();
-            queue.Enqueue(rootPid);
-            while (queue.Count > 0)
-            {
-                if (!children.TryGetValue(queue.Dequeue(), out var list)) continue;
-                foreach (int child in list)
-                {
-                    if (!seen.Add(child)) continue;
-                    result.Add(child);
-                    queue.Enqueue(child);
-                }
-            }
-            return result;
+            return children;
         }
 
         private const uint TH32CS_SNAPPROCESS = 0x00000002;

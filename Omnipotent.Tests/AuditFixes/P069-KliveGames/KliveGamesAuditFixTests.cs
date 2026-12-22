@@ -60,6 +60,29 @@ public sealed class KliveGamesAuditFixTests
     }
 
     [Fact]
+    public void ResourceSampler_LeavesOutEverythingBelowAChildOfARecycledPid()
+    {
+        var t0 = new DateTime(2026, 1, 1, 12, 0, 0);
+        // 10 is the server. 20 and 21 are its own. 30 is older: its real parent had PID 10 before the server
+        // did, and 31 and 32 are what 30 started since. 40 cannot be read. 22 repeats the mistake a level down.
+        var children = new Dictionary<int, List<int>>
+        {
+            [10] = new() { 20, 30, 40 }, [20] = new() { 21, 22 }, [22] = new() { 23 },
+            [30] = new() { 31 }, [31] = new() { 32 }, [40] = new() { 41 },
+        };
+        var started = new Dictionary<int, DateTime?>
+        {
+            [20] = t0.AddMinutes(2), [21] = t0.AddMinutes(3), [22] = t0.AddMinutes(1), [23] = t0.AddMinutes(9),
+            [30] = t0.AddHours(-5), [31] = t0.AddMinutes(5), [32] = t0.AddMinutes(6),
+            [40] = null, [41] = t0.AddMinutes(5),
+        };
+
+        var found = ResourceSampler.WalkDescendants(10, t0, children, pid => started[pid]);
+
+        Assert.Equal(new[] { 20, 21 }, found.Select(p => p.pid).OrderBy(p => p));
+    }
+
+    [Fact]
     public void ResourceSampler_FindsTheChildrenOfAWrapperProcess()
     {
         if (!OperatingSystem.IsWindows()) return;
@@ -80,7 +103,7 @@ public sealed class KliveGamesAuditFixTests
             for (int i = 0; i < 100 && !found; i++)
             {
                 Thread.Sleep(100);
-                found = ResourceSampler.DescendantPids(wrapper.Id).Any(IsPing);
+                found = ResourceSampler.Descendants(wrapper.Id, wrapper.StartTime).Any(p => IsPing(p.pid));
             }
             Assert.True(found, "The wrapper's child process was not found.");
 

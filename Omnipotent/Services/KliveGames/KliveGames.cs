@@ -398,7 +398,7 @@ namespace Omnipotent.Services.KliveGames
 
         private async Task ProvisionAsync(GameServerInstance inst, IGameProvider provider, bool startAfter, CancellationToken installToken, string? actor = null)
         {
-            if (!_consoleHubs.TryGetValue(inst.Id, out var hub)) return; // deleted before the install began
+            if (!IsCurrent(inst) || !_consoleHubs.TryGetValue(inst.Id, out var hub)) return; // deleted before the install began
             var progress = new Progress<string>(msg =>
             {
                 _ = hub.BroadcastLineAsync($"[provision] {msg}");
@@ -410,6 +410,7 @@ namespace Omnipotent.Services.KliveGames
                 inst.Status = GameServerStatus.Provisioning;
                 await hub.BroadcastEventAsync("status", new { status = inst.Status.ToString() });
                 await provider.PrepareServerAsync(inst, progress, installToken);
+                installToken.ThrowIfCancellationRequested(); // unpacking and config writing do not watch the token
                 if (!IsCurrent(inst)) return; // deleted while it installed
 
                 inst.Status = GameServerStatus.Stopped;
@@ -442,7 +443,7 @@ namespace Omnipotent.Services.KliveGames
 
             // Outside the install's try: a server that installed fine and then failed to start is a start
             // failure (StartAsync records it), not an install that failed.
-            if (startAfter && IsCurrent(inst))
+            if (startAfter && !installToken.IsCancellationRequested && IsCurrent(inst))
             {
                 try { await StartAsync(inst.Id, actor); }
                 catch (Exception ex) { await ServiceLogError(ex, $"[KliveGames] '{inst.Name}' installed but did not start."); }
@@ -470,6 +471,7 @@ namespace Omnipotent.Services.KliveGames
                 var hub = _consoleHubs.GetOrAdd(id, _ => new GameConsoleHub());
                 await EnsurePortsAvailableAsync(inst, provider, hub);
                 var spec = await provider.BuildLaunchSpecAsync(inst, cancellationToken.Token);
+                if (!IsCurrent(inst)) throw new InvalidOperationException("Server not found."); // deleted while this got ready
 
                 var proc = new ManagedGameProcess(spec, ringCapacity: 500, logError: async m => await ServiceLogError($"[KliveGames:{inst.Name}] {m}"));
                 proc.OnConsoleLine += line => HandleConsoleLine(inst, hub, provider, line);
@@ -504,7 +506,7 @@ namespace Omnipotent.Services.KliveGames
                     _ = SaveInstanceAsync(inst);
                     _ = BroadcastStatus(inst);
                 }
-                _activity.Record(id, ActivityKinds.StartFailed, $"Did not start: {ex.Message}", e => e.Actor = actor);
+                if (IsCurrent(inst)) _activity.Record(id, ActivityKinds.StartFailed, $"Did not start: {ex.Message}", e => e.Actor = actor);
                 throw;
             }
             finally { gate.Release(); }
@@ -625,29 +627,36 @@ namespace Omnipotent.Services.KliveGames
         {
             var inst = GetInstance(id) ?? throw new InvalidOperationException("Server not found.");
             try { await KillAsync(id, actor, record: false); } catch { }
+
+            // Unregistered before anything slow is awaited: from here on no install, start or save goes ahead.
+            _instances.TryRemove(id, out _);
             if (_backupJobs.TryGetValue(id, out var job)) job.Cancel();
             _installs.TryGetValue(id, out var install);
             try { install?.Cts.Cancel(); } catch (ObjectDisposedException) { }
+            await KillAndForgetProcessAsync(id);
 
+            // Let a cancelled install stop writing into the folder before it is removed.
+            if (install != null)
+            {
+                try { await install.Completion.WaitAsync(TimeSpan.FromSeconds(60)); } catch { }
+            }
+
+            // A start that got past its checks before the server was unregistered finishes under the lock
+            // and leaves a process behind it.
+            var gate = LockFor(id);
+            bool held = await gate.WaitAsync(TimeSpan.FromSeconds(60));
+            try { await KillAndForgetProcessAsync(id); }
+            finally { if (held) gate.Release(); }
+
+            // After the last possible start, so none of them can leave the router forward open.
             if (inst.Public) await RemovePublicPortsAsync(inst);
 
-            _instances.TryRemove(id, out _);
-            _processes.TryRemove(id, out var p); p?.Dispose();
             DetachRemoteConsole(id);
             _consoleHubs.TryRemove(id, out _);
             _locks.TryRemove(id, out _);
             _restartHistory.TryRemove(id, out _);
             _unreadableRosterReply.TryRemove(id, out _);
             ForgetInsights(id);
-
-            // Let a cancelled install stop writing into the folder before it is removed.
-            if (install != null)
-            {
-                try { await install.Completion.WaitAsync(TimeSpan.FromSeconds(60)); } catch { }
-                // An install that finished just before the cancel may have started the server.
-                if (_processes.TryRemove(id, out var started)) { started.Kill(); started.Dispose(); }
-                DetachRemoteConsole(id);
-            }
 
             // First, so a folder that cannot be removed whole (a file still open) is not loaded as a server again.
             try { File.Delete(InstanceMetaPath(id)); } catch { }
@@ -660,6 +669,15 @@ namespace Omnipotent.Services.KliveGames
             catch { }
 
             await ServiceLog($"[KliveGames] Deleted '{inst.Name}'.");
+        }
+
+        private async Task KillAndForgetProcessAsync(string id)
+        {
+            if (!_processes.TryRemove(id, out var proc)) return;
+            proc.Kill();
+            await proc.StopGracefullyAsync("", TimeSpan.FromSeconds(5), killOnExpiry: false); // its files stay locked until it is gone
+            proc.Dispose();
+            DetachRemoteConsole(id);
         }
 
         /// <summary>Sends a console command. Returns false when there was nothing to deliver it to.</summary>
@@ -1126,6 +1144,7 @@ namespace Omnipotent.Services.KliveGames
                 {
                     foreach (var binding in _providers.Get(inst.GameType).GetNetworkPorts(inst.Port))
                     {
+                        if (!IsCurrent(inst)) break;
                         await ExecuteServiceMethod<global::Omnipotent.Services.PortForwardManager.PortForwardManager>(
                             "EnsurePortForwarded", binding.Port, binding.Port, binding.Protocol,
                             $"KliveGames: {inst.Name} ({binding.Purpose})");
@@ -1144,6 +1163,11 @@ namespace Omnipotent.Services.KliveGames
                 await ServiceLogError(ex, "[KliveGames] Port-forward setup failed.");
                 if (persist) await SaveInstanceAsync(inst);
                 return $"Join at {inst.PublicJoinAddress} (auto port-forward failed: {ex.Message}).";
+            }
+            finally
+            {
+                // Deleted while the router was being asked: the delete may have closed the ports before this opened them.
+                if (!IsCurrent(inst)) await RemovePublicPortsAsync(inst);
             }
         }
 
@@ -1198,6 +1222,10 @@ namespace Omnipotent.Services.KliveGames
             bindings ??= _providers.Get(inst.GameType).GetNetworkPorts(inst.Port);
             foreach (var binding in bindings)
             {
+                // A deleted server's port is free at once, so a new public server may already be using it.
+                if (_instances.Values.Any(other => !ReferenceEquals(other, inst) && other.Public
+                    && _providers.Get(other.GameType).GetNetworkPorts(other.Port).Any(used => used.Port == binding.Port
+                        && used.Protocol.Equals(binding.Protocol, StringComparison.OrdinalIgnoreCase)))) continue;
                 try
                 {
                     await ExecuteServiceMethod<global::Omnipotent.Services.PortForwardManager.PortForwardManager>(
