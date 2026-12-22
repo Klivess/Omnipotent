@@ -199,8 +199,10 @@ namespace Omnipotent.Services.ComputerControl
             {
                 using var aStream = new MemoryStream(first);
                 using var bStream = new MemoryStream(second);
-                using var a = new Bitmap(Image.FromStream(aStream), new Size(32, 32));
-                using var b = new Bitmap(Image.FromStream(bStream), new Size(32, 32));
+                using var aFull = Image.FromStream(aStream);
+                using var bFull = Image.FromStream(bStream);
+                using var a = new Bitmap(aFull, new Size(32, 32));
+                using var b = new Bitmap(bFull, new Size(32, 32));
                 double sum = 0;
                 for (int y = 0; y < 32; y++)
                     for (int x = 0; x < 32; x++)
