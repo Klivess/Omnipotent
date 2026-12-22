@@ -9,6 +9,11 @@ namespace Omnipotent.Services.Omniscience.Workspace
     /// <summary>Read-side queries for the Omniscience investigation workspace.</summary>
     public sealed class WorkspaceExplorer
     {
+        internal static readonly TimeSpan HealthCountsMaxAge = TimeSpan.FromHours(6);
+        /// <summary>The longest date range in which words are looked for across every conversation.</summary>
+        internal const int MaxUnscopedWordDays = 92;
+        private const long DayMs = 86_400_000;
+
         private readonly OmniscienceDb db;
         private readonly Func<ActivitySummaryStatus>? getActivityStatus;
         private readonly Func<Replica.ReplicaReadinessCounts> getReadiness;
@@ -257,6 +262,12 @@ namespace Omnipotent.Services.Omniscience.Workspace
 
         public JObject SearchMessages(JObject filters, int limit, int offset)
         {
+            using var conn = db.Open();
+            return SearchMessages(conn, filters, limit, offset);
+        }
+
+        internal static JObject SearchMessages(SqliteConnection conn, JObject filters, int limit, int offset)
+        {
             limit = Math.Clamp(limit, 1, 200);
             offset = Math.Clamp(offset, 0, 10000);
             string? q = Clean(filters.Value<string>("q"), 200);
@@ -267,7 +278,10 @@ namespace Omnipotent.Services.Omniscience.Workspace
             bool globalUnbounded = string.IsNullOrEmpty(personId) && string.IsNullOrEmpty(conversationId) && from == null && to == null;
             if (globalUnbounded)
                 throw new ArgumentException("Scope message search by person, conversation or date; use semantic search for unbounded meaning queries.");
-            using var conn = db.Open();
+            bool datesOnly = string.IsNullOrEmpty(personId) && string.IsNullOrEmpty(conversationId);
+            long newestAsked = Math.Min(to ?? long.MaxValue, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+            if (datesOnly && !string.IsNullOrEmpty(q) && (from == null || from < newestAsked - MaxUnscopedWordDays * DayMs))
+                throw new ArgumentException($"Looking for words in every conversation covers at most {MaxUnscopedWordDays} days at a time: choose closer dates, name a person or conversation, or search by meaning.");
             using var cmd = conn.CreateCommand();
             var where = new List<string> { "1=1" };
             if (!string.IsNullOrEmpty(q)) { where.Add("m.content LIKE $q"); cmd.Parameters.AddWithValue("$q", "%" + q + "%"); }
@@ -277,31 +291,70 @@ namespace Omnipotent.Services.Omniscience.Workspace
                 cmd.Parameters.AddWithValue("$person", personId);
             }
             if (!string.IsNullOrEmpty(conversationId)) { where.Add("m.conversation_id=$conversation"); cmd.Parameters.AddWithValue("$conversation", conversationId); }
-            if (from != null) { where.Add("m.sent_at >= $from"); cmd.Parameters.AddWithValue("$from", from.Value); }
-            if (to != null) { where.Add("m.sent_at < $to"); cmd.Parameters.AddWithValue("$to", to.Value); }
+            // By dates alone, $since and $before below stay inside from..to and must be the only bounds on sent_at:
+            // SQLite seeks with the first pair it finds, so these would make every stretch read the whole range.
+            if (from != null && !datesOnly) { where.Add("m.sent_at >= $from"); cmd.Parameters.AddWithValue("$from", from.Value); }
+            if (to != null && !datesOnly) { where.Add("m.sent_at < $to"); cmd.Parameters.AddWithValue("$to", to.Value); }
             string? context = Clean(filters.Value<string>("contextKind"), 40);
             if (!string.IsNullOrEmpty(context) && context != "all") { where.Add("c.kind=$kind"); cmd.Parameters.AddWithValue("$kind", context); }
             string? platform = Clean(filters.Value<string>("platform"), 40);
             if (!string.IsNullOrEmpty(platform) && platform != "all") { where.Add("m.platform=$platform"); cmd.Parameters.AddWithValue("$platform", platform); }
-            cmd.CommandText = $@"SELECT m.message_id,m.sent_at,m.content,m.conversation_id,c.title,c.kind,c.guild_name,
-                pi.person_id,p.display_name,m.platform FROM messages m
-                JOIN platform_identities pi ON pi.identity_id=m.author_identity_id
-                LEFT JOIN persons p ON p.person_id=pi.person_id
-                LEFT JOIN conversations c ON c.conversation_id=m.conversation_id
-                WHERE {string.Join(" AND ", where)} ORDER BY m.sent_at DESC LIMIT $limit OFFSET $offset";
-            cmd.Parameters.AddWithValue("$limit", limit + 1);
-            cmd.Parameters.AddWithValue("$offset", offset);
+            const string columns = @"m.message_id,m.sent_at,m.content,m.conversation_id,c.title,c.kind,c.guild_name,
+                pi.person_id,p.display_name,m.platform";
+            const string people = @"JOIN platform_identities pi ON pi.identity_id=m.author_identity_id
+                LEFT JOIN persons p ON p.person_id=pi.person_id";
             var items = new JArray();
-            using var r = cmd.ExecuteReader();
-            while (r.Read())
+            int skip = 0;
+            void ReadItems()
             {
-                items.Add(new JObject
+                using var r = cmd.ExecuteReader();
+                while (r.Read())
                 {
-                    ["message_id"] = r.GetString(0), ["sent_at"] = r.GetInt64(1), ["content"] = r.IsDBNull(2) ? "" : r.GetString(2),
-                    ["conversation_id"] = r.GetString(3), ["conversation_title"] = r.IsDBNull(4) ? null : r.GetString(4),
-                    ["context_kind"] = r.IsDBNull(5) ? null : r.GetString(5), ["guild_name"] = r.IsDBNull(6) ? null : r.GetString(6),
-                    ["person_id"] = r.GetString(7), ["author_display"] = r.IsDBNull(8) ? "Unknown" : r.GetString(8), ["platform"] = r.GetString(9),
-                });
+                    if (skip > 0) { skip--; continue; }
+                    items.Add(new JObject
+                    {
+                        ["message_id"] = r.GetString(0), ["sent_at"] = r.GetInt64(1), ["content"] = r.IsDBNull(2) ? "" : r.GetString(2),
+                        ["conversation_id"] = r.GetString(3), ["conversation_title"] = r.IsDBNull(4) ? null : r.GetString(4),
+                        ["context_kind"] = r.IsDBNull(5) ? null : r.GetString(5), ["guild_name"] = r.IsDBNull(6) ? null : r.GetString(6),
+                        ["person_id"] = r.GetString(7), ["author_display"] = r.IsDBNull(8) ? "Unknown" : r.GetString(8), ["platform"] = r.GetString(9),
+                    });
+                }
+            }
+            if (!datesOnly)
+            {
+                cmd.CommandText = $@"SELECT {columns} FROM messages m {people}
+                    LEFT JOIN conversations c ON c.conversation_id=m.conversation_id
+                    WHERE {string.Join(" AND ", where)} ORDER BY m.sent_at DESC LIMIT $limit OFFSET $offset";
+                cmd.Parameters.AddWithValue("$limit", limit + 1);
+                cmd.Parameters.AddWithValue("$offset", offset);
+                ReadItems();
+            }
+            else
+            {
+                // No index starts with sent_at, so a date alone would read and sort every message. The
+                // (conversation, sent_at) index is walked instead, newest stretch first, until the page is full.
+                string conversations = "1=1" + (cmd.Parameters.Contains("$kind") ? " AND c.kind=$kind" : "") + (cmd.Parameters.Contains("$platform") ? " AND c.platform=$platform" : "");
+                string newest = $@"SELECT MAX((SELECT MAX(x.sent_at) FROM messages x WHERE x.conversation_id=c.conversation_id AND x.sent_at < $before))
+                    FROM conversations c WHERE {conversations}";
+                string stretch = $@"SELECT {columns} FROM conversations c CROSS JOIN messages m ON m.conversation_id=c.conversation_id {people}
+                    WHERE {string.Join(" AND ", where)} AND m.sent_at >= $since AND m.sent_at < $before ORDER BY m.sent_at DESC LIMIT $limit";
+                var before = cmd.Parameters.AddWithValue("$before", to ?? long.MaxValue);
+                var since = cmd.Parameters.AddWithValue("$since", 0L);
+                var rows = cmd.Parameters.AddWithValue("$limit", 0);
+                long days = 1;
+                skip = offset;
+                while (items.Count <= limit)
+                {
+                    cmd.CommandText = newest;
+                    if (cmd.ExecuteScalar() is not long last || last < (from ?? long.MinValue)) break;
+                    before.Value = last + 1;
+                    since.Value = Math.Max(from ?? long.MinValue, last - days * DayMs);
+                    rows.Value = skip + limit + 1 - items.Count;
+                    cmd.CommandText = stretch;
+                    ReadItems();
+                    before.Value = since.Value;
+                    days = Math.Min(days * 2, 64);
+                }
             }
             bool hasMore = items.Count > limit;
             if (hasMore) items.RemoveAt(items.Count - 1);
@@ -385,13 +438,13 @@ namespace Omnipotent.Services.Omniscience.Workspace
             using (var cmd = conn.CreateCommand())
             {
                 inC = AnalyticHelpers.BindInClause(cmd, "i", idents);
-                cmd.CommandText = $@"SELECT CAST(strftime('%H',m.sent_at/1000,'unixepoch') AS INTEGER),COUNT(*),
+                cmd.CommandText = $@"SELECT CAST(strftime('%H',m.sent_at/1000,'unixepoch') AS INTEGER),
                     SUM(CASE WHEN m.sent_at >= $from THEN 1 ELSE 0 END),SUM(CASE WHEN m.sent_at < $from THEN 1 ELSE 0 END)
                     FROM messages m WHERE m.author_identity_id IN ({inC}) AND m.sent_at >= $previousFrom AND m.sent_at < $to
                     GROUP BY 1";
                 cmd.Parameters.AddWithValue("$from", from); cmd.Parameters.AddWithValue("$to", to); cmd.Parameters.AddWithValue("$previousFrom", previousFrom);
                 using var r = cmd.ExecuteReader();
-                while (r.Read()) { hourlyRaw[r.GetInt32(0)] = r.GetInt32(1); current += r.GetInt64(2); previous += r.GetInt64(3); }
+                while (r.Read()) { hourlyRaw[r.GetInt32(0)] = r.GetInt32(1); current += r.GetInt64(1); previous += r.GetInt64(2); }
             }
             var hourly = new JArray(Enumerable.Range(0, 24).Select(h => new JObject { ["hour"] = h, ["count"] = hourlyRaw[h] }));
             var top = new JArray();
@@ -566,7 +619,8 @@ namespace Omnipotent.Services.Omniscience.Workspace
             bool allCounted = true;
             foreach (string personId in tracked)
             {
-                var known = readiness.Peek(personId).Value;
+                // One count reads every message the person wrote, and this asks for everybody tracked at once.
+                var known = readiness.Peek(personId, HealthCountsMaxAge).Value;
                 if (known == null) allCounted = false;
                 else embeddedSum += known.Embedded;
             }
@@ -727,6 +781,12 @@ namespace Omnipotent.Services.Omniscience.Workspace
         private static string? Clean(string? value, int max) => string.IsNullOrWhiteSpace(value) ? null : value.Trim()[..Math.Min(value.Trim().Length, max)];
         private static double Ratio(long left, long right) => right == 0 ? (left == 0 ? 1 : 0) : Math.Round(left / (double)right, 3);
         private static string SafeFileName(string name) => string.Join("-", name.Split(Path.GetInvalidFileNameChars(), StringSplitOptions.RemoveEmptyEntries)).Replace(' ', '-');
-        private static string Csv(string value) => '"' + value.Replace("\"", "\"\"").Replace("\r", " ").Replace("\n", " ") + '"';
+        // Names and messages are written by other people: a leading ' keeps a spreadsheet from running them as a formula.
+        private static string Csv(string value)
+        {
+            string start = value.TrimStart();
+            bool formula = (start.Length > 0 && "=+-@".Contains(start[0])) || value.StartsWith('\t') || value.StartsWith('\r');
+            return '"' + (formula ? "'" : "") + value.Replace("\"", "\"\"").Replace("\r", " ").Replace("\n", " ") + '"';
+        }
     }
 }

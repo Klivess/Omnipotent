@@ -6,6 +6,9 @@ namespace Omnipotent.Services.Omniscience.Workspace
     /// <summary>Operator-owned workspace data. These records never become person evidence.</summary>
     public sealed class WorkspaceStore
     {
+        private const int MaxScopeChars = 8_000;
+        internal const int HistoryKept = 500;
+        private const string TrimHistory = "DELETE FROM workspace_query_history WHERE history_id <= (SELECT MAX(history_id) FROM workspace_query_history) - $kept;";
         private readonly OmniscienceDb db;
         public WorkspaceStore(OmniscienceDb db) { this.db = db; }
 
@@ -62,15 +65,18 @@ namespace Omnipotent.Services.Omniscience.Workspace
         public void UseQuery(string queryId, string queryText, JObject scope)
         {
             long now = Now();
+            string scopeJson = ScopeJson(scope);
             Write(conn =>
             {
                 using var cmd = conn.CreateCommand();
                 cmd.CommandText = @"UPDATE workspace_saved_queries SET last_used_at=$now,use_count=use_count+1 WHERE query_id=$id;
-INSERT INTO workspace_query_history(query_text,scope_json,created_at) VALUES($text,$scope,$now);";
+INSERT INTO workspace_query_history(query_text,scope_json,created_at) VALUES($text,$scope,$now);
+" + TrimHistory;
                 cmd.Parameters.AddWithValue("$now", now);
                 cmd.Parameters.AddWithValue("$id", queryId);
                 cmd.Parameters.AddWithValue("$text", Required(queryText, "Query", 500));
-                cmd.Parameters.AddWithValue("$scope", scope.ToString(Formatting.None));
+                cmd.Parameters.AddWithValue("$scope", scopeJson);
+                cmd.Parameters.AddWithValue("$kept", HistoryKept);
                 cmd.ExecuteNonQuery();
             });
         }
@@ -78,12 +84,14 @@ INSERT INTO workspace_query_history(query_text,scope_json,created_at) VALUES($te
         public void RecordHistory(string queryText, JObject scope)
         {
             long now = Now();
+            string scopeJson = ScopeJson(scope);
             Write(conn =>
             {
                 using var cmd = conn.CreateCommand();
-                cmd.CommandText = "INSERT INTO workspace_query_history(query_text,scope_json,created_at) VALUES($text,$scope,$now)";
+                cmd.CommandText = "INSERT INTO workspace_query_history(query_text,scope_json,created_at) VALUES($text,$scope,$now);" + TrimHistory;
                 cmd.Parameters.AddWithValue("$text", Required(queryText, "Query", 500));
-                cmd.Parameters.AddWithValue("$scope", scope.ToString(Formatting.None));
+                cmd.Parameters.AddWithValue("$scope", scopeJson);
+                cmd.Parameters.AddWithValue("$kept", HistoryKept);
                 cmd.Parameters.AddWithValue("$now", now);
                 cmd.ExecuteNonQuery();
             });
@@ -202,6 +210,11 @@ INSERT INTO workspace_query_history(query_text,scope_json,created_at) VALUES($te
             db.WriteLock.Wait();
             try { using var conn = db.Open(); action(conn); }
             finally { db.WriteLock.Release(); }
+        }
+        private static string ScopeJson(JObject scope)
+        {
+            string json = scope.ToString(Formatting.None);
+            return json.Length <= MaxScopeChars ? json : throw new ArgumentException($"The search scope is longer than {MaxScopeChars} characters.");
         }
         private static long Now() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         private static string Required(string? value, string label, int max)

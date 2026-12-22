@@ -56,11 +56,14 @@ internal sealed class ReplicaReadinessCounts
         return new Read(have, running.ContainsKey(personId));
     }
 
-    /// <summary>What is known now, never waiting; starts a recount when there is none or it is old.</summary>
-    internal Read Peek(string personId)
+    /// <summary>
+    /// What is known now, never waiting; starts a recount when there is none or it is older than
+    /// <paramref name="maxAge"/> (by default the age at which a Replica's own status recounts).
+    /// </summary>
+    internal Read Peek(string personId, TimeSpan? maxAge = null)
     {
         last.TryGetValue(personId, out var have);
-        if (have == null || utcNow() - have.AsOfUtc >= freshFor) Start(personId);
+        if (have == null || utcNow() - have.AsOfUtc >= (maxAge ?? freshFor)) Start(personId);
         return new Read(have, running.ContainsKey(personId));
     }
 
