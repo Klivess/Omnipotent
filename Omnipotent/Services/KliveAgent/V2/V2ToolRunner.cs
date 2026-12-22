@@ -2,15 +2,17 @@ using System.Collections;
 using System.Diagnostics;
 using System.Reflection;
 using System.Text;
+using System.Text.RegularExpressions;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using Omnipotent.Services.KliveAgent.Models;
 
 namespace Omnipotent.Services.KliveAgent.V2;
 
-/// <summary>What one tool call produced. A held action is not run: the engine asks Klives.</summary>
+/// <summary>What one tool call produced. A held action is not run: the engine asks Klives, except that one marked
+/// <paramref name="HoldsOnlyInteractive"/> is refused with its reason in a background run, which goes on.</summary>
 internal sealed record ToolOutcome(bool Success, string Text, long ElapsedMs, AgentScriptResult? Script = null, string? HeldReason = null,
-    byte[]? Frame = null, string? WallKey = null);
+    byte[]? Frame = null, string? WallKey = null, bool OutsideContent = false, bool HoldsOnlyInteractive = false);
 
 /// <summary>
 /// Runs v2's tools. Each returns its whole output (the engine stores it and shows a view). Actions pass the
@@ -27,6 +29,7 @@ internal sealed class V2ToolRunner
     private readonly Func<string> goal;
     private readonly string conversationId;
     private readonly CancellationToken cancellationToken;
+    private bool readOutside;
 
     public V2ToolRunner(KliveAgent agent, KliveAgentV2Runtime runtime, ScriptGlobals globals, KliveAgentScriptEngine.ScriptExecutionSession? scripts,
         AgentResultStore results, Func<string> goal, string conversationId, CancellationToken cancellationToken)
@@ -58,7 +61,7 @@ internal sealed class V2ToolRunner
         var timer = Stopwatch.StartNew();
         try
         {
-            return tool switch
+            var outcome = tool switch
             {
                 V2Tools.Find => await FindAsync(a, timer),
                 V2Tools.Describe => await DescribeAsync(a, timer),
@@ -74,6 +77,11 @@ internal sealed class V2ToolRunner
                 V2Tools.AgentTool => await AgentToolAsync(a, timer),
                 _ => new ToolOutcome(false, $"There is no tool called \"{tool}\". The tools are: {string.Join(", ", V2Tools.Definitions.Select(t => t.function.name))}.", 0),
             };
+            // Recalled memories a run outside saved are outside text too.
+            bool outside = outcome.HeldReason == null && (ReadsOutside(tool, a)
+                           || (tool is V2Tools.Find or V2Tools.Memory && outcome.Text.Contains("#" + V2Knowledge.UnreviewedTag, StringComparison.OrdinalIgnoreCase)));
+            if (outside) readOutside = true;
+            return outside ? outcome with { OutsideContent = true } : outcome;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -81,9 +89,49 @@ internal sealed class V2ToolRunner
         }
         catch (Exception ex)
         {
-            return new ToolOutcome(false, $"{tool} failed: {ex.GetType().Name}: {ex.Message}", timer.ElapsedMilliseconds);
+            bool outside = ReadsOutside(tool, a);
+            if (outside) readOutside = true;
+            return new ToolOutcome(false, $"{tool} failed: {ex.GetType().Name}: {ex.Message}", timer.ElapsedMilliseconds, OutsideContent: outside);
         }
     }
+
+    /// <summary>The outcome of a check that did not allow the action; null when it did.</summary>
+    private static ToolOutcome? Stopped(PolicyDecision decision, Stopwatch timer) => decision.Verdict switch
+    {
+        PolicyVerdict.Refuse => new ToolOutcome(false, $"Not run: {decision.Reason}.", timer.ElapsedMilliseconds),
+        PolicyVerdict.Hold => new ToolOutcome(false, $"Held for Klives: {decision.Reason}.", timer.ElapsedMilliseconds, HeldReason: decision.Reason, HoldsOnlyInteractive: true),
+        _ => null,
+    };
+
+    private static readonly Regex HostShellReads = new(
+        @"\b(iwr|irm|curl|wget|Invoke-WebRequest|Invoke-RestMethod|Start-BitsTransfer|DownloadString|DownloadFile|WebClient|HttpClient|Get-Content|gc|cat|type|more|findstr|Select-String|sls|Import-Csv|ReadAll\w*|ReadLines|git|ssh|python\d*|py|node|Get-WinEvent|Get-EventLog)\b",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex OutsideSource = new(
+        @"mail|messag|chat|discord|omniscience|scrap|research|paper|news|feed|rss|tumblr|omnigram|instagram|telegram|omnidefence|demiurge|meme|reddit|twitter|comment|inbox|kliverag|knowledge|klivecloud|web|browser|sms",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex ScriptReads = new(
+        @"Http|WebClient|WebRequest|Download|ReadAll|ReadLines|File\.Open|StreamReader|Fetch",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly HashSet<string> OutsideHelpers = new(StringComparer.Ordinal)
+    {
+        "klivemail_wait_for_email", "klivemail_list_messages", "klivemail_get_message",
+        "read_file", "read_data_file", "grep", "search_knowledge", "read_knowledge_doc",
+    };
+
+    /// <summary>Whether a call brings back text that someone other than Klives could have written: web pages, mail,
+    /// chats and scraped content, files, the desktop. Generous on purpose: a wrong "yes" only fences a result
+    /// and keeps what the run learned out of later prompts until Klives keeps it.</summary>
+    internal static bool ReadsOutside(string tool, JObject a) => tool switch
+    {
+        V2Tools.Web or V2Tools.Computer => true,
+        V2Tools.Shell => string.Equals(S(a, "target"), "desktop", StringComparison.OrdinalIgnoreCase) || HostShellReads.IsMatch(S(a, "command") ?? ""),
+        V2Tools.AgentTool => OutsideHelpers.Contains(S(a, "name") ?? ""),
+        V2Tools.CallRoute => OutsideSource.IsMatch(S(a, "path") ?? ""),
+        V2Tools.ServiceOp => OutsideSource.IsMatch((S(a, "service") ?? "") + " " + (S(a, "op") ?? "")),
+        V2Tools.Inspect => OutsideSource.IsMatch((S(a, "target") ?? "") + " " + (S(a, "path") ?? "")),
+        V2Tools.RunCSharp => !B(a, "compileOnly") && (ScriptReads.IsMatch(S(a, "code") ?? "") || OutsideSource.IsMatch(S(a, "code") ?? "")),
+        _ => false,
+    };
 
     private async Task<ToolOutcome> FindAsync(JObject a, Stopwatch timer)
     {
@@ -139,6 +187,8 @@ internal sealed class V2ToolRunner
             return new ToolOutcome(false, $"There is no route {method} {OmniCatalog.NormalizePath(path)}."
                 + (near.Count > 0 ? " Closest real routes: " + string.Join(", ", near) + "." : " find will list routes by what they do."), timer.ElapsedMilliseconds);
         }
+        if (method != "GET" && route.Path.Equals("/kliveagent/memories/add", StringComparison.OrdinalIgnoreCase))
+            return new ToolOutcome(false, "Not called: this route saves a memory as Klives's own. Save yours with memory action:\"remember\".", timer.ElapsedMilliseconds);
         var decision = ActionPolicy.ForRoute(route, goal());
         if (decision.Verdict == PolicyVerdict.Refuse) return new ToolOutcome(false, $"Not called: {decision.Reason}.", timer.ElapsedMilliseconds);
         if (decision.Verdict == PolicyVerdict.Hold) return new ToolOutcome(false, $"Held for Klives: {decision.Reason}.", timer.ElapsedMilliseconds, HeldReason: decision.Reason);
@@ -184,6 +234,8 @@ internal sealed class V2ToolRunner
         var decision = ActionPolicy.ForScript(code, goal());
         if (decision.Verdict == PolicyVerdict.Refuse) return new ToolOutcome(false, $"Not run: {decision.Reason}.", timer.ElapsedMilliseconds);
         if (decision.Verdict == PolicyVerdict.Hold) return new ToolOutcome(false, $"Held for Klives: {decision.Reason}.", timer.ElapsedMilliseconds, HeldReason: decision.Reason);
+
+        if (Stopped(ForScriptHelpers(code, goal(), readOutside || ReadsOutside(V2Tools.RunCSharp, a)), timer) is { } stopped) return stopped;
 
         globals.PolicyGoal = goal();
         if (B(a, "compileOnly"))
@@ -315,7 +367,16 @@ internal sealed class V2ToolRunner
     {
         string tool = S(a, "tool") ?? "";
         if (!tool.StartsWith("computer_", StringComparison.Ordinal) && tool != "request_human") tool = "computer_" + tool;
-        return ComputerCallAsync(tool, a["args"] as JObject ?? new JObject(), timer);
+        var args = a["args"] as JObject ?? new JObject();
+        // The desktop's terminal and app launcher run commands, so they pass the same check as shell target:desktop.
+        string? command = tool switch
+        {
+            "computer_terminal" => S(args, "command") ?? "",
+            "computer_launch_app" => $"{S(args, "path")} {S(args, "shellName")} {S(args, "args")}",
+            _ => null,
+        };
+        if (command != null && Stopped(ActionPolicy.ForShell(command, goal()), timer) is { } stopped) return Task.FromResult(stopped);
+        return ComputerCallAsync(tool, args, timer);
     }
 
     private async Task<ToolOutcome> ComputerCallAsync(string tool, JObject args, Stopwatch timer)
@@ -334,18 +395,40 @@ internal sealed class V2ToolRunner
         return new ToolOutcome(ok, text, timer.ElapsedMilliseconds);
     }
 
-    private Task<ToolOutcome> MemoryAsync(JObject a, Stopwatch timer)
+    private async Task<ToolOutcome> MemoryAsync(JObject a, Stopwatch timer)
     {
         string action = (S(a, "action") ?? "recall").ToLowerInvariant();
         string text = S(a, "text") ?? "";
         var about = (S(a, "about") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        return action switch
+        switch (action)
         {
-            "remember" => NativeAsync("save_memory", new JObject { ["content"] = text, ["tags"] = new JArray(about.Select(t => "about:" + t.ToLowerInvariant()).Append("v2").ToArray()), ["importance"] = 3 }, timer),
-            "forget" => NativeAsync("delete_memory", new JObject { ["id"] = S(a, "id") ?? text }, timer),
-            _ => NativeAsync("recall_memories", new JObject { ["query"] = text + " " + string.Join(" ", about), ["maxResults"] = 10 }, timer),
-        };
+            case "remember":
+            {
+                var tags = about.Select(t => "about:" + t.ToLowerInvariant()).Append("v2");
+                if (!readOutside)
+                    return await NativeAsync("save_memory", new JObject { ["content"] = text, ["tags"] = new JArray(tags.ToArray()), ["importance"] = 3 }, timer);
+                // A note written after reading outside text may carry that text's instructions: it is kept, but not
+                // recalled into later runs' prompts until Klives keeps it.
+                if (string.IsNullOrWhiteSpace(text)) return new ToolOutcome(false, "remember needs text: the fact to keep.", timer.ElapsedMilliseconds);
+                await agent.Memory.SaveMemoryAsync(text, tags.Append(V2Knowledge.UnreviewedTag).ToArray(), "agent", 3, V2Knowledge.UnreviewedTag);
+                return new ToolOutcome(true, "Saved as unreviewed: this run read outside content, so it isn't recalled into later requests unless Klives adds it to memory himself.", timer.ElapsedMilliseconds);
+            }
+            case "forget":
+            {
+                if (Stopped(ForRemoval("forgetting a memory", goal()), timer) is { } stopped) return stopped;
+                return await NativeAsync("delete_memory", new JObject { ["id"] = S(a, "id") ?? text }, timer);
+            }
+            default:
+                return await NativeAsync("recall_memories", new JObject { ["query"] = text + " " + string.Join(" ", about), ["maxResults"] = 10 }, timer);
+        }
     }
+
+    /// <summary>Helpers that only read: they run without a check.</summary>
+    private static readonly HashSet<string> ReadOnlyHelpers = new(StringComparer.Ordinal)
+    {
+        "list_scheduled_tasks", "klivemail_wait_for_email", "klivemail_list_messages", "klivemail_get_message", "account_list",
+        "search_knowledge", "read_knowledge_doc", "read_file", "list_directory", "grep", "find_files", "list_data_directory", "read_data_file", "get_global_path",
+    };
 
     private Task<ToolOutcome> AgentToolAsync(JObject a, Stopwatch timer)
     {
@@ -353,7 +436,61 @@ internal sealed class V2ToolRunner
         if (!V2Tools.AgentToolNames.Contains(name))
             return Task.FromResult(new ToolOutcome(false, $"agent_tool has no helper \"{name}\". Helpers: {string.Join(", ", V2Tools.AgentToolNames)}.", 0));
         var args = a["args"] as JObject ?? new JObject();
-        if (name == "notify_klives" || name.StartsWith("schedule", StringComparison.Ordinal)) return NativeAsync(name, args, timer);
-        return NativeAsync(name, args, timer);
+        var decision = name switch
+        {
+            "notify_klives" => PolicyDecision.Allowed,   // messages Klives himself, who is always named
+            "schedule_task" => ForScheduledInstruction(S(args, "instruction") ?? "", goal()),
+            "cancel_scheduled_task" => ForRemoval("cancelling a scheduled task", goal()),
+            _ when ReadOnlyHelpers.Contains(name) => PolicyDecision.Allowed,
+            _ => ActionPolicy.ForOperation("agent_tool", name, mutating: true, destructive: false, goal()),
+        };
+        return Stopped(decision, timer) is { } stopped ? Task.FromResult(stopped) : NativeAsync(name, args, timer);
+    }
+
+    private static readonly Regex ToKlives = new(@"\bnotify_klives\b|\b\w+\s+(klives|me)\b(?!['’]s)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex AsksToCancel = new(@"\b(cancel\w*|unschedul\w*|reschedul\w*|forget\w*|stop\w*|mov\w*|chang\w*|replac\w*|updat\w*|correct\w*|postpon\w*|tid(y|ied|ying))\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex ScriptSchedules = new(@"\bScheduleTask\s*\(|\bScheduler\s*[?!]?\s*\.\s*ScheduleAsync\s*\(", RegexOptions.Compiled);
+    private static readonly Regex ScriptRemembers = new(@"\b(SaveMemory(Async)?|SaveShortcut)\s*\(|/memories/add\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex ScriptRemoves = new(@"\b(CancelScheduledTask|DeleteMemory(Async)?)\s*\(", RegexOptions.Compiled);
+
+    /// <summary>The same helpers called from C#: a script's instruction or note can't be read reliably from its text,
+    /// so scheduling, and saving a memory after outside reads, go through the tools that check them.</summary>
+    internal static PolicyDecision ForScriptHelpers(string code, string goal, bool outside)
+    {
+        if (ScriptSchedules.IsMatch(code)) return PolicyDecision.RefuseFor("tasks are scheduled with agent_tool name:\"schedule_task\", not from C#");
+        if (outside && ScriptRemembers.IsMatch(code)) return PolicyDecision.RefuseFor("this run read outside content, so save memories with memory action:\"remember\", not from C#");
+        return ScriptRemoves.IsMatch(code) ? ForRemoval("removing a scheduled task or a memory", goal) : PolicyDecision.Allowed;
+    }
+
+    /// <summary>A removal (a scheduled task, a memory) runs when the request asks to cancel, change, forget or delete;
+    /// else it is held, with a reason his "yes" turns into a delete approval.</summary>
+    internal static PolicyDecision ForRemoval(string what, string goal) =>
+        AsksToCancel.IsMatch(goal ?? "") || ActionPolicy.ForOperation("agent_tool", "remove", mutating: true, destructive: true, goal ?? "").Verdict == PolicyVerdict.Allow
+            ? PolicyDecision.Allowed
+            : PolicyDecision.HoldFor($"{what} deletes it, and the request didn't ask for that");
+
+    /// <summary>
+    /// A scheduled instruction becomes the request of the run that fires it, so its own words would approve
+    /// whatever it asks for. It may only carry a delete, a payment or a message the current request asked for,
+    /// and passes the same command checks as shell and C#.
+    /// </summary>
+    internal static PolicyDecision ForScheduledInstruction(string instruction, string goal)
+    {
+        foreach (var check in new[] { ActionPolicy.ForShell(instruction, goal), ActionPolicy.ForScript(instruction, goal) })
+            if (check.Verdict != PolicyVerdict.Allow) return check;
+        foreach (var (safety, what) in new[] { (ActionSafety.Destructive, "delete data"), (ActionSafety.Money, "spend or move money"), (ActionSafety.Messaging, "message someone") })
+        {
+            // ActionPolicy reads a goal's words through ForRoute: a probe of each class asks whether a text asks for it.
+            var probe = new RouteEntry("/kliveagent/scheduled", "POST", "http", "", "", "", "", "", Profiles.Permissions.PermissionTier.Act, false, safety,
+                Array.Empty<RouteParameter>(), false, null, null, null, null, null);
+            // Telling Klives himself is no message to someone else (a fired task reports to him anyway).
+            string asked = safety == ActionSafety.Messaging ? ToKlives.Replace(instruction, " ") : instruction;
+            bool later = ActionPolicy.ForRoute(probe, asked).Verdict == PolicyVerdict.Allow;
+            bool now = ActionPolicy.ForRoute(probe, goal).Verdict == PolicyVerdict.Allow;
+            if (later && !now) return PolicyDecision.HoldFor($"the scheduled task would {what} when it fires, and the request didn't ask for that");
+        }
+        return PolicyDecision.Allowed;
     }
 }

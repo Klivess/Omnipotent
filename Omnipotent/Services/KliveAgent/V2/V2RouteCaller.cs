@@ -68,17 +68,56 @@ internal sealed class V2RouteCaller
         var timer = Stopwatch.StartNew();
         try
         {
-            using var response = await Http.SendAsync(request, HttpCompletionOption.ResponseContentRead, limit.Token);
-            string text = await response.Content.ReadAsStringAsync(limit.Token);
+            using var response = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, limit.Token);
+            string text = await ReadBodyAsync(response.Content, MaxBodyBytes, limit.Token);
             return new RouteResponse((int)response.StatusCode, text, AgentResultStore.TryParseJson(text), timer.ElapsedMilliseconds);
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
             return new RouteResponse(0, $"No answer after {timeout.TotalSeconds:0} s. The route may still be working; try it again, or a narrower request.", null, timer.ElapsedMilliseconds);
         }
-        catch (HttpRequestException ex)
+        catch (Exception ex) when (ex is HttpRequestException or IOException)
         {
             return new RouteResponse(0, $"The request failed: {ex.Message}", null, timer.ElapsedMilliseconds);
         }
     }
+
+    /// <summary>The most of a body that is read. A file download or a video stream is GBs, and this runs in the
+    /// process that hosts every service; a cut body still says how big it was.</summary>
+    internal const int MaxBodyBytes = 5 * 1024 * 1024;
+
+    /// <summary>A body as text, read only up to <paramref name="maxBytes"/>; a binary body is described, not decoded.</summary>
+    internal static async Task<string> ReadBodyAsync(HttpContent content, int maxBytes, CancellationToken cancellationToken)
+    {
+        string? mediaType = content.Headers.ContentType?.MediaType;
+        if (string.Equals(mediaType, "application/octet-stream", StringComparison.OrdinalIgnoreCase)) mediaType = null;   // any file at all: its bytes decide
+        long? length = content.Headers.ContentLength;
+        if (mediaType != null && !IsText(mediaType))
+            return $"(A {mediaType} body{(length is { } n ? $" of {n:N0} bytes" : "")}, not read: it isn't text. Fetch the file another way if you need its contents.)";
+
+        await using var stream = await content.ReadAsStreamAsync(cancellationToken);
+        var buffer = new byte[81920];
+        using var collected = new MemoryStream();
+        int read;
+        while (collected.Length <= maxBytes && (read = await stream.ReadAsync(buffer.AsMemory(0, (int)Math.Min(buffer.Length, maxBytes + 1 - collected.Length)), cancellationToken)) > 0)
+            collected.Write(buffer, 0, read);
+        bool cut = collected.Length > maxBytes;
+        byte[] bytes = collected.GetBuffer();
+        int count = (int)Math.Min(collected.Length, maxBytes);
+        if (mediaType == null && Array.IndexOf(bytes, (byte)0, 0, count) >= 0)
+            return $"(A binary body{(length is { } n ? $" of {n:N0} bytes" : "")}, not read: it isn't text.)";
+        Encoding encoding = Encoding.UTF8;
+        try { if (content.Headers.ContentType?.CharSet is { Length: > 0 } charset) encoding = Encoding.GetEncoding(charset.Trim('"')); }
+        catch (ArgumentException) { }
+        string text = encoding.GetString(bytes, 0, count);
+        if (cut) text += $"\n…(body cut at {maxBytes:N0} bytes, of {(length is { } total ? $"{total:N0}" : "more")}; ask the route for less, e.g. a page or a filter)";
+        return text;
+    }
+
+    private static bool IsText(string mediaType) =>
+        mediaType.StartsWith("text/", StringComparison.OrdinalIgnoreCase)
+        || mediaType.EndsWith("json", StringComparison.OrdinalIgnoreCase) || mediaType.EndsWith("xml", StringComparison.OrdinalIgnoreCase)
+        || mediaType.EndsWith("javascript", StringComparison.OrdinalIgnoreCase)
+        || mediaType.EndsWith("yaml", StringComparison.OrdinalIgnoreCase) || mediaType.EndsWith("csv", StringComparison.OrdinalIgnoreCase)
+        || mediaType.Equals("application/x-www-form-urlencoded", StringComparison.OrdinalIgnoreCase);
 }

@@ -17,6 +17,16 @@ internal sealed record KnowledgeItem(string Type, string? Title, string Content,
 /// </summary>
 internal static class V2Knowledge
 {
+    /// <summary>The tag and memory type of what a run saved after reading outside content (pages, mail, files, the
+    /// desktop). Such an item may carry instructions planted in that content, so it is never recalled into a prompt.
+    /// Its own type keeps saving from merging it with a trusted memory of the same text, so Klives keeps one by
+    /// adding it himself.</summary>
+    internal const string UnreviewedTag = "unreviewed";
+
+    internal static bool IsUnreviewed(AgentMemoryEntry m) =>
+        string.Equals(m.MemoryType, UnreviewedTag, StringComparison.OrdinalIgnoreCase)
+        || m.Tags?.Any(t => string.Equals(t?.Trim(), UnreviewedTag, StringComparison.OrdinalIgnoreCase)) == true;
+
     private static readonly HashSet<string> Stop = new(StringComparer.Ordinal)
     {
         "the", "and", "for", "you", "your", "with", "this", "that", "what", "when", "where", "which", "who", "how", "why",
@@ -60,6 +70,7 @@ internal static class V2Knowledge
     {
         var query = Terms(request).Distinct().ToList();
         var names = (namesInRequest ?? Array.Empty<string>()).Select(n => n.Trim().ToLowerInvariant()).Where(n => n.Length > 0).ToHashSet();
+        memories = memories.Where(m => !IsUnreviewed(m)).ToList();
         if (memories.Count == 0 || query.Count == 0 && names.Count == 0) return new();
 
         var docs = memories.Select(m => Terms(DocOf(m)).ToHashSet()).ToList();
@@ -118,14 +129,17 @@ internal static class V2Knowledge
     }
 
     /// <summary>What a finished run should save: its learned facts, and, for a goal done with code or an action,
-    /// the calls that did it as a recipe titled with the request (cited calls first, else every successful action).</summary>
+    /// the calls that did it as a recipe titled with the request (cited calls first, else every successful action).
+    /// Both are the model's own choice, so a run that read outside content saves them unreviewed.</summary>
     internal static IReadOnlyList<KnowledgeItem> FromRun(string request, V2RunState state, IEnumerable<string>? names = null)
     {
         var items = new List<KnowledgeItem>();
         string[] about = (names ?? Array.Empty<string>()).Select(n => "about:" + n.Trim().ToLowerInvariant()).Where(t => t.Length > 6).Distinct().ToArray();
+        bool unreviewed = state.ReadOutsideContent;
+        if (unreviewed) about = about.Append(UnreviewedTag).ToArray();
         if (state.Outcome is "done" or "partial" or "blocked" or "failed")
             foreach (string fact in state.Learned.Select(f => f.Trim()).Where(f => f.Length >= 12).Distinct(StringComparer.OrdinalIgnoreCase).Take(5))
-                items.Add(new KnowledgeItem("fact", null, fact.Length > 1200 ? fact[..1200] + "…" : fact, new[] { "v2", "fact" }.Concat(about).ToArray()));
+                items.Add(new KnowledgeItem(unreviewed ? UnreviewedTag : "fact", null, fact.Length > 1200 ? fact[..1200] + "…" : fact, new[] { "v2", "fact" }.Concat(about).ToArray()));
 
         if (state.Outcome != "done") return items;
         var cited = state.Evidence.Where(state.CallsById.ContainsKey).Select(id => state.CallsById[id]).Where(c => IsRecipeStep(c.Tool, c.Args, c.Success)).ToList();
@@ -151,7 +165,7 @@ internal static class V2Knowledge
         }
         string title = request.Trim();
         if (title.Length > 90) title = title[..90] + "…";
-        items.Add(new KnowledgeItem("shortcut", title, sb.ToString().TrimEnd(), new[] { "v2", "recipe" }.Concat(about).ToArray()));
+        items.Add(new KnowledgeItem(unreviewed ? UnreviewedTag : "shortcut", title, sb.ToString().TrimEnd(), new[] { "v2", "recipe" }.Concat(about).ToArray()));
         return items;
     }
 }
