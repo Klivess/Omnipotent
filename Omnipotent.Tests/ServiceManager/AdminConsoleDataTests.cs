@@ -321,21 +321,26 @@ public class AdminConsoleDataTests
         string path = TempStatisticsPath();
         try
         {
-            var store = new KliveApiStatisticsStore(path, saveInterval: TimeSpan.FromMilliseconds(400));
+            var interval = TimeSpan.FromMilliseconds(200);
+            var store = new KliveApiStatisticsStore(path, saveInterval: interval);
 
-            // Steady traffic for about three intervals: the interval, not the request count, sets how
-            // often the whole file is rewritten.
-            var until = DateTime.UtcNow.AddMilliseconds(1250);
+            // Steady traffic until the third write: the interval, not the request count, sets how often the
+            // whole file is rewritten. Neither bound depends on how fast this machine is: the time allowed
+            // for three writes is generous, and the most writes allowed is counted from the time that passed.
+            var clock = System.Diagnostics.Stopwatch.StartNew();
             int recorded = 0;
-            while (DateTime.UtcNow < until)
+            while (store.PersistCount < 3 && clock.Elapsed < TimeSpan.FromSeconds(60))
             {
-                store.RecordRequest("/ping", "GET", 200, TimeSpan.FromMilliseconds(2), matchedRoute: true);
-                recorded++;
+                for (int i = 0; i < 10; i++) store.RecordRequest("/ping", "GET", 200, TimeSpan.FromMilliseconds(2), matchedRoute: true);
+                recorded += 10;
                 await Task.Delay(5);
             }
 
-            Assert.True(recorded > 50, $"only {recorded} requests were recorded");
-            Assert.InRange(store.PersistCount, 1, 4);
+            int persisted = store.PersistCount;
+            Assert.True(persisted >= 3, $"only {persisted} writes in {clock.Elapsed}");
+            // Timers may fire up to a tick (about 16 ms) early.
+            int most = (int)(clock.Elapsed / (interval - TimeSpan.FromMilliseconds(16)));
+            Assert.True(persisted <= most, $"{persisted} writes in {clock.Elapsed}, at most {most} expected");
 
             await store.FlushAsync();
             var reloaded = new KliveApiStatisticsStore(path);

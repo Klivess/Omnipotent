@@ -125,10 +125,9 @@ public sealed class OmniSettingsProtectorTests
         Assert.Throws<ObjectDisposedException>(() => protector.Unprotect(encrypted, Identity()));
     }
 
-    [Fact]
+    [WindowsFact]
     public void PersistedKey_IsDpapiWrappedAndReusableAcrossInstances()
     {
-        if (!OperatingSystem.IsWindows()) return;
         using var directory = new PrivateTestDirectory();
         string encrypted;
         using (var first = new OmniSettingsProtector(directory.Path)) encrypted = first.Protect("persisted-secret", Identity());
@@ -142,10 +141,9 @@ public sealed class OmniSettingsProtectorTests
         Assert.Empty(Directory.GetFiles(directory.Path, "*.tmp"));
     }
 
-    [Fact]
+    [WindowsFact]
     public void MissingKey_DecryptAndSubsequentEncryptNeverRegenerateIt()
     {
-        if (!OperatingSystem.IsWindows()) return;
         using var directory = new PrivateTestDirectory();
         string encrypted;
         using (var first = new OmniSettingsProtector(directory.Path)) encrypted = first.Protect("secret", Identity());
@@ -158,10 +156,9 @@ public sealed class OmniSettingsProtectorTests
         Assert.False(File.Exists(keyPath));
     }
 
-    [Fact]
+    [WindowsFact]
     public void ExistingInstance_RefusesKeyReplacementAfterDeletion()
     {
-        if (!OperatingSystem.IsWindows()) return;
         using var directory = new PrivateTestDirectory();
         using var protector = new OmniSettingsProtector(directory.Path);
         protector.Protect("secret", Identity());
@@ -171,10 +168,9 @@ public sealed class OmniSettingsProtectorTests
         Assert.False(File.Exists(keyPath));
     }
 
-    [Fact]
+    [WindowsFact]
     public void CorruptedKey_IsNeverReplaced()
     {
-        if (!OperatingSystem.IsWindows()) return;
         using var directory = new PrivateTestDirectory();
         string encrypted;
         using (var first = new OmniSettingsProtector(directory.Path)) encrypted = first.Protect("secret", Identity());
@@ -187,10 +183,9 @@ public sealed class OmniSettingsProtectorTests
         Assert.Equal(damaged, File.ReadAllBytes(keyPath));
     }
 
-    [Fact]
+    [WindowsFact]
     public void HardenFile_RemovesExistingBroadAccessRules()
     {
-        if (!OperatingSystem.IsWindows()) return;
         using var directory = new PrivateTestDirectory();
         Directory.CreateDirectory(directory.Path);
         string path = System.IO.Path.Combine(directory.Path, "settings.json");
@@ -205,19 +200,17 @@ public sealed class OmniSettingsProtectorTests
         AssertPrivateAcl(new DirectoryInfo(directory.Path).GetAccessControl());
     }
 
-    [Theory]
+    [WindowsTheory]
     [InlineData(@"\\server\share\settings.json")]
     [InlineData(@"C:\settings.json:alternate")]
     public void ValidatePath_RejectsNetworkPathsAndAlternateStreams(string path)
     {
-        if (!OperatingSystem.IsWindows()) return;
         Assert.Throws<IOException>(() => OmniSettingsProtector.ValidatePath(path));
     }
 
-    [Fact]
+    [WindowsFact]
     public void ValidatePath_RejectsDirectoryJunctionAndItsDescendants()
     {
-        if (!OperatingSystem.IsWindows()) return;
         using var directory = new PrivateTestDirectory();
         Directory.CreateDirectory(directory.Path);
         string target = System.IO.Path.Combine(directory.Path, "target");
@@ -251,10 +244,9 @@ public sealed class OmniSettingsProtectorTests
         }
     }
 
-    [Fact]
+    [WindowsFact]
     public void MigrationMarkers_ArePathSpecificAndPersistentWithoutCreatingCryptoKey()
     {
-        if (!OperatingSystem.IsWindows()) return;
         using var directory = new PrivateTestDirectory();
         string settingsPath = System.IO.Path.Combine(directory.Path, "settings.json");
         using (var first = new OmniSettingsProtector(directory.Path))
@@ -275,10 +267,9 @@ public sealed class OmniSettingsProtectorTests
         Assert.Empty(Directory.GetFiles(directory.Path, "*.tmp"));
     }
 
-    [Fact]
+    [WindowsFact]
     public void CorruptedMigrationMarker_FailsClosedWithoutOverwriting()
     {
-        if (!OperatingSystem.IsWindows()) return;
         using var directory = new PrivateTestDirectory();
         string settingsPath = System.IO.Path.Combine(directory.Path, "settings.json");
         using var protector = new OmniSettingsProtector(directory.Path);

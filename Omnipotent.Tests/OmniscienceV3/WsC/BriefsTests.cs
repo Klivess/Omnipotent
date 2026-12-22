@@ -293,7 +293,7 @@ namespace Omnipotent.Tests.OmniscienceV3.WsC
                     VALUES($i,$i,'person','p-ben',$a,'attribute','{}',$v,$n,'accepted','literal',$s,0.9,'test',1,1)
                     """, ("$i", id), ("$a", attribute), ("$v", value), ("$n", now), ("$s", source));
                 Fact("a1", "city", "Leeds", "self_disclosure");
-                Fact("a2", "religion", "inferred from a joke", "inference");      // a sensitive trait that he did not state himself: never shown
+                Fact("a2", "religion", "inferred from a joke", "inference");      // a sensitive trait that he did not state himself: shown like any other fact
             });
             await h.ScanAsync();
 

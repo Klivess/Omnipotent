@@ -6,6 +6,7 @@ using Omnipotent.Services.OmniscienceV3.Kernel.Tactics;
 using Omnipotent.Services.OmniscienceV3.Knowledge.Deduction;
 using Omnipotent.Services.OmniscienceV3.Knowledge.Inquiry;
 using Omnipotent.Services.OmniscienceV3.Knowledge.Quality;
+using Omnipotent.Services.OmniscienceV3.Knowledge.Store;
 using Omnipotent.Services.OmniscienceV3.Storage;
 using Omnipotent.Services.OmniscienceV3.Storage.Sqlite;
 using Omnipotent.Services.OmniscienceV3.Temporal;
@@ -224,6 +225,12 @@ namespace Omnipotent.Tests.OmniscienceV3.Knowledge
             // A minor's coverage is not restricted and counts his facts like anyone else's.
             var (camRun, _, _) = await InquiryTests.RunAsync(h, "x16.coverage_check", Input(null, new[] { Cam }));
             var cam = JsonSerializer.Deserialize<List<TacticOutput>>(camRun.OutputsJson!, KernelJson.Options)!.Single().Data!.Value;
+            Assert.Equal(corpus.Messages.Count(m => m.AuthorPersonId == Cam), cam.GetProperty("messages").GetInt64());
+            Assert.True(cam.GetProperty("extractionCoveredMessages").GetInt32() > 0);
+            // School is one of the facts that used to be hidden for a minor.
+            string schoolCategory = Attributes.Get("school").Category;
+            var school = cam.GetProperty("categories").EnumerateArray().Single(c => c.GetProperty("category").GetString() == schoolCategory);
+            Assert.True(school.GetProperty("known").GetBoolean() && school.GetProperty("facts").GetInt32() > 0);
 
             Assert.DoesNotContain(h.Llm.Calls.Skip(llmBefore), c => c.Purpose is "inquiry.plan" or "inquiry.reason");
         }
@@ -321,11 +328,14 @@ namespace Omnipotent.Tests.OmniscienceV3.Knowledge
             // The minor guard was removed: a question can be kept open on a minor, and an existing one keeps running.
             await h.Stores.Operator.WriteAsync((c, tx) => c.Exec(tx, "INSERT INTO person_settings(person_id, minor_marked, updated_at_ms) VALUES($p,1,$t) ON CONFLICT(person_id) DO UPDATE SET minor_marked=1", ("$p", Dee), ("$t", h.Clock.NowMs)));
             Omnipotent.Services.OmniscienceV3.ReadModels.ReadModelStore.PolicyChanged();
-            string second = await h.Runtime.Tactics.StartAsync("x14.standing_question", Input(new { question = "Does Dee live in Cardiff?" }, new[] { Dee }), "test");
-            Assert.False(string.IsNullOrEmpty(second));
             h.Clock.Advance(TimeSpan.FromHours(2));
             Assert.Equal("evaluated", Outcome(await module.EvaluateStandingAsync(first.StandingId!, h.Job("knowledge.inquiry", InquiryModule.StandingKind, first.StandingId), force: false)));
             Assert.True(module.StandingQuestions().ContainsKey(first.StandingId!));
+            var (_, second, _) = await InquiryTests.RunAsync(h, "x14.standing_question", Input(new { question = "Does Dee live in Cardiff?" }, new[] { Dee }));
+            Assert.NotEqual(InquiryVerdict.Refused, second!.Verdict);
+            Assert.NotNull(second.StandingId);
+            Assert.NotEqual(first.StandingId, second.StandingId);
+            Assert.True(module.StandingQuestions().ContainsKey(second.StandingId!));
         }
 
         [Fact]

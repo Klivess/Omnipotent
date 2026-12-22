@@ -3,6 +3,7 @@ using Microsoft.Data.Sqlite;
 using Omnipotent.Services.OmniscienceV3;
 using Omnipotent.Services.OmniscienceV3.Kernel;
 using Omnipotent.Services.OmniscienceV3.Kernel.Modules;
+using Omnipotent.Services.OmniscienceV3.Knowledge.Policy;
 using Omnipotent.Services.OmniscienceV3.Ml.Encoders;
 using Omnipotent.Services.OmniscienceV3.Modules.Classification;
 using Omnipotent.Services.OmniscienceV3.Modules.Projections;
@@ -225,9 +226,35 @@ namespace Omnipotent.Tests.OmniscienceV3.WsC
             Assert.All(ZoneInference.Assign(berlin, "Asia/Tokyo", "Europe/London"), z => Assert.Equal("stated", z.Method));
         }
 
+        /// <summary>Moves everything the person wrote into May 2025, spread over 28 days and over the day like someone in UTC+9:
+        /// enough of a rhythm for the zones job, which this small corpus does not have by itself.</summary>
+        private async Task GiveRhythmAsync(string person)
+        {
+            var ids = new List<string>();
+            using (var c = rt.Stores.Corpus.OpenRead())
+                ids.AddRange(c.Query(null, "SELECT m.message_id FROM messages m JOIN identities i ON i.identity_id=m.author_identity_id WHERE i.person_id=$p ORDER BY m.sent_at_ms, m.message_id", r => r.GetString(0), ("$p", person)));
+            Assert.True(ids.Count >= 150, $"{person} wrote only {ids.Count} messages");
+            var hours = ZoneInference.DiurnalTemplate;
+            double sum = hours.Sum();
+            long firstDay = Instant.FromUtc(new DateTime(2025, 5, 2, 0, 0, 0, DateTimeKind.Utc));
+            await rt.Stores.Corpus.WriteAsync((c, tx) =>
+            {
+                for (int i = 0; i < ids.Count; i++)
+                {
+                    // Evenly through the area under the diurnal curve: hour h gets its share of the messages.
+                    double left = (i + 0.5) / ids.Count * sum;
+                    int h = 0;
+                    while (left > hours[h]) left -= hours[h++];
+                    long localMs = (long)((h + left / hours[h]) * 3_600_000);
+                    c.Exec(tx, "UPDATE messages SET sent_at_ms=$t WHERE message_id=$m", ("$t", firstDay + i % 28 * 86_400_000L + localMs - 9 * 3_600_000L), ("$m", ids[i]));
+                }
+            });
+        }
+
         [Fact]
         public async Task Minors_GetRoutineInferenceAndTheServingFilterDoesNotRemoveIt()
         {
+            await GiveRhythmAsync("synth-p2");
             await DrainAsync();
             clock.Advance(TimeSpan.FromDays(1));
             await driver.RunUntilIdleAsync(2_000); // daily schedules: zones, projections
@@ -237,6 +264,13 @@ namespace Omnipotent.Tests.OmniscienceV3.WsC
                 Assert.True(doc.RootElement.TryGetProperty("hours", out var h) && h.ValueKind == JsonValueKind.Array);
                 Assert.False(doc.RootElement.GetProperty("restricted").GetBoolean());
             }
+            List<(string Month, string Zone)> InferredZones()
+            {
+                using var c = rt.Stores.Intel.OpenRead();
+                return c.Query(null, "SELECT month, zone FROM rollup_zones WHERE person_id='synth-p2' AND zone IS NOT NULL ORDER BY month", r => (r.GetString(0), r.GetString(1)));
+            }
+            var zonesBefore = InferredZones();
+            Assert.NotEmpty(zonesBefore);
             // Klives marks the person a minor: the stored dossier keeps its hours and zone, and serving does not strip them.
             await rt.Stores.Operator.WriteAsync((c, tx) => c.Exec(tx, "INSERT INTO person_settings(person_id, minor_marked, updated_at_ms) VALUES('synth-p2',1,$t)", ("$t", clock.NowMs)));
             var module = rt.Host.Modules.OfType<ProjectionModule>().Single();
@@ -247,13 +281,14 @@ namespace Omnipotent.Tests.OmniscienceV3.WsC
                 Assert.True(doc.RootElement.TryGetProperty("zone", out _));
                 Assert.False(doc.RootElement.GetProperty("restricted").GetBoolean());
             }
-            // The projection catches up (policy job) and the zones job still writes a zone for them.
+            Assert.Equal(AgeBand.Minor, rt.Host.Policy.BandOf("synth-p2", clock.NowMs)); // the mark is in force
+            // The projection catches up (policy job) and the zones job, starting from nothing, infers the same zones for them again.
+            await rt.Stores.Intel.WriteAsync((c, tx) => c.Exec(tx, "DELETE FROM rollup_zones WHERE person_id='synth-p2'"));
             clock.Advance(TimeSpan.FromDays(1));
             await driver.RunUntilIdleAsync(2_000);
             using (var doc = JsonDocument.Parse(rt.Host.ReadModels.Get(ProjectionModule.Dossier, "synth-p2")!.BodyJson))
                 Assert.True(doc.RootElement.TryGetProperty("hours", out var hrs) && hrs.ValueKind == JsonValueKind.Array);
-            // The zones job is allowed to write a zone for them; whether this seed has enough signal is immaterial here.
-            Assert.True(Scalar<long>(rt.Stores.Intel, "SELECT COUNT(*) FROM rollup_zones WHERE person_id='synth-p2'") >= 0);
+            Assert.Equal(zonesBefore, InferredZones());
         }
 
         [Fact]

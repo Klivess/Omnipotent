@@ -144,6 +144,52 @@ public class OmniToolRegistryTests
         }
     }
 
+    /// <summary>An unannotated service, catalogued like any other. Nothing here is ever called.</summary>
+    public sealed class UnannotatedFixtureService : OmniService
+    {
+        public string GetStatus() => "";
+        public Task<List<string>> ListItemsAsync(int limit = 10) => Task.FromResult(new List<string>());
+
+        // Writes, by their name.
+        public Task<string> SendReportAsync(string to) => Task.FromResult(to);
+        public bool DeleteItem(string id) => true;
+        public string CreateItem(string title) => title;
+        public string RefreshAndGet() => "";
+        // Read-prefixed, but a "read" that returns nothing can only act.
+        public void ReadInbox() { }
+        public Task ComposeDigestAsync() => Task.CompletedTask;
+    }
+
+    [Fact]
+    public void ReflectiveOperations_LeaveOutTheMethodsOfAServiceThatAct()
+    {
+        var fixture = OmniToolRegistry.Build(typeof(OmniToolRegistryTests).Assembly).Services
+            .Single(s => s.ServiceType == typeof(UnannotatedFixtureService));
+
+        Assert.Equal(new[] { "GetStatus", "ListItemsAsync" }, fixture.Operations.Select(o => o.Method.Name).OrderBy(n => n, StringComparer.Ordinal));
+    }
+
+    [Fact]
+    public void ReflectiveOperations_HaveNoNameThatSaysTheyAct()
+    {
+        // The read prefix is all that keeps a writing method away from an agent, so a name that starts like a
+        // read and goes on to act (GetOrCreate..., ComposeAndSend...) must not reach the catalogue. If this
+        // fails: annotate the method with [OmniTool(Mutating = true)], or deny it in OmniToolRegistry.
+        string[] acts =
+        {
+            "And", "Or", "Create", "Save", "Update", "Delete", "Remove", "Send", "Purchase", "Buy", "Sell",
+            "Write", "Execute", "Reset", "Clear", "Withdraw", "Approve", "Publish", "Upload",
+        };
+        // Refused by the registry's own rule for such names once that is in place; nothing may join it.
+        string[] known = { "CS2ArbitrageBot.FindAndPurchaseParticularListing" };
+
+        var acting = Registry.Operations
+            .Where(o => !o.Verified && System.Text.RegularExpressions.Regex.Matches(o.Method.Name, "[A-Z][a-z]*").Any(w => acts.Contains(w.Value)))
+            .Select(o => $"{o.ServiceType.Name}.{o.Method.Name}");
+
+        Assert.Empty(acting.Except(known));
+    }
+
     [Fact]
     public void DestructiveOperations_AreAlsoMarkedMutating()
     {

@@ -12,10 +12,9 @@ public sealed class OmniGlobalSettingsSecurityTests
     private const string ServiceId = "test-service";
     private const string ServiceName = "Security test service";
 
-    [Fact]
+    [WindowsFact]
     public async Task LegacySecretsAndCredentialNames_AreEncryptedBeforeBecomingAvailable()
     {
-        if (!OperatingSystem.IsWindows()) return;
         using var fixture = new Fixture();
         fixture.WriteLegacy(
             Setting("Explicitly private", "legacy-explicit-secret", sensitive: true),
@@ -40,10 +39,9 @@ public sealed class OmniGlobalSettingsSecurityTests
         Assert.DoesNotContain("legacy-auto-secret", JsonConvert.SerializeObject(StoredRecords(fixture.Manager)));
     }
 
-    [Fact]
+    [WindowsFact]
     public async Task LegacySensitivity_PropagatesAcrossSameNameServiceRegistrations()
     {
-        if (!OperatingSystem.IsWindows()) return;
         using var fixture = new Fixture();
         var first = Setting("CustomAuthValue", "private-sibling-a", sensitive: true);
         first.ParentServiceId = "service-a";
@@ -62,10 +60,9 @@ public sealed class OmniGlobalSettingsSecurityTests
             parentServiceId: "service-b", parentServiceName: ServiceName));
     }
 
-    [Fact]
+    [WindowsFact]
     public async Task PromotingSensitivity_EncryptsPreviouslyPublicSameNameSiblingsAtomically()
     {
-        if (!OperatingSystem.IsWindows()) return;
         using var fixture = new Fixture();
         await fixture.Manager.InitializeAsync();
         Assert.True(await fixture.Manager.SetOmniSetting("CustomAuthValue", "sibling-original-a", "service-a", ServiceName));
@@ -83,7 +80,7 @@ public sealed class OmniGlobalSettingsSecurityTests
             parentServiceId: "service-b", parentServiceName: ServiceName));
     }
 
-    [Theory]
+    [WindowsTheory]
     [InlineData("ciphertext")]
     [InlineData("Name")]
     [InlineData("ParentServiceId")]
@@ -94,7 +91,6 @@ public sealed class OmniGlobalSettingsSecurityTests
     [InlineData("DropdownOptions")]
     public async Task TamperedVersionedDocument_FailsStartupAndGettersWithoutOverwriting(string modification)
     {
-        if (!OperatingSystem.IsWindows()) return;
         using var fixture = new Fixture();
         await fixture.Manager.InitializeAsync();
         Assert.True(await SetString(fixture.Manager, "Private field", "original-private-secret", sensitive: true));
@@ -128,10 +124,9 @@ public sealed class OmniGlobalSettingsSecurityTests
         Assert.Equal(originalBytes, File.ReadAllBytes(fixture.SettingsPath));
     }
 
-    [Fact]
+    [WindowsFact]
     public async Task EarlierVersionOnePayload_WithoutOwnerBindingRemainsReadableAndIsUpgraded()
     {
-        if (!OperatingSystem.IsWindows()) return;
         using var fixture = new Fixture();
         var record = Setting("Private field", "", sensitive: true);
         record.Value = fixture.Protector.Protect(JsonConvert.SerializeObject(new
@@ -150,10 +145,9 @@ public sealed class OmniGlobalSettingsSecurityTests
         Assert.Equal("previous-v1-private-value", await GetString(restarted, "Private field"));
     }
 
-    [Fact]
+    [WindowsFact]
     public async Task VersionedSensitivePlaintext_IsRejectedInsteadOfMigrated()
     {
-        if (!OperatingSystem.IsWindows()) return;
         using var fixture = new Fixture();
         File.WriteAllText(fixture.SettingsPath, JsonConvert.SerializeObject(new
         {
@@ -166,10 +160,9 @@ public sealed class OmniGlobalSettingsSecurityTests
         Assert.Equal(original, File.ReadAllBytes(fixture.SettingsPath));
     }
 
-    [Fact]
+    [WindowsFact]
     public async Task VersionedCredentialNamedPlaintext_CannotDowngradeSensitivity()
     {
-        if (!OperatingSystem.IsWindows()) return;
         using var fixture = new Fixture();
         File.WriteAllText(fixture.SettingsPath, JsonConvert.SerializeObject(new
         {
@@ -181,13 +174,12 @@ public sealed class OmniGlobalSettingsSecurityTests
         Assert.Equal(original, File.ReadAllBytes(fixture.SettingsPath));
     }
 
-    [Theory]
+    [WindowsTheory]
     [InlineData("missing")]
     [InlineData("string")]
     [InlineData("future")]
     public async Task VersionedDocument_RequiresExplicitSupportedIntegerVersion(string version)
     {
-        if (!OperatingSystem.IsWindows()) return;
         using var fixture = new Fixture();
         var document = new JObject { ["Settings"] = new JArray() };
         if (version == "string") document["FormatVersion"] = "1";
@@ -198,10 +190,9 @@ public sealed class OmniGlobalSettingsSecurityTests
         Assert.Equal(original, File.ReadAllBytes(fixture.SettingsPath));
     }
 
-    [Fact]
+    [WindowsFact]
     public async Task Sensitivity_RemainsStickyAcrossDefaultGettersAndSetters()
     {
-        if (!OperatingSystem.IsWindows()) return;
         using var fixture = new Fixture();
         await fixture.Manager.InitializeAsync();
         Assert.True(await SetString(fixture.Manager, "Private field", "first-private-value", sensitive: true));
@@ -215,10 +206,9 @@ public sealed class OmniGlobalSettingsSecurityTests
         Assert.True(OmniSettingsProtector.IsProtected(StoredRecords(fixture.Manager).Single().Value));
     }
 
-    [Fact]
+    [WindowsFact]
     public async Task EverySettingType_RoundTripsWithSensitiveDropdownOptionsEncrypted()
     {
-        if (!OperatingSystem.IsWindows()) return;
         using var fixture = new Fixture();
         await fixture.Manager.InitializeAsync();
         Assert.Equal("typed-string-secret", await fixture.Manager.GetStringOmniSetting("Private string", "typed-string-secret", sensitive: true,
@@ -251,10 +241,9 @@ public sealed class OmniGlobalSettingsSecurityTests
         Assert.Equal(entries, await reloaded.GetStringListOmniSetting("Private list", parentServiceId: ServiceId, parentServiceName: ServiceName));
     }
 
-    [Fact]
+    [WindowsFact]
     public async Task FindAndEvents_RedactCurrentAndPreviousValuesAndReturnIsolatedSnapshots()
     {
-        if (!OperatingSystem.IsWindows()) return;
         using var fixture = new Fixture();
         await fixture.Manager.InitializeAsync();
         var events = new List<OmniSettingsChangedEventArgs>();
@@ -285,10 +274,9 @@ public sealed class OmniGlobalSettingsSecurityTests
         Assert.True(fixture.Manager.FindExistingSetting("Private field", ServiceId)!.Sensitive);
     }
 
-    [Fact]
+    [WindowsFact]
     public async Task FailedPersistence_ReturnsFailureAndPreservesCommittedStateAndFile()
     {
-        if (!OperatingSystem.IsWindows()) return;
         using var fixture = new Fixture();
         await fixture.Manager.InitializeAsync();
         Assert.True(await SetString(fixture.Manager, "Private field", "committed-private-value", sensitive: true));
@@ -303,10 +291,9 @@ public sealed class OmniGlobalSettingsSecurityTests
         Assert.Empty(Directory.GetFiles(fixture.SettingsDirectory, "*.tmp"));
     }
 
-    [Fact]
+    [WindowsFact]
     public async Task ApiView_UsesConstantMaskWithoutSecretLengthSuffixOrDropdownChoices()
     {
-        if (!OperatingSystem.IsWindows()) return;
         using var fixture = new Fixture();
         await fixture.Manager.InitializeAsync();
         string[] secrets = ["x", "this-is-a-very-long-private-value-with-an-identifying-suffix"];
@@ -323,10 +310,9 @@ public sealed class OmniGlobalSettingsSecurityTests
         });
     }
 
-    [Fact]
+    [WindowsFact]
     public async Task Resolver_RejectsUnscopedAmbiguityAndHonorsExplicitServiceIdentity()
     {
-        if (!OperatingSystem.IsWindows()) return;
         using var fixture = new Fixture();
         await fixture.Manager.InitializeAsync();
         Assert.True(await fixture.Manager.SetOmniSetting("Shared private field", "service-a-secret", "service-a", ServiceName, sensitive: true));
@@ -340,10 +326,9 @@ public sealed class OmniGlobalSettingsSecurityTests
         Assert.Equal("service-b", fixture.Manager.FindExistingSetting("Shared private field")!.ParentServiceId);
     }
 
-    [Fact]
+    [WindowsFact]
     public async Task ExplicitGlobalApiScope_DoesNotOverwriteUniqueServiceSetting()
     {
-        if (!OperatingSystem.IsWindows()) return;
         using var fixture = new Fixture();
         await fixture.Manager.InitializeAsync();
         Assert.True(await SetString(fixture.Manager, "Private field", "service-private-value", sensitive: true));
@@ -354,7 +339,7 @@ public sealed class OmniGlobalSettingsSecurityTests
             parentServiceId: "0", parentServiceName: "API/Global"));
     }
 
-    [Theory]
+    [WindowsTheory]
     [InlineData(OmniSettingType.Bool, "True", "not-a-boolean")]
     [InlineData(OmniSettingType.Int, "42", "not-an-integer")]
     [InlineData(OmniSettingType.Dropdown, "choice-a", "not-a-choice")]
@@ -363,7 +348,6 @@ public sealed class OmniGlobalSettingsSecurityTests
     [InlineData(OmniSettingType.String, "original-value", "********")]
     public async Task InvalidApiReplacement_PreservesCommittedValueAndDisk(OmniSettingType type, string originalValue, string invalid)
     {
-        if (!OperatingSystem.IsWindows()) return;
         using var fixture = new Fixture();
         await fixture.Manager.InitializeAsync();
         Assert.True(await fixture.Manager.SetOmniSetting("Private field", originalValue, ServiceId, ServiceName, type,
@@ -378,10 +362,9 @@ public sealed class OmniGlobalSettingsSecurityTests
         Assert.Equal(OmniGlobalSettingsManager.SecretMask, fixture.Manager.FindExistingSetting("Private field", ServiceId)!.Value);
     }
 
-    [Fact]
+    [WindowsFact]
     public async Task LegacyArrayDowngrade_IsRejectedAfterMigrationAcrossProtectorInstances()
     {
-        if (!OperatingSystem.IsWindows()) return;
         using var fixture = new Fixture(useDpapi: true);
         fixture.WriteLegacy(Setting("Private field", "legacy-private-secret", sensitive: true));
         byte[] legacy = File.ReadAllBytes(fixture.SettingsPath);
@@ -396,12 +379,11 @@ public sealed class OmniGlobalSettingsSecurityTests
         Assert.Equal(legacy, File.ReadAllBytes(fixture.SettingsPath));
     }
 
-    [Theory]
+    [WindowsTheory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task UnavailableMigrationMarker_PreventsFailedWriteFromChangingDiskOrCommittedState(bool corrupted)
     {
-        if (!OperatingSystem.IsWindows()) return;
         using var fixture = new Fixture(useDpapi: true);
         await fixture.Manager.InitializeAsync();
         Assert.True(await SetString(fixture.Manager, "Private field", "committed-private-value", sensitive: true));
@@ -432,13 +414,12 @@ public sealed class OmniGlobalSettingsSecurityTests
         }
     }
 
-    [Theory]
+    [WindowsTheory]
     [InlineData("omni-secret:")]
     [InlineData("omni-secret:v1:invalid")]
     [InlineData("omni-secret:v9:future")]
     public async Task NonsensitiveReservedPrefix_IsRejectedBeforeAnyInvalidDocumentCanBeCommitted(string reserved)
     {
-        if (!OperatingSystem.IsWindows()) return;
         using var fixture = new Fixture();
         await fixture.Manager.InitializeAsync();
         Assert.True(await SetString(fixture.Manager, "Ordinary field", "ordinary public value"));
@@ -455,10 +436,9 @@ public sealed class OmniGlobalSettingsSecurityTests
         Assert.Equal("ordinary public value", await GetString(reloaded, "Ordinary field"));
     }
 
-    [Fact]
+    [WindowsFact]
     public async Task SensitiveReservedPrefix_IsSafelyWrappedAndRoundTrips()
     {
-        if (!OperatingSystem.IsWindows()) return;
         using var fixture = new Fixture();
         await fixture.Manager.InitializeAsync();
         const string literal = "omni-secret:v1:a-sensitive-literal-value";
@@ -470,12 +450,11 @@ public sealed class OmniGlobalSettingsSecurityTests
         Assert.Equal(literal, await GetString(reloaded, "Private field"));
     }
 
-    [Theory]
+    [WindowsTheory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task MigratedSettingsFileDeletion_CannotResetStoreOrRegenerateMissingKey(bool deleteKey)
     {
-        if (!OperatingSystem.IsWindows()) return;
         using var fixture = new Fixture(useDpapi: true);
         await fixture.Manager.InitializeAsync();
         Assert.True(await SetString(fixture.Manager, "Private field", "committed-private-value", sensitive: true));
@@ -497,10 +476,9 @@ public sealed class OmniGlobalSettingsSecurityTests
         Assert.Single(Directory.GetFiles(fixture.KeyDirectory, "settings-*.v1"));
     }
 
-    [Fact]
+    [WindowsFact]
     public async Task FreshStore_IsPersistedAsEmptyProtectedDocumentBeforeAvailability()
     {
-        if (!OperatingSystem.IsWindows()) return;
         using var fixture = new Fixture(useDpapi: true);
         await fixture.Manager.InitializeAsync();
         var document = JObject.Parse(File.ReadAllText(fixture.SettingsPath));
@@ -513,10 +491,9 @@ public sealed class OmniGlobalSettingsSecurityTests
         Assert.Empty(StoredRecords(reloaded));
     }
 
-    [Fact]
+    [WindowsFact]
     public async Task LostDpapiKey_FailsStartupWithoutReplacingKeyOrSettings()
     {
-        if (!OperatingSystem.IsWindows()) return;
         using var fixture = new Fixture(useDpapi: true);
         await fixture.Manager.InitializeAsync();
         Assert.True(await SetString(fixture.Manager, "Private field", "private-persisted-secret", sensitive: true));
@@ -531,10 +508,9 @@ public sealed class OmniGlobalSettingsSecurityTests
         Assert.Equal(original, File.ReadAllBytes(fixture.SettingsPath));
     }
 
-    [Fact]
+    [WindowsFact]
     public async Task InterruptedLegacyFirstSave_IsRecoveredAndEncryptedBeforeStagingIsRemoved()
     {
-        if (!OperatingSystem.IsWindows()) return;
         using var fixture = new Fixture(useDpapi: true);
         fixture.WriteLegacy(Setting("Recovered API Key", "recovered-private-value", sensitive: true));
         string staging = fixture.SettingsPath + ".tmp";
@@ -548,10 +524,9 @@ public sealed class OmniGlobalSettingsSecurityTests
         Assert.Single(Directory.GetFiles(fixture.KeyDirectory, "settings-*.v1"));
     }
 
-    [Fact]
+    [WindowsFact]
     public async Task CorruptLegacyStaging_IsPreservedWithoutCreatingEmptySettingsOrMarker()
     {
-        if (!OperatingSystem.IsWindows()) return;
         using var fixture = new Fixture(useDpapi: true);
         string staging = fixture.SettingsPath + ".tmp";
         const string partial = "[{\"Name\":\"APIKey\",\"Value\":\"partial-private-value";
