@@ -58,12 +58,15 @@ namespace Omnipotent.Services.HostControl
         /// <summary>Suffixes under which strangers get their own subdomain: each subdomain is its own site.</summary>
         private static readonly HashSet<string> SharedSuffixes = new(StringComparer.Ordinal)
         {
-            "github.io", "gitlab.io", "pages.dev", "workers.dev", "web.app", "firebaseapp.com", "herokuapp.com", "vercel.app",
+            "github.io", "gitlab.io", "readthedocs.io", "js.org", "is-a.dev", "eu.org", "pages.dev", "workers.dev", "web.app", "firebaseapp.com", "herokuapp.com", "vercel.app",
             "netlify.app", "onrender.com", "fly.dev", "cloudfront.net", "blogspot.com",
             "wordpress.com", "tumblr.com", "myshopify.com", "wixsite.com", "weebly.com", "webflow.io",
             "trycloudflare.com", "replit.app", "glitch.me", "surge.sh", "neocities.org", "itch.io",
             "duckdns.org", "substack.com", "carrd.co", "notion.site", "framer.app", "r2.dev", "sites.google.com", "docs.google.com",
             "script.google.com",
+            "ddns.net", "hopto.org", "zapto.org", "sytes.net", "myftp.org", "freeddns.org", "ddnsfree.com", "mywire.org",
+            "kozow.com", "giize.com", "dynu.net", "dedyn.io", "mooo.com", "chickenkiller.com", "nip.io", "sslip.io",
+            "uk.com", "us.com", "eu.com", "de.com", "co.com", "br.com", "cn.com", "ru.com", "sa.com", "za.com", "jpn.com", "gb.net", "in.net",
             "b2clogin.com", "ciamlogin.com", "onelogin.com", // sign-in hosts rented by many companies
         };
 
@@ -74,8 +77,30 @@ namespace Omnipotent.Services.HostControl
         /// </summary>
         private static readonly string[] SharedRegionalSuffixes =
         {
-            "auth0.com", "okta.com", "oktapreview.com", "okta-emea.com", "amazoncognito.com",
-            "amazonaws.com", "azurewebsites.net", "cloudapp.azure.com", "ngrok.io", "ngrok.app", "ngrok-free.app", "repl.co",
+            // sign-in pages rented by many companies
+            "auth0.com", "okta.com", "oktapreview.com", "okta-emea.com", "amazoncognito.com", "awsapps.com",
+            "accounts.dev", "authkit.app", "kinde.com", "zitadel.cloud", "logto.app", "cloudflareaccess.com",
+            "force.com", "my.salesforce.com", "my.site.com",
+            // Google, Amazon, Microsoft
+            "run.app", "appspot.com", "cloudfunctions.net", "googleapis.com", "googleusercontent.com", "translate.goog",
+            "amazonaws.com", "on.aws", "awsapprunner.com", "elasticbeanstalk.com", "amplifyapp.com",
+            "azurewebsites.net", "cloudapp.azure.com", "cloudapp.net", "azurestaticapps.net", "azurefd.net", "azureedge.net",
+            "azurecontainerapps.io", "azure-api.net", "trafficmanager.net", "core.windows.net", "devtunnels.ms",
+            // app hosting
+            "railway.app", "ondigitalocean.app", "digitaloceanspaces.com", "deno.dev", "deno.net", "supabase.co", "hf.space",
+            "pythonanywhere.com", "koyeb.app", "code.run", "zeabur.app", "sevalla.app", "kinsta.app", "kinsta.cloud", "modal.run", "val.run",
+            "gigalixirapp.com", "streamlit.app", "gradio.live", "now.sh", "vusercontent.net", "lovable.app", "lovableproject.com", "bolt.host",
+            "base44.app", "replit.dev", "repl.co", "github.dev", "gitpod.io", "csb.app", "stackblitz.io", "webcontainer.io",
+            "convex.site", "convex.app", "hasura.app", "nhost.run", "appwrite.global", "appwrite.network", "firebaseio.com", "edgeone.app",
+            "tcloudbaseapp.com", "myqcloud.com", "aliyuncs.com", "linodeobjects.com", "linodeusercontent.com", "vultrobjects.com",
+            "backblazeb2.com", "wasabisys.com", "cloudflarestorage.com", "scw.cloud", "bubbleapps.io", "softr.app",
+            // site builders and web hosts
+            "wpenginepowered.com", "wpcomstaging.com", "pantheonsite.io", "platformsh.site", "cloudwaysapps.com", "myftpupload.com",
+            "godaddysites.com", "hostingersite.com", "000webhostapp.com", "infinityfreeapp.com", "epizy.com", "rf.gd",
+            "square.site", "jimdosite.com", "mystrikingly.com", "webnode.page", "yolasite.com", "tilda.ws", "myportfolio.com", "cargo.site",
+            "tiiny.site", "static.app", "super.site", "gitbook.io", "readme.io", "ghost.io", "sharepoint.com",
+            // tunnels to somebody's own machine
+            "ngrok.io", "ngrok.app", "ngrok.dev", "ngrok-free.app", "ngrok-free.dev", "loca.lt", "lhr.life", "serveo.net", "pinggy.link", "ts.net",
         };
 
         private static readonly HashSet<string> CountrySecondLevels = new(StringComparer.Ordinal)
@@ -93,6 +118,8 @@ namespace Omnipotent.Services.HostControl
             new[] { "auth0.com", "auth0.auth0.com", "manage.auth0.com" },
             new[] { "okta.com", "login.okta.com" },
             new[] { "onelogin.com", "app.onelogin.com" },
+            new[] { "pythonanywhere.com", "eu.pythonanywhere.com" },
+            new[] { "kinde.com", "app.kinde.com" },
             new[] { "steampowered.com", "steamcommunity.com" },
             new[] { "discord.com", "discordapp.com" },
             new[] { "atlassian.com", "trello.com", "bitbucket.org", "atlassian.net" },
@@ -116,6 +143,43 @@ namespace Omnipotent.Services.HostControl
             return string.Join('.', labels[^Math.Min(keep, labels.Length)..]);
         }
 
+        /// <summary>First labels a site gives its own pages, so "login.shop.com" speaks for shop.com.</summary>
+        private static readonly HashSet<string> OwnPageLabels = new(StringComparer.Ordinal)
+        {
+            "login", "signin", "sign-in", "logon", "signon", "signup", "register", "registration", "join", "auth", "oauth", "oauth2", "sso", "idp",
+            "id", "identity", "passport", "account", "accounts", "myaccount", "my", "user", "users", "member", "members",
+            "customer", "customers", "client", "clients", "profile", "secure", "security", "connect", "portal", "console", "dashboard", "dash",
+            "admin", "manage", "manager", "panel", "cp", "app", "apps", "web", "m", "mobile", "api", "gateway", "cloud",
+            "store", "shop", "checkout", "pay", "payments", "billing", "mail", "webmail", "email", "support", "help", "helpdesk",
+            "community", "forum", "forums", "developer", "developers", "dev", "studio", "create", "creator", "creators", "partner", "partners",
+            "business", "seller", "merchant",
+        };
+
+        private static readonly Regex RegionLabel = new(@"^[a-z]{2}(-[a-z]{2}|-[a-z]+-\d+)?$", RegexOptions.Compiled);
+
+        /// <summary>
+        /// Who a host speaks for: its site when it is the site itself, one of its own pages ("login.shop.com",
+        /// "auth.eu.shop.com") or a site known here; otherwise only itself, because a hosting company missing
+        /// from the lists above hands such names to strangers.
+        /// </summary>
+        internal static string OwnerOf(string host)
+        {
+            string site = SiteOf(host), name = Bare(host);
+            if (name == site || !name.EndsWith("." + site, StringComparison.Ordinal)) return site;
+            if (IsListed(site) || SignInFamilies.Any(f => f.Contains(site))) return site;
+            var labels = name[..^(site.Length + 1)].Split('.');
+            return OwnPageLabels.Contains(labels[0]) && labels.All(l => OwnPageLabels.Contains(l) || RegionLabel.IsMatch(l)) ? site : name;
+        }
+
+        private static string Bare(string host)
+        {
+            string h = host.Trim().Trim('.').ToLowerInvariant();
+            return h.StartsWith("www.", StringComparison.Ordinal) && h.IndexOf('.', 4) > 0 ? h[4..] : h;
+        }
+
+        private static bool IsListed(string site) =>
+            SharedSuffixes.Any(s => site.EndsWith("." + s, StringComparison.Ordinal));
+
         /// <summary>
         /// Whether an account's login may be typed on this host. A service recorded as a bare name ("paypal")
         /// means that name's .com, or the site its notes give as "site: example.com"; merely sharing the word
@@ -130,10 +194,15 @@ namespace Omnipotent.Services.HostControl
             return word.Length > 0 && SameOwner(word + ".com", host) || NotedSite(notes) is { } noted && SameOwner(noted, host);
         }
 
-        private static bool SameOwner(string a, string b)
+        private static bool SameOwner(string recorded, string page)
         {
-            string siteA = SiteOf(a), siteB = SiteOf(b);
-            return siteA == siteB || SignInFamilies.Any(f => f.Contains(siteA) && f.Contains(siteB));
+            string site = SiteOf(recorded), pageSite = SiteOf(page);
+            if (site != pageSite) return SignInFamilies.Any(f => f.Contains(site) && f.Contains(pageSite));
+            // A login for one name under a domain ("me.newhost.app") goes to that name, the names above and below
+            // it and the site's own pages, not to a name beside it ("evil.newhost.app"), which may be a stranger's.
+            string name = Bare(recorded), pageName = Bare(page);
+            return name == site || OwnerOf(page) == site || name == pageName
+                || pageName.EndsWith("." + name, StringComparison.Ordinal) || name.EndsWith("." + pageName, StringComparison.Ordinal);
         }
 
         private static readonly Regex SiteNote = new(@"(?:^|[\s;,(])site:\s*(?:https?://)?([a-z0-9][a-z0-9.-]*\.[a-z0-9-]{2,})", RegexOptions.IgnoreCase | RegexOptions.Compiled);
@@ -171,14 +240,15 @@ namespace Omnipotent.Services.HostControl
                 why += $" The field is in a frame, and the page and all its frames ({string.Join(" in ", pageHosts)}) must be on the login's site: open the sign-in page by itself, not embedded in another site.";
             if (isDomain)
             {
-                string site = SiteOf(other);
+                string site = OwnerOf(other);
                 return why + $" If {service}'s own login page, opened by you, sends you to {other} to sign in, the login needs its own record for {site}. Use the one account_list shows for {site}, or make it: "
                     + $"account_register service=\"{site}\" username=\"{account.Username}\" with the same email and secrets {{\"password\":\"{{generate}}\"}}, set that password through the password reset on {other}, "
-                    + $"then sign in with {{account:{site}/{account.Username}/password}}.";
+                    + $"then sign in with {{account:{site}/{account.Username}/password}}."
+                    + (SiteOf(service) == SiteOf(other) ? $" If {service} and {other} turn out to share one account, the reset changed its password for both: use the new record for both from then on." : null);
             }
             // The new site goes first: the first "site:" in the notes is the one that counts.
             string update = $"account_update service=\"{service}\" username=\"{account.Username}\" notes=\"site: <domain>";
-            return why + $" If {service} really signs in on another domain (for this page that is {SiteOf(other)}), record it once and type again: "
+            return why + $" If {service} really signs in on another domain (for this page that is {OwnerOf(other)}), record it once and type again: "
                 + (string.IsNullOrWhiteSpace(account.Notes) ? update + "\"."
                     : $"account_update replaces the notes, so repeat the existing text after the site: {update}; {account.Notes.Trim()}\".");
         }

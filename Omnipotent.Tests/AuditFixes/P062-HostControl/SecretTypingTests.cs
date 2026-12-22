@@ -122,6 +122,14 @@ namespace Omnipotent.Tests.AuditFixes.P062_HostControl
         [InlineData("www.okta.com", "okta.com")]
         [InlineData("shop.s3.eu-west-2.amazonaws.com", "shop.s3.eu-west-2.amazonaws.com")]
         [InlineData("login.shop.b2clogin.com", "shop.b2clogin.com")]
+        [InlineData("shop-uc.a.run.app", "shop-uc.a.run.app")]
+        [InlineData("shop.appspot.com", "shop.appspot.com")]
+        [InlineData("x.lambda-url.us-east-1.on.aws", "x.lambda-url.us-east-1.on.aws")]
+        [InlineData("x.2.azurestaticapps.net", "x.2.azurestaticapps.net")]
+        [InlineData("x.z13.web.core.windows.net", "x.z13.web.core.windows.net")]
+        [InlineData("x.up.railway.app", "x.up.railway.app")]
+        [InlineData("shop.clerk.accounts.dev", "shop.clerk.accounts.dev")]
+        [InlineData("login.shop.uk.com", "shop.uk.com")]
         public void SiteOf_IsWhatOneOwnerControls(string host, string site) => Assert.Equal(site, HostSecretPolicy.SiteOf(host));
 
         [Theory]
@@ -130,6 +138,11 @@ namespace Omnipotent.Tests.AuditFixes.P062_HostControl
         [InlineData("acme.okta.com", "evil.okta.com")]
         [InlineData("okta.com", "evil.okta.com")]
         [InlineData("microsoft.com", "evil.eastus.cloudapp.azure.com")]
+        [InlineData("shop-uc.a.run.app", "evil-uc.a.run.app")]
+        [InlineData("run.app", "evil-uc.a.run.app")]
+        [InlineData("shop.up.railway.app", "evil.up.railway.app")]
+        [InlineData("klives.newhost.example", "evil.newhost.example")] // a hosting company no list knows
+        [InlineData("klives.auth.us-east-1.newhost.example", "evil.auth.us-east-1.newhost.example")]
         public void ALoginForOneTenant_IsRefusedOnAnother(string own, string other)
         {
             string? RefusalOn(string service, string host) =>
@@ -141,6 +154,18 @@ namespace Omnipotent.Tests.AuditFixes.P062_HostControl
             Assert.Contains($"account_register service=\"{other}\"", RefusalOn(own, other));
             Assert.NotNull(RefusalOn(other, own));
         }
+
+        [Theory]
+        [InlineData("shop.example", "tickets.shop.example")]
+        [InlineData("tickets.shop.example", "login.shop.example")]
+        [InlineData("tickets.shop.example", "auth.eu.shop.example")]
+        [InlineData("tickets.shop.example", "www.shop.example")]
+        [InlineData("tickets.shop.example", "live.tickets.shop.example")]
+        [InlineData("login.shop.co.uk", "accounts.shop.co.uk")]
+        [InlineData("mail.google.com", "classroom.google.com")]
+        [InlineData("shop.b2clogin.com", "x.shop.b2clogin.com")]
+        public void AnOrdinarySitesOwnHosts_AreAllowed(string own, string host) =>
+            Assert.True(HostSecretPolicy.AccountMatchesHost(own, null, host));
 
         [Fact]
         public void OktasOwnLogin_GoesIntoItsLoginHost() => Assert.True(HostSecretPolicy.AccountMatchesHost("okta.com", null, "login.okta.com"));

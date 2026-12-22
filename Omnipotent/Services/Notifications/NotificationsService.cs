@@ -117,6 +117,13 @@ namespace Omnipotent.Services.Notifications
             return await SendTextPromptCore(title, description, timeToAnswer, modalTitle, modalPlaceholder, trackingId);
         }
 
+        /// <summary>A tracked text prompt with a JPEG shown in it. If Discord does not take the picture, the prompt
+        /// goes out without it and says so; if it takes neither, this throws rather than wait on a prompt nobody sees.</summary>
+        public async Task<string> SendTextPromptWithImageToKlivesDiscordTracked(string trackingId, string title, string description, byte[]? imageJpeg, TimeSpan timeToAnswer, string modalTitle = "", string modalPlaceholder = "")
+        {
+            return await SendTextPromptCore(title, description, timeToAnswer, modalTitle, modalPlaceholder, trackingId, imageJpeg, throwIfNotSent: true);
+        }
+
         public async Task<bool> CancelTrackedTextPrompt(string trackingId, string cancellationMessage)
         {
             if (string.IsNullOrWhiteSpace(trackingId)) return false;
@@ -139,18 +146,25 @@ namespace Omnipotent.Services.Notifications
             return true;
         }
 
-        private async Task<string> SendTextPromptCore(string title, string description, TimeSpan timeToAnswer, string modalTitle, string modalPlaceholder, string trackingId)
+        internal static DiscordMessageBuilder BuildTextPrompt(string title, string description, string buttonID, byte[]? imageJpeg)
         {
-            var embedBuilder = KliveBotDiscord.MakeSimpleEmbed($"Notification: {title}", description, DSharpPlus.Entities.DiscordColor.DarkBlue);
+            var builder = KliveBotDiscord.MakeSimpleEmbed($"Notification: {title}", description, DSharpPlus.Entities.DiscordColor.DarkBlue);
+            if (imageJpeg is { Length: > 0 }) builder.AddFile("screenshot.jpg", new MemoryStream(imageJpeg));
+            builder.AddComponents(new DiscordButtonComponent(ButtonStyle.Primary, buttonID, "Input Text"));
+            return builder;
+        }
 
-
+        private async Task<string> SendTextPromptCore(string title, string description, TimeSpan timeToAnswer, string modalTitle, string modalPlaceholder, string trackingId, byte[]? imageJpeg = null, bool throwIfNotSent = false)
+        {
             string promptID = Guid.NewGuid().ToString("N");
             string buttonID = $"{promptID}-open";
             string modalID = $"{promptID}-input";
 
-            embedBuilder.AddComponents(new DiscordButtonComponent(ButtonStyle.Primary, buttonID, "Input Text"));
-
-            var message = await KliveBotDiscord.SendMessageToKlives(embedBuilder);
+            var message = await KliveBotDiscord.SendMessageToKlives(BuildTextPrompt(title, description, buttonID, imageJpeg));
+            if (message == null && imageJpeg is { Length: > 0 })
+                message = await KliveBotDiscord.SendMessageToKlives(BuildTextPrompt(title, description + "\n\n(The screenshot could not be attached here.)", buttonID, null));
+            if (message == null && throwIfNotSent)
+                throw new InvalidOperationException("The Discord prompt could not be sent.");
 
             PendingTextPrompt pending = new PendingTextPrompt { PromptMessage = message };
             string normalizedTrackingId = string.IsNullOrWhiteSpace(trackingId) ? null : trackingId.Trim();

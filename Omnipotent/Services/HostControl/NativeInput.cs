@@ -6,14 +6,8 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 
-namespace Omnipotent.Threading
+namespace Omnipotent.Services.HostControl
 {
-    // Empty: it held unused SuspendThread/TerminateThread imports (nothing suspends or kills service
-    // threads). Kept only while OmniService.cs still has a `using static` of it.
-    static class WindowsInvokes
-    {
-    }
-
     /// <summary>
     /// Win32 P/Invoke surface for host (desktop) control — synthesized mouse/keyboard input via
     /// SendInput, window enumeration/focus, cursor, DPI awareness, screen metrics, and a minimal

@@ -710,10 +710,9 @@ public sealed class KliveAgentComputer
         return clicked;
     }
 
-    /// <summary>What Klives reads before an irreversible click. The Discord prompt carries text only, so it says
-    /// where the marked screenshot is.</summary>
+    /// <summary>What Klives reads before an irreversible click, beside the marked screenshot.</summary>
     internal static string ClickApprovalText(string summary, int x, int y, string? conversationId) =>
-        $"{summary} (click at {x},{y}). The exact point is marked on the screenshot, which only the website shows: "
+        $"{summary} (click at {x},{y}). The exact point is marked on the screenshot, also on the website: "
         + (string.IsNullOrWhiteSpace(conversationId) ? KliveAgent.WebsiteBaseUrl + "/kliveagent" : KliveAgent.ConversationLink(conversationId));
 
     /// <summary>Mean luma change at or above which the area around an approved click counts as changed.</summary>
