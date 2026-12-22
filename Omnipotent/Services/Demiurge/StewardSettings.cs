@@ -215,6 +215,12 @@ namespace Omnipotent.Services.Demiurge
         [JsonProperty(ObjectCreationHandling = ObjectCreationHandling.Replace)] public List<string> AskFirstDomains { get; set; } = new();
         /// <summary>Host PowerShell/Bash/C# tools. Off confines agents to their own desktops.</summary>
         public bool AllowHostShell { get; set; } = true;
+        /// <summary>
+        /// Off by default, and for Stewards saved without it: host PowerShell/Bash/C# scripts and C#
+        /// stimulus hooks run unasked, and each is recorded in the Steward's log. On makes each distinct
+        /// script wait for Klives' approval card; an approval covers that exact script for a day.
+        /// </summary>
+        public bool HostCodeRequiresApproval { get; set; }
         /// <summary>klivemail op:send. Off means agents draft mail for Klives instead of sending it.</summary>
         public bool AllowOutboundEmail { get; set; } = true;
         /// <summary>Registering new external accounts. Off means agents reuse the registry or ask.</summary>
@@ -347,6 +353,7 @@ namespace Omnipotent.Services.Demiurge
                 case "blockeddomains": BlockedDomains = StewardAutonomyPolicy.ParseDomains(value); break;
                 case "askfirstdomains": AskFirstDomains = StewardAutonomyPolicy.ParseDomains(value); break;
                 case "allowhostshell": AllowHostShell = ParseBool(Text(value)); break;
+                case "hostcoderequiresapproval": HostCodeRequiresApproval = ParseBool(Text(value)); break;
                 case "allowoutboundemail": AllowOutboundEmail = ParseBool(Text(value)); break;
                 case "allowaccountcreation": AllowAccountCreation = ParseBool(Text(value)); break;
                 case "liveactivitystreaming": LiveActivityStreaming = ParseBool(Text(value)); break;
