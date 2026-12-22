@@ -41,6 +41,10 @@ namespace Omnipotent.Tests.OmniTumblr
     /// <summary>A scriptable Tumblr: records every call; each endpoint's behaviour is a replaceable delegate.</summary>
     internal sealed class FakeTumblrApi : ITumblrApi
     {
+        private readonly Func<DateTime> utcNow;
+        /// <param name="utcNow">What time it is on this Tumblr: the clock of the engine under test, never the real one.</param>
+        public FakeTumblrApi(Func<DateTime> utcNow) => this.utcNow = utcNow;
+
         public ConcurrentQueue<string> Calls { get; } = new();
         public List<(string Blog, NpfPostRequest Request)> Created { get; } = new();
         public List<TumblrPostSummary> PublishedPosts { get; } = new();
@@ -136,7 +140,7 @@ namespace Omnipotent.Tests.OmniTumblr
             if (OnCreate != null) return await OnCreate(blog, request);
             string id = (1000000000000L + CreateCalls).ToString();
             lock (PublishedPosts)
-                PublishedPosts.Add(new TumblrPostSummary { Id = id, Slug = request.Slug, PublishedUtc = DateTime.UtcNow, Tags = (request.Tags ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries).ToList() });
+                PublishedPosts.Add(new TumblrPostSummary { Id = id, Slug = request.Slug, PublishedUtc = utcNow(), Tags = (request.Tags ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries).ToList() });
             return new TumblrCreatedPost { Id = id };
         }
 
@@ -238,7 +242,7 @@ namespace Omnipotent.Tests.OmniTumblr
     {
         public TempDir Dir { get; } = new();
         public TestClock Clock { get; }
-        public FakeTumblrApi Api { get; } = new();
+        public FakeTumblrApi Api { get; }
         public FakeCaptionModel Model { get; } = new();
         public FakeReelCatalog Catalog { get; } = new();
         public List<string> Alerts { get; } = new();
@@ -271,6 +275,7 @@ namespace Omnipotent.Tests.OmniTumblr
         public Harness(DateTime? startUtc = null)
         {
             Clock = new TestClock(startUtc ?? new DateTime(2026, 10, 7, 12, 0, 0, DateTimeKind.Utc));
+            Api = new FakeTumblrApi(Clock.Func);
             Store = new OmniTumblrStore(Path.Combine(Dir.Path, "data"), _ => { }, new OmniTumblrVault(RandomNumberGenerator.GetBytes(32)));
             Store.Load();
             Media = new OmniTumblrMediaTools(Path.Combine(Dir.Path, "no-ffmpeg-here"));

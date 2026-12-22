@@ -284,6 +284,7 @@ namespace Omnipotent.Tests.OmniscienceV3.Knowledge
             Assert.Equal(AgeBand.Adult, h.Runtime.Host.Policy.BandOf("planted-ben", Now));
             // Ben's own literal statement of a special-category trait is kept as sensitive_self; the hearsay is not.
             var ben = h.Kit.Assertions.Query(new AssertionQuery { SubjectIds = new[] { "planted-ben" }, AtMs = Now, Attribute = "religion" });
+            Assert.Contains(ben, b => (b.Record.ValueText ?? "").Contains("catholic", StringComparison.OrdinalIgnoreCase));
             Assert.All(ben, b => Assert.Equal(ClaimSource.SelfDisclosure, b.Record.SourceKind));
             // Every rejection was recorded with its reason, values of restricted claims redacted.
             using var c = h.Stores.Intel.OpenRead();

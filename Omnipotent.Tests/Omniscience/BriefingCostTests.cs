@@ -14,13 +14,17 @@ namespace Omnipotent.Tests.Omniscience;
 /// </summary>
 public sealed class BriefingCostTests : IDisposable
 {
-    private readonly string dbPath = Path.Combine(Path.GetTempPath(), "omniscience_briefing_" + Guid.NewGuid().ToString("N") + ".db");
+    /// <summary>Everything a test writes goes in here, and it is deleted whole.</summary>
+    private readonly string root = Path.Combine(Path.GetTempPath(), "omniscience_briefing_" + Guid.NewGuid().ToString("N"));
+    private readonly string dbPath;
     private readonly OmniscienceDb db;
     private readonly ITestOutputHelper output;
 
     public BriefingCostTests(ITestOutputHelper output)
     {
         this.output = output;
+        Directory.CreateDirectory(root);
+        dbPath = Path.Combine(root, "omniscience.db");
         db = new OmniscienceDb(dbPath);
         db.Migrate();
     }
@@ -92,7 +96,7 @@ public sealed class BriefingCostTests : IDisposable
         DateTimeOffset clock = new(2026, 11, 13, 2, 0, 0, TimeSpan.Zero);
         var errors = new List<string>();
         using var snapshots = new OmniscienceBackgroundSnapshots(
-            Path.Combine(Path.GetTempPath(), "omniscience_snapshots_" + Guid.NewGuid().ToString("N")),
+            Path.Combine(root, "snapshots"),
             (key, ex) => errors.Add(ex.Message), () => clock);
         TimeSpan buildTakes = TimeSpan.FromMinutes(16);
         snapshots.Register("briefing/preview", "briefing-preview.json", TimeSpan.FromMinutes(2), TimeSpan.FromMinutes(15),
@@ -170,8 +174,6 @@ VALUES($id, 'discord', $id, 'c1', 'i1', $at, 'hello there', $raw, $at)";
     public void Dispose()
     {
         SqliteConnection.ClearAllPools();
-        try { File.Delete(dbPath); } catch { }
-        try { File.Delete(dbPath + "-wal"); } catch { }
-        try { File.Delete(dbPath + "-shm"); } catch { }
+        try { Directory.Delete(root, recursive: true); } catch { }
     }
 }

@@ -65,7 +65,10 @@ namespace Omnipotent.Services.Omniscience
             return conn;
         }
 
-        public void Migrate()
+        public void Migrate() => MigrateTo(int.MaxValue);
+
+        /// <summary>Migrates no further than <paramref name="lastVersion"/>, so tests can fill a database as an older build left it.</summary>
+        internal void MigrateTo(int lastVersion)
         {
             using var conn = Open();
 
@@ -106,7 +109,7 @@ namespace Omnipotent.Services.Omniscience
 
             foreach (var (version, sql) in migrations)
             {
-                if (currentVersion >= version) continue;
+                if (currentVersion >= version || version > lastVersion) continue;
                 using (var cmd = conn.CreateCommand())
                 {
                     cmd.Transaction = tx;
@@ -119,6 +122,12 @@ namespace Omnipotent.Services.Omniscience
                     cmd.CommandText = $"PRAGMA user_version = {version};";
                     cmd.ExecuteNonQuery();
                 }
+            }
+
+            if (lastVersion < migrations[^1].Version)
+            {
+                tx.Commit();
+                return;
             }
 
             // Read-path indexes added without a schema version, so user_version stays 12: the

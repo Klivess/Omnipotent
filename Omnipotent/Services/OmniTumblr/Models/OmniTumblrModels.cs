@@ -535,14 +535,15 @@ namespace Omnipotent.Services.OmniTumblr.Models
     /// (Instagram meme accounts repost each other's videos, so one clip arrives as several reels).
     /// See <c>OmniTumblrFingerprintMath</c>.
     /// </summary>
-    public sealed class MediaFingerprint
+    public class MediaFingerprint
     {
         /// <summary>2: whole-frame and moving-region hashes with informative-bit masks (v1: whole frame only, plus a loudness envelope).</summary>
         public const int CurrentVersion = 2;
         public int Version { get; set; } = CurrentVersion;
         public double? DurationSeconds { get; set; }
         /// <summary>Base64 of (hash, mask) pairs of 64-bit words, one per half second of video (one for an image), for the whole frame.</summary>
-        public string Frames { get; set; } = "";
+        /// <remarks>Virtual so a test can see when, and under which locks, a fingerprint is serialised.</remarks>
+        public virtual string Frames { get; set; } = "";
         /// <summary>The same for the part of the frame that moves (static caption bars and borders cut away).</summary>
         public string Region { get; set; } = "";
         public DateTime ComputedUtc { get; set; }

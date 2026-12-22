@@ -626,6 +626,19 @@ namespace Omnipotent.Tests.OmniscienceV3.Api
             return dir?.FullName ?? throw new InvalidOperationException("Repository root not found.");
         }
 
+        /// <summary>Set to 1 to have <see cref="Contracts_TypeScriptFileIsCurrent"/> rewrite the file instead of only comparing it.</summary>
+        private const string RegenerateVariable = "OMNISCIENCE_REGENERATE_CONTRACTS";
+
+        /// <summary>Where two texts first differ, with a few lines of each from there.</summary>
+        private static string FirstDifference(string existing, string generated)
+        {
+            string[] was = existing.Split('\n'), now = generated.Split('\n');
+            int at = 0;
+            while (at < was.Length && at < now.Length && was[at] == now[at]) at++;
+            static string Lines(string[] text, int from, string mark) => string.Join("\n", text.Skip(from).Take(5).Select(l => mark + l));
+            return $"first difference at line {at + 1}:\n{Lines(was, at, "- ")}\n{Lines(now, at, "+ ")}";
+        }
+
         [Fact]
         public void Contracts_TypeScriptFileIsCurrent()
         {
@@ -635,11 +648,13 @@ namespace Omnipotent.Tests.OmniscienceV3.Api
             Assert.Contains("  nextCursor?: number | null;", ts);
             string path = Path.Combine(RepoRoot(), "Docs", "omniscience-v3", "api-contracts.ts");
             string existing = File.Exists(path) ? File.ReadAllText(path).ReplaceLineEndings("\n") : "";
-            if (existing != ts)
+            if (existing == ts) return;
+            if (Environment.GetEnvironmentVariable(RegenerateVariable) == "1")
             {
                 File.WriteAllText(path, ts);
-                Assert.Fail("Docs/omniscience-v3/api-contracts.ts was stale and has been regenerated; review and commit it.");
+                return;
             }
+            Assert.Fail($"Docs/omniscience-v3/api-contracts.ts is stale. Run this test with {RegenerateVariable}=1 to regenerate it, then review and commit the change; {FirstDifference(existing, ts)}");
         }
 
         private sealed record BadContract(DateTime When);

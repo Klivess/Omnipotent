@@ -21,6 +21,8 @@ namespace Omnipotent.Tests.Omniscience
         private const string ProfilerFile = @"C:\src\Omnipotent\Services\Omniscience\Profiling\PersonalityProfiler.cs";
 
         private readonly string dir = Path.Combine(Path.GetTempPath(), "omniscience-llm-" + Guid.NewGuid().ToString("N"));
+        /// <summary>The flush gives up after 15 s by default, which a machine busy with other builds has gone past.</summary>
+        private static readonly TimeSpan LongEnough = TimeSpan.FromMinutes(2);
         private LlmTelemetry ledger = null!;
         private readonly List<string> bodies = new();
         private string finishReason = "stop";
@@ -88,7 +90,7 @@ namespace Omnipotent.Tests.Omniscience
             Assert.Equal("stop", response.FinishReason);
             Assert.Equal(OmniscienceLlm.OutputCeiling, JObject.Parse(Assert.Single(bodies)).Value<int>("max_tokens"));
 
-            await ledger.FlushAsync();
+            await ledger.FlushAsync(LongEnough);
             var call = ledger.Db.QueryCalls(new LlmCallFilter { FromMs = 0, ToMs = long.MaxValue }, out _).Single();
             Assert.Equal("Omniscience", call.Service);
             Assert.Equal("profiling", call.Lane);
@@ -106,7 +108,7 @@ namespace Omnipotent.Tests.Omniscience
             Assert.Contains("cut off", response.ErrorMessage);
             Assert.True(OmniscienceLlm.WasCutOff(response));
 
-            await ledger.FlushAsync();
+            await ledger.FlushAsync(LongEnough);
             Assert.True(ledger.Db.QueryCalls(new LlmCallFilter { FromMs = 0, ToMs = long.MaxValue }, out _).Single().Has(LlmCallFlags.Truncated));
         }
 
@@ -115,13 +117,13 @@ namespace Omnipotent.Tests.Omniscience
         public void NoOmniscienceCallSite_SetsItsOwnOutputLimit()
         {
             string folder = Path.Combine(RepoRoot(), "Omnipotent", "Services", "Omniscience");
+            Assert.True(Directory.Exists(folder), "Omniscience source folder not found: " + folder);
             var direct = new Regex(@"\.QueryLLM\(|maxTokensOverride\s*:");
             var offenders = Directory.EnumerateFiles(folder, "*.cs", SearchOption.AllDirectories)
                 .Where(f => !f.EndsWith("OmniscienceLlm.cs", StringComparison.OrdinalIgnoreCase))
                 .Where(f => direct.IsMatch(File.ReadAllText(f)))
                 .Select(f => Path.GetRelativePath(folder, f))
                 .ToList();
-            Assert.True(Directory.Exists(folder), "Omniscience source folder not found: " + folder);
             Assert.True(offenders.Count == 0, "Call KliveLLM through OmniscienceLlm.AskAsync instead: " + string.Join(", ", offenders));
         }
 

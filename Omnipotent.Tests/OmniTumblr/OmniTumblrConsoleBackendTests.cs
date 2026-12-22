@@ -115,6 +115,17 @@ namespace Omnipotent.Tests.OmniTumblr
             return OmniTumblrFingerprintMath.Create(120, frames, frames);
         }
 
+        /// <summary>A fingerprint that says when it is being serialised (its <see cref="Frames"/> is read).</summary>
+        private sealed class WatchedFingerprint : MediaFingerprint
+        {
+            internal Action? Serialising { get; set; }
+            public override string Frames
+            {
+                get { Serialising?.Invoke(); return base.Frames; }
+                set => base.Frames = value;
+            }
+        }
+
         /// <summary>
         /// Every new fingerprint used to re-serialise the whole fingerprints.json (up to 5,000 × ~10 KB) inside the
         /// lock every route reads through. Now it is copied by reference under the lock and serialised outside it.
@@ -125,20 +136,33 @@ namespace Omnipotent.Tests.OmniTumblr
             using var dir = new TempDir();
             var store = new OmniTumblrStore(Path.Combine(dir.Path, "data"), _ => { }, new OmniTumblrVault(RandomNumberGenerator.GetBytes(32)));
             store.Load();
+            // While this one is being serialised, another thread asks for the lock. It gets it at once if the save let go of
+            // it first; under the lock it would wait for the very serialisation that is waiting for it here.
+            var big = BigFingerprint(3000);
+            var watched = new WatchedFingerprint { Frames = big.Frames, Region = big.Region, DurationSeconds = big.DurationSeconds };
+            int serialised = 0, readMeanwhile = 0;
+            watched.Serialising = () =>
+            {
+                serialised++;
+                var reader = new Thread(() => store.Read(_ => 0)) { IsBackground = true };
+                reader.Start();
+                if (reader.Join(TimeSpan.FromSeconds(30))) readMeanwhile++;
+            };
             store.Mutate(s =>
             {
-                for (int i = 0; i < 3000; i++) s.Fingerprints["ig:" + i] = BigFingerprint(i);
+                for (int i = 0; i < 2999; i++) s.Fingerprints["ig:" + i] = BigFingerprint(i);
+                s.Fingerprints["ig:watched"] = watched;
                 s.MarkFingerprints();
             });
 
             await store.FlushAsync();
+            watched.Serialising = null;
+            Assert.Equal((1, 1), (serialised, readMeanwhile));
             var stats = store.Stats;
             output.WriteLine($"3,000 fingerprints: {stats.FingerprintBytes / 1024 / 1024.0:0.0} MB serialised in {stats.FingerprintSerialiseMs} ms; lock held {stats.LastSaveLockMs} ms");
 
             Assert.Equal(3000, stats.Fingerprints);
             Assert.True(stats.FingerprintBytes > 10_000_000, $"{stats.FingerprintBytes} bytes");
-            Assert.True(stats.LastSaveLockMs < stats.FingerprintSerialiseMs, $"lock {stats.LastSaveLockMs} ms vs serialise {stats.FingerprintSerialiseMs} ms");
-            Assert.True(stats.LastSaveLockMs < 100, $"lock held {stats.LastSaveLockMs} ms");
 
             var reloaded = new OmniTumblrStore(Path.Combine(dir.Path, "data"), _ => { }, new OmniTumblrVault(RandomNumberGenerator.GetBytes(32)));
             reloaded.Load();
@@ -180,16 +204,27 @@ namespace Omnipotent.Tests.OmniTumblr
             using var dir = new TempDir();
             var store = new OmniTumblrStore(Path.Combine(dir.Path, "data"), _ => { }, new OmniTumblrVault(RandomNumberGenerator.GetBytes(32)));
             store.Load();
-            using var held = new ManualResetEventSlim();
-            var holder = Task.Run(() => store.Read(_ => { held.Set(); Thread.Sleep(120); return 0; }));
-            held.Wait();
-            store.Read(_ => 0);
-            holder.Wait();
+            var waiter = new Thread(() => store.Read(_ => 0)) { IsBackground = true };
+            double heldMs = 0;
+            OmniTumblrStoreStats? before = null;
+            store.Read(_ =>
+            {
+                before = store.Stats;
+                waiter.Start();
+                // The hold is timed only from when the other thread is seen standing at the lock, so however late it was
+                // scheduled its wait is at least that long.
+                Assert.True(SpinWait.SpinUntil(() => waiter.ThreadState.HasFlag(System.Threading.ThreadState.WaitSleepJoin), TimeSpan.FromSeconds(30)), "the other thread never reached the lock");
+                var hold = Stopwatch.StartNew();
+                Thread.Sleep(50);
+                heldMs = hold.Elapsed.TotalMilliseconds;
+                return 0;
+            });
+            waiter.Join();
 
             var stats = store.Stats;
-            Assert.Equal(1, stats.Waits);
-            Assert.True(stats.MaxWaitMs >= 50, $"{stats.MaxWaitMs} ms");
-            Assert.Equal(1, stats.WaitsLastHour);
+            Assert.Equal(before!.Waits + 1, stats.Waits);
+            Assert.Equal(before.WaitsLastHour + 1, stats.WaitsLastHour);
+            Assert.True(stats.MaxWaitMs >= Math.Floor(heldMs), $"waited {stats.MaxWaitMs} ms while the lock was held for {heldMs} ms");
         }
 
         private static OmniTumblrStore Reload(string root)

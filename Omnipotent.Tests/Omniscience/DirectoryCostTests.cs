@@ -107,10 +107,21 @@ public sealed class DirectoryCostTests : IDisposable
         int after = Pages(conn => Assert.Equal(48, ((JArray)explorer.Directory(conn, null, "all", null, false, "messages", 48, 0)["items"]!).Count));
         output.WriteLine($"pages read: old page {before} (+ count {countOnly}), new page with its count {after}");
 
-        // Warm, what the page pays every 90 s while open (live p50 425 ms).
-        double oldMs = WarmMs(() => Ids(oldSql, 48, 0)), newMs = WarmMs(() => explorer.Directory(null, "all", null, false, "messages", 48, 0));
-        output.WriteLine($"warm: old page {oldMs:0.0} ms, new page with its count {newMs:0.0} ms");
-        Assert.True(newMs * 3 < oldMs, $"warm {newMs:0.0} ms against {oldMs:0.0} ms");
+        // Warm, what the page pays every 90 s while open (live p50 425 ms): no page has to be read then, so what is left is
+        // the work SQLite does, counted in its own steps, which come out the same however busy the machine is.
+        int oldSteps = Steps(conn =>
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = oldSql;
+            cmd.Parameters.AddWithValue("$limit", 48);
+            cmd.Parameters.AddWithValue("$offset", 0);
+            using var r = cmd.ExecuteReader();
+            while (r.Read()) { }
+        });
+        int newSteps = Steps(conn => explorer.Directory(conn, null, "all", null, false, "messages", 48, 0));
+        output.WriteLine($"SQLite steps (hundreds): old page {oldSteps}, new page with its count {newSteps}");
+        // Measured: 1.39 million steps for the old page, 98,000 for the new one with its count.
+        Assert.True(newSteps * 3 < oldSteps, $"{newSteps} hundred steps against {oldSteps} hundred");
 
         // Measured: old page 2,361 + its count 1,173 = 3,534 pages; new page with its count 519.
         Assert.True(after * 5 < before + countOnly, $"new {after} pages against old {before} + {countOnly}");
@@ -124,12 +135,16 @@ public sealed class DirectoryCostTests : IDisposable
                 JOIN persons p ON p.person_id=c.person_id WHERE p.merged_into_person_id IS NULL ORDER BY c.message_count DESC, c.last_message_at DESC LIMIT 48"));
     }
 
-    private static double WarmMs(Action work)
+    /// <summary>How much work SQLite does for one piece of work, in hundreds of virtual machine steps.</summary>
+    private int Steps(Action<SqliteConnection> work)
     {
-        work(); // warm
-        var timer = System.Diagnostics.Stopwatch.StartNew();
-        for (int i = 0; i < 5; i++) work();
-        return timer.Elapsed.TotalMilliseconds / 5;
+        using var conn = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = dbPath, Mode = SqliteOpenMode.ReadOnly, Pooling = false }.ToString());
+        conn.Open();
+        int hundreds = 0;
+        SQLitePCL.raw.sqlite3_progress_handler(conn.Handle, 100, _ => { hundreds++; return 0; }, null);
+        work(conn);
+        SQLitePCL.raw.sqlite3_progress_handler(conn.Handle, 0, null, null);
+        return hundreds;
     }
 
     private string Plan(string sql)

@@ -58,6 +58,9 @@ namespace Omnipotent.Services.OmniscienceV3.Api
         /// <summary>How long a read may take before the request is answered "pending".</summary>
         public TimeSpan AnswerWithin { get; init; } = TimeSpan.FromSeconds(4);
 
+        /// <summary>Waits out <see cref="AnswerWithin"/>. Tests replace it, to say themselves when the time is up.</summary>
+        internal Func<TimeSpan, Task> Deadline { get; init; } = Task.Delay;
+
         /// <summary>How long a finished answer nobody came back for is kept.</summary>
         public TimeSpan KeepFor { get; init; } = TimeSpan.FromMinutes(2);
 
@@ -91,7 +94,7 @@ namespace Omnipotent.Services.OmniscienceV3.Api
             if (late.TryGetValue(key, out var earlier))
             {
                 // Asked before, answered "pending" then: wait a little for that same work instead of starting it again.
-                if (earlier.Slot.Json == null) await Task.WhenAny(earlier.Work, Task.Delay(AnswerWithin)).ConfigureAwait(false);
+                if (earlier.Slot.Json == null) await Task.WhenAny(earlier.Work, Deadline(AnswerWithin)).ConfigureAwait(false);
                 // Read in this order: an answer is stored before its work completes, so work seen as finished here has
                 // its answer visible below. The other way round, an answer arriving between the two reads looked like
                 // "finished without one" and the work was started again.
@@ -122,7 +125,7 @@ namespace Omnipotent.Services.OmniscienceV3.Api
             try { work = Task.Run(handle); }
             finally { ApiResponses.Slot = null; }
 
-            if (await Task.WhenAny(work, Task.Delay(AnswerWithin)).ConfigureAwait(false) == work || !slot.TryDefer())
+            if (await Task.WhenAny(work, Deadline(AnswerWithin)).ConfigureAwait(false) == work || !slot.TryDefer())
             {
                 await work.ConfigureAwait(false); // answered in time, or answering right now
                 return;

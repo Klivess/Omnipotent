@@ -82,8 +82,8 @@ namespace Omnipotent.Tests.OmniscienceV3.Kernel
             (JobQueue.PruneBatch, JobQueue.PruneBatches) = (50, 2);
             var old = await EndedAsync(130, daysAgo: 20, JobStates.Succeeded);
             var recent = await EndedAsync(70, daysAgo: 1, JobStates.Succeeded);
-            var cancelledOld = await EndedAsync(5, daysAgo: 20, JobStates.Cancelled);
-            var deadOld = await EndedAsync(4, daysAgo: 100, JobStates.Dead);
+            await EndedAsync(5, daysAgo: 20, JobStates.Cancelled);
+            await EndedAsync(4, daysAgo: 100, JobStates.Dead);
             var deadKept = await EndedAsync(6, daysAgo: 20, JobStates.Dead); // dead jobs are kept ninety days
             var waiting = await EndedAsync(8, daysAgo: 30, JobStates.Queued); // never finished: never removed
 
@@ -120,8 +120,9 @@ namespace Omnipotent.Tests.OmniscienceV3.Kernel
             // The counters the pages read stayed exact through the deletes.
             foreach (string state in new[] { JobStates.Succeeded, JobStates.Cancelled, JobStates.Dead, JobStates.Queued })
                 Assert.Equal(Count(state), Counted(state));
-            Assert.Equal(recent.Count, Count(JobStates.Succeeded));
-            Assert.True(deadKept.Count == 6 && waiting.Count == 8 && cancelledOld.Count == 5 && deadOld.Count == 4);
+            // And the ones that are left are the ones that should be, not just as many.
+            using var left = stores.Intel.OpenRead();
+            Assert.Equal(recent.Concat(deadKept).Concat(waiting).Order(), left.Query(null, "SELECT job_id FROM jobs ORDER BY job_id", r => r.GetInt64(0)));
         }
 
         [Fact]

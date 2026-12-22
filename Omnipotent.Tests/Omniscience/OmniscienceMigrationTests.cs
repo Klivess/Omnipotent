@@ -135,27 +135,31 @@ namespace Omnipotent.Tests.Omniscience
         [Fact]
         public void TierSeeding_PromotesExistingProfileTargets()
         {
-            // Simulate a pre-v5 database state: build a fresh db at v4, add a person +
-            // enabled profile target, then migrate the rest of the way.
+            // A database as v4 left it (no tiers yet), with an enabled target, a disabled one and
+            // a person who is no target, migrated the rest of the way.
             string seededPath = Path.Combine(Path.GetTempPath(), "omniscience_seed_" + Guid.NewGuid().ToString("N") + ".db");
             try
             {
                 var seeded = new OmniscienceDb(seededPath);
-                // Run only v1-v4 by creating the schema manually is impractical; instead
-                // verify the seeding UPDATE semantics directly on a fully-migrated db:
+                seeded.MigrateTo(4);
+                using (var conn = seeded.Open())
+                using (var cmd = conn.CreateCommand())
+                {
+                    cmd.CommandText = "SELECT COUNT(*) FROM pragma_table_info('persons') WHERE name='tier'";
+                    Assert.Equal(0L, cmd.ExecuteScalar());
+                    cmd.CommandText = @"INSERT INTO persons(person_id, display_name, created_at, updated_at) VALUES('pt','T',0,0),('off','O',0,0),('none','N',0,0);
+                        INSERT INTO person_profile_targets(person_id, enabled, added_at, updated_at) VALUES('pt',1,0,0),('off',0,0,0);";
+                    cmd.ExecuteNonQuery();
+                }
+
                 seeded.Migrate();
                 using (var conn = seeded.Open())
+                using (var get = conn.CreateCommand())
                 {
-                    using (var cmd = conn.CreateCommand())
-                    {
-                        cmd.CommandText = @"INSERT INTO persons(person_id, display_name, created_at, updated_at, tier) VALUES('pt','T',0,0,'archive');
-                            INSERT INTO person_profile_targets(person_id, enabled, added_at, updated_at) VALUES('pt',1,0,0);
-                            UPDATE persons SET tier='tracked' WHERE person_id IN (SELECT person_id FROM person_profile_targets WHERE enabled=1);";
-                        cmd.ExecuteNonQuery();
-                    }
-                    using var get = conn.CreateCommand();
-                    get.CommandText = "SELECT tier FROM persons WHERE person_id='pt'";
-                    Assert.Equal("tracked", get.ExecuteScalar());
+                    get.CommandText = "SELECT group_concat(person_id || '=' || tier, ' ') FROM (SELECT person_id, tier FROM persons ORDER BY person_id)";
+                    Assert.Equal("none=archive off=archive pt=tracked", get.ExecuteScalar());
+                    get.CommandText = "PRAGMA user_version;";
+                    Assert.Equal(12, Convert.ToInt32(get.ExecuteScalar()));
                 }
             }
             finally
