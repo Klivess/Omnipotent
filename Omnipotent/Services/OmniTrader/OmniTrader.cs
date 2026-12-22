@@ -7,6 +7,7 @@ using Omnipotent.Services.OmniTrader.Backtesting.Studies;
 using Omnipotent.Services.OmniTrader.Contracts;
 using Omnipotent.Services.OmniTrader.Data;
 using Omnipotent.Services.OmniTrader.Execution;
+using Omnipotent.Services.OmniTrader.Ledger;
 using Omnipotent.Services.OmniTrader.MarketData;
 using Omnipotent.Services.OmniTrader.Persistence;
 using Omnipotent.Services.OmniTrader.Research.Alpha;
@@ -56,6 +57,11 @@ namespace Omnipotent.Services.OmniTrader
         private OmniTraderRoutes routes = null!;
         private FirmRoutes firmRoutes = null!;
         private KrakenOrderRouter? krakenRouter;
+
+        // What live sessions trade through: the Kraken router behind the firm's safe mode and kill
+        // switches. firmReady is false until the firm layer has started, and again once it stops.
+        private FirmGatedOrderRouter? sessionRouter;
+        private volatile bool firmReady;
 
         /// <summary>The trading operating system layered over the strategy engine: venues, instruments,
         /// risk, order flow, ledger, reconciliation, journal, research and operations.</summary>
@@ -173,6 +179,12 @@ namespace Omnipotent.Services.OmniTrader
         {
             try
             {
+                // A restart reuses this instance. Whatever the last start left running (armed live
+                // sessions above all) is stopped before a new engine recovers the same deployments,
+                // and the quit hook stops it on the way down.
+                await ShutdownEngineAsync();
+                ServiceQuitRequest += OnQuit;
+
                 Db = new OmniTraderDb();
                 await Db.InitialiseAsync();
 
@@ -198,10 +210,13 @@ namespace Omnipotent.Services.OmniTrader
 
                 await TryInitKrakenAsync();
 
+                sessionRouter = krakenRouter == null ? null
+                    : new FirmGatedOrderRouter(krakenRouter, () => firmReady ? Firm?.Emergency : null,
+                        LivePositionsOf, Log);
                 SessionManager = new SessionManager(
                     MarketData, StrategyRegistry,
                     DeploymentRepo, OrderRepo, FillRepo, EquityRepo,
-                    () => krakenRouter,
+                    () => sessionRouter,
                     Log, Err,
                     new PaperBookStore(Db));
 
@@ -223,7 +238,7 @@ namespace Omnipotent.Services.OmniTrader
                     try { await Studio.RecordRunAsync(studioId, job.Id, job.Result); }
                     catch (Exception ex) { await ServiceLogError(ex, $"Studio could not record run {job.Id}"); }
                 };
-                BacktestQueue.Start();
+                BacktestQueue.Start(cancellationToken.Token);
                 await BacktestQueue.RestoreQueuedAsync();
 
                 Studies = new StudyRunner(Db, BacktestQueue, BacktestJobRepo, ResolveUniverseSymbolsAsync, Err);
@@ -246,6 +261,9 @@ namespace Omnipotent.Services.OmniTrader
                 // sessions are recovered: a recovered deployment must find risk and reconciliation
                 // already in place rather than trading into an unguarded platform.
                 Firm = new FirmContext(this);
+                // Live sessions trade the same Kraken account from their own order book; reconciliation
+                // reads it so their orders and fills are not taken for someone else's.
+                Firm.Reconciliation.Engine = new EngineActivity(OrderRepo, Firm.Instruments);
                 firmRoutes = new FirmRoutes(this);
                 await firmRoutes.RegisterAsync();
                 bool firmStarted = false;
@@ -253,6 +271,7 @@ namespace Omnipotent.Services.OmniTrader
                 {
                     await Firm.StartAsync();
                     firmStarted = true;
+                    firmReady = true;
                 }
                 catch (Exception ex)
                 {
@@ -270,7 +289,7 @@ namespace Omnipotent.Services.OmniTrader
                     firmRoutes.StartRiskSnapshotLoop(cancellationToken.Token);
                 }
 
-                await SessionManager.RecoverAsync();
+                await SessionManager.RecoverAsync(cancellationToken.Token);
                 routes.StartListSnapshotLoops(cancellationToken.Token);
                 AlphaLab?.Start(cancellationToken.Token);
                 MarketAlerts.Start(cancellationToken.Token);
@@ -283,6 +302,56 @@ namespace Omnipotent.Services.OmniTrader
             catch (Exception ex)
             {
                 await ServiceLogError(ex, "OmniTrader startup failed");
+            }
+        }
+
+        /// <summary>How to read what a running live deployment holds, by symbol; null when it has no session.</summary>
+        private Func<string, decimal>? LivePositionsOf(string deploymentId)
+        {
+            if (SessionManager.TryGetLive(deploymentId, out var live) && live != null)
+                return symbol => live.GetPosition() is { } p && string.Equals(p.Symbol, symbol, StringComparison.OrdinalIgnoreCase) ? p.Qty : 0m;
+            if (SessionManager.TryGetMulti(deploymentId, out var multi) && multi != null)
+                return symbol => multi.PortfolioPositions().TryGetValue(symbol, out var qty) ? qty : 0m;
+            return null;
+        }
+
+        private void OnQuit()
+        {
+            // The quit request is synchronous; the wait is bounded so a stuck session cannot hold it.
+            try { Task.Run(ShutdownEngineAsync).Wait(TimeSpan.FromSeconds(30)); }
+            catch (Exception ex) { _ = ServiceLogError(ex, "OmniTrader shutdown failed"); }
+        }
+
+        /// <summary>
+        /// Stop what a start built: live sessions disarmed first (that is immediate and stops new real
+        /// orders even if a loop is slow to end), then every session stopped, the firm's background
+        /// loops ended and the backtest workers cancelled. Safe to call again.
+        /// </summary>
+        private async Task ShutdownEngineAsync()
+        {
+            firmReady = false;
+            var sessions = SessionManager;
+            if (sessions != null)
+            {
+                foreach (var id in sessions.ActiveDeploymentIds)
+                {
+                    if (sessions.TryGetLive(id, out var live)) live?.Disarm();
+                    if (sessions.TryGetMulti(id, out var multi)) multi?.Disarm();
+                }
+                try { await sessions.ShutdownAsync().WaitAsync(TimeSpan.FromSeconds(20)); }
+                catch (Exception ex) { await ServiceLogError(ex, "OmniTrader sessions did not all stop"); }
+            }
+            if (Firm != null)
+            {
+                try { await Firm.DisposeAsync(); }
+                catch (Exception ex) { await ServiceLogError(ex, "OmniTrader firm layer did not stop cleanly"); }
+            }
+            if (BacktestQueue != null)
+            {
+                try { await BacktestQueue.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5)); }
+                catch (ObjectDisposedException) { }
+                catch (TimeoutException) { }
+                catch (Exception ex) { await ServiceLogError(ex, "OmniTrader backtest queue did not stop cleanly"); }
             }
         }
 

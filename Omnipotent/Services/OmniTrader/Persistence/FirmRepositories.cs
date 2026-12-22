@@ -582,6 +582,40 @@ namespace Omnipotent.Services.OmniTrader.Persistence
         }
 
         /// <summary>
+        /// Every entry, oldest first, in pages. Rehydration replays the whole log in the order it was
+        /// booked (time, then insertion), so nothing is dropped however long the history grows.
+        /// </summary>
+        public async Task ForEachChronologicalAsync(Action<LedgerEntry> visit, int pageSize = 5_000, CancellationToken ct = default)
+        {
+            string? afterTs = null;
+            long afterRow = 0;
+            while (true)
+            {
+                int read = 0;
+                await using (var conn = await db.OpenAsync(ct))
+                await using (var cmd = conn.CreateCommand())
+                {
+                    cmd.CommandText = @"SELECT rowid, ts, json FROM ledger_entries
+                        WHERE $t IS NULL OR ts > $t OR (ts = $t AND rowid > $r)
+                        ORDER BY ts, rowid LIMIT $l";
+                    cmd.Parameters.AddWithValue("$t", FirmJson.Nullable(afterTs));
+                    cmd.Parameters.AddWithValue("$r", afterRow);
+                    cmd.Parameters.AddWithValue("$l", pageSize);
+                    await using var reader = await cmd.ExecuteReaderAsync(ct);
+                    while (await reader.ReadAsync(ct))
+                    {
+                        read++;
+                        afterRow = reader.GetInt64(0);
+                        afterTs = reader.GetString(1);
+                        var parsed = FirmJson.Read<LedgerEntry>(reader.GetString(2));
+                        if (parsed != null) visit(parsed);
+                    }
+                }
+                if (read < pageSize) return;
+            }
+        }
+
+        /// <summary>
         /// Realized P&amp;L and costs booked since a point in time, used by the risk engine's
         /// daily-loss controls and by the performance page. <paramref name="environments"/> keeps
         /// simulated P&amp;L out of real-money figures — a paper profit is not income.

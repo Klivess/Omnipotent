@@ -23,6 +23,7 @@ namespace Omnipotent.Services.OmniTrader.Ledger
         private readonly InstrumentMaster instruments;
         private readonly ConcurrentDictionary<string, FirmPosition> positions = new(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentDictionary<string, decimal> cash = new(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<string, bool> tradedPositions = new(StringComparer.OrdinalIgnoreCase);
         private readonly object bookLock = new();
 
         public FirmLedger(LedgerRepository repo, ReconciliationRepository reconRepo, InstrumentMaster instruments)
@@ -33,6 +34,16 @@ namespace Omnipotent.Services.OmniTrader.Ledger
         }
 
         private static string PositionKey(string accountId, string instrumentId) => $"{accountId}|{instrumentId}";
+
+        /// <summary>
+        /// The account a venue's positions are held under. Each venue and environment is one real account
+        /// (the registry holds one adapter for it), but orders have named it in several ways: "kraken" from
+        /// the ticket and the emergency reduce, "paper" from the API default, "kraken-live" from everything
+        /// else. Keyed by those names, one holding split into several, and closing it left an opposite
+        /// phantom position. Entries keep the name they were booked with; positions always use this one.
+        /// </summary>
+        public static string AccountFor(VenueId venue, TradingEnvironment environment) => $"{venue}-{environment}".ToLowerInvariant();
+
         private static string CashKey(string accountId, string currency) => $"{accountId}|{currency}";
 
         public IReadOnlyList<FirmPosition> Positions => positions.Values.Where(p => p.Quantity != 0m).ToList();
@@ -41,17 +52,25 @@ namespace Omnipotent.Services.OmniTrader.Ledger
         public FirmPosition? GetPosition(string accountId, string instrumentId)
             => positions.TryGetValue(PositionKey(accountId, instrumentId), out var p) ? p : null;
 
+        /// <summary>Whether the platform itself has booked a fill on the current holding, that is since the
+        /// position was last flat. A holding that is only adopted follows the venue; one the firm traded is
+        /// held to its own record.</summary>
+        public bool HasPlatformFills(string accountId, string instrumentId)
+            => tradedPositions.ContainsKey(PositionKey(accountId, instrumentId));
+
         /// <summary>Rebuild the in-memory book from the durable entry log. Called at startup, so a
-        /// restart never invents or loses a position.</summary>
+        /// restart never invents or loses a position. The whole log is replayed, cash and positions
+        /// alike, in the order it was booked.</summary>
         public async Task RehydrateAsync(CancellationToken ct = default)
         {
-            var entries = await repo.ListAsync(limit: 20_000, ct: ct);
-            entries.Reverse(); // repository returns newest-first; replay chronologically
+            var entries = new List<LedgerEntry>();
+            await repo.ForEachChronologicalAsync(entries.Add, ct: ct);
             lock (bookLock)
             {
                 positions.Clear();
                 cash.Clear();
-                foreach (var e in entries) ApplyToBook(e);
+                tradedPositions.Clear();
+                foreach (var e in entries) ReplayEntry(e);
             }
         }
 
@@ -142,7 +161,7 @@ namespace Omnipotent.Services.OmniTrader.Ledger
             }
 
             // 4. Realized P&L on whatever portion of the fill closed against the existing position.
-            decimal realized = ComputeRealized(order.AccountId, order.InstrumentId, signed, price);
+            decimal realized = ComputeRealized(AccountFor(order.Venue, order.Environment), order.InstrumentId, signed, price);
             if (realized != 0m)
             {
                 entries.Add(new LedgerEntry
@@ -166,7 +185,8 @@ namespace Omnipotent.Services.OmniTrader.Ledger
             lock (bookLock)
             {
                 foreach (var e in entries) ApplyToBook(e);
-                UpdatePosition(order, signed, price, fee, exposure);
+                ApplyTrade(order.Venue, order.Environment, order.InstrumentId, order.StrategyId,
+                    signed, price, fee, exposure, ts);
             }
             await repo.AppendAsync(entries, ct);
         }
@@ -180,13 +200,16 @@ namespace Omnipotent.Services.OmniTrader.Ledger
         /// truth, the entry is marked <see cref="EntryOrigin.ExternalManual"/> so it can never be
         /// mistaken for a platform decision, and the cost basis is recorded as the current mark
         /// because the real one is unknowable from here — which keeps unrealized P&amp;L at zero
-        /// rather than inventing a profit the firm never made.
+        /// rather than inventing a profit the firm never made. Units added to a holding that already has
+        /// a basis are averaged in at the mark for the same reason.
         ///
         /// Returns true when the book changed.
         /// </summary>
-        public async Task<bool> AdoptExternalHoldingAsync(string accountId, VenueId venue, TradingEnvironment environment,
-            string instrumentId, ExposureKind exposure, decimal venueQuantity, decimal? markPrice, CancellationToken ct = default)
+        public async Task<bool> AdoptExternalHoldingAsync(VenueId venue, TradingEnvironment environment,
+            string instrumentId, ExposureKind exposure, decimal venueQuantity, decimal? markPrice, CancellationToken ct = default,
+            string? note = null)
         {
+            string accountId = AccountFor(venue, environment);
             decimal existing = GetPosition(accountId, instrumentId)?.Quantity ?? 0m;
             decimal delta = venueQuantity - existing;
             if (Math.Abs(delta) < 0.00000001m) return false;
@@ -206,32 +229,21 @@ namespace Omnipotent.Services.OmniTrader.Ledger
                 Asset = instrument?.BaseAsset ?? instrumentId,
                 Amount = delta * price,
                 Quantity = delta,
+                ResultingQuantity = venueQuantity,
                 Price = price > 0m ? price : null,
                 SourceType = "reconciliation",
                 Origin = EntryOrigin.ExternalManual,
                 ReconciliationState = ReconciliationState.Matched,
-                Note = existing == 0m
+                Note = note ?? (existing == 0m
                     ? $"Adopted {venueQuantity} {instrumentId} already held at {venue}. Cost basis unknown; marked at {price}."
-                    : $"Aligned {instrumentId} to the {venue} quantity ({existing} → {venueQuantity}) from an external change."
+                    : $"Aligned {instrumentId} to the {venue} quantity ({existing} → {venueQuantity}) from an external change.")
             };
 
             lock (bookLock)
             {
                 ApplyToBook(entry);
-                var position = positions.GetOrAdd(PositionKey(accountId, instrumentId), _ => new FirmPosition
-                {
-                    InstrumentId = instrumentId,
-                    Venue = venue,
-                    Environment = environment,
-                    AccountId = accountId,
-                    Exposure = exposure,
-                    OpenedUtc = DateTime.UtcNow
-                });
-                position.Quantity = venueQuantity;
+                var position = ApplyAlignment(venue, environment, instrumentId, exposure, venueQuantity, price, entry.Ts);
                 position.VenueQuantity = venueQuantity;
-                // With no traded cost basis, the mark is the only defensible average price.
-                if (existing == 0m && price > 0m) position.AveragePrice = price;
-                if (price > 0m) position.MarkPrice = price;
             }
 
             await repo.AppendAsync(new[] { entry }, ct);
@@ -334,18 +346,105 @@ namespace Omnipotent.Services.OmniTrader.Ledger
             return closeQty * (price - position.AveragePrice) * direction;
         }
 
-        private void UpdatePosition(FirmOrder order, decimal signedQty, decimal price, decimal fee, ExposureKind exposure)
+        /// <summary>Replay one durable entry into the book: cash through <see cref="ApplyToBook"/>, and
+        /// quantity through the same position logic that booked it live.</summary>
+        private void ReplayEntry(LedgerEntry e)
         {
-            string key = PositionKey(order.AccountId, order.InstrumentId);
+            ApplyToBook(e);
+            if (string.IsNullOrWhiteSpace(e.InstrumentId)) return;
+            string instrumentId = e.InstrumentId!;
+            string accountId = AccountFor(e.Venue, e.Environment);
+
+            if (e.Kind is LedgerEntryKind.Inventory or LedgerEntryKind.Exposure)
+            {
+                var exposure = e.Kind == LedgerEntryKind.Inventory
+                    ? ExposureKind.Inventory
+                    : instruments.Get(instrumentId)?.Exposure is { } known && known != ExposureKind.Inventory
+                        ? known : ExposureKind.Derivative;
+                decimal price = e.Price ?? 0m;
+
+                if (e.SourceType == "fill")
+                {
+                    ApplyTrade(e.Venue, e.Environment, instrumentId, e.StrategyId,
+                        e.Quantity, price, 0m, exposure, e.Ts);
+                    return;
+                }
+
+                decimal existing = GetPosition(accountId, instrumentId)?.Quantity ?? 0m;
+                // Adoptions written before entries carried their resulting quantity were all taken
+                // against an empty book (rehydration used to drop every position), so each one states
+                // the venue's whole holding at that moment rather than a change to the true book.
+                decimal target = e.ResultingQuantity
+                    ?? (e.SourceType == "reconciliation" && (e.Note?.StartsWith("Adopted ", StringComparison.Ordinal) ?? false)
+                        ? e.Quantity
+                        : existing + e.Quantity);
+                ApplyAlignment(e.Venue, e.Environment, instrumentId, exposure, target, price, e.Ts);
+                return;
+            }
+
+            if (e.Kind == LedgerEntryKind.Cost && e.SourceType == "fill"
+                && positions.TryGetValue(PositionKey(accountId, instrumentId), out var held))
+                held.Fees += Math.Abs(e.Amount);
+        }
+
+        /// <summary>Set a position to the venue's quantity. The mark is the only defensible cost for units
+        /// the firm did not buy, so a holding that starts from nothing (or turns over to the other side) is
+        /// based on it, units added to a holding are averaged in at it, and a smaller holding keeps its
+        /// basis.</summary>
+        private FirmPosition ApplyAlignment(VenueId venue, TradingEnvironment environment,
+            string instrumentId, ExposureKind exposure, decimal quantity, decimal price, DateTime ts)
+        {
+            string accountId = AccountFor(venue, environment);
+            string key = PositionKey(accountId, instrumentId);
             var position = positions.GetOrAdd(key, _ => new FirmPosition
             {
-                InstrumentId = order.InstrumentId,
-                Venue = order.Venue,
-                Environment = order.Environment,
-                AccountId = order.AccountId,
+                InstrumentId = instrumentId,
+                Venue = venue,
+                Environment = environment,
+                AccountId = accountId,
                 Exposure = exposure,
-                StrategyId = order.StrategyId,
-                OpenedUtc = DateTime.UtcNow
+                OpenedUtc = ts
+            });
+            decimal existing = position.Quantity;
+            position.Quantity = quantity;
+            if (quantity == 0m)
+            {
+                position.OpenedUtc = null;
+                tradedPositions.TryRemove(key, out _);
+            }
+            else
+            {
+                bool fresh = Math.Sign(existing) != Math.Sign(quantity);
+                if (fresh) position.OpenedUtc = ts;
+                if (price > 0m)
+                {
+                    // An average of 0 is a holding adopted when it could not be priced: no basis to blend.
+                    if (fresh || position.AveragePrice <= 0m)
+                        position.AveragePrice = price;
+                    else if (Math.Abs(quantity) > Math.Abs(existing))
+                        position.AveragePrice = (Math.Abs(existing) * position.AveragePrice
+                            + Math.Abs(quantity - existing) * price) / Math.Abs(quantity);
+                }
+            }
+            if (price > 0m) position.MarkPrice = price;
+            return position;
+        }
+
+        private void ApplyTrade(VenueId venue, TradingEnvironment environment, string instrumentId,
+            string? strategyId, decimal signedQty, decimal price, decimal fee, ExposureKind exposure, DateTime ts)
+        {
+            string accountId = AccountFor(venue, environment);
+            string key = PositionKey(accountId, instrumentId);
+            tradedPositions[key] = true;
+            var position = positions.GetOrAdd(key, _ => new FirmPosition
+            {
+                InstrumentId = instrumentId,
+                Venue = venue,
+                Environment = environment,
+                AccountId = accountId,
+                Exposure = exposure,
+                StrategyId = strategyId,
+                OpenedUtc = ts
             });
 
             decimal existing = position.Quantity;
@@ -356,8 +455,8 @@ namespace Omnipotent.Services.OmniTrader.Ledger
             {
                 position.Quantity = signedQty;
                 position.AveragePrice = price;
-                position.OpenedUtc = DateTime.UtcNow;
-                position.StrategyId ??= order.StrategyId;
+                position.OpenedUtc = ts;
+                position.StrategyId ??= strategyId;
                 return;
             }
 
@@ -376,13 +475,14 @@ namespace Omnipotent.Services.OmniTrader.Ledger
             {
                 position.Quantity = 0m;
                 position.OpenedUtc = null;
+                tradedPositions.TryRemove(key, out _);
                 return;
             }
             if (Math.Sign(next) != Math.Sign(existing))
             {
                 // Flipped through flat — the remainder is a fresh position at this price.
                 position.AveragePrice = price;
-                position.OpenedUtc = DateTime.UtcNow;
+                position.OpenedUtc = ts;
             }
             position.Quantity = next;
         }

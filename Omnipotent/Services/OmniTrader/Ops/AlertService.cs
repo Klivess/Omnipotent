@@ -17,6 +17,9 @@ namespace Omnipotent.Services.OmniTrader.Ops
         private readonly Action<string>? log;
         private readonly SemaphoreSlim raiseLock = new(1, 1);
 
+        /// <summary>Longest a Discord push may take before it is abandoned and logged.</summary>
+        public static readonly TimeSpan PushTimeout = TimeSpan.FromSeconds(30);
+
         public AlertService(AlertRepository repo, Func<string, Task>? push = null, Action<string>? log = null)
         {
             this.repo = repo;
@@ -29,6 +32,8 @@ namespace Omnipotent.Services.OmniTrader.Ops
             string? recoveryHint = null, CancellationToken ct = default)
         {
             string key = dedupeKey ?? $"{category}:{title}";
+            Alert alert;
+            string? body = null;
             await raiseLock.WaitAsync(ct);
             try
             {
@@ -41,7 +46,7 @@ namespace Omnipotent.Services.OmniTrader.Ops
                     return existing;
                 }
 
-                var alert = new Alert
+                alert = new Alert
                 {
                     Id = Guid.NewGuid().ToString("N"),
                     Severity = severity,
@@ -61,16 +66,25 @@ namespace Omnipotent.Services.OmniTrader.Ops
                 {
                     string prefix = severity == AlertSeverity.Critical ? "🔴 CRITICAL" : "🟠 HIGH";
                     string scope = string.Join(" · ", new[] { venue, environment, strategyId }.Where(s => !string.IsNullOrWhiteSpace(s)));
-                    string body = $"**{prefix} — OmniTrader**\n**{title}**\n{message}"
+                    body = $"**{prefix} — OmniTrader**\n**{title}**\n{message}"
                                 + (string.IsNullOrWhiteSpace(scope) ? "" : $"\n`{scope}`")
                                 + (string.IsNullOrWhiteSpace(recoveryHint) ? "" : $"\n_Next: {recoveryHint}_")
                                 + (severity == AlertSeverity.Critical ? "\n_Requires acknowledgement._" : "");
-                    // A failed push must never swallow the alert — it is already durable in the store.
-                    try { await push(body); } catch (Exception ex) { log?.Invoke($"alert push failed: {ex.Message}"); }
                 }
-                return alert;
             }
             finally { raiseLock.Release(); }
+
+            // The alert is already durable. The push goes out after the lock is released and is not
+            // awaited, so a slow or stalled Discord never holds up the next raise or its caller.
+            if (body is { } text) _ = Task.Run(() => PushAsync(text));
+            return alert;
+        }
+
+        private async Task PushAsync(string body)
+        {
+            try { await push!(body).WaitAsync(PushTimeout); }
+            catch (TimeoutException) { log?.Invoke($"alert push abandoned after {PushTimeout.TotalSeconds:F0}s"); }
+            catch (Exception ex) { log?.Invoke($"alert push failed: {ex.Message}"); }
         }
 
         public Task<Alert> CriticalAsync(string category, string title, string message, string? dedupeKey = null,

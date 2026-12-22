@@ -13,7 +13,8 @@ namespace Omnipotent.Services.OmniTrader.Ledger
     ///
     /// It never silently "fixes" the ledger to match the broker: a difference becomes a classified
     /// break, corrections are posted as new entries, and material breaks block new automated exposure
-    /// until a human clears them.
+    /// until a human clears them. Clearing a position break takes the venue's quantity onto the book
+    /// with such an entry; otherwise the next sweep would find the same difference again.
     /// </summary>
     public sealed class ReconciliationService
     {
@@ -30,6 +31,17 @@ namespace Omnipotent.Services.OmniTrader.Ledger
 
         public DateTime? LastRunUtc { get; private set; }
         public ReconciliationRun? LastRun { get; private set; }
+
+        /// <summary>The strategy engine's live sessions, which trade the same accounts from their own
+        /// order book. Null when no engine runs alongside the firm layer.</summary>
+        public IEngineActivity? Engine { get; set; }
+
+        /// <summary>How far back an engine session's orders on an instrument explain a change in the
+        /// venue's holding of it (a close leg can rest for days before it fills).</summary>
+        public static readonly TimeSpan EngineAttributionWindow = TimeSpan.FromDays(30);
+
+        /// <summary>How long after a fill or submission a difference is put down to timing.</summary>
+        private static readonly TimeSpan TimingWindow = TimeSpan.FromMinutes(5);
 
         public ReconciliationService(
             VenueRegistry venues, InstrumentMaster instruments, FirmLedger ledger,
@@ -99,13 +111,30 @@ namespace Omnipotent.Services.OmniTrader.Ledger
                 .Where(b => b.Venue == adapter.Venue && b.Environment == adapter.Environment)
                 .ToList();
 
+            // A difference first seen just after a fill is recorded as timing. If it is still there once
+            // timing no longer explains it, it is a new, material finding and not a repeat of that row.
+            foreach (var identity in run.Breaks.Where(b => b.Material).Select(BreakIdentity).ToList())
+            {
+                var same = openHere.Where(o => BreakIdentity(o).Equals(identity, StringComparison.OrdinalIgnoreCase)).ToList();
+                if (same.Any(o => o.Material)) continue;
+                foreach (var timing in same)
+                {
+                    await repo.ResolveBreakAsync(timing.Id, "no longer explained by timing (by reconciliation)", ct);
+                    openHere.Remove(timing);
+                }
+            }
+
             int duplicates = run.Breaks.RemoveAll(b =>
                 openHere.Any(o => BreakIdentity(o).Equals(BreakIdentity(b), StringComparison.OrdinalIgnoreCase)));
             run.SuppressedDuplicates = duplicates;
+            // A re-detected condition writes no new row, but its open break is still there and still
+            // material; dropping it from the count read as "all clear" and resolved the alert.
+            run.CarriedMaterialBreaks = openHere.Count(o => o.Material && detected.Contains(BreakIdentity(o)));
+            int freshMaterial = run.Breaks.Count(b => b.Material);
 
             foreach (var stale in openHere.Where(b => ShouldRetire(b, run.CheckedKinds, detected)))
             {
-                await ResolveBreakAsync(stale.Id, "condition no longer present at the venue", "reconciliation", ct);
+                await CloseBreakAsync(stale.Id, "condition no longer present at the venue", "reconciliation", ct);
                 run.AutoResolved++;
                 log?.Invoke($"auto-resolved {stale.Kind} break on {stale.Subject}: no longer detected");
             }
@@ -123,8 +152,11 @@ namespace Omnipotent.Services.OmniTrader.Ledger
                     dedupeKey: $"recon-break:{adapter.Venue}:{adapter.Environment}",
                     recoveryHint: "Review the breaks on the Portfolio page and resolve or explain each one.",
                     ct: ct);
-                emergency.EnterSafeMode($"{run.MaterialBreaks} unresolved reconciliation break(s) at {adapter.Venue}",
-                    "reconciliation", automatic: true);
+                // Safe mode trips on a newly found break. One already open tripped it when it was
+                // found; if the operator has since cleared safe mode, that was their decision.
+                if (freshMaterial > 0)
+                    emergency.EnterSafeMode($"{run.MaterialBreaks} unresolved reconciliation break(s) at {adapter.Venue}",
+                        "reconciliation", automatic: true);
             }
             else
             {
@@ -186,6 +218,11 @@ namespace Omnipotent.Services.OmniTrader.Ledger
                 if (known != null) continue;
                 if (!string.IsNullOrWhiteSpace(snapshot.ClientReference)
                     && await orderRepo.GetByClientReferenceAsync(snapshot.ClientReference!, ct) != null) continue;
+                // A close leg the venue spawned from an entry the firm placed.
+                if (!string.IsNullOrWhiteSpace(snapshot.ParentVenueOrderId)
+                    && await orderRepo.GetByVenueOrderIdAsync(snapshot.ParentVenueOrderId!, ct) != null) continue;
+                // Live engine sessions keep their orders in their own table, not firm_orders.
+                if (Engine != null && await Engine.OwnsOrderAsync(snapshot, ct)) continue;
 
                 run.Breaks.Add(new ReconciliationBreak
                 {
@@ -205,19 +242,14 @@ namespace Omnipotent.Services.OmniTrader.Ledger
 
         private async Task ReconcilePositionsAsync(IVenueAdapter adapter, ReconciliationRun run, CancellationToken ct)
         {
-            IReadOnlyList<VenuePositionSnapshot> venuePositions;
-            try { venuePositions = await adapter.GetPositionsAsync(ct); }
+            // Taken before the venue is read: see CheckPendingOrdersAsync.
+            var pendingBefore = await PendingFirmOrdersAsync(adapter, null, ct);
+
+            Dictionary<string, decimal> venueByInstrument, venueMarks;
+            try { (venueByInstrument, venueMarks) = await ReadVenuePositionsAsync(adapter, ct); }
             catch (Exception ex) { run.Error = ex.Message; return; }
 
             run.CheckedKinds.Add(BreakKind.Position);
-
-            var venueByInstrument = new Dictionary<string, decimal>(StringComparer.OrdinalIgnoreCase);
-            foreach (var p in venuePositions)
-            {
-                var instrument = instruments.Resolve(p.VenueSymbol, adapter.Venue);
-                string id = instrument?.Id ?? p.VenueSymbol;
-                venueByInstrument[id] = venueByInstrument.TryGetValue(id, out var q) ? q + p.Quantity : p.Quantity;
-            }
 
             var internalPositions = ledger.Positions
                 .Where(p => p.Venue == adapter.Venue && p.Environment == adapter.Environment)
@@ -231,6 +263,24 @@ namespace Omnipotent.Services.OmniTrader.Ledger
                 decimal difference = position.Quantity - venueQty;
                 if (Math.Abs(difference) <= Tolerance(position.Quantity)) continue;
 
+                var classification = await ClassifyPositionBreakAsync(adapter, position.InstrumentId, ct);
+                string? explanation = classification == BreakClassification.Timing
+                    ? null : await ExternalExplanationAsync(adapter, position, ct);
+                var pending = explanation == null
+                    ? PendingOrders.Unproven : await CheckPendingOrdersAsync(adapter, position.InstrumentId, pendingBefore, ct);
+                if (pending == PendingOrders.Settling) classification = BreakClassification.Timing;
+                if (pending == PendingOrders.Accounted)
+                {
+                    decimal before = position.Quantity;
+                    decimal? price = await MarkForAsync(adapter, position, venueMarks, ct);
+                    await ledger.AdoptExternalHoldingAsync(adapter.Venue, adapter.Environment,
+                        position.InstrumentId, position.Exposure, venueQty, price, ct,
+                        note: $"Aligned {position.InstrumentId} to the {adapter.Venue} quantity ({before} → {venueQty}): {explanation}.");
+                    run.Aligned++;
+                    log?.Invoke($"aligned {position.InstrumentId} {before} → {venueQty} at {adapter.Venue}: {explanation}");
+                    continue;
+                }
+
                 run.Breaks.Add(new ReconciliationBreak
                 {
                     Id = Guid.NewGuid().ToString("N"),
@@ -238,12 +288,14 @@ namespace Omnipotent.Services.OmniTrader.Ledger
                     Venue = adapter.Venue,
                     Environment = adapter.Environment,
                     Kind = BreakKind.Position,
-                    Classification = await ClassifyPositionBreakAsync(adapter, position.InstrumentId, ct),
+                    Classification = classification,
                     Subject = position.InstrumentId,
                     InternalValue = position.Quantity,
                     VenueValue = venueQty,
                     Detail = $"Internal position {position.Quantity} vs {adapter.Venue} {venueQty} "
                            + $"(difference {difference})."
+                           + (pending == PendingOrders.Settling
+                               ? $" Not aligned yet, a firm order on it is still being settled: {explanation}." : "")
                 });
             }
 
@@ -254,7 +306,6 @@ namespace Omnipotent.Services.OmniTrader.Ledger
             // produced a screen full of red that said nothing except "you own things", and it
             // tripped safe mode for the crime of holding assets. What the platform actually needs to
             // know is that the holding exists, which is what adoption records.
-            string accountId = $"{adapter.Venue}-{adapter.Environment}".ToLowerInvariant();
             foreach (var (instrumentId, qty) in venueByInstrument)
             {
                 if (qty == 0m) continue;
@@ -273,7 +324,7 @@ namespace Omnipotent.Services.OmniTrader.Ledger
                 }
 
                 var instrument = instruments.Get(instrumentId);
-                bool changed = await ledger.AdoptExternalHoldingAsync(accountId, adapter.Venue, adapter.Environment,
+                bool changed = await ledger.AdoptExternalHoldingAsync(adapter.Venue, adapter.Environment,
                     instrumentId, instrument?.Exposure ?? ExposureKind.Inventory, qty, mark > 0m ? mark : null, ct);
                 if (changed)
                 {
@@ -281,6 +332,37 @@ namespace Omnipotent.Services.OmniTrader.Ledger
                     log?.Invoke($"adopted {qty} {instrumentId} already held at {adapter.Venue}");
                 }
             }
+        }
+
+        /// <summary>The venue's holdings by canonical instrument, with the marks it reported for them.</summary>
+        private async Task<(Dictionary<string, decimal> Quantities, Dictionary<string, decimal> Marks)> ReadVenuePositionsAsync(
+            IVenueAdapter adapter, CancellationToken ct)
+        {
+            var quantities = new Dictionary<string, decimal>(StringComparer.OrdinalIgnoreCase);
+            var marks = new Dictionary<string, decimal>(StringComparer.OrdinalIgnoreCase);
+            foreach (var p in await adapter.GetPositionsAsync(ct))
+            {
+                var instrument = instruments.Resolve(p.VenueSymbol, adapter.Venue);
+                string id = instrument?.Id ?? p.VenueSymbol;
+                quantities[id] = quantities.TryGetValue(id, out var q) ? q + p.Quantity : p.Quantity;
+                if (p.MarkPrice is > 0m) marks[id] = p.MarkPrice.Value;
+            }
+            return (quantities, marks);
+        }
+
+        /// <summary>The price to align a position at: what the venue says now. The book's own mark is the
+        /// last resort, because after a restart it is only the price of the last replayed entry.</summary>
+        private async Task<decimal?> MarkForAsync(IVenueAdapter adapter, FirmPosition position,
+            IReadOnlyDictionary<string, decimal> venueMarks, CancellationToken ct)
+        {
+            if (venueMarks.TryGetValue(position.InstrumentId, out var reported)) return reported;
+            try
+            {
+                decimal latest = await adapter.GetLatestPriceAsync(instruments.VenueSymbolFor(position.InstrumentId, adapter.Venue), ct);
+                if (latest > 0m) return latest;
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested) { log?.Invoke($"no {adapter.Venue} price for {position.InstrumentId}: {ex.Message}"); }
+            return position.MarkPrice;
         }
 
         /// <summary>Holdings worth less than this in their quote currency are ignored rather than
@@ -297,6 +379,10 @@ namespace Omnipotent.Services.OmniTrader.Ledger
 
             await accountRepo.RecordSnapshotAsync(account, ct);
             run.Checked++;
+
+            // The simulator starts from a play balance that the ledger never booked, so its cash and the
+            // ledger's flows always differ by at least that much and nothing could ever clear it.
+            if (adapter.Venue == VenueId.Internal) return;
 
             // The internal cash figure is only meaningful once the platform has actually traded the
             // account; before that a difference is expected, not a break.
@@ -326,11 +412,95 @@ namespace Omnipotent.Services.OmniTrader.Ledger
         /// settlement timing; anything older needs a human's attention.</summary>
         private async Task<BreakClassification> ClassifyPositionBreakAsync(IVenueAdapter adapter, string instrumentId, CancellationToken ct)
         {
-            var recent = await orderRepo.ListFilledSinceAsync(DateTime.UtcNow.AddMinutes(-5), ct);
+            var recent = await orderRepo.ListFilledSinceAsync(DateTime.UtcNow - TimingWindow, ct);
             bool recentlyTraded = recent.Any(o => string.Equals(o.InstrumentId, instrumentId, StringComparison.OrdinalIgnoreCase)
                                                && o.Venue == adapter.Venue);
             return recentlyTraded ? BreakClassification.Timing : BreakClassification.Unexplained;
         }
+
+        /// <summary>
+        /// Why a position difference is not the firm's to explain, or null when it is. A holding the
+        /// firm only ever adopted follows the venue, as adoption itself does; and a live engine session
+        /// trades the same account from its own book, so its fills (and the venue's close legs of its
+        /// entries) move the venue quantity without any firm order. Either way the book is aligned with
+        /// a recorded entry rather than accused every sweep with no way to clear it. The paper simulator is
+        /// the firm's own: if its book was lost or reset there is no outside truth to disagree with.
+        /// </summary>
+        private async Task<string?> ExternalExplanationAsync(IVenueAdapter adapter, FirmPosition position, CancellationToken ct)
+        {
+            if (adapter.Venue == VenueId.Internal)
+                return "the paper simulator no longer holds what the ledger recorded";
+
+            if (!ledger.HasPlatformFills(position.AccountId, position.InstrumentId))
+                return "an adopted holding the platform never traded, changed at the venue";
+            if (Engine != null && await Engine.TradedSinceAsync(adapter.Venue, position.InstrumentId,
+                    DateTime.UtcNow - EngineAttributionWindow, ct))
+                return "a live engine session trades this instrument on the same account";
+            return null;
+        }
+
+        private enum PendingOrders
+        {
+            /// <summary>Every fill in the venue's reported quantity is booked, so the position can be aligned.</summary>
+            Accounted,
+            /// <summary>A fill or submission is in progress. Look again on the next sweep.</summary>
+            Settling,
+            /// <summary>The venue cannot say what became of an order, so its fill may be the difference.</summary>
+            Unproven
+        }
+
+        /// <summary>
+        /// Whether the firm's own open orders on an instrument could be behind a position difference.
+        /// Aligning to a quantity that contains a fill we have not booked would count that fill twice.
+        /// <paramref name="before"/> was listed before the venue's positions were read, so an order the
+        /// venue still reports at the same filled quantity cannot have moved them in between: a limit
+        /// order that only rests holds nothing up.
+        /// </summary>
+        private async Task<PendingOrders> CheckPendingOrdersAsync(IVenueAdapter adapter, string instrumentId,
+            IReadOnlyCollection<FirmOrder> before, CancellationToken ct)
+        {
+            if (adapter.Venue == VenueId.Internal) return PendingOrders.Accounted;
+
+            var pending = before.Where(o => string.Equals(o.InstrumentId, instrumentId, StringComparison.OrdinalIgnoreCase)).ToList();
+            var now = await PendingFirmOrdersAsync(adapter, instrumentId, ct);
+            if (now.Any(o => o.State == FirmOrderState.Unknown)) return PendingOrders.Unproven;
+
+            var result = now.All(o => pending.Any(p => p.Id == o.Id)) ? PendingOrders.Accounted : PendingOrders.Settling;
+            IReadOnlyList<VenueOrderSnapshot>? working = null;
+            foreach (var order in pending)
+            {
+                VenueOrderSnapshot? snapshot;
+                try
+                {
+                    snapshot = (await adapter.QueryOrdersAsync(new[] { order.VenueOrderId ?? order.ClientReference }, ct)).FirstOrDefault();
+                    // Some venues answer by reference only for a short while, but still list the order.
+                    snapshot ??= (working ??= await adapter.GetWorkingOrdersAsync(ct)).FirstOrDefault(w =>
+                        w.VenueOrderId == order.VenueOrderId || w.ClientReference == order.ClientReference);
+                }
+                catch (Exception ex) when (!ct.IsCancellationRequested)
+                {
+                    log?.Invoke($"{adapter.Venue} could not be asked about {order.ClientReference}: {ex.Message}");
+                    result = PendingOrders.Settling;
+                    continue;
+                }
+
+                if (snapshot == null)
+                {
+                    if ((order.SubmittedUtc ?? order.CreatedUtc) < DateTime.UtcNow - TimingWindow) return PendingOrders.Unproven;
+                    result = PendingOrders.Settling;
+                }
+                else if (snapshot.FilledQuantity != order.FilledQuantity) result = PendingOrders.Settling;
+            }
+            return result;
+        }
+
+        /// <summary>Firm orders on an instrument (null = any) that are still working or have an unproven outcome.</summary>
+        private async Task<List<FirmOrder>> PendingFirmOrdersAsync(IVenueAdapter adapter, string? instrumentId, CancellationToken ct)
+            => (await orderRepo.ListOpenAsync(ct)).Concat(await orderRepo.ListUnknownAsync(ct))
+                .Where(o => o.Venue == adapter.Venue && o.Environment == adapter.Environment
+                         && (instrumentId == null || string.Equals(o.InstrumentId, instrumentId, StringComparison.OrdinalIgnoreCase)))
+                .DistinctBy(o => o.Id)
+                .ToList();
 
         /// <summary>What makes two breaks "the same condition" for deduplication.</summary>
         public static string BreakIdentity(ReconciliationBreak b)
@@ -370,9 +540,49 @@ namespace Omnipotent.Services.OmniTrader.Ledger
             return collapsed;
         }
 
-        /// <summary>Reclassify or resolve a break. Explaining a break is a recorded human judgement,
-        /// not an edit to the ledger.</summary>
+        /// <summary>Resolve a break on an operator's word. Explaining a position break accepts the venue's
+        /// quantity: it goes onto the book as a new entry carrying the explanation and who gave it, so the
+        /// next sweep finds no difference. Other kinds are only closed.</summary>
         public async Task<bool> ResolveBreakAsync(string breakId, string resolution, string who, CancellationToken ct = default)
+        {
+            var open = (await repo.ListOpenBreaksAsync(ct)).FirstOrDefault(b => b.Id == breakId);
+            if (open is { Kind: BreakKind.Position }) await AcceptVenueQuantityAsync(open, resolution, who, ct);
+            return await CloseBreakAsync(breakId, resolution, who, ct);
+        }
+
+        private async Task AcceptVenueQuantityAsync(ReconciliationBreak open, string resolution, string who, CancellationToken ct)
+        {
+            var position = ledger.GetPosition(FirmLedger.AccountFor(open.Venue, open.Environment), open.Subject);
+            if (position == null || position.Quantity == 0m) return;
+
+            decimal? venueQty = null, price = position.MarkPrice;
+            if (venues.Resolve(open.Venue, open.Environment) is { } adapter)
+            {
+                // Fills the venue already reports are booked first, or they would be counted again later.
+                foreach (var order in await PendingFirmOrdersAsync(adapter, open.Subject, ct))
+                    await orders.ReconcileOrderAsync(order, adapter, ct);
+                try
+                {
+                    var (quantities, marks) = await ReadVenuePositionsAsync(adapter, ct);
+                    venueQty = quantities.TryGetValue(open.Subject, out var q) ? q : 0m;
+                    price = await MarkForAsync(adapter, position, marks, ct);
+                }
+                catch (Exception ex) when (!ct.IsCancellationRequested)
+                {
+                    log?.Invoke($"{open.Venue} could not be read while resolving {open.Subject}, using its last reported quantity: {ex.Message}");
+                }
+            }
+            if ((venueQty ?? position.VenueQuantity ?? open.VenueValue) is not { } target) return;
+
+            decimal before = position.Quantity;
+            if (Math.Abs(before - target) <= Tolerance(before)) return;
+            await ledger.AdoptExternalHoldingAsync(open.Venue, open.Environment, open.Subject, position.Exposure,
+                target, price, ct,
+                note: $"Aligned {open.Subject} to the {open.Venue} quantity ({before} → {target}): break resolved by {who}: {resolution}");
+            log?.Invoke($"aligned {open.Subject} {before} → {target} at {open.Venue}: break resolved by {who}: {resolution}");
+        }
+
+        private async Task<bool> CloseBreakAsync(string breakId, string resolution, string who, CancellationToken ct)
         {
             await repo.ResolveBreakAsync(breakId, $"{resolution} (by {who})", ct);
             int remaining = await ledger.CountMaterialBreaksAsync(ct);

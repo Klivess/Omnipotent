@@ -112,6 +112,39 @@ namespace Omnipotent.Services.OmniTrader.Persistence
             return (await cmd.ExecuteScalarAsync(ct)) != null;
         }
 
+        /// <summary>A live deployment's order matching any of the venue order ids or the client
+        /// reference. Reconciliation uses it to tell engine orders resting at the venue from ones
+        /// nobody on the platform placed.</summary>
+        public async Task<OrderRecord?> FindLiveAsync(IEnumerable<string?> exchangeOrderIds, string? intentId, CancellationToken ct = default)
+        {
+            var ids = exchangeOrderIds.Where(s => !string.IsNullOrWhiteSpace(s)).Select(s => s!).Distinct().ToList();
+            if (ids.Count == 0 && string.IsNullOrWhiteSpace(intentId)) return null;
+            await using var conn = await db.OpenAsync(ct);
+            await using var cmd = conn.CreateCommand();
+            var names = ids.Select((_, i) => $"$x{i}").ToList();
+            for (int i = 0; i < ids.Count; i++) cmd.Parameters.AddWithValue(names[i], ids[i]);
+            string byExchange = ids.Count == 0 ? "0" : $"o.exchange_order_id IN ({string.Join(",", names)})";
+            cmd.CommandText = $@"SELECT o.* FROM orders o JOIN deployments d ON d.id = o.deployment_id
+                WHERE d.mode = 'live' AND ({byExchange} OR ($i IS NOT NULL AND o.intent_id = $i)) LIMIT 1";
+            cmd.Parameters.AddWithValue("$i", string.IsNullOrWhiteSpace(intentId) ? DBNull.Value : intentId);
+            await using var reader = await cmd.ExecuteReaderAsync(ct);
+            return await reader.ReadAsync(ct) ? Map(reader) : null;
+        }
+
+        /// <summary>Symbols live deployments have sent orders to the exchange for since a point in time.</summary>
+        public async Task<List<string>> ListLiveSymbolsSinceAsync(DateTime sinceUtc, CancellationToken ct = default)
+        {
+            await using var conn = await db.OpenAsync(ct);
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = @"SELECT DISTINCT o.symbol FROM orders o JOIN deployments d ON d.id = o.deployment_id
+                WHERE d.mode = 'live' AND o.exchange_order_id IS NOT NULL AND o.placed_utc >= $s";
+            cmd.Parameters.AddWithValue("$s", sinceUtc.ToUniversalTime().ToString("o"));
+            await using var reader = await cmd.ExecuteReaderAsync(ct);
+            var symbols = new List<string>();
+            while (await reader.ReadAsync(ct)) symbols.Add(reader.GetString(0));
+            return symbols;
+        }
+
         private static OrderRecord Map(SqliteDataReader r) => new OrderRecord
         {
             Id = r.GetString(r.GetOrdinal("id")),
