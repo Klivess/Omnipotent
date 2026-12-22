@@ -74,8 +74,16 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Monitors
         public override async Task<IReadOnlyList<TacticOutput>> RunAsync(TacticRunContext context)
         {
             if (await DeleteIfAskedAsync(context).ConfigureAwait(false) is { } deleted) return deleted;
-            var rule = await Module.SavePersonRuleAsync(context.Input.Param<string>("watchId"), context.Input.Param<string>("name"), Ids(context.Input, SelectionKind.Person),
-                context.Input.Param<int?>("absenceDays"), Ids(context.Input, SelectionKind.Guild), context.Actor, context.Cancellation).ConfigureAwait(false);
+            MonitorRuleDto rule;
+            try
+            {
+                rule = await Module.SavePersonRuleAsync(context.Input.Param<string>("watchId"), context.Input.Param<string>("name"), Ids(context.Input, SelectionKind.Person),
+                    context.Input.Param<int?>("absenceDays"), Ids(context.Input, SelectionKind.Guild), context.Actor, context.Cancellation).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is ArgumentException or KeyNotFoundException)
+            {
+                throw new TacticRefusedException(ex.Message);
+            }
             var events = Module.Events("person_activity", rule.WatchId, 20).Items;
             return new TacticOutput[]
             {

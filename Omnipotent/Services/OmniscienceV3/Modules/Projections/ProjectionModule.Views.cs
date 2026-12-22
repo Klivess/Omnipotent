@@ -87,12 +87,10 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Projections
             using (var corpus = Context.Stores.Corpus.OpenRead())
             {
                 displayName = DisplayName(corpus, person);
-                isSelf = corpus.Scalar<long>(null, """
-                    SELECT COUNT(*) FROM persons p LEFT JOIN person_canonical pc ON pc.person_id=p.person_id WHERE COALESCE(pc.canonical_id, p.person_id)=$p AND p.is_self=1
-                    """, ("$p", person)) > 0;
-                identities = corpus.Query(null, """
-                    SELECT i.identity_id, i.platform, i.kind, i.first_seen_ms, i.last_seen_ms FROM identities i LEFT JOIN person_canonical pc ON pc.person_id=i.person_id
-                    WHERE COALESCE(pc.canonical_id, i.person_id)=$p ORDER BY i.first_seen_ms
+                isSelf = corpus.Scalar<long>(null, $"SELECT COUNT(*) FROM persons WHERE person_id IN ({RollupModule.PersonIdsSql}) AND is_self=1", ("$p", person)) > 0;
+                identities = corpus.Query(null, $"""
+                    SELECT i.identity_id, i.platform, i.kind, i.first_seen_ms, i.last_seen_ms FROM identities i
+                    WHERE i.person_id IN ({RollupModule.PersonIdsSql}) ORDER BY i.first_seen_ms, i.rowid
                     """, r => new IdentitySummaryDto(r.GetString(0), r.GetString(1), r.GetString(2), r.GetInt64(3), r.GetInt64(4)), ("$p", person));
                 names = identities.SelectMany(i => corpus.Query(null, "SELECT name_kind, value, valid_from_ms, valid_to_ms FROM identity_names WHERE identity_id=$i ORDER BY valid_from_ms",
                     r => new NameSpanDto(r.GetString(0), r.GetString(1), i.Platform, r.GetInt64(2), r.GetInt64OrNull(3)), ("$i", i.IdentityId))).Take(100).ToList();

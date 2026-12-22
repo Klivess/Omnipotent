@@ -73,7 +73,11 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Monitors
                 {
                     // An FTS5 phrase: the words in order; the phrase is data, never query syntax.
                     args.Add(("$q", "\"" + d.Phrase.Replace("\"", "\"\"") + "\""));
-                    hits = corpus.Query(null, Select + "WHERE m.rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH $q) AND " + string.Join(" AND ", where) + " LIMIT 200000",
+                    // Only the index's entries from the window's first stored message on are looked up, not every match there
+                    // ever was; past the limit it is the oldest matches that are left out, never today's.
+                    args.Add(("$first", corpus.Scalar<long?>(null, "SELECT MIN(rowid) FROM messages INDEXED BY ix_messages_time WHERE sent_at_ms >= $f", args[0]) ?? long.MaxValue));
+                    hits = corpus.Query(null, Select + "WHERE m.rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH $q AND rowid >= $first) AND " + string.Join(" AND ", where)
+                                              + " ORDER BY +m.sent_at_ms DESC LIMIT 200000",
                         r => (Id: r.GetString(0), At: r.GetInt64(1), Live: r.GetInt64(2) == 1, Author: r.GetString(3)), args.ToArray()).Where(x => !off.Author(x.Author)).Select(x => (x.Id, x.At, x.Live)).ToList();
                 }
                 else

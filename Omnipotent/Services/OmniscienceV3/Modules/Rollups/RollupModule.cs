@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.Json;
+using Microsoft.Data.Sqlite;
 using Omnipotent.Services.OmniscienceV3.Kernel.Jobs;
 using Omnipotent.Services.OmniscienceV3.Kernel.Modules;
 using Omnipotent.Services.OmniscienceV3.Modules.Classification;
@@ -250,10 +251,12 @@ CREATE TABLE rollup_state(
         }
 
         internal Task SetStateAsync<T>(string key, T value, CancellationToken ct) =>
-            Context.Stores.Intel.WriteAsync((c, tx) => c.Exec(tx, """
-                INSERT INTO rollup_state(key, value_json, updated_at_ms) VALUES($k,$v,$t)
-                ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at_ms=excluded.updated_at_ms
-                """, ("$k", key), ("$v", JsonSerializer.Serialize(value, KernelJson.Options)), ("$t", Context.Clock.NowMs)), ct);
+            Context.Stores.Intel.WriteAsync((c, tx) => PutState(c, tx, key, value), ct);
+
+        private int PutState<T>(SqliteConnection c, SqliteTransaction tx, string key, T value) => c.Exec(tx, """
+            INSERT INTO rollup_state(key, value_json, updated_at_ms) VALUES($k,$v,$t)
+            ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at_ms=excluded.updated_at_ms
+            """, ("$k", key), ("$v", JsonSerializer.Serialize(value, KernelJson.Options)), ("$t", Context.Clock.NowMs));
 
         internal int? ActiveLabelset()
         {

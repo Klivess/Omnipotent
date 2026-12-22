@@ -31,7 +31,9 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Monitors
             }
             var personRules = LoadRules<PersonRuleDefinition>(PersonRuleKind).Where(r => r.Enabled).ToList();
             bool newPeople = Context.Settings.Get("monitors.new_people.enabled", true);
-            var rulesByPerson = personRules.SelectMany(r => r.Definition.Persons.Select(p => (Person: p, Rule: r))).GroupBy(x => x.Person, StringComparer.Ordinal)
+            // By who the watched people are now: someone merged into another person since the watch was saved writes as that person.
+            var rulesByPerson = personRules.SelectMany(r => r.Definition.Persons.Select(Context.Policy.Canonical).Distinct(StringComparer.Ordinal).Select(p => (Person: p, Rule: r)))
+                .GroupBy(x => x.Person, StringComparer.Ordinal)
                 .ToDictionary(g => g.Key, g => g.Select(x => x.Rule).ToList(), StringComparer.Ordinal);
             int looked = 0, fired = 0;
             HashSet<string> self;

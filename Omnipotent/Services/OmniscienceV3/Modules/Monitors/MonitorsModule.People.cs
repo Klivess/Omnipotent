@@ -47,20 +47,24 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Monitors
                     }
             }
 
-            // Klives's circle: who is in it now that was not at the last look.
+            // Klives's circle: who is in it now that was not at the last look. A read that finds nobody (the weekly analytics
+            // have not run, or left him out this time) says nothing about who left, so what is remembered stays; and the first
+            // circle ever seen is learned, whenever that is.
             HashSet<string> before;
             using (var c = Context.Stores.Intel.OpenRead()) before = c.Query(null, "SELECT person_id FROM mon_circle", r => r.GetString(0)).ToHashSet(StringComparer.Ordinal);
             var arrived = members.Where(m => !before.Contains(m)).ToList();
-            await Context.Stores.Intel.WriteAsync((c, tx) =>
-            {
-                c.Exec(tx, "DELETE FROM mon_circle");
-                foreach (string m in members) c.Exec(tx, "INSERT INTO mon_circle(person_id, community_id, since_ms) VALUES($p,$c,$n)", ("$p", m), ("$c", community), ("$n", now));
-            }, ct).ConfigureAwait(false);
-            if (!first)
+            if (!first && before.Count > 0)
                 foreach (string person in arrived)
                     if (await FireAsync($"x46|circle|{person}|{KlivesDay(now)}", "new_person", null, person, null, null, now,
                             new { trigger = "joined_circle", communityId = community, circleSize = members.Count }, NoticeSeverity.Attention, true, ct).ConfigureAwait(false))
                         joined++;
+            // Remembered once told, so that a pass that fails half-way finds the rest again.
+            if (members.Count > 0)
+                await Context.Stores.Intel.WriteAsync((c, tx) =>
+                {
+                    c.Exec(tx, "DELETE FROM mon_circle");
+                    foreach (string m in members) c.Exec(tx, "INSERT INTO mon_circle(person_id, community_id, since_ms) VALUES($p,$c,$n)", ("$p", m), ("$c", community), ("$n", now));
+                }, ct).ConfigureAwait(false);
 
             // Newcomers rising fast in a community: once per person and place.
             var seen = new HashSet<string>(StringComparer.Ordinal);
@@ -71,12 +75,11 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Monitors
             {
                 string key = $"rising|{x.Kind}|{x.Id}|{x.Person}";
                 if (seen.Contains(key)) continue;
-                await Context.Stores.Intel.WriteAsync((c, tx) => c.Exec(tx, "INSERT OR IGNORE INTO mon_seen(seen_key, person_id, at_ms) VALUES($k,$p,$n)", ("$k", key), ("$p", x.Person), ("$n", now)), ct)
-                    .ConfigureAwait(false);
-                if (first) continue;
-                if (await FireAsync("x46|" + key, "new_person", null, x.Person, x.Kind == "guild" ? x.Id : null, x.Kind == "conversation" ? x.Id : null, now,
+                if (!first && await FireAsync("x46|" + key, "new_person", null, x.Person, x.Kind == "guild" ? x.Id : null, x.Kind == "conversation" ? x.Id : null, now,
                         new { trigger = "rising_newcomer", scopeKind = x.Kind, scopeId = x.Id, recent = x.Recent, firstDay = x.FirstDay }, NoticeSeverity.Info, true, ct).ConfigureAwait(false))
                     rising++;
+                await Context.Stores.Intel.WriteAsync((c, tx) => c.Exec(tx, "INSERT OR IGNORE INTO mon_seen(seen_key, person_id, at_ms) VALUES($k,$p,$n)", ("$k", key), ("$p", x.Person), ("$n", now)), ct)
+                    .ConfigureAwait(false);
             }
             if (first) await Context.Stores.Intel.WriteAsync((c, tx) => SetState(c, tx, "people_initialised", 1), ct).ConfigureAwait(false);
             return Json(new { joined, rising, learned = first });

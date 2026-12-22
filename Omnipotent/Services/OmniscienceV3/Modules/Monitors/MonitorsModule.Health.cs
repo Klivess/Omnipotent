@@ -171,33 +171,31 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Monitors
             using (var c = Context.Stores.Intel.OpenRead())
                 foreach (var (id, first, resolved) in c.Query(null, "SELECT issue_id, first_ms, resolved_ms FROM mon_health", r => (r.GetString(0), r.GetInt64(1), r.GetInt64OrNull(2))))
                     open[id] = (first, resolved);
-            var told = new List<(Issue Issue, long First)>();
+            bool IsOpen(Issue issue) => open.TryGetValue(issue.Id, out var row) && row.Resolved == null;
             await Context.Stores.Intel.WriteAsync((c, tx) =>
             {
                 var current = issues.Select(i => i.Id).ToHashSet(StringComparer.Ordinal);
-                foreach (var issue in issues)
-                {
-                    string detail = Json(issue.Detail);
-                    if (open.TryGetValue(issue.Id, out var row) && row.Resolved == null)
-                        c.Exec(tx, "UPDATE mon_health SET detail_json=$d, severity=$s, last_ms=$n WHERE issue_id=$i", ("$d", detail), ("$s", issue.Severity), ("$n", now), ("$i", issue.Id));
-                    else
-                    {
-                        c.Exec(tx, """
-                            INSERT INTO mon_health(issue_id, kind, subject, detail_json, severity, first_ms, last_ms, resolved_ms) VALUES($i,$k,$sub,$d,$s,$n,$n,NULL)
-                            ON CONFLICT(issue_id) DO UPDATE SET detail_json=excluded.detail_json, severity=excluded.severity, first_ms=excluded.first_ms, last_ms=excluded.last_ms, resolved_ms=NULL
-                            """, ("$i", issue.Id), ("$k", issue.Kind), ("$sub", issue.Subject), ("$d", detail), ("$s", issue.Severity), ("$n", now));
-                        told.Add((issue, now));
-                    }
-                }
+                foreach (var issue in issues.Where(IsOpen))
+                    c.Exec(tx, "UPDATE mon_health SET detail_json=$d, severity=$s, last_ms=$n WHERE issue_id=$i", ("$d", Json(issue.Detail)), ("$s", issue.Severity), ("$n", now), ("$i", issue.Id));
                 foreach (var (id, row) in open.Where(o => o.Value.Resolved == null && !current.Contains(o.Key)))
                     c.Exec(tx, "UPDATE mon_health SET resolved_ms=$n WHERE issue_id=$i", ("$n", now), ("$i", id));
                 SetState(c, tx, "health_checked_ms", now);
             }, ct).ConfigureAwait(false);
             int notified = 0;
-            foreach (var (issue, first) in told)
-                if (await FireAsync($"x51|{issue.Id}|{first.ToString(CultureInfo.InvariantCulture)}", "data_health", null, null, null, null, now,
+            foreach (var issue in issues.Where(i => !IsOpen(i)))
+            {
+                // Told, then opened: an open problem is not told again, so one opened first and then not told never would be.
+                // The id is this opening's, whichever pass tells it: it changes only once the problem was opened and resolved, so
+                // a pass that failed after the notice was taken does not tell it again.
+                long lastResolved = open.TryGetValue(issue.Id, out var before) ? before.Resolved ?? 0 : 0;
+                if (await FireAsync($"x51|{issue.Id}|{lastResolved.ToString(CultureInfo.InvariantCulture)}", "data_health", null, null, null, null, now,
                         new { issueId = issue.Id, issue = issue.Kind, subject = issue.Subject, detail = issue.Detail }, issue.Severity, false, ct).ConfigureAwait(false))
                     notified++;
+                await Context.Stores.Intel.WriteAsync((c, tx) => c.Exec(tx, """
+                    INSERT INTO mon_health(issue_id, kind, subject, detail_json, severity, first_ms, last_ms, resolved_ms) VALUES($i,$k,$sub,$d,$s,$n,$n,NULL)
+                    ON CONFLICT(issue_id) DO UPDATE SET detail_json=excluded.detail_json, severity=excluded.severity, first_ms=excluded.first_ms, last_ms=excluded.last_ms, resolved_ms=NULL
+                    """, ("$i", issue.Id), ("$k", issue.Kind), ("$sub", issue.Subject), ("$d", Json(issue.Detail)), ("$s", issue.Severity), ("$n", now)), ct).ConfigureAwait(false);
+            }
             return Json(new { open = issues.Count, notified });
         }
 
