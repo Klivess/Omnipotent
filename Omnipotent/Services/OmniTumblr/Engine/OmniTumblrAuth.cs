@@ -46,6 +46,7 @@ namespace Omnipotent.Services.OmniTumblr.Engine
         private readonly ITumblrApi api;
         private readonly Func<DateTime> clock;
         private readonly ConcurrentDictionary<string, SemaphoreSlim> refreshLocks = new(StringComparer.Ordinal);
+        private readonly SemaphoreSlim callbackLock = new(1, 1);
 
         public OmniTumblrAuth(OmniTumblrStore store, ITumblrApi api, Func<DateTime> clock)
         {
@@ -317,6 +318,16 @@ namespace Omnipotent.Services.OmniTumblr.Engine
             });
             if (flow == null)
                 return Fail(null, "Authorization not recognised", "This authorization link has expired or was already used. Start again from the OmniTumblr page.");
+            // A browser may load the redirect twice (retry, prefetch) and its code works once: the second load waits
+            // for the first and reports how that went.
+            await callbackLock.WaitAsync(ct);
+            try { return await FinishFlowAsync(flow, query, code, oauthToken, verifier, error, ct); }
+            finally { callbackLock.Release(); }
+        }
+
+        private async Task<AuthCallbackResult> FinishFlowAsync(PendingAuthFlow flow, NameValueCollection query, string? code, string? oauthToken,
+            string? verifier, string? error, CancellationToken ct)
+        {
             if (flow.State != "pending")
                 return flow.State == "completed"
                     ? new AuthCallbackResult { Ok = true, FlowId = flow.FlowId, Title = "Already connected", Message = "This account was already connected. You can close this tab." }
@@ -434,6 +445,7 @@ namespace Omnipotent.Services.OmniTumblr.Engine
             {
                 if (s.Flows.TryGetValue(flowId, out var flow))
                 {
+                    if (flow.State != "pending") return; // already ended (completed, or expired meanwhile): that outcome stands
                     flow.State = "failed";
                     flow.Error = error;
                     flow.ConnectionId = connectionId;

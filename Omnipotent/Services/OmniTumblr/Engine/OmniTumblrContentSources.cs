@@ -134,14 +134,27 @@ namespace Omnipotent.Services.OmniTumblr.Engine
         private readonly IReelCatalog catalog;
         private readonly OmniTumblrMediaTools media;
         private readonly string libraryRoot;
-        private readonly ConcurrentDictionary<string, double?> durations = new(StringComparer.Ordinal);
+        /// <summary>Content key → its length, or null with the time to try reading it again.</summary>
+        private readonly ConcurrentDictionary<string, (double? Seconds, DateTime RetryUtc)> durations = new(StringComparer.Ordinal);
+        private const int MaxProbesPerCall = 40;
+        /// <summary>Each failure can take ffprobe's whole 30 s timeout, so one call gives up after a few.</summary>
+        private const int MaxFailedProbesPerCall = 5;
+        private static readonly TimeSpan RetryFailedProbeAfter = TimeSpan.FromHours(6);
 
         public OmniTumblrContentSources(IReelCatalog catalog, OmniTumblrMediaTools media, string libraryRoot)
         {
             this.catalog = catalog;
             this.media = media;
             this.libraryRoot = libraryRoot;
+            Probe = media.ProbeAsync;
+            ProbeToolMissing = () => media.ProbeToolMissing;
         }
+
+        /// <summary>How a clip's length is read (tests replace it).</summary>
+        internal Func<string, CancellationToken, Task<MediaProbe?>> Probe { get; set; }
+        internal Func<bool> ProbeToolMissing { get; set; }
+        /// <summary>Clips in a row whose length could not be read.</summary>
+        internal int FailedProbesInARow { get; private set; }
 
         public bool CatalogReady => catalog.IsReady;
 
@@ -163,35 +176,65 @@ namespace Omnipotent.Services.OmniTumblr.Engine
         /// Up to <paramref name="needed"/> candidates in the strategy's preferred order, excluding
         /// <paramref name="excluded"/> keys. Probes durations lazily, only for the candidates it returns.
         /// <paramref name="accept"/>, if given, has the last word on each candidate (the planner's repeat check).
+        /// Under a duration limit a clip whose length can't be read is passed over; <paramref name="outOfProbes"/> is
+        /// called when the search stopped short of one it had no probes left for, so calling again gets further.
+        /// A caller that does not pass it could not tell that from "nothing left", so its search has no probe budget
+        /// and goes on until enough clips fit, the list ends or <paramref name="ct"/> fires.
+        /// Only without ffprobe on the machine, when no length can ever be read, does the limit go unenforced.
+        /// A search cut off by <paramref name="ct"/> throws: a short list would read as "nothing left".
         /// </summary>
         public async Task<List<ContentCandidate>> FindCandidatesAsync(OmniTumblrStrategy strategy, string blogId,
             IReadOnlySet<string> excluded, int needed, DateTime nowUtc, CancellationToken ct,
-            Func<ContentCandidate, CancellationToken, Task<bool>>? accept = null)
+            Func<ContentCandidate, CancellationToken, Task<bool>>? accept = null, Action? outOfProbes = null)
         {
             var ordered = Enumerate(strategy, blogId, excluded, nowUtc);
             var picked = new List<ContentCandidate>();
             int maxDuration = strategy.Source == ContentSourceKind.MemeScraper ? strategy.MemeScraper.MaxDurationSeconds : 0;
-            int probed = 0;
+            int probed = 0, failed = 0;
+            bool budgeted = outOfProbes != null;
             foreach (var candidate in ordered)
             {
-                if (picked.Count >= needed || ct.IsCancellationRequested) break;
+                if (picked.Count >= needed) break;
+                ThrowIfCutOff(ct);
                 if (!File.Exists(candidate.FilePath)) continue;
                 if (candidate.Kind == PostKind.Video)
                 {
-                    if (!durations.TryGetValue(candidate.Key, out var duration) && probed < 40)
+                    bool looked = durations.TryGetValue(candidate.Key, out var known) && (known.Seconds != null || nowUtc < known.RetryUtc);
+                    double? duration = known.Seconds;
+                    if (!looked && (!budgeted || (probed < MaxProbesPerCall && failed < MaxFailedProbesPerCall)))
                     {
                         probed++;
-                        duration = (await media.ProbeAsync(candidate.FilePath, ct))?.DurationSeconds;
-                        durations[candidate.Key] = duration;
+                        duration = (await Probe(candidate.FilePath, ct))?.DurationSeconds;
+                        ThrowIfCutOff(ct); // a probe that was cut off says nothing about the clip
+                        looked = true;
+                        if (duration == null) failed++;
+                        FailedProbesInARow = duration == null ? FailedProbesInARow + 1 : 0;
+                        if (duration != null || !ProbeToolMissing()) durations[candidate.Key] = (duration, nowUtc + RetryFailedProbeAfter);
                     }
                     candidate.DurationSeconds = duration;
-                    if (maxDuration > 0 && duration is double d && d > maxDuration) continue;
+                    if (maxDuration > 0)
+                    {
+                        if (duration == null && !ProbeToolMissing())
+                        {
+                            if (looked) continue;
+                            outOfProbes?.Invoke();
+                            break;
+                        }
+                        if (duration > maxDuration) continue;
+                    }
                 }
                 try { candidate.Bytes = new FileInfo(candidate.FilePath).Length; } catch { }
                 if (accept != null && !await accept(candidate, ct)) continue;
                 picked.Add(candidate);
             }
             return picked;
+        }
+
+        /// <summary>The message is what a route that has run out of time shows.</summary>
+        private static void ThrowIfCutOff(CancellationToken ct)
+        {
+            if (ct.IsCancellationRequested)
+                throw new OperationCanceledException("Looking through the videos took too long; try again in a minute.", ct);
         }
 
         /// <summary>
