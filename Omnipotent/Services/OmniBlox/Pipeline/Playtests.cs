@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
@@ -61,6 +62,7 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
 
         private readonly StudioContext ctx;
         private readonly SemaphoreSlim publishGate = new(1, 1);
+        private readonly ConcurrentDictionary<string, SemaphoreSlim> ownGates = new(StringComparer.Ordinal);
         private readonly object checkoutLock = new();
         private readonly object followLock = new();
         private readonly HashSet<string> followPending = new(StringComparer.Ordinal);
@@ -70,6 +72,15 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
 
         /// <summary>The least time between two builds Follow publishes for one game, so a burst of builds is one restart.</summary>
         public TimeSpan FollowGap { get; set; } = TimeSpan.FromMinutes(2);
+
+        /// <summary>How long a playtest in the game's own experience waits for a launch step to finish there.</summary>
+        public TimeSpan LaunchWait { get; set; } = TimeSpan.FromSeconds(60);
+
+        /// <summary>
+        /// Held by whoever publishes to the game's own experience: a playtest, or a launch step, which ends by making
+        /// that experience public. Taken before the publish gate.
+        /// </summary>
+        internal SemaphoreSlim OwnExperienceGate(string gameId) => ownGates.GetOrAdd(gameId, _ => new SemaphoreSlim(1, 1));
 
         /// <summary>The Follow worker (tests await it).</summary>
         public Task FollowTask { get; private set; } = Task.CompletedTask;
@@ -266,9 +277,24 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
             if (fresh) ctx.Update(gameId, g => g.Playtest.SaveSlot = Math.Max(1, g.Playtest.SaveSlot) + 1);
             var built = Build(gameId, build, Roblox);
 
+            if (!access.OwnExperience) return await PublishBuiltAsync(gameId, built, ownHeld: false, followed, ct);
+            var own = OwnExperienceGate(gameId);
+            if (!await own.WaitAsync(LaunchWait, ct))
+                throw new PlaytestException(PlaytestProblem.NoRoblox, "The game is being launched in its own experience right now; play it again in a few minutes.");
+            try { return await PublishBuiltAsync(gameId, built, ownHeld: true, followed, ct); }
+            finally { own.Release(); }
+        }
+
+        private async Task<PlaytestPublishResult> PublishBuiltAsync(string gameId, PlaytestBuild built, bool ownHeld, bool followed, CancellationToken ct)
+        {
+            const string changed = "The game's experience changed while this playtest was being prepared; play it again.";
             await publishGate.WaitAsync(ct);
             try
             {
+                // Decided again now: the game may have gone public while this compiled or waited.
+                var access = Describe(ctx.Game(gameId) ?? throw new KeyNotFoundException("No game " + gameId));
+                if (!access.Available) throw new PlaytestException(PlaytestProblem.NoRoblox, access.Reason ?? "Playing in Roblox is not available.");
+                if (access.OwnExperience && !ownHeld) throw new PlaytestException(PlaytestProblem.NoRoblox, changed);
                 var slot = access.OwnExperience ? await Slots.EnsureAsync(ctx, gameId, ct) : access.Slot ?? await Slots.EnsurePlaytestAsync(ctx, ct);
                 if (slot == null || access.OwnExperience && !ctx.Store.Read(s => s.Studio.SlotAssignments.TryGetValue(slot.ToString(), out var holder) && holder == gameId))
                     throw new PlaytestException(PlaytestProblem.NoRoblox, $"There is no private experience to play this game in ({Slots.WhyNotCreating(ctx) ?? "Roblox did not create one when asked"}); add a playtest experience (OmniSetting OmniBlox_PlaytestSlot).");
@@ -277,7 +303,23 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
                 if (last != null && stillThere && last.UniverseId == slot.UniverseId && last.PlaceId == slot.PlaceId && last.Fingerprint == built.Fingerprint)
                     return new PlaytestPublishResult(last, true, JoinUrl(slot.PlaceId), built.Note != null ? new[] { built.Note } : Array.Empty<string>());
 
-                var published = await ctx.Cloud.PublishPlaceAsync(slot.UniverseId, slot.PlaceId, built.Compile.PlaceXml, isXml: true, publish: true, ct);
+                // The playtest build replaces whatever the launch published in the game's own experience: forget that
+                // publish, so the launch puts its own build back before going public (it skips a revision it published).
+                // Before the upload, in case the process stops during it, and after it, even when it threw: it may have landed.
+                void ForgetLaunchPublish()
+                {
+                    if (access.OwnExperience) ctx.Update(gameId, g => { if (!g.Publish.IsPublic) g.Publish.LastPublishedRevision = null; });
+                }
+                if (access.OwnExperience)
+                {
+                    // Getting an experience can take a while: still this one, and still private.
+                    var current = Describe(ctx.Game(gameId)!);
+                    if (!current.OwnExperience || current.Slot?.ToString() != slot.ToString()) throw new PlaytestException(PlaytestProblem.NoRoblox, changed);
+                }
+                ForgetLaunchPublish();
+                PublishResult published;
+                try { published = await ctx.Cloud.PublishPlaceAsync(slot.UniverseId, slot.PlaceId, built.Compile.PlaceXml, isXml: true, publish: true, ct); }
+                finally { ForgetLaunchPublish(); }
                 var warnings = new List<string>();
                 if (built.Note != null) warnings.Add(built.Note);
                 bool restarted = false;

@@ -59,6 +59,8 @@ namespace Omnipotent.Services.OmniBlox.Core
         public ExperienceSlot? Slot { get; set; }
         public StorePage Store { get; set; } = new();
         public List<ProductRecord> Products { get; set; } = new();
+        /// <summary>Products an agent left out after Roblox had them: kept, out of the game, until they are off sale (StorePageChores).</summary>
+        public List<ProductRecord> DroppedProducts { get; set; } = new();
         public PublishRecord Publish { get; set; } = new();
 
         /// <summary>The owner playing the game at any stage: builds sent to Roblox and what those sessions reported.</summary>
@@ -507,6 +509,8 @@ namespace Omnipotent.Services.OmniBlox.Core
         public DateTime? RetiredUtc { get; set; }
         /// <summary>The icon last sent to Roblox, by content (an unchanged icon is not uploaded again).</summary>
         public string? IconHash { get; set; }
+        /// <summary>For a product in <see cref="GameDossier.DroppedProducts"/>: the experience its Roblox id belongs to (the game may have moved since).</summary>
+        public long? DroppedFromUniverse { get; set; }
     }
 
     /// <summary>The owner's decision at a launch gate.</summary>

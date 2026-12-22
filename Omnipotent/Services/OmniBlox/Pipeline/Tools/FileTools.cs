@@ -1,4 +1,7 @@
+using System.Collections.Concurrent;
 using System.Globalization;
+using System.Runtime.CompilerServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using Newtonsoft.Json.Linq;
@@ -203,9 +206,9 @@ namespace Omnipotent.Services.OmniBlox.Pipeline.Tools
             }
             else sb.Append(" Syntax OK.");
             if (ctx.Luau == null) return sb.ToString();
-            var compiled = ctx.Compile(gameId);
-            if (!compiled.Ok && compiled.Scripts.Count == 0) return sb.ToString();
-            var analysis = await LuauAnalyzer.AnalyzeAsync(ctx.Luau, compiled.Scripts, ct);
+            var placed = ScriptsForCheck(ctx, gameId);
+            if (placed.Count == 0) return sb.ToString();
+            var analysis = await LuauAnalyzer.AnalyzeAsync(ctx.Luau, placed, ct);
             if (!analysis.Ran) return sb.Append($" (Not type-checked: {analysis.Problem})").ToString();
             var mine = analysis.Diagnostics.Where(d => d.File.Equals(path, StringComparison.OrdinalIgnoreCase)).ToList();
             int elsewhere = analysis.Diagnostics.Count(d => d.IsError && !d.File.Equals(path, StringComparison.OrdinalIgnoreCase));
@@ -217,6 +220,56 @@ namespace Omnipotent.Services.OmniBlox.Pipeline.Tools
             }
             if (elsewhere > 0) sb.Append($"\n({elsewhere} type error(s) in other files — build lists them all.)");
             return sb.ToString();
+        }
+
+        private sealed record PlacedScripts(string WorldKey, List<ScriptPlacement> Scripts);
+        private static readonly ConditionalWeakTable<StudioContext, ConcurrentDictionary<string, PlacedScripts>> placedScripts = new();
+
+        /// <summary>
+        /// Every script as a build places it, for type-checking one file. A full compile also builds the terrain, every
+        /// placed model and the place XML, none of which a type check reads, so it is done only when something other than
+        /// a script's text changed (the scene, game.json, the set of script files, the products); otherwise the last
+        /// compile's placements are reused with the scripts' current text.
+        /// </summary>
+        internal static List<ScriptPlacement> ScriptsForCheck(StudioContext ctx, string gameId)
+        {
+            var ws = ctx.Workspace(gameId);
+            var game = ctx.Game(gameId) ?? throw new KeyNotFoundException("No game " + gameId);
+            var scripts = ws.Scripts();
+            string key = WorldKey(ws, scripts, game, ctx.TelemetryUrl);
+            var cache = placedScripts.GetOrCreateValue(ctx);
+            if (cache.TryGetValue(gameId, out var hit) && hit.WorldKey == key)
+            {
+                var sources = scripts.ToDictionary(x => x.RelativePath, x => x.Source, StringComparer.Ordinal);
+                return hit.Scripts.Select(p => p.WorkspaceFile is string file && sources.TryGetValue(file, out var source) ? p with { Source = source } : p).ToList();
+            }
+            var compiled = ctx.Compile(gameId);
+            if (compiled.Scripts.Count == 0)
+            {
+                cache.TryRemove(gameId, out _);
+                return new List<ScriptPlacement>();
+            }
+            cache[gameId] = new PlacedScripts(key, compiled.Scripts.ToList());
+            return compiled.Scripts;
+        }
+
+        /// <summary>A hash of everything but the scripts' text that decides where scripts go and what the generated config holds.</summary>
+        private static string WorldKey(GameWorkspace ws, List<GameWorkspace.ScriptFile> scripts, Core.GameDossier game, string telemetryUrl)
+        {
+            using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            void Add(string text) => sha.AppendData(Encoding.UTF8.GetBytes(text + "\0"));
+            foreach (var file in ws.ListFiles())
+            {
+                if (file.Path.EndsWith(".luau", StringComparison.OrdinalIgnoreCase) || file.Path.EndsWith(".lua", StringComparison.OrdinalIgnoreCase)) continue;
+                Add(file.Path);
+                sha.AppendData(File.ReadAllBytes(Path.Combine(ws.Root, file.Path)));
+                Add("");
+            }
+            foreach (var script in scripts) Add(script.RelativePath);
+            Add(Newtonsoft.Json.JsonConvert.SerializeObject(game.Products));
+            Add(telemetryUrl);
+            Add(game.TelemetrySecret);
+            return Convert.ToHexString(sha.GetHashAndReset());
         }
     }
 }
