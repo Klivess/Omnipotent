@@ -1,3 +1,4 @@
+using Microsoft.Data.Sqlite;
 using Omnipotent.Services.OmniscienceV3.Kernel;
 using Omnipotent.Services.OmniscienceV3.Storage.Sqlite;
 
@@ -52,22 +53,34 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
         {
             string pick = (choice ?? "").Trim().ToUpperInvariant();
             if (pick is not ("A" or "B")) throw new ArgumentException("Choice must be A or B.");
-            var (session, person, version, items) = Load(sessionId) ?? throw new KeyNotFoundException("No such blind test.");
-            var item = items.FirstOrDefault(i => i.Index == index) ?? throw new KeyNotFoundException("No such item.");
-            if (item.Answered != null) return new ReplicaBlindAnswerDto(index, item.Answered, item.RealIs, item.Correct == true, items.Count(i => i.Answered != null), items.Count(i => i.Correct == true));
-            bool correct = pick == item.RealIs;
-            items = items.Select(i => i.Index == index ? i with { Answered = pick, Correct = correct } : i).ToList();
             long now = s.Clock.NowMs;
-            int answered = items.Count(i => i.Answered != null), right = items.Count(i => i.Correct == true);
-            await s.Stores.Intel.WriteAsync((c, tx) => c.Exec(tx, """
-                UPDATE replica_blind_sessions SET items_json=$i, answered=$a, correct=$c, finished_at_ms=CASE WHEN $a >= $n THEN $t ELSE finished_at_ms END WHERE session_id=$s
-                """, ("$i", RJson.Write(items)), ("$a", answered), ("$c", right), ("$n", items.Count), ("$t", now), ("$s", sessionId)), ct).ConfigureAwait(false);
+            // Read, checked and written in one operation of the store's single writer: of two answers at once neither is lost,
+            // and an item answered twice keeps its first answer (and gets one gold label).
+            var (person, version, item, isNew, answered, right) = await s.Stores.Intel.WriteAsync((c, tx) =>
+            {
+                var (_, person, version, items) = Load(c, tx, sessionId) ?? throw new KeyNotFoundException("No such blind test.");
+                var item = items.FirstOrDefault(i => i.Index == index) ?? throw new KeyNotFoundException("No such item.");
+                bool isNew = item.Answered == null;
+                if (isNew)
+                {
+                    item = item with { Answered = pick, Correct = pick == item.RealIs };
+                    items = items.Select(i => i.Index == index ? item : i).ToList();
+                }
+                int answered = items.Count(i => i.Answered != null), right = items.Count(i => i.Correct == true);
+                if (isNew)
+                    c.Exec(tx, """
+                        UPDATE replica_blind_sessions SET items_json=$i, answered=$a, correct=$c, finished_at_ms=CASE WHEN $a >= $n THEN $t ELSE finished_at_ms END WHERE session_id=$s
+                        """, ("$i", RJson.Write(items)), ("$a", answered), ("$c", right), ("$n", items.Count), ("$t", now), ("$s", sessionId));
+                return (person, version, item, isNew, answered, right);
+            }, ct).ConfigureAwait(false);
+            bool correct = item.Correct == true;
+            if (!isNew) return new ReplicaBlindAnswerDto(index, item.Answered!, item.RealIs, correct, answered, right);
             // Gold label (natural key: the person and the real reply's message ids; never an intel row id).
             string key = Storage.Legacy.LegacyImporter.NaturalKey(new Dictionary<string, object?> { ["personId"] = person, ["realMessageIds"] = item.RealMessageIds, ["kind"] = "blind" });
             await s.Stores.Operator.WriteAsync((c, tx) => c.Exec(tx, """
                 INSERT INTO gold_labels(kind, natural_key, verdict, correction_json, note, decided_at_ms, actor) VALUES('replica.blind_test',$k,$v,$j,NULL,$t,$a)
                 """, ("$k", key), ("$v", correct ? "told_apart" : "fooled"), ("$j", RJson.Write(new { guessed = pick, real = item.RealIs, versionNumber = s.Versions.Version(version)?.Number })),
-                ("$t", now), ("$a", actor)), ct).ConfigureAwait(false);
+                ("$t", now), ("$a", actor)), CancellationToken.None).ConfigureAwait(false);
             return new ReplicaBlindAnswerDto(index, pick, item.RealIs, correct, answered, right);
         }
 
@@ -93,7 +106,12 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
         private (string Session, string Person, string Version, List<Item> Items)? Load(string sessionId)
         {
             using var c = s.Stores.Intel.OpenRead();
-            var row = c.Query(null, "SELECT person_id, version_id, items_json FROM replica_blind_sessions WHERE session_id=$s",
+            return Load(c, null, sessionId);
+        }
+
+        private static (string Session, string Person, string Version, List<Item> Items)? Load(SqliteConnection c, SqliteTransaction? tx, string sessionId)
+        {
+            var row = c.Query(tx, "SELECT person_id, version_id, items_json FROM replica_blind_sessions WHERE session_id=$s",
                 r => (Person: r.GetString(0), Version: r.GetString(1), Items: r.GetString(2)), ("$s", sessionId)).FirstOrDefault();
             if (row.Person == null) return null;
             return (sessionId, row.Person, row.Version, RJson.Read<List<Item>>(row.Items) ?? new List<Item>());

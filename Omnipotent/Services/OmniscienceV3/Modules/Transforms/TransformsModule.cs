@@ -38,9 +38,15 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Transforms
         public const string DashboardPage = "dashboard";
 
         private readonly Func<IEnumerable<IIntelModule>>? otherModules;
+        private readonly Func<string?>? ownerProfileId;
 
         /// <param name="otherModules">The modules of this build, so a saved chart can be checked against the datasets they declare.</param>
-        public TransformsModule(Func<IEnumerable<IIntelModule>>? otherModules = null) => this.otherModules = otherModules;
+        /// <param name="ownerProfileId">The id of Klives's own profile, who may change every bundle (others only their own).</param>
+        public TransformsModule(Func<IEnumerable<IIntelModule>>? otherModules = null, Func<string?>? ownerProfileId = null)
+        {
+            this.otherModules = otherModules;
+            this.ownerProfileId = ownerProfileId;
+        }
 
         public override ModuleManifest Manifest { get; } = new()
         {
@@ -91,9 +97,12 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Transforms
 
         internal sealed record MessageInfo(string Id, string Conversation, string? Guild, string AuthorIdentity, string? Person, long AtMs, string? Text, string? ReplyTo, long? DeletedAt, bool Bot);
 
-        internal const string InfoColumns = """
+        /// <summary>Whether a message was written by something other than a person (over the tables of <see cref="InfoColumns"/>).</summary>
+        internal const string IsBotSql = "(m.is_bot=1 OR m.is_system=1 OR m.is_webhook=1 OR COALESCE(i.kind,'')='bot')";
+
+        internal const string InfoColumns = $"""
             m.message_id, m.conversation_id, m.guild_id, m.author_identity_id, COALESCE(pc.canonical_id, i.person_id), m.sent_at_ms, m.content, m.reply_to_message_id, m.deleted_at_ms,
-            (m.is_bot=1 OR m.is_system=1 OR m.is_webhook=1 OR COALESCE(i.kind,'')='bot')
+            {IsBotSql}
             FROM messages m LEFT JOIN identities i ON i.identity_id=m.author_identity_id LEFT JOIN person_canonical pc ON pc.person_id=i.person_id
             """;
 
@@ -128,8 +137,34 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Transforms
         public BundleDto? Bundle(string bundleId)
         {
             using var op = Context.Stores.Operator.OpenRead();
-            return op.Query(null, "SELECT note_id, body, created_at_ms, updated_at_ms FROM notes WHERE subject_kind=$k AND note_id=$i AND deleted_at_ms IS NULL",
+            return Bundle(op, null, bundleId);
+        }
+
+        private static BundleDto? Bundle(SqliteConnection op, SqliteTransaction? tx, string bundleId) =>
+            op.Query(tx, "SELECT note_id, body, created_at_ms, updated_at_ms FROM notes WHERE subject_kind=$k AND note_id=$i AND deleted_at_ms IS NULL",
                 r => ToBundle(r.GetString(0), r.GetString(1), r.GetInt64(2), r.GetInt64(3)), ("$k", BundleKind), ("$i", bundleId)).FirstOrDefault();
+
+        /// <summary>The profile behind an actor written by <see cref="Api.ApiBody.Actor"/> ("Name (id)"); null for anything else.</summary>
+        private static string? ProfileOf(string actor) =>
+            actor.EndsWith(')') && actor.LastIndexOf(" (", StringComparison.Ordinal) is >= 0 and var at ? actor[(at + 2)..^1] : null;
+
+        /// <summary>
+        /// Whether someone may add to or delete a bundle: the profile that made it, Klives, or KliveAgent working for him. A
+        /// playbook's steps count as whoever last saved the playbook, so one cannot be written to change another's bundle. What a
+        /// playbook made stays with whoever had saved it by then: saving over the playbook later does not hand its bundles over.
+        /// </summary>
+        private bool MayChange(SqliteConnection op, SqliteTransaction tx, BundleDto bundle, string actor)
+        {
+            // (A playbook's id is free text: it is never read as a profile, whatever it looks like.)
+            string? Behind(string who, string when = "", params (string, object?)[] args) => !who.StartsWith("playbook:", StringComparison.Ordinal) ? who
+                : op.Scalar<string>(tx, $"SELECT actor FROM audit_log WHERE action='playbook.save' AND target=$p {when} ORDER BY id DESC LIMIT 1",
+                    args.Prepend(("$p", who["playbook:".Length..])).ToArray());
+            if (Behind(actor) is not { } by) return actor == bundle.CreatedBy;
+            // The log's own order decides; the time only where the entry of the bundle's creation is gone.
+            string? maker = op.Scalar<long?>(tx, "SELECT MIN(id) FROM audit_log WHERE action='bundle.create' AND target=$b", ("$b", bundle.BundleId)) is { } created
+                ? Behind(bundle.CreatedBy, "AND id < $c", ("$c", created)) : Behind(bundle.CreatedBy, "AND at_ms <= $c", ("$c", bundle.CreatedAtMs));
+            if (by == maker || by == Agent.OmniscienceV3AgentTools.Actor) return true;
+            return ProfileOf(by) is { } profile && (profile == (maker == null ? null : ProfileOf(maker)) || profile == ownerProfileId?.Invoke());
         }
 
         private static BundleDto? ToBundle(string id, string body, long created, long updated)
@@ -145,28 +180,31 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Transforms
             }
         }
 
-        /// <summary>Creates a bundle, or adds the items to an existing one (an item already in it is not added twice).</summary>
-        public async Task<BundleDto> SaveBundleAsync(string? bundleId, string title, string? note, IReadOnlyList<BundleItemDto> items, string actor, CancellationToken ct)
+        /// <summary>Creates a bundle, or adds the items to an existing one (an item already in it is not added twice), which keeps its title when none is given.</summary>
+        public async Task<BundleDto> SaveBundleAsync(string? bundleId, string? title, string? note, IReadOnlyList<BundleItemDto> items, string actor, CancellationToken ct)
         {
             title = (title ?? "").Trim();
-            if (title.Length is < 1 or > 160) throw new ArgumentException("A bundle needs a title of 1 to 160 characters.");
+            if (title.Length > 160 || (title.Length == 0 && bundleId == null)) throw new ArgumentException("A bundle needs a title of 1 to 160 characters.");
             if (note is { Length: > 8000 }) throw new ArgumentException("A bundle's note can be at most 8000 characters.");
             long now = Context.Clock.NowMs;
-            var existing = bundleId == null ? null : Bundle(bundleId) ?? throw new KeyNotFoundException($"No bundle '{bundleId}'.");
-            var all = (existing?.Items ?? Array.Empty<BundleItemDto>()).Concat(items).GroupBy(i => i.Kind + "\u0001" + i.Id, StringComparer.Ordinal).Select(g => g.First()).ToList();
-            if (all.Count > 5000) throw new ArgumentException("A bundle can hold at most 5000 items.");
-            string id = existing?.BundleId ?? "b" + Guid.NewGuid().ToString("N")[..12];
-            string body = JsonSerializer.Serialize(new BundleBody(title, string.IsNullOrWhiteSpace(note) ? existing?.Note : note!.Trim(), all, existing?.CreatedBy ?? actor), KernelJson.Options);
-            await Context.Stores.Operator.WriteAsync((c, tx) =>
+            string id = bundleId ?? "b" + Guid.NewGuid().ToString("N")[..12];
+            // Read, merged and written in one operation of the store's single writer: two runs adding to one bundle keep both their items.
+            return await Context.Stores.Operator.WriteAsync((c, tx) =>
             {
+                var existing = bundleId == null ? null : Bundle(c, tx, bundleId) ?? throw new KeyNotFoundException($"No bundle '{bundleId}'.");
+                if (existing != null && !MayChange(c, tx, existing, actor)) throw new TacticRefusedException($"The bundle '{existing.Title}' was made by someone else; only they and Klives can add to it.");
+                string named = title.Length > 0 ? title : existing!.Title;
+                var all = (existing?.Items ?? Array.Empty<BundleItemDto>()).Concat(items).GroupBy(i => i.Kind + "\u0001" + i.Id, StringComparer.Ordinal).Select(g => g.First()).ToList();
+                if (all.Count > 5000) throw new ArgumentException("A bundle can hold at most 5000 items.");
+                string body = JsonSerializer.Serialize(new BundleBody(named, string.IsNullOrWhiteSpace(note) ? existing?.Note : note!.Trim(), all, existing?.CreatedBy ?? actor), KernelJson.Options);
                 c.Exec(tx, """
                     INSERT INTO notes(note_id, subject_kind, subject_id, body, tags, created_at_ms, updated_at_ms) VALUES($i,$k,$i,$b,'bundle',$n,$n)
                     ON CONFLICT(note_id) DO UPDATE SET body=excluded.body, updated_at_ms=excluded.updated_at_ms
                     """, ("$i", id), ("$k", BundleKind), ("$b", body), ("$n", now));
                 c.Exec(tx, "INSERT INTO audit_log(at_ms, actor, action, target, detail_json) VALUES($t,$a,$x,$g,$d)", ("$t", now), ("$a", actor), ("$x", existing == null ? "bundle.create" : "bundle.update"),
-                    ("$g", id), ("$d", JsonSerializer.Serialize(new { title, items = all.Count }, KernelJson.Options)));
+                    ("$g", id), ("$d", JsonSerializer.Serialize(new { title = named, items = all.Count }, KernelJson.Options)));
+                return Bundle(c, tx, id)!;
             }, ct).ConfigureAwait(false);
-            return Bundle(id)!;
         }
 
         public async Task<bool> DeleteBundleAsync(string bundleId, string actor, CancellationToken ct)
@@ -174,6 +212,8 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Transforms
             long now = Context.Clock.NowMs;
             return await Context.Stores.Operator.WriteAsync((c, tx) =>
             {
+                if (Bundle(c, tx, bundleId) is { } bundle && !MayChange(c, tx, bundle, actor))
+                    throw Api.ApiException.Forbidden($"The bundle '{bundle.Title}' was made by someone else; only they and Klives can delete it.");
                 int n = c.Exec(tx, "UPDATE notes SET deleted_at_ms=$n, updated_at_ms=$n WHERE note_id=$i AND subject_kind=$k AND deleted_at_ms IS NULL", ("$n", now), ("$i", bundleId), ("$k", BundleKind));
                 if (n > 0) c.Exec(tx, "INSERT INTO audit_log(at_ms, actor, action, target, detail_json) VALUES($t,$a,'bundle.delete',$g,NULL)", ("$t", now), ("$a", actor), ("$g", bundleId));
                 return n;
@@ -183,8 +223,9 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Transforms
         /// <summary>
         /// The bundle as a document, written from the corpus as it is now: each message with its T3 stamp, author and text;
         /// people by name; facts with the dossier's filters (a restricted or sensitive fact is listed as withheld, not shown).
+        /// Without <paramref name="messageText"/> (a caller who may not read raw messages) a message is listed with its text withheld.
         /// </summary>
-        public string ExportBundle(string bundleId, string format)
+        public string ExportBundle(string bundleId, string format, bool messageText = true)
         {
             var bundle = Bundle(bundleId) ?? throw new KeyNotFoundException($"No bundle '{bundleId}'.");
             format = (format ?? "markdown").Trim().ToLowerInvariant();
@@ -221,7 +262,7 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Transforms
                 {
                     bundle.BundleId, bundle.Title, bundle.Note, bundle.CreatedBy, bundle.CreatedAtMs, exportedAtMs = now,
                     messages = messages.Select(m => new { m.Id, conversationId = m.Conversation, conversation = titles.GetValueOrDefault(m.Conversation), personId = m.Person, author = Name(m), atMs = m.AtMs,
-                        text = m.Text, deleted = m.DeletedAt != null }),
+                        text = messageText ? m.Text : null, textWithheld = !messageText, deleted = m.DeletedAt != null }),
                     people = personIds.Select(p => new { personId = p, name = people.GetValueOrDefault(p) }),
                     conversations = conversationIds.Select(c => new { conversationId = c, title = titles.GetValueOrDefault(c) }),
                     facts = facts.Select(f => f.Shown ? (object)new { assertionId = f.Id, personId = f.Person, f.Attribute, value = f.Value, recordedAtMs = f.At } : new { assertionId = f.Id, withheld = true }),
@@ -254,7 +295,7 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Transforms
                     {
                         sb.Append("- ").Append(Stamps.Message(m.Id, m.AtMs, zones.At(m.Person, m.AtMs))).Append(" **").Append(Name(m)).Append("**");
                         if (m.DeletedAt != null) sb.Append(" (deleted by its author)");
-                        sb.Append(": ").Append((m.Text ?? "").Replace("\r", "").Replace("\n", "\n  ")).Append('\n');
+                        sb.Append(": ").Append((messageText ? m.Text ?? "" : "(text withheld: needs the permission to read messages)").Replace("\r", "").Replace("\n", "\n  ")).Append('\n');
                     }
                     sb.Append('\n');
                 }

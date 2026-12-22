@@ -121,7 +121,7 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Signalling
             {
                 new SettingDescriptor("signals.freshness_hours", SettingTypes.Number, "12", "Only a live message that arrived within this many hours can raise an alert; an edit only alerts for a message this young (T5).", 0.25, 168),
                 new SettingDescriptor("signals.burst_minutes", SettingTypes.Int, "10", "Hits in one server (or one chat) this close together are one alert.", 1, 240),
-                new SettingDescriptor("signals.max_pushed_per_hour", SettingTypes.Int, "6", "Above this many pushed alerts in an hour the rest wait for the digest.", 1, 1000),
+                new SettingDescriptor("signals.max_pushed_per_hour", SettingTypes.Int, "6", "Above this many pushed alerts and notices in an hour the rest wait for the digest.", 1, 1000),
                 new SettingDescriptor("signals.quiet_from", SettingTypes.String, "\"23:00\"", "Start of quiet hours in Klives's zone (HH:mm); alerts are kept but not pushed. Equal to the end: no quiet hours."),
                 new SettingDescriptor("signals.quiet_to", SettingTypes.String, "\"07:30\"", "End of quiet hours in Klives's zone (HH:mm)."),
                 new SettingDescriptor("signals.radar.named_probability", SettingTypes.Number, "0.6", "How sure the ensemble must be that a message names Klives.", 0.3, 0.99),
@@ -344,11 +344,13 @@ INSERT INTO sig_state(name, value) VALUES('change_seq', 0);
             return from < to ? local >= from && local < to : local >= from || local < to;
         }
 
-        /// <summary>How a new alert is delivered right now: pushed, held by quiet hours, or held because the hour is full.</summary>
+        /// <summary>How a new alert or notice is delivered right now: pushed, held by quiet hours, or held because the hour is
+        /// full (alerts and notices together; an urgent notice is always pushed and does not count).</summary>
         private string DeliveryFor(SqliteConnection c, SqliteTransaction tx, long now)
         {
             if (Quiet(now)) return "quiet";
-            long pushed = c.Scalar<long>(tx, "SELECT COUNT(*) FROM sig_alerts WHERE delivery='pushed' AND created_at_ms > $t", ("$t", now - 3_600_000L));
+            long pushed = c.Scalar<long>(tx, "SELECT COUNT(*) FROM sig_alerts WHERE delivery='pushed' AND created_at_ms > $t", ("$t", now - 3_600_000L))
+                          + c.Scalar<long>(tx, "SELECT COUNT(*) FROM sig_notices WHERE delivery='pushed' AND severity<>$u AND created_at_ms > $t", ("$u", NoticeSeverity.Urgent), ("$t", now - 3_600_000L));
             return pushed >= Context.Settings.Get("signals.max_pushed_per_hour", 6) ? "digest" : "pushed";
         }
 

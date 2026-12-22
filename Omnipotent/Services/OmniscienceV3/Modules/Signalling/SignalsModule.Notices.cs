@@ -72,7 +72,7 @@ CREATE INDEX ix_sig_notices_person ON sig_notices(person_id);
             {
                 if (c.Scalar<long>(tx, "SELECT COUNT(*) FROM sig_notices WHERE notice_id=$i", ("$i", notice.NoticeId)) > 0) return (false, "");
                 string how = notice.Severity == NoticeSeverity.Info || now - notice.OccurredAtMs > NoticeFreshMs ? "listed"
-                    : notice.Severity == NoticeSeverity.Urgent ? "pushed" : NoticeDelivery(c, tx, now);
+                    : notice.Severity == NoticeSeverity.Urgent ? "pushed" : DeliveryFor(c, tx, now);
                 c.Exec(tx, """
                     INSERT INTO sig_notices(notice_id, kind, module_id, severity, person_id, other_person_id, guild_id, conversation_id, occurred_at_ms, data_json, state, delivery,
                         created_at_ms, updated_at_ms, change_seq)
@@ -87,18 +87,9 @@ CREATE INDEX ix_sig_notices_person ON sig_notices(person_id);
                 {
                     kind = "notice", noticeId = notice.NoticeId, noticeKind = notice.Kind, severity = notice.Severity, personId = person, otherPersonId = other, guildId = notice.GuildId,
                     conversationId = notice.ConversationId, data = JsonDocument.Parse(data).RootElement,
-                }, ct).ConfigureAwait(false);
+                }, CancellationToken.None).ConfigureAwait(false);
             await RefreshSummaryAsync(ct).ConfigureAwait(false);
             return true;
-        }
-
-        /// <summary>Quiet hours and the hourly cap, counted over alerts and notices together.</summary>
-        private string NoticeDelivery(Microsoft.Data.Sqlite.SqliteConnection c, Microsoft.Data.Sqlite.SqliteTransaction tx, long now)
-        {
-            if (Quiet(now)) return "quiet";
-            long pushed = c.Scalar<long>(tx, "SELECT COUNT(*) FROM sig_alerts WHERE delivery='pushed' AND created_at_ms > $t", ("$t", now - 3_600_000L))
-                          + c.Scalar<long>(tx, "SELECT COUNT(*) FROM sig_notices WHERE delivery='pushed' AND severity<>'urgent' AND created_at_ms > $t", ("$t", now - 3_600_000L));
-            return pushed >= Context.Settings.Get("signals.max_pushed_per_hour", 6) ? "digest" : "pushed";
         }
 
         /// <summary>Notices, newest first, keyset-paged.</summary>

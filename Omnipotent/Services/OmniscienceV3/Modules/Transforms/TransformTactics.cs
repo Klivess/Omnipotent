@@ -267,12 +267,31 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Transforms
             Dictionary<string, string?> names;
             // Who uses a phrase is a statement about people: someone whose analysis is switched off is not counted.
             var off = Storage.AnalysisOff.Load(ctx.Stores);
+            // What may count is decided before the limit is: the oldest uses anywhere can all lie outside the selection. (The
+            // unary + keeps these columns' indexes out of the plan, so the full-text match stays what drives it.)
+            var where = new List<string>();
+            var args = new List<(string, object?)> { ("$q", match), ("$asof", context.AsOfMs), ("$l", cap + 1) };
+            void Among(string column, string op, string name, IReadOnlySet<string> ids)
+            {
+                if (ids.Count == 0) return;
+                where.Add($" AND +{column} {op} (SELECT value FROM json_each({name}))");
+                args.Add((name, JsonSerializer.Serialize(ids)));
+            }
+            Among("m.author_identity_id", "NOT IN", "$off", off.Identities);
+            Among("m.guild_id", "IN", "$guilds", scope.Guilds);
+            Among("m.conversation_id", "IN", "$conversations", scope.Conversations);
+            if (scope.FromMs != null)
+            {
+                where.Add(" AND +m.sent_at_ms >= $from AND +m.sent_at_ms < $to");
+                args.Add(("$from", scope.FromMs));
+                args.Add(("$to", scope.ToMs));
+            }
             using (var corpus = ctx.Stores.Corpus.OpenRead())
             {
-                uses = corpus.Query(null, "SELECT " + TransformsModule.InfoColumns + """
-                     WHERE m.rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH $q) AND m.deleted_at_ms IS NULL AND m.sent_at_ms <= $asof ORDER BY m.sent_at_ms, m.order_key LIMIT $l
-                    """, TransformsModule.ReadInfo, ("$q", match), ("$asof", context.AsOfMs), ("$l", cap + 1))
-                    .Where(m => !m.Bot && !off.Author(m.AuthorIdentity) && scope.Matches(m.Person, m.Conversation, m.Guild, m.AtMs)).ToList();
+                uses = corpus.Query(null, "SELECT " + TransformsModule.InfoColumns + $"""
+                     WHERE m.rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH $q) AND m.deleted_at_ms IS NULL AND m.sent_at_ms <= $asof
+                       AND NOT {TransformsModule.IsBotSql}{string.Concat(where)} ORDER BY m.sent_at_ms, m.order_key LIMIT $l
+                    """, TransformsModule.ReadInfo, args.ToArray());
                 names = TransformsModule.PersonNames(corpus, uses.Select(m => m.Person));
             }
             bool truncated = uses.Count > cap;
@@ -283,13 +302,25 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Transforms
                 return Task.FromResult(none);
             }
             var zone = ctx.Settings.KlivesZone;
-            var firstByPerson = uses.Where(m => m.Person != null).GroupBy(m => m.Person!).Select(g => g.First()).OrderBy(m => m.AtMs).ThenBy(m => m.Id, StringComparer.Ordinal).ToList();
+            var byPerson = uses.Where(m => m.Person != null).GroupBy(m => m.Person!).ToList();
+            var usesOf = byPerson.ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
+            var firstByPerson = byPerson.Select(g => g.First()).OrderBy(m => m.AtMs).ThenBy(m => m.Id, StringComparer.Ordinal).ToList();
             // Who a person most likely picked it up from: whoever last used it before them in the conversation where they first did.
+            // (Everything before a person's first use is somebody else's; the uses are in time order, so it is found by halving.)
             var edges = new List<object>();
+            var inConversation = uses.Where(u => u.Person != null).GroupBy(u => u.Conversation).ToDictionary(g => g.Key, g => g.ToList(), StringComparer.Ordinal);
             foreach (var adopt in firstByPerson.Skip(1))
             {
-                var source = uses.LastOrDefault(u => u.Conversation == adopt.Conversation && u.Person != null && u.Person != adopt.Person && u.AtMs < adopt.AtMs && adopt.AtMs - u.AtMs <= PickupWindowMs);
-                if (source != null) edges.Add(new { from = source.Person, to = adopt.Person, viaMessageId = source.Id, atMs = adopt.AtMs, gapMs = adopt.AtMs - source.AtMs });
+                var there = inConversation[adopt.Conversation];
+                int earlier = 0, end = there.Count;
+                while (earlier < end)
+                {
+                    int mid = earlier + (end - earlier) / 2;
+                    if (there[mid].AtMs < adopt.AtMs) earlier = mid + 1;
+                    else end = mid;
+                }
+                var source = earlier == 0 ? null : there[earlier - 1];
+                if (source != null && adopt.AtMs - source.AtMs <= PickupWindowMs) edges.Add(new { from = source.Person, to = adopt.Person, viaMessageId = source.Id, atMs = adopt.AtMs, gapMs = adopt.AtMs - source.AtMs });
             }
             var months = uses.GroupBy(m => Zones.LocalDate(m.AtMs, zone).ToString("yyyy-MM", CultureInfo.InvariantCulture)).OrderBy(g => g.Key, StringComparer.Ordinal)
                 .Select(g => new { month = g.Key, uses = g.Count(), people = g.Select(m => m.Person ?? m.AuthorIdentity).Distinct().Count() }).ToList();
@@ -303,7 +334,7 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Transforms
                     phrase, uses = uses.Count, truncated, people = firstByPerson.Count,
                     first = new { messageId = first.Id, personId = first.Person, name = first.Person == null ? null : names.GetValueOrDefault(first.Person), atMs = first.AtMs, conversationId = first.Conversation },
                     adopters = firstByPerson.Select((m, i) => new { rank = i + 1, personId = m.Person, name = names.GetValueOrDefault(m.Person!), firstAtMs = m.AtMs, messageId = m.Id,
-                        uses = uses.Count(u => u.Person == m.Person) }),
+                        uses = usesOf[m.Person!] }),
                     months, guilds, pickups = edges,
                 }), Summary: $"\"{phrase}\": {uses.Count} uses by {firstByPerson.Count} people; first by {names.GetValueOrDefault(first.Person ?? "") ?? "someone"}."),
                 new(TacticOutputKind.MessageSet, Selection.Of(SelectionKind.Message, firstByPerson.Select(m => m.Id), "phrase:first-uses"), Summary: $"Each person's first use ({firstByPerson.Count})"),
@@ -767,8 +798,7 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Transforms
             var items = input.Selections.SelectMany(s => s.Items.Select(i => new BundleItemDto(s.Kind.ToString().ToLowerInvariant(), s.Kind == SelectionKind.Person ? context.CanonicalPerson(i.Id) : i.Id, i.Label))).ToList();
             try
             {
-                string title = input.Param<string>("title")?.Trim() is { Length: > 0 } t ? t : module.Bundle(bundleId!)?.Title ?? throw new KeyNotFoundException($"No bundle '{bundleId}'.");
-                var saved = await module.SaveBundleAsync(bundleId, title, input.Param<string>("note"), items, context.Actor, context.Cancellation).ConfigureAwait(false);
+                var saved = await module.SaveBundleAsync(bundleId, input.Param<string>("title"), input.Param<string>("note"), items, context.Actor, context.Cancellation).ConfigureAwait(false);
                 return new[]
                 {
                     new TacticOutput(TacticOutputKind.Report, Data: Json(new { saved.BundleId, saved.Title, items = saved.Items.Count, added = items.Count, export = new { route = "bundles/export", formats = new[] { "markdown", "json" } } }),
@@ -891,14 +921,17 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Transforms
                 kind = "chart", datasetId, groupBy, measures, filters = input.Param<JsonElement?>("filters"), bucket = input.Param<string>("bucket"), chart = input.Param<string>("chart") ?? "bar",
                 requiredPermission = dataset.RequiredPermission,
             }, KernelJson.Options);
-            await module.Ctx.Stores.Operator.WriteAsync((c, tx) =>
+            bool saved = await module.Ctx.Stores.Operator.WriteAsync((c, tx) =>
             {
-                c.Exec(tx, """
+                // Only a chart is replaced: saved views of other pages (the queries imported from v2) share the table.
+                int n = c.Exec(tx, """
                     INSERT INTO saved_views(view_id, page, name, state_json, created_at_ms, updated_at_ms) VALUES($v,$p,$n,$s,$t,$t)
-                    ON CONFLICT(view_id) DO UPDATE SET name=excluded.name, state_json=excluded.state_json, updated_at_ms=excluded.updated_at_ms
+                    ON CONFLICT(view_id) DO UPDATE SET name=excluded.name, state_json=excluded.state_json, updated_at_ms=excluded.updated_at_ms WHERE saved_views.page=excluded.page
                     """, ("$v", viewId), ("$p", TransformsModule.DashboardPage), ("$n", name.Length > 120 ? name[..120] : name), ("$s", state), ("$t", now));
-                c.Exec(tx, "INSERT INTO audit_log(at_ms, actor, action, target, detail_json) VALUES($t,$a,'chart.save',$g,$d)", ("$t", now), ("$a", context.Actor), ("$g", viewId), ("$d", state));
+                if (n > 0) c.Exec(tx, "INSERT INTO audit_log(at_ms, actor, action, target, detail_json) VALUES($t,$a,'chart.save',$g,$d)", ("$t", now), ("$a", context.Actor), ("$g", viewId), ("$d", state));
+                return n > 0;
             }, context.Cancellation).ConfigureAwait(false);
+            if (!saved) throw new TacticRefusedException($"The saved view '{viewId}' is not a dashboard chart, so it cannot be replaced by one.");
             return new[] { new TacticOutput(TacticOutputKind.Dataset, Data: Json(new { viewId, name, page = TransformsModule.DashboardPage, datasetId }), Summary: $"Saved \"{name}\" on the dashboard.") };
         }
     }
