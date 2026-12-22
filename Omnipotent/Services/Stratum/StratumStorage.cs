@@ -1,5 +1,6 @@
 using Newtonsoft.Json;
 using Omnipotent.Data_Handling;
+using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text.RegularExpressions;
 
@@ -10,7 +11,7 @@ namespace Omnipotent.Services.Stratum
     /// artifact and attachment binaries are content-addressed under per-user folders.
     ///
     /// Layout:
-    ///   Stratum/stratum_index.json
+    ///   Stratum/stratum_index.json                             (.bak beside it is the previous save)
     ///   Stratum/Projects/&lt;ownerUserID&gt;/&lt;projectID&gt;/...     (currently unused; reserved for per-project work)
     ///   Stratum/Artifacts/&lt;ownerUserID&gt;/&lt;sha256&gt;             (content-addressed blobs)
     ///   Stratum/Attachments/&lt;ownerUserID&gt;/&lt;sha256&gt;
@@ -18,9 +19,22 @@ namespace Omnipotent.Services.Stratum
     /// </summary>
     public class StratumStorage
     {
+        // Lock order: an owner's blob lock, then saveLock, then indexLock.
         private readonly object indexLock = new();
+        private readonly object saveLock = new();
+        private readonly ConcurrentDictionary<string, object> blobLocks = new(StringComparer.Ordinal);
+
+        // The live projects, only touched under indexLock, and what everyone else sees of them.
         private readonly Dictionary<string, StratumProject> projectsById = new(StringComparer.Ordinal);
-        private readonly HashSet<string> migratedProjectIDs = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, PublishedProject> publishedById = new(StringComparer.Ordinal);
+        private long indexVersion;      // under indexLock: bumped by every change
+        private long savedVersion;      // under saveLock: the last version on disk
+        private bool loaded;            // under indexLock: false until the index was really read
+        private string? loadError;
+
+        /// <summary>One project's JSON as saved, and a copy parsed from it for readers to enumerate without a lock.</summary>
+        private sealed record PublishedProject(string Json, Lazy<StratumProject> Snapshot);
+
         private readonly string indexFilePath;
         private readonly string artifactsRoot;
         private readonly string attachmentsRoot;
@@ -28,62 +42,121 @@ namespace Omnipotent.Services.Stratum
         private readonly string conversationsRoot;
         private readonly Action<string> log;
 
-        // Conversation cache. Loaded lazily; flushed on every write.
         private readonly object conversationsLock = new();
-        private readonly Dictionary<string, ConversationFile> conversations = new(StringComparer.Ordinal);
+
+        /// <summary>Raised with the project ID once a deleted project is off the index, so the stores that keep
+        /// their own files for it (runs, timeline) can remove them.</summary>
+        public Action<string>? ProjectDeleted { get; set; }
 
         public StratumStorage(Action<string> log)
+            : this(log, OmniPaths.GetPath(OmniPaths.GlobalPaths.StratumDirectory)) { }
+
+        internal StratumStorage(Action<string> log, string root)
         {
             this.log = log ?? (_ => { });
 
-            string root = OmniPaths.GetPath(OmniPaths.GlobalPaths.StratumDirectory);
-            artifactsRoot = OmniPaths.GetPath(OmniPaths.GlobalPaths.StratumArtifactsDirectory);
-            attachmentsRoot = OmniPaths.GetPath(OmniPaths.GlobalPaths.StratumAttachmentsDirectory);
-            projectsRoot = OmniPaths.GetPath(OmniPaths.GlobalPaths.StratumProjectsDirectory);
-            conversationsRoot = OmniPaths.GetPath(OmniPaths.GlobalPaths.StratumConversationsDirectory);
-            indexFilePath = OmniPaths.GetPath(OmniPaths.GlobalPaths.StratumMetadataFile);
+            string Under(string globalPath) => Path.Combine(root, Path.GetFileName(globalPath));
+            artifactsRoot = Under(OmniPaths.GlobalPaths.StratumArtifactsDirectory);
+            attachmentsRoot = Under(OmniPaths.GlobalPaths.StratumAttachmentsDirectory);
+            projectsRoot = Under(OmniPaths.GlobalPaths.StratumProjectsDirectory);
+            conversationsRoot = Under(OmniPaths.GlobalPaths.StratumConversationsDirectory);
+            indexFilePath = Under(OmniPaths.GlobalPaths.StratumMetadataFile);
 
             Directory.CreateDirectory(root);
             Directory.CreateDirectory(artifactsRoot);
             Directory.CreateDirectory(attachmentsRoot);
             Directory.CreateDirectory(projectsRoot);
             Directory.CreateDirectory(conversationsRoot);
-            Directory.CreateDirectory(OmniPaths.GetPath(OmniPaths.GlobalPaths.StratumWorkDirectory));
+            Directory.CreateDirectory(Under(OmniPaths.GlobalPaths.StratumWorkDirectory));
         }
 
         public void Load()
         {
+            long version = 0;
             lock (indexLock)
             {
-                projectsById.Clear();
-                migratedProjectIDs.Clear();
-                if (!File.Exists(indexFilePath)) return;
-                try
-                {
-                    string json = File.ReadAllText(indexFilePath);
-                    var list = JsonConvert.DeserializeObject<List<StratumProject>>(json) ?? new();
-                    foreach (var p in list)
-                    {
-                        if (p == null || string.IsNullOrWhiteSpace(p.ProjectID)) continue;
-                        projectsById[p.ProjectID] = p;
-                    }
-                    log($"Loaded {projectsById.Count} Stratum projects.");
-
-                    // One-shot backfill of Role / SubtaskTitle / SupersededByArtifactID on legacy
-                    // artifacts. Idempotent: each project is migrated once per process lifetime.
-                    bool changed = false;
-                    foreach (var p in projectsById.Values)
-                    {
-                        if (MigrateProject(p)) { changed = true; migratedProjectIDs.Add(p.ProjectID); }
-                    }
-                    if (changed) SaveIndexUnlocked();
-                }
-                catch (Exception ex)
-                {
-                    log($"Failed to load Stratum index: {ex.Message}");
-                }
+                loaded = false;
+                if (TryLoadUnlocked(out bool migrated) && migrated) version = indexVersion;
             }
+            if (version == 0) return;
+            try { SaveIndex(version); }
+            catch (Exception ex) { log($"Failed to save the migrated Stratum index: {ex.Message}"); }
         }
+
+        /// <summary>A failed load is retried on the next use. Until one works nothing is served as empty and
+        /// nothing is saved, since that save would replace every user's projects.</summary>
+        private void RequireLoadedUnlocked()
+        {
+            if (!loaded && !TryLoadUnlocked(out _))
+                throw new IOException($"Stratum's project index could not be read, so projects are unavailable and nothing is saved until it can be: {loadError}");
+        }
+
+        private bool TryLoadUnlocked(out bool migrated)
+        {
+            migrated = false;
+            List<StratumProject> list;
+            try { list = ReadIndexOrFallback(); }
+            catch (Exception ex)
+            {
+                if (loadError != ex.Message) log($"Failed to load Stratum index: {ex.Message}");
+                loadError = ex.Message;
+                return false;
+            }
+
+            projectsById.Clear();
+            publishedById.Clear();
+            foreach (var p in list)
+            {
+                if (p == null || string.IsNullOrWhiteSpace(p.ProjectID)) continue;
+                migrated |= MigrateProject(p);
+                projectsById[p.ProjectID] = p;
+            }
+            foreach (var p in projectsById.Values) PublishUnlocked(p);
+            loaded = true;
+            loadError = null;
+            log($"Loaded {projectsById.Count} Stratum projects.");
+            return true;
+        }
+
+        /// <summary>
+        /// Reads the index. When it is missing, empty or does not parse, the newest readable copy beside it takes its
+        /// place and the damaged file is set aside. Throws when an index exists but no copy can be read.
+        /// </summary>
+        private List<StratumProject> ReadIndexOrFallback()
+        {
+            string tmp = indexFilePath + ".tmp", backup = indexFilePath + ".bak";
+            string? damage = null;
+            // Empty counts as missing: OmniStartupManager creates an empty file when there is none.
+            if (new FileInfo(indexFilePath) is { Exists: true, Length: > 0 })
+            {
+                // An IOException (locked, disk error) is not damage: it propagates and the load is retried.
+                try { return ReadIndexFile(indexFilePath); }
+                catch (JsonException ex) { damage = ex.Message; }
+            }
+
+            var copies = new[] { tmp, backup }.Where(File.Exists).OrderByDescending(File.GetLastWriteTimeUtc).ToList();
+            foreach (var copy in copies)
+            {
+                List<StratumProject> list;
+                try { list = ReadIndexFile(copy); }
+                catch (JsonException) { continue; }
+                if (damage != null) SetAside(indexFilePath);
+                File.Copy(copy, indexFilePath, overwrite: true);
+                log($"The Stratum index was {(damage == null ? "missing" : $"damaged ({damage})")}; restored it from {Path.GetFileName(copy)}.");
+                return list;
+            }
+
+            if (damage != null) throw new InvalidDataException($"the index is damaged ({damage}) and no copy of it is readable");
+            if (copies.Contains(backup)) throw new InvalidDataException("the index is missing and its backup is damaged");
+            // Only a half-written .tmp: the very first save never finished.
+            if (copies.Count > 0) SetAside(tmp);
+            return new();
+        }
+
+        private static List<StratumProject> ReadIndexFile(string path)
+            => JsonConvert.DeserializeObject<List<StratumProject>>(File.ReadAllText(path)) ?? throw new JsonSerializationException("the file is empty");
+
+        private static void SetAside(string path) => File.Move(path, $"{path}.damaged-{DateTime.UtcNow:yyyyMMddHHmmssfff}");
 
         // ─────────── Legacy migration ───────────
         private static readonly Regex VersionSuffixRx = new(@"_v\d+$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
@@ -92,9 +165,12 @@ namespace Omnipotent.Services.Stratum
         private static readonly Regex BlueprintRx = new(@"^mechanical[_-]blueprint(?:_v\d+)?$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
         private static readonly Regex ElectronicsLayoutRx = new(@"^electronics[_-]layout(?:_v\d+)?$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
-        private bool MigrateProject(StratumProject p)
+        /// <summary>Backfills Role / SubtaskTitle, and supersede pointers for what it backfilled, on artifacts
+        /// saved without them. Returns whether anything changed; a second pass changes nothing.</summary>
+        private static bool MigrateProject(StratumProject p)
         {
             bool changed = false;
+            var backfilled = new HashSet<StratumArtifact>();
             foreach (var rev in p.Revisions)
             {
                 foreach (var art in rev.Artifacts)
@@ -102,35 +178,26 @@ namespace Omnipotent.Services.Stratum
                     if (string.IsNullOrEmpty(art.Role))
                     {
                         var (role, subtask) = InferRoleAndSubtask(art);
-                        if (role != null) { art.Role = role; changed = true; }
+                        if (role != null) { art.Role = role; backfilled.Add(art); changed = true; }
                         if (subtask != null) { art.SubtaskTitle = subtask; changed = true; }
                     }
                 }
             }
 
-            // Rebuild supersede chains: within each (Role, SubtaskTitle) bucket across the whole
-            // project, sort by CreatedAt ascending; everything except the last points at the next.
-            // Only touch entries that don't already have a SupersededByArtifactID set.
-            var allArtifacts = p.Revisions.SelectMany(r => r.Artifacts).ToList();
-            var buckets = allArtifacts
+            // An artifact that just got its role joins a (Role, SubtaskTitle, Kind) bucket AddArtifact never saw it in.
+            // In those buckets the entries that are still current are chained by CreatedAt, newest left current.
+            // Pointers that are already set stay as they are.
+            var buckets = p.Revisions.SelectMany(r => r.Artifacts)
                 .Where(a => !string.IsNullOrEmpty(a.Role))
-                .GroupBy(a => $"{(a.Role ?? "").ToLowerInvariant()}|{(a.SubtaskTitle ?? "").ToLowerInvariant()}|{a.Kind}");
+                .GroupBy(a => $"{(a.Role ?? "").ToLowerInvariant()}|{(a.SubtaskTitle ?? "").ToLowerInvariant()}|{a.Kind}")
+                .Where(bucket => bucket.Any(backfilled.Contains));
             foreach (var bucket in buckets)
             {
-                var ordered = bucket.OrderBy(a => a.CreatedAt).ThenBy(a => a.ArtifactID, StringComparer.Ordinal).ToList();
-                if (ordered.Count < 2) continue;
-                for (int i = 0; i < ordered.Count - 1; i++)
+                var current = bucket.Where(a => string.IsNullOrEmpty(a.SupersededByArtifactID))
+                    .OrderBy(a => a.CreatedAt).ThenBy(a => a.ArtifactID, StringComparer.Ordinal).ToList();
+                for (int i = 0; i < current.Count - 1; i++)
                 {
-                    var older = ordered[i];
-                    var newer = ordered[i + 1];
-                    if (older.SupersededByArtifactID == newer.ArtifactID) continue;
-                    older.SupersededByArtifactID = newer.ArtifactID;
-                    changed = true;
-                }
-                // Ensure the newest entry is current (no inbound supersede pointer from itself).
-                if (!string.IsNullOrEmpty(ordered[^1].SupersededByArtifactID))
-                {
-                    ordered[^1].SupersededByArtifactID = null;
+                    current[i].SupersededByArtifactID = current[i + 1].ArtifactID;
                     changed = true;
                 }
             }
@@ -197,13 +264,33 @@ namespace Omnipotent.Services.Stratum
             return (null, null);
         }
 
-        private void SaveIndexUnlocked()
+        /// <summary>Makes the current state of a project what readers and the next save see. Returns the version to save.</summary>
+        private long PublishUnlocked(StratumProject p)
         {
-            string tmp = indexFilePath + ".tmp";
-            string json = JsonConvert.SerializeObject(projectsById.Values.ToList(), Formatting.Indented);
-            File.WriteAllText(tmp, json);
-            if (File.Exists(indexFilePath)) File.Delete(indexFilePath);
-            File.Move(tmp, indexFilePath);
+            string json = JsonConvert.SerializeObject(p);
+            publishedById[p.ProjectID] = new PublishedProject(json, new Lazy<StratumProject>(() => JsonConvert.DeserializeObject<StratumProject>(json)!));
+            return ++indexVersion;
+        }
+
+        /// <summary>
+        /// Returns once <paramref name="version"/> is on disk. Called without indexLock, so requests that only read
+        /// never wait for the disk, and changes made during a write share the next one.
+        /// </summary>
+        private void SaveIndex(long version)
+        {
+            lock (saveLock)
+            {
+                if (savedVersion >= version) return;
+                List<string> projects;
+                lock (indexLock)
+                {
+                    RequireLoadedUnlocked();
+                    version = indexVersion;
+                    projects = publishedById.Values.Select(p => p.Json).ToList();
+                }
+                StratumFiles.WriteAllTextAtomic(indexFilePath, "[" + string.Join(",\n", projects) + "]", indexFilePath + ".bak");
+                savedVersion = version;
+            }
         }
 
         // ── Projects ──
@@ -233,68 +320,105 @@ namespace Omnipotent.Services.Stratum
                 CreatedByUserID = ownerUserID,
             });
 
+            long version;
             lock (indexLock)
             {
+                RequireLoadedUnlocked();
                 projectsById[project.ProjectID] = project;
-                SaveIndexUnlocked();
+                version = PublishUnlocked(project);
             }
-            return project;
+            SaveIndex(version);
+            return GetProject(project.ProjectID) ?? project;
         }
 
+        /// <summary>A copy of the project as of its last change, shared between callers: read it, never change it.</summary>
         public StratumProject? GetProject(string projectID)
         {
-            lock (indexLock) return projectsById.TryGetValue(projectID, out var p) ? p : null;
+            PublishedProject? published;
+            lock (indexLock)
+            {
+                RequireLoadedUnlocked();
+                publishedById.TryGetValue(projectID, out published);
+            }
+            return published?.Snapshot.Value;
         }
 
         public List<string> AllProjectIDsSnapshot()
         {
-            lock (indexLock) return projectsById.Keys.ToList();
+            lock (indexLock)
+            {
+                RequireLoadedUnlocked();
+                return projectsById.Keys.ToList();
+            }
         }
 
         public List<StratumProject> ListProjectsForUser(string userID)
         {
+            List<PublishedProject> published;
             lock (indexLock)
             {
-                return projectsById.Values
+                RequireLoadedUnlocked();
+                published = projectsById.Values
                     .Where(p => string.Equals(p.OwnerUserID, userID, StringComparison.Ordinal))
-                    .OrderByDescending(p => p.UpdatedAt)
+                    .Select(p => publishedById[p.ProjectID])
                     .ToList();
             }
+            return published.Select(p => p.Snapshot.Value).OrderByDescending(p => p.UpdatedAt).ToList();
         }
 
         public bool DeleteProject(string projectID, string requestingUserID)
         {
+            StratumProject? p;
+            long version;
             lock (indexLock)
             {
-                if (!projectsById.TryGetValue(projectID, out var p)) return false;
+                RequireLoadedUnlocked();
+                if (!projectsById.TryGetValue(projectID, out p)) return false;
                 if (!string.Equals(p.OwnerUserID, requestingUserID, StringComparison.Ordinal)) return false;
                 projectsById.Remove(projectID);
-                SaveIndexUnlocked();
-                return true;
+                publishedById.Remove(projectID);
+                version = ++indexVersion;
             }
+            // The files go only once the index without them is on disk.
+            SaveIndex(version);
+            ReleaseBlobs(artifactsRoot, p.OwnerUserID, ArtifactHashes(p), ArtifactHashes);
+            ReleaseBlobs(attachmentsRoot, p.OwnerUserID, AttachmentHashes(p), AttachmentHashes);
+            lock (conversationsLock)
+            {
+                foreach (var file in Directory.GetFiles(conversationsRoot, projectID + "_*")) StratumFiles.TryDelete(file, log);
+            }
+            try { ProjectDeleted?.Invoke(projectID); }
+            catch (Exception ex) { log($"Failed to remove the run and timeline files of deleted project {projectID}: {ex.Message}"); }
+            return true;
         }
 
         public void RenameProject(string projectID, string newName, string newDescription)
         {
+            long version;
             lock (indexLock)
             {
+                RequireLoadedUnlocked();
                 if (!projectsById.TryGetValue(projectID, out var p)) return;
                 if (!string.IsNullOrWhiteSpace(newName)) p.Name = newName.Trim();
                 if (newDescription != null) p.Description = newDescription;
                 p.UpdatedAt = DateTime.UtcNow;
-                SaveIndexUnlocked();
+                version = PublishUnlocked(p);
             }
+            SaveIndex(version);
         }
 
         // ── Revisions ──
         public StratumRevision CreateRevision(string projectID, string title, string notes, string createdByUserID, string? agentRunID = null)
         {
+            StratumRevision rev;
+            long version;
             lock (indexLock)
             {
+                RequireLoadedUnlocked();
                 if (!projectsById.TryGetValue(projectID, out var p))
                     throw new InvalidOperationException("Project not found");
 
-                var rev = new StratumRevision
+                rev = new StratumRevision
                 {
                     RevisionID = Guid.NewGuid().ToString("N"),
                     Index = p.Revisions.Count,
@@ -306,9 +430,11 @@ namespace Omnipotent.Services.Stratum
                 };
                 p.Revisions.Add(rev);
                 p.UpdatedAt = rev.CreatedAt;
-                SaveIndexUnlocked();
-                return rev;
+                version = PublishUnlocked(p);
             }
+            SaveIndex(version);
+            // The copy, not the live revision: artifacts may already be landing in that one.
+            return GetProject(projectID)?.Revisions.FirstOrDefault(r => r.RevisionID == rev.RevisionID) ?? rev;
         }
 
         // ── Artifacts ──
@@ -335,23 +461,9 @@ namespace Omnipotent.Services.Stratum
         {
             if (data == null) throw new ArgumentNullException(nameof(data));
 
-            string ownerUserID;
-            lock (indexLock)
-            {
-                if (!projectsById.TryGetValue(projectID, out var p))
-                    throw new InvalidOperationException("Project not found");
-                ownerUserID = p.OwnerUserID;
-            }
+            string ownerUserID = GetProject(projectID)?.OwnerUserID ?? throw new InvalidOperationException("Project not found");
 
             string hash = ComputeSha256(data);
-            string userDir = Path.Combine(artifactsRoot, ownerUserID);
-            Directory.CreateDirectory(userDir);
-            string blobPath = Path.Combine(userDir, hash);
-            if (!File.Exists(blobPath))
-            {
-                File.WriteAllBytes(blobPath, data);
-            }
-
             var artifact = new StratumArtifact
             {
                 ArtifactID = Guid.NewGuid().ToString("N"),
@@ -366,20 +478,32 @@ namespace Omnipotent.Services.Stratum
                 SubtaskTitle = subtaskTitle,
             };
 
-            lock (indexLock)
+            long version;
+            lock (BlobLockFor(ownerUserID))
             {
-                if (!projectsById.TryGetValue(projectID, out var p))
-                    throw new InvalidOperationException("Project not found");
-                var rev = p.Revisions.FirstOrDefault(r => r.RevisionID == revisionID)
-                          ?? throw new InvalidOperationException("Revision not found");
-
-                if (autoSupersedePeers && !string.IsNullOrEmpty(role))
+                lock (indexLock)
                 {
-                    foreach (var r in p.Revisions)
+                    RequireLoadedUnlocked();
+                    if (!projectsById.TryGetValue(projectID, out var p))
+                        throw new InvalidOperationException("Project not found");
+                    if (!p.Revisions.Any(r => r.RevisionID == revisionID))
+                        throw new InvalidOperationException("Revision not found");
+                }
+                StoreBlob(artifactsRoot, ownerUserID, hash, data);
+
+                lock (indexLock)
+                {
+                    // Deleted while the blob was written: DeleteProject is waiting for the blob lock and won't know this one.
+                    if (!projectsById.TryGetValue(projectID, out var p))
                     {
-                        foreach (var existing in r.Artifacts)
+                        ReleaseBlobs(artifactsRoot, ownerUserID, new[] { hash }, ArtifactHashes);
+                        throw new InvalidOperationException("Project not found");
+                    }
+
+                    if (autoSupersedePeers && !string.IsNullOrEmpty(role))
+                    {
+                        foreach (var existing in p.Revisions.SelectMany(r => r.Artifacts))
                         {
-                            if (existing.ArtifactID == artifact.ArtifactID) continue;
                             if (!string.IsNullOrEmpty(existing.SupersededByArtifactID)) continue;
                             if (existing.Kind != kind) continue;
                             if (!string.Equals(existing.Role, role, StringComparison.OrdinalIgnoreCase)) continue;
@@ -387,81 +511,34 @@ namespace Omnipotent.Services.Stratum
                             existing.SupersededByArtifactID = artifact.ArtifactID;
                         }
                     }
-                }
 
-                rev.Artifacts.Add(artifact);
-                p.UpdatedAt = DateTime.UtcNow;
-                SaveIndexUnlocked();
-            }
-            return artifact;
-        }
-
-        /// <summary>
-        /// Mark every current (non-superseded) artifact in the (role, subtaskTitle) bucket as
-        /// superseded by the given replacement. Used when the chat's amendment flow patches a
-        /// blueprint or the mechanical agent emits a new iteration of a part.
-        /// </summary>
-        public void MarkBucketSuperseded(string projectID, string role, string? subtaskTitle, string replacementArtifactID)
-        {
-            lock (indexLock)
-            {
-                if (!projectsById.TryGetValue(projectID, out var p)) return;
-                bool changed = false;
-                foreach (var rev in p.Revisions)
-                {
-                    foreach (var art in rev.Artifacts)
-                    {
-                        if (art.ArtifactID == replacementArtifactID) continue;
-                        if (!string.IsNullOrEmpty(art.SupersededByArtifactID)) continue;
-                        if (!string.Equals(art.Role, role, StringComparison.OrdinalIgnoreCase)) continue;
-                        if (!string.Equals(art.SubtaskTitle ?? "", subtaskTitle ?? "", StringComparison.OrdinalIgnoreCase)) continue;
-                        art.SupersededByArtifactID = replacementArtifactID;
-                        changed = true;
-                    }
-                }
-                if (changed)
-                {
+                    p.Revisions.First(r => r.RevisionID == revisionID).Artifacts.Add(artifact);
                     p.UpdatedAt = DateTime.UtcNow;
-                    SaveIndexUnlocked();
+                    version = PublishUnlocked(p);
                 }
             }
+            SaveIndex(version);
+            return artifact;
         }
 
         public (StratumProject project, StratumRevision revision, StratumArtifact artifact, string blobPath)? ResolveArtifact(string projectID, string artifactID)
         {
-            lock (indexLock)
+            var p = GetProject(projectID);
+            if (p == null) return null;
+            foreach (var rev in p.Revisions)
             {
-                if (!projectsById.TryGetValue(projectID, out var p)) return null;
-                foreach (var rev in p.Revisions)
-                {
-                    var art = rev.Artifacts.FirstOrDefault(a => a.ArtifactID == artifactID);
-                    if (art != null)
-                    {
-                        string blob = Path.Combine(artifactsRoot, p.OwnerUserID, art.ContentHash);
-                        return (p, rev, art, blob);
-                    }
-                }
-                return null;
+                var art = rev.Artifacts.FirstOrDefault(a => a.ArtifactID == artifactID);
+                if (art != null) return (p, rev, art, Path.Combine(artifactsRoot, p.OwnerUserID, art.ContentHash));
             }
+            return null;
         }
 
         // ── Attachments ──
         public StratumAttachment AddAttachment(string projectID, string fileName, string contentType, byte[] data, string uploadedByUserID, string? caption = null)
         {
-            string ownerUserID;
-            lock (indexLock)
-            {
-                if (!projectsById.TryGetValue(projectID, out var p))
-                    throw new InvalidOperationException("Project not found");
-                ownerUserID = p.OwnerUserID;
-            }
+            string ownerUserID = GetProject(projectID)?.OwnerUserID ?? throw new InvalidOperationException("Project not found");
 
             string hash = ComputeSha256(data);
-            string userDir = Path.Combine(attachmentsRoot, ownerUserID);
-            Directory.CreateDirectory(userDir);
-            string blobPath = Path.Combine(userDir, hash);
-            if (!File.Exists(blobPath)) File.WriteAllBytes(blobPath, data);
-
             var att = new StratumAttachment
             {
                 AttachmentID = Guid.NewGuid().ToString("N"),
@@ -474,42 +551,91 @@ namespace Omnipotent.Services.Stratum
                 UserCaption = caption,
             };
 
-            lock (indexLock)
+            long version;
+            lock (BlobLockFor(ownerUserID))
             {
-                if (!projectsById.TryGetValue(projectID, out var p))
-                    throw new InvalidOperationException("Project not found");
-                p.Attachments.Add(att);
-                p.UpdatedAt = DateTime.UtcNow;
-                SaveIndexUnlocked();
+                StoreBlob(attachmentsRoot, ownerUserID, hash, data);
+                lock (indexLock)
+                {
+                    RequireLoadedUnlocked();
+                    if (!projectsById.TryGetValue(projectID, out var p))
+                    {
+                        ReleaseBlobs(attachmentsRoot, ownerUserID, new[] { hash }, AttachmentHashes);
+                        throw new InvalidOperationException("Project not found");
+                    }
+                    p.Attachments.Add(att);
+                    p.UpdatedAt = DateTime.UtcNow;
+                    version = PublishUnlocked(p);
+                }
             }
+            SaveIndex(version);
             return att;
         }
 
         public (StratumProject project, StratumAttachment attachment, string blobPath)? ResolveAttachment(string projectID, string attachmentID)
         {
-            lock (indexLock)
-            {
-                if (!projectsById.TryGetValue(projectID, out var p)) return null;
-                var att = p.Attachments.FirstOrDefault(a => a.AttachmentID == attachmentID);
-                if (att == null) return null;
-                string blob = Path.Combine(attachmentsRoot, p.OwnerUserID, att.ContentHash);
-                return (p, att, blob);
-            }
+            var p = GetProject(projectID);
+            var att = p?.Attachments.FirstOrDefault(a => a.AttachmentID == attachmentID);
+            if (att == null) return null;
+            return (p!, att, Path.Combine(attachmentsRoot, p!.OwnerUserID, att.ContentHash));
         }
 
         public bool DeleteAttachment(string projectID, string attachmentID, string requestingUserID)
         {
+            List<StratumAttachment> removed;
+            long version;
             lock (indexLock)
             {
+                RequireLoadedUnlocked();
                 if (!projectsById.TryGetValue(projectID, out var p)) return false;
                 if (!string.Equals(p.OwnerUserID, requestingUserID, StringComparison.Ordinal)) return false;
-                int removed = p.Attachments.RemoveAll(a => a.AttachmentID == attachmentID);
-                if (removed > 0)
+                removed = p.Attachments.Where(a => a.AttachmentID == attachmentID).ToList();
+                if (removed.Count == 0) return false;
+                p.Attachments.RemoveAll(removed.Contains);
+                p.UpdatedAt = DateTime.UtcNow;
+                version = PublishUnlocked(p);
+            }
+            SaveIndex(version);
+            ReleaseBlobs(attachmentsRoot, requestingUserID, removed.Select(a => a.ContentHash), AttachmentHashes);
+            return true;
+        }
+
+        // ── Blobs ──
+
+        // One owner's blobs are shared by content between projects, so adding a reference and dropping the last
+        // one must not overlap.
+        private object BlobLockFor(string ownerUserID) => blobLocks.GetOrAdd(ownerUserID, _ => new object());
+
+        private static IEnumerable<string> ArtifactHashes(StratumProject p) => p.Revisions.SelectMany(r => r.Artifacts).Select(a => a.ContentHash);
+        private static IEnumerable<string> AttachmentHashes(StratumProject p) => p.Attachments.Select(a => a.ContentHash);
+
+        private static void StoreBlob(string root, string ownerUserID, string hash, byte[] data)
+        {
+            string userDir = Path.Combine(root, ownerUserID);
+            Directory.CreateDirectory(userDir);
+            string blobPath = Path.Combine(userDir, hash);
+            if (File.Exists(blobPath)) return;
+            // A half-written file under the hash would be taken for the finished blob from then on.
+            File.WriteAllBytes(blobPath + ".tmp", data);
+            File.Move(blobPath + ".tmp", blobPath, overwrite: true);
+        }
+
+        /// <summary>Deletes the blobs among <paramref name="hashes"/> that none of the owner's projects uses any more.</summary>
+        private void ReleaseBlobs(string root, string ownerUserID, IEnumerable<string> hashes, Func<StratumProject, IEnumerable<string>> hashesOf)
+        {
+            lock (BlobLockFor(ownerUserID))
+            {
+                var unused = hashes.Where(h => !string.IsNullOrEmpty(h)).ToHashSet(StringComparer.Ordinal);
+                lock (indexLock)
                 {
-                    p.UpdatedAt = DateTime.UtcNow;
-                    SaveIndexUnlocked();
+                    foreach (var p in projectsById.Values.Where(p => string.Equals(p.OwnerUserID, ownerUserID, StringComparison.Ordinal)))
+                        unused.ExceptWith(hashesOf(p));
                 }
-                return removed > 0;
+                foreach (var hash in unused)
+                {
+                    string blobPath = Path.Combine(root, ownerUserID, hash);
+                    if (File.Exists(blobPath)) StratumFiles.TryDelete(blobPath, log);
+                }
             }
         }
 
@@ -530,38 +656,21 @@ namespace Omnipotent.Services.Stratum
             return new string((s ?? "").Select(c => invalid.Contains(c) ? '_' : c).ToArray());
         }
 
-        private string ConversationKey(string projectID, string agentRole) => $"{projectID}::{agentRole}";
-
+        /// <summary>Reads the thread from disk each time: these are legacy chats nothing polls, and agentRole comes
+        /// from the caller. A file that cannot be read throws, so an append never replaces it.</summary>
         private ConversationFile LoadOrCreateConversation(string projectID, string agentRole)
         {
-            string key = ConversationKey(projectID, agentRole);
-            if (conversations.TryGetValue(key, out var existing)) return existing;
-
             string path = ConversationPath(projectID, agentRole);
-            ConversationFile file;
-            if (File.Exists(path))
-            {
-                try
-                {
-                    string json = File.ReadAllText(path);
-                    file = JsonConvert.DeserializeObject<ConversationFile>(json) ?? new ConversationFile();
-                }
-                catch (Exception ex)
-                {
-                    log($"Failed to load Stratum conversation '{path}': {ex.Message}. Starting fresh.");
-                    file = new ConversationFile();
-                }
-            }
-            else
-            {
-                file = new ConversationFile();
-            }
+            var file = File.Exists(path)
+                ? JsonConvert.DeserializeObject<ConversationFile>(File.ReadAllText(path)) ?? throw new InvalidDataException($"Stratum conversation '{Path.GetFileName(path)}' is empty.")
+                : new ConversationFile();
 
             if (string.IsNullOrEmpty(file.Conversation.ConversationID))
             {
                 file.Conversation = new StratumConversation
                 {
-                    ConversationID = Guid.NewGuid().ToString("N"),
+                    // The same ID on every read of a thread that has no file yet.
+                    ConversationID = ComputeSha256(System.Text.Encoding.UTF8.GetBytes($"{projectID}::{agentRole}"))[..32],
                     ProjectID = projectID,
                     AgentRole = agentRole,
                     CreatedAt = DateTime.UtcNow,
@@ -569,20 +678,12 @@ namespace Omnipotent.Services.Stratum
                     NextSequence = 1,
                 };
             }
-
-            conversations[key] = file;
             return file;
         }
 
         private void FlushConversation(ConversationFile file)
-        {
-            string path = ConversationPath(file.Conversation.ProjectID, file.Conversation.AgentRole);
-            string tmp = path + ".tmp";
-            string json = JsonConvert.SerializeObject(file, Formatting.Indented);
-            File.WriteAllText(tmp, json);
-            if (File.Exists(path)) File.Delete(path);
-            File.Move(tmp, path);
-        }
+            => StratumFiles.WriteAllTextAtomic(ConversationPath(file.Conversation.ProjectID, file.Conversation.AgentRole),
+                JsonConvert.SerializeObject(file, Formatting.Indented));
 
         public StratumConversation GetOrCreateConversation(string projectID, string agentRole)
         {
@@ -669,9 +770,7 @@ namespace Omnipotent.Services.Stratum
         /// </summary>
         public byte[] BuildProjectBundleZip(string projectID, BundleScope scope)
         {
-            StratumProject? project;
-            lock (indexLock) { project = projectsById.TryGetValue(projectID, out var p) ? p : null; }
-            if (project == null) throw new InvalidOperationException("Project not found.");
+            var project = GetProject(projectID) ?? throw new InvalidOperationException("Project not found.");
 
             var allArtifacts = project.Revisions.SelectMany(r => r.Artifacts).ToList();
             var artifactsToInclude = ResolveArtifactsForScope(allArtifacts, scope);
@@ -775,14 +874,13 @@ namespace Omnipotent.Services.Stratum
             sb.AppendLine("## Parts to print / fabricate");
             var parts = artifacts
                 .Where(a => a.Role == StratumArtifactRoles.Part && a.Kind == StratumArtifactKind.StepCad)
-                .GroupBy(a => a.SubtaskTitle ?? a.FileName)
+                .GroupBy(a => string.IsNullOrEmpty(a.SubtaskTitle) ? a.FileName : a.SubtaskTitle)
                 .OrderBy(g => g.Key);
             int n = 0;
             foreach (var g in parts)
             {
                 n++;
-                var any = g.First();
-                sb.AppendLine($"  {n}. {g.Key}  →  Parts/{SanitizeForFileName(g.Key ?? "").Replace(' ', '_')}/{any.FileName}");
+                sb.AppendLine($"  {n}. {g.Key}  →  {ComputeBundleEntryPath(g.First(), scope)}");
             }
             if (n == 0) sb.AppendLine("  (no part STEP files in this bundle)");
 

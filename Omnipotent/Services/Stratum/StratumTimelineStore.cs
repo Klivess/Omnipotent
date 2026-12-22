@@ -19,7 +19,18 @@ namespace Omnipotent.Services.Stratum
         private readonly string root;
         private readonly Action<string> log;
         private readonly ConcurrentDictionary<string, object> locks = new(StringComparer.Ordinal);
-        private readonly ConcurrentDictionary<string, long> seqCache = new(StringComparer.Ordinal);
+        private readonly ConcurrentDictionary<string, TimelineIndex> indexes = new(StringComparer.Ordinal);
+        private readonly ConcurrentDictionary<string, bool> deleted = new(StringComparer.Ordinal);
+
+        /// <summary>Where each event starts in a project's file, so a poll reads only what it hasn't seen.
+        /// Only touched under the project's lock.</summary>
+        private sealed class TimelineIndex
+        {
+            public readonly List<(long Sequence, long Offset)> Events = new();
+            public long LastSequence;
+            public long Length;             // of the file, as indexed
+            public bool EndsWithNewline = true;
+        }
 
         public StratumTimelineStore(Action<string> log)
         {
@@ -42,16 +53,25 @@ namespace Omnipotent.Services.Stratum
                 throw new ArgumentException("event requires ProjectID");
             lock (LockFor(evt.ProjectID))
             {
+                // A turn that outlives its project must not bring the file back.
+                if (deleted.ContainsKey(evt.ProjectID)) return evt;
                 ImportLegacyChatIfNeededLocked(evt.ProjectID);
-                long next = GetLastSequenceLocked(evt.ProjectID) + 1;
+                var index = IndexLocked(evt.ProjectID);
+                long next = index.LastSequence + 1;
                 evt.Sequence = next;
                 if (string.IsNullOrWhiteSpace(evt.EventID)) evt.EventID = Guid.NewGuid().ToString("N");
                 if (evt.Timestamp == default) evt.Timestamp = DateTime.UtcNow;
                 if (evt.PayloadJson != null && System.Text.Encoding.UTF8.GetByteCount(evt.PayloadJson) > MaxPayloadBytes)
                     evt.PayloadJson = TruncateUtf8(evt.PayloadJson, MaxPayloadBytes - 64) + "…(truncated)";
 
-                File.AppendAllText(TimelinePath(evt.ProjectID), JsonConvert.SerializeObject(evt) + Environment.NewLine);
-                seqCache[evt.ProjectID] = next;
+                string line = JsonConvert.SerializeObject(evt) + Environment.NewLine;
+                // An append cut short by a crash left half a line: start a new one instead of joining it.
+                string separator = index.EndsWithNewline ? "" : Environment.NewLine;
+                File.AppendAllText(TimelinePath(evt.ProjectID), separator + line);
+                index.Events.Add((next, index.Length + separator.Length));
+                index.LastSequence = next;
+                index.Length += separator.Length + System.Text.Encoding.UTF8.GetByteCount(line);
+                index.EndsWithNewline = true;
                 return evt;
             }
         }
@@ -60,53 +80,99 @@ namespace Omnipotent.Services.Stratum
         public List<StratumTimelineEvent> ReadSince(string projectID, long sinceExclusive, int max = 500)
         {
             var results = new List<StratumTimelineEvent>();
+            long start, end;
             lock (LockFor(projectID))
             {
                 ImportLegacyChatIfNeededLocked(projectID);
-                string path = TimelinePath(projectID);
-                if (!File.Exists(path)) return results;
-                using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-                using var sr = new StreamReader(fs);
-                string? line;
-                while ((line = sr.ReadLine()) != null && results.Count < max)
-                {
-                    if (string.IsNullOrWhiteSpace(line)) continue;
-                    StratumTimelineEvent? e = null;
-                    try { e = JsonConvert.DeserializeObject<StratumTimelineEvent>(line); } catch { /* skip partial line */ }
-                    if (e != null && e.Sequence > sinceExclusive) results.Add(e);
-                }
+                var index = IndexLocked(projectID);
+                int first = index.Events.FindIndex(e => e.Sequence > sinceExclusive);
+                if (first < 0 || max <= 0) return results;
+                start = index.Events[first].Offset;
+                end = first + (long)max < index.Events.Count ? index.Events[first + max].Offset : index.Length;
+            }
+
+            // Outside the lock: the file only grows, so these bytes don't change under a running turn's appends.
+            var bytes = new byte[end - start];
+            try
+            {
+                using var fs = new FileStream(TimelinePath(projectID), FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                fs.Position = start;
+                fs.ReadExactly(bytes);
+            }
+            catch (Exception ex) when (ex is FileNotFoundException or EndOfStreamException) { return results; } // the project was just deleted
+
+            using var sr = new StreamReader(new MemoryStream(bytes));
+            string? line;
+            while ((line = sr.ReadLine()) != null)
+            {
+                if (string.IsNullOrWhiteSpace(line)) continue;
+                StratumTimelineEvent? e = null;
+                try { e = JsonConvert.DeserializeObject<StratumTimelineEvent>(line); } catch { /* skip partial line */ }
+                if (e != null && e.Sequence > sinceExclusive) results.Add(e);
             }
             return results;
         }
 
         public long GetLastSequence(string projectID)
         {
-            lock (LockFor(projectID)) return GetLastSequenceLocked(projectID);
+            lock (LockFor(projectID)) return IndexLocked(projectID).LastSequence;
         }
 
-        private long GetLastSequenceLocked(string projectID)
+        /// <summary>The project's index, rebuilt from the file on first use and whenever the file isn't the length
+        /// it left it at (an append that failed half way). Caller must hold the project lock.</summary>
+        private TimelineIndex IndexLocked(string projectID)
         {
-            if (seqCache.TryGetValue(projectID, out var cached)) return cached;
-            long last = 0;
-            string path = TimelinePath(projectID);
-            if (File.Exists(path))
+            var file = new FileInfo(TimelinePath(projectID));
+            long length = file.Exists ? file.Length : 0;
+            if (indexes.TryGetValue(projectID, out var known) && known.Length == length) return known;
+
+            var index = new TimelineIndex();
+            if (length > 0)
             {
-                using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-                using var sr = new StreamReader(fs);
-                string? line;
-                while ((line = sr.ReadLine()) != null)
+                using var fs = new FileStream(file.FullName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                using var buffered = new BufferedStream(fs, 1 << 16);
+                var line = new MemoryStream();
+                long lineStart = 0, position = 0;
+                int b;
+                while ((b = buffered.ReadByte()) >= 0)
                 {
-                    if (string.IsNullOrWhiteSpace(line)) continue;
+                    position++;
+                    if (b != '\n') { line.WriteByte((byte)b); continue; }
+                    AddLine();
+                    lineStart = position;
+                }
+                index.EndsWithNewline = line.Length == 0;
+                AddLine(); // a last line without its newline may still be whole
+                index.Length = position;
+
+                void AddLine()
+                {
+                    string text = System.Text.Encoding.UTF8.GetString(line.GetBuffer(), 0, (int)line.Length);
+                    line.SetLength(0);
+                    if (string.IsNullOrWhiteSpace(text)) return;
                     try
                     {
-                        var e = JsonConvert.DeserializeObject<StratumTimelineEvent>(line);
-                        if (e != null && e.Sequence > last) last = e.Sequence;
+                        long sequence = JsonConvert.DeserializeObject<StratumTimelineEvent>(text)?.Sequence ?? 0;
+                        if (sequence <= 0) return;
+                        index.Events.Add((sequence, lineStart));
+                        index.LastSequence = Math.Max(index.LastSequence, sequence);
                     }
-                    catch { }
+                    catch (JsonException) { /* skip partial line */ }
                 }
             }
-            seqCache[projectID] = last;
-            return last;
+            indexes[projectID] = index;
+            return index;
+        }
+
+        /// <summary>Removes a deleted project's timeline and meta, and drops whatever a turn still running on it writes later.</summary>
+        public void DeleteProject(string projectID)
+        {
+            lock (LockFor(projectID))
+            {
+                deleted[projectID] = true;
+                indexes.TryRemove(projectID, out _);
+                foreach (var file in Directory.GetFiles(root, projectID + ".*")) StratumFiles.TryDelete(file, log);
+            }
         }
 
         // ── meta ──
@@ -123,7 +189,8 @@ namespace Omnipotent.Services.Stratum
                         var m = JsonConvert.DeserializeObject<StratumConversationMeta>(File.ReadAllText(path));
                         if (m != null) return m;
                     }
-                    catch (Exception ex) { log($"Timeline meta load failed for {projectID}: {ex.Message}"); }
+                    // Only damage: a file that is merely locked throws, so its summary isn't saved over with an empty one.
+                    catch (JsonException ex) { log($"Timeline meta for {projectID} is damaged, starting a new summary: {ex.Message}"); }
                 }
                 return new StratumConversationMeta { ProjectID = projectID };
             }
@@ -133,12 +200,9 @@ namespace Omnipotent.Services.Stratum
         {
             lock (LockFor(meta.ProjectID))
             {
+                if (deleted.ContainsKey(meta.ProjectID)) return;
                 meta.UpdatedAt = DateTime.UtcNow;
-                string path = MetaPath(meta.ProjectID);
-                string tmp = path + ".tmp";
-                File.WriteAllText(tmp, JsonConvert.SerializeObject(meta, Formatting.Indented));
-                if (File.Exists(path)) File.Delete(path);
-                File.Move(tmp, path);
+                StratumFiles.WriteAllTextAtomic(MetaPath(meta.ProjectID), JsonConvert.SerializeObject(meta, Formatting.Indented));
             }
         }
 
@@ -169,7 +233,7 @@ namespace Omnipotent.Services.Stratum
         private void ImportLegacyChatIfNeededLocked(string projectID)
         {
             string timelinePath = TimelinePath(projectID);
-            if (File.Exists(timelinePath)) return;
+            if (File.Exists(timelinePath) || deleted.ContainsKey(projectID)) return;
             string legacyPath = LegacyChatPath(projectID);
             if (!File.Exists(legacyPath)) return;
 
@@ -197,8 +261,7 @@ namespace Omnipotent.Services.Stratum
                     };
                     lines.Append(JsonConvert.SerializeObject(evt)).Append(Environment.NewLine);
                 }
-                File.WriteAllText(timelinePath, lines.ToString());
-                seqCache[projectID] = seq;
+                StratumFiles.WriteAllTextAtomic(timelinePath, lines.ToString());
                 log($"Imported {seq} legacy chat message(s) into the {projectID} timeline.");
             }
             catch (Exception ex)
