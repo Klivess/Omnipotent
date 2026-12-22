@@ -109,13 +109,16 @@ public sealed class TelemetryCoreTests
         SpinFor(2);
         trace.Enter(TelemetryStage.Handler);
         trace.Complete();
-        Assert.True(RequestTrace.TicksToMs(trace.LatencyTicks) < 1.5);
+        // Measured against the trace's own stages, so a preempted thread cannot fail it.
+        long delay = trace.StageTicks[(int)TelemetryStage.DefenceDelay];
+        Assert.True(RequestTrace.TicksToMs(delay) >= 2);
+        Assert.Equal(trace.TotalTicks - delay, trace.LatencyTicks);
         string header = trace.BuildServerTimingHeader();
         Assert.Contains("delay;dur=", header);
         Assert.Contains("app;dur=", header);
         string appPart = header[(header.LastIndexOf("app;dur=", StringComparison.Ordinal) + 8)..];
         double app = double.Parse(appPart[..appPart.IndexOf(',')], System.Globalization.CultureInfo.InvariantCulture);
-        Assert.True(app < 1.5, header);
+        Assert.True(Math.Abs(app - RequestTrace.TicksToMs(trace.LatencyTicks)) < 0.051, header); // one decimal in the header
     }
 
     [Fact]
@@ -217,10 +220,12 @@ public sealed class TelemetryCoreTests
         long t0 = 1_700_000_000_000 - (1_700_000_000_000 % 60_000);
         store.Advance(t0);
         store.GetOrCreateOpen("*").Fold(TraceHelpers.Make("/a"));
+        store.GetOrCreateOpen(ApiTelemetry.UnmatchedSeries).Fold(TraceHelpers.Make("/a"));
         store.GetOrCreateOpen("GET /a").Fold(TraceHelpers.Make("/a"));
         store.Advance(t0 + 60_000);
-        store.Prune(t0 + 10 * 60_000, routeRetentionMs: 5 * 60_000, longRetentionMs: 60 * 60_000, ApiTelemetryTestAccess.IsLongLived);
+        store.Prune(t0 + 10 * 60_000, routeRetentionMs: 5 * 60_000, longRetentionMs: 60 * 60_000, ApiTelemetry.IsLongLived);
         Assert.NotNull(store.Get(t0, "*"));
+        Assert.NotNull(store.Get(t0, ApiTelemetry.UnmatchedSeries));
         Assert.Null(store.Get(t0, "GET /a"));
     }
 
@@ -284,9 +289,4 @@ internal static class TraceHelpers
     }
 
     public static long ToTicks(double ms) => (long)(ms * Stopwatch.Frequency / 1000.0);
-}
-
-internal static class ApiTelemetryTestAccess
-{
-    public static bool IsLongLived(string s) => s.Length > 0 && (s[0] == '*' || s[0] == '(');
 }

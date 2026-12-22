@@ -9,18 +9,17 @@ public sealed class StewardWakeRecoveryTests
         new(kind, "test failure", "router", "model", retryAfter: seconds.HasValue ? TimeSpan.FromSeconds(seconds.Value) : null);
 
     [Fact]
-    public async Task TransientFailureRetainsTheWakeAndDispatchesToolsOnlyAfterAResponse()
+    public async Task TransientFailuresAreRetriedWithGrowingWaitsUntilTheModelAnswers()
     {
         var recovery = new StewardWakeRecovery();
-        int modelCalls = 0, toolDispatches = 0;
+        int modelCalls = 0;
         var waits = new List<TimeSpan>();
         string result = await recovery.ExecuteAsync(() => ++modelCalls < 3
             ? Task.FromException<string>(Failure(RemoteLLMFailureKind.Network))
             : Task.FromResult("tool-call"), (_, _, delay) => waits.Add(delay), CancellationToken.None,
             (_, _) => Task.CompletedTask);
-        if (result == "tool-call") toolDispatches++;
+        Assert.Equal("tool-call", result);
         Assert.Equal(3, modelCalls);
-        Assert.Equal(1, toolDispatches);
         Assert.Equal(new[] { TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(15) }, waits);
         Assert.Equal(2, recovery.Retries);
     }

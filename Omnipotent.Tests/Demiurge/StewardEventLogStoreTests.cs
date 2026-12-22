@@ -3,8 +3,7 @@ using Omnipotent.Services.Demiurge;
 namespace Omnipotent.Tests.Demiurge
 {
     /// <summary>
-    /// Event log tests run against the test bin's SavedData directory (OmniPaths roots under
-    /// AppDomain.BaseDirectory). Each test uses a unique Steward ID so runs are isolated.
+    /// Event log tests run against this test run's own data folder (<see cref="TestRunData"/>). Each test uses a unique Steward ID so runs are isolated.
     /// The concurrency test is the one Stratum never needed: Demiurge's log is multi-writer.
     /// </summary>
     public class StewardEventLogStoreTests

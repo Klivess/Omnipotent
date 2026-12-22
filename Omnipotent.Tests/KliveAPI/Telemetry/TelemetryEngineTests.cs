@@ -229,7 +229,22 @@ public sealed class TelemetryEngineTests : IDisposable
         Assert.Equal(3_100_000, ApiTelemetry.DecodeClient(row!.Client!).Phases[(int)RumPhase.Total]);
     }
 
+    private const string PerfVariable = "TELEMETRY_PERF";
+    private const string PerfPurpose = "1 to check the telemetry engine's wall-clock budgets (an idle machine, Release build)";
+
     [Fact]
+    public void Record_OnlyQueuesTheTrace_WithoutAllocatingPerRequest()
+    {
+        var tel = NewEngine();
+        var traces = Enumerable.Range(0, 20_000).Select(_ => TraceHelpers.Make("/hot")).ToArray();
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        foreach (var trace in traces) tel.Record(trace);
+        long perRecord = (GC.GetAllocatedBytesForCurrentThread() - before) / traces.Length;
+        Assert.Equal(traces.Length, tel.Backlog); // folding is left to the aggregator thread
+        Assert.True(perRecord < 100, $"Record() allocated {perRecord} bytes a request"); // only the queue's own growth
+    }
+
+    [EnvironmentFact(PerfVariable, PerfPurpose)]
     public void Record_IsCheapOnTheHotPath()
     {
         var tel = NewEngine();
@@ -251,12 +266,8 @@ public sealed class TelemetryEngineTests : IDisposable
         Assert.Equal(50_000, tel.Backlog);
     }
 
-    /// <summary>
-    /// The performance contract: at 400 routes with deep history, every preset view is a
-    /// sub-5 ms read, cold custom queries stay bounded, and payloads stay compact.
-    /// </summary>
-    [Fact]
-    public async Task InstantResponses_AtScale()
+    /// <summary>An engine holding 400 routes with deep history.</summary>
+    private (ApiTelemetry Engine, string[] Routes) NewEngineAtScale()
     {
         var tel = NewEngine();
         var rng = new Random(42);
@@ -297,7 +308,59 @@ public sealed class TelemetryEngineTests : IDisposable
             foreach (string r in routes.Where((_, i) => i % 60 == minute % 60)) m1.LoadClosed(ts, r, Clone(template));
         }
         foreach (string r in routes) tel.Fold(TraceHelpers.Make("/" + r.Split(' ')[1].TrimStart('/'))); // register series
+        return (tel, routes);
+    }
 
+    private TelemetryQuery ColdRouteQuery(string series) => new()
+    {
+        Kind = TelemetryQueryKind.Route, Series = series, FromMs = _now - 7 * 86_400_000L, ToMs = _now, BucketMs = 3_600_000,
+    };
+
+    /// <summary>
+    /// The performance contract at scale, by work rather than time: every preset view is served ready-built,
+    /// cold custom queries stay bounded, and payloads stay compact.
+    /// </summary>
+    [Fact]
+    public async Task InstantResponses_AtScale()
+    {
+        var (tel, routes) = NewEngineAtScale();
+        tel.RebuildAllViewsForTest();
+
+        // 1) A preset read hands back the entry the rebuild published; nothing is computed for it.
+        foreach (string preset in TelemetryQuery.Presets)
+        {
+            foreach (string kind in new[] { "overview", "routes", "runtime", "rum" })
+            {
+                var entry = tel.TryGetView($"{kind}|{preset}");
+                Assert.NotNull(entry);
+                Assert.Same(entry, tel.TryGetView($"{kind}|{preset}"));
+            }
+        }
+
+        // 2) Payload budgets (Brotli, what the website actually downloads).
+        int Brotli(string key)
+        {
+            var e = tel.TryGetView(key)!;
+            return (e.GetVariant(Omnipotent.Services.KliveAPI.HttpResponseHelpers.ContentEncoding.Brotli) ?? e.RawBody).Length;
+        }
+        Assert.True(Brotli("overview|24h") <= 30 * 1024, $"overview|24h is {Brotli("overview|24h")} bytes");
+        Assert.True(Brotli("routes|24h") <= 60 * 1024, $"routes|24h is {Brotli("routes|24h")} bytes");
+        Assert.True(Brotli("routes|1y") <= 60 * 1024, $"routes|1y is {Brotli("routes|1y")} bytes");
+        foreach (string key in new[] { "overview|15m", "overview|24h", "overview|1y", "routes|24h", "routes|1y", "runtime|24h" })
+        {
+            _out.WriteLine($"{key}: raw={tel.TryGetView(key)!.RawBody.Length}B br={Brotli(key)}B");
+        }
+
+        // 3) A cold custom query (route detail, custom range + bucket) reads one row per bucket asked for.
+        using var cold = Json((await tel.QueryAsync(ColdRouteQuery(routes[0]))).RawBody);
+        Assert.Equal("1h", cold.RootElement.GetProperty("bucket").GetString());
+        Assert.InRange(cold.RootElement.GetProperty("points").GetInt32(), 7 * 24, 7 * 24 + 1);
+    }
+
+    [EnvironmentFact(PerfVariable, PerfPurpose)]
+    public async Task InstantResponses_StayWithinTheirTimeBudgets()
+    {
+        var (tel, routes) = NewEngineAtScale();
         var buildTimer = Stopwatch.StartNew();
         tel.RebuildAllViewsForTest();
         buildTimer.Stop();
@@ -323,21 +386,11 @@ public sealed class TelemetryEngineTests : IDisposable
         double p99 = reads[(int)(reads.Count * 0.99)];
         Assert.True(p99 < 5, $"preset view read p99 {p99:F3} ms");
 
-        // 2) Payload budgets (Brotli, what the website actually downloads).
-        int Brotli(string key)
-        {
-            var e = tel.TryGetView(key)!;
-            return (e.GetVariant(Omnipotent.Services.KliveAPI.HttpResponseHelpers.ContentEncoding.Brotli) ?? e.RawBody).Length;
-        }
-        Assert.True(Brotli("overview|24h") <= 30 * 1024, $"overview|24h is {Brotli("overview|24h")} bytes");
-        Assert.True(Brotli("routes|24h") <= 60 * 1024, $"routes|24h is {Brotli("routes|24h")} bytes");
-        Assert.True(Brotli("routes|1y") <= 60 * 1024, $"routes|1y is {Brotli("routes|1y")} bytes");
-
-        // 3) Cold custom queries (route detail, custom range + bucket) are bounded.
+        // 2) Cold custom queries (route detail, custom range + bucket) are bounded.
         var cold = new List<double>();
         foreach (string r in routes.Take(40))
         {
-            var q = new TelemetryQuery { Kind = TelemetryQueryKind.Route, Series = r, FromMs = _now - 7 * 86_400_000L, ToMs = _now, BucketMs = 3_600_000 };
+            var q = ColdRouteQuery(r);
             var sw = Stopwatch.StartNew();
             await tel.QueryAsync(q);
             cold.Add(sw.Elapsed.TotalMilliseconds);
@@ -346,10 +399,6 @@ public sealed class TelemetryEngineTests : IDisposable
         Assert.True(cold[(int)(cold.Count * 0.95)] < 50, $"cold route query p95 {cold[(int)(cold.Count * 0.95)]:F1} ms");
 
         _out.WriteLine($"view read p99={p99:F4}ms; cold route query p95={cold[(int)(cold.Count * 0.95)]:F2}ms; full rebuild={buildTimer.Elapsed.TotalMilliseconds:F0}ms");
-        foreach (string key in new[] { "overview|15m", "overview|24h", "overview|1y", "routes|24h", "routes|1y", "runtime|24h" })
-        {
-            _out.WriteLine($"{key}: raw={tel.TryGetView(key)!.RawBody.Length}B br={Brotli(key)}B");
-        }
 
         // Full rebuild of every view (runs off the request path) stays well under a second.
         Assert.True(buildTimer.Elapsed.TotalMilliseconds < 5000, $"full view rebuild {buildTimer.Elapsed.TotalMilliseconds:F0} ms");

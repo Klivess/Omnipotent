@@ -123,8 +123,14 @@ namespace Omnipotent.Tests.KliveLLM
             var subjectJson = Newtonsoft.Json.Linq.JObject.FromObject(engine.Breakdown(subjects));
             Assert.Equal("p1", subjectJson["groups"]![0]!["subject"]!.ToString());
 
-            Assert.True(ledger.Usage("Demiurge").DayTokens > 0);
-            Assert.Equal(0.25, ledger.Usage("Stratum/engineer").DayCostUsd, 6);
+            var demiurge = ledger.Usage("Demiurge");
+            var engineer = ledger.Usage("Stratum/engineer");
+            // Usage() counts from midnight UTC by the real clock: just after it, a call 5 s old was yesterday's.
+            if (DateTimeOffset.FromUnixTimeMilliseconds(now - 5_000).UtcDateTime.Date == DateTime.UtcNow.Date)
+            {
+                Assert.True(demiurge.DayTokens > 0);
+                Assert.Equal(0.25, engineer.DayCostUsd, 6);
+            }
         }
 
         [Fact]

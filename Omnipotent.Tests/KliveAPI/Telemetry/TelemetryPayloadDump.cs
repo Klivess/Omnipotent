@@ -7,17 +7,16 @@ namespace Omnipotent.Tests.KliveAPI.Telemetry;
 /// <summary>
 /// Dev tool, not a check: when TELEMETRY_DUMP_DIR is set, simulates 8 days of realistic
 /// traffic through the real engine and writes every endpoint's JSON to that directory,
-/// so the website can be developed against genuine payload shapes. No-op otherwise.
+/// so the website can be developed against genuine payload shapes. Skipped otherwise.
 /// </summary>
 public sealed class TelemetryPayloadDump
 {
     private sealed record RouteProfile(string Method, string Route, double MedianMs, double Spread, int Weight, long Bytes, double HitRate, double ErrorRate, bool Batch);
 
-    [Fact]
+    [EnvironmentFact("TELEMETRY_DUMP_DIR", "the directory that should receive the payloads")]
     public void DumpRealisticPayloads()
     {
-        string? dir = Environment.GetEnvironmentVariable("TELEMETRY_DUMP_DIR");
-        if (string.IsNullOrEmpty(dir)) return;
+        string dir = Environment.GetEnvironmentVariable("TELEMETRY_DUMP_DIR")!;
         Directory.CreateDirectory(dir);
         string dbPath = Path.Combine(Path.GetTempPath(), $"telemetry-dump-{Guid.NewGuid():N}.db");
 

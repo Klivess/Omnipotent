@@ -12,7 +12,7 @@ namespace Omnipotent.Tests.KliveChat;
 
 /// <summary>
 /// Serves the real <see cref="KliveChatRoom"/> over a plain local WebSocket so the website's Playwright call
-/// test (tests/e2e/klivechat.spec.ts) can run two real browsers against the real room engine. Does nothing
+/// test (tests/e2e/klivechat.spec.ts) can run two real browsers against the real room engine. Skipped
 /// unless KLIVECHAT_E2E_PORT is set; then it serves until KLIVECHAT_E2E_MINUTES (default 10) run out:
 ///
 ///   KLIVECHAT_E2E_PORT=5291 DOTNET_ROLL_FORWARD=Major dotnet test Omnipotent.Tests --filter FullyQualifiedName~KliveChatE2EHost
@@ -31,10 +31,10 @@ public class KliveChatE2EHost
         public void RoomChanged(KliveChatRoom room, bool persist) { }
     }
 
-    [Fact]
+    [EnvironmentFact("KLIVECHAT_E2E_PORT", "the port to serve the room on")]
     public async Task Serve()
     {
-        if (!int.TryParse(Environment.GetEnvironmentVariable("KLIVECHAT_E2E_PORT"), out int port)) return;
+        int port = int.Parse(Environment.GetEnvironmentVariable("KLIVECHAT_E2E_PORT")!);
         int minutes = int.TryParse(Environment.GetEnvironmentVariable("KLIVECHAT_E2E_MINUTES"), out int m) ? m : 10;
 
         var host = new ConsoleHost();
