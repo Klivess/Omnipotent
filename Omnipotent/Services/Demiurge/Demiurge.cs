@@ -420,7 +420,7 @@ namespace Omnipotent.Services.Demiurge
                     $"Approval '{gate.Title}' resolved {resolution.Decision}: {resolution.Comment}");
             };
             Artifacts = new StewardArtifactStore(msg => ServiceLog(msg));
-            Observables = new StewardObservableStore(msg => ServiceLog(msg));
+            Observables = new StewardObservableStore(msg => ServiceLog(msg)) { EventLog = EventLog };
             Playbooks = new StewardSitePlaybookStore();
             // Live observable values render into every wake seed, so agents always see the
             // dashboard exactly as Klives does.
@@ -431,7 +431,7 @@ namespace Omnipotent.Services.Demiurge
 
             // Strategy layer: adversarial councils + the approved Grand Plan (the Steward's north star).
             Councils = new StewardCouncilStore(msg => ServiceLog(msg));
-            GrandPlans = new StewardGrandPlanStore(msg => ServiceLog(msg));
+            GrandPlans = new StewardGrandPlanStore(msg => ServiceLog(msg)) { EventLog = EventLog };
             Analytics = new StewardAnalyticsService(Store, Budget, EventLog, SubAgents, Councils, TokenUsage,
                 message => ServiceLog(message));
             CostSimulator = new StewardCostSimulatorService(Store, TokenUsage, SubAgents);
@@ -497,7 +497,9 @@ namespace Omnipotent.Services.Demiurge
 
             // Phase 4: stimulus bus. Each triage stage walks its explicit ordered route list.
             Hooks = new StimulusHookStore(EventLog);
+            var previousQueue = StimulusQueue;
             StimulusQueue = new StimulusQueue(msg => ServiceLog(msg));
+            previousQueue?.HandOverTo(StimulusQueue);
             var triageAgent = new StimulusAgent(
                 // Triage merges the free and fallback lists into ONE ordered request, so the free
                 // route's parameters govern it — there is no second call for the fallback list to
@@ -639,6 +641,9 @@ namespace Omnipotent.Services.Demiurge
             try { reportScheduler?.Stop(); } catch { }
             reportScheduler = null;
             try { Adapters?.Dispose(); } catch { }
+            try { Desktops?.StopSupervision(); } catch { }
+            // Before the wakes: cancelling one releases its stimuli, which the next start replays.
+            try { StimulusQueue?.Stop(); } catch { }
             // Wakes run on their own tokens, so nothing else stops them. A restart's recovery resumes both.
             try { CommanderRunner?.CancelAllActiveWakes("Demiurge stopped."); } catch { }
             try { SubAgentRunner?.CancelAllActiveWakes("Demiurge stopped."); } catch { }
@@ -801,6 +806,13 @@ namespace Omnipotent.Services.Demiurge
                 // finish somewhere else in the fleet.
                 try { ResumeDeferredWakes(WakeAdmission.Promote()); }
                 catch (Exception ex) { _ = ServiceLogError(ex, "Demiurge: deferred-wake sweep failed"); }
+                // Events held during a pause or a fleet halt. Not awaited: each one is a triage model call.
+                if (Bus is { } bus)
+                    _ = Task.Run(async () =>
+                    {
+                        try { await bus.DeliverMissedAsync(); }
+                        catch (Exception ex) { _ = ServiceLogError(ex, "Demiurge: delivering held stimuli failed"); }
+                    });
                 // Nothing else re-arms a script hook that a locked settings file kept from starting.
                 try { Adapters?.RecheckScriptHooks(); }
                 catch (Exception ex) { _ = ServiceLogError(ex, "Demiurge: script-hook recheck failed"); }
@@ -3977,11 +3989,11 @@ namespace Omnipotent.Services.Demiurge
                 {
                     try
                     {
-                        // Bots — KliveBot's own Commander replies and approval cards above all — are
-                        // never a stimulus: each one would cost a triage call and could wake the
-                        // Commander into posting again.
-                        if (args.Author == null || args.Author.IsBot) return Task.CompletedTask;
-                        if (sender.CurrentUser != null && args.Author.Id == sender.CurrentUser.Id) return Task.CompletedTask;
+                        // KliveBot's own Commander replies and approval cards are never a stimulus: each
+                        // one would cost a triage call and could wake the Commander into posting again.
+                        // Until the client knows its own account, any bot may be KliveBot.
+                        if (args.Author == null) return Task.CompletedTask;
+                        bool own = sender.CurrentUser != null ? args.Author.Id == sender.CurrentUser.Id : args.Author.IsBot;
                         _ = handler(new InboundDiscordStimulus
                         {
                             ChannelId = args.Channel.Id.ToString(),
@@ -3989,7 +4001,7 @@ namespace Omnipotent.Services.Demiurge
                             AuthorName = args.Author.Username,
                             Content = args.Message.Content ?? "",
                             IsPrivate = args.Channel.IsPrivate,
-                            IsBot = args.Author.IsBot,
+                            IsOwnMessage = own,
                         });
                     }
                     catch { }
@@ -4092,19 +4104,25 @@ namespace Omnipotent.Services.Demiurge
         /// can run it. The frame encoder is Windows-only (System.Drawing) and Docker may be
         /// absent, so both are guarded: failure leaves Desktops null and the text tier fully works.
         /// </summary>
-        private Task InitialiseDesktopsAsync()
+        private async Task InitialiseDesktopsAsync()
         {
             try
             {
                 if (!OperatingSystem.IsWindows())
                 {
                     ServiceLog("Demiurge: desktop containers are only wired for the Windows host build (frame encoding uses System.Drawing).");
-                    return Task.CompletedTask;
+                    return;
+                }
+                // The new manager reads the registry file the old one's last tick may still be writing.
+                if (Desktops is { } previous)
+                {
+                    previous.StopSupervision();
+                    if (!await previous.WaitForSupervisionTickAsync(TimeSpan.FromSeconds(10)))
+                        ServiceLog("Demiurge: the previous desktop supervisor's last check is still ending; continuing without it.");
                 }
                 StartDesktops();
             }
             catch (Exception ex) { _ = ServiceLogError(ex, "Demiurge: desktop subsystem init failed (non-fatal)"); }
-            return Task.CompletedTask;
         }
 
         [SupportedOSPlatform("windows")]
@@ -4174,6 +4192,7 @@ namespace Omnipotent.Services.Demiurge
                 }
                 catch (Exception ex) { _ = ServiceLogError(ex, "Demiurge: desktop bootstrap failed"); }
 
+                if (manager.SupervisionStopped) return; // the service restarted meanwhile; its new manager does this
                 try { await manager.ReconcileAsync(); }
                 catch (Exception ex) { _ = ServiceLogError(ex, "Demiurge: container reconcile failed"); }
 

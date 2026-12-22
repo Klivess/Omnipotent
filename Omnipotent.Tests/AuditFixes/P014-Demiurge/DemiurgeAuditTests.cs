@@ -236,7 +236,7 @@ namespace Omnipotent.Tests.AuditFixes.P014_Demiurge
             Path.Combine(OmniPaths.GetPath(OmniPaths.GlobalPaths.DemiurgeDirectory), "Agents")).FullName, stewardID + ".agents.json");
 
         [Fact]
-        public void UnreadableRoster_IsNeverReplacedByACommanderOnlyRoster()
+        public void LockedRoster_IsNeverReplacedByACommanderOnlyRoster()
         {
             var store = new StewardStore(_ => { });
             var log = new StewardEventLogStore(_ => { });
@@ -246,13 +246,34 @@ namespace Omnipotent.Tests.AuditFixes.P014_Demiurge
             mgr.Spawn(steward.StewardID, "commander", StewardAgentTier.Text, "scraper", "scrape");
 
             string path = RosterPath(steward.StewardID);
-            File.Delete(path + ".bak");
-            File.WriteAllText(path, "[{\"AgentID\":\"comm");
             byte[] before = File.ReadAllBytes(path);
 
             var restarted = new StewardSubAgentManager(store, log);
-            Assert.Throws<InvalidOperationException>(() => restarted.EnsureCommander(steward.StewardID));
+            using (new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None))
+                Assert.Throws<InvalidOperationException>(() => restarted.EnsureCommander(steward.StewardID));
             Assert.Equal(before, File.ReadAllBytes(path));
+        }
+
+        // Refusing here left the Steward without a task force until someone repaired the file by hand.
+        [Fact]
+        public void DamagedRosterWithNoBackup_StartsAgain_KeepsTheDamagedCopy_AndTellsTheSteward()
+        {
+            var store = new StewardStore(_ => { });
+            var log = new StewardEventLogStore(_ => { });
+            var steward = store.CreateSteward("t", "goal", 100, 100, 10, subAgentCap: 4);
+            new StewardSubAgentManager(store, log).EnsureCommander(steward.StewardID);
+            string path = RosterPath(steward.StewardID);
+            File.Delete(path + ".bak");
+            File.WriteAllText(path, "[{\"AgentID\":\"comm");
+
+            var restarted = new StewardSubAgentManager(store, log);
+            restarted.EnsureCommander(steward.StewardID);
+            restarted.Spawn(steward.StewardID, "commander", StewardAgentTier.Text, "scraper", "scrape");
+
+            string kept = Assert.Single(Directory.GetFiles(Path.GetDirectoryName(path)!, Path.GetFileName(path) + ".corrupt-*"));
+            Assert.Equal("[{\"AgentID\":\"comm", File.ReadAllText(kept));
+            Assert.True(SpinWait.SpinUntil(() => log.ReadTail(steward.StewardID, 20).Any(e =>
+                e.Type == StewardEventTypes.Status && e.Text.Contains("roster file was damaged")), TimeSpan.FromSeconds(10)));
         }
 
         [Fact]
@@ -292,16 +313,17 @@ namespace Omnipotent.Tests.AuditFixes.P014_Demiurge
         }
 
         [Fact]
-        public void MissingRosterBesideAnUnreadableBackup_IsAnError()
+        public void MissingRosterBesideALockedBackup_IsAnError()
         {
             var store = new StewardStore(_ => { });
             var log = new StewardEventLogStore(_ => { });
             var steward = store.CreateSteward("t", "goal", 100, 100, 10, subAgentCap: 4);
             string path = RosterPath(steward.StewardID);
-            File.WriteAllText(path + ".bak", "[{\"AgentID\":\"comm");
+            File.WriteAllText(path + ".bak", "[]");
 
             var mgr = new StewardSubAgentManager(store, log);
-            Assert.Throws<InvalidOperationException>(() => mgr.EnsureCommander(steward.StewardID));
+            using (new FileStream(path + ".bak", FileMode.Open, FileAccess.Read, FileShare.None))
+                Assert.Throws<InvalidOperationException>(() => mgr.EnsureCommander(steward.StewardID));
             Assert.False(File.Exists(path));
         }
 
@@ -322,9 +344,7 @@ namespace Omnipotent.Tests.AuditFixes.P014_Demiurge
                 {
                     StewardID = id, AgentID = agentID, OccurredAt = DateTime.UtcNow, PromptTokens = 10, CompletionTokens = 5,
                 });
-            string path = RosterPath(broken.StewardID);
-            File.Delete(path + ".bak");
-            File.WriteAllText(path, "[{\"AgentID\":\"comm");
+            using var locked = new FileStream(RosterPath(broken.StewardID), FileMode.Open, FileAccess.Read, FileShare.None);
 
             var restarted = new StewardSubAgentManager(store, log);
             Assert.Throws<InvalidOperationException>(() => restarted.ListActive(broken.StewardID));
@@ -451,11 +471,12 @@ namespace Omnipotent.Tests.AuditFixes.P014_Demiurge
         private static StewardAgentRecord NewWorker(DemiurgeService svc, Steward steward, string role = "scraper") =>
             svc.SubAgents.Spawn(steward.StewardID, "commander", StewardAgentTier.Text, role, "work on " + role);
 
-        private static void BreakRoster(Steward steward)
+        /// <summary>Makes the roster unreadable until disposed. By a lock: a damaged one is recovered at once.</summary>
+        private static IDisposable BreakRoster(Steward steward)
         {
             string path = Path.Combine(OmniPaths.GetPath(OmniPaths.GlobalPaths.DemiurgeDirectory), "Agents", steward.StewardID + ".agents.json");
-            File.Delete(path + ".bak");
-            File.WriteAllText(path, "[{\"AgentID\":\"comm");
+            File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddSeconds(5)); // or the manager answers from memory
+            return new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None);
         }
 
         [Fact]
@@ -470,7 +491,7 @@ namespace Omnipotent.Tests.AuditFixes.P014_Demiurge
             var c = NewWorker(svc, healthy);
             foreach (var (steward, agent) in new[] { (broken, a), (broken, b), (healthy, c) })
                 Assert.True(svc.RuntimeState.TryAcquireAgentWakeLease(steward.StewardID, agent.AgentID, "wake-" + agent.AgentID).Acquired);
-            BreakRoster(broken);
+            using var unreadable = BreakRoster(broken);
 
             svc.SubAgentRunner.RecoverInterruptedWakes();
 
@@ -499,7 +520,7 @@ namespace Omnipotent.Tests.AuditFixes.P014_Demiurge
                 typeof(StewardSubAgentRunner).GetField("steerQueue", Private)!.GetValue(runner)!;
             activeWakes[key] = active;
             steerQueue[key] = new ConcurrentQueue<string>(new[] { "first", "second" });
-            BreakRoster(steward);
+            using var unreadable = BreakRoster(steward);
 
             typeof(StewardSubAgentRunner).GetMethod("FinishWake", Private)!
                 .Invoke(runner, new object[] { steward, agent, key, active, true });
@@ -532,7 +553,7 @@ namespace Omnipotent.Tests.AuditFixes.P014_Demiurge
                 Durability = StimulusDurability.Standard, Payload = "directed",
             }, agent.AgentID);
             await claimed.Task.WaitAsync(TimeSpan.FromSeconds(10));
-            BreakRoster(steward);
+            using var unreadable = BreakRoster(steward);
 
             // No KliveLLM here, so the wake fails at once and goes straight through its closing block.
             var run = (Task)typeof(StewardSubAgentRunner).GetMethod("ExecuteWakeAsync", Private)!.Invoke(svc.SubAgentRunner,

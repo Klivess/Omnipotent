@@ -40,6 +40,7 @@ namespace Omnipotent.Services.Demiurge.Containers
         private DateTime daemonMemorySampledUtc = DateTime.MinValue;
         private System.Threading.Timer? supervisionTimer;
         private int supervising;
+        private readonly CancellationTokenSource supervisionLifetime = new();
         private volatile bool daemonAnswering = true;
         private string? lastDaemonProblem;
         private DateTime? lastSupervisionUtc;
@@ -170,8 +171,43 @@ namespace Omnipotent.Services.Demiurge.Containers
         /// </summary>
         public void StartSupervision(TimeSpan? firstRun = null)
         {
-            supervisionTimer ??= new System.Threading.Timer(_ => _ = SuperviseOnceAsync(), null,
-                firstRun ?? TimeSpan.FromMinutes(2), TimeSpan.FromMinutes(1));
+            lock (supervisionLifetime)
+            {
+                if (SupervisionStopped) return;
+                supervisionTimer ??= new System.Threading.Timer(_ => _ = SuperviseOnceAsync(), null,
+                    firstRun ?? TimeSpan.FromMinutes(2), TimeSpan.FromMinutes(1));
+            }
+        }
+
+        /// <summary>True once <see cref="StopSupervision"/> ran: another manager owns the desktops now.</summary>
+        internal bool SupervisionStopped => supervisionLifetime.IsCancellationRequested;
+
+        /// <summary>
+        /// Ends supervision for good at a service stop or restart, cancelling a tick in progress. A
+        /// restart builds a new manager with its own registry and gates; a supervisor left behind on the
+        /// old ones suspended or rebuilt desktops the new manager's agents were using. Desktops keep
+        /// running and open transports stay usable.
+        /// </summary>
+        public void StopSupervision()
+        {
+            lock (supervisionLifetime)
+            {
+                supervisionTimer?.Dispose();
+                supervisionTimer = null;
+                supervisionLifetime.Cancel();
+            }
+        }
+
+        /// <summary>Waits for a running supervision tick to end; false when it is still going after <paramref name="limit"/>.</summary>
+        internal async Task<bool> WaitForSupervisionTickAsync(TimeSpan limit)
+        {
+            var waited = System.Diagnostics.Stopwatch.StartNew();
+            while (Volatile.Read(ref supervising) != 0)
+            {
+                if (waited.Elapsed >= limit) return false;
+                await Task.Delay(50);
+            }
+            return true;
         }
 
         internal async Task SuperviseOnceAsync()
@@ -179,9 +215,11 @@ namespace Omnipotent.Services.Demiurge.Containers
             if (Interlocked.Exchange(ref supervising, 1) == 1) return; // a slow tick is still running
             try
             {
+                if (SupervisionStopped) return; // a timer callback already on its way when it was stopped
                 lastSupervisionUtc = DateTime.UtcNow;
                 // Generous: a recovery attempt includes Docker Desktop's multi-minute cold start.
-                using var cts = new CancellationTokenSource(TimeSpan.FromMinutes(15));
+                using var cts = CancellationTokenSource.CreateLinkedTokenSource(supervisionLifetime.Token);
+                cts.CancelAfter(TimeSpan.FromMinutes(15));
                 string? problem = await ProbeDaemonAsync(cts.Token);
                 if (problem != null)
                 {
@@ -203,6 +241,7 @@ namespace Omnipotent.Services.Demiurge.Containers
                 await SuspendIdleDesktopsAsync(cts.Token);
                 await CoverOneSleepingDesktopAsync(cts.Token);
             }
+            catch (OperationCanceledException) when (SupervisionStopped) { }
             catch (Exception ex) { log($"Desktop supervisor tick failed: {ex.Message}"); }
             finally { Interlocked.Exchange(ref supervising, 0); }
         }

@@ -43,6 +43,64 @@ namespace Omnipotent.Tests
         }
     }
 
+    /// <summary>Needs Node.js on PATH; reports Skipped without it.</summary>
+    public sealed class NodeFactAttribute : FactAttribute
+    {
+        private static readonly Lazy<string?> Found = new(Find);
+
+        /// <summary>The interpreter to start. Only for tests marked [NodeFact].</summary>
+        public static string Interpreter =>
+            Found.Value ?? throw new InvalidOperationException("Node.js was not found on PATH.");
+
+        public NodeFactAttribute()
+        {
+            if (Found.Value == null) Skip = "Node.js not found on PATH.";
+        }
+
+        private static string? Find()
+        {
+            try
+            {
+                using var probe = Process.Start(new ProcessStartInfo("node", "--version")
+                {
+                    UseShellExecute = false, RedirectStandardError = true, RedirectStandardOutput = true, CreateNoWindow = true,
+                });
+                return probe != null && probe.WaitForExit(15000) && probe.ExitCode == 0 ? "node" : null;
+            }
+            catch { return null; }
+        }
+    }
+
+    /// <summary>Needs to create file symbolic links, which Windows refuses an ordinary user; reports
+    /// Skipped where it cannot.</summary>
+    public sealed class SymlinkFactAttribute : FactAttribute
+    {
+        private static readonly Lazy<bool> Allowed = new(Probe);
+
+        public SymlinkFactAttribute()
+        {
+            if (!Allowed.Value) Skip = "Creating symlinks needs Developer Mode or elevation.";
+        }
+
+        private static bool Probe()
+        {
+            string target = Path.Combine(Path.GetTempPath(), "symlink-probe-" + Guid.NewGuid().ToString("N"));
+            string link = target + ".link";
+            try
+            {
+                File.WriteAllText(target, "");
+                File.CreateSymbolicLink(link, target);
+                return true;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return false; }
+            finally
+            {
+                try { File.Delete(link); } catch { }
+                try { File.Delete(target); } catch { }
+            }
+        }
+    }
+
     /// <summary>Needs a bash that sees this machine's own files (Git for Windows, or the system's own
     /// elsewhere); reports Skipped without one.</summary>
     public sealed class BashTheoryAttribute : TheoryAttribute

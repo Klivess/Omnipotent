@@ -586,7 +586,7 @@ Token budget: ${steward.TokenBudgetUsd:0.##}. Real-money budget: ${steward.Money
                     }, "path")),
 
                 // ── stimulus hooks: shape what wakes you ──
-                Tool("create_stimulus_hook", "Subscribe to a durable stimulus source so events wake you (or a sub-agent). Sources: timer {intervalSeconds, firstRunUtc?}; timers are wall-clock anchored across restarts and emit one catch-up wake after downtime. Other sources: webhook {}, file-watch {path relative to /project}, screen-diff {agentID?, intervalSeconds?, threshold?}, script {script, pollSeconds}, email {to?, from?, subjectContains?, mailbox?, bodyContains?}, discord {channelId?, authorId?, contains?}, process-exit {processName?|pid?, pollSeconds?}. Spec filters are optional; the recognition criterion still triages what actually counts.",
+                Tool("create_stimulus_hook", "Subscribe to a durable stimulus source so events wake you (or a sub-agent). Sources: timer {intervalSeconds, firstRunUtc?}; timers are wall-clock anchored across restarts and emit one catch-up wake after downtime. Other sources: webhook {}, file-watch {path relative to /project}, screen-diff {agentID?, intervalSeconds?, threshold?}, script {script, pollSeconds}, email {to?, from?, subjectContains?, mailbox?, bodyContains?}, discord {channelId?, authorId?, contains?} (messages from people, other bots and webhooks; KliveBot's own never count), process-exit {processName?|pid?, pollSeconds?}. Spec filters are optional; the recognition criterion still triages what actually counts.",
                     Obj(new
                     {
                         sourceKind = Str("timer | webhook | file-watch | screen-diff | script | email | discord | process-exit"),

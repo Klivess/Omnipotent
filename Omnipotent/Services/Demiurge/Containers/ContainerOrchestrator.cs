@@ -1489,6 +1489,13 @@ namespace Omnipotent.Services.Demiurge.Containers
                     ImageContextHash = record.ImageContextHash,
                     Suspended = true,
                 };
+                // The old desktop may have been woken outside this manager's gates while its copy was made.
+                await WithDeadlineAsync(async token =>
+                {
+                    if ((await docker.Containers.InspectContainerAsync(record.ContainerID, token)).State?.Running == true)
+                        throw new InvalidOperationException("it is running again");
+                    return true;
+                }, TimeSpan.FromSeconds(15), "checking the desktop being replaced", ct);
                 ct.ThrowIfCancellationRequested();
                 SecretEchoScrubber.CarryOver(record.ContainerID, replacementID);
                 if (!registry.Replace(record.ContainerID, replacement))

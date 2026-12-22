@@ -40,14 +40,14 @@ namespace Omnipotent.Tests.AuditFixes.P031_Demiurge
             Assert.Equal(torn, File.ReadAllText(index));
             Assert.Contains(Directory.GetFiles(root), f => Path.GetFileName(f).StartsWith("stewards.json.unreadable-", StringComparison.Ordinal));
 
-            // Once the file is restored the store picks it up and writes again, keeping the old file as .bak.
+            // Once the file is restored the store picks it up and writes again, with a current .bak.
             File.WriteAllText(index, "[]");
             store.CreateSteward("first", "goal", 1, 1, 1, 1);
             store.CreateSteward("second", "goal", 1, 1, 1, 1);
             Assert.Null(store.LoadError);
             Assert.Equal(2, store.ListStewards().Count);
             Assert.True(File.Exists(index + ".bak"));
-            Assert.Single(JsonConvert.DeserializeObject<List<Steward>>(File.ReadAllText(index + ".bak"))!);
+            Assert.Equal(File.ReadAllText(index), File.ReadAllText(index + ".bak"));
         }
 
         /// <summary>What a power loss leaves: Newtonsoft reads both as null without an error.</summary>
@@ -66,7 +66,7 @@ namespace Omnipotent.Tests.AuditFixes.P031_Demiurge
         }
 
         [Fact]
-        public void AMissingStewardIndexWithABackupIsNotAFreshStart()
+        public void AMissingStewardIndexIsRestoredFromItsBackup()
         {
             string index = Path.Combine(root, "stewards.json");
             var store = new StewardStore(_ => { }, index);
@@ -75,25 +75,21 @@ namespace Omnipotent.Tests.AuditFixes.P031_Demiurge
             File.Delete(index);
 
             var reloaded = new StewardStore(_ => { }, index);
-            Assert.NotNull(reloaded.LoadError);
-            Assert.Throws<InvalidOperationException>(() => reloaded.CreateSteward("new", "goal", 1, 1, 1, 1));
-            Assert.False(File.Exists(index));
-
-            File.Copy(index + ".bak", index);
+            Assert.Null(reloaded.LoadError);
             reloaded.CreateSteward("third", "goal", 1, 1, 1, 1);
-            Assert.Equal(new[] { "first", "third" }, reloaded.ListStewards().Select(s => s.Name));
+            Assert.Equal(new[] { "first", "second", "third" }, reloaded.ListStewards().Select(s => s.Name));
         }
 
         [Fact]
-        public void ABackupIsNotReplacedByAZeroedFile()
+        public void TheBackupHoldsTheLastSaveNotTheOneBefore()
         {
             string path = Path.Combine(root, "doc.json");
             StewardDurableFile.WriteAllText(path, "[1]", keepBackup: true);
             StewardDurableFile.WriteAllText(path, "[2]", keepBackup: true);
-            Assert.Equal("[1]", File.ReadAllText(path + ".bak"));
+            Assert.Equal("[2]", File.ReadAllText(path + ".bak"));
             File.WriteAllText(path, new string('\0', 64));
             StewardDurableFile.WriteAllText(path, "[3]", keepBackup: true);
-            Assert.Equal("[1]", File.ReadAllText(path + ".bak"));
+            Assert.Equal("[3]", File.ReadAllText(path + ".bak"));
             Assert.Equal("[3]", File.ReadAllText(path));
             Assert.Empty(Directory.GetFiles(root, "*.tmp"));
         }
@@ -102,7 +98,7 @@ namespace Omnipotent.Tests.AuditFixes.P031_Demiurge
 
         [Theory]
         [MemberData(nameof(ZeroedFiles))]
-        public void AZeroedPlanObservablesOrGateFileRefusesWritesAndIsKept(string content)
+        public void AZeroedPlanObservablesOrGateFileWithoutABackupIsKeptAsideAndStartedAgain(string content)
         {
             string pid = NewStewardId();
             var plans = new StewardGrandPlanStore(_ => { });
@@ -116,15 +112,17 @@ namespace Omnipotent.Tests.AuditFixes.P031_Demiurge
                     Directory.CreateDirectory(Path.GetDirectoryName(path)!);
                     File.WriteAllText(path, content);
                 }
-                Assert.Throws<InvalidOperationException>(() => plans.SubmitVersion(pid,
-                    new GrandPlanContent { Mission = "replan" }, "s", null, material: true, "w"));
-                Assert.Throws<InvalidOperationException>(() => observables.Set(pid, "followers", 3, null, null, null, null, "commander"));
-                Assert.Throws<InvalidOperationException>(() => gates.OpenGateAndWaitAsync(
-                    new StewardGate { StewardID = pid, Title = "Spend", Description = "d" }, CancellationToken.None).GetAwaiter().GetResult());
+                plans.SubmitVersion(pid, new GrandPlanContent { Mission = "replan" }, "s", null, material: true, "w");
+                observables.Set(pid, "followers", 3, null, null, null, null, "commander");
+                using var wait = new CancellationTokenSource();
+                var gate = gates.OpenGateAndWaitAsync(new StewardGate { StewardID = pid, Title = "Spend", Description = "d" }, wait.Token);
+                Assert.Single(gates.ListPending(pid));
+                wait.Cancel();
+                Assert.ThrowsAny<OperationCanceledException>(() => gate.GetAwaiter().GetResult());
                 foreach (string path in new[] { planPath, observablePath, gatePath })
                 {
-                    Assert.Equal(content, File.ReadAllText(path));
-                    Assert.NotEmpty(Directory.GetFiles(Path.GetDirectoryName(path)!, Path.GetFileName(path) + ".unreadable-*"));
+                    string kept = Assert.Single(Directory.GetFiles(Path.GetDirectoryName(path)!, Path.GetFileName(path) + ".unreadable-*"));
+                    Assert.Equal(content, File.ReadAllText(kept));
                 }
             }
             finally { CleanSiblings(planPath); CleanSiblings(observablePath); CleanSiblings(gatePath); }
@@ -178,7 +176,7 @@ namespace Omnipotent.Tests.AuditFixes.P031_Demiurge
         }
 
         [Fact]
-        public void AnUnreadableGrandPlanRefusesASubmitAndKeepsTheFile()
+        public void ALockedGrandPlanRefusesASubmitAndKeepsTheFile()
         {
             var plans = new StewardGrandPlanStore(_ => { });
             string pid = NewStewardId();
@@ -186,9 +184,12 @@ namespace Omnipotent.Tests.AuditFixes.P031_Demiurge
             File.WriteAllText(path, "{\"Versions\":[{\"Version\":1,");
             try
             {
-                Assert.False(plans.HasApprovedPlan(pid));
-                Assert.Throws<InvalidOperationException>(() => plans.SubmitVersion(pid,
-                    new GrandPlanContent { Mission = "replan" }, "s", null, material: true, "w"));
+                using (new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None))
+                {
+                    Assert.False(plans.HasApprovedPlan(pid));
+                    Assert.Throws<InvalidOperationException>(() => plans.SubmitVersion(pid,
+                        new GrandPlanContent { Mission = "replan" }, "s", null, material: true, "w"));
+                }
                 Assert.Equal("{\"Versions\":[{\"Version\":1,", File.ReadAllText(path));
             }
             finally { CleanSiblings(path); }
@@ -230,7 +231,7 @@ namespace Omnipotent.Tests.AuditFixes.P031_Demiurge
         // ── I0117 ──
 
         [Fact]
-        public void AnUnreadableObservablesFileRefusesASetAndKeepsTheFile()
+        public void ALockedObservablesFileRefusesASetAndKeepsTheFile()
         {
             var store = new StewardObservableStore(_ => { });
             string pid = NewStewardId();
@@ -239,8 +240,11 @@ namespace Omnipotent.Tests.AuditFixes.P031_Demiurge
             File.WriteAllText(path, "[{\"Name\":\"revenue\"");
             try
             {
-                Assert.Empty(store.List(pid));
-                Assert.Throws<InvalidOperationException>(() => store.Set(pid, "followers", 3, null, null, null, null, "commander"));
+                using (new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None))
+                {
+                    Assert.Empty(store.List(pid));
+                    Assert.Throws<InvalidOperationException>(() => store.Set(pid, "followers", 3, null, null, null, null, "commander"));
+                }
                 Assert.Equal("[{\"Name\":\"revenue\"", File.ReadAllText(path));
             }
             finally { CleanSiblings(path); }
@@ -320,7 +324,7 @@ namespace Omnipotent.Tests.AuditFixes.P031_Demiurge
                 .Invoke(gates, new object[] { stewardID })!;
 
         [Fact]
-        public void AnUnreadableGateFileRefusesNewApprovalsAndKeepsTheFile()
+        public void ALockedGateFileRefusesNewApprovalsAndKeepsTheFile()
         {
             var gates = new StewardGateManager(new StewardEventLogStore(_ => { }), _ => { });
             string pid = NewStewardId();
@@ -328,10 +332,13 @@ namespace Omnipotent.Tests.AuditFixes.P031_Demiurge
             File.WriteAllText(path, "[{\"GateID\":\"g1\",");
             try
             {
-                Assert.Empty(gates.ListPending(pid));
                 var gate = new StewardGate { StewardID = pid, Title = "Spend", Description = "d" };
-                Assert.Throws<InvalidOperationException>(() =>
-                    gates.OpenGateAndWaitAsync(gate, CancellationToken.None).GetAwaiter().GetResult());
+                using (new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None))
+                {
+                    Assert.Empty(gates.ListPending(pid));
+                    Assert.Throws<InvalidOperationException>(() =>
+                        gates.OpenGateAndWaitAsync(gate, CancellationToken.None).GetAwaiter().GetResult());
+                }
                 Assert.Equal("[{\"GateID\":\"g1\",", File.ReadAllText(path));
             }
             finally { CleanSiblings(path); }

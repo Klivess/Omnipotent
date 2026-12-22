@@ -556,17 +556,18 @@ namespace Omnipotent.Services.Demiurge
                 throw new InvalidOperationException($"Durable Steward memory for '{stewardID}' is unavailable because its on-disk document is corrupt. Repair or restore it before changing directives.");
             string path = GetPath(stewardID);
             var info = new FileInfo(path);
-            if (!info.Exists)
+            if (!StewardDurableFile.Exists(path))
             {
                 loaded.TryRemove(stewardID, out _);
                 return new();
             }
-            if (loaded.TryGetValue(stewardID, out var cached)
+            if (info.Exists && loaded.TryGetValue(stewardID, out var cached)
                 && cached.WriteUtc == info.LastWriteTimeUtc && cached.Length == info.Length)
                 return cached.Items;
             try
             {
-                var all = JsonConvert.DeserializeObject<List<StewardDirective>>(File.ReadAllText(path)) ?? new();
+                var all = StewardDurableFile.LoadOrRecover<List<StewardDirective>>(path, "StewardDirectiveStore", log, out string? recovered);
+                if (recovered != null) CacheDeps.Bump(CacheKey(stewardID));
                 foreach (var item in all) Normalize(item, stewardID);
                 info.Refresh();
                 loaded[stewardID] = (info.LastWriteTimeUtc, info.Length, all);
@@ -574,7 +575,8 @@ namespace Omnipotent.Services.Demiurge
             }
             catch (Exception ex)
             {
-                unavailableStewards[stewardID] = 0;
+                // A file that is only locked is read again at the next call.
+                if (ex is not (IOException or UnauthorizedAccessException)) unavailableStewards[stewardID] = 0;
                 log($"StewardDirectiveStore: failed to load {path} ({ex.Message}); preserving the file and refusing memory mutations until it is repaired.");
                 throw new InvalidOperationException($"Durable Steward memory for '{stewardID}' could not be read. Its file was preserved and no directives were changed.", ex);
             }
@@ -584,19 +586,10 @@ namespace Omnipotent.Services.Demiurge
         {
             string path = GetPath(stewardID);
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-            string tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
             // Callers mutate the cached list in place before saving, so a save that fails must not
             // leave that unsaved state behind as if it were the document.
             loaded.TryRemove(stewardID, out _);
-            File.WriteAllText(tmp, JsonConvert.SerializeObject(all, Formatting.Indented));
-            for (int attempt = 0; ; attempt++)
-            {
-                try { File.Move(tmp, path, overwrite: true); break; }
-                catch (Exception ex) when (attempt < 5 && (ex is IOException || ex is UnauthorizedAccessException))
-                {
-                    Thread.Sleep(15 * (attempt + 1));
-                }
-            }
+            StewardDurableFile.WriteAllText(path, JsonConvert.SerializeObject(all, Formatting.Indented), keepBackup: true);
             var saved = new FileInfo(path);
             loaded[stewardID] = (saved.LastWriteTimeUtc, saved.Length, all);
             CacheDeps.Bump(CacheKey(stewardID));

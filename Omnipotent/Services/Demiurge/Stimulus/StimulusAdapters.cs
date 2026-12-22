@@ -41,8 +41,8 @@ namespace Omnipotent.Services.Demiurge.Stimulus
         public string AuthorName { get; init; } = "";
         public string Content { get; init; } = "";
         public bool IsPrivate { get; init; }
-        // Set by the source wiring for bot accounts (this server's own bot included); such messages never wake a hook.
-        public bool IsBot { get; init; }
+        // Set by the source wiring for KliveBot's own messages, which never wake a hook. Other bots' and webhooks' do.
+        public bool IsOwnMessage { get; init; }
     }
 
     /// <summary>
@@ -583,8 +583,8 @@ namespace Omnipotent.Services.Demiurge.Stimulus
         private async Task OnDiscordAsync(InboundDiscordStimulus msg)
         {
             // The bot's own posts (a Commander reporting progress) must not wake a hook, or the
-            // hook can feed itself.
-            if (msg.IsBot) return;
+            // hook can feed itself. Other bots and webhooks count: a hook may watch for exactly those.
+            if (msg.IsOwnMessage) return;
             foreach (var push in pushHooks)
             {
                 var hook = push.Hook;

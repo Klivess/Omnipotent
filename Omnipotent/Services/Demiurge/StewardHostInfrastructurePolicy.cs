@@ -94,7 +94,8 @@ public static class StewardHostInfrastructurePolicy
         bool inProcess = toolName is "execute_csharp" or "run_script";
         try
         {
-            foreach (var source in Sources(script, inProcess, ExtractWorkingDirectory(argumentsJson), stewardRoot))
+            var language = toolName switch { "run_bash" => Language.Bash, "run_powershell" => Language.PowerShell, _ => Language.Unknown };
+            foreach (var source in Sources(script, inProcess, language, ExtractWorkingDirectory(argumentsJson), stewardRoot))
                 if (CheckSource(source) is { } violation) return violation;
             return null;
         }
@@ -107,7 +108,9 @@ public static class StewardHostInfrastructurePolicy
     }
 
     /// <summary>One text to check: the inline script, a script file it runs, or a payload decoded from either.</summary>
-    private readonly record struct Source(string Text, bool InProcess, bool Shell, int Depth);
+    private readonly record struct Source(string Text, bool InProcess, bool Shell, int Depth, Language Language = Language.Unknown);
+
+    private enum Language { Unknown, Bash, PowerShell }
 
     private static string? CheckSource(Source source)
     {
@@ -169,14 +172,15 @@ public static class StewardHostInfrastructurePolicy
                "(wsl --update, a WSL package the host could not run, and a Docker Desktop reset) took every Steward's " +
                "computer offline for five days. Read-only diagnostics (docker ps/info/logs, wsl --status, wsl -l -v, " +
                "Get-Process) remain allowed in run_powershell/run_bash. Use ensure_desktop_ready to run the supervised " +
-               "recovery, and report anything it cannot fix to Klives.";
+               "recovery, and report anything it cannot fix to Klives. If this was meant for another machine, such as a server " +
+               "you rent, nothing is wrong with it: run it from your own desktop with computer_terminal.";
     }
 
-    private static IEnumerable<Source> Sources(string script, bool inProcess, string? workingDirectory, string? stewardRoot)
+    private static IEnumerable<Source> Sources(string script, bool inProcess, Language language, string? workingDirectory, string? stewardRoot)
     {
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var queue = new Queue<Source>();
-        queue.Enqueue(new Source(script, inProcess, Shell: true, Depth: 0));
+        queue.Enqueue(new Source(script, inProcess, Shell: true, Depth: 0, language));
         int filesRead = 0, tokensTried = 0;
         while (queue.Count > 0)
         {
@@ -184,12 +188,14 @@ public static class StewardHostInfrastructurePolicy
             yield return source;
             if (source.Depth > 2) continue;
             foreach (string decoded in DecodeBase64(source.Text))
-                queue.Enqueue(source with { Text = decoded, Shell = true, Depth = source.Depth + 1 });
+                queue.Enqueue(source with { Text = decoded, Shell = true, Depth = source.Depth + 1, Language = Language.Unknown });
             if (source.Depth == 2) continue;
+            var segments = SegmentScanner.Readings(source.Language);
             for (var token = ScriptFileToken.Match(source.Text);
                  token.Success && filesRead < MaxScriptFiles && tokensTried < MaxScriptTokens; token = token.NextMatch())
             {
                 tokensTried++;
+                if (source.Shell && Array.TrueForAll(segments, s => s.OnlyNamesFile(source.Text, token))) continue;
                 foreach (string candidate in CandidatePaths(token.Groups["path"].Value, workingDirectory, stewardRoot))
                 {
                     if (filesRead >= MaxScriptFiles) break;
@@ -205,8 +211,93 @@ public static class StewardHostInfrastructurePolicy
                     catch { continue; /* unreadable or invalid path: the inline text is still checked */ }
                     filesRead++;
                     queue.Enqueue(new Source(content, InProcess: extension == ".csx",
-                        Shell: extension is ".ps1" or ".psm1" or ".sh" or ".bash" or ".bat" or ".cmd", source.Depth + 1));
+                        Shell: extension is ".ps1" or ".psm1" or ".sh" or ".bash" or ".bat" or ".cmd", source.Depth + 1,
+                        extension is ".sh" or ".bash" ? Language.Bash : extension is ".ps1" or ".psm1" ? Language.PowerShell : Language.Unknown));
                 }
+            }
+        }
+    }
+
+    // Programs whose file arguments are committed, copied or run on another machine, not run here...
+    private static readonly Regex RemoteProgram = Lookaround(@"^\s*(?:git|scp|sftp|rsync|ssh)(?:\.exe)?\s");
+    // ...unless an option makes them start a local program, or the other machine is this one.
+    private static readonly Regex RunsLocally = Lookaround(
+        @"--exec\b|--extcmd\b|(?<!\S)-x\b|\b(?:bisect|hook)\s+run\b|\bforeach\b|\bfilter-branch\b|\bconfig\s|(?-i:(?<!\S)-c\s)|\w+command\b" +
+        @"|--(?:upload|receive)-pack\b|(?:(?<!\S)-\w*e|--rsh)(?>[\s=]+)(?![""']?ssh\b)|\blocalhost\b|\b127\.|::1");
+
+    /// <summary>
+    /// Walks a shell text once and knows, at each script file it names, which command that name belongs
+    /// to. A name that is only an argument of git, scp, sftp, rsync or ssh is not followed, because the file
+    /// does not run on this host: committing or uploading a server's own docker script is ordinary work.
+    /// Bash and PowerShell quote differently, and a misread quote could hide a command, so the text is read
+    /// in every way it may be meant and any reading in which the file could run here keeps it followed.
+    /// </summary>
+    private sealed class SegmentScanner
+    {
+        private readonly char escape;
+        private readonly bool quotesEndWithLine;
+        private int position, segmentStart, depth;
+        private char quote;
+        private bool substituted;
+
+        private SegmentScanner(char escape, bool quotesEndWithLine) { this.escape = escape; this.quotesEndWithLine = quotesEndWithLine; }
+
+        public static SegmentScanner[] Readings(Language language) => language switch
+        {
+            Language.Bash => new SegmentScanner[] { new('\\', false), new('\\', true) },
+            Language.PowerShell => new SegmentScanner[] { new('`', false), new('`', true) },
+            _ => new SegmentScanner[] { new('\\', false), new('\\', true), new('`', false), new('`', true) },
+        };
+
+        public bool OnlyNamesFile(string text, Match token)
+        {
+            while (position < token.Index) Step(text);
+            // Output of a substitution, a block or a pipe may be run by whatever receives it.
+            if (depth > 0 || substituted) return false;
+            int end = SegmentEnd(text, token.Index + token.Length);
+            if (end < 0) return false;
+            string segment = text[segmentStart..end];
+            return RemoteProgram.IsMatch(segment) && !RunsLocally.IsMatch(segment);
+        }
+
+        /// <summary>Where the command ends, or -1 when it is piped onward, holds a substitution or is too long to tell.</summary>
+        private int SegmentEnd(string text, int from)
+        {
+            var ahead = (SegmentScanner)MemberwiseClone();
+            while (ahead.position < text.Length)
+            {
+                if (ahead.position - segmentStart > 8000) return -1;
+                int at = ahead.position;
+                ahead.Step(text);
+                if (ahead.substituted || ahead.depth > depth) return -1;
+                if (ahead.segmentStart == segmentStart || at < from) continue;
+                bool pipe = text[at] == '|' && !(at + 1 < text.Length && text[at + 1] == '|');
+                return pipe ? -1 : at;
+            }
+            return text.Length;
+        }
+
+        private void Step(string text)
+        {
+            char c = text[position++];
+            if (quotesEndWithLine && c == '\n') quote = '\0';
+            if (c == escape && quote != '\'')
+            {
+                if (position < text.Length && text[position] == '\r') position++;
+                position++;
+            }
+            else if (quote == '\'') { if (c == '\'') quote = '\0'; }
+            else if (c == '`' || (c == '$' && quote == '"' && position < text.Length && text[position] == '(')) substituted = true;
+            else if (quote == '"') { if (c == '"') quote = '\0'; }
+            else if (c is '"' or '\'') quote = c;
+            else if (c == '#' && (position == 1 || char.IsWhiteSpace(text[position - 2])))
+                while (position < text.Length && text[position] != '\n') position++;
+            else if (c is ';' or '|' or '\n' or '(' or ')' or '{' or '}' || (c == '&' && !(position > 1 && text[position - 2] == '>')))
+            {
+                if (c is '(' or '{') depth++;
+                else if (c is ')' or '}' && depth > 0) depth--;
+                segmentStart = position;
+                substituted = false;
             }
         }
     }

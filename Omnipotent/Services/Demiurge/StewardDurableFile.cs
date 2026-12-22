@@ -9,10 +9,10 @@ namespace Omnipotent.Services.Demiurge
     ///
     /// Writes go to a unique temp file that is flushed to the disk (not just the page cache)
     /// before the rename commits, so a hard kill or power loss cannot leave the live path pointing
-    /// at a truncated or all-NUL document. A store whose file fails to load must refuse writes
-    /// rather than save an empty document over it; <see cref="PreserveUnreadable"/> keeps a copy of
-    /// the unreadable file aside so nothing later can lose it. A live file that is gone while its
-    /// .bak remains is a failed load too, not a fresh start.
+    /// at a truncated or all-NUL document. A damaged file is replaced by its .bak by
+    /// <see cref="LoadOrRecover{T}"/>, with the damaged copy kept beside it; a file that is only locked
+    /// is refused, never replaced. A live file that is gone while its .bak remains is a failed load
+    /// too, not a fresh start.
     /// </summary>
     internal static class StewardDurableFile
     {
@@ -38,17 +38,116 @@ namespace Omnipotent.Services.Demiurge
         }
 
         /// <summary>Atomically replaces <paramref name="path"/> with <paramref name="content"/>.
-        /// With <paramref name="keepBackup"/> the previous content is first copied to <c>path.bak</c>;
-        /// the live path itself only ever changes in one rename, so no crash leaves it missing.</summary>
+        /// With <paramref name="keepBackup"/> the same content is then written to <c>path.bak</c>, so
+        /// recovering from it loses nothing: one save behind, a restored file could undo a pause or ask
+        /// for an approval that was already given. The two writes never overlap, so a crash can damage
+        /// at most one of them.</summary>
         public static void WriteAllText(string path, string content, bool keepBackup = false)
         {
-            if (keepBackup && File.Exists(path))
+            byte[] payload = Utf8NoBom.GetBytes(content);
+            WriteAllBytes(path, payload);
+            if (!keepBackup) return;
+            try { WriteAllBytes(BackupPath(path), payload); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                byte[] previous = File.ReadAllBytes(path);
-                // Never rotate a zeroed file over a good backup.
-                if (previous.Length > 0 && previous[0] != 0) WriteAllBytes(BackupPath(path), previous);
+                // The save itself is committed; the older backup stays until the next one.
             }
-            WriteAllBytes(path, Utf8NoBom.GetBytes(content));
+        }
+
+        /// <summary>
+        /// Reads a document for which <see cref="Exists"/> is true. When its content is damaged, empty or
+        /// gone, the damaged file is copied aside as <c>path.unreadable-&lt;utc&gt;</c>, the .bak (or, with no
+        /// readable backup, what <paramref name="startOver"/> returns) becomes the live file, and
+        /// <paramref name="recovered"/> says what happened. Throws, with nothing changed, when a file is
+        /// only locked or refused, when the damaged file cannot be kept, or when there is no readable
+        /// backup and no <paramref name="startOver"/>.
+        /// </summary>
+        public static T LoadOrRecover<T>(string path, string owner, Action<string> log, out string? recovered,
+            Func<(T Document, string Note)>? startOver = null) where T : class
+        {
+            recovered = null;
+            string? text = ReadIfPresent(path);
+            if (TryParse<T>(text, out string failure) is { } live) return live;
+
+            string? backupText = ReadIfPresent(BackupPath(path));
+            T? document = TryParse<T>(backupText, out string backupFailure);
+            string outcome = "it was restored from its last backup";
+            if (document == null)
+            {
+                if (startOver == null)
+                    throw new InvalidDataException($"{failure}, and its backup {Path.GetFileName(BackupPath(path))} cannot be used either: {backupFailure}");
+                (document, string note) = startOver();
+                outcome = "it had no readable backup, so " + note;
+                backupText = JsonConvert.SerializeObject(document, Formatting.Indented);
+                SetAside(BackupPath(path));
+            }
+            string? kept = SetAside(path);
+            WriteAllText(path, backupText!, keepBackup: true);
+            recovered = $"{Path.GetFileName(path)} was damaged ({failure}); {outcome}."
+                + (kept == null ? "" : $" The damaged file was kept as {kept}.");
+            log($"{owner}: {recovered}");
+            return document;
+        }
+
+        /// <summary>Writes a recovery to the Steward's event log, which its Commander reads at the next wake.
+        /// Off the caller's thread: it holds a store lock, and appending runs the log's subscribers.</summary>
+        public static void ReportRecovery(StewardEventLogStore? eventLog, string stewardID, string text, Action<string> log)
+        {
+            if (eventLog == null) return;
+            _ = Task.Run(() =>
+            {
+                try
+                {
+                    eventLog.Append(new StewardEvent
+                    {
+                        StewardID = stewardID,
+                        Type = StewardEventTypes.Status,
+                        Author = "system",
+                        Text = text,
+                    });
+                }
+                catch (Exception ex) { log($"Recovery notice for {stewardID} could not be written: {ex.Message}"); }
+            });
+        }
+
+        /// <summary>File text after a short retry for a passing lock; null when the file does not exist.</summary>
+        private static string? ReadIfPresent(string path)
+        {
+            for (int attempt = 1; ; attempt++)
+            {
+                if (!File.Exists(path)) return null;
+                try { return File.ReadAllText(path); }
+                catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { return null; }
+                catch (Exception ex) when (attempt < 4 && ex is IOException or UnauthorizedAccessException) { Thread.Sleep(50 * attempt); }
+            }
+        }
+
+        private static T? TryParse<T>(string? text, out string failure) where T : class
+        {
+            failure = text == null ? "the file is missing" : "the file holds no document (empty or zeroed)";
+            if (string.IsNullOrWhiteSpace(text)) return null;
+            try { return JsonConvert.DeserializeObject<T>(text); }
+            catch (Exception ex) { failure = ex.Message; return null; }
+        }
+
+        /// <summary>Copies a damaged file beside itself and returns the copy's name; null when there is none.</summary>
+        private static string? SetAside(string path)
+        {
+            if (!File.Exists(path)) return null;
+            string copy = $"{path}.unreadable-{DateTime.UtcNow:yyyyMMddHHmmssfff}";
+            File.Copy(path, copy, overwrite: true);
+            return Path.GetFileName(copy);
+        }
+
+        private static readonly ConcurrentDictionary<string, DateTime> refusalLogged = new(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>Logs a file that could not be read, at most once every 15 minutes: some stores are read on every wake.</summary>
+        public static void LogRefusal(string path, string owner, Exception ex, Action<string> log)
+        {
+            DateTime now = DateTime.UtcNow;
+            if (refusalLogged.TryGetValue(path, out DateTime last) && now - last < TimeSpan.FromMinutes(15)) return;
+            refusalLogged[path] = now;
+            log($"{owner}: {path} could not be read ({ex.Message}); it reads as empty and changes are refused until it can be.");
         }
 
         private static void WriteAllBytes(string path, byte[] payload)
