@@ -118,6 +118,9 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
             }
             if (state == "verified")
             {
+                // Without an exchange rate the revenue would be £0 and the sale stored for good as a total loss: leave
+                // the position open, and the next poll (once the rate has loaded) completes it.
+                if (gbpPerUsd <= 0) return TradeTransition.None;
                 int priceCents = (trade["contract"] as JObject)?.Value<int?>("price") ?? purchase.CSFloatResalePriceCents;
                 double netPounds = ArbitrageMath.CSFloatNetProceedsCents(priceCents, sellerFee) * gbpPerUsd / 100.0;
                 double costPounds = purchase.PurchaseCostPence > 0 ? purchase.PurchaseCostPence / 100.0 : purchase.comparison?.CSFloatListing.PriceInPounds ?? 0;

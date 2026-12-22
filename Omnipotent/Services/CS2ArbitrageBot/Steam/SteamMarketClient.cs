@@ -27,7 +27,17 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Steam
         private readonly HttpClient http;
         private readonly RequestPacer pacer;
         private readonly ConcurrentDictionary<string, SteamOrderBook> cache = new(StringComparer.Ordinal);
-        private readonly ConcurrentDictionary<string, Lazy<Task<SteamOrderBook?>>> inflight = new(StringComparer.Ordinal);
+        // One fetch per item is shared by every caller that wants it. It runs on its own token, cancelled only once every
+        // caller has stopped waiting, so one caller's timeout (a 45-60 s exit review) no longer cancels the others.
+        private sealed class SharedFetch
+        {
+            public readonly CancellationTokenSource Cancel = new();
+            public RequestPriority Priority;
+            public Task<SteamOrderBook?> Task = null!;
+            public int Waiters;
+        }
+        private readonly object inflightGate = new();
+        private readonly Dictionary<string, SharedFetch> inflight = new(StringComparer.Ordinal);
         private readonly Func<IReadOnlyDictionary<string, double>?> usdRates;
         private readonly Func<string, int?> nameIdLookup;
         private readonly Action<string>? log;
@@ -45,6 +55,8 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Steam
         private int consecutiveFailures;
 
         public RequestPacer Pacer => pacer;
+        /// <summary>True while Steam has rate-limited us and every request waits out the pause.</summary>
+        public bool Paused => pacer.PausedUntilUtc > DateTime.UtcNow;
         public int CachedCount => cache.Count;
 
         // ── Items Steam has no book for ──
@@ -107,7 +119,8 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Steam
 
         /// <summary>
         /// Returns a book no older than <paramref name="maxAge"/>, fetching if needed. On fetch failure the
-        /// stale cached book (if any) is returned rather than null, flagged by its FetchedAtUtc.
+        /// stale cached book (if any) is returned rather than null, flagged by its FetchedAtUtc — except for
+        /// <see cref="RequestPriority.Critical"/>, which gets null: a purchase must never be decided on an old book.
         /// </summary>
         public async Task<SteamOrderBook?> GetOrderBookAsync(string marketHashName, TimeSpan maxAge, RequestPriority priority, CancellationToken ct = default)
         {
@@ -117,20 +130,44 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Steam
                 return cached;
             }
             // A pre-purchase re-check must not queue behind a coalesced background fetch of the same item.
-            if (priority == RequestPriority.Critical) return await FetchAndCacheAsync(marketHashName, priority, ct);
+            if (priority == RequestPriority.Critical)
+            {
+                var fetched = await FetchAndCacheAsync(marketHashName, priority, ct);
+                return fetched != null && fetched.Age(DateTime.UtcNow) <= maxAge ? fetched : null;
+            }
             if (misses.TryGetValue(marketHashName, out var miss) && miss.Until > DateTime.UtcNow)
             {
                 Interlocked.Increment(ref MissSkips);
                 return cached;
             }
-            var lazy = inflight.GetOrAdd(marketHashName, name => new Lazy<Task<SteamOrderBook?>>(() => FetchAndCacheAsync(name, priority, ct)));
+            SharedFetch shared;
+            lock (inflightGate)
+            {
+                // A more urgent caller does not join a fetch queued at a lower priority: it starts its own, which later
+                // callers then join.
+                if (!inflight.TryGetValue(marketHashName, out shared!) || shared.Cancel.IsCancellationRequested || shared.Priority > priority)
+                {
+                    shared = new SharedFetch { Priority = priority };
+                    shared.Task = FetchAndCacheAsync(marketHashName, priority, shared.Cancel.Token);
+                    inflight[marketHashName] = shared;
+                }
+                shared.Waiters++;
+            }
             try
             {
-                return await lazy.Value.WaitAsync(ct);
+                return await shared.Task.WaitAsync(ct);
             }
             finally
             {
-                inflight.TryRemove(new KeyValuePair<string, Lazy<Task<SteamOrderBook?>>>(marketHashName, lazy));
+                lock (inflightGate)
+                {
+                    if (--shared.Waiters == 0)
+                    {
+                        if (inflight.TryGetValue(marketHashName, out var current) && current == shared) inflight.Remove(marketHashName);
+                        // Nobody wants it any more: give its pacer turn back.
+                        if (!shared.Task.IsCompleted) shared.Cancel.Cancel();
+                    }
+                }
             }
         }
 
@@ -292,6 +329,11 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Steam
 
         public void Dispose()
         {
+            lock (inflightGate)
+            {
+                foreach (var shared in inflight.Values) shared.Cancel.Cancel();
+                inflight.Clear();
+            }
             pacer.Dispose();
             http.Dispose();
         }
