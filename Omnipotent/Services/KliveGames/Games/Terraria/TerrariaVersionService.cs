@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using Newtonsoft.Json.Linq;
 using Omnipotent.Services.KliveGames.Models;
 
@@ -10,6 +11,10 @@ namespace Omnipotent.Services.KliveGames.Games.Terraria
     public sealed class TerrariaVersionService
     {
         private const string UserAgent = "KliveGames/1.0 (+https://klive.dev)";
+
+        // tModLoader release tags look like "v2024.05.3.0". Anything else (e.g. "../../other/repo/...") could
+        // point the download, and the .bat that is run from it, at another repository.
+        private static readonly Regex TModLoaderTagRx = new(@"^v?\d+(\.\d+){1,4}\z", RegexOptions.Compiled);
 
         // Display version -> terraria.org dedicated-server version code (e.g. 1.4.4.9 -> 1449). Newest first.
         private static readonly (string Version, string Code)[] VanillaVersions =
@@ -71,7 +76,7 @@ namespace Omnipotent.Services.KliveGames.Games.Terraria
                 var list = arr
                     .Where(r => (bool?)r["prerelease"] != true && (bool?)r["draft"] != true)
                     .Select(r => (string?)r["tag_name"])
-                    .Where(t => !string.IsNullOrWhiteSpace(t))
+                    .Where(IsTModLoaderTag)
                     .Select(t => new GameVersionInfo { Version = t! })
                     .ToList();
                 lock (_lock) { _tmlCache = (DateTime.UtcNow, list); }
@@ -87,17 +92,22 @@ namespace Omnipotent.Services.KliveGames.Games.Terraria
         /// <summary>Resolves a requested tModLoader version ("Latest"/blank => newest release tag).</summary>
         public async Task<string> ResolveTModLoaderTagAsync(string requested, CancellationToken ct)
         {
-            if (!string.IsNullOrWhiteSpace(requested) && !requested.Equals("Latest", StringComparison.OrdinalIgnoreCase))
-                return requested;
+            if (!string.IsNullOrWhiteSpace(requested) && !requested.Trim().Equals("Latest", StringComparison.OrdinalIgnoreCase))
+                return RequireTModLoaderTag(requested.Trim());
             var versions = await GetTModLoaderVersionsAsync(ct);
-            if (versions.Count > 0) return versions[0].Version;
+            if (versions.Count > 0) return RequireTModLoaderTag(versions[0].Version);
             // Last resort: query the latest release directly.
             var text = await _http.GetStringAsync("https://api.github.com/repos/tModLoader/tModLoader/releases/latest", ct);
-            return (string?)JObject.Parse(text)["tag_name"] ?? throw new Exception("Could not resolve a tModLoader version.");
+            return RequireTModLoaderTag((string?)JObject.Parse(text)["tag_name"] ?? throw new Exception("Could not resolve a tModLoader version."));
         }
 
+        public static bool IsTModLoaderTag(string? tag) => tag != null && TModLoaderTagRx.IsMatch(tag);
+
+        private static string RequireTModLoaderTag(string tag)
+            => IsTModLoaderTag(tag) ? tag : throw new ArgumentException($"'{tag}' is not a tModLoader release version (expected something like v2024.05.3.0).");
+
         public string BuildTModLoaderUrl(string tag)
-            => $"https://github.com/tModLoader/tModLoader/releases/download/{tag}/tModLoader.zip";
+            => $"https://github.com/tModLoader/tModLoader/releases/download/{Uri.EscapeDataString(RequireTModLoaderTag(tag))}/tModLoader.zip";
 
         // ---------------- shared ----------------
 

@@ -46,6 +46,15 @@ namespace Omnipotent.Services.KliveGames
         private readonly ConcurrentDictionary<string, List<DateTime>> _restartHistory = new();
         private readonly ConcurrentDictionary<string, DateTime> _pendingListPoll = new();
         private readonly ConcurrentDictionary<string, string> _unreadableRosterReply = new();
+        private readonly ConcurrentDictionary<string, InstallRun> _installs = new();
+
+        /// <summary>An install in progress: deleting the server cancels it and waits for it to let go of its folder.</summary>
+        private sealed class InstallRun
+        {
+            public readonly CancellationTokenSource Cts;
+            public Task Completion = Task.CompletedTask;
+            public InstallRun(CancellationToken serviceToken) { Cts = CancellationTokenSource.CreateLinkedTokenSource(serviceToken); }
+        }
 
         private GameProviderRegistry _providers = null!;
         private readonly BackupManager _backups = new();
@@ -86,7 +95,7 @@ namespace Omnipotent.Services.KliveGames
 
                 // Auto-start flagged servers — skipping any that were just adopted, which StartAsync
                 // already treats as running. A failure here is invisible unless it is logged.
-                foreach (var inst in _instances.Values.Where(i => i.AutoStart))
+                foreach (var inst in _instances.Values.Where(i => i.AutoStart && i.Status != GameServerStatus.Provisioning))
                 {
                     string id = inst.Id;
                     _ = Task.Run(async () =>
@@ -126,8 +135,14 @@ namespace Omnipotent.Services.KliveGames
 
         private static string InstanceMetaPath(string id) => Path.Combine(InstanceDir(id), "instance.json");
 
+        private bool IsCurrent(GameServerInstance inst)
+            => _instances.TryGetValue(inst.Id, out var current) && ReferenceEquals(current, inst);
+
         public async Task SaveInstanceAsync(GameServerInstance inst)
         {
+            // A deleted server's record must not be written back: the write would recreate its folder and
+            // the next start would load it again.
+            if (!IsCurrent(inst)) return;
             try { await GetDataHandler().SerialiseObjectToFile(InstanceMetaPath(inst.Id), inst); }
             catch (Exception ex) { await ServiceLogError(ex, $"[KliveGames] Failed to persist instance {inst.Id}."); }
         }
@@ -137,6 +152,7 @@ namespace Omnipotent.Services.KliveGames
             string root = OmniPaths.GetPath(OmniPaths.GlobalPaths.KliveGamesInstancesDirectory);
             if (!Directory.Exists(root)) return;
 
+            var interrupted = new List<GameServerInstance>();
             foreach (var dir in Directory.EnumerateDirectories(root))
             {
                 string meta = Path.Combine(dir, "instance.json");
@@ -155,7 +171,18 @@ namespace Omnipotent.Services.KliveGames
                     // back rather than starting a second copy on top of it (which would leave the first
                     // one running unmanaged, holding the port, with players still on it).
                     var previous = inst.Status;
-                    if (!await TryAdoptRunningProcessAsync(inst))
+                    if (previous == GameServerStatus.Provisioning)
+                    {
+                        // Omnipotent went away mid-install. Its files are partial and its launch target was
+                        // never recorded, so it cannot start: install it again rather than call it Stopped.
+                        inst.ChildPid = null;
+                        inst.ChildStartedUtc = null;
+                        inst.Adopted = false;
+                        inst.OnlinePlayers = new();
+                        _activity.Record(inst.Id, ActivityKinds.ProvisionFailed, "The install was interrupted by an Omnipotent restart; installing again.");
+                        interrupted.Add(inst);
+                    }
+                    else if (!await TryAdoptRunningProcessAsync(inst))
                     {
                         if (previous is GameServerStatus.Running or GameServerStatus.Starting or GameServerStatus.Stalled)
                         {
@@ -179,6 +206,16 @@ namespace Omnipotent.Services.KliveGames
                 {
                     await ServiceLogError(ex, $"[KliveGames] Failed to load instance from {dir}.");
                 }
+            }
+
+            foreach (var inst in interrupted)
+            {
+                try
+                {
+                    await ServiceLog($"[KliveGames] Resuming the interrupted install of '{inst.Name}'.");
+                    BeginProvision(inst, _providers.Get(inst.GameType), inst.AutoStart, null);
+                }
+                catch (Exception ex) { await ServiceLogError(ex, $"[KliveGames] Could not resume the install of '{inst.Name}'."); }
             }
         }
 
@@ -299,6 +336,10 @@ namespace Omnipotent.Services.KliveGames
         {
             if (string.IsNullOrWhiteSpace(req.Name)) throw new ArgumentException("A server name is required.");
             if (string.IsNullOrWhiteSpace(req.Version)) throw new ArgumentException("A version is required.");
+            if (req.GameType == GameType.Terraria && req.Flavor == ServerFlavor.TModLoader
+                && !req.Version.Trim().Equals("Latest", StringComparison.OrdinalIgnoreCase)
+                && !Games.Terraria.TerrariaVersionService.IsTModLoaderTag(req.Version.Trim()))
+                throw new ArgumentException("That is not a tModLoader release version (expected something like v2024.05.3.0, or Latest).");
 
             var provider = _providers.Get(req.GameType);
             if (!provider.Implemented) throw new InvalidOperationException($"{provider.DisplayName} is not available yet.");
@@ -317,7 +358,7 @@ namespace Omnipotent.Services.KliveGames
                 Name = req.Name.Trim(),
                 GameType = req.GameType,
                 Flavor = req.Flavor,
-                Version = req.Version,
+                Version = req.Version.Trim(),
                 Port = port,
                 RamMb = provider.UsesMemoryLimit ? Math.Clamp(req.RamMb, 512, 32768) : req.RamMb,
                 UseAikarFlags = req.UseAikarFlags,
@@ -336,13 +377,28 @@ namespace Omnipotent.Services.KliveGames
             await SaveInstanceAsync(inst);
             _activity.Record(id, ActivityKinds.Created, $"Deployed {provider.DisplayName} {inst.Flavor} {inst.Version} on port {port}.", e => e.Actor = actor);
 
-            _ = ProvisionAsync(inst, provider, req.StartAfterCreate, actor);
+            BeginProvision(inst, provider, req.StartAfterCreate, actor);
             return inst;
         }
 
-        private async Task ProvisionAsync(GameServerInstance inst, IGameProvider provider, bool startAfter, string? actor = null)
+        private void BeginProvision(GameServerInstance inst, IGameProvider provider, bool startAfter, string? actor)
         {
-            var hub = _consoleHubs[inst.Id];
+            var run = new InstallRun(cancellationToken.Token);
+            _installs[inst.Id] = run;
+            run.Completion = Task.Run(async () =>
+            {
+                try { await ProvisionAsync(inst, provider, startAfter, run.Cts.Token, actor); }
+                finally
+                {
+                    _installs.TryRemove(new KeyValuePair<string, InstallRun>(inst.Id, run));
+                    run.Cts.Dispose();
+                }
+            });
+        }
+
+        private async Task ProvisionAsync(GameServerInstance inst, IGameProvider provider, bool startAfter, CancellationToken installToken, string? actor = null)
+        {
+            if (!_consoleHubs.TryGetValue(inst.Id, out var hub)) return; // deleted before the install began
             var progress = new Progress<string>(msg =>
             {
                 _ = hub.BroadcastLineAsync($"[provision] {msg}");
@@ -353,7 +409,8 @@ namespace Omnipotent.Services.KliveGames
             {
                 inst.Status = GameServerStatus.Provisioning;
                 await hub.BroadcastEventAsync("status", new { status = inst.Status.ToString() });
-                await provider.PrepareServerAsync(inst, progress, cancellationToken.Token);
+                await provider.PrepareServerAsync(inst, progress, installToken);
+                if (!IsCurrent(inst)) return; // deleted while it installed
 
                 inst.Status = GameServerStatus.Stopped;
                 SetLastError(inst, null);
@@ -366,6 +423,13 @@ namespace Omnipotent.Services.KliveGames
             }
             catch (Exception ex)
             {
+                if (!IsCurrent(inst)) return; // deleted while it installed: nothing left to report on
+                if (ex is OperationCanceledException && cancellationToken.IsCancellationRequested)
+                {
+                    // Omnipotent is shutting down. Left as Provisioning, the install runs again on the next start.
+                    await SaveInstanceAsync(inst);
+                    return;
+                }
                 inst.Status = GameServerStatus.Crashed;
                 SetLastError(inst, ex.Message);
                 _activity.Record(inst.Id, ActivityKinds.ProvisionFailed, $"Install failed: {ex.Message}");
@@ -378,7 +442,7 @@ namespace Omnipotent.Services.KliveGames
 
             // Outside the install's try: a server that installed fine and then failed to start is a start
             // failure (StartAsync records it), not an install that failed.
-            if (startAfter)
+            if (startAfter && IsCurrent(inst))
             {
                 try { await StartAsync(inst.Id, actor); }
                 catch (Exception ex) { await ServiceLogError(ex, $"[KliveGames] '{inst.Name}' installed but did not start."); }
@@ -396,6 +460,7 @@ namespace Omnipotent.Services.KliveGames
             var before = inst.Status;
             try
             {
+                if (!IsCurrent(inst)) throw new InvalidOperationException("Server not found."); // deleted while this waited its turn
                 if (_processes.TryGetValue(id, out var existing) && existing.IsRunning) return;
                 if (inst.Status == GameServerStatus.Provisioning)
                     throw new InvalidOperationException("Server is still provisioning.");
@@ -453,6 +518,8 @@ namespace Omnipotent.Services.KliveGames
             await gate.WaitAsync();
             try
             {
+                if (inst.Status == GameServerStatus.Provisioning)
+                    throw new InvalidOperationException("The server is still installing. Delete it to cancel the install.");
                 if (!_processes.TryGetValue(id, out var proc) || !proc.IsRunning)
                 {
                     inst.Status = GameServerStatus.Stopped;
@@ -526,6 +593,8 @@ namespace Omnipotent.Services.KliveGames
             await gate.WaitAsync();
             try
             {
+                if (inst.Status == GameServerStatus.Provisioning)
+                    throw new InvalidOperationException("The server is still installing. Delete it to cancel the install.");
                 bool wasRunning = _processes.TryGetValue(id, out var proc) && proc.IsRunning;
                 var upSince = inst.RunningSinceUtc ?? inst.LastStartedUtc;
                 proc?.Kill();
@@ -557,6 +626,8 @@ namespace Omnipotent.Services.KliveGames
             var inst = GetInstance(id) ?? throw new InvalidOperationException("Server not found.");
             try { await KillAsync(id, actor, record: false); } catch { }
             if (_backupJobs.TryGetValue(id, out var job)) job.Cancel();
+            _installs.TryGetValue(id, out var install);
+            try { install?.Cts.Cancel(); } catch (ObjectDisposedException) { }
 
             if (inst.Public) await RemovePublicPortsAsync(inst);
 
@@ -569,6 +640,17 @@ namespace Omnipotent.Services.KliveGames
             _unreadableRosterReply.TryRemove(id, out _);
             ForgetInsights(id);
 
+            // Let a cancelled install stop writing into the folder before it is removed.
+            if (install != null)
+            {
+                try { await install.Completion.WaitAsync(TimeSpan.FromSeconds(60)); } catch { }
+                // An install that finished just before the cancel may have started the server.
+                if (_processes.TryRemove(id, out var started)) { started.Kill(); started.Dispose(); }
+                DetachRemoteConsole(id);
+            }
+
+            // First, so a folder that cannot be removed whole (a file still open) is not loaded as a server again.
+            try { File.Delete(InstanceMetaPath(id)); } catch { }
             try { if (Directory.Exists(InstanceDir(id))) Directory.Delete(InstanceDir(id), true); } catch { }
             try
             {
@@ -580,9 +662,10 @@ namespace Omnipotent.Services.KliveGames
             await ServiceLog($"[KliveGames] Deleted '{inst.Name}'.");
         }
 
-        public async Task SendCommandAsync(string id, string command, bool echo = true)
+        /// <summary>Sends a console command. Returns false when there was nothing to deliver it to.</summary>
+        public async Task<bool> SendCommandAsync(string id, string command, bool echo = true)
         {
-            if (string.IsNullOrWhiteSpace(command)) return;
+            if (string.IsNullOrWhiteSpace(command)) return false;
             _consoleHubs.TryGetValue(id, out var hub);
 
             bool sent;
@@ -594,7 +677,7 @@ namespace Omnipotent.Services.KliveGames
             else
             {
                 sent = _processes.TryGetValue(id, out var proc) && proc.IsRunning && proc.ConsoleAttached;
-                if (sent) await proc!.SendCommandAsync(command);
+                if (sent) sent = await proc!.SendCommandAsync(command);
             }
 
             // Someone typed the game's own shutdown command. The exit that follows is a stop they asked
@@ -603,14 +686,19 @@ namespace Omnipotent.Services.KliveGames
                 && ConsoleAskedToStop(command, _providers.Get(target.GameType).GetGracefulStopCommand()))
                 _consoleStopUtc[id] = DateTime.UtcNow;
 
-            if (!echo || hub == null) return;
-            if (sent) { await hub.BroadcastLineAsync($"> {command}"); return; }
+            if (!echo || hub == null) return sent;
+            if (sent) { await hub.BroadcastLineAsync($"> {command}"); return true; }
 
+            await hub.BroadcastLineAsync($"> {command}    [not sent — {NotSentReason(id)}]");
+            return false;
+        }
+
+        private string NotSentReason(string id)
+        {
             bool adopted = _processes.TryGetValue(id, out var running) && running.IsRunning && !running.ConsoleAttached;
-            string reason = adopted
+            return adopted
                 ? "this server was re-attached after an Omnipotent restart and its console input is gone — restart the server to get it back"
                 : "the server console is not connected yet";
-            await hub.BroadcastLineAsync($"> {command}    [not sent — {reason}]");
         }
 
         public async Task<string?> SendPlayerActionAsync(string id, string action, string player, string? actor = null)
@@ -619,7 +707,8 @@ namespace Omnipotent.Services.KliveGames
             var provider = _providers.Get(inst.GameType);
             var command = provider.BuildPlayerActionCommand(action, player);
             if (command == null) throw new ArgumentException("Unsupported player action.");
-            await SendCommandAsync(id, command);
+            if (!await SendCommandAsync(id, command))
+                throw new InvalidOperationException($"'{command}' was not sent: {NotSentReason(id)}.");
             _activity.Record(id, ActivityKinds.PlayerAction, $"{action} {player}{(actor == null ? "" : $" by {actor}")}.", e =>
             {
                 e.Actor = actor;
@@ -1062,6 +1151,19 @@ namespace Omnipotent.Services.KliveGames
         {
             var inst = GetInstance(id) ?? throw new InvalidOperationException("Server not found.");
             var provider = _providers.Get(inst.GameType);
+            bool changesPort = values.TryGetValue(provider.PortConfigKey, out var portText) && int.TryParse(portText, out int port) && port != inst.Port;
+            if (!changesPort) { await ApplyConfigCoreAsync(inst, provider, values); return; }
+
+            // A start reads the port and only later shows as Starting, so a port change must not overlap one.
+            var gate = LockFor(id);
+            if (!gate.Wait(0)) throw new InvalidOperationException("The server is starting or stopping. Change its port once it has stopped.");
+            try { await ApplyConfigCoreAsync(inst, provider, values); }
+            finally { gate.Release(); }
+        }
+
+        private async Task ApplyConfigCoreAsync(GameServerInstance inst, IGameProvider provider, Dictionary<string, string> values)
+        {
+            string id = inst.Id;
             int oldPort = inst.Port;
             int? requestedPort = null;
             if (values.TryGetValue(provider.PortConfigKey, out var portText)
@@ -1070,6 +1172,10 @@ namespace Omnipotent.Services.KliveGames
             {
                 if (parsedPort is < 1024 or > 65000)
                     throw new ArgumentOutOfRangeException(provider.PortConfigKey, "The game port must be between 1024 and 65000.");
+                // A running server keeps listening on its old port until it restarts, so moving the router
+                // forward and join address now would cut players off and advertise a port nothing answers on.
+                if (IsRunning(id) || inst.Status is GameServerStatus.Starting or GameServerStatus.Running or GameServerStatus.Stalled or GameServerStatus.Stopping)
+                    throw new InvalidOperationException($"Stop the server before changing its port: it is listening on {oldPort} until it restarts.");
                 if (!provider.GetNetworkPorts(parsedPort).All(binding => IsPortFree(binding, inst.Id)))
                     throw new InvalidOperationException("The selected game or companion port is already in use.");
                 requestedPort = parsedPort;

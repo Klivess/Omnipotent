@@ -89,14 +89,19 @@ namespace Omnipotent.Services.KliveGames.Games.Minecraft
 
         public async Task<LaunchSpec> BuildLaunchSpecAsync(GameServerInstance inst, CancellationToken ct)
         {
-            // Reconcile the required Java major against the authoritative source on every launch, so a
-            // server can never start under the wrong runtime (self-heals instances provisioned earlier).
-            try
+            if (string.IsNullOrWhiteSpace(inst.LaunchTarget))
+                throw new InvalidOperationException("This server's install did not finish, so there is nothing to start. Delete and redeploy it.");
+
+            // Reconcile the required Java major against the authoritative source, so a server can never
+            // start under the wrong runtime (self-heals instances provisioned earlier). The answer is cached
+            // per version and the wait is capped: StartAsync holds the server's lock while this runs.
+            using (var lookup = CancellationTokenSource.CreateLinkedTokenSource(ct))
             {
-                int major = await _versions.GetJavaMajorForVersionAsync(inst.Version, ct);
-                if (major > 0) inst.JavaMajor = major;
+                lookup.CancelAfter(TimeSpan.FromSeconds(5));
+                int? major = await _versions.TryGetJavaMajorForVersionAsync(inst.Version, lookup.Token);
+                if (major is int m && m > 0) inst.JavaMajor = m;
+                else if (inst.JavaMajor <= 0) inst.JavaMajor = JavaProvisioner.FallbackJavaMajor(inst.Version); // offline: keep the stored major
             }
-            catch { /* offline — fall back to the stored major */ }
 
             string javaExe = await _java.EnsureJavaAsync(inst.JavaMajor, null, ct);
 

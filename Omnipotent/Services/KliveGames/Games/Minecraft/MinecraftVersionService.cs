@@ -22,6 +22,8 @@ namespace Omnipotent.Services.KliveGames.Games.Minecraft
 
         private readonly Dictionary<string, (DateTime at, object value)> _cache = new();
         private readonly object _cacheLock = new();
+        // A version's required Java never changes once Mojang publishes it, so a found answer is kept for good.
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> _javaMajors = new();
 
         public MinecraftVersionService(Func<string, Task> logError)
         {
@@ -74,20 +76,30 @@ namespace Omnipotent.Services.KliveGames.Games.Minecraft
         /// heuristic only when the version isn't found or has no javaVersion field (e.g. offline).
         /// </summary>
         public async Task<int> GetJavaMajorForVersionAsync(string version, CancellationToken ct)
+            => await TryGetJavaMajorForVersionAsync(version, ct) ?? JavaProvisioner.FallbackJavaMajor(version);
+
+        /// <summary>The Mojang manifest's Java major for this version, or null when it cannot be read or the
+        /// version has none. Never throws.</summary>
+        public async Task<int?> TryGetJavaMajorForVersionAsync(string version, CancellationToken ct)
         {
+            if (_javaMajors.TryGetValue(version, out int known)) return known;
             try
             {
-                var manifest = await GetJsonAsync(MojangManifest, ct);
+                var manifest = await Cached("mojang-manifest", () => GetJsonAsync(MojangManifest, ct));
                 var entry = (manifest["versions"] as JArray)?.FirstOrDefault(v => (string?)v["id"] == version);
                 if (entry != null)
                 {
                     var versionJson = await GetJsonAsync((string)entry["url"]!, ct);
                     int? jm = (int?)versionJson["javaVersion"]?["majorVersion"];
-                    if (jm.HasValue && jm.Value > 0) return jm.Value;
+                    if (jm.HasValue && jm.Value > 0)
+                    {
+                        _javaMajors[version] = jm.Value;
+                        return jm.Value;
+                    }
                 }
             }
             catch { }
-            return JavaProvisioner.FallbackJavaMajor(version);
+            return null;
         }
 
         /// <summary>Resolves a vanilla version's server.jar URL + sha1 + required Java major.</summary>
