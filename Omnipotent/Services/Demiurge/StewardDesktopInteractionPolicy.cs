@@ -278,7 +278,7 @@ public static class StewardDesktopInteractionPolicy
         return literals.Any(l => ArgumentString.IsMatch(l.Text)
             && !(l.Group?.Literals.FirstOrDefault() is { } first && first != l
                 && !first.Text.Any(char.IsWhiteSpace) && !HttpClients.Contains(ProgramName(first.Text)))
-            && HasMutationFlag(Regex.Replace(l.Text, @"""[^""]*""|'[^']*'", " ")));
+            && HasMutationFlag(Regex.Replace(OwnArguments(l.Text, 0, l.Text.Length, MatchPairs(l.Text)), @"""[^""]*""|'[^']*'", " ")));
     }
 
     private static bool StartsMutatingClient(List<Literal> literals)
@@ -350,13 +350,51 @@ public static class StewardDesktopInteractionPolicy
             int client = HttpClientArgumentsStart(script, words);
             if (client >= 0)
             {
-                if (HasMutationFlag(script[client..i])) return true;
+                if (HasMutationFlag(OwnArguments(script, client, i, closes))) return true;
             }
             words.Clear();
             if (comment) i = LineEnd(script, i) - 1;
         }
         return false;
     }
+
+    /// <summary>
+    /// The arguments with the body of every command substitution left out: in
+    /// curl "https://site/$(date -d yesterday)" the -d belongs to date. The bodies are checked as scripts
+    /// of their own. Single-quoted text, plain brackets and PowerShell's @(...) stay as they are.
+    /// </summary>
+    private static string OwnArguments(string script, int from, int to, Dictionary<int, int> closes)
+    {
+        var own = new System.Text.StringBuilder();
+        int quoteEnd = -1; // end of the double-quoted string being read
+        for (int i = from; i < to; i++)
+        {
+            char c = script[i], next = i + 1 < to ? script[i + 1] : '\0';
+            bool quoted = i < quoteEnd;
+            int end = -1;
+            if (IsEscapedPair(script, i)) { own.Append(c).Append(next); i++; continue; }
+            if (!quoted && c == '\'' && closes.TryGetValue(i, out int literalEnd))
+            {
+                own.Append(script, i, literalEnd - i + 1);
+                i = literalEnd;
+                continue;
+            }
+            if (!quoted && c == '"' && closes.TryGetValue(i, out int close)) quoteEnd = close;
+            else if (next == '(' && (c == '$' || !quoted && c is '<' or '>'))
+            {
+                end = quoted ? SubstitutionEnd(script, i + 1, quoteEnd, 0) : closes.GetValueOrDefault(i + 1, -1);
+                // PowerShell's $("-X", "POST") is a value, not a command.
+                if (end >= 0 && FlagValue.IsMatch(script[(i + 2)..end])) end = -1;
+            }
+            else if (c == '`' && (char.IsAsciiLetter(next) || next is '/' or '.' or '_')) // else PowerShell's escape
+                end = quoted ? script.IndexOf('`', i + 1, quoteEnd - i - 1) : closes.GetValueOrDefault(i, -1);
+            if (end >= 0 && end < to) { own.Append("$()"); i = end; }
+            else own.Append(c);
+        }
+        return own.ToString();
+    }
+
+    private static readonly Regex FlagValue = new(@"^[\s""'@(]*-", RegexOptions.Compiled);
 
     /// <summary>Where the HTTP client's arguments start when the command runs one, else -1. The client has to
     /// be in command position: first, or after a keyword, a wrapper with its options, or an assignment.</summary>
@@ -430,17 +468,54 @@ public static class StewardDesktopInteractionPolicy
         return closes;
     }
 
+    /// <summary>A quote inside $( ... ) belongs to the substitution and does not end the string around it.
+    /// When a substitution is not closed, the next quote ends the string.</summary>
     private static int DoubleQuoteEnd(string script, int start)
     {
+        int end = DoubleQuoteEnd(script, start, Math.Min(script.Length, start + MaxNestedQuote), 0, nested: true);
+        return end >= 0 ? end : DoubleQuoteEnd(script, start, script.Length, 0, nested: false);
+    }
+
+    /// <summary>Bounds the search for a substitution's end, so unclosed ones in a large file stay cheap.</summary>
+    private const int MaxNestedQuote = 16 * 1024;
+
+    private static int DoubleQuoteEnd(string script, int start, int limit, int depth, bool nested)
+    {
         bool substitution = false; // inside a shell `command`, where a backtick is not PowerShell's escape
-        for (int i = start + 1; i < script.Length; i++)
+        for (int i = start + 1; i < limit; i++)
         {
             if (script[i] == '"') return i;
             if (script[i] == '\\') i++;
             else if (script[i] == '`')
             {
-                if (!substitution && i + 1 < script.Length && script[i + 1] == '"') i++;
+                if (!substitution && i + 1 < limit && script[i + 1] == '"') i++;
                 else substitution = !substitution;
+            }
+            else if (nested && script[i] == '$' && i + 1 < limit && script[i + 1] == '(')
+            {
+                i = SubstitutionEnd(script, i + 1, limit, depth + 1);
+                if (i < 0) return -1;
+            }
+        }
+        return -1;
+    }
+
+    /// <summary>Index of the bracket that closes the $( whose bracket is at <paramref name="open"/>, or -1.</summary>
+    private static int SubstitutionEnd(string script, int open, int limit, int depth)
+    {
+        if (depth > 12) return -1;
+        int brackets = 0;
+        for (int i = open; i < limit; i++)
+        {
+            char c = script[i];
+            if (c == '\\' || c == '`' && i + 1 < limit && script[i + 1] == '"') i++;
+            else if (StartsComment(script, i)) i = LineEnd(script, i);
+            else if (c == '(') brackets++;
+            else if (c == ')' && --brackets == 0) return i;
+            else if (c is '"' or '\'')
+            {
+                i = c == '"' ? DoubleQuoteEnd(script, i, limit, depth, nested: true) : script.IndexOf(c, i + 1, limit - i - 1);
+                if (i < 0) return -1;
             }
         }
         return -1;

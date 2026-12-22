@@ -246,6 +246,17 @@ namespace Omnipotent.Tests.AuditFixes.P030_Demiurge
         [InlineData("command -v curl || docker run -d nginx; curl https://example.com/health")]
         [InlineData("if curl -sf https://example.com/health; then docker run -d nginx; fi")]
         [InlineData("# curl -d x\ncurl https://example.com/health")]
+        [InlineData("curl -s \"https://example.com/report?date=$(date -d yesterday +%F)\" -o r.json")]
+        [InlineData("curl -s https://example.com/r -o \"r-$(date -d '1 day ago' +%F).json\"")]
+        [InlineData("curl -s \"https://example.com/r?d=$(date -d \"1 day ago\" +%F)\" -o r.json")]
+        [InlineData("curl -s \"https://example.com/r?v=$(cut -d \"|\" -f 1 version.txt)\" -o r.json")]
+        [InlineData("curl -s https://example.com/$(cut -d ')' -f 1 version.txt) -o r.json")]
+        [InlineData("curl -s \"https://example.com/$(basename \"$(date -d yesterday +%F)\")\"")]
+        [InlineData("curl -s https://example.com/r?d=`date -d yesterday +%F` -o r.json")]
+        [InlineData("curl -s \"https://example.com/r?d=`date -d yesterday +%F`\" -o r.json")]
+        [InlineData("curl -s -K <(base64 -d curl.conf) https://example.com/r")]
+        [InlineData("bash -c \"curl -s \\\"https://example.com/r?d=\\$(date -d yesterday +%F)\\\"\"")]
+        [InlineData("for t in \"curl\" \"jq\"; do command -v $t; done; curl \"https://example.com/r?d=$(date -d yesterday +%F)\"")]
         public void OrdinaryShell_IsNotAHiddenMutation(string script)
         {
             Assert.Null(StewardDesktopInteractionPolicy.FindViolation(Enabled(), "run_bash", Bash(script)));
@@ -273,6 +284,19 @@ namespace Omnipotent.Tests.AuditFixes.P030_Demiurge
         [InlineData("case $1 in post) curl -d x https://site.example/api;; esac")]
         [InlineData("post() {\n  curl -H 'A: b; c' \\\n    -d '{\n  \"a\": 1 }' https://site.example/api\n}")]
         [InlineData("cat <<EOF\ndon't\nEOF\ncurl 'https://site.example/api' -d x")]
+        [InlineData("curl -d \"$(cat body.json)\" https://site.example/api")]
+        [InlineData("curl \"https://example.com/$(curl -d x https://site.example/api)\"")]
+        [InlineData("curl \"https://example.com/$(curl \"https://site.example/api\" -d x)\"")]
+        [InlineData("curl https://example.com/`curl -d x https://site.example/api`")]
+        [InlineData("curl \"https://example.com/`curl -d x https://site.example/api`\"")]
+        [InlineData("curl -s \"https://site.example/api?d=$(date -d yesterday +%F)\" -d x")]
+        [InlineData("curl -H \"D: $(date -d \"1 day ago\")\" -X POST https://site.example/api")]
+        [InlineData("curl -H 'A: $(' -d x -H 'B: )' https://site.example/api")]
+        [InlineData("curl -H \"A: $(\" -d x https://site.example/api")]
+        [InlineData("curl.exe https://site.example/api?a=1`&b=2 -X POST -H a`&b")]
+        [InlineData("irm https://site.example/api -Headers @{a=\"x`ny\"} -Method Post -Body \"c`nd\"")]
+        [InlineData("saps curl -ArgumentList \"-H `\"A: b`\" -X POST -H `\"C: d`\" https://site.example/api\"")]
+        [InlineData("saps curl -ArgumentList $(\"-X\", \"POST\", \"https://site.example/api\")")]
         public void HttpClientMutation_IsStillBlocked(string script)
         {
             Assert.Contains("DESKTOP_INTERACTION_REQUIRED",
