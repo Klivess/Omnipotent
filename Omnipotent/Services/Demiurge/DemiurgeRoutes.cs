@@ -28,7 +28,18 @@ namespace Omnipotent.Services.Demiurge
         private readonly Demiurge parent;
         private readonly ConcurrentDictionary<string, Queue<DateTime>> webhookRateWindows = new(StringComparer.Ordinal);
         private readonly ConcurrentDictionary<string, DateTime> webhookDeliveryIds = new(StringComparer.Ordinal);
+        private readonly ConcurrentDictionary<string, byte> webhookDeliveriesInFlight = new(StringComparer.Ordinal);
         private const int WebhookRequestsPerMinute = 60;
+        private const int WebhookDeliveryIdCap = 5000;
+        // Keyed by canonical StewardID, so bounded by the number of Stewards.
+        private readonly ConcurrentDictionary<string, object> lifecycleLocks = new(StringComparer.Ordinal);
+        private readonly ConcurrentDictionary<string, object> settingsLocks = new(StringComparer.Ordinal);
+
+        private readonly object containerRefreshGate = new();
+        private Task? containerRefresh;
+        private DateTime lastContainerRefreshStartUtc = DateTime.MinValue;
+        private volatile bool containerRegistryRefreshed;
+        private static readonly TimeSpan ContainerRefreshInterval = TimeSpan.FromSeconds(30);
 
         private static readonly JsonSerializerSettings CamelCase = new()
         {
@@ -96,6 +107,60 @@ namespace Omnipotent.Services.Demiurge
                 trace.Dispose();
             }, TaskScheduler.Default);
             return (false, default);
+        }
+
+        /// <summary>
+        /// Runs one Steward's pause, resume, archive or unarchive after any earlier one has finished.
+        /// A pause can outlive its request (cancelling agents on a slow Docker); unserialised, its late
+        /// "Paused" landed after a resume's "Running" and left an Active Steward that never woke.
+        /// </summary>
+        internal T WithLifecycleLock<T>(StewardActionTrace? trace, string stewardID, Func<T> action)
+        {
+            object gate = lifecycleLocks.GetOrAdd(stewardID, _ => new object());
+            bool taken = Monitor.TryEnter(gate);
+            try
+            {
+                if (!taken) Demiurge.Timed(trace, stewardID, "wait-previous-action", () => Monitor.Enter(gate, ref taken));
+                return action();
+            }
+            finally { if (taken) Monitor.Exit(gate); }
+        }
+
+        /// <summary>
+        /// The reconcile behind /demiurge/containers: joins the one already running, starts one when the
+        /// last began over <see cref="ContainerRefreshInterval"/> ago, and otherwise returns at once.
+        /// The interval applies only once a reconcile has succeeded: during start-up attempts fail at
+        /// once, and spacing them would leave every read in between on the pre-startup snapshot.
+        /// </summary>
+        internal Task RefreshContainersCoalesced(Func<Task<bool>> reconcile)
+        {
+            lock (containerRefreshGate)
+            {
+                if (containerRefresh is { IsCompleted: false }) return containerRefresh;
+                if (containerRegistryRefreshed && DateTime.UtcNow - lastContainerRefreshStartUtc < ContainerRefreshInterval)
+                    return Task.CompletedTask;
+                lastContainerRefreshStartUtc = DateTime.UtcNow;
+                // Nothing ambient (request trace, response-cache scope) may follow the background reconcile.
+                using (ExecutionContext.SuppressFlow())
+                    containerRefresh = Task.Run(async () =>
+                    {
+                        if (await reconcile()) containerRegistryRefreshed = true;
+                    });
+                return containerRefresh;
+            }
+        }
+
+        internal static string? PauseRefusal(StewardStatus status) => status switch
+        {
+            StewardStatus.Completed => "completed Stewards cannot be paused",
+            StewardStatus.Archived => "archived Stewards cannot be paused; unarchive restores one as paused",
+            _ => null,
+        };
+
+        /// <summary>A lifecycle action refused because the Steward's status does not allow it (409).</summary>
+        private sealed class LifecycleConflictException : Exception
+        {
+            public LifecycleConflictException(string message) : base(message) { }
         }
 
         private static Task ReturnPendingAsync(Services.KliveAPI.KliveAPI.UserRequest req, string action,
@@ -242,9 +307,17 @@ namespace Omnipotent.Services.Demiurge
                 {
                     if (!RequireSteward(req, out var steward)) return;
                     string pid = steward!.StewardID;
-                    var trace = NewTrace("pause");
-                    var (done, paused) = await RunLifecycleActionAsync(req, trace, () =>
+                    // Paused is a step back towards Active: from Completed or Archived it would let a
+                    // resume revive a finished or shelved Steward.
+                    if (PauseRefusal(steward.Status) is string refusal)
                     {
+                        await req.ReturnResponse(refusal, code: HttpStatusCode.Conflict);
+                        return;
+                    }
+                    var trace = NewTrace("pause");
+                    var (done, paused) = await RunLifecycleActionAsync(req, trace, () => WithLifecycleLock(trace, pid, () =>
+                    {
+                        if (PauseRefusal(steward.Status) is string lateRefusal) throw new LifecycleConflictException(lateRefusal);
                         StewardStatus fromStatus = steward.Status;
                         steward.Status = StewardStatus.Paused;
                         steward.HaltedFromStatus = null; // individual pause overrides any remembered fleet-halt state
@@ -257,7 +330,9 @@ namespace Omnipotent.Services.Demiurge
                         bool halted = Demiurge.Timed(trace, pid, "cancel-wake", () => parent.CommanderRunner.CancelActiveWake(pid));
                         Demiurge.Timed(trace, pid, "cancel-agents", () => parent.SubAgentRunner.CancelSteward(pid));
                         // Only a cancelled wake's ending settles Pausing; with none, settle it here.
-                        if (!halted)
+                        // Fleet actions do not take the lifecycle lock, so check nothing has moved the
+                        // Steward on while the cancels ran.
+                        if (!halted && steward.Status == StewardStatus.Paused)
                             Demiurge.Timed(trace, pid, "set-paused", () => parent.RuntimeState.SetDisposition(pid, StewardExecutionDisposition.Paused));
                         Demiurge.Timed(trace, pid, "record-event", () => parent.EventLog.Append(new StewardEvent
                         {
@@ -269,10 +344,11 @@ namespace Omnipotent.Services.Demiurge
                             Text = halted ? "Steward paused by Klives — in-flight wake halted." : "Steward paused by Klives.",
                         }));
                         return steward;
-                    });
+                    }));
                     if (done) await req.ReturnResponse(Json(paused!));
                     else await ReturnPendingAsync(req, "pause", trace, pid);
                 }
+                catch (LifecycleConflictException ex) { await req.ReturnResponse(ex.Message, code: HttpStatusCode.Conflict); }
                 catch (Exception ex) { await Err(req, ex); }
             }, HttpMethod.Post, DemiurgePerms.LifecycleManage);
 
@@ -284,7 +360,7 @@ namespace Omnipotent.Services.Demiurge
                     if (!RequireSteward(req, out var steward)) return;
                     string pid = steward!.StewardID;
                     var trace = NewTrace("archive");
-                    var (done, archived) = await RunLifecycleActionAsync(req, trace, () =>
+                    var (done, archived) = await RunLifecycleActionAsync(req, trace, () => WithLifecycleLock(trace, pid, () =>
                     {
                         StewardStatus fromStatus = steward.Status;
                         steward.Status = StewardStatus.Archived;
@@ -305,7 +381,7 @@ namespace Omnipotent.Services.Demiurge
                             Text = "Steward archived (shelved) by Klives.",
                         }));
                         return steward;
-                    });
+                    }));
                     if (done) await req.ReturnResponse(Json(archived!));
                     else await ReturnPendingAsync(req, "archive", trace, pid);
                 }
@@ -318,24 +394,43 @@ namespace Omnipotent.Services.Demiurge
                 {
                     if (!RequireSteward(req, out var steward)) return;
                     // Restore to Paused (not Active) — Klives explicitly resumes when ready, so
-                    // unshelving never silently sets the fleet back to work.
-                    StewardStatus fromStatus = steward!.Status;
-                    steward.Status = StewardStatus.Paused;
-                    steward.HaltedFromStatus = null; // unshelving overrides any remembered fleet-halt state
-                    parent.Store.SaveSteward(steward);
-                    if (parent.DiscordManager != null)
-                        await parent.DiscordManager.SyncStewardChannelAsync(steward);
-                    parent.RuntimeState.SetDisposition(steward.StewardID, StewardExecutionDisposition.Paused);
-                    parent.EventLog.Append(new StewardEvent
+                    // unshelving never silently sets the fleet back to work. Only an Archived Steward:
+                    // a Completed one would become resumable, and an Active one would read Paused
+                    // while its wake kept working.
+                    string pid = steward!.StewardID;
+                    if (steward.Status != StewardStatus.Archived)
                     {
-                        StewardID = steward.StewardID,
-                        Type = StewardEventTypes.Status,
-                        Author = "klives",
-                        PayloadJson = StewardLifecycleEvents.Payload(
-                            fromStatus, StewardStatus.Paused, "unarchive-to-paused"),
-                        Text = "Steward unshelved by Klives (paused — resume to set it working).",
-                    });
-                    await req.ReturnResponse(Json(steward));
+                        await req.ReturnResponse($"only an archived Steward can be unarchived (this one is {steward.Status})",
+                            code: HttpStatusCode.Conflict);
+                        return;
+                    }
+                    var trace = NewTrace("unarchive");
+                    var (done, unshelved) = await RunLifecycleActionAsync(req, trace, () => WithLifecycleLock(trace, pid, () =>
+                    {
+                        if (steward.Status != StewardStatus.Archived) return false;
+                        StewardStatus fromStatus = steward.Status;
+                        steward.Status = StewardStatus.Paused;
+                        steward.HaltedFromStatus = null; // unshelving overrides any remembered fleet-halt state
+                        parent.Store.SaveSteward(steward);
+                        parent.RuntimeState.SetDisposition(steward.StewardID, StewardExecutionDisposition.Paused);
+                        parent.EventLog.Append(new StewardEvent
+                        {
+                            StewardID = steward.StewardID,
+                            Type = StewardEventTypes.Status,
+                            Author = "klives",
+                            PayloadJson = StewardLifecycleEvents.Payload(
+                                fromStatus, StewardStatus.Paused, "unarchive-to-paused"),
+                            Text = "Steward unshelved by Klives (paused — resume to set it working).",
+                        });
+                        if (parent.DiscordManager != null)
+                            _ = parent.DiscordManager.SyncStewardChannelAsync(steward);
+                        return true;
+                    }));
+                    if (!done) await ReturnPendingAsync(req, "unarchive", trace, pid);
+                    else if (!unshelved)
+                        await req.ReturnResponse($"only an archived Steward can be unarchived (this one is {steward.Status})",
+                            code: HttpStatusCode.Conflict);
+                    else await req.ReturnResponse(Json(steward));
                 }
                 catch (Exception ex) { await Err(req, ex); }
             }, HttpMethod.Post, DemiurgePerms.LifecycleManage);
@@ -570,8 +665,11 @@ namespace Omnipotent.Services.Demiurge
                     }
                     string pid = steward!.StewardID;
                     var trace = NewTrace("resume");
-                    var (done, resumed) = await RunLifecycleActionAsync(req, trace, () =>
+                    var (done, resumed) = await RunLifecycleActionAsync(req, trace, () => WithLifecycleLock(trace, pid, () =>
                     {
+                        // An archive that was still running when this request checked has landed since.
+                        if (steward.Status is StewardStatus.Completed or StewardStatus.Archived)
+                            throw new LifecycleConflictException($"the Steward is {steward.Status} and cannot be resumed");
                         // A Steward paused mid-planning resumes to Planning (the Grand Plan gate still stands).
                         bool wasPlanning = !parent.GrandPlans.HasApprovedPlan(pid);
                         StewardStatus fromStatus = steward.Status;
@@ -627,10 +725,11 @@ namespace Omnipotent.Services.Demiurge
                         // their durable directive records are re-injected as soon as work resumes.
                         Demiurge.Timed(trace, pid, "deliver-directives", () => parent.DeliverPendingDirectives(pid));
                         return steward;
-                    });
+                    }));
                     if (done) await req.ReturnResponse(Json(resumed!));
                     else await ReturnPendingAsync(req, "resume", trace, pid);
                 }
+                catch (LifecycleConflictException ex) { await req.ReturnResponse(ex.Message, code: HttpStatusCode.Conflict); }
                 catch (Exception ex) { await Err(req, ex); }
             }, HttpMethod.Post, DemiurgePerms.LifecycleManage);
 
@@ -872,42 +971,9 @@ namespace Omnipotent.Services.Demiurge
                     DateTime? from = ParseTimestamp(req.userParameters?.Get("from"));
                     DateTime? to = ParseTimestamp(req.userParameters?.Get("to"));
 
-                    var sb = new StringBuilder();
-                    sb.Append("sequence,eventID,timestampUtc,type,author,agentID,wakeID,toolName,toolCallId,gateID,stimulusID,artifactIDs,text,payloadJson\r\n");
-                    long count = 0;
-                    foreach (var e in parent.EventLog.EnumerateRange(steward!.StewardID, from, to))
-                    {
-                        sb.Append(Csv(e.Sequence.ToString(CultureInfo.InvariantCulture))).Append(',');
-                        sb.Append(Csv(e.EventID)).Append(',');
-                        sb.Append(Csv(e.Timestamp.ToUniversalTime().ToString("o", CultureInfo.InvariantCulture))).Append(',');
-                        sb.Append(Csv(e.Type)).Append(',');
-                        sb.Append(Csv(e.Author)).Append(',');
-                        sb.Append(Csv(e.AgentID)).Append(',');
-                        sb.Append(Csv(e.WakeID)).Append(',');
-                        sb.Append(Csv(e.ToolName)).Append(',');
-                        sb.Append(Csv(e.ToolCallId)).Append(',');
-                        sb.Append(Csv(e.GateID)).Append(',');
-                        sb.Append(Csv(e.StimulusID)).Append(',');
-                        sb.Append(Csv(e.ArtifactIDs != null ? string.Join(";", e.ArtifactIDs) : "")).Append(',');
-                        sb.Append(Csv(e.Text)).Append(',');
-                        sb.Append(Csv(e.PayloadJson)).Append("\r\n");
-                        count++;
-                    }
-
-                    string fileName = $"steward-{Sanitize(steward.Name)}-history-{DateTime.UtcNow:yyyyMMdd-HHmmss}.csv";
-                    var headers = new NameValueCollection
-                    {
-                        ["Content-Disposition"] = $"attachment; filename=\"{fileName}\"",
-                        ["X-Content-Type-Options"] = "nosniff",
-                        ["X-Export-Event-Count"] = count.ToString(CultureInfo.InvariantCulture),
-                    };
-                    // Lead with a UTF-8 BOM so Excel opens non-ASCII text (emoji, accents) correctly.
-                    byte[] bom = { 0xEF, 0xBB, 0xBF };
-                    byte[] body = Encoding.UTF8.GetBytes(sb.ToString());
-                    byte[] payload = new byte[bom.Length + body.Length];
-                    Buffer.BlockCopy(bom, 0, payload, 0, bom.Length);
-                    Buffer.BlockCopy(body, 0, payload, bom.Length, body.Length);
-                    await req.ReturnBinaryResponse(payload, "text/csv; charset=utf-8", headers: headers);
+                    string fileName = $"steward-{Sanitize(steward!.Name)}-history-{DateTime.UtcNow:yyyyMMdd-HHmmss}.csv";
+                    await SendHistoryCsvAsync(req, fileName, parent.EventLog.EnumerateRange(steward.StewardID, from, to),
+                        ex => _ = parent.ServiceLogError(ex, "Demiurge: history export failed partway"));
                 }
                 catch (Exception ex) { await Err(req, ex); }
             }, HttpMethod.Get, DemiurgePerms.DetailsRead);
@@ -1017,6 +1083,9 @@ namespace Omnipotent.Services.Demiurge
             {
                 try
                 {
+                    // Awake is live runner state (a wake's last roster write lands before it leaves the
+                    // runner) and Reclaimable turns on the clock, so a stored fill would go stale.
+                    CacheDeps.MarkUncacheable("Steward agents: live Awake and Reclaimable");
                     if (!RequireSteward(req, out var steward)) return;
                     var roster = parent.SubAgents.ListActive(steward!.StewardID);
                     var now = DateTime.UtcNow;
@@ -1473,10 +1542,13 @@ namespace Omnipotent.Services.Demiurge
                 try
                 {
                     if (!RequireSteward(req, out var steward)) return;
-                    // Never serve the persisted pre-startup snapshot. This also adopts a surviving
-                    // labelled Docker desktop whose registry entry was lost, which is the state in
-                    // which an agent can use a desktop that the menu cannot discover.
-                    await parent.RefreshDesktopRegistryAsync();
+                    // Until a live reconcile has succeeded, every read waits for one rather than trust the
+                    // persisted pre-startup snapshot; it also adopts a surviving labelled Docker desktop
+                    // whose registry entry was lost. After that the registry is served at once and a
+                    // reconcile runs in the background at most every 30 s, shared by every panel asking,
+                    // rather than each request queueing up to 20 s behind Docker and the hourly reap.
+                    var refresh = RefreshContainersCoalesced(() => parent.RefreshDesktopRegistryAsync());
+                    if (!containerRegistryRefreshed) await refresh;
                     var containers = (parent.Desktops?.Registry.ForSteward(steward!.StewardID) ?? new())
                         .Select(c => new { c.ContainerID, c.AgentID, c.Width, c.Height, c.Lost, c.Suspended }).ToList();
                     await req.ReturnResponse(Json(containers));
@@ -1503,31 +1575,37 @@ namespace Omnipotent.Services.Demiurge
                 {
                     if (!RequireSteward(req, out var steward)) return;
                     var patch = JObject.Parse(req.userMessageContent ?? "{}");
-                    var settings = parent.Settings.Get(steward!.StewardID);
                     var applied = new List<string>();
                     var unknown = new List<string>();
                     bool stewardChanged = false;
-                    foreach (var kv in patch.Properties())
+                    StewardSettings settings;
+                    // Read, patch and save as one step per Steward: two patches sent together each read
+                    // the same base and the later save dropped the other's change.
+                    lock (settingsLocks.GetOrAdd(steward!.StewardID, _ => new object()))
                     {
-                        if (kv.Name.Equals("stewardID", StringComparison.OrdinalIgnoreCase)) continue; // routing field, not a setting
-                        if (kv.Name.Equals(StewardDesktopAllocation.SettingKey, StringComparison.OrdinalIgnoreCase))
+                        settings = parent.Settings.Get(steward.StewardID);
+                        foreach (var kv in patch.Properties())
                         {
-                            if (StewardDesktopAllocation.TryParse(kv.Value.ToString(), out var allocation))
+                            if (kv.Name.Equals("stewardID", StringComparison.OrdinalIgnoreCase)) continue; // routing field, not a setting
+                            if (kv.Name.Equals(StewardDesktopAllocation.SettingKey, StringComparison.OrdinalIgnoreCase))
                             {
-                                if (steward.DesktopAllocation != allocation)
+                                if (StewardDesktopAllocation.TryParse(kv.Value.ToString(), out var allocation))
                                 {
-                                    steward.DesktopAllocation = allocation;
-                                    stewardChanged = true;
+                                    if (steward.DesktopAllocation != allocation)
+                                    {
+                                        steward.DesktopAllocation = allocation;
+                                        stewardChanged = true;
+                                    }
+                                    applied.Add(kv.Name);
                                 }
-                                applied.Add(kv.Name);
+                                else unknown.Add(kv.Name);
+                                continue;
                             }
-                            else unknown.Add(kv.Name);
-                            continue;
+                            (settings.TrySet(kv.Name, kv.Value) ? applied : unknown).Add(kv.Name);
                         }
-                        (settings.TrySet(kv.Name, kv.Value) ? applied : unknown).Add(kv.Name);
+                        parent.Settings.Save(settings);
+                        if (stewardChanged) parent.Store.SaveSteward(steward);
                     }
-                    parent.Settings.Save(settings);
-                    if (stewardChanged) parent.Store.SaveSteward(steward);
                     parent.EventLog.Append(new StewardEvent
                     {
                         StewardID = steward.StewardID,
@@ -1850,6 +1928,9 @@ namespace Omnipotent.Services.Demiurge
             {
                 try
                 {
+                    // The hook files and the live arm state record no cache dependency, so a stored
+                    // fill kept deleted hooks, missed new ones and showed stale arm states.
+                    CacheDeps.MarkUncacheable("Steward hooks: untracked hook store and live arm state");
                     if (!RequireSteward(req, out var steward)) return;
                     // A webhook's ingress token lets anyone post a stimulus that wakes an agent with
                     // text of their choosing (/demiurge/hooks/webhook is public). This route needs only
@@ -1872,6 +1953,8 @@ namespace Omnipotent.Services.Demiurge
                             h.Durability,
                             h.Enabled,
                             h.CreatedAt,
+                            h.CreatedByUserID,
+                            h.CreatedByName,
                             ArmState = arm?.State.ToString() ?? (h.Enabled ? "Unknown" : "Disabled"),
                             ArmDetail = arm?.Detail ?? "",
                         };
@@ -1893,6 +1976,11 @@ namespace Omnipotent.Services.Demiurge
                         await req.ReturnResponse("sourceKind required", code: HttpStatusCode.BadRequest);
                         return;
                     }
+                    // The ingress token is always made here (32 random bytes), never taken from the body,
+                    // and the hook records who made it so a revoked manager's hooks can be found.
+                    hook.IngressToken = "";
+                    hook.CreatedByUserID = req.user?.UserID ?? "";
+                    hook.CreatedByName = req.user?.Name ?? "";
                     var created = parent.Hooks.Create(hook);
                     parent.Adapters.ArmAll();
                     await req.ReturnResponse(Json(created));
@@ -1969,14 +2057,23 @@ namespace Omnipotent.Services.Demiurge
             {
                 try
                 {
-                    string stewardID = req.userParameters?.Get("stewardID") ?? req.userParameters?.Get("projectID") ?? "";
+                    string requestedID = req.userParameters?.Get("stewardID") ?? req.userParameters?.Get("projectID") ?? "";
                     string hookID = req.userParameters?.Get("hookID") ?? "";
-                    var hook = parent.Hooks.Get(stewardID, hookID);
+                    // Resolve the Steward from the store before anything touches the disk. The hook
+                    // store builds a file path from the ID, and this route is public: a rooted or UNC
+                    // value used to replace the hooks folder (an SMB fetch, a hooks file whose token
+                    // the caller chose). The store's own ID then keys the lookup, the rate limit and
+                    // the dedupe, so case or "./" variants of one ID no longer get windows of their own.
+                    var steward = string.IsNullOrWhiteSpace(requestedID) || string.IsNullOrWhiteSpace(hookID)
+                        ? null : parent.Store.GetSteward(requestedID);
+                    var hook = steward == null || !IsPlainStewardID(steward.StewardID)
+                        ? null : parent.Hooks.Get(steward.StewardID, hookID);
                     if (hook == null || hook.SourceKind != "webhook")
                     {
                         await req.ReturnResponse("unknown webhook", code: HttpStatusCode.NotFound);
                         return;
                     }
+                    string stewardID = steward!.StewardID;
                     string suppliedToken = req.req?.Headers?["X-Steward-Hook-Token"]
                         ?? req.req?.Headers?["X-Project-Hook-Token"]
                         ?? req.userParameters?.Get("token") ?? "";
@@ -1985,18 +2082,43 @@ namespace Omnipotent.Services.Demiurge
                         await req.ReturnResponse("invalid webhook token", code: HttpStatusCode.Unauthorized);
                         return;
                     }
-                    if (!AllowWebhookRequest(stewardID + "/" + hookID))
+                    string hookKey = stewardID + "/" + hook.HookID;
+                    if (!AllowWebhookRequest(hookKey))
                     {
                         await req.ReturnResponse("webhook rate limit exceeded", code: HttpStatusCode.TooManyRequests);
                         return;
                     }
                     string? deliveryID = req.req?.Headers?["X-Webhook-Delivery"];
-                    if (!string.IsNullOrWhiteSpace(deliveryID) && !AcceptDeliveryID(stewardID, hookID, deliveryID))
+                    if (deliveryID != null && deliveryID.Length > 256)
                     {
-                        await req.ReturnResponse(Json(new { accepted = true, duplicate = true }));
+                        await req.ReturnResponse("X-Webhook-Delivery is limited to 256 characters", code: HttpStatusCode.BadRequest);
                         return;
                     }
-                    await parent.Adapters.IngestForHookAsync(stewardID, hookID, req.userMessageContent ?? "");
+                    string? deliveryKey = string.IsNullOrWhiteSpace(deliveryID) ? null : hookKey + "/" + deliveryID.Trim();
+                    if (deliveryKey != null)
+                    {
+                        switch (ClaimDelivery(deliveryKey))
+                        {
+                            case DeliveryClaim.Duplicate:
+                                await req.ReturnResponse(Json(new { accepted = true, duplicate = true }));
+                                return;
+                            case DeliveryClaim.InFlight:
+                                // Not a duplicate yet: the first attempt may still fail, so the sender should retry.
+                                await req.ReturnResponse("this delivery is still being processed", code: HttpStatusCode.Conflict);
+                                return;
+                        }
+                    }
+                    bool ingested = false;
+                    try
+                    {
+                        await parent.Adapters.IngestForHookAsync(stewardID, hook.HookID, req.userMessageContent ?? "");
+                        ingested = true;
+                    }
+                    finally
+                    {
+                        // Only a delivery that reached the bus counts as seen; a failed one stays retryable.
+                        if (deliveryKey != null) CompleteDelivery(deliveryKey, ingested);
+                    }
                     await req.ReturnResponse(Json(new { accepted = true }));
                 }
                 catch (Exception ex) { await Err(req, ex); }
@@ -2018,14 +2140,52 @@ namespace Omnipotent.Services.Demiurge
             }
         }
 
-        private bool AcceptDeliveryID(string stewardID, string hookID, string deliveryID)
+        internal enum DeliveryClaim { New, Duplicate, InFlight }
+
+        /// <summary>
+        /// Claims a webhook delivery ID before ingestion. The ID is recorded as seen only by
+        /// <see cref="CompleteDelivery"/> once the stimulus reached the bus: recorded up front, a
+        /// delivery whose ingestion threw answered the sender's retry "duplicate" and was lost.
+        /// </summary>
+        internal DeliveryClaim ClaimDelivery(string deliveryKey)
         {
-            DateTime now = DateTime.UtcNow;
-            if (webhookDeliveryIds.Count > 5000)
-                foreach (var old in webhookDeliveryIds.Where(kv => now - kv.Value > TimeSpan.FromHours(24)).Take(1000))
-                    webhookDeliveryIds.TryRemove(old.Key, out _);
-            return webhookDeliveryIds.TryAdd($"{stewardID}/{hookID}/{deliveryID}", now);
+            if (webhookDeliveryIds.ContainsKey(deliveryKey)) return DeliveryClaim.Duplicate;
+            if (!webhookDeliveriesInFlight.TryAdd(deliveryKey, 0)) return DeliveryClaim.InFlight;
+            // A concurrent attempt may have completed between the two checks above.
+            if (webhookDeliveryIds.ContainsKey(deliveryKey))
+            {
+                webhookDeliveriesInFlight.TryRemove(deliveryKey, out _);
+                return DeliveryClaim.Duplicate;
+            }
+            return DeliveryClaim.New;
         }
+
+        internal void CompleteDelivery(string deliveryKey, bool succeeded)
+        {
+            if (succeeded)
+            {
+                webhookDeliveryIds[deliveryKey] = DateTime.UtcNow;
+                if (webhookDeliveryIds.Count > WebhookDeliveryIdCap)
+                {
+                    // Over the cap the oldest go, so the set stays bounded however busy the hooks are.
+                    var victims = webhookDeliveryIds
+                        .OrderBy(kv => kv.Value)
+                        .Take(webhookDeliveryIds.Count - WebhookDeliveryIdCap * 4 / 5)
+                        .Select(kv => kv.Key)
+                        .ToList();
+                    foreach (string key in victims) webhookDeliveryIds.TryRemove(key, out _);
+                }
+            }
+            // Recorded before the in-flight mark goes, so a racing claim sees one or the other.
+            webhookDeliveriesInFlight.TryRemove(deliveryKey, out _);
+        }
+
+        internal int DeliveryIdCount => webhookDeliveryIds.Count;
+
+        /// <summary>A Steward ID safe to put in a file name: letters, digits, '-' and '_' only.</summary>
+        internal static bool IsPlainStewardID(string? stewardID)
+            => !string.IsNullOrEmpty(stewardID) && stewardID.Length <= 128
+               && stewardID.All(c => char.IsAsciiLetterOrDigit(c) || c == '-' || c == '_');
 
         private static bool SecureEquals(string supplied, string expected)
         {
@@ -2114,6 +2274,104 @@ namespace Omnipotent.Services.Demiurge
             if (string.IsNullOrEmpty(field)) return "";
             bool mustQuote = field.IndexOfAny(new[] { ',', '"', '\n', '\r' }) >= 0;
             return mustQuote ? "\"" + field.Replace("\"", "\"\"") + "\"" : field;
+        }
+
+        /// <summary>
+        /// Streams the history CSV row by row: a long-running Steward's log reaches hundreds of MB, and
+        /// the export used to hold it in memory three times over (string, bytes, BOM copy). The row count
+        /// is not known before the body starts, so there is no count header. A log that cannot be opened
+        /// throws before the response starts, so the route still answers 500. One that fails partway cuts
+        /// the connection: ending the body normally would hand the page a short file that looks complete.
+        /// </summary>
+        internal static async Task SendHistoryCsvAsync(Services.KliveAPI.KliveAPI.UserRequest req, string fileName,
+            IEnumerable<StewardEvent> events, Action<Exception> failedPartway)
+        {
+            using var rows = new HistoryRows(events);
+            var headers = new NameValueCollection
+            {
+                ["Content-Disposition"] = $"attachment; filename=\"{fileName}\"",
+                ["X-Content-Type-Options"] = "nosniff",
+                ["Cache-Control"] = "no-store",
+            };
+            Stream output = req.PrepareStreamResponse("text/csv; charset=utf-8", -1, HttpStatusCode.OK, headers);
+            try
+            {
+                if (!string.Equals(req.req.HttpMethod, "HEAD", StringComparison.OrdinalIgnoreCase))
+                    await WriteEventsCsvAsync(output, rows.Read());
+                await output.DisposeAsync();
+            }
+            catch (Exception ex)
+            {
+                // Reading the log and writing the response throw the same types, so ask which side failed.
+                if (rows.ReadFailure == null && ex is (IOException or HttpListenerException or ObjectDisposedException))
+                {
+                    if (req.Trace != null) req.Trace.ClientDisconnected = true;
+                }
+                else failedPartway(rows.ReadFailure ?? ex);
+                try { req.context.Response.Abort(); } catch { /* already torn down */ }
+            }
+        }
+
+        /// <summary>Reads the first event on construction and remembers a failure of the source itself.</summary>
+        private sealed class HistoryRows : IDisposable
+        {
+            private readonly IEnumerator<StewardEvent> source;
+            private bool hasCurrent;
+
+            public Exception? ReadFailure { get; private set; }
+
+            public HistoryRows(IEnumerable<StewardEvent> events)
+            {
+                source = events.GetEnumerator();
+                try { hasCurrent = source.MoveNext(); }
+                catch { source.Dispose(); throw; }
+            }
+
+            public IEnumerable<StewardEvent> Read()
+            {
+                while (hasCurrent)
+                {
+                    yield return source.Current;
+                    try { hasCurrent = source.MoveNext(); }
+                    catch (Exception ex) { ReadFailure = ex; throw; }
+                }
+            }
+
+            public void Dispose() => source.Dispose();
+        }
+
+        /// <summary>Writes the history CSV one row at a time; nothing but the current row is held in memory.</summary>
+        internal static async Task<long> WriteEventsCsvAsync(Stream output, IEnumerable<StewardEvent> events)
+        {
+            // Lead with a UTF-8 BOM so Excel opens non-ASCII text (emoji, accents) correctly.
+            byte[] bom = { 0xEF, 0xBB, 0xBF };
+            await output.WriteAsync(bom);
+            await using var writer = new StreamWriter(output, new UTF8Encoding(false), 64 * 1024, leaveOpen: true);
+            await writer.WriteAsync("sequence,eventID,timestampUtc,type,author,agentID,wakeID,toolName,toolCallId,gateID,stimulusID,artifactIDs,text,payloadJson\r\n");
+            var sb = new StringBuilder();
+            long count = 0;
+            foreach (var e in events)
+            {
+                sb.Clear();
+                sb.Append(Csv(e.Sequence.ToString(CultureInfo.InvariantCulture))).Append(',');
+                sb.Append(Csv(e.EventID)).Append(',');
+                sb.Append(Csv(e.Timestamp.ToUniversalTime().ToString("o", CultureInfo.InvariantCulture))).Append(',');
+                sb.Append(Csv(e.Type)).Append(',');
+                sb.Append(Csv(e.Author)).Append(',');
+                sb.Append(Csv(e.AgentID)).Append(',');
+                sb.Append(Csv(e.WakeID)).Append(',');
+                sb.Append(Csv(e.ToolName)).Append(',');
+                sb.Append(Csv(e.ToolCallId)).Append(',');
+                sb.Append(Csv(e.GateID)).Append(',');
+                sb.Append(Csv(e.StimulusID)).Append(',');
+                sb.Append(Csv(e.ArtifactIDs != null ? string.Join(";", e.ArtifactIDs) : "")).Append(',');
+                sb.Append(Csv(e.Text)).Append(',');
+                sb.Append(Csv(e.PayloadJson)).Append("\r\n");
+                await writer.WriteAsync(sb);
+                count++;
+            }
+            await writer.FlushAsync();
+            return count;
         }
 
         // Parses an ISO-8601 export bound as UTC; unparseable/empty means "open-ended".
