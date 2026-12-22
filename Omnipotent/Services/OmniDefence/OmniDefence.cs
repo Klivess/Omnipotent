@@ -1106,6 +1106,8 @@ namespace Omnipotent.Services.OmniDefence
                     {
                         rec.Status = nameof(IpThreatTracker.IpStatus.Normal);
                         rec.LastBlockReason = null;
+                        // The requests refused while the rule stood raised its score, which would block it again on its next one.
+                        OmniDefenceRoutes.SettleScoreForManualStatus(rec, IpThreatTracker.IpStatus.Normal, tracker);
                     }
                 }
                 changed.Add(rec);

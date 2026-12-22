@@ -513,7 +513,8 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Steam
                         retryCount++;
                         continue;
                     }
-                    return new SteamSellResult(SteamSellOutcome.Refused, $"Steam's sellitem answered {(int)response.StatusCode}");
+                    bool outage = (int)response.StatusCode >= 500 || response.StatusCode is System.Net.HttpStatusCode.TooManyRequests or System.Net.HttpStatusCode.RequestTimeout;
+                    return new SteamSellResult(outage ? SteamSellOutcome.MarketUnavailable : SteamSellOutcome.Refused, $"Steam's sellitem answered {(int)response.StatusCode}");
                 }
             }
 

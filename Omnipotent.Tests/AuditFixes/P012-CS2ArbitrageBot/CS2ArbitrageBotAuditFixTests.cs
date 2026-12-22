@@ -121,10 +121,10 @@ public class CS2ArbitrageBotAuditFixTests
         Assert.StartsWith("CSFloat refused the relist", p.LastSaleFailure);
         Assert.Equal(StrategicStages.JustRetrieved, p.CurrentStrategicStage);
 
-        // A lost answer counts too, and says the listing may exist.
+        // A lost answer is not a refusal: it is not counted, and it says the listing may exist.
         host.ListException = new TaskCanceledException("timed out");
-        Assert.Equal("failed", await new ExitManager(host, () => T0.AddHours(6)).RunSaleAsync(p, CancellationToken.None));
-        Assert.Equal(2, p.SaleAttempts);
+        Assert.Equal("deferred", await new ExitManager(host, () => T0.AddHours(6)).RunSaleAsync(p, CancellationToken.None));
+        Assert.Equal(1, p.SaleAttempts);
         Assert.Contains("outcome unknown", p.LastSaleFailure);
     }
 
@@ -145,8 +145,9 @@ public class CS2ArbitrageBotAuditFixTests
     {
         var host = new FakeExitHost(CSFloat(), Steam(60)) { ListException = new HttpRequestException("CSFloat create-listing returned 502", null, HttpStatusCode.BadGateway) };
         var p = Position();
-        Assert.Equal("failed", await new ExitManager(host, () => T0).RunSaleAsync(p, CancellationToken.None));
-        Assert.Equal(1, p.SaleAttempts);
+        Assert.Equal("deferred", await new ExitManager(host, () => T0).RunSaleAsync(p, CancellationToken.None));
+        Assert.Equal(0, p.SaleAttempts);
+        Assert.Equal(T0 + ExitManager.OutageRetry, p.SaleDeferredUntilUtc);
         Assert.Contains("outcome unknown", p.LastSaleFailure);
     }
 

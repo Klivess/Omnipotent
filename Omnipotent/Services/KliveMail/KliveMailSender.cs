@@ -154,8 +154,10 @@ namespace Omnipotent.Services.KliveMail
         /// <summary>
         /// Recipients sent per owner per hour and day, and by everyone per day, over a sliding window.
         /// One shared relay serves every Steward: a looping or misled agent mailing hundreds of
-        /// addresses gets that account suspended, and then nobody can send. Kept in memory, so a
-        /// restart forgets it; the per-send recipient cap still holds.
+        /// addresses gets that account suspended, and then nobody can send. Answers to people who wrote
+        /// in do not count towards any of that: they have an hourly count of their own, which only an
+        /// auto-reply loop reaches. Kept in memory, so a restart forgets it; the per-send recipient
+        /// cap still holds.
         /// </summary>
         public sealed class OutboundBudget
         {
@@ -168,6 +170,7 @@ namespace Omnipotent.Services.KliveMail
                 internal DateTime At;
                 internal string Owner = "";
                 internal int Count;
+                internal int Replies;
             }
 
             /// <summary>Gives back a send that certainly reached nobody.</summary>
@@ -181,26 +184,66 @@ namespace Omnipotent.Services.KliveMail
             public string? TryReserve(string owner, int recipients, DateTime nowUtc, int perOwnerHour, int perOwnerDay, int perDay)
                 => TryReserve(owner, recipients, nowUtc, perOwnerHour, perOwnerDay, perDay, out _);
 
-            public string? TryReserve(string owner, int recipients, DateTime nowUtc, int perOwnerHour, int perOwnerDay, int perDay, out Reservation? reservation)
+            /// <summary><paramref name="recipients"/> are the people mailed out of the blue; <paramref name="replies"/> those who wrote in first.</summary>
+            public string? TryReserve(string owner, int recipients, DateTime nowUtc, int perOwnerHour, int perOwnerDay, int perDay, out Reservation? reservation, int replies = 0)
             {
                 reservation = null;
                 lock (gate)
                 {
                     sent.RemoveAll(s => nowUtc - s.At >= TimeSpan.FromDays(1));
-                    int ownerHour = sent.Where(s => s.Owner == owner && nowUtc - s.At < TimeSpan.FromHours(1)).Sum(s => s.Count);
-                    int ownerDay = sent.Where(s => s.Owner == owner).Sum(s => s.Count);
-                    int all = sent.Sum(s => s.Count);
-                    if (perOwnerHour > 0 && ownerHour + recipients > perOwnerHour)
-                        return $"Outbound mail limit: {ownerHour} recipient(s) already mailed in the last hour by this sender, and at most {perOwnerHour} are allowed per hour. Wait before sending more.";
-                    if (perOwnerDay > 0 && ownerDay + recipients > perOwnerDay)
-                        return $"Outbound mail limit: {ownerDay} recipient(s) already mailed in the last 24 hours by this sender, and at most {perOwnerDay} are allowed per day.";
-                    if (perDay > 0 && all + recipients > perDay)
-                        return $"Outbound mail limit: KliveMail has mailed {all} recipient(s) in the last 24 hours, and at most {perDay} are allowed per day across everyone sharing the relay.";
-                    reservation = new Reservation { At = nowUtc, Owner = owner, Count = recipients };
+                    string? refused = null;
+                    DateTime? fitsAt = nowUtc;
+                    int tooManyFor = 0;
+                    void Check(int limit, TimeSpan window, int adding, Func<Reservation, bool> counts, Func<Reservation, int> size, Func<int, string> why)
+                    {
+                        if (limit <= 0 || adding <= 0) return;
+                        var counted = sent.Where(s => counts(s) && size(s) > 0 && nowUtc - s.At < window).OrderBy(s => s.At).ToList();
+                        int used = counted.Sum(size);
+                        int over = used + adding - limit;
+                        if (over <= 0) return;
+                        refused ??= why(used);
+                        if (adding > limit)
+                        {
+                            fitsAt = null;
+                            tooManyFor = tooManyFor == 0 ? limit : Math.Min(tooManyFor, limit);
+                            return;
+                        }
+                        // The oldest sends leave the window first; it works again once enough of them have.
+                        foreach (var s in counted)
+                            if ((over -= size(s)) <= 0)
+                            {
+                                if (s.At + window > fitsAt) fitsAt = s.At + window;
+                                return;
+                            }
+                    }
+                    var hour = TimeSpan.FromHours(1);
+                    var day = TimeSpan.FromDays(1);
+                    Check(perOwnerHour, hour, recipients, s => s.Owner == owner, s => s.Count, used =>
+                        $"Outbound mail limit: {used} recipient(s) already mailed in the last hour by this sender, and at most {perOwnerHour} are allowed per hour.");
+                    Check(perOwnerHour, hour, replies, s => s.Owner == owner, s => s.Replies, used =>
+                        $"Outbound mail limit: {used} replies already sent in the last hour by this sender, and at most {perOwnerHour} are allowed per hour.");
+                    Check(perOwnerDay, day, recipients, s => s.Owner == owner, s => s.Count, used =>
+                        $"Outbound mail limit: {used} recipient(s) already mailed in the last 24 hours by this sender, and at most {perOwnerDay} are allowed per day.");
+                    Check(perDay, day, recipients, _ => true, s => s.Count, used =>
+                        $"Outbound mail limit: KliveMail has mailed {used} recipient(s) in the last 24 hours, and at most {perDay} are allowed per day across everyone sharing the relay.");
+                    if (refused != null)
+                        return refused + (fitsAt is { } at
+                            ? $" Nothing was sent. Sending works again at {CeilingToMinute(at):yyyy-MM-dd'T'HH:mm'Z'}: schedule this send for then and carry on with other work. Answers to people who wrote to the sending mailbox do not count towards the daily limits."
+                            : $" Nothing was sent. This one send has more recipients than the limit allows; split it into sends of at most {tooManyFor}.");
+                    reservation = new Reservation { At = nowUtc, Owner = owner, Count = recipients, Replies = replies };
                     sent.Add(reservation);
                     return null;
                 }
             }
+
+            private static DateTime CeilingToMinute(DateTime t)
+                => new((t.Ticks + TimeSpan.TicksPerMinute - 1) / TimeSpan.TicksPerMinute * TimeSpan.TicksPerMinute, DateTimeKind.Utc);
+        }
+
+        /// <summary>A send held back by <see cref="OutboundBudget"/>: the relay is fine and nothing was sent.</summary>
+        public sealed class OutboundLimitException : InvalidOperationException
+        {
+            public OutboundLimitException(string message) : base(message) { }
         }
 
         /// <summary>Splits a comma/semicolon/whitespace separated recipient list.</summary>

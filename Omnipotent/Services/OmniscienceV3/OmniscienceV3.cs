@@ -50,8 +50,6 @@ namespace Omnipotent.Services.OmniscienceV3
             registrar = new RouteRegistrar(api, () => GetActiveServices(), LogErrorSync);
             Queries = new EngineQueries(host, SystemClock.Instance, () => registrar.Registered);
             Agent = new OmniscienceV3AgentTools(host, Queries);
-            // Subscribed once here, not in ServiceMain: a restarted service must not stop twice.
-            ServiceQuitRequest += OnQuit;
         }
 
         /// <summary>The engine read side (also used by KliveAgent through <see cref="Agent"/>).</summary>
@@ -64,6 +62,8 @@ namespace Omnipotent.Services.OmniscienceV3
 
         protected override async void ServiceMain()
         {
+            // Here, not in the constructor: ServiceStart clears the event before each run, so this is subscribed once per run.
+            ServiceQuitRequest += OnQuit;
             try
             {
                 await RunAsync().ConfigureAwait(false);

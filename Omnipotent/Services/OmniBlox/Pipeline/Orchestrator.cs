@@ -215,6 +215,7 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
                                 g.Build.FeatureComplete = false;
                             });
                             Enter(gameId, GameStage.Build, "tests failed: " + report.Summary);
+                            Watchdog.KeepSlowed(ctx, gameId);
                         }
                         return;
                     }
@@ -289,6 +290,7 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
                     ctx.Update(gameId, g => { g.Publish.LastLaunchError = outcome.message; g.Publish.LaunchRequestedUtc = null; g.Build.FeatureComplete = false; });
                     Watchdog.Observe(ctx, gameId, new[] { outcome.message }, "a launch step");
                     Enter(gameId, GameStage.Build, outcome.message);
+                    Watchdog.KeepSlowed(ctx, gameId);
                     break;
                 default:
                     {
@@ -579,6 +581,8 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
             {
                 if (ctx.Cloud.HasKey) s.ResolveOwnerTasks("apikey", now);
                 if (Slots.AnyFree(ctx) || Slots.CanCreate(ctx)) s.ResolveOwnerTasks(Slots.OwnerKey, now);
+                foreach (var g in s.Games.Values)
+                    if (Watchdog.KitChanged(g, now)) s.MarkGame(g.GameId);
                 // A game waiting on the owner gets looked at again as soon as its task is done.
                 foreach (var g in s.Games.Values.Where(g => g.WaitingReason != null && !g.Paused))
                 {

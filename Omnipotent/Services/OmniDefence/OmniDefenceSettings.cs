@@ -31,8 +31,11 @@ namespace Omnipotent.Services.OmniDefence
         };
         public double AutoActionMinConfidence = 0.8;
 
-        /// <summary>Days an unremarkable IP's record is kept after its last request (<see cref="IpThreatTracker.EvictIdleAsync"/>). 0 keeps them.</summary>
-        public int IdleIpRecordDays = 90;
+        /// <summary>
+        /// Days an unremarkable IP's record is kept after its last request (<see cref="IpThreatTracker.EvictIdleAsync"/>). 0 keeps them,
+        /// and like the request log below an existing database does until it is set.
+        /// </summary>
+        public int IdleIpRecordDays = 0;
 
         // Robots trap
         public bool RobotsTrapEnabled = true;
@@ -49,11 +52,20 @@ namespace Omnipotent.Services.OmniDefence
         // Browser beacon
         public bool BeaconEnabled = true;
 
-        // Request log retention (OmniDefenceStore's upkeep pass). 0 keeps them for good.
+        // Request log retention (OmniDefenceStore's upkeep pass). 0 keeps them for good, and is what settings that don't
+        // say mean: history recorded before retention existed is only ever deleted once Klives has set how long to keep it.
         /// <summary>Days a request row is kept.</summary>
-        public int RequestRetentionDays = 365;
+        public int RequestRetentionDays = 0;
         /// <summary>Days a request's stored body and headers are kept; the row itself stays.</summary>
-        public int RequestBodyRetentionDays = 30;
+        public int RequestBodyRetentionDays = 0;
+
+        /// <summary>The retention a new, empty database starts with (<see cref="OmniDefenceStore"/> writes it into the settings once).</summary>
+        internal static readonly IReadOnlyDictionary<string, int> NewStoreRetention = new Dictionary<string, int>
+        {
+            [nameof(IdleIpRecordDays)] = 90,
+            [nameof(RequestRetentionDays)] = 365,
+            [nameof(RequestBodyRetentionDays)] = 30,
+        };
 
         /// <summary>A retention setting as applied: 0 or less keeps for good, anything else at least a week and at most ten years.</summary>
         public static int RetentionDays(int days) => days <= 0 ? 0 : Math.Clamp(days, 7, 3650);

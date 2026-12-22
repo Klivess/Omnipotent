@@ -262,6 +262,37 @@ namespace Omnipotent.Services.OmniDefence
             {
                 SensitiveAuditMigrationChangedRows = await ScrubLegacySensitiveSettingsAuditsAsync();
             });
+            await SetNewStoreRetentionAsync();
+        }
+
+        /// <summary>
+        /// Gives a database that has recorded nothing yet the standard retention, in its saved settings. One that already
+        /// holds requests or IPs is left alone, so it keeps everything until a retention is set. Caller holds the write lock.
+        /// </summary>
+        private async Task SetNewStoreRetentionAsync()
+        {
+            using var read = sharedConnection!.CreateCommand();
+            read.CommandText = "SELECT EXISTS(SELECT 1 FROM requests) OR EXISTS(SELECT 1 FROM ip_records)";
+            if (Convert.ToInt64(await read.ExecuteScalarAsync()) != 0) return;
+            read.CommandText = "SELECT value FROM od_settings WHERE key = $k";
+            read.Parameters.AddWithValue("$k", OmniDefenceSettings.StorageKey);
+            string? json = await read.ExecuteScalarAsync() as string;
+            Newtonsoft.Json.Linq.JObject saved;
+            try { saved = string.IsNullOrWhiteSpace(json) ? new() : Newtonsoft.Json.Linq.JObject.Parse(json); }
+            catch (JsonException) { return; }
+            bool changed = false;
+            foreach (var (name, days) in OmniDefenceSettings.NewStoreRetention)
+            {
+                if (saved.TryGetValue(name, StringComparison.OrdinalIgnoreCase, out _)) continue;
+                saved[name] = days;
+                changed = true;
+            }
+            if (!changed) return;
+            using var write = sharedConnection.CreateCommand();
+            write.CommandText = "INSERT INTO od_settings (key, value) VALUES ($k,$v) ON CONFLICT(key) DO UPDATE SET value=excluded.value";
+            write.Parameters.AddWithValue("$k", OmniDefenceSettings.StorageKey);
+            write.Parameters.AddWithValue("$v", saved.ToString(Formatting.None));
+            await write.ExecuteNonQueryAsync();
         }
 
         private async Task ApplySchemaAsync(string[] schema)
@@ -662,10 +693,10 @@ namespace Omnipotent.Services.OmniDefence
         // and, for public and unknown routes, up to 64 KB of body, so anyone posting large bodies to
         // made-up paths grew the file without limit. A background pass, first run some minutes after
         // a start (never during it), now drops bodies and headers after RequestBodyRetentionDays and
-        // whole rows after RequestRetentionDays (OmniDefenceSettings; 0 keeps them for good). The
-        // same pass blanks credential values in the queries and bodies of rows written before they were
-        // redacted on the way in, and adds the (profile_id, utc_ts) index that /omnidefence/profile
-        // reads. Each step works through id ranges in short transactions on the write lock, and
+        // whole rows after RequestRetentionDays (OmniDefenceSettings; 0 keeps them for good, as a
+        // database from before retention does until it is set). The same pass blanks credential
+        // values in the queries and bodies of rows written before they were redacted on the way in,
+        // and adds the (profile_id, utc_ts) index that /omnidefence/profile reads. Each step works through id ranges in short transactions on the write lock, and
         // marks its progress in od_settings so a restart resumes where it stopped.
 
         internal const string QueryScrubWatermarkKey = "query_scrub_v1_through_id";

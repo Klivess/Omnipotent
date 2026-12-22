@@ -21,7 +21,7 @@ namespace Omnipotent.Tests.AuditFixes.P019OmniBlox
         }
 
         [Fact]
-        public void TheSameTestFailure_BetweenCleanBuilderCycles_ReachesTheOwner()
+        public void TheSameTestFailure_BetweenCleanBuilderCycles_IsReportedAndSlowedDown_NotPaused()
         {
             using var h = new StudioHarness();
             string id = h.Orchestrator.StartGame();
@@ -32,9 +32,10 @@ namespace Omnipotent.Tests.AuditFixes.P019OmniBlox
 
             for (int round = Watchdog.RethinkAt + 1; round <= Watchdog.AskOwnerAt; round++) Round(h, id, round, "engine game: Shop · buying works failed");
             game = h.Game(id);
-            Assert.Equal(3, game.Progress.Level);
-            Assert.True(game.Paused);
-            Assert.Contains(h.Alerts, a => a.Contains("buying works"));
+            Assert.Equal(2, game.Progress.Level);
+            Assert.False(game.Paused);
+            Assert.Null(game.WaitingReason);
+            Assert.Single(h.Alerts, a => a.Contains("buying works"));
         }
 
         [Fact]

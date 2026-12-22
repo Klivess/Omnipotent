@@ -61,6 +61,10 @@ namespace Omnipotent.Tests.OmniBlox
         });
         public string ComplianceJson { get; set; } = "{\"ok\": true, \"problems\": [], \"suggestions\": [\"add an update log\"]}";
 
+        /// <summary>Answers to the compliance review given before <see cref="ComplianceJson"/>, and the output cap of each review call.</summary>
+        public Queue<LlmTurn> ComplianceReplies { get; } = new();
+        public List<int?> ComplianceCaps { get; } = new();
+
         /// <summary>Answers to <see cref="FakeRoblox"/>'s questionnaires: honest for an all-ages obby.</summary>
         public const string HonestQuestionnaireReply = "{\"answers\": [" +
             "{\"question\": \"q-violence\", \"choose\": [\"o-violence-no\"], \"fact\": \"Violence: none\"}," +
@@ -168,7 +172,9 @@ namespace Omnipotent.Tests.OmniBlox
                 case "calibrate":
                     Calibrations++;
                     return Text(CalibrationJson(s.LastPictureCount));
-                case "compliance": return Text(ComplianceJson);
+                case "compliance":
+                    ComplianceCaps.Add(options.MaxTokens);
+                    return ComplianceReplies.TryDequeue(out var reply) ? Task.FromResult(reply) : Text(ComplianceJson);
                 case "postmortem": return Text(PostMortemJson);
                 case "questionnaire":
                     lock (QuestionnairePrompts) QuestionnairePrompts.Add(s.Messages.ToList());

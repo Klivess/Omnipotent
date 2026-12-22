@@ -581,6 +581,10 @@ namespace Omnipotent.Services.CS2ArbitrageBot.CS2ArbitrageBotLabs
             public string LastSaleFailure = "";
             /// <summary>Since when the sale has been waiting for the bot's Steam login to work again (default when not waiting).</summary>
             public DateTime WaitingForSteamLoginSinceUtc;
+            /// <summary>Since when CSFloat or Steam has failed (server error, no answer) instead of answering this sale; default once one answers.</summary>
+            public DateTime SaleOutageSinceUtc;
+            /// <summary>When Klives was told that outage goes on, so he is told once.</summary>
+            public DateTime SaleOutageAlertedUtc;
             /// <summary>When Klives was told this position is no longer sold automatically — persisted, so a restart doesn't tell him again.</summary>
             public DateTime ManualAttentionAlertedUtc;
             /// <summary>When an inventory check first found no unit for this position (default while it is there); a second miss closes it.</summary>

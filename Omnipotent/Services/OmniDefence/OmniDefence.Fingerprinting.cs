@@ -1,7 +1,9 @@
+using DSharpPlus.Entities;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using Omnipotent.Data_Handling;
 using Omnipotent.Service_Manager;
+using Omnipotent.Services.KliveBot_Discord;
 using Omnipotent.Services.OmniDefence.Fingerprint;
 using System.Collections.Concurrent;
 using System.Security.Cryptography;
@@ -180,11 +182,27 @@ namespace Omnipotent.Services.OmniDefence
                 catch (OperationCanceledException) { return; }
                 try
                 {
+                    await TellRequestLogIsKeptAsync();
                     int dropped = await SweepIdleAsync();
                     if (dropped > 0) await ServiceLog($"OmniDefence dropped {dropped} idle IP records; {tracker.All().Count()} kept.");
                 }
                 catch (Exception ex) { await ServiceLogError(ex, "OmniDefence idle record sweep failed; it runs again in 15 minutes."); }
             }
+        }
+
+        private const string RetentionNoticeKey = "retention.notice.v1";
+
+        /// <summary>Says once that nothing in the request log is ever deleted, and which settings change that. Nothing waits for an answer.</summary>
+        internal async Task TellRequestLogIsKeptAsync()
+        {
+            if (settings.RequestRetentionDays > 0 || settings.RequestBodyRetentionDays > 0) return;
+            if (await store.GetSettingAsync(RetentionNoticeKey) != null) return;
+            await store.SetSettingAsync(RetentionNoticeKey, DateTime.UtcNow.ToString("O"));
+            const string text = "The request log is kept for good, stored bodies and headers included. To limit it, set these in OmniDefence's settings: " +
+                "`requestBodyRetentionDays` clears the body and headers of requests older than that, and `requestRetentionDays` deletes older requests altogether " +
+                "(new installs use 30 and 365). Both run in the background and cannot be undone. Passwords and tokens are masked in old rows either way.";
+            await ServiceLog(text);
+            await SendDiscordBuilderSafeAsync(KliveBotDiscord.MakeSimpleEmbed("OmniDefence keeps its whole request log", text, DiscordColor.Blurple));
         }
 
         internal async Task<int> SweepIdleAsync()

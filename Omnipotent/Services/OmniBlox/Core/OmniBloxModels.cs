@@ -227,6 +227,16 @@ namespace Omnipotent.Services.OmniBlox.Core
         /// builder cycle does not wipe out the failing test it was trying to fix.
         /// </summary>
         public Dictionary<string, FailureTrack> Tracks { get; set; } = new();
+        /// <summary>The last attempt's failure, whatever kind it was; the same one again counts towards a pause.</summary>
+        public string? RepeatSignature { get; set; }
+        /// <summary>The same failure in a row across every kind of attempt, with nothing good in between.</summary>
+        public int RepeatsInARow { get; set; }
+        /// <summary>Attempts of any kind in a row that changed nothing that matters.</summary>
+        public int StalledInARow { get; set; }
+        /// <summary>The watchdog slowed the retries of a failure that keeps coming back: not before this.</summary>
+        public DateTime? SlowedUntilUtc { get; set; }
+        /// <summary>The Game Kit the slowed failure was seen on: another one ends the wait.</summary>
+        public string? SlowedKit { get; set; }
     }
 
     /// <summary>One kind of attempt, as the watchdog sees it.</summary>
@@ -246,6 +256,8 @@ namespace Omnipotent.Services.OmniBlox.Core
         public int Stalled { get; set; }
         /// <summary>The last failure, word for word (clipped), for the directive and the owner task.</summary>
         public List<string> Failures { get; set; } = new();
+        /// <summary>The repeated failure the owner has been told about, so one alert is sent for it.</summary>
+        public string? ToldSignature { get; set; }
     }
 
     public sealed class ResearchNotes

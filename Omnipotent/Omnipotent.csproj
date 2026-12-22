@@ -133,4 +133,14 @@
 		</ItemGroup>
 	</Target>
 
+	<!-- The deploy publishes over the previous build, and publish copies a package's file only when it is newer than the one
+	     there: after a downgrade the older-dated DLL never arrived, and the server kept running the version before. This
+	     copies every package file whose date or size differs. -->
+	<Target Name="ReplaceOlderDatedPackageFiles" AfterTargets="CopyFilesToPublishDirectory" Condition="'$(PublishSingleFile)' != 'true'">
+		<ItemGroup>
+			<_PackageFileToPublish Include="@(ResolvedFileToPublish)" Condition="'%(ResolvedFileToPublish.NuGetPackageId)' != ''" />
+		</ItemGroup>
+		<Copy SourceFiles="@(_PackageFileToPublish)" DestinationFiles="@(_PackageFileToPublish->'$(PublishDir)%(RelativePath)')" SkipUnchangedFiles="true" />
+	</Target>
+
 </Project>
