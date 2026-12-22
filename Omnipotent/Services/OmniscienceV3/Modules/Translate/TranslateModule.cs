@@ -457,13 +457,15 @@ CREATE TABLE tr_state(
                     continue;
                 }
                 var rows = new List<(Source S, string Text, string Lang, bool Lossy)>();
+                Exception? unreadable = null;
                 try
                 {
                     using var doc = JsonDocument.Parse(answer.StructuredJson ?? answer.Text ?? "{}");
-                    if (doc.RootElement.TryGetProperty("items", out var list) && list.ValueKind == JsonValueKind.Array)
+                    if (doc.RootElement.ValueKind == JsonValueKind.Object && doc.RootElement.TryGetProperty("items", out var list) && list.ValueKind == JsonValueKind.Array)
                         foreach (var item in list.EnumerateArray())
                         {
-                            string? rf = item.TryGetProperty("ref", out var re) ? (re.ValueKind == JsonValueKind.Number ? re.GetRawText() : re.GetString()) : null;
+                            if (item.ValueKind != JsonValueKind.Object || !item.TryGetProperty("ref", out var re)) continue;
+                            string? rf = re.ValueKind switch { JsonValueKind.Number => re.GetRawText(), JsonValueKind.String => re.GetString(), _ => null };
                             var match = refs.FirstOrDefault(r => r.Ref == rf);
                             if (match.Ref == null || !item.TryGetProperty("text", out var t) || t.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(t.GetString())) continue;
                             string source = match.Shielded.Text, returned = t.GetString()!;
@@ -477,9 +479,14 @@ CREATE TABLE tr_state(
                             rows.Add((match.Source, text, lang, lossy));
                         }
                 }
-                catch (JsonException ex)
+                catch (Exception ex) when (ex is JsonException or InvalidOperationException) // the latter: a string holding half a surrogate pair
                 {
-                    Context.LogError($"[Translate] an answer for {group.Count} message(s) was not valid JSON" + (group.Count > 1 ? "; asking again in halves." : "; the message is left out."), ex);
+                    unreadable = ex;
+                    rows.Clear();
+                }
+                if (rows.Count == 0)
+                {
+                    Context.LogError($"[Translate] an answer for {group.Count} message(s) held nothing usable" + (group.Count > 1 ? "; asking again in halves." : "; the message is left out."), unreadable);
                     InHalves();
                     continue;
                 }

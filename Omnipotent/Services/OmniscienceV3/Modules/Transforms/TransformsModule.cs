@@ -150,15 +150,19 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Transforms
 
         /// <summary>
         /// Whether someone may add to or delete a bundle: the profile that made it, Klives, or KliveAgent working for him. A
-        /// playbook's steps count as whoever last saved the playbook, so one cannot be written to change another's bundle.
+        /// playbook's steps count as whoever last saved the playbook, so one cannot be written to change another's bundle. What a
+        /// playbook made stays with whoever had saved it by then: saving over the playbook later does not hand its bundles over.
         /// </summary>
         private bool MayChange(SqliteConnection op, SqliteTransaction tx, BundleDto bundle, string actor)
         {
             // (A playbook's id is free text: it is never read as a profile, whatever it looks like.)
-            string? Behind(string who) => !who.StartsWith("playbook:", StringComparison.Ordinal) ? who
-                : op.Scalar<string>(tx, "SELECT actor FROM audit_log WHERE action='playbook.save' AND target=$p ORDER BY id DESC LIMIT 1", ("$p", who["playbook:".Length..]));
+            string? Behind(string who, string when = "", params (string, object?)[] args) => !who.StartsWith("playbook:", StringComparison.Ordinal) ? who
+                : op.Scalar<string>(tx, $"SELECT actor FROM audit_log WHERE action='playbook.save' AND target=$p {when} ORDER BY id DESC LIMIT 1",
+                    args.Prepend(("$p", who["playbook:".Length..])).ToArray());
             if (Behind(actor) is not { } by) return actor == bundle.CreatedBy;
-            string? maker = Behind(bundle.CreatedBy);
+            // The log's own order decides; the time only where the entry of the bundle's creation is gone.
+            string? maker = op.Scalar<long?>(tx, "SELECT MIN(id) FROM audit_log WHERE action='bundle.create' AND target=$b", ("$b", bundle.BundleId)) is { } created
+                ? Behind(bundle.CreatedBy, "AND id < $c", ("$c", created)) : Behind(bundle.CreatedBy, "AND at_ms <= $c", ("$c", bundle.CreatedAtMs));
             if (by == maker || by == Agent.OmniscienceV3AgentTools.Actor) return true;
             return ProfileOf(by) is { } profile && (profile == (maker == null ? null : ProfileOf(maker)) || profile == ownerProfileId?.Invoke());
         }
@@ -176,11 +180,11 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Transforms
             }
         }
 
-        /// <summary>Creates a bundle, or adds the items to an existing one (an item already in it is not added twice).</summary>
-        public async Task<BundleDto> SaveBundleAsync(string? bundleId, string title, string? note, IReadOnlyList<BundleItemDto> items, string actor, CancellationToken ct)
+        /// <summary>Creates a bundle, or adds the items to an existing one (an item already in it is not added twice), which keeps its title when none is given.</summary>
+        public async Task<BundleDto> SaveBundleAsync(string? bundleId, string? title, string? note, IReadOnlyList<BundleItemDto> items, string actor, CancellationToken ct)
         {
             title = (title ?? "").Trim();
-            if (title.Length is < 1 or > 160) throw new ArgumentException("A bundle needs a title of 1 to 160 characters.");
+            if (title.Length > 160 || (title.Length == 0 && bundleId == null)) throw new ArgumentException("A bundle needs a title of 1 to 160 characters.");
             if (note is { Length: > 8000 }) throw new ArgumentException("A bundle's note can be at most 8000 characters.");
             long now = Context.Clock.NowMs;
             string id = bundleId ?? "b" + Guid.NewGuid().ToString("N")[..12];
@@ -189,15 +193,16 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Transforms
             {
                 var existing = bundleId == null ? null : Bundle(c, tx, bundleId) ?? throw new KeyNotFoundException($"No bundle '{bundleId}'.");
                 if (existing != null && !MayChange(c, tx, existing, actor)) throw new TacticRefusedException($"The bundle '{existing.Title}' was made by someone else; only they and Klives can add to it.");
+                string named = title.Length > 0 ? title : existing!.Title;
                 var all = (existing?.Items ?? Array.Empty<BundleItemDto>()).Concat(items).GroupBy(i => i.Kind + "\u0001" + i.Id, StringComparer.Ordinal).Select(g => g.First()).ToList();
                 if (all.Count > 5000) throw new ArgumentException("A bundle can hold at most 5000 items.");
-                string body = JsonSerializer.Serialize(new BundleBody(title, string.IsNullOrWhiteSpace(note) ? existing?.Note : note!.Trim(), all, existing?.CreatedBy ?? actor), KernelJson.Options);
+                string body = JsonSerializer.Serialize(new BundleBody(named, string.IsNullOrWhiteSpace(note) ? existing?.Note : note!.Trim(), all, existing?.CreatedBy ?? actor), KernelJson.Options);
                 c.Exec(tx, """
                     INSERT INTO notes(note_id, subject_kind, subject_id, body, tags, created_at_ms, updated_at_ms) VALUES($i,$k,$i,$b,'bundle',$n,$n)
                     ON CONFLICT(note_id) DO UPDATE SET body=excluded.body, updated_at_ms=excluded.updated_at_ms
                     """, ("$i", id), ("$k", BundleKind), ("$b", body), ("$n", now));
                 c.Exec(tx, "INSERT INTO audit_log(at_ms, actor, action, target, detail_json) VALUES($t,$a,$x,$g,$d)", ("$t", now), ("$a", actor), ("$x", existing == null ? "bundle.create" : "bundle.update"),
-                    ("$g", id), ("$d", JsonSerializer.Serialize(new { title, items = all.Count }, KernelJson.Options)));
+                    ("$g", id), ("$d", JsonSerializer.Serialize(new { title = named, items = all.Count }, KernelJson.Options)));
                 return Bundle(c, tx, id)!;
             }, ct).ConfigureAwait(false);
         }

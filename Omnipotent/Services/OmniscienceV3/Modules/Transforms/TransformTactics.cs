@@ -798,8 +798,7 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Transforms
             var items = input.Selections.SelectMany(s => s.Items.Select(i => new BundleItemDto(s.Kind.ToString().ToLowerInvariant(), s.Kind == SelectionKind.Person ? context.CanonicalPerson(i.Id) : i.Id, i.Label))).ToList();
             try
             {
-                string title = input.Param<string>("title")?.Trim() is { Length: > 0 } t ? t : module.Bundle(bundleId!)?.Title ?? throw new KeyNotFoundException($"No bundle '{bundleId}'.");
-                var saved = await module.SaveBundleAsync(bundleId, title, input.Param<string>("note"), items, context.Actor, context.Cancellation).ConfigureAwait(false);
+                var saved = await module.SaveBundleAsync(bundleId, input.Param<string>("title"), input.Param<string>("note"), items, context.Actor, context.Cancellation).ConfigureAwait(false);
                 return new[]
                 {
                     new TacticOutput(TacticOutputKind.Report, Data: Json(new { saved.BundleId, saved.Title, items = saved.Items.Count, added = items.Count, export = new { route = "bundles/export", formats = new[] { "markdown", "json" } } }),

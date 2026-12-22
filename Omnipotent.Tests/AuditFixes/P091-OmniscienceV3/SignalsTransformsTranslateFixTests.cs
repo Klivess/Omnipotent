@@ -178,8 +178,8 @@ namespace Omnipotent.Tests.AuditFixes.P091_OmniscienceV3
                 try { await transforms.SaveBundleAsync(id, "Case", null, new[] { Item(Guid.NewGuid().ToString("N")) }, actor, default); return true; }
                 catch (TacticRefusedException) { return false; }
             }
-            Task PlaybookAsync(string id, string by) => runtime.Stores.Operator.WriteAsync((c, tx) =>
-                c.Exec(tx, "INSERT INTO audit_log(at_ms, actor, action, target, detail_json) VALUES(1,$a,'playbook.save',$t,'{}')", ("$a", by), ("$t", id)));
+            Task PlaybookAsync(string id, string by, long atMs = 1) => runtime.Stores.Operator.WriteAsync((c, tx) =>
+                c.Exec(tx, "INSERT INTO audit_log(at_ms, actor, action, target, detail_json) VALUES($n,$a,'playbook.save',$t,'{}')", ("$n", atMs), ("$a", by), ("$t", id)));
             await PlaybookAsync("pb_owner", "Klives (1)");
             await PlaybookAsync("pb_mallory", "Mallory (3)");
             await PlaybookAsync("x (1)", "Mallory (3)"); // an id made to look like Klives
@@ -198,6 +198,38 @@ namespace Omnipotent.Tests.AuditFixes.P091_OmniscienceV3
             Assert.False(await MayAsync(made, "Ann (2)"));
             Assert.True(await transforms.DeleteBundleAsync(id, "Ann (2)", default));
             Assert.False(await transforms.DeleteBundleAsync(id, "Mallory (3)", default));
+
+            // Saving over someone's playbook afterwards does not hand over what it made, also where only the time is left to tell.
+            string weekly = (await transforms.SaveBundleAsync(null, "Weekly", null, new[] { Item("a") }, "playbook:pb_owner", default)).BundleId;
+            h.Clock.Advance(TimeSpan.FromMinutes(1));
+            await PlaybookAsync("pb_owner", "Mallory (3)", h.Clock.NowMs);
+            for (int round = 0; round < 2; round++)
+            {
+                foreach (string denied in new[] { "Mallory (3)", "playbook:pb_owner", "playbook:pb_mallory" })
+                {
+                    Assert.False(await MayAsync(weekly, denied), denied);
+                    Assert.Equal(ApiErrors.Forbidden, (await Assert.ThrowsAsync<ApiException>(() => transforms.DeleteBundleAsync(weekly, denied, default))).Code);
+                }
+                Assert.True(await MayAsync(weekly, "Klives (1)"));
+                await runtime.Stores.Operator.WriteAsync((c, tx) => c.Exec(tx, "DELETE FROM audit_log WHERE action='bundle.create' AND target=$b", ("$b", weekly)));
+            }
+        }
+
+        [Fact]
+        public async Task AddingWithoutATitle_KeepsTheTitleTheBundleHasWhenItIsWritten()
+        {
+            await using var h = await SignalsHarness.StartAsync(transforms: true);
+            string m = await h.PostAsync(General, Ana, "hello"), n = await h.PostAsync(General, Ana, "again");
+            string id = (await h.Transforms!.SaveBundleAsync(null, "Old", null, new[] { Item(m) }, "tester", default)).BundleId;
+            await h.Transforms.SaveBundleAsync(id, "New", null, Array.Empty<BundleItemDto>(), "tester", default);
+            await OutputsAsync(h, EvidenceBundleTactic.Key, new { bundleId = id }, Selection.Of(SelectionKind.Message, new[] { n }, "test"));
+            Assert.Equal(("New", 2), (h.Transforms.Bundle(id)!.Title, h.Transforms.Bundle(id)!.Items.Count));
+            // A rename between the start of a titleless add and its write stands: the title is read in the write itself.
+            await Task.WhenAll(Enumerable.Range(0, 40).Select(i => Task.Run(() => h.Transforms.SaveBundleAsync(id, i == 20 ? "Newest" : null, null, new[] { Item("m" + i) }, "tester", default))));
+            Assert.Equal(("Newest", 42), (h.Transforms.Bundle(id)!.Title, h.Transforms.Bundle(id)!.Items.Count));
+            foreach (string? none in new[] { null, " ", new string('x', 161) })
+                await Assert.ThrowsAsync<ArgumentException>(() => h.Transforms.SaveBundleAsync(null, none, null, new[] { Item(m) }, "tester", default));
+            await Assert.ThrowsAsync<KeyNotFoundException>(() => h.Transforms.SaveBundleAsync("bnone", null, null, new[] { Item(m) }, "tester", default));
         }
 
         [Fact]
@@ -283,6 +315,41 @@ namespace Omnipotent.Tests.AuditFixes.P091_OmniscienceV3
             h.Clock.Advance(TimeSpan.FromHours(2));
             await h.Driver.RunUntilIdleAsync();
             Assert.Equal((0L, calls), (h.Intel("SELECT COUNT(*) FROM tr_queue"), Calls(h)));
+        }
+
+        [Theory]
+        [InlineData("[]")]
+        [InlineData("null")]
+        [InlineData("\"no\"")]
+        [InlineData("{}")]
+        [InlineData("{\"items\":{}}")]
+        [InlineData("{\"items\":[]}")]
+        [InlineData("{\"items\":[\"x\",null,[1]]}")]
+        [InlineData("{\"items\":[{\"ref\":true,\"text\":\"x\"},{\"ref\":{},\"text\":\"x\"},{\"text\":\"x\"}]}")]
+        [InlineData("{\"items\":[{\"ref\":\"1\",\"text\":\"\\ud83d\"}]}")]
+        public async Task AnAnswerInAnotherForm_CostsTheNeighboursNothing_AndIsPaidForOnce(string answer)
+        {
+            await using var h = await SignalsHarness.StartAsync(classification: true, translate: true);
+            await h.Driver.RunUntilIdleAsync(); // the schedules start counting here
+            string bad = await h.PostAsync(General, Ana, "BADWORD привет как дела"), a = await h.PostAsync(General, Ana, "привет как дела"), b = await h.PostAsync(General, Ben, "привет как дела");
+            await h.Runtime.Stores.Intel.WriteAsync((c, tx) =>
+            {
+                foreach (string m in new[] { bad, a, b })
+                    c.Exec(tx, "INSERT INTO tr_queue(message_id, version, lang, priority, sent_at_ms) VALUES($m,1,'ru',1,$t)", ("$m", m), ("$t", h.Clock.NowMs));
+            });
+            int sent = 0;
+            h.Llm.Override = r =>
+            {
+                if (r.Purpose == "translate.batch") sent += r.Turns[^1].Content.Split("<m ref=").Length - 1;
+                return Translating(r, "BADWORD") ? FakeLlm.Ok(answer, "") : null;
+            };
+            h.Clock.Advance(TimeSpan.FromMinutes(11));
+            await h.Driver.RunUntilIdleAsync();
+            h.Driver.AssertNoFailures();
+            Assert.Equal(0, h.Intel("SELECT COUNT(*) FROM tr_queue"));
+            Assert.Equal(new[] { a, b }.OrderBy(x => x), h.Translate!.Cached(new[] { bad, a, b }).Keys.OrderBy(x => x));
+            Assert.Equal(sent, h.Translate.Status().UsedThisHour);
+            Assert.InRange(sent, 8, 10); // three, halved down to the bad one, which is asked twice more alone
         }
 
         [Fact]
