@@ -1,9 +1,13 @@
-﻿using System.Diagnostics;
+﻿using Omnipotent.Logging;
+using System.Diagnostics;
 
 namespace Omnipotent.Service_Manager
 {
     public class ExistentialBotUtilities
     {
+        // Set by Program so a quit can stop the services before the process exits.
+        internal static OmniServiceManager? ServiceManager;
+
         public static void RestartBot()
         {
             Process.Start("Omnipotent.exe");
@@ -55,8 +59,31 @@ namespace Omnipotent.Service_Manager
 
         public static void QuitBot()
         {
-            Process.Start("Omnipotent.exe");
+            // The process monitor relaunches Omnipotent whenever it is not running, so a quit has to stop it first.
+            foreach (var monitorProcess in Process.GetProcessesByName("OmnipotentProcessMonitor"))
+            {
+                try { monitorProcess.Kill(); }
+                catch (Exception ex) { OmniLogging.LogErrorStatic("Main Thread", ex, "Couldn't stop the process monitor, so it will start Omnipotent again."); }
+                finally { monitorProcess.Dispose(); }
+            }
+            StopAllServices(TimeSpan.FromSeconds(20));
             Environment.Exit(0);
+        }
+
+        // Runs every service's quit handlers (where they flush their state), bounded so a stuck service cannot block the exit.
+        private static void StopAllServices(TimeSpan deadline)
+        {
+            var manager = ServiceManager;
+            if (manager == null)
+            {
+                return;
+            }
+            try
+            {
+                var stops = manager.activeServices.Select(service => Task.Run(() => service.TerminateService())).ToArray();
+                Task.WaitAll(stops, deadline);
+            }
+            catch { }
         }
 
         public static string SendTerminalCommand(string filename, string script)

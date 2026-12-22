@@ -3,6 +3,8 @@
 	<PropertyGroup>
 		<OutputType>Exe</OutputType>
 		<TargetFramework>net9.0</TargetFramework>
+		<!-- Uses the .NET 9 runtime while it is installed and .NET 10 once it is not. -->
+		<RollForward>Major</RollForward>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
 		<StartupObject>Omnipotent.Program</StartupObject>
@@ -44,7 +46,6 @@
 		<PackageReference Include="32feet.NET" Version="3.5.0" />
 		<PackageReference Include="Anthropic" Version="12.36.0" />
 		<PackageReference Include="ByteSize" Version="2.1.2" />
-		<PackageReference Include="Cake.Powershell" Version="4.0.0" />
 		<PackageReference Include="Certes" Version="3.0.4" />
 		<PackageReference Include="Docker.DotNet" Version="3.125.15" />
 		<PackageReference Include="DSharpPlus" Version="4.5.2" />
@@ -63,7 +64,6 @@
 		<PackageReference Include="LangChain.Providers.HuggingFace" Version="0.17.1-dev.65" />
 		<PackageReference Include="LLamaSharp" Version="0.26.0" />
 		<PackageReference Include="LLamaSharp.Backend.Cpu" Version="0.26.0" />
-		<PackageReference Include="Microsoft.AspNetCore.Http" Version="2.3.9" />
 		<PackageReference Include="Microsoft.CodeAnalysis.CSharp.Scripting" Version="5.3.0" />
 		<PackageReference Include="Microsoft.Extensions.AI" Version="10.4.1" />
 		<PackageReference Include="Microsoft.Extensions.AI.Abstractions" Version="10.5.1" />
@@ -74,12 +74,14 @@
 		<PackageReference Include="Microsoft.ML" Version="5.0.0" />
 		<PackageReference Include="Microsoft.ML.OnnxRuntime" Version="1.17.0" />
 		<PackageReference Include="Microsoft.ML.Tokenizers" Version="2.0.1" />
+		<!-- Runtime PowerShell host (terminal sessions, certificate install); pinned here, not taken from a build add-in. -->
+		<PackageReference Include="Microsoft.PowerShell.SDK" Version="7.4.3" />
 		<PackageReference Include="Microsoft.Recognizers.Text.DateTime" Version="1.8.13" />
-		<PackageReference Include="Newtonsoft.Json" Version="13.0.5-beta1" />
+		<PackageReference Include="Newtonsoft.Json" Version="13.0.4" />
 		<PackageReference Include="Polly" Version="8.5.2" />		<PackageReference Include="protobuf-net" Version="3.2.56" />
 		<PackageReference Include="ScottPlot" Version="5.1.58" />
 		<PackageReference Include="Selenium.WebDriver" Version="4.41.0" />
-		<PackageReference Include="Selenium.WebDriver.ChromeDriver" Version="147.0.7727.5000-beta" />
+		<PackageReference Include="Selenium.WebDriver.ChromeDriver" Version="147.0.7727.11700" />
 		<PackageReference Include="SmtpServer" Version="11.1.0" />
 		<PackageReference Include="Spectre.Console" Version="0.55.0" />
 		<PackageReference Include="SteamKit2" Version="3.4.0" />
@@ -87,9 +89,6 @@
 		<PackageReference Include="System.Management" Version="10.0.5" />
 		<PackageReference Include="SkiaSharp" Version="3.119.0" />
 		<PackageReference Include="Tesseract" Version="5.2.0" />
-		<PackageReference Include="System.Net.Http" Version="4.3.4" />
-		<PackageReference Include="System.Net.NameResolution" Version="4.3.0" />
-		<PackageReference Include="System.Net.Primitives" Version="4.3.1" />
 		<PackageReference Include="System.Numerics.Tensors" Version="10.0.4" />
 		<PackageReference Include="System.Security.Cryptography.ProtectedData" Version="9.0.4" />
 		<PackageReference Include="Telegram.Bot" Version="22.9.6" />

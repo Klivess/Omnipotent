@@ -42,8 +42,14 @@ namespace Omnipotent
 {
     public class Program
     {
+        // Written by the unhandled-exception handler and reported to Klives by the next start.
+        internal const string CrashReportPrefix = "OmnipotentCrash_";
+        private const string ReportedCrashPrefix = "ReportedCrash_";
+
         public static void Main(string[] args)
         {
+            // First, so a fault in any service start is recorded too.
+            AppDomain.CurrentDomain.UnhandledException += OnUnhandledException;
             // Pre-warm the thread pool so a burst of API requests that block on synchronous
             // SQLite I/O (Omniscience routes are the worst offender) cannot starve workers
             // long enough to wedge KliveAPI's listener continuations. The default minimum is
@@ -55,6 +61,7 @@ namespace Omnipotent
             ThreadPool.SetMinThreads(128, 128);
             OmniLogging.LogStatusStatic("Main Thread", $"Omnipotent last updated {File.GetLastWriteTime(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Omnipotent.exe")).Humanize()}");
             OmniServiceManager omniServiceManager = new OmniServiceManager();
+            ExistentialBotUtilities.ServiceManager = omniServiceManager;
             try
             {
 
@@ -70,13 +77,8 @@ namespace Omnipotent
                 omniServiceManager.CreateAndStartNewMonitoredOmniService(new OmniGlobalSettingsManager());
                 omniServiceManager.CreateAndStartNewMonitoredOmniService(new KliveBotDiscord());
 
-                //Error Handlers
-                AppDomain.CurrentDomain.UnhandledException += new UnhandledExceptionEventHandler(async (sender, e) =>
-                {
-                    OmniLogging.LogErrorStatic("Main Thread", (Exception)e.ExceptionObject, "Unhandled Error!");
-                    (await omniServiceManager.GetKliveBotDiscordService()).SendMessageToKlives(KliveBotDiscord.MakeSimpleEmbed("Unhandled error caught in main thread!",
-                        new ErrorInformation((Exception)e.ExceptionObject).FullFormattedMessage, DSharpPlus.Entities.DiscordColor.Red));
-                });
+                // Off Main: the bot may still be connecting, and the other services must not wait for it.
+                Task.Run(() => ReportPreviousCrashes(omniServiceManager));
 
                 omniServiceManager.CreateAndStartNewMonitoredOmniService(new Omniscience());
                 // Omniscience v3 (the rewrite) registers its routes always but stays idle unless
@@ -125,7 +127,7 @@ namespace Omnipotent
                 {
                     var lastUpdate = OmniPaths.LastOmnipotentUpdate;
                     omniServiceManager.CreateAndStartNewMonitoredOmniService(new CS2ArbitrageBot(kliveApi));
-                    ((KliveBotDiscord)(omniServiceManager.GetServiceByClassType<KliveBotDiscord>().GetAwaiter().GetResult())[0]).SendMessageToKlives("**Omnipotent online!** Last updated: " + lastUpdate.ToString() + " (" + lastUpdate.Humanize() + ")");
+                    TryMessageKlives(omniServiceManager, bot => bot.SendMessageToKlives("**Omnipotent online!** Last updated: " + lastUpdate.ToString() + " (" + lastUpdate.Humanize() + ")"));
                 }
                 if (args.Any())
                 {
@@ -139,19 +141,116 @@ namespace Omnipotent
                         OmniLogging.LogStatusStatic("Main Thread", errorMessage);
                         DiscordMessageBuilder embedBuilder = KliveBotDiscord.MakeSimpleEmbed("Omnipotent Process Monitor Error",
                             errorMessage, DSharpPlus.Entities.DiscordColor.Red);
-                        FileStream fileStream = new FileStream(pathOfErrorFile, FileMode.Open, FileAccess.Read);
+                        using FileStream fileStream = new FileStream(pathOfErrorFile, FileMode.Open, FileAccess.Read);
                         embedBuilder.AddFile("Error Log", fileStream);
-                        ((KliveBotDiscord)(omniServiceManager.GetServiceByClassType<KliveBotDiscord>().GetAwaiter().GetResult())[0]).SendMessageToKlives(embedBuilder);
+                        TryMessageKlives(omniServiceManager, bot => bot.SendMessageToKlives(embedBuilder));
                     }
                 }
             }
             catch (Exception ex)
             {
-                var errorinfo = new ErrorInformation(ex);
                 OmniLogging.LogErrorStatic("Main Thread", ex, "Unhandled Error!");
-                omniServiceManager.GetKliveBotDiscordService().GetAwaiter().GetResult().SendMessageToKlives(KliveBotDiscord.MakeSimpleEmbed("Unhandled error caught in main thread!",
-                    errorinfo.FullFormattedMessage, DSharpPlus.Entities.DiscordColor.Red)).Wait();
+                try
+                {
+                    var errorinfo = new ErrorInformation(ex);
+                    TryMessageKlives(omniServiceManager, bot => bot.SendMessageToKlives(KliveBotDiscord.MakeSimpleEmbed("Unhandled error caught in main thread!",
+                        TrimForEmbed(errorinfo.FullFormattedMessage), DSharpPlus.Entities.DiscordColor.Red)));
+                }
+                catch { }
                 //ExistentialBotUtilities.RestartBot();
+            }
+        }
+
+        // Discord refuses embed descriptions over 4096 characters.
+        private static string TrimForEmbed(string text) => text.Length > 3500 ? text.Substring(0, 3500) + "..." : text;
+
+        /// <summary>
+        /// Sends a message through KliveBot if it is running, waiting a bounded time. A bot that is
+        /// missing, stopped or unreachable is logged and skipped: a notification must never take Main down.
+        /// </summary>
+        internal static bool TryMessageKlives(OmniServiceManager manager, Func<KliveBotDiscord, Task<DiscordMessage>> send, int timeoutSeconds = 30)
+        {
+            try
+            {
+                var bot = manager.activeServices.OfType<KliveBotDiscord>().FirstOrDefault(s => s.IsServiceActive());
+                if (bot == null)
+                {
+                    OmniLogging.LogStatusStatic("Main Thread", "KliveBot is not running, so Klives was not messaged.");
+                    return false;
+                }
+                var sending = send(bot);
+                if (!sending.Wait(TimeSpan.FromSeconds(timeoutSeconds)))
+                {
+                    OmniLogging.LogStatusStatic("Main Thread", "Messaging Klives timed out.");
+                    return false;
+                }
+                // KliveBot logs a failed send itself and returns null.
+                return sending.Result != null;
+            }
+            catch (Exception ex)
+            {
+                OmniLogging.LogErrorStatic("Main Thread", ex, "Couldn't message Klives.");
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// The process ends as soon as this returns, so nothing asynchronous can finish here. The crash is
+        /// written to a file synchronously and the next start sends it to Klives.
+        /// </summary>
+        internal static void OnUnhandledException(object sender, UnhandledExceptionEventArgs e)
+        {
+            try
+            {
+                string directory = OmniPaths.GetPath(OmniPaths.GlobalPaths.ProcessMonitorLogs);
+                Directory.CreateDirectory(directory);
+                string details = e.ExceptionObject is Exception exception ? new ErrorInformation(exception).FullFormattedMessage : e.ExceptionObject?.ToString() ?? "(no exception object)";
+                File.WriteAllText(Path.Combine(directory, $"{CrashReportPrefix}{DateTime.UtcNow:yyyy-MM-dd_HHmmss_fff}.txt"),
+                    $"Omnipotent crashed at {DateTime.UtcNow:yyyy-MM-dd HH:mm:ss} UTC (terminating: {e.IsTerminating}).\n\n{details}");
+            }
+            catch { }
+            try
+            {
+                if (e.ExceptionObject is Exception ex)
+                {
+                    OmniLogging.LogErrorStatic("Main Thread", ex, "Unhandled Error!");
+                }
+            }
+            catch { }
+        }
+
+        internal static void ReportPreviousCrashes(OmniServiceManager manager)
+        {
+            try
+            {
+                string directory = OmniPaths.GetPath(OmniPaths.GlobalPaths.ProcessMonitorLogs);
+                if (!Directory.Exists(directory))
+                {
+                    return;
+                }
+                foreach (var crashFile in Directory.GetFiles(directory, CrashReportPrefix + "*.txt").OrderBy(f => f))
+                {
+                    string text = File.ReadAllText(crashFile);
+                    bool sent = TryMessageKlives(manager, async bot =>
+                    {
+                        // The whole report goes along as a file.
+                        var embed = KliveBotDiscord.MakeSimpleEmbed("Omnipotent crashed (unhandled error)",
+                            TrimForEmbed(text), DSharpPlus.Entities.DiscordColor.Red);
+                        using var stream = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(text));
+                        embed.AddFile(Path.GetFileName(crashFile), stream);
+                        return await bot.SendMessageToKlives(embed);
+                    }, timeoutSeconds: 120);
+                    if (!sent)
+                    {
+                        // Kept for the next start.
+                        return;
+                    }
+                    File.Move(crashFile, Path.Combine(directory, ReportedCrashPrefix + Path.GetFileName(crashFile).Substring(CrashReportPrefix.Length)), true);
+                }
+            }
+            catch (Exception ex)
+            {
+                OmniLogging.LogErrorStatic("Main Thread", ex, "Couldn't report the previous crash.");
             }
         }
         public static async Task testTask()

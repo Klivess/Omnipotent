@@ -36,7 +36,10 @@ namespace Omnipotent.Service_Manager
     }
     public class OmniServiceManager
     {
-        public List<OmniService> activeServices;
+        // Replaced with a new list on every add and never changed in place, so any thread can enumerate it
+        // while services are still being registered. Adds go through registryLock.
+        public volatile List<OmniService> activeServices;
+        private readonly object registryLock = new object();
         public DataUtil fileHandlerService;
         private OmniServiceMonitor monitor;
         public TimeManager timeManager;
@@ -87,17 +90,21 @@ namespace Omnipotent.Service_Manager
         }
         public bool CreateAndStartNewMonitoredOmniService(OmniService service, bool overrideDuplicatedServiceCheck = false)
         {
-            if (GetServiceByName(service.GetName()) == null || overrideDuplicatedServiceCheck == true)
+            // Main and KliveAPI's thread both register services during boot: check and add as one step.
+            lock (registryLock)
             {
-                service.ReplaceDataManager(this);
-                service.ServiceStart();
-                activeServices.Add(service);
-                monitor.SetServiceToMonitor(service);
-                return true;
-            }
-            else
-            {
-                return false;
+                if (GetServiceByName(service.GetName()) == null || overrideDuplicatedServiceCheck == true)
+                {
+                    service.ReplaceDataManager(this);
+                    service.ServiceStart();
+                    activeServices = new List<OmniService>(activeServices) { service };
+                    monitor.SetServiceToMonitor(service);
+                    return true;
+                }
+                else
+                {
+                    return false;
+                }
             }
         }
         public ref OmniLogging GetLogger()
@@ -143,33 +150,20 @@ namespace Omnipotent.Service_Manager
         }
         public async Task<OmniService[]> GetServiceByClassType<T>()
         {
-            try
+            // Waits until a service of exactly type T is registered.
+            while (true)
             {
-                while (true)
+                var services = activeServices.Where(k => k.GetType() == typeof(T)).ToArray();
+                if (services.Length > 0)
                 {
-                    var ser = activeServices.Where(k => k.GetType().ToString() == typeof(T).ToString());
-                    if (ser != null)
+                    if (services.All(k => k.IsServiceActive()))
                     {
-                        if (ser.Any())
-                        {
-                            break;
-                        }
+                        return services;
                     }
-                    await Task.Delay(100);
+                    return Array.Empty<OmniService>();
                 }
-                var services = activeServices.Where(k => k.GetType().Name == typeof(T).Name);
-                if (services.Where(k => k.IsServiceActive() == true).Count() == services.Count())
-                {
-                    return services.ToArray();
-                }
-                return new List<OmniService>().ToArray();
+                await Task.Delay(100);
             }
-            catch (Exception ex)
-            {
-                logger.LogError("Omni Service Manager", ex, "Couldn't get OmniService by class");
-                return await GetServiceByClassType<T>();
-            }
-            return null;
         }
 
         public async Task<KliveAPI> GetKliveAPIService()
@@ -227,22 +221,11 @@ namespace Omnipotent.Service_Manager
 
         public OmniService GetServiceByName(string name)
         {
-            try
-            {
-                var result = activeServices.Where(k => k.GetName().ToLower() == name.ToLower()).ToArray();
-                if (result.Any())
-                {
-                    return result[0];
-                }
-                else
-                {
-                    return null;
-                }
-            }
-            catch (NullReferenceException ex)
+            if (name == null)
             {
                 return null;
             }
+            return activeServices.FirstOrDefault(k => string.Equals(k.GetName(), name, StringComparison.OrdinalIgnoreCase));
         }
     }
 }
