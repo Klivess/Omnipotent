@@ -183,7 +183,7 @@ namespace Omnipotent.Services.Demiurge
             public void AddTo(Ledger ledger)
             {
                 ledger.TokenSpendUsd += TokenSpendUsd;
-                ledger.MoneySpendUsd += MoneySpendUsd;
+                ledger.MoneySpendUsd = Math.Max(0, ledger.MoneySpendUsd + MoneySpendUsd);
                 ledger.PromptTokens += PromptTokens;
                 ledger.CompletionTokens += CompletionTokens;
                 if (string.IsNullOrWhiteSpace(PendingGenerationID)) return;
@@ -604,6 +604,22 @@ namespace Omnipotent.Services.Demiurge
             });
         }
 
+        /// <summary>Takes back money that was charged automatically and turned out not to be spent.</summary>
+        public void TakeBackMoneySpend(string stewardID, double amountUsd, string description)
+        {
+            if (!double.IsFinite(amountUsd) || amountUsd <= 0)
+                throw new ArgumentOutOfRangeException(nameof(amountUsd), "The amount taken back must be positive and finite.");
+            Book(stewardID, new DeferredBooking { MoneySpendUsd = -amountUsd });
+            eventLog.Append(new StewardEvent
+            {
+                StewardID = stewardID,
+                Type = StewardEventTypes.MoneySpent,
+                Author = "system",
+                Text = $"Real-money charge of ${amountUsd:0.##} taken back: {description}",
+                PayloadJson = JsonConvert.SerializeObject(new { amountUsd = -amountUsd, description }),
+            });
+        }
+
         private void CheckTokenThresholds(string stewardID)
         {
             // The 80% warning and the 100% auto-pause both measure spend that a flat fee never
@@ -875,6 +891,7 @@ namespace Omnipotent.Services.Demiurge
                 return null;
             }
             total.TokenSpendUsd = Math.Max(0, total.TokenSpendUsd);
+            total.MoneySpendUsd = Math.Max(0, total.MoneySpendUsd);
             return total;
         }
 
@@ -883,7 +900,7 @@ namespace Omnipotent.Services.Demiurge
             try
             {
                 double amount = (double?)JObject.Parse(evt.PayloadJson ?? "{}")["amountUsd"] ?? 0;
-                return double.IsFinite(amount) && amount > 0 ? amount : 0;
+                return double.IsFinite(amount) ? amount : 0; // negative when a charge was taken back
             }
             catch (Exception ex) when (ex is JsonException or FormatException or InvalidCastException or ArgumentException) { return 0; }
         }

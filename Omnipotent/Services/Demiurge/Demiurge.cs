@@ -383,6 +383,7 @@ namespace Omnipotent.Services.Demiurge
             };
             Gates.GateResolved += (gate, resolution) =>
             {
+                RememberApprovedPurchase(gate, resolution);
                 var stillPending = Gates.ListPending(gate.StewardID);
                 if (stillPending.Count == 0)
                 {
@@ -2502,8 +2503,8 @@ namespace Omnipotent.Services.Demiurge
                 return await DispatchEnsureDesktopReadyAsync(steward, actingAgentID, ct);
             if (toolName.StartsWith("computer_", StringComparison.Ordinal))
                 return await DispatchComputerToolAsync(steward, actingAgentID, toolName, argsJson, ct);
-            if (toolName == "record_money_spend" && RecordOfAutomaticCharge(steward.StewardID, argsJson) is { } alreadyCharged)
-                return alreadyCharged;
+            if (toolName == "record_money_spend" && PurchaseRecorder.Handle(steward.StewardID, actingAgentID, argsJson) is { } recordedPurchase)
+                return new CommanderToolResult(recordedPurchase.Text) { Succeeded = recordedPurchase.Ok };
 
             var tools = new StewardCommanderTools(
                 steward, EventLog, Digests, SubAgents, Gates, Budget, Vault, Store, actingAgentID, wakeID)
@@ -2569,9 +2570,9 @@ namespace Omnipotent.Services.Demiurge
             // An agent that records a purchase first and places it afterwards has already counted it.
             double spentBefore = Budget.GetSpend(steward.StewardID).MoneySpendUsd;
             var recorded = await tools.DispatchAsync(toolName, argsJson, ct);
-            if (ReadMoneyRecord(argsJson) is { } record
+            if (StewardPurchaseRecorder.Read(argsJson) is { } record
                 && Budget.GetSpend(steward.StewardID).MoneySpendUsd - spentBefore >= record.Usd - 0.005)
-                PurchaseLedger.RememberRecorded(steward.StewardID, actingAgentID, record.Usd, record.Description, DateTime.UtcNow);
+                PurchaseLedger.RememberRecorded(steward.StewardID, actingAgentID, record.Usd, record.Description, DateTime.UtcNow, record.Separate);
             return recorded;
         }
 
@@ -2629,37 +2630,45 @@ namespace Omnipotent.Services.Demiurge
         // stewardID|token|host → last time typing that secret there was written to the log.
         private readonly ConcurrentDictionary<string, DateTime> secretUseLogged = new(StringComparer.OrdinalIgnoreCase);
 
+        /// <summary>A purchase Klives approves on any card is not refused for the budget when it is made, also
+        /// after a restart.</summary>
+        private void RememberApprovedPurchase(StewardGate gate, GateResolution resolution)
+        {
+            if (resolution.Decision != GateDecision.Approve || gate.Kind is not ("action" or "money")
+                || StewardPurchaseReader.ApprovedPurchase(gate.Title, gate.Description) is not { } amount) return;
+            try { PurchaseLedger.RememberApproval(gate.StewardID, gate.Title, amount.Usd, amount.Currency != "USD", gate.Kind == "money", DateTime.UtcNow); }
+            catch (Exception ex) { _ = ServiceLogError(ex, $"Demiurge: could not remember the approved purchase '{gate.Title}' of {gate.StewardID}"); }
+        }
+
         private bool TakeNextActionApproval(string stewardID, string agentID) =>
             approvedNextAction.TryRemove(stewardID + "|" + agentID, out var until) && until > DateTime.UtcNow;
 
-        /// <summary>
-        /// The answer to a record_money_spend for a purchase that was charged when its button was
-        /// pressed, or null when this is a new spend. Only a difference (an estimate from another
-        /// currency that came out low) is still added.
-        /// </summary>
-        private CommanderToolResult? RecordOfAutomaticCharge(string stewardID, string argsJson)
+        private StewardPurchaseRecorder PurchaseRecorder => new(PurchaseLedger)
         {
-            if (ReadMoneyRecord(argsJson) is not { } record) return null;
-            var (amount, description) = record;
-            if (PurchaseLedger.ClaimRecorded(stewardID, amount, DateTime.UtcNow) is not { } charge) return null;
-            double missing = Math.Round(amount - charge.ChargedUsd, 2);
-            if (missing >= 0.01) Budget.RecordMoneySpend(stewardID, missing, $"exact amount of a purchase {charge.Description}: {description}");
-            return new CommanderToolResult($"Already on the money budget: ${charge.ChargedUsd:0.00} was {charge.Description}"
-                + (missing >= 0.01 ? $"; the remaining ${missing:0.00} was added now" : "; it was not counted again")
-                + $". If this was a separate purchase of the same amount, record it once more. {Budget.DescribeState(stewardID)}");
+            Spend = SpendMade,
+            GiveBack = (id, usd, text) =>
+            {
+                Budget.TakeBackMoneySpend(id, usd, text);
+                TellKlives(id, "🧾 Money charge corrected", text);
+            },
+            DescribeBudget = Budget.DescribeState,
+        };
+
+        /// <summary>Puts money that is already spent on the budget. Over the budget it is recorded all the same, and
+        /// Klives is told once.</summary>
+        private void SpendMade(string stewardID, double usd, string description)
+        {
+            Budget.RecordMoneySpend(stewardID, usd, description);
+            double spent = Budget.GetSpend(stewardID).MoneySpendUsd, limit = Store.GetSteward(stewardID)?.MoneyBudgetUsd ?? 0;
+            if (spent <= limit + 0.005) return;
+            string text = $"${usd:0.00} was spent, which brings the total to ${spent:0.00} of a ${limit:0.00} money budget: {description}";
+            EventLog.Append(new StewardEvent { StewardID = stewardID, Type = StewardEventTypes.Status, Author = "system", Text = text });
+            TellKlives(stewardID, "💸 Money budget exceeded", text);
         }
 
-        /// <summary>The amount and description of a valid record_money_spend call, or null.</summary>
-        private static (double Usd, string Description)? ReadMoneyRecord(string argsJson)
+        private void TellKlives(string stewardID, string title, string text)
         {
-            try
-            {
-                var args = JObject.Parse(string.IsNullOrWhiteSpace(argsJson) ? "{}" : argsJson);
-                double amount = (double?)args["amount"] ?? 0;
-                string description = ((string?)args["description"] ?? "").Trim();
-                return double.IsFinite(amount) && amount > 0 && description.Length > 0 ? (amount, description) : null;
-            }
-            catch { return null; }
+            if (DiscordManager != null && Store.GetSteward(stewardID) is { } steward) _ = DiscordManager.PostAttentionAsync(steward, title, text);
         }
 
         /// <summary>A purchase whose amount or outcome could not be read: on the log, and to Klives afterwards.</summary>
@@ -2672,24 +2681,25 @@ namespace Omnipotent.Services.Demiurge
             if (DiscordManager != null) _ = DiscordManager.PostAttentionAsync(steward, "🧾 Purchase of unknown amount", text);
         }
 
-        /// <summary>A vault secret, which belongs to no site, or a login typed on the site its account's
-        /// notes name: both go through, and the Steward's log says where they went.</summary>
-        private void NoteSecretTyped(Steward steward, string agentID, StewardSensitiveInputPolicy.SecretUse use, string? host)
+        /// <summary>A vault secret, which belongs to no site, a login typed on the site its account's notes
+        /// name, or either typed into an application's window: all go through, and the Steward's log says where
+        /// they went.</summary>
+        private void NoteSecretTyped(Steward steward, string agentID, StewardSensitiveInputPolicy.SecretUse use, string? host, string? app)
         {
             DateTime now = DateTime.UtcNow;
-            string key = steward.StewardID + "|" + use.Token + "|" + host;
+            string key = steward.StewardID + "|" + use.Token + "|" + (app ?? host);
             if (secretUseLogged.TryGetValue(key, out var last) && now - last < TimeSpan.FromHours(1)) return;
             bool first = !secretUseLogged.ContainsKey(key);
             secretUseLogged[key] = now;
-            string where = host ?? "a window with no identifiable web page";
+            string where = app != null ? $"the application window '{app}'" : host ?? "a window with no identifiable web page";
             string text = use.ServiceKey == null
                 ? $"{agentID} typed the vault secret {use.Token} on {where}."
-                : $"{agentID} typed the login {use.Token} on {where}, the site given in that account's notes.";
+                : $"{agentID} typed the login {use.Token} on {where}" + (app == null ? ", the site given in that account's notes." : ".");
             EventLog.Append(new StewardEvent
             {
                 StewardID = steward.StewardID, AgentID = agentID, Type = StewardEventTypes.Status, Author = "system", Text = text,
             });
-            if (first && use.ServiceKey != null && DiscordManager != null)
+            if (first && app == null && use.ServiceKey != null && DiscordManager != null)
                 _ = DiscordManager.PostAttentionAsync(steward, "🔑 Login used on a site from its notes", text);
         }
 
@@ -2737,7 +2747,7 @@ namespace Omnipotent.Services.Demiurge
                 ReadLabel = tab => controls.ReadLabelAsync(tab, toolName, args),
                 ReadBudget = () => (Budget.GetSpend(steward.StewardID).MoneySpendUsd,
                     Store.GetSteward(steward.StewardID)?.MoneyBudgetUsd ?? steward.MoneyBudgetUsd),
-                Charge = (usd, description) => Budget.RecordMoneySpend(steward.StewardID, usd, description),
+                Charge = (usd, description) => SpendMade(steward.StewardID, usd, description),
                 Notify = text => NoteUnpricedPurchase(steward, agentID, text),
             };
         }
@@ -3137,7 +3147,12 @@ namespace Omnipotent.Services.Demiurge
                             ResolveAccounts = reg == null ? null : value => reg.ResolveAccountPlaceholders(value, "steward:" + steward.StewardID),
                             FindAccounts = service => reg?.List(service) ?? new List<Omnipotent.Services.AccountRegistry.RegisteredAccount>(),
                             ReadTabs = async () => await ReadBrowserTabsAsync(steward, actingAgentID, ct) ?? await InspectBrowserTabsAsync(adapter, ct),
-                            OnUnboundSecretTyped = (use, host) => NoteSecretTyped(steward, actingAgentID, use, host),
+                            ReadFrontWindow = async () => adapter == null ? null : FrontWindow.ClassOf((await adapter.ExecuteAsync("computer_window_state", "{}", ct)).Text),
+                            OnUnboundSecretTyped = (use, host, app) =>
+                            {
+                                if (app != null && adapter != null) adapter.SecretIsForApplication = true;
+                                NoteSecretTyped(steward, actingAgentID, use, host, app);
+                            },
                         };
                         return secrets.ResolveAsync(text);
                     },

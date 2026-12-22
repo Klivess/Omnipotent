@@ -17,7 +17,7 @@ namespace Omnipotent.Tests.Demiurge
     /// recommendations). Flows run against a fake RFB server, so the physical input is real VNC
     /// traffic, while the in-container browser helper is stubbed by mode.
     /// </summary>
-    public class ComputerUseReliabilityTests
+    public partial class ComputerUseReliabilityTests
     {
         // ── stall #6: the browser service rejected every request ────────────────────────────
 

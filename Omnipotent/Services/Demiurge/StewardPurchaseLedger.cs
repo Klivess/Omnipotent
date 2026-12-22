@@ -9,8 +9,9 @@ namespace Omnipotent.Services.Demiurge
     /// reach the budget by three routes: the press that placed it (charged in code), a repeated press of
     /// the same button, and the agent's own record_money_spend before or after. Amounts themselves live
     /// in <see cref="StewardBudgetLedger"/>; this only remembers which of them are the same purchase,
-    /// which presses do not seem to have placed their order yet and so are not charged, and which pages
-    /// already had a notice about a purchase of unknown amount. A charge cannot be taken back.
+    /// which presses do not seem to have placed their order yet and so are not charged, which pages
+    /// already had a notice about a purchase of unknown amount, and which purchases Klives approved. Every
+    /// press has an ID, so an agent can say which one its record is for.
     /// Layout: Demiurge/&lt;stewardID&gt;.purchases.json, so a restart between the press and the record is covered.
     /// </summary>
     internal sealed class StewardPurchaseLedger
@@ -19,9 +20,14 @@ namespace Omnipotent.Services.Demiurge
         internal static readonly TimeSpan RecordedAheadWindow = TimeSpan.FromHours(2);
         internal static readonly TimeSpan RecordLaterWindow = TimeSpan.FromHours(24);
         internal static readonly TimeSpan NoticeWindow = TimeSpan.FromHours(12);
+        internal static readonly TimeSpan ApprovalWindow = TimeSpan.FromHours(24);
+        private static readonly TimeSpan PressRetention = TimeSpan.FromDays(14);
 
         internal sealed class Entry
         {
+            public string ID { get; set; } = "p" + Guid.NewGuid().ToString("N")[..6];
+            /// <summary>IDs of earlier tries at this order that were given to an agent.</summary>
+            public List<string> FormerIDs { get; set; } = new();
             public string AgentID { get; set; } = "";
             /// <summary>Hosts its order was pressed on, first the one it began on; empty for a bare
             /// record_money_spend. A shop that pays on a hosted page gives an order two.</summary>
@@ -38,6 +44,14 @@ namespace Omnipotent.Services.Demiurge
             public double Usd { get; set; }
             /// <summary>How much of it the budget holds: 0 while the order does not look placed.</summary>
             public double ChargedUsd { get; set; }
+            /// <summary>The part of that charged by the harness itself, which the Commander may correct once.</summary>
+            public double AutoUsd { get; set; }
+            public bool Corrected { get; set; }
+            /// <summary>It looks to have been placed, but its price could not be read: the agent has to record it.</summary>
+            public bool Unpriced { get; set; }
+            /// <summary>A press that bought nothing as far as could be told. It is no part of any order; it is kept
+            /// only so that the agent can record it if it did buy something.</summary>
+            public bool Aside { get; set; }
             /// <summary>The amount was converted from another currency, so another reading of it may differ.</summary>
             public bool Approximate { get; set; }
             public string Description { get; set; } = "";
@@ -48,6 +62,9 @@ namespace Omnipotent.Services.Demiurge
             public bool Confirmed { get; set; }
             /// <summary>The agent's own record_money_spend for it has been seen.</summary>
             public bool Recorded { get; set; }
+            /// <summary>For a bare record: the presses the agent said it is not about, by passing "new" while they
+            /// waited. Should one of them turn out to have bought something, that is charged besides.</summary>
+            public List<string> NotFor { get; set; } = new();
             /// <summary>Set while the page may still show that this press placed the order after all, or, when it is
             /// charged already, that the order is confirmed.</summary>
             public Watch? Watch { get; set; }
@@ -74,9 +91,24 @@ namespace Omnipotent.Services.Demiurge
             public bool Acted { get; set; }
         }
 
+        /// <summary>A purchase Klives approved on a card. It lets one purchase of up to that amount past the budget.</summary>
+        internal sealed class Approval
+        {
+            public string Title { get; set; } = "";
+            public double Usd { get; set; }
+            public bool Approximate { get; set; }
+            public DateTime AtUtc { get; set; }
+            /// <summary>Who is using it, and for what amount: it is used up only when that purchase is charged, so a
+            /// press the page sends back does not waste it.</summary>
+            public string? UsedBy { get; set; }
+            public double UsedUsd { get; set; }
+            public DateTime UsedAtUtc { get; set; }
+        }
+
         private sealed class Document
         {
             public List<Entry> Entries { get; set; } = new();
+            public List<Approval> Approvals { get; set; } = new();
             public Dictionary<string, DateTime> Notices { get; set; } = new(StringComparer.Ordinal);
         }
 
@@ -146,7 +178,7 @@ namespace Omnipotent.Services.Demiurge
         private static (Entry? Entry, double Due) Match(Document document, Press press, double usd, bool approximate, DateTime now, Entry? known = null)
         {
             bool Holds(Entry e) => e.ChargedUsd > 0 && SameAmount(e.ChargedUsd, usd, approximate || e.Approximate);
-            bool Open(Entry e) => e.Pressed && !e.Confirmed && now - e.AtUtc <= SameOrderWindow && SameAgent(e, press.AgentID);
+            bool Open(Entry e) => e.Pressed && !e.Aside && !e.Confirmed && now - e.AtUtc <= SameOrderWindow && SameAgent(e, press.AgentID);
             bool provider = IsPaymentProvider(press.Site);
             bool OnItsSite(Entry e) => e.Sites.Contains(press.Site)
                 && (!provider || e.Tabs.TryGetValue(press.TabID, out bool wentElsewhere) && !wentElsewhere
@@ -155,7 +187,8 @@ namespace Omnipotent.Services.Demiurge
                 ?? document.Entries.LastOrDefault(e => Open(e) && Continues(e, press, usd, approximate))
                 ?? document.Entries.LastOrDefault(e => Open(e) && OnItsSite(e));
             if (pressed != null && Holds(pressed)) return (pressed, 0);
-            var recorded = document.Entries.LastOrDefault(e => !e.Pressed && now - e.AtUtc <= RecordedAheadWindow && Holds(e));
+            var recorded = document.Entries.LastOrDefault(e => !e.Pressed && now - e.AtUtc <= RecordedAheadWindow && Holds(e)
+                && (pressed == null || !e.NotFor.Any(id => id == pressed.ID || pressed.FormerIDs.Contains(id))));
             if (recorded != null) return (recorded, 0);
             return (pressed, Math.Max(0, Math.Round(usd - (pressed?.ChargedUsd ?? 0), 2)));
         }
@@ -175,6 +208,12 @@ namespace Omnipotent.Services.Demiurge
                 return Match(LoadLocked(stewardID), press, 0, false, nowUtc).Entry is { Usd: > 0 } entry ? (entry.Usd, entry.Approximate) : null;
         }
 
+        /// <summary>Whether this press goes on with an order that was already pressed.</summary>
+        public bool HasOpenOrder(string stewardID, Press press, DateTime nowUtc)
+        {
+            lock (gate) return Match(LoadLocked(stewardID), press, 0, false, nowUtc).Entry != null;
+        }
+
         /// <summary>The order this press goes on with turned out free, or was confirmed without any page having
         /// shown an amount: its earlier press needs no more looks.</summary>
         public void Close(string stewardID, Press press, bool confirmed, DateTime nowUtc)
@@ -191,10 +230,10 @@ namespace Omnipotent.Services.Demiurge
 
         /// <summary>
         /// Books a press that spent money: runs <paramref name="charge"/> with what the budget still lacks
-        /// for this purchase, if anything. Returns that amount. <paramref name="watch"/> is the page an
+        /// for this purchase, if anything. Returns that amount and the purchase. <paramref name="watch"/> is the page an
         /// unconfirmed press left, so that a later confirmation there still closes the order.
         /// </summary>
-        public double Book(string stewardID, Press press, double usd, bool approximate, bool confirmed,
+        public (double Charged, Entry Entry) Book(string stewardID, Press press, double usd, bool approximate, bool confirmed,
             string description, DateTime nowUtc, Action<double> charge, Watch? watch = null, Entry? known = null)
         {
             lock (gate)
@@ -209,9 +248,12 @@ namespace Omnipotent.Services.Demiurge
                 entry.Pressed = true;
                 entry.Confirmed = confirmed;
                 entry.Watch = confirmed ? null : watch;
+                entry.Unpriced = false;
                 DropOtherPresses(document, entry);
                 if (due > 0)
                 {
+                    UseUpApproval(document, press.AgentID, usd, approximate, nowUtc);
+                    entry.AutoUsd = Math.Round(entry.AutoUsd + due, 2);
                     entry.Usd = usd;
                     entry.ChargedUsd = Math.Round(entry.ChargedUsd + due, 2);
                     entry.Approximate = approximate;
@@ -219,7 +261,7 @@ namespace Omnipotent.Services.Demiurge
                     entry.Recorded = false;
                 }
                 SaveLocked(stewardID, document);
-                return due;
+                return (due, entry);
             }
         }
 
@@ -250,11 +292,12 @@ namespace Omnipotent.Services.Demiurge
         {
             static bool BeganOn(Entry order, Entry other) =>
                 order.Sites.Count > 0 && !IsPaymentProvider(order.Sites[0]) && other.Sites.Contains(order.Sites[0]);
-            foreach (var other in document.Entries.Where(e => e != kept && e.Pressed && e.ChargedUsd <= 0 && SameAgent(e, kept.AgentID)
+            foreach (var other in document.Entries.Where(e => e != kept && e.Pressed && e.ChargedUsd <= 0 && !e.Unpriced && !e.Aside && SameAgent(e, kept.AgentID)
                 && (e.Tabs.Any(t => !t.Value && kept.Tabs.TryGetValue(t.Key, out bool wentElsewhere) && !wentElsewhere)
                     || BeganOn(e, kept) || BeganOn(kept, e))).ToList())
             {
                 other.Watch = null; // the caller may still hold it
+                kept.FormerIDs.AddRange(other.FormerIDs.Append(other.ID));
                 kept.Sites = other.Sites.Union(kept.Sites).ToList();
                 kept.LedTo = other.LedTo.Union(kept.LedTo).ToList();
                 foreach (var (tab, wentElsewhere) in other.Tabs) kept.Tabs.TryAdd(tab, wentElsewhere);
@@ -293,8 +336,8 @@ namespace Omnipotent.Services.Demiurge
             }
         }
 
-        /// <summary>Remembers a press that does not seem to have placed its order, without charging it.</summary>
-        public void Hold(string stewardID, Press press, double usd, bool approximate, string description, Watch watch, DateTime nowUtc)
+        /// <summary>Remembers a press that does not seem to have placed its order, without charging it. Returns its ID.</summary>
+        public string Hold(string stewardID, Press press, double usd, bool approximate, string description, Watch watch, DateTime nowUtc)
         {
             lock (gate)
             {
@@ -309,6 +352,43 @@ namespace Omnipotent.Services.Demiurge
                 entry.Watch = watch;
                 DropOtherPresses(document, entry);
                 SaveLocked(stewardID, document);
+                return entry.ID;
+            }
+        }
+
+        /// <summary>Remembers a press that looks to have placed an order whose price is not known. Returns its ID.
+        /// <paramref name="known"/> is its entry when the caller already has it.</summary>
+        public string NoteUnpriced(string stewardID, Press press, bool confirmed, string description, DateTime nowUtc, Entry? known = null)
+        {
+            lock (gate)
+            {
+                var document = LoadLocked(stewardID);
+                var entry = known ?? Match(document, press, 0, false, nowUtc).Entry;
+                if (entry != null && confirmed) (entry.Confirmed, entry.Watch) = (true, null);
+                // Next to an order that is charged already it may be that same order, so it must not stand in its place.
+                bool besideCharged = entry?.ChargedUsd > 0;
+                if (entry == null || besideCharged) document.Entries.Add(entry = new Entry { Confirmed = confirmed, Aside = besideCharged });
+                if (known == null) Track(entry, press);
+                entry.AtUtc = nowUtc;
+                entry.Pressed = entry.Unpriced = true;
+                entry.Description = description;
+                SaveLocked(stewardID, document);
+                return entry.ID;
+            }
+        }
+
+        /// <summary>Remembers a press that bought nothing as far as could be told. Returns its ID.</summary>
+        public string SetAside(string stewardID, Press press, string description, DateTime nowUtc)
+        {
+            lock (gate)
+            {
+                var document = LoadLocked(stewardID);
+                var entry = document.Entries.LastOrDefault(e => e.Aside && !e.Unpriced && e.ChargedUsd <= 0 && SameAgent(e, press.AgentID)
+                    && e.Sites.Contains(press.Site) && e.Description == description);
+                if (entry == null) document.Entries.Add(entry = new Entry { AgentID = press.AgentID, Sites = { press.Site }, Pressed = true, Aside = true, Description = description });
+                entry.AtUtc = nowUtc;
+                SaveLocked(stewardID, document);
+                return entry.ID;
             }
         }
 
@@ -362,17 +442,20 @@ namespace Omnipotent.Services.Demiurge
             }
         }
 
-        /// <summary>Remembers a spend the agent recorded itself: for a press that was not charged because
-        /// the order did not look placed, or in case it records before it presses.</summary>
-        public void RememberRecorded(string stewardID, string agentID, double usd, string description, DateTime nowUtc)
+        /// <summary>Remembers a spend the agent recorded itself: for a press of that amount that was not charged
+        /// because the order did not look placed, or in case it records before it presses. A press that is settled,
+        /// or whose amount is not known, is never taken for it. <paramref name="separate"/>: the agent said it is
+        /// for none of its presses.</summary>
+        public void RememberRecorded(string stewardID, string agentID, double usd, string description, DateTime nowUtc, bool separate = false)
         {
             lock (gate)
             {
                 var document = LoadLocked(stewardID);
-                var entry = document.Entries.LastOrDefault(e => e.Pressed && e.ChargedUsd <= 0 && nowUtc - e.AtUtc <= SameOrderWindow
-                    && string.Equals(e.AgentID, agentID, StringComparison.OrdinalIgnoreCase)
-                    && (e.Usd <= 0 || SameAmount(e.Usd, usd, e.Approximate)));
+                UseUpApproval(document, agentID, usd, false, nowUtc);
+                var held = document.Entries.Where(e => IsHeld(e, agentID, nowUtc)).ToList();
+                var entry = separate ? null : held.LastOrDefault(e => e.Usd > 0 && SameAmount(e.Usd, usd, e.Approximate));
                 if (entry == null) document.Entries.Add(entry = new Entry { AgentID = agentID, AtUtc = nowUtc });
+                if (separate) entry.NotFor = held.Select(e => e.ID).ToList();
                 entry.Usd = entry.ChargedUsd = usd;
                 entry.Approximate = false;
                 entry.Description = description;
@@ -380,6 +463,123 @@ namespace Omnipotent.Services.Demiurge
                 entry.Watch = null;
                 SaveLocked(stewardID, document);
             }
+        }
+
+        /// <summary>The purchase with this ID, or null.</summary>
+        public Entry? Find(string stewardID, string purchaseID)
+        {
+            lock (gate)
+                return LoadLocked(stewardID).Entries.LastOrDefault(e => e.Pressed
+                    && (string.Equals(e.ID, purchaseID, StringComparison.OrdinalIgnoreCase) || e.FormerIDs.Contains(purchaseID, StringComparer.OrdinalIgnoreCase)));
+        }
+
+        /// <summary>The agent's own presses that look to have placed an order nobody has put a price on yet.</summary>
+        public List<Entry> Unpriced(string stewardID, string agentID, DateTime nowUtc)
+        {
+            lock (gate)
+                return LoadLocked(stewardID).Entries.Where(e => e.Unpriced && e.ChargedUsd <= 0 && SameAgent(e, agentID)
+                    && nowUtc - e.AtUtc <= RecordLaterWindow).ToList();
+        }
+
+        /// <summary>A recent press of this agent that placed no order as far as its page showed, and is not charged.</summary>
+        private static bool IsHeld(Entry e, string agentID, DateTime nowUtc) => e.Pressed && e.ChargedUsd <= 0 && !e.Unpriced && !e.Aside
+            && !e.Confirmed && SameAgent(e, agentID) && nowUtc - e.AtUtc <= SameOrderWindow;
+
+        /// <summary>The agent's last press that placed no order as far as its page showed, if this amount could be its.</summary>
+        public Entry? HeldFor(string stewardID, string agentID, double usd, DateTime nowUtc)
+        {
+            lock (gate)
+                return LoadLocked(stewardID).Entries.LastOrDefault(e => IsHeld(e, agentID, nowUtc) && (e.Usd <= 0 || SameAmount(e.Usd, usd, true)));
+        }
+
+        /// <summary>
+        /// Puts the exact price of a purchase already made on the budget: runs <paramref name="charge"/> with what the
+        /// budget still lacks for it, and returns that. The order counts as placed from then on, so pressing again is
+        /// another purchase: a record made this way never pays for a later press.
+        /// </summary>
+        public double RecordMade(string stewardID, Entry entry, double usd, string description, DateTime nowUtc, Action<double> charge)
+        {
+            lock (gate)
+            {
+                double due = Math.Max(0, Math.Round(usd - entry.ChargedUsd, 2));
+                if (due > 0) charge(due);
+                if (entry.ChargedUsd <= 0) entry.Description = description;
+                entry.Usd = entry.ChargedUsd = Math.Round(entry.ChargedUsd + due, 2);
+                entry.Approximate = entry.Unpriced = false;
+                entry.Recorded = entry.Confirmed = true;
+                entry.Watch = null;
+                var document = LoadLocked(stewardID);
+                if (due > 0) UseUpApproval(document, entry.AgentID, usd, false, nowUtc);
+                SaveLocked(stewardID, document);
+                return due;
+            }
+        }
+
+        /// <summary>
+        /// Lowers an automatic charge to what the purchase really cost (nothing for a test order), once per purchase
+        /// and never by more than was charged automatically. Runs <paramref name="giveBack"/> with the difference and
+        /// returns it; 0 when there is nothing to correct.
+        /// </summary>
+        public double Correct(string stewardID, Entry entry, double usd, Action<double> giveBack)
+        {
+            lock (gate)
+            {
+                double back = entry.Corrected ? 0 : Math.Round(Math.Min(entry.AutoUsd, entry.ChargedUsd - usd), 2);
+                if (back < 0.01) return 0;
+                giveBack(back);
+                entry.ChargedUsd = Math.Round(entry.ChargedUsd - back, 2);
+                entry.Usd = entry.ChargedUsd;
+                entry.AutoUsd = 0;
+                entry.Corrected = entry.Recorded = entry.Confirmed = true;
+                entry.Watch = null;
+                SaveLocked(stewardID, LoadLocked(stewardID));
+                return back;
+            }
+        }
+
+        // ── purchases Klives approved ──
+
+        /// <summary>How much more a purchase may come to than was approved: the rounding, or the exchange rate.</summary>
+        private static double Cap(Approval approval, bool approximate) =>
+            Math.Max(approval.Usd + 0.01, approval.Usd * (approval.Approximate || approximate ? 1.12 : 1.01));
+
+        /// <summary>Remembers that Klives approved a purchase of this amount. <paramref name="alsoRecords"/>: the card
+        /// was the one that records the spend, which may have been done by now.</summary>
+        public void RememberApproval(string stewardID, string title, double usd, bool approximate, bool alsoRecords, DateTime nowUtc)
+        {
+            lock (gate)
+            {
+                var document = LoadLocked(stewardID);
+                if (alsoRecords && document.Entries.Any(e => e.Recorded && nowUtc - e.AtUtc <= TimeSpan.FromMinutes(2) && SameAmount(e.ChargedUsd, usd, approximate))) return;
+                document.Approvals.Add(new Approval { Title = title, Usd = usd, Approximate = approximate, AtUtc = nowUtc });
+                SaveLocked(stewardID, document);
+            }
+        }
+
+        /// <summary>Whether Klives approved a purchase of up to this amount that has not been made yet. One agent
+        /// uses an approval at a time.</summary>
+        public bool TakeApproval(string stewardID, string agentID, double usd, bool approximate, DateTime nowUtc)
+        {
+            lock (gate)
+            {
+                var document = LoadLocked(stewardID);
+                var approval = document.Approvals.Where(a => nowUtc - a.AtUtc <= ApprovalWindow && usd <= Cap(a, approximate)
+                    && (a.UsedBy == null || string.Equals(a.UsedBy, agentID, StringComparison.OrdinalIgnoreCase) || nowUtc - a.UsedAtUtc > SameOrderWindow))
+                    .MinBy(a => a.Usd);
+                if (approval == null) return false;
+                (approval.UsedBy, approval.UsedUsd, approval.UsedAtUtc) = (agentID, usd, nowUtc);
+                SaveLocked(stewardID, document);
+                return true;
+            }
+        }
+
+        /// <summary>A purchase of this amount is on the budget now: the approval it was made under, or one for the same
+        /// amount, is spent.</summary>
+        private static void UseUpApproval(Document document, string agentID, double usd, bool approximate, DateTime nowUtc)
+        {
+            var spent = document.Approvals.FirstOrDefault(a => string.Equals(a.UsedBy, agentID, StringComparison.OrdinalIgnoreCase) && SameAmount(a.UsedUsd, usd, true))
+                ?? document.Approvals.FirstOrDefault(a => nowUtc - a.AtUtc <= ApprovalWindow && SameAmount(a.Usd, usd, a.Approximate || approximate));
+            if (spent != null) document.Approvals.Remove(spent);
         }
 
         /// <summary>True the first time a page is reported in <see cref="NoticeWindow"/>.</summary>
@@ -419,7 +619,8 @@ namespace Omnipotent.Services.Demiurge
         private void SaveLocked(string stewardID, Document document)
         {
             var cutoff = DateTime.UtcNow - TimeSpan.FromDays(2);
-            document.Entries.RemoveAll(e => e.AtUtc < cutoff);
+            document.Entries.RemoveAll(e => e.AtUtc < (e.Pressed ? DateTime.UtcNow - PressRetention : cutoff));
+            document.Approvals.RemoveAll(a => a.AtUtc < cutoff);
             foreach (string key in document.Notices.Where(n => n.Value < cutoff).Select(n => n.Key).ToList()) document.Notices.Remove(key);
             string path = PathOf(stewardID);
             string tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";

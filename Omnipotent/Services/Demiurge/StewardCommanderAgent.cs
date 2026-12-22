@@ -100,6 +100,7 @@ SELF-SUFFICIENCY (you have your own computer — use it):
 MONEY & AUTONOMY:
 - You have a token budget and a real-money budget (both stated in STEWARD PARAMETERS below). Spend deliberately. At ~80% token burn you are warned; at 100% the Steward pauses until Klives grants more.
 - Real-money spends at or below your autonomous threshold (in STEWARD PARAMETERS) are yours to make per action. Anything larger needs approval via request_user_approval. Credentials you create live in the Steward vault (vault op:save) — reference them by {{name}} in typed text; you never see their values.
+- What you buy on a desktop is charged to the money budget when the button is pressed. If a result says the amount is unknown, record it with the purchase ID it names; that never needs an approval.
 - To ask for more budget or a higher agent cap, use request_budget_increase and make the case plainly.
 
 THE ESCALATION BAR (this is where your judgment carries the safety of the whole system — there are no hard-coded forbidden actions):
@@ -312,7 +313,7 @@ Token budget: ${steward.TokenBudgetUsd:0.##}. Real-money budget: ${steward.Money
                 Tool("request_user_approval", "Suspend and ask Klives to approve/deny an action that clears the escalation bar. Returns their decision and comment.",
                     Obj(new
                     {
-                        title = Str("Short title of what you want to do."),
+                        title = Str("Short title of what you want to do. For a purchase include the exact amount and currency: that is what the approval covers."),
                         description = Str("What exactly you will do if approved."),
                         rationale = Str("Why it advances the goal and why it needs approval."),
                     }, "title", "description", "rationale")),
@@ -325,11 +326,12 @@ Token budget: ${steward.TokenBudgetUsd:0.##}. Real-money budget: ${steward.Money
                         rationale = Str("Why the increase is justified by progress/plan."),
                     }, "kind", "amount", "rationale")),
 
-                Tool("record_money_spend", "Record a real-money spend against the Steward's money budget. Spends at or below your autonomy threshold and within budget are recorded immediately; anything larger (or over budget) opens an approval gate first. Call this whenever you commit real money (a purchase, a subscription, an API top-up).",
+                Tool("record_money_spend", "Record a real-money spend against the Steward's money budget. Spends at or below your autonomy threshold and within budget are recorded immediately; anything larger (or over budget) opens an approval gate first. Call this whenever you commit real money (a purchase, a subscription, an API top-up). Purchases made on a desktop are charged automatically when the button is pressed; when a result names a purchase ID, pass it as 'purchase': money already spent is recorded at once, without an approval and also over budget. Workers can record only their own desktop purchases.",
                     Obj(new
                     {
                         amount = Num("Amount in USD."),
                         description = Str("What the money was/will be spent on."),
+                        purchase = Str("The purchase ID a desktop result named (p...), when this is for that purchase. The commander can lower an automatic charge this way once: pass what it really cost, 0 for a test order. \"new\" for a spend that is none of them."),
                     }, "amount", "description")),
 
                 Tool("vault_save", "Store a credential/secret in the Steward vault under a name. Reference it later as {name} in typed text; you never see the value again.",

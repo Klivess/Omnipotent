@@ -122,6 +122,36 @@ namespace Omnipotent.Services.Demiurge
         internal static bool SaysConfirmed(string? text) => Confirmation.IsMatch(text ?? "");
         internal static bool SaysFailed(string? text) => Failure.IsMatch(text ?? "");
 
+        private static readonly Regex PurchaseIntent = new(
+            @"\b(buy(ing)?|purchas\w*|pay(ing|ment|ments)?|spend(ing)?|order(ing)?|subscri\w*|licen[cs]e\w*|renew\w*|register\w*|top(ping)?[\s-]*up|donat\w*|book(ing)?|rent(ing)?|hire|hiring|upgrad\w*|check\s?out|fund(ing)?|deposit|bid)\b",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        /// <summary>The amount of the purchase an approval card asked for, or null when it was about something else or
+        /// named none. An "Ask-first site" card approves the one input it holds back, which goes out by itself.</summary>
+        internal static Money? ApprovedPurchase(string? title, string? description)
+        {
+            if (title?.StartsWith("Ask-first site:", StringComparison.Ordinal) == true || !PurchaseIntent.IsMatch(title + "\n" + description)) return null;
+            var amount = FindTotal(title) ?? AllMoney(title).MaxBy(m => m.Usd) ?? FindTotal(description) ?? ParseMoney(description);
+            return amount is { Usd: > 0 } ? amount : null;
+        }
+
+        private static readonly Regex AlreadyPaid = new(
+            @"(?<!\b(?:be|not|been|yet|get|getting)\s)\bpaid\b(?!\s+(plans?|by|with|via|using|subscriptions?|features?|tiers?|version|monthly|annually|yearly))|\bsucceeded\b|\brefunded\b",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        /// <summary>Whether a page or a row's label tells of payments already made.</summary>
+        internal static bool TellsOfPastPayments(string? text) => AlreadyPaid.IsMatch(text ?? "") || SaysConfirmed(text);
+
+        private static readonly Regex TestBanner = new(@"^\W*(test\s+mode(\s+is\s+(on|enabled|active))?|sandbox(\s+(mode|environment))?)\W*$",
+            RegexOptions.IgnoreCase | RegexOptions.Multiline | RegexOptions.Compiled);
+
+        /// <summary>Whether a payment provider's page has its test-mode banner. Only a provider's page is believed, and
+        /// not Stripe's, whose address says it (<see cref="StewardSensitiveInputPolicy.IsTestShop"/>): any other shop
+        /// could write the words to be left off the budget.</summary>
+        internal static bool ShowsTestMode(PageView? page) =>
+            page != null && StewardSensitiveInputPolicy.HostOf(page.Url) is { } host && StewardSensitiveInputPolicy.IsPaymentProvider(host)
+            && host != "stripe.com" && !host.EndsWith(".stripe.com", StringComparison.Ordinal) && TestBanner.IsMatch(page.Text);
+
         // ── the page itself ──
 
         /// <summary>What a page showed at one moment. FocusLabel is the control Enter or Space would
@@ -142,7 +172,7 @@ namespace Omnipotent.Services.Demiurge
               const label = e => !e ? '' : clip(e.getAttribute('aria-label') || (isPress(e) ? e.value : e.innerText) || e.getAttribute('title') || '', 160).replace(/\s+/g, ' ');
               const shown = e => { const r = e.getBoundingClientRect(); return r.width > 2 && r.height > 2; };
               const all = String(document.body ? document.body.innerText : '').split('\n').map(x => clip(x, 200)).filter(Boolean);
-              const wanted = /total|due|pay|amount|charge|order|purchase|book|subscri|thank|success|confirm|declin|fail|insufficient|unable|could|donat|topped|\d/i;
+              const wanted = /total|due|pay|amount|charge|order|purchase|book|subscri|thank|success|confirm|declin|fail|insufficient|unable|could|donat|topped|paid|succeed|refund|test mode|sandbox|\d/i;
               const lines = []; let size = 0;
               for (const line of all) {
                 if (!wanted.test(line)) continue;

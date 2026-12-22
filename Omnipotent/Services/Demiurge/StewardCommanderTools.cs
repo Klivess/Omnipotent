@@ -1290,6 +1290,8 @@ namespace Omnipotent.Services.Demiurge
 
                 case "record_money_spend":
                 {
+                    // A worker's own purchases are recorded before this point; only the Commander opens an approval.
+                    if (actingAgentID != "commander") return FailedResult("'record_money_spend' for a new spend is reserved to the Commander. Report evidence and a recommended next action instead.");
                     double amount = (double?)a["amount"] ?? 0;
                     string description = (string?)a["description"] ?? "";
                     if (!double.IsFinite(amount) || amount <= 0)

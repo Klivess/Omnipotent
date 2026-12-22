@@ -32,7 +32,8 @@ public sealed class SecretResolverTests : IDisposable
             ResolveAccounts = value => registry.ResolveAccountPlaceholders(value, "steward:p1"),
             FindAccounts = service => registry.List(service),
             ReadTabs = () => { tabReads++; return Task.FromResult(StewardSensitiveInputPolicy.ParseTabs(tabs)); },
-            OnUnboundSecretTyped = (use, host) => noted.Add((use.Token, host)),
+            ReadFrontWindow = () => Task.FromResult<string?>("chromium.Chromium"),
+            OnUnboundSecretTyped = (use, host, app) => noted.Add((use.Token, host)),
         }.ResolveAsync(text);
 
     [Fact]
@@ -94,12 +95,14 @@ public sealed class SecretResolverTests : IDisposable
     }
 
     [Fact]
-    public async Task ANoteCannotMoveALoginThatNamesItsDomain()
+    public async Task ANoteAdmitsAnotherSite_AlsoForALoginThatNamesItsDomain_AndTheUseIsRecorded()
     {
         var account = Register("paypal.com");
+        string front = "[" + OtherTab.Replace("false", "true") + "]";
+        await Assert.ThrowsAsync<ArgumentException>(() => Resolve("computer_type", "{}", "{account:paypal.com/password}", front));
         registry.UpdateNotes(account.AccountID, "site: paypal.example.net");
-        await Assert.ThrowsAsync<ArgumentException>(() => Resolve("computer_type", "{}", "{account:paypal.com/password}",
-            "[" + OtherTab.Replace("false", "true") + "]"));
+        Assert.Equal("hunter2", await Resolve("computer_type", "{}", "{account:paypal.com/password}", front));
+        Assert.Equal(("{account:paypal.com/password}", "paypal.example.net"), Assert.Single(noted));
     }
 
     [Theory]

@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Runtime.Versioning;
 using System.Text.Json;
+using Omnipotent.Services.AccountRegistry;
 using Omnipotent.Services.ComputerControl;
 using Omnipotent.Services.HostControl;
 using Omnipotent.Services.KliveAgent.Models;
@@ -361,8 +362,6 @@ public sealed class KliveAgentComputer
     }
 
     private static readonly System.Text.RegularExpressions.Regex VaultToken = new(@"\{([A-Za-z0-9_\-\.]+)\}", System.Text.RegularExpressions.RegexOptions.Compiled);
-    private static readonly System.Text.RegularExpressions.Regex AccountRef = new(@"\{account:([^{}]+)\}",
-        System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled);
 
     /// <summary>
     /// The resolver one desktop call gets. A secret that would be TYPED goes only where it belongs: an
@@ -370,23 +369,29 @@ public sealed class KliveAgentComputer
     /// browser. Anywhere else — another site, a terminal, a window that is not the browser, a page whose
     /// address cannot be read — it is refused at once with what to do instead, because a page or an injected
     /// instruction can ask for {account:github.com/password} and would otherwise receive the real value.
-    /// Calls that never type (the CAPTCHA solver looking up its own key) resolve as before.
+    /// Calls that never type (the CAPTCHA solver looking up its own key) resolve as before, and so does everything
+    /// when Klives has switched the check off, as on the host desktop.
     /// </summary>
     [SupportedOSPlatform("windows")]
     private Func<string, Task<string>> SecretResolverFor(string toolName, string? argsJson, Func<ContainerToolAdapter?> adapter,
         CancellationToken ct)
     {
         if (TypingDestination(toolName, argsJson, null) == null) return ResolveSecretsAsync;
+        var noted = new HashSet<string>(StringComparer.Ordinal);   // the adapter resolves each secret, then the whole text
         Task<(string? Host, string Where)>? probe = null;   // where the call types: looked up once, checked for every secret
-        return text =>
+        return async text =>
         {
+            if (string.IsNullOrEmpty(text) || !text.Contains('{')) return text ?? string.Empty;
+            if (!await agent.GetBoolOmniSetting(HostControlManager.LoginSiteCheckSetting, defaultValue: true)) return await ResolveSecretsAsync(text);
             var vault = ResolveHost()?.Secrets;
             var registry = ResolveRegistry();
-            return ResolveForDestinationAsync(text,
+            return await ResolveForDestinationAsync(text,
                 name => vault != null && vault.Exists(name),
                 () => probe ??= ProbeTypingDestinationAsync(adapter(), TypingDestination(toolName, argsJson, DesktopContainerID)!, ct),
                 async t => vault == null ? t : (await new SecretSubstituter(vault).ResolveAsync(t)).text,
-                t => registry == null ? t : registry.ResolveAccountPlaceholders(t, "KliveAgent"));
+                t => registry == null ? t : registry.ResolveAccountPlaceholders(t, "KliveAgent"),
+                service => registry?.Store.FindByService(service) ?? Enumerable.Empty<AccountRegistry.RegisteredAccount>(),
+                (account, host) => { if (noted.Add(account.AccountID)) _ = agent.ServiceLog($"[KliveAgent] typed the login for {account.ServiceKey} ({account.Username}) on {host}, the site given in that account's notes."); });
         };
     }
 
@@ -396,7 +401,8 @@ public sealed class KliveAgentComputer
     /// a stored value may itself hold one.
     /// </summary>
     internal static async Task<string> ResolveForDestinationAsync(string? text, Func<string, bool> inVault,
-        Func<Task<(string? Host, string Where)>> probe, Func<string, Task<string>> fillVault, Func<string, string> fillAccounts)
+        Func<Task<(string? Host, string Where)>> probe, Func<string, Task<string>> fillVault, Func<string, string> fillAccounts,
+        Func<string, IEnumerable<AccountRegistry.RegisteredAccount>> accountsFor, Action<AccountRegistry.RegisteredAccount, string>? onNotedSite = null)
     {
         if (string.IsNullOrEmpty(text) || !text.Contains('{')) return text ?? string.Empty;
         if (VaultToken.Matches(text).Any(m => inVault(m.Groups[1].Value)))
@@ -406,18 +412,25 @@ public sealed class KliveAgentComputer
                 throw new InvalidOperationException($"Not typed: a saved secret may only be typed into a web page in the browser, and this is {where}. " + WhereToTypeInstead);
             text = await fillVault(text);
         }
-        foreach (string service in AccountRef.Matches(text)
-                     .Select(m => AccountRegistry.AccountRegistryStore.NormalizeService(m.Groups[1].Value.Split('/')[0]))
-                     .Where(k => k.Length > 0).Distinct(StringComparer.Ordinal))
+        var noted = new List<(AccountRegistry.RegisteredAccount Account, string Host)>();
+        foreach (var (service, username) in LoginSitePolicy.AccountRefs(text))
         {
-            var (host, where) = await probe();
-            if (host != null && HostMatchesService(host, service)) continue;
-            string belongs = !service.Contains('.') && SiteFamily(service) == null
-                ? $"the saved account '{service}' names no site I know, so there is no page it can be typed into. Its service in the account registry must be the site's real host (for example github.com); account_update cannot change it, so say in your reply that it needs correcting"
-                : $"the saved {service} credential may only be typed into {service}'s own site, and this is {where}. {WhereToTypeInstead} If {host ?? "that page"} really is this account's login site, the account's service in the registry needs correcting to that host: say so in your reply";
-            throw new InvalidOperationException($"Not typed: {belongs}.");
+            // An account the registry does not hold is left to the registry, whose own error names it.
+            foreach (var account in accountsFor(service).Where(a => username == null || string.Equals(a.Username, username, StringComparison.OrdinalIgnoreCase)))
+            {
+                var (host, where) = await probe();
+                if (host == null)
+                    throw new InvalidOperationException($"Not typed: the saved {service} login may only be typed into a web page in the browser, and this is {where}. {WhereToTypeInstead}");
+                var match = LoginSitePolicy.MatchHost(account.ServiceKey, account.Notes, host);
+                if (match == LoginSitePolicy.Match.None)
+                    throw new InvalidOperationException($"Not typed: this is the saved login for {service}, and the call would type it on {host}. {WhereToTypeInstead} "
+                        + LoginSitePolicy.WayForward(account, host, LoginSitePolicy.ByServiceAndUsername(account)));
+                if (match == LoginSitePolicy.Match.NotedSite) noted.Add((account, host));
+            }
         }
-        return fillAccounts(text);
+        string filled = fillAccounts(text);
+        foreach (var (account, host) in noted) onNotedSite?.Invoke(account, host);
+        return filled;
     }
 
     private const string WhereToTypeInstead =
@@ -483,7 +496,7 @@ public sealed class KliveAgentComputer
         if (destination.FrontWindow)
         {
             var windows = await adapter.ExecuteAsync("computer_window_state", "{}", ct);
-            if (!FrontWindowIsBrowser(windows.Text))
+            if (!FrontWindow.IsBrowser(FrontWindow.ClassOf(windows.Text)))
                 return (null, "a front window that is not known to be the web browser (a terminal or another app)");
         }
         var tabs = await adapter.ExecuteAsync("computer_browser_inspect", JsonSerializer.Serialize(new { mode = "tabs", maxItems = 50 }), ct);
@@ -492,35 +505,6 @@ public sealed class KliveAgentComputer
         if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme is not ("https" or "http") || string.IsNullOrEmpty(uri.Host))
             return (null, $"a page that is not a web site ({Trim(url, 80)})");
         return (uri.Host.ToLowerInvariant(), uri.Host.ToLowerInvariant());
-    }
-
-    private static readonly System.Text.RegularExpressions.Regex WindowLine =
-        new(@"^(?<mark>[* ])\s*id=(?<id>\S+).*?\sclass=(?<class>\S+)", System.Text.RegularExpressions.RegexOptions.Compiled);
-
-    /// <summary>
-    /// Whether the active window in a computer_window_state listing is a browser. The active-id line carries
-    /// xdotool's decimal window id and the list wmctrl's zero-padded hex ones, so they are compared as numbers;
-    /// the listing's own '*' (a text comparison, which those two forms never pass) is only the fallback.
-    /// </summary>
-    internal static bool FrontWindowIsBrowser(string? windowState)
-    {
-        var lines = (windowState ?? "").Split('\n').Select(l => l.TrimEnd('\r')).ToList();
-        long? active = lines.FirstOrDefault(l => l.StartsWith("active-id=", StringComparison.Ordinal)) is { } first
-            ? WindowId(first["active-id=".Length..]) : null;
-        var windows = lines.Select(l => WindowLine.Match(l)).Where(m => m.Success).ToList();
-        var front = active != null
-            ? windows.FirstOrDefault(m => WindowId(m.Groups["id"].Value) == active)
-            : windows.FirstOrDefault(m => m.Groups["mark"].Value == "*");
-        return front != null && System.Text.RegularExpressions.Regex.IsMatch(front.Groups["class"].Value,
-            "chrom|firefox|navigator|brave|msedge", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
-    }
-
-    private static long? WindowId(string text)
-    {
-        text = text.Trim();
-        return text.StartsWith("0x", StringComparison.OrdinalIgnoreCase)
-            ? long.TryParse(text.AsSpan(2), System.Globalization.NumberStyles.AllowHexSpecifier, null, out long hex) ? hex : null
-            : long.TryParse(text, System.Globalization.NumberStyles.None, null, out long number) ? number : null;
     }
 
     /// <summary>The URL of one tab in a computer_browser_inspect mode=tabs result: by id when one is given (null
@@ -551,90 +535,6 @@ public sealed class KliveAgentComputer
             return pick is { } p ? Str(p, "url") : null;
         }
         catch (JsonException) { return null; }
-    }
-
-    /// <summary>Services known by a bare name, and every site their one sign-in is used on. A bare name matches
-    /// nothing else: github.xyz and attacker.github.io are not GitHub.</summary>
-    private static readonly (string[] Names, string[] Hosts)[] KnownSites =
-    {
-        (new[] { "github" }, new[] { "github.com" }),
-        (new[] { "gitlab" }, new[] { "gitlab.com" }),
-        (new[] { "google", "gmail", "youtube" }, new[] { "google.com", "google.co.uk", "gmail.com", "youtube.com" }),
-        (new[] { "microsoft", "outlook", "hotmail", "xbox", "azure" }, new[] { "microsoft.com", "live.com", "microsoftonline.com", "outlook.com", "hotmail.com", "office.com", "xbox.com", "azure.com" }),
-        (new[] { "amazon" }, new[] { "amazon.com", "amazon.co.uk", "amazon.de", "amazon.fr", "amazon.it", "amazon.es", "amazon.nl", "amazon.ie", "amazon.ca", "amazon.com.au", "amazon.co.jp" }),
-        (new[] { "ebay" }, new[] { "ebay.com", "ebay.co.uk", "ebay.de" }),
-        (new[] { "apple", "icloud" }, new[] { "apple.com", "icloud.com" }),
-        (new[] { "facebook", "meta" }, new[] { "facebook.com", "meta.com" }),
-        (new[] { "instagram" }, new[] { "instagram.com" }),
-        (new[] { "twitter", "x" }, new[] { "x.com", "twitter.com" }),
-        (new[] { "reddit" }, new[] { "reddit.com" }),
-        (new[] { "discord" }, new[] { "discord.com", "discordapp.com" }),
-        (new[] { "tumblr" }, new[] { "tumblr.com" }),
-        (new[] { "wordpress" }, new[] { "wordpress.com" }),
-        (new[] { "pinterest" }, new[] { "pinterest.com", "pinterest.co.uk" }),
-        (new[] { "tiktok" }, new[] { "tiktok.com" }),
-        (new[] { "linkedin" }, new[] { "linkedin.com" }),
-        (new[] { "twitch" }, new[] { "twitch.tv" }),
-        (new[] { "roblox" }, new[] { "roblox.com" }),
-        (new[] { "steam" }, new[] { "steampowered.com", "steamcommunity.com" }),
-        (new[] { "csfloat" }, new[] { "csfloat.com" }),
-        (new[] { "openrouter" }, new[] { "openrouter.ai" }),
-        (new[] { "openai", "chatgpt" }, new[] { "openai.com", "chatgpt.com" }),
-        (new[] { "huggingface" }, new[] { "huggingface.co" }),
-        (new[] { "kraken" }, new[] { "kraken.com" }),
-        (new[] { "binance" }, new[] { "binance.com" }),
-        (new[] { "coinbase" }, new[] { "coinbase.com" }),
-        (new[] { "paypal" }, new[] { "paypal.com" }),
-        (new[] { "stripe" }, new[] { "stripe.com" }),
-        (new[] { "cloudflare" }, new[] { "cloudflare.com" }),
-        (new[] { "spotify" }, new[] { "spotify.com" }),
-        (new[] { "netflix" }, new[] { "netflix.com" }),
-        (new[] { "dropbox" }, new[] { "dropbox.com" }),
-        (new[] { "notion" }, new[] { "notion.so", "notion.com" }),
-        (new[] { "yahoo" }, new[] { "yahoo.com" }),
-        (new[] { "proton", "protonmail" }, new[] { "proton.me", "protonmail.com" }),
-    };
-
-    /// <summary>Hosts under which strangers get a subdomain (or publish pages): only the host itself counts as
-    /// the site.</summary>
-    private static readonly HashSet<string> SharedHosts = new(StringComparer.Ordinal)
-    {
-        "tumblr.com", "wordpress.com", "blogspot.com", "substack.com", "medium.com", "itch.io", "github.io", "gitlab.io",
-        "netlify.app", "vercel.app", "pages.dev", "workers.dev", "herokuapp.com", "web.app", "firebaseapp.com",
-        "azurewebsites.net", "cloudfront.net", "amazonaws.com", "glitch.me", "replit.app", "repl.co", "weebly.com",
-        "wixsite.com", "neocities.org", "carrd.co", "myshopify.com",
-    };
-    private static readonly HashSet<string> StrangersPages = new(StringComparer.Ordinal)
-    {
-        "sites.google.com", "docs.google.com", "script.google.com",
-    };
-
-    /// <summary>The known sites a service key (a bare name, or one of their hosts) signs in to, or null.</summary>
-    private static string[]? SiteFamily(string key) =>
-        KnownSites.FirstOrDefault(site => site.Names.Contains(key, StringComparer.Ordinal) || site.Hosts.Contains(key, StringComparer.Ordinal)).Hosts;
-
-    /// <summary>
-    /// Whether a page host belongs to an account's service key (as the registry normalises it): the same host,
-    /// a subdomain of it, its parent ("accounts.google.com" on google.com), or another site of the same known
-    /// sign-in ("gmail.com" on accounts.google.com). A bare name ("github") matches only the sites listed for it.
-    /// </summary>
-    internal static bool HostMatchesService(string host, string serviceKey)
-    {
-        static string Clean(string? name)
-        {
-            name = (name ?? "").Trim().TrimEnd('.').ToLowerInvariant();
-            return name.StartsWith("www.", StringComparison.Ordinal) ? name[4..] : name;
-        }
-        host = Clean(host);
-        string key = Clean(serviceKey);
-        if (host.Length == 0 || key.Length == 0) return false;
-        if (host == key) return true;
-        if (StrangersPages.Contains(host)) return false;
-        static bool Covers(string site, string host) =>
-            host == site || (!SharedHosts.Contains(site) && host.EndsWith("." + site, StringComparison.Ordinal));
-        if (SiteFamily(key) is { } sites && sites.Any(site => Covers(site, host))) return true;
-        return key.Contains('.')
-            && (Covers(key, host) || (host.Contains('.') && key.EndsWith("." + host, StringComparison.Ordinal)));
     }
 
     internal static ComputerToolResult Map(ContainerToolAdapter.ContainerToolResult result)

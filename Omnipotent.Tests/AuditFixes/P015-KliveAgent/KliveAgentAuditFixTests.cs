@@ -1,5 +1,6 @@
 using System.Drawing;
 using System.Reflection;
+using Omnipotent.Services.AccountRegistry;
 using Omnipotent.Services.Demiurge.Containers;
 using Omnipotent.Services.HostControl;
 using Omnipotent.Services.KliveAgent;
@@ -593,9 +594,10 @@ public sealed class ComputerSecretTypingTests
     [InlineData("sites.google.com", "google", false)]
     [InlineData("attacker.tumblr.com", "tumblr.com", false)]
     [InlineData("www.tumblr.com", "tumblr", true)]
-    [InlineData("somebank.com", "somebank", false)]
+    [InlineData("somebank.com", "somebank", true)]
+    [InlineData("somebank.example.net", "somebank", false)]
     public void AnAccountIsTypedOnlyIntoItsOwnSite(string host, string service, bool matches) =>
-        Assert.Equal(matches, KliveAgentComputer.HostMatchesService(host, service));
+        Assert.Equal(matches, LoginSitePolicy.AccountMatchesHost(service, null, host));
 
     [Fact]
     public void TheTypedIntoTab_IsReadFromTheTabsInspection()
@@ -628,13 +630,13 @@ public sealed class ComputerSecretTypingTests
     [InlineData("99", false)]
     [InlineData("", false)]
     public void TheFrontWindow_IsFoundByItsNumber(string active, bool browser) =>
-        Assert.Equal(browser, KliveAgentComputer.FrontWindowIsBrowser(string.Format(RealWindows, active)));
+        Assert.Equal(browser, FrontWindow.IsBrowser(FrontWindow.ClassOf(string.Format(RealWindows, active))));
 
     [Fact]
     public void WithoutAnActiveId_TheStarredLineCounts()
     {
-        Assert.True(KliveAgentComputer.FrontWindowIsBrowser("active-id=\n* id=0x1 desktop=0 x=0 y=0 w=1 h=1 class=chromium.Chromium title=GitHub"));
-        Assert.False(KliveAgentComputer.FrontWindowIsBrowser("Desktop is 1280x800px."));
+        Assert.True(FrontWindow.IsBrowser(FrontWindow.ClassOf("active-id=\n* id=0x1 desktop=0 x=0 y=0 w=1 h=1 class=chromium.Chromium title=GitHub")));
+        Assert.False(FrontWindow.IsBrowser(FrontWindow.ClassOf("Desktop is 1280x800px.")));
     }
 
     private static string Ref(string tab) => "kref1_" + Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(
@@ -683,7 +685,8 @@ public sealed class ComputerSecretTypingTests
         KliveAgentComputer.ResolveForDestinationAsync(text, name => vault?.ContainsKey(name) == true,
             () => { probed?.Invoke(); return Task.FromResult((host, host ?? "a terminal")); },
             t => Task.FromResult(vault!.Aggregate(t, (all, v) => all.Replace("{" + v.Key + "}", v.Value))),
-            t => t.Replace("{account:github.com/password}", "gh-secret").Replace("{account:reddit.com/password}", "rd-secret"));
+            t => t.Replace("{account:github.com/password}", "gh-secret").Replace("{account:reddit.com/password}", "rd-secret"),
+            service => new[] { new RegisteredAccount { ServiceKey = service, Username = "me" } });
 
     [Fact]
     public async Task EverySecretInATextIsChecked_NotOnlyTheFirst()
@@ -714,8 +717,8 @@ public sealed class ComputerSecretTypingTests
         Assert.Contains("attacker.example", wrongSite);
         Assert.Contains("tabIndex", wrongSite);
         Assert.Contains("op=fill", wrongSite);
-        string unknownName = (await Assert.ThrowsAsync<InvalidOperationException>(() => Fill("{account:somebank/password}", "somebank.com"))).Message;
-        Assert.Contains("real host", unknownName);
+        string unknownName = (await Assert.ThrowsAsync<InvalidOperationException>(() => Fill("{account:somebank/password}", "somebank.example.net"))).Message;
+        Assert.Contains("account_update service=\"somebank\" username=\"me\" notes=\"site: <domain>\"", unknownName);
 
         int probes = 0;
         Assert.Equal("a {b} c", await Fill("a {b} c", null, null, () => probes++));

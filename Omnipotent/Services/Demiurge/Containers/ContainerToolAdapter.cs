@@ -78,6 +78,10 @@ namespace Omnipotent.Services.Demiurge.Containers
             }
         }
 
+        /// <summary>Set when a secret of this call was released for the application window in front of the browser. No
+        /// site check allowed the page behind it, so typing never reads or fills that page's fields then.</summary>
+        internal bool SecretIsForApplication { get; set; }
+
         private readonly TimeSpan visualGateWait;
         private readonly string containerID;
         private readonly string? agentID;
@@ -2021,17 +2025,19 @@ namespace Omnipotent.Services.Demiurge.Containers
         /// field (focus taken by a browser bubble or another window) are re-entered once through the
         /// browser into that same field; keystrokes the page received but refused are reported, never
         /// retried. Secrets are compared by hash only. Neither the literal nor the substituted text is
-        /// ever placed in a result or event.
+        /// ever placed in a result or event. A secret released for an application's own window is not
+        /// checked at all: the field that has focus in the page behind it is not where it was typed.
         /// </summary>
         private async Task<ContainerToolResult> TypeAsync(JsonElement a, CancellationToken ct)
         {
             var resolved = await ResolveSecretsTrackedAsync(Str(a, "text") ?? string.Empty);
             string text = resolved.Text;
             bool secret = resolved.Secrets.Count > 0;
+            bool forApplication = secret && SecretIsForApplication;
             byte[]? before = RecentFrameJpeg();
             string nonce = NewNonce();
             var pre = text.Length == 0 ? null : await PreflightAsync("type", null, null, nonce, ct);
-            if (ComputerInputGuard.FocusProblem(pre, text.Length, Bool(a, "force")) is { } problem)
+            if (ComputerInputGuard.FocusProblem(pre, text.Length, forApplication || Bool(a, "force")) is { } problem)
                 return ContainerToolResult.Fail(problem, ContainerToolFailureKind.Semantic);
 
             var notes = new List<string>();
@@ -2044,7 +2050,9 @@ namespace Omnipotent.Services.Demiurge.Containers
                 await (human.Enabled ? human.TypeTextAsync(text, ct, typing.Expect) : input.TypeTextAsync(text, typingDelayMs, ct));
             await Task.Delay(actionSettleMs, ct);
 
-            if (pre?.Focus is { Kind: "editable" } focus && pre.Armed.Count > 0)
+            if (forApplication)
+                notes.Add("It went to the application window in front, where it cannot be checked by itself: look at the window before continuing.");
+            else if (pre?.Focus is { Kind: "editable" } focus && pre.Armed.Count > 0)
             {
                 bool hidden = secret || focus.Password;
                 var expectation = hidden

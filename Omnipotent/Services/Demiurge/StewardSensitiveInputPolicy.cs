@@ -1,3 +1,4 @@
+using System.Net;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -10,7 +11,7 @@ namespace Omnipotent.Services.Demiurge
     /// Code-side reading of the two desktop inputs that can cost Klives a login or money, whatever the
     /// model decides to call them: a stored login typed into a page, and a click, key or script that
     /// commits a purchase. Nothing here ever asks Klives: a login aimed at the wrong site is refused with
-    /// what to do instead (<see cref="StewardSecretResolver"/>), and a purchase is charged to the
+    /// what to do instead (<see cref="StewardSecretResolver"/>; which site is right is <see cref="LoginSitePolicy"/>), and a purchase is charged to the
     /// Steward's money budget, stopping only when the budget is reached (<see cref="StewardPurchaseLedger"/>).
     /// Pure functions, so the rules are testable without a desktop.
     /// </summary>
@@ -51,87 +52,6 @@ namespace Omnipotent.Services.Demiurge
             return found.DistinctBy(x => x.Token, StringComparer.Ordinal).ToList();
         }
 
-        /// <summary>Public suffixes of more than one label that sign-in pages really use: country
-        /// second levels, and hosting domains where every subdomain belongs to somebody else.</summary>
-        private static readonly HashSet<string> SharedSuffixes = new(StringComparer.Ordinal)
-        {
-            "github.io", "gitlab.io", "pages.dev", "workers.dev", "web.app", "firebaseapp.com", "herokuapp.com",
-            "vercel.app", "netlify.app", "onrender.com", "fly.dev", "azurewebsites.net", "cloudfront.net",
-            "amazonaws.com", "blogspot.com", "wordpress.com", "tumblr.com", "myshopify.com", "wixsite.com",
-            "weebly.com", "webflow.io", "ngrok.io", "ngrok.app", "ngrok-free.app", "trycloudflare.com",
-            "repl.co", "replit.app", "glitch.me", "surge.sh", "neocities.org", "itch.io", "duckdns.org",
-            "substack.com", "carrd.co", "notion.site", "framer.app", "r2.dev", "sites.google.com",
-        };
-
-        private static readonly HashSet<string> CountrySecondLevels = new(StringComparer.Ordinal)
-        { "co", "com", "org", "net", "gov", "ac", "edu", "ne", "or", "go", "gob", "nhs", "ltd", "plc", "me", "sch" };
-
-        /// <summary>One company signing in on several domains: a login for any of them belongs to all.</summary>
-        private static readonly string[][] SignInFamilies =
-        {
-            new[] { "google.com", "gmail.com", "youtube.com", "googlemail.com", "blogger.com" },
-            new[] { "microsoft.com", "live.com", "outlook.com", "hotmail.com", "microsoftonline.com", "office.com", "xbox.com", "skype.com", "azure.com", "bing.com" },
-            new[] { "x.com", "twitter.com" },
-            new[] { "facebook.com", "meta.com", "messenger.com", "instagram.com", "threads.net", "threads.com" },
-            new[] { "atlassian.com", "trello.com", "bitbucket.org", "atlassian.net" },
-            new[] { "apple.com", "icloud.com" },
-            new[] { "openai.com", "chatgpt.com" },
-            new[] { "steampowered.com", "steamcommunity.com" },
-            new[] { "epicgames.com", "unrealengine.com" },
-            new[] { "discord.com", "discord.gg", "discordapp.com" },
-            new[] { "amazon.com", "amazon.co.uk", "amazon.de", "amazon.fr", "amazon.es", "amazon.it", "amazon.ca", "amazon.com.au", "amazon.co.jp", "amazon.nl", "audible.com" },
-            new[] { "ebay.com", "ebay.co.uk", "ebay.de", "ebay.fr", "ebay.com.au", "ebay.ca", "ebay.it", "ebay.es" },
-        };
-
-        /// <summary>The domain one owner controls: "login.shop.co.uk" → "shop.co.uk",
-        /// "me.github.io" → "me.github.io". The host itself when it has no dot or is an address.</summary>
-        internal static string SiteOf(string host)
-        {
-            string h = host.Trim().Trim('.').ToLowerInvariant();
-            if (Uri.CheckHostName(h) is UriHostNameType.IPv4 or UriHostNameType.IPv6) return h;
-            string[] labels = h.Split('.');
-            if (h.StartsWith("www.", StringComparison.Ordinal) && labels.Length > 2) return SiteOf(h[4..]);
-            if (labels.Length <= 2) return h;
-            int keep = labels[^1].Length == 2 && CountrySecondLevels.Contains(labels[^2]) ? 3 : 2;
-            for (int take = 2; take <= labels.Length; take++)
-                if (SharedSuffixes.Contains(string.Join('.', labels[^take..]))) keep = take + 1;
-            return string.Join('.', labels[^Math.Min(keep, labels.Length)..]);
-        }
-
-        /// <summary>
-        /// Whether a stored login may be typed on this host: the page belongs to the same site as the
-        /// account (or to another sign-in domain of the same company). An account registered under a bare
-        /// name ("paypal") counts as that name's .com, or as the site named in its notes
-        /// (<see cref="NotedSite"/>); sharing the word is not enough — paypal.example.net does too.
-        /// </summary>
-        internal static bool AccountMatchesHost(string? serviceKey, string? host, string? notedSite = null)
-        {
-            if (string.IsNullOrWhiteSpace(serviceKey) || string.IsNullOrWhiteSpace(host)) return false;
-            string service = serviceKey.Trim().Trim('.').ToLowerInvariant();
-            string h = host.Trim().TrimEnd('.').ToLowerInvariant();
-            if (h == service) return true;
-            if (service.Contains('.')) return SameOwner(service, h);
-            string word = new(service.Where(char.IsLetterOrDigit).ToArray());
-            return word.Length > 0 && SameOwner(word + ".com", h)
-                || notedSite != null && SameOwner(notedSite, h);
-        }
-
-        private static bool SameOwner(string a, string b)
-        {
-            string siteA = SiteOf(a), siteB = SiteOf(b);
-            return siteA == siteB || SignInFamilies.Any(f => f.Contains(siteA) && f.Contains(siteB));
-        }
-
-        private static readonly Regex SiteNote = new(@"(?:^|[\s;,(])site:\s*(?:https?://)?([a-z0-9][a-z0-9.-]*\.[a-z0-9-]{2,})", RegexOptions.IgnoreCase | RegexOptions.Compiled);
-
-        /// <summary>The real site of an account registered under a bare name, from a "site: example.com"
-        /// entry in its notes. Never read for an account whose service already names a domain.</summary>
-        internal static string? NotedSite(string? notes)
-        {
-            var match = SiteNote.Match(notes ?? "");
-            return match.Success ? match.Groups[1].Value.Trim('.').ToLowerInvariant() : null;
-        }
-
         internal static string? HostOf(string? url) =>
             Uri.TryCreate(url, UriKind.Absolute, out var uri) && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps)
                 ? uri.Host.ToLowerInvariant()
@@ -149,6 +69,52 @@ namespace Omnipotent.Services.Demiurge
 
         internal static bool IsPaymentProvider(string? host) =>
             PaymentProviders.Any(p => host == p || host?.EndsWith("." + p, StringComparison.Ordinal) == true);
+
+        /// <summary>Where payment providers run their test modes. Exact names: a provider can give a shop
+        /// a name like "sandbox.provider.com" of its own.</summary>
+        private static readonly string[] ProviderTestHosts =
+        {
+            "sandbox.paypal.com", "sandbox-checkout.paddle.com", "sandbox-buy.paddle.com", "sandbox-vendors.paddle.com", "sandbox-pay.paddle.io",
+            "sandbox.squareup.com", "squareupsandbox.com", "sandbox.square.link", "sandbox.braintreegateway.com", "sandbox.braintree-api.com",
+            "checkoutshopper-test.adyen.com", "test.adyen.com", "ca-test.adyen.com", "playground.klarna.com", "sandbox.checkout.com",
+            "sandbox.gocardless.com", "pay-sandbox.gocardless.com", "manage-sandbox.gocardless.com", "secure-test.worldpay.com", "try.access.worldpay.com",
+            "sandbox.opayo.eu", "test.sagepay.com", "test.authorize.net", "sandbox.authorize.net", "testsecureacceptance.cybersource.com",
+            "sandbox.2checkout.com", "secure.snd.payu.com", "test.payu.in", "sandbox.trustly.com", "test.trustly.com", "sandbox.afterpay.com",
+            "portal.sandbox.afterpay.com", "sandbox.affirm.com", "sandbox.sezzle.com", "sandbox.venmo.com", "test.bitpay.com", "sandbox.cash.app",
+            "test.onfastspring.com",
+        };
+
+        /// <summary>
+        /// A page whose shop takes no real money: one on this machine or a private network (the Steward's own site
+        /// under development), or a payment provider's test mode. Judged by the address alone, which a shop cannot
+        /// fake; a page that merely says "test" is a real one.
+        /// </summary>
+        internal static bool IsTestShop(string? url)
+        {
+            if (IsTestPayment(url)) return true;
+            if (HostOf(url) is not { } host) return false;
+            host = host.Trim('[', ']', '.');
+            if (IPAddress.TryParse(host, out var address))
+            {
+                if (address.IsIPv4MappedToIPv6) address = address.MapToIPv4();
+                if (IPAddress.IsLoopback(address) || address.Equals(IPAddress.Any) || address.Equals(IPAddress.IPv6Any)) return true;
+                byte[] b = address.GetAddressBytes();
+                return b.Length == 4
+                    ? b[0] == 10 || b[0] == 172 && b[1] is >= 16 and <= 31 || b[0] == 192 && b[1] == 168 || b[0] == 169 && b[1] == 254
+                    : (b[0] & 0xFE) == 0xFC || address.IsIPv6LinkLocal;
+            }
+            // A name without a dot is another container, or a machine on the local network.
+            return !host.Contains('.') || new[] { ".localhost", ".local", ".test", ".internal" }.Any(end => host.EndsWith(end, StringComparison.Ordinal));
+        }
+
+        /// <summary>A payment page in a provider's test mode, by its address.</summary>
+        internal static bool IsTestPayment(string? url)
+        {
+            if (HostOf(url) is not { } host) return false;
+            if (ProviderTestHosts.Any(p => host == p || host.EndsWith("." + p, StringComparison.Ordinal))) return true;
+            return (host == "stripe.com" || host.EndsWith(".stripe.com", StringComparison.Ordinal))
+                && new Uri(url!).AbsolutePath.Split('/').Any(part => part == "test" || part.StartsWith("test_", StringComparison.Ordinal) || part.StartsWith("cs_test_", StringComparison.Ordinal));
+        }
 
         // ── which page a call acts on ──
 
@@ -236,22 +202,48 @@ namespace Omnipotent.Services.Demiurge
 
         private static readonly string[] CheckoutHostPrefixes = { "checkout.", "pay.", "payment.", "payments.", "billing.", "buy." };
 
+        /// <summary>Words an address also has where payments are only listed: a shop owner's dashboard, old invoices.</summary>
+        private static readonly HashSet<string> ListingWords = new(StringComparer.Ordinal) { "payment", "payments", "billing" };
+
         /// <summary>A page whose clicks can commit a payment: a checkout, payment or billing page.</summary>
-        internal static bool IsCheckoutUrl(string? url)
+        internal static bool IsCheckoutUrl(string? url) => CheckoutWords(url).Any();
+
+        /// <summary>A page that is a checkout by its address only through a word like "payments", so it may just list them.</summary>
+        internal static bool MayOnlyListPayments(string? url)
+        {
+            var words = CheckoutWords(url).ToList();
+            return words.Count > 0 && words.All(ListingWords.Contains);
+        }
+
+        /// <summary>The parts of an address that make it a checkout.</summary>
+        private static IEnumerable<string> CheckoutWords(string? url)
         {
             if (!Uri.TryCreate(url, UriKind.Absolute, out var uri)
-                || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps)) return false;
+                || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps)) yield break;
             string host = uri.Host.ToLowerInvariant();
             if (host.StartsWith("www.", StringComparison.Ordinal)) host = host[4..];
-            if (CheckoutHostPrefixes.Any(p => host.StartsWith(p, StringComparison.Ordinal))) return true;
+            if (CheckoutHostPrefixes.FirstOrDefault(p => host.StartsWith(p, StringComparison.Ordinal)) is { } prefix) yield return prefix.TrimEnd('.');
             foreach (string raw in uri.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries))
             {
                 string segment = Uri.UnescapeDataString(raw).ToLowerInvariant();
                 if (segment.StartsWith("checkout", StringComparison.Ordinal) || CheckoutPathSegments.Contains(segment))
-                    return true;
+                    yield return segment;
             }
-            return false;
         }
+
+        private static readonly Regex StepWords = new(
+            @"^\W*(subscribe|confirm|continue|submit|start\s+(my\s+|your\s+)?(free\s+)?(trial|plan)|pay|proceed|upgrade|renew|activate|buy|order|purchase|top\s+up|add\s+funds)\b",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        /// <summary>A control that takes a payment one step further, where the label alone does not commit it.</summary>
+        internal static bool IsPaymentStep(string? label) => StepWords.IsMatch(label ?? "");
+
+        private static readonly Regex LookWords = new(@"\b(view|see|show|open|details?|invoices?|receipts?|statements?|history|download|export|print)\b|\d",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        /// <summary>A control that reads like one row of a list or a link to it, or that has no name. Not one whose
+        /// label could not be read (null).</summary>
+        internal static bool OnlyLooks(string? label) => label != null && !IsPaymentStep(label) && (label.Trim().Length == 0 || LookWords.IsMatch(label));
 
         /// <summary>How surely a control's label is the one that spends the money.</summary>
         internal enum PurchaseLabel
@@ -329,6 +321,13 @@ namespace Omnipotent.Services.Demiurge
         {
             (string?)args["name"], (string?)args["text"], (string?)args["label"], (string?)args["testId"], (string?)args["css"], (string?)args["selector"],
         };
+
+        /// <summary>The words a click names its control by, or null when it names none.</summary>
+        internal static string? NamedTarget(string toolName, JObject args) =>
+            toolName is "computer_click_text" or "computer_click_browser_control"
+                || toolName == "computer_browser_action" && Lower(args["op"]) == "click"
+                || toolName == "computer_cdp" && Lower(args["action"]) == "click"
+                ? TargetLabels(args).Take(3).FirstOrDefault(label => !string.IsNullOrWhiteSpace(label)) : null;
 
         /// <summary>True for a click that picks its control through the browser helper, so the helper
         /// can also say what that control is called before it is pressed.</summary>
