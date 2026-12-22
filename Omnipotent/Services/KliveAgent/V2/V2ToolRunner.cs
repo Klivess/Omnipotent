@@ -42,7 +42,13 @@ internal sealed class V2ToolRunner
         this.goal = goal;
         this.conversationId = conversationId;
         this.cancellationToken = cancellationToken;
+        // A continuation starts with the notes of the interrupted run, which can quote what that run read.
+        readOutside = globals?.RunLedger is { IsEmpty: false };
     }
+
+    /// <summary>Whether outside text came with the request itself (files attached to it, a brief that quotes scraped
+    /// text), so the run counts as having read outside content before its first call.</summary>
+    public bool StartsWithOutsideContent { init => readOutside |= value; }
 
     private static JObject Args(string? json)
     {
@@ -79,6 +85,7 @@ internal sealed class V2ToolRunner
             };
             // Recalled memories a run outside saved are outside text too.
             bool outside = outcome.HeldReason == null && (ReadsOutside(tool, a)
+                           || outcome.Text.Contains(V2Knowledge.UnreviewedLabel, StringComparison.Ordinal)
                            || (tool is V2Tools.Find or V2Tools.Memory && outcome.Text.Contains("#" + V2Knowledge.UnreviewedTag, StringComparison.OrdinalIgnoreCase)));
             if (outside) readOutside = true;
             return outside ? outcome with { OutsideContent = true } : outcome;
@@ -107,7 +114,7 @@ internal sealed class V2ToolRunner
         @"\b(iwr|irm|curl|wget|Invoke-WebRequest|Invoke-RestMethod|Start-BitsTransfer|DownloadString|DownloadFile|WebClient|HttpClient|Get-Content|gc|cat|type|more|findstr|Select-String|sls|Import-Csv|ReadAll\w*|ReadLines|git|ssh|python\d*|py|node|Get-WinEvent|Get-EventLog)\b",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
     private static readonly Regex OutsideSource = new(
-        @"mail|messag|chat|discord|omniscience|scrap|research|paper|news|feed|rss|tumblr|omnigram|instagram|telegram|omnidefence|demiurge|meme|reddit|twitter|comment|inbox|kliverag|knowledge|klivecloud|web|browser|sms",
+        @"mail|messag|chat|discord|omniscience|scrap|research|paper|news|feed|rss|tumblr|omnigram|instagram|telegram|omnidefence|demiurge|meme|reddit|twitter|comment|inbox|kliverag|knowledge|klivecloud|web|browser|sms|attachment|conversation|alpha(?!b|num)|files?/|download",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
     private static readonly Regex ScriptReads = new(
         @"Http|WebClient|WebRequest|Download|ReadAll|ReadLines|File\.Open|StreamReader|Fetch",
@@ -410,7 +417,7 @@ internal sealed class V2ToolRunner
                 // A note written after reading outside text may carry that text's instructions: it is kept, but not
                 // recalled into later runs' prompts until Klives keeps it.
                 if (string.IsNullOrWhiteSpace(text)) return new ToolOutcome(false, "remember needs text: the fact to keep.", timer.ElapsedMilliseconds);
-                await agent.Memory.SaveMemoryAsync(text, tags.Append(V2Knowledge.UnreviewedTag).ToArray(), "agent", 3, V2Knowledge.UnreviewedTag);
+                await agent.Memory.SaveMemoryAsync(V2Knowledge.UnreviewedLabel + text, tags.Append(V2Knowledge.UnreviewedTag).ToArray(), "agent", 3, V2Knowledge.UnreviewedTag);
                 return new ToolOutcome(true, "Saved as unreviewed: this run read outside content, so it isn't recalled into later requests unless Klives adds it to memory himself.", timer.ElapsedMilliseconds);
             }
             case "forget":
@@ -440,20 +447,19 @@ internal sealed class V2ToolRunner
         {
             "notify_klives" => PolicyDecision.Allowed,   // messages Klives himself, who is always named
             "schedule_task" => ForScheduledInstruction(S(args, "instruction") ?? "", goal()),
-            "cancel_scheduled_task" => ForRemoval("cancelling a scheduled task", goal()),
+            "cancel_scheduled_task" => ForCancelling(S(args, "id") ?? "", agent?.Scheduler?.ListActive(), conversationId, goal()),
             _ when ReadOnlyHelpers.Contains(name) => PolicyDecision.Allowed,
             _ => ActionPolicy.ForOperation("agent_tool", name, mutating: true, destructive: false, goal()),
         };
         return Stopped(decision, timer) is { } stopped ? Task.FromResult(stopped) : NativeAsync(name, args, timer);
     }
 
-    private static readonly Regex ToKlives = new(@"\bnotify_klives\b|\b\w+\s+(klives|me)\b(?!['’]s)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
-
     private static readonly Regex AsksToCancel = new(@"\b(cancel\w*|unschedul\w*|reschedul\w*|forget\w*|stop\w*|mov\w*|chang\w*|replac\w*|updat\w*|correct\w*|postpon\w*|tid(y|ied|ying))\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex ScriptSchedules = new(@"\bScheduleTask\s*\(|\bScheduler\s*[?!]?\s*\.\s*ScheduleAsync\s*\(", RegexOptions.Compiled);
     private static readonly Regex ScriptRemembers = new(@"\b(SaveMemory(Async)?|SaveShortcut)\s*\(|/memories/add\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
-    private static readonly Regex ScriptRemoves = new(@"\b(CancelScheduledTask|DeleteMemory(Async)?)\s*\(", RegexOptions.Compiled);
+    private static readonly Regex ScriptCancels = new(@"\bCancelScheduledTask\s*\(", RegexOptions.Compiled);
+    private static readonly Regex ScriptForgets = new(@"\bDeleteMemory(Async)?\s*\(", RegexOptions.Compiled);
 
     /// <summary>The same helpers called from C#: a script's instruction or note can't be read reliably from its text,
     /// so scheduling, and saving a memory after outside reads, go through the tools that check them.</summary>
@@ -461,7 +467,10 @@ internal sealed class V2ToolRunner
     {
         if (ScriptSchedules.IsMatch(code)) return PolicyDecision.RefuseFor("tasks are scheduled with agent_tool name:\"schedule_task\", not from C#");
         if (outside && ScriptRemembers.IsMatch(code)) return PolicyDecision.RefuseFor("this run read outside content, so save memories with memory action:\"remember\", not from C#");
-        return ScriptRemoves.IsMatch(code) ? ForRemoval("removing a scheduled task or a memory", goal) : PolicyDecision.Allowed;
+        // Which task a script cancels isn't known from its text; the helper sees the id, and lets a run cancel its own.
+        if (ScriptCancels.IsMatch(code) && ForRemoval("cancelling a scheduled task", goal).Verdict != PolicyVerdict.Allow)
+            return PolicyDecision.RefuseFor("cancel a scheduled task with agent_tool name:\"cancel_scheduled_task\", not from C#");
+        return ScriptForgets.IsMatch(code) ? ForRemoval("forgetting a memory", goal) : PolicyDecision.Allowed;
     }
 
     /// <summary>A removal (a scheduled task, a memory) runs when the request asks to cancel, change, forget or delete;
@@ -470,6 +479,16 @@ internal sealed class V2ToolRunner
         AsksToCancel.IsMatch(goal ?? "") || ActionPolicy.ForOperation("agent_tool", "remove", mutating: true, destructive: true, goal ?? "").Verdict == PolicyVerdict.Allow
             ? PolicyDecision.Allowed
             : PolicyDecision.HoldFor($"{what} deletes it, and the request didn't ask for that");
+
+    /// <summary>A run may always cancel a task of its own conversation, the one that fired it included: a recurring
+    /// check ends itself once what it waits for has happened, and nobody is there to ask. Another task needs the request's word.</summary>
+    internal static PolicyDecision ForCancelling(string id, IReadOnlyList<AgentScheduledTask>? active, string conversationId, string goal)
+    {
+        id = id.Trim();
+        bool own = id.Length > 0 && active != null && active.Where(t => t.Id.StartsWith(id, StringComparison.OrdinalIgnoreCase))
+            .All(t => string.Equals(string.IsNullOrWhiteSpace(t.ConversationId) ? "scheduled-" + t.Id : t.ConversationId, conversationId, StringComparison.Ordinal));
+        return own ? PolicyDecision.Allowed : ForRemoval("cancelling a scheduled task", goal);
+    }
 
     /// <summary>
     /// A scheduled instruction becomes the request of the run that fires it, so its own words would approve
@@ -480,16 +499,20 @@ internal sealed class V2ToolRunner
     {
         foreach (var check in new[] { ActionPolicy.ForShell(instruction, goal), ActionPolicy.ForScript(instruction, goal) })
             if (check.Verdict != PolicyVerdict.Allow) return check;
-        foreach (var (safety, what) in new[] { (ActionSafety.Destructive, "delete data"), (ActionSafety.Money, "spend or move money"), (ActionSafety.Messaging, "message someone") })
+        var later = V2ScheduledInstruction.Read(instruction);
+        var now = V2ScheduledInstruction.Read(goal);
+        foreach (var (action, safety, what) in new[]
+                 {
+                     (InstructedActions.Delete, ActionSafety.Destructive, "delete data"),
+                     (InstructedActions.Spend, ActionSafety.Money, "spend or move money"),
+                     (InstructedActions.Message, ActionSafety.Messaging, "message someone"),
+                 })
         {
-            // ActionPolicy reads a goal's words through ForRoute: a probe of each class asks whether a text asks for it.
+            if (!later.HasFlag(action) || now.HasFlag(action)) continue;
+            // ActionPolicy reads a goal's words through ForRoute: a probe of the class asks whether the request asks for it.
             var probe = new RouteEntry("/kliveagent/scheduled", "POST", "http", "", "", "", "", "", Profiles.Permissions.PermissionTier.Act, false, safety,
                 Array.Empty<RouteParameter>(), false, null, null, null, null, null);
-            // Telling Klives himself is no message to someone else (a fired task reports to him anyway).
-            string asked = safety == ActionSafety.Messaging ? ToKlives.Replace(instruction, " ") : instruction;
-            bool later = ActionPolicy.ForRoute(probe, asked).Verdict == PolicyVerdict.Allow;
-            bool now = ActionPolicy.ForRoute(probe, goal).Verdict == PolicyVerdict.Allow;
-            if (later && !now) return PolicyDecision.HoldFor($"the scheduled task would {what} when it fires, and the request didn't ask for that");
+            if (ActionPolicy.ForRoute(probe, goal).Verdict != PolicyVerdict.Allow) return PolicyDecision.HoldFor($"the scheduled task would {what} when it fires, and the request didn't ask for that");
         }
         return PolicyDecision.Allowed;
     }

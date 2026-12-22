@@ -76,6 +76,8 @@ internal sealed class V2LoopContext
     public required AgentResultStore Results { get; init; }
     public required KliveAgentV2Engine.Budgets Budgets { get; init; }
     public bool Background { get; init; }
+    /// <summary>Whether outside text came with the request itself (files attached to it, a brief that quotes scraped text).</summary>
+    public bool StartsWithOutsideContent { get; init; }
     public AgentChatRunControl? RunControl { get; init; }
     public Action<AgentSteeringMessage>? OnSteeringApplied { get; init; }
     public Action<string>? OnSteeringText { get; init; }
@@ -92,7 +94,7 @@ internal static class V2Loop
 {
     public static async Task<V2RunState> RunAsync(V2LoopContext ctx, CancellationToken cancellationToken)
     {
-        var state = new V2RunState();
+        var state = new V2RunState { ReadOutsideContent = ctx.StartsWithOutsideContent };
         var started = Stopwatch.StartNew();
         var deadline = ctx.Background ? ctx.Budgets.Background : ctx.Budgets.Interactive;
 
@@ -100,6 +102,7 @@ internal static class V2Loop
         if (ctx.RunControl?.Ledger is { IsEmpty: false } carried)
         {
             var copy = carried.Copy();
+            state.ReadOutsideContent = true;   // its notes can quote what that run read
             for (int i = 0; i < copy.Steps.Count; i++)
             {
                 state.Plan.Add(copy.Steps[i].Text);
