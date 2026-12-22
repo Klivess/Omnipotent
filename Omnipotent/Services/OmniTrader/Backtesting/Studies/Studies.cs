@@ -355,12 +355,20 @@ namespace Omnipotent.Services.OmniTrader.Backtesting.Studies
 
         // ── parameter sets ───────────────────────────────────────────────────────
 
+        /// <summary>Parameters one sweep may vary. Two thousand samples say nothing about a wider space.</summary>
+        public const int MaxSweepParams = 16;
+
         public static List<Dictionary<string, double>> Combinations(StudyRequest req)
         {
+            if (req.Params.Count > MaxSweepParams)
+                throw new ArgumentException($"A sweep takes at most {MaxSweepParams} parameters; this one has {req.Params.Count}.");
             var axes = req.Params.Select(p => (p.Name, Values: p.Expand())).Where(a => a.Values.Count > 0).ToList();
             if (axes.Count == 0) return new List<Dictionary<string, double>> { new() };
-            long total = axes.Aggregate(1L, (acc, a) => acc * a.Values.Count);
             int cap = Math.Clamp(req.MaxRuns, 1, 2000);
+            // Only counted up to the cap: the full product of many axes wraps around and looked small.
+            long total = 1;
+            foreach (var a in axes)
+                if ((total *= a.Values.Count) > cap) break;
             var combos = new List<Dictionary<string, double>>();
             if (req.Method == "random" || total > cap)
             {

@@ -21,12 +21,13 @@ namespace Omnipotent.Services.OmniTrader.Api
 
             await Get("/lab/backtests", OmniTraderPerms.BacktestsRead, async req =>
             {
-                Enum.TryParse<BacktestJobStatus>(req.userParameters.Get("status"), true, out var status);
+                if (!TryParseStatus(req.userParameters.Get("status"), out var status))
+                { await Bad(req, "status must be one of " + string.Join(", ", Enum.GetNames<BacktestJobStatus>())); return; }
                 var filter = new BacktestJobFilter
                 {
                     StrategyClass = req.userParameters.Get("strategy"),
                     Origin = req.userParameters.Get("origin"),
-                    Status = req.userParameters.Get("status") == null ? null : status,
+                    Status = status,
                     Symbol = req.userParameters.Get("symbol"),
                     Text = req.userParameters.Get("q"),
                     Limit = ParseInt(req.userParameters.Get("limit"), 100, 1, 1000),
@@ -110,6 +111,7 @@ namespace Omnipotent.Services.OmniTrader.Api
                 var dto = Body<LabStudyDto>(req);
                 if (dto?.Base == null || string.IsNullOrWhiteSpace(dto.Base.Strategy)) { await Bad(req, "base.strategy required"); return; }
                 if (dto.Kind is StudyKind.Sweep or StudyKind.WalkForward && dto.Params.Count == 0) { await Bad(req, "params required for a sweep or walk-forward"); return; }
+                if (dto.Params.Count > StudyRunner.MaxSweepParams) { await Bad(req, $"a study sweeps at most {StudyRunner.MaxSweepParams} params"); return; }
                 if (dto.Kind == StudyKind.MonteCarlo && string.IsNullOrWhiteSpace(dto.SourceJobId)) { await Bad(req, "sourceJobId required for Monte Carlo"); return; }
                 if (dto.Kind == StudyKind.Batch && dto.Symbols.Count == 0 && string.IsNullOrWhiteSpace(dto.Universe)) { await Bad(req, "symbols or universe required for a batch"); return; }
 
@@ -120,7 +122,7 @@ namespace Omnipotent.Services.OmniTrader.Api
                     if (source == null) { await Bad(req, "source job not found"); return; }
                     baseConfig = source.Config;
                 }
-                else baseConfig = await BuildConfigAsync(dto.Base, "lab-study", pinStudio: true);
+                else baseConfig = await BuildConfigAsync(dto.Base, "lab-study");
 
                 var record = await parent.Studies.EnqueueAsync(new StudyRequest
                 {
@@ -141,6 +143,16 @@ namespace Omnipotent.Services.OmniTrader.Api
                 if (string.IsNullOrWhiteSpace(id)) { await Bad(req, "id required"); return; }
                 await Json(req, new { Requested = await parent.Studies.CancelAsync(id) });
             });
+        }
+
+        /// <summary>A status filter by name; blank means no filter, and anything unknown is refused.</summary>
+        internal static bool TryParseStatus(string? raw, out BacktestJobStatus? status)
+        {
+            status = null;
+            if (string.IsNullOrWhiteSpace(raw)) return true;
+            if (!Enum.TryParse<BacktestJobStatus>(raw, true, out var parsed) || !Enum.IsDefined(parsed)) return false;
+            status = parsed;
+            return true;
         }
 
         internal static object LabRow(BacktestJobSummaryRow j) => new
@@ -200,7 +212,7 @@ namespace Omnipotent.Services.OmniTrader.Api
 
         /// <summary>A lab request as an engine config. Studio strategies are pinned to a version so a
         /// later edit cannot change what a queued job or study runs.</summary>
-        private async Task<BacktestConfig> BuildConfigAsync(LabBacktestDto dto, string origin, bool pinStudio = true)
+        private async Task<BacktestConfig> BuildConfigAsync(LabBacktestDto dto, string origin)
         {
             if (IsStudioId(dto.Strategy))
             {

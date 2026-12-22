@@ -60,6 +60,9 @@ namespace Omnipotent.Services.OmniTrader.Backtesting
 
         private double DurationYears => Duration.TotalDays > 0 ? Duration.TotalDays / 365.0 : 0;
 
+        /// <summary>Ceiling for the annualised return: over a span of hours a small gain compounds past what a decimal holds.</summary>
+        internal const double MaxAnnualizedPercent = 1e9;
+
         // Returns
         public decimal AnnualizedReturnPercent
         {
@@ -69,7 +72,7 @@ namespace Omnipotent.Services.OmniTrader.Backtesting
                 if (years <= 0 || InitialEquity == 0) return 0;
                 double growth = (double)(FinalEquity / InitialEquity);
                 if (growth <= 0) return 0;
-                return (decimal)((Math.Pow(growth, 1.0 / years) - 1.0) * 100.0);
+                return (decimal)Math.Min((Math.Pow(growth, 1.0 / years) - 1.0) * 100.0, MaxAnnualizedPercent);
             }
         }
         public decimal AlphaVsBuyAndHoldPercent => TotalPnLPercent - BuyAndHoldPnLPercent;
@@ -77,7 +80,7 @@ namespace Omnipotent.Services.OmniTrader.Backtesting
         // Risk-adjusted
         public decimal SortinoRatio => BacktestMetrics.Sortino(EquityCurve, AnnualisationBars);
         public decimal AnnualizedVolatilityPercent => BacktestMetrics.AnnualizedVolatilityPercent(EquityCurve, AnnualisationBars);
-        public decimal CalmarRatio => MaxDrawdownPercent == 0 ? 0 : AnnualizedReturnPercent / MaxDrawdownPercent;
+        public decimal CalmarRatio => MaxDrawdownPercent == 0 ? 0 : AnnualizedReturnPercent / Math.Max(MaxDrawdownPercent, 1e-9m);
         public decimal RecoveryFactor => MaxDrawdown == 0 ? 0 : TotalPnL / MaxDrawdown;
         public int MaxDrawdownDurationBars => BacktestMetrics.MaxDrawdownDuration(EquityCurve).bars;
         public double MaxDrawdownDurationHours => BacktestMetrics.MaxDrawdownDuration(EquityCurve).span.TotalHours;
@@ -98,7 +101,7 @@ namespace Omnipotent.Services.OmniTrader.Backtesting
             get
             {
                 if (Duration.TotalHours <= 0 || Trades.Count == 0) return 0;
-                double inMarket = Trades.Sum(t => (t.ExitTime - t.EntryTime).TotalHours);
+                double inMarket = BacktestMetrics.TimeInMarket(Trades).TotalHours;
                 return (decimal)(inMarket / Duration.TotalHours * 100.0);
             }
         }

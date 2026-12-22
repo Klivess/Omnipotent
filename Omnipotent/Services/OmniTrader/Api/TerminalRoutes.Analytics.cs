@@ -67,18 +67,25 @@ namespace Omnipotent.Services.OmniTrader.Api
                 To = candles[^1].Timestamp,
                 Quote = quote,
                 Fields = ScreenerEngine.ComputeFields(bars, TimeInterval.OneDay, !equity, quote),
-                Returns = TrailingReturns(bars, quote?.Price),
+                Returns = TrailingReturns(bars, quote?.Price, quote?.PreviousClose),
                 VolCone = VolCone(bars),
                 Drawdowns = Drawdowns(bars, 8),
                 Calendar = YearlyReturns(bars)
             };
         }
 
-        internal static object TrailingReturns(BarSeries bars, double? livePrice)
+        /// <summary>
+        /// Trailing returns to the live price, or to the last close without one. The bars are all closed, so
+        /// against a live price the previous close is the newest bar, not the one before it. A quote that knows
+        /// its own previous close wins: after an equity session ends the newest bar is that same session.
+        /// </summary>
+        internal static Dictionary<string, double?> TrailingReturns(BarSeries bars, double? livePrice, double? previousClose = null)
         {
             var t = bars.Time;
             var c = bars.Close;
-            double last = livePrice is > 0 ? livePrice.Value : c[^1];
+            bool live = livePrice is > 0;
+            double last = live ? livePrice!.Value : c[^1];
+            double prior = !live ? (c.Length > 1 ? c[^2] : 0) : previousClose is > 0 ? previousClose.Value : c[^1];
             DateTime end = t[^1];
             double? Since(DateTime from)
             {
@@ -93,7 +100,7 @@ namespace Omnipotent.Services.OmniTrader.Api
             var prevYearEnd = new DateTime(end.Year, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddTicks(-1);
             return new Dictionary<string, double?>
             {
-                ["1D"] = c.Length > 1 && c[^2] > 0 ? (last / c[^2] - 1) * 100 : null,
+                ["1D"] = prior > 0 ? (last / prior - 1) * 100 : null,
                 ["1W"] = Since(end.AddDays(-7)),
                 ["1M"] = Since(end.AddMonths(-1)),
                 ["3M"] = Since(end.AddMonths(-3)),

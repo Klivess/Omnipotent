@@ -228,7 +228,7 @@ namespace Omnipotent.Services.OmniTrader.Backtesting
                 a.KellyPct = a.PayoffRatio > 0 ? (w - (1 - w) / a.PayoffRatio) * 100 : 0;
                 a.AvgBarsHeld = trades.Average(t => t.BarsHeld);
                 a.TradesPerYear = trades.Count / years;
-                double inMarketDays = trades.Sum(t => (t.ExitTime - t.EntryTime).TotalDays);
+                double inMarketDays = BacktestMetrics.TimeInMarket(trades).TotalDays;
                 a.ExposurePct = Math.Min(100, inMarketDays / Math.Max(1e-9, (ts[^1] - ts[0]).TotalDays) * 100);
                 a.AvgMaePct = trades.Average(t => t.MaePct);
                 a.AvgMfePct = trades.Average(t => t.MfePct);

@@ -1,11 +1,24 @@
+using Newtonsoft.Json;
 using Omnipotent.Profiles.Permissions;
 using Omnipotent.Services.OmniTrader.Persistence;
 using Omnipotent.Services.OmniTrader.Screening;
+using System.Collections.Concurrent;
+using System.Net;
 
 namespace Omnipotent.Services.OmniTrader.Api
 {
     public sealed partial class TerminalRoutes
     {
+        /// <summary>Symbols a caller may list in one screen; larger sets go through a catalog universe.</summary>
+        internal const int MaxScreenSymbols = 200;
+        private const int ScreenRunsPerUser = 2;
+        private readonly ConcurrentDictionary<string, SemaphoreSlim> screenRuns = new(StringComparer.Ordinal);
+
+        internal static List<string> ScreenErrors(ScreenDefinition def)
+            => def.Symbols.Count > MaxScreenSymbols
+                ? new() { $"A screen takes at most {MaxScreenSymbols} symbols; this one lists {def.Symbols.Count}. Use a universe instead." }
+                : ScreenerEngine.Validate(def);
+
         private async Task RegisterScreenerAsync()
         {
             await Get("/terminal/screener/fields", OmniTraderPerms.TerminalRead, async req =>
@@ -31,11 +44,25 @@ namespace Omnipotent.Services.OmniTrader.Api
                     var stored = await screens.GetAsync(def.Id) ?? ScreenerEngine.Presets().FirstOrDefault(p => p.Id == def.Id);
                     if (stored != null) def = ScreenerEngine.Normalise(stored);
                 }
-                var errors = ScreenerEngine.Validate(def);
+                var errors = ScreenErrors(def);
                 if (errors.Count > 0) { await Json(req, new { Ok = false, Errors = errors }); return; }
                 Live();
-                using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(3));
-                var result = await parent.Screener.RunAsync(def, timeout.Token);
+                // One caller's runs queue behind each other, so repeating the request cannot take every
+                // market-data slot the live pages and sessions share.
+                var gate = screenRuns.GetOrAdd(req.user?.UserID ?? "", _ => new SemaphoreSlim(ScreenRunsPerUser, ScreenRunsPerUser));
+                if (!await gate.WaitAsync(TimeSpan.FromSeconds(30)))
+                {
+                    await req.ReturnResponse(JsonConvert.SerializeObject(new { Error = $"You already have {ScreenRunsPerUser} screens running; try again when one finishes." }),
+                        "application/json", code: HttpStatusCode.TooManyRequests);
+                    return;
+                }
+                ScreenResult result;
+                try
+                {
+                    using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+                    result = await parent.Screener.RunAsync(def, timeout.Token);
+                }
+                finally { gate.Release(); }
                 await Json(req, result);
             });
 
@@ -44,7 +71,7 @@ namespace Omnipotent.Services.OmniTrader.Api
                 var def = Body<ScreenDefinition>(req);
                 if (def == null) { await Bad(req, "Body must be a screen definition"); return; }
                 ScreenerEngine.Normalise(def);
-                var errors = ScreenerEngine.Validate(def);
+                var errors = ScreenErrors(def);
                 await Json(req, new { Ok = errors.Count == 0, Errors = errors });
             });
 
@@ -53,7 +80,7 @@ namespace Omnipotent.Services.OmniTrader.Api
                 var def = Body<ScreenDefinition>(req);
                 if (def == null) { await Bad(req, "Body must be a screen definition"); return; }
                 ScreenerEngine.Normalise(def);
-                var errors = ScreenerEngine.Validate(def);
+                var errors = ScreenErrors(def);
                 if (errors.Count > 0) { await Json(req, new { Ok = false, Errors = errors }); return; }
                 if (def.Preset || ScreenerEngine.Presets().Any(p => p.Id == def.Id)) def.Id = Guid.NewGuid().ToString("N");
                 def.Preset = false;
