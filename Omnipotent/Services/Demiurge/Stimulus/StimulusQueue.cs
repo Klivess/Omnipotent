@@ -38,9 +38,33 @@ namespace Omnipotent.Services.Demiurge.Stimulus
         private readonly ConcurrentDictionary<string, string> supersedePending = new(StringComparer.Ordinal);
         private readonly ConcurrentDictionary<string, (bool succeeded, DateTime at)> earlyWakeOutcomes = new(StringComparer.Ordinal);
         // Queue files are global to the process, so every StimulusQueue instance must share the
-        // same gate. This matters during service replacement/recovery and in integration tests
+        // same gates. This matters during service replacement/recovery and in integration tests
         // where an old queue can still be draining while its successor replays the journal.
-        private static readonly object FileGate = new();
+        // One gate per journal file: a single process-wide gate made every Steward's enqueues (and
+        // the webhook requests behind them) wait on another hook's whole-file rewrite.
+        private static readonly ConcurrentDictionary<string, object> FileGates = new(StringComparer.OrdinalIgnoreCase);
+        private static object GateFor(string path) => FileGates.GetOrAdd(Path.GetFullPath(path), _ => new object());
+
+        // Claims (envelope → the wake that took it) are held in memory, shared like the gates. A
+        // restart interrupts every wake and replay redispatches its envelopes anyway, so a claim on
+        // disk bought nothing but a full journal rewrite per claim, and it made every wake's end
+        // parse every queue file to find its claims. Now a wake's end touches only its own journals.
+        private static readonly object ClaimGate = new();
+        private static readonly Dictionary<string, string> ClaimedBy = new(StringComparer.Ordinal);
+        private static readonly Dictionary<string, List<(StimulusEnvelope env, string dest)>> WakeClaims = new(StringComparer.Ordinal);
+
+        // What each journal still holds, read once and then kept up to date under its gate, so a
+        // delivery appends a small "delivered" marker instead of re-reading and rewriting the whole
+        // file: draining a backlog of N used to cost N full-file rewrites. Markers are folded away
+        // once enough pile up, and the file is deleted when nothing undelivered is left.
+        private sealed class JournalState
+        {
+            public readonly HashSet<string> Live = new(StringComparer.Ordinal);
+            public bool HasUnreadable;
+            public int Markers;
+        }
+        private static readonly ConcurrentDictionary<string, JournalState> Journals = new(StringComparer.OrdinalIgnoreCase);
+        private const int CompactAfterMarkers = 64;
 
         /// <summary>Delivers a confirmed stimulus to its destination agent (its wake trigger). Set by the service.</summary>
         public const string DiscardReceipt = "__discard__";
@@ -61,7 +85,12 @@ namespace Omnipotent.Services.Demiurge.Stimulus
             Directory.CreateDirectory(dir);
         }
 
-        private string QueuePath(string stewardID, string hookID) => Path.Combine(dir, $"{stewardID}__{hookID}.queue.jsonl");
+        // Both IDs become part of a file name; a hook ID with "..\" or a rooted path would put the
+        // journal (and its later deletion by compaction) outside the stimulus directory.
+        private string QueuePath(string stewardID, string hookID) =>
+            StimulusHookStore.IsSafeID(stewardID) && StimulusHookStore.IsSafeID(hookID)
+                ? Path.Combine(dir, $"{stewardID}__{hookID}.queue.jsonl")
+                : throw new ArgumentException("Stimulus envelope steward and hook IDs must be plain identifiers.");
         private static string DestKey(string stewardID, string agentID) => $"{stewardID}/{agentID}";
         private static string SupersedeKey(string stewardID, string sourceKey) => $"{stewardID}|{sourceKey}";
 
@@ -85,7 +114,7 @@ namespace Omnipotent.Services.Demiurge.Stimulus
             if (env.Durability == StimulusDurability.SupersedingByKey && !string.IsNullOrEmpty(env.SupersessionKey))
             {
                 string sk = SupersedeKey(env.StewardID, env.SupersessionKey);
-                lock (FileGate)
+                lock (GateFor(path))
                 {
                     if (supersedePending.TryGetValue(sk, out var pendingId))
                     {
@@ -103,7 +132,7 @@ namespace Omnipotent.Services.Demiurge.Stimulus
             }
             else
             {
-                lock (FileGate) AppendLocked(path, env, destinationAgentID);
+                lock (GateFor(path)) AppendLocked(path, env, destinationAgentID);
             }
 
             await DispatchAsync(env, destinationAgentID);
@@ -111,15 +140,52 @@ namespace Omnipotent.Services.Demiurge.Stimulus
 
         private void AppendLocked(string path, StimulusEnvelope env, string dest)
         {
+            var state = StateLocked(path);
             var line = new QueueLine { Envelope = env, DestinationAgentID = dest, Delivered = false };
+            AppendLinesLocked(path, new[] { JsonConvert.SerializeObject(line) });
+            state.Live.Add(env.EnvelopeID);
+        }
+
+        private static void AppendLinesLocked(string path, IEnumerable<string> lines)
+        {
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
             using var stream = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.Read,
                 bufferSize: 4096, FileOptions.WriteThrough);
             using var writer = new StreamWriter(stream, new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: false),
                 bufferSize: 1024, leaveOpen: true);
-            writer.WriteLine(JsonConvert.SerializeObject(line));
+            foreach (string line in lines) writer.WriteLine(line);
             writer.Flush();
             stream.Flush(flushToDisk: true);
+        }
+
+        /// <summary>The journal's undelivered envelope IDs. Call under the journal's gate.</summary>
+        private static JournalState StateLocked(string path)
+        {
+            string key = Path.GetFullPath(path);
+            if (!File.Exists(path))
+            {
+                var empty = new JournalState();
+                Journals[key] = empty;
+                return empty;
+            }
+            if (Journals.TryGetValue(key, out var known)) return known;
+
+            var state = new JournalState();
+            var delivered = new HashSet<string>(StringComparer.Ordinal);
+            var undelivered = new List<string>();
+            foreach (var raw in File.ReadAllLines(path))
+            {
+                if (string.IsNullOrWhiteSpace(raw)) continue;
+                QueueLine? ql = null;
+                try { ql = JsonConvert.DeserializeObject<QueueLine>(raw); } catch { }
+                if (ql == null) { state.HasUnreadable = true; continue; }
+                if (ql.Delivered) { delivered.Add(ql.Envelope.EnvelopeID); state.Markers++; }
+                else undelivered.Add(ql.Envelope.EnvelopeID);
+            }
+            foreach (var id in undelivered)
+                if (!delivered.Contains(id)) state.Live.Add(id);
+            Journals[key] = state;
+            return state;
         }
 
         private static void RewriteDurablyLocked(string path, IReadOnlyCollection<string> lines)
@@ -155,7 +221,8 @@ namespace Omnipotent.Services.Demiurge.Stimulus
                 if (string.IsNullOrWhiteSpace(lines[i])) continue;
                 QueueLine? ql = null;
                 try { ql = JsonConvert.DeserializeObject<QueueLine>(lines[i]); } catch { }
-                if (ql != null && !ql.Delivered && string.IsNullOrEmpty(ql.ClaimedWakeID) && ql.Envelope.EnvelopeID == oldEnvelopeId)
+                if (ql != null && !ql.Delivered && string.IsNullOrEmpty(ql.ClaimedWakeID) && ql.Envelope.EnvelopeID == oldEnvelopeId
+                    && !IsClaimed(oldEnvelopeId) && StateLocked(path).Live.Contains(oldEnvelopeId))
                 {
                     lines[i] = JsonConvert.SerializeObject(new QueueLine { Envelope = newEnv, DestinationAgentID = dest, Delivered = false });
                     replaced = true;
@@ -164,6 +231,9 @@ namespace Omnipotent.Services.Demiurge.Stimulus
             }
             if (!replaced) { AppendLocked(path, newEnv, dest); return; }
             RewriteDurablyLocked(path, lines);
+            var state = StateLocked(path);
+            state.Live.Remove(oldEnvelopeId);
+            state.Live.Add(newEnv.EnvelopeID);
         }
 
         private async Task DispatchAsync(StimulusEnvelope env, string dest)
@@ -201,6 +271,15 @@ namespace Omnipotent.Services.Demiurge.Stimulus
                         ClearSupersedePending(env);
                         continue;
                     }
+                    // A newer envelope with the same key replaced this one's journal line, but this
+                    // object was already in the channel (or its retry). Delivering it would wake the
+                    // agent on a stale frame and then again on the newer one.
+                    if (IsSuperseded(env))
+                    {
+                        deliveryFailureCounts.TryRemove(env.EnvelopeID, out _);
+                        MarkDelivered(env);
+                        continue;
+                    }
                     string? receipt;
                     if (OnClaim != null) receipt = await OnClaim(env);
                     else if (OnDeliver != null) { await OnDeliver(env); receipt = DiscardReceipt; }
@@ -214,7 +293,7 @@ namespace Omnipotent.Services.Demiurge.Stimulus
                     else if (!string.IsNullOrWhiteSpace(receipt))
                     {
                         deliveryFailureCounts.TryRemove(env.EnvelopeID, out _);
-                        MarkClaimed(env, receipt);
+                        MarkClaimed(env, agentID, receipt);
                     }
                     else
                     {
@@ -261,16 +340,47 @@ namespace Omnipotent.Services.Demiurge.Stimulus
             }
         }
 
-        private void MarkDelivered(StimulusEnvelope env)
+        private bool IsSuperseded(StimulusEnvelope env) =>
+            env.Durability == StimulusDurability.SupersedingByKey
+            && !string.IsNullOrEmpty(env.SupersessionKey)
+            && supersedePending.TryGetValue(SupersedeKey(env.StewardID, env.SupersessionKey), out var pendingId)
+            && !string.Equals(pendingId, env.EnvelopeID, StringComparison.Ordinal);
+
+        private static bool IsClaimed(string envelopeID)
         {
-            string path = QueuePath(env.StewardID, env.HookID);
-            lock (FileGate)
+            lock (ClaimGate) return ClaimedBy.ContainsKey(envelopeID);
+        }
+
+        private void MarkDelivered(StimulusEnvelope env) =>
+            RemoveDelivered(QueuePath(env.StewardID, env.HookID), new HashSet<string>(StringComparer.Ordinal) { env.EnvelopeID });
+
+        private void RemoveDelivered(string path, IReadOnlySet<string> envelopeIDs)
+        {
+            lock (GateFor(path))
             {
-                if (!File.Exists(path)) return;
-                // Compaction: delivered lines have no further purpose (replay only needs the
-                // undelivered set, and the event log is the audit trail), so instead of flipping a
-                // Delivered flag and letting the file grow forever, rewrite keeping ONLY still-
-                // undelivered work — dropping the just-delivered envelope and any prior delivered lines.
+                if (!File.Exists(path)) { Journals.TryRemove(Path.GetFullPath(path), out _); return; }
+                var state = StateLocked(path);
+                var done = envelopeIDs.Where(state.Live.Contains).ToList();
+                if (done.Count == 0) return;
+                foreach (var id in done) state.Live.Remove(id);
+
+                // Replay only needs the undelivered set (the event log is the audit trail), so a
+                // journal with nothing undelivered left is removed outright. An unreadable line is
+                // kept for operator recovery: never turn a parse problem into silent loss.
+                if (state.Live.Count == 0 && !state.HasUnreadable)
+                {
+                    try { File.Delete(path); } catch { }
+                    Journals.TryRemove(Path.GetFullPath(path), out _);
+                    return;
+                }
+                if (state.Markers + done.Count < CompactAfterMarkers)
+                {
+                    AppendLinesLocked(path, done.Select(id =>
+                        JsonConvert.SerializeObject(new { Envelope = new { EnvelopeID = id }, Delivered = true })));
+                    state.Markers += done.Count;
+                    return;
+                }
+
                 var kept = new List<string>();
                 bool preservedCorruptRecord = false;
                 foreach (var raw in File.ReadAllLines(path))
@@ -280,104 +390,68 @@ namespace Omnipotent.Services.Demiurge.Stimulus
                     try { ql = JsonConvert.DeserializeObject<QueueLine>(raw); } catch { }
                     if (ql == null)
                     {
-                        // Never turn a parse problem into silent loss of durable work.
                         kept.Add(raw);
                         preservedCorruptRecord = true;
                         continue;
                     }
-                    if (ql.Delivered) continue;                                 // drop already-delivered
-                    if (ql.Envelope.EnvelopeID == env.EnvelopeID) continue;     // the one we just delivered
-                    kept.Add(raw);
+                    if (!ql.Delivered && state.Live.Contains(ql.Envelope.EnvelopeID)) kept.Add(raw);
                 }
                 if (kept.Count == 0)
                 {
                     try { File.Delete(path); } catch { }
+                    Journals.TryRemove(Path.GetFullPath(path), out _);
                     return;
                 }
                 RewriteDurablyLocked(path, kept);
+                state.Markers = 0;
                 if (preservedCorruptRecord)
                     log($"Preserved an unreadable durable stimulus record in {Path.GetFileName(path)} for operator recovery.");
             }
         }
 
-        private void MarkClaimed(StimulusEnvelope env, string wakeID)
+        private void MarkClaimed(StimulusEnvelope env, string destinationAgentID, string wakeID)
         {
-            string path = QueuePath(env.StewardID, env.HookID);
-            lock (FileGate)
+            lock (ClaimGate)
             {
-                if (!File.Exists(path)) return;
-                var lines = File.ReadAllLines(path).ToList();
-                bool changed = false;
-                for (int i = 0; i < lines.Count; i++)
-                {
-                    QueueLine? ql = null;
-                    try { ql = JsonConvert.DeserializeObject<QueueLine>(lines[i]); } catch { }
-                    if (ql?.Envelope.EnvelopeID != env.EnvelopeID) continue;
-                    ql.ClaimedWakeID = wakeID;
-                    lines[i] = JsonConvert.SerializeObject(ql);
-                    changed = true;
-                    break;
-                }
-                if (changed) RewriteDurablyLocked(path, lines);
+                ClaimedBy[env.EnvelopeID] = wakeID;
+                if (!WakeClaims.TryGetValue(wakeID, out var claimed)) WakeClaims[wakeID] = claimed = new();
+                claimed.Add((env, destinationAgentID));
             }
-            // A very fast wake can finish between OnDeliver returning and this claim hitting disk.
-            // Reconcile any outcome that arrived in that narrow window.
+            // A very fast wake can finish between OnClaim returning and this claim being recorded.
+            // Reconcile any outcome that arrived in that narrow window. AcknowledgeWake records the
+            // outcome before it takes the claims, so a claim added after that is caught here.
             if (earlyWakeOutcomes.TryGetValue(wakeID, out var outcome))
                 AcknowledgeWake(wakeID, outcome.succeeded);
         }
 
         /// <summary>Completes every stimulus claimed by a wake. Successful wakes remove their
-        /// queue records; failed/cancelled wakes clear the claim and redispatch them.</summary>
+        /// queue records; failed/cancelled wakes release the claim and redispatch them.</summary>
         public void AcknowledgeWake(string wakeID, bool succeeded)
         {
-            if (string.IsNullOrWhiteSpace(wakeID) || !Directory.Exists(dir)) return;
+            if (string.IsNullOrWhiteSpace(wakeID)) return;
             earlyWakeOutcomes[wakeID] = (succeeded, DateTime.UtcNow);
-            var retry = new List<(StimulusEnvelope env, string dest)>();
-            var completed = new List<StimulusEnvelope>();
-            lock (FileGate)
+            List<(StimulusEnvelope env, string dest)>? claimed;
+            lock (ClaimGate)
             {
-                foreach (var path in Directory.EnumerateFiles(dir, "*.queue.jsonl"))
-                {
-                    bool changed = false;
-                    bool preservedCorruptRecord = false;
-                    var kept = new List<string>();
-                    foreach (var raw in File.ReadAllLines(path))
-                    {
-                        QueueLine? ql = null;
-                        try { ql = JsonConvert.DeserializeObject<QueueLine>(raw); } catch { }
-                        if (ql == null)
-                        {
-                            kept.Add(raw);
-                            preservedCorruptRecord = true;
-                            continue;
-                        }
-                        if (!string.Equals(ql.ClaimedWakeID, wakeID, StringComparison.Ordinal))
-                        {
-                            kept.Add(raw);
-                            continue;
-                        }
-
-                        changed = true;
-                        if (succeeded)
-                        {
-                            completed.Add(ql.Envelope);
-                            continue;
-                        }
-
-                        ql.ClaimedWakeID = null;
-                        kept.Add(JsonConvert.SerializeObject(ql));
-                        retry.Add((ql.Envelope, ql.DestinationAgentID));
-                    }
-                    if (!changed) continue;
-                    if (kept.Count == 0) { try { File.Delete(path); } catch { } continue; }
-                    RewriteDurablyLocked(path, kept);
-                    if (preservedCorruptRecord)
-                        log($"Preserved an unreadable durable stimulus record in {Path.GetFileName(path)} for operator recovery.");
-                }
+                if (WakeClaims.Remove(wakeID, out claimed))
+                    foreach (var item in claimed)
+                        if (ClaimedBy.TryGetValue(item.env.EnvelopeID, out var by) && by == wakeID)
+                            ClaimedBy.Remove(item.env.EnvelopeID);
             }
 
-            foreach (var env in completed) ClearSupersedePending(env);
-            foreach (var item in retry) _ = DispatchAsync(item.env, item.dest);
+            if (claimed != null)
+            {
+                if (succeeded)
+                {
+                    foreach (var journal in claimed.GroupBy(c => QueuePath(c.env.StewardID, c.env.HookID), StringComparer.OrdinalIgnoreCase))
+                        RemoveDelivered(journal.Key, journal.Select(c => c.env.EnvelopeID).ToHashSet(StringComparer.Ordinal));
+                    foreach (var item in claimed) ClearSupersedePending(item.env);
+                }
+                else
+                {
+                    foreach (var item in claimed) _ = DispatchAsync(item.env, item.dest);
+                }
+            }
             // Keep the outcome briefly even after a match. More than one directed message can be
             // accepted by the same live wake, and a second MarkClaimed can land just after that
             // wake acknowledged its first envelope. The grace record lets every late claim
@@ -401,48 +475,69 @@ namespace Omnipotent.Services.Demiurge.Stimulus
             int replayed = 0;
             int unreadable = 0;
             var pendingDispatch = new List<(StimulusEnvelope env, string destinationAgentID)>();
-            lock (FileGate)
+            foreach (var file in Directory.GetFiles(dir, "*.queue.jsonl"))
             {
-                foreach (var file in Directory.EnumerateFiles(dir, "*.queue.jsonl"))
+                // One missing, locked or damaged journal must not strand every other Steward's stimuli.
+                try
                 {
-                    bool changed = false;
-                    var kept = new List<string>();
-                    foreach (var raw in File.ReadAllLines(file))
+                    lock (GateFor(file))
                     {
-                        if (string.IsNullOrWhiteSpace(raw)) { changed = true; continue; }
-                        QueueLine? ql = null;
-                        try { ql = JsonConvert.DeserializeObject<QueueLine>(raw); } catch { }
-                        if (ql == null)
+                        // Listed without its gate, so a wake that ended meanwhile may have deleted it.
+                        if (!File.Exists(file)) continue;
+                        bool changed = false;
+                        var kept = new List<string>();
+                        var lines = File.ReadAllLines(file);
+                        var parsed = new QueueLine?[lines.Length];
+                        var deliveredIDs = new HashSet<string>(StringComparer.Ordinal);
+                        for (int i = 0; i < lines.Length; i++)
                         {
-                            kept.Add(raw);
-                            unreadable++;
-                            continue;
+                            if (string.IsNullOrWhiteSpace(lines[i])) continue;
+                            try { parsed[i] = JsonConvert.DeserializeObject<QueueLine>(lines[i]); } catch { }
+                            if (parsed[i]?.Delivered == true) deliveredIDs.Add(parsed[i]!.Envelope.EnvelopeID);
                         }
-                        if (ql.Delivered || (ql.Envelope.ExpiresAt.HasValue && ql.Envelope.ExpiresAt.Value < DateTime.UtcNow))
+                        Journals.TryRemove(Path.GetFullPath(file), out _);
+                        for (int i = 0; i < lines.Length; i++)
                         {
-                            changed = true;
-                            continue;
+                            string raw = lines[i];
+                            if (string.IsNullOrWhiteSpace(raw)) { changed = true; continue; }
+                            QueueLine? ql = parsed[i];
+                            if (ql == null)
+                            {
+                                kept.Add(raw);
+                                unreadable++;
+                                continue;
+                            }
+                            if (ql.Delivered || deliveredIDs.Contains(ql.Envelope.EnvelopeID)
+                                || (ql.Envelope.ExpiresAt.HasValue && ql.Envelope.ExpiresAt.Value < DateTime.UtcNow))
+                            {
+                                changed = true;
+                                continue;
+                            }
+
+                            // A process restart means an old claimed wake was interrupted. Persist
+                            // the cleared claim before dispatch so another crash cannot resurrect it.
+                            if (!string.IsNullOrEmpty(ql.ClaimedWakeID))
+                            {
+                                ql.ClaimedWakeID = null;
+                                changed = true;
+                                kept.Add(JsonConvert.SerializeObject(ql));
+                            }
+                            else kept.Add(raw);
+
+                            if (ql.Envelope.Durability == StimulusDurability.SupersedingByKey && !string.IsNullOrEmpty(ql.Envelope.SupersessionKey))
+                                supersedePending[SupersedeKey(ql.Envelope.StewardID, ql.Envelope.SupersessionKey)] = ql.Envelope.EnvelopeID;
+                            pendingDispatch.Add((ql.Envelope, ql.DestinationAgentID));
+                            replayed++;
                         }
 
-                        // A process restart means an old claimed wake was interrupted. Persist
-                        // the cleared claim before dispatch so another crash cannot resurrect it.
-                        if (!string.IsNullOrEmpty(ql.ClaimedWakeID))
-                        {
-                            ql.ClaimedWakeID = null;
-                            changed = true;
-                            kept.Add(JsonConvert.SerializeObject(ql));
-                        }
-                        else kept.Add(raw);
-
-                        if (ql.Envelope.Durability == StimulusDurability.SupersedingByKey && !string.IsNullOrEmpty(ql.Envelope.SupersessionKey))
-                            supersedePending[SupersedeKey(ql.Envelope.StewardID, ql.Envelope.SupersessionKey)] = ql.Envelope.EnvelopeID;
-                        pendingDispatch.Add((ql.Envelope, ql.DestinationAgentID));
-                        replayed++;
+                        if (!changed) continue;
+                        if (kept.Count == 0) { try { File.Delete(file); } catch { } }
+                        else RewriteDurablyLocked(file, kept);
                     }
-
-                    if (!changed) continue;
-                    if (kept.Count == 0) { try { File.Delete(file); } catch { } }
-                    else RewriteDurablyLocked(file, kept);
+                }
+                catch (Exception ex)
+                {
+                    log($"Stimulus bus could not replay {Path.GetFileName(file)} ({ex.Message}); its records stay on disk for the next replay.");
                 }
             }
 

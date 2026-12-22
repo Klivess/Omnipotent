@@ -21,6 +21,10 @@ namespace Omnipotent.Services.Demiurge.Stimulus
         /// <summary>Delivers a confirmed stimulus to its destination. Set by the service to wake the Commander.</summary>
         public Func<StimulusEnvelope, Task<string?>>? DeliverToAgent { get; set; }
 
+        /// <summary>Why no Steward may make model calls right now (a fleet halt), or null. Set by the
+        /// service from the budget ledger's fleet block. While it is set, triage cannot run.</summary>
+        public Func<string?>? FleetAdmissionBlock { get; set; }
+
         public StimulusBus(
             StimulusHookStore hooks, StimulusQueue queue, StimulusAgent triageAgent,
             StewardEventLogStore eventLog, StewardStore stewardStore, Action<string> log)
@@ -47,6 +51,14 @@ namespace Omnipotent.Services.Demiurge.Stimulus
             if (steward == null) return;
             // A paused/completed Steward doesn't consume stimuli — they simply don't wake it.
             if (steward.Status is StewardStatus.Completed or StewardStatus.Archived) return;
+            // Triage needs a model turn, which is refused for a Steward that cannot run and during
+            // a fleet halt. Failing open there confirmed every event unjudged, held it in the
+            // queue for the whole pause, and woke the Commander once per event on resume.
+            if (NotConsumingReason(hook.StewardID) is string notConsuming)
+            {
+                log($"Stimulus not consumed ({hook.SourceKind}/{hook.HookID}): {notConsuming}.");
+                return;
+            }
 
             var env = new StimulusEnvelope
             {
@@ -66,6 +78,13 @@ namespace Omnipotent.Services.Demiurge.Stimulus
                 log($"Stimulus rejected ({hook.SourceKind}/{hook.HookID}): {triage.Verdict}");
                 return;
             }
+            // Fail-open is for a model that failed, not one that was refused: a pause or halt that
+            // began during the call is why it went unjudged.
+            if (!triage.Evaluated && NotConsumingReason(hook.StewardID) is string refused)
+            {
+                log($"Stimulus not consumed ({hook.SourceKind}/{hook.HookID}): {refused}.");
+                return;
+            }
             env.Verdict = triage.Verdict;
             if (env.SourceKind != "inter-agent")
             {
@@ -81,6 +100,18 @@ namespace Omnipotent.Services.Demiurge.Stimulus
                 });
             }
             await queue.EnqueueAsync(env, hook.DestinationAgentID);
+        }
+
+        private string? NotConsumingReason(string stewardID)
+        {
+            var steward = stewardStore.GetSteward(stewardID);
+            if (steward == null) return "the Steward no longer exists";
+            if (steward.Status is not (StewardStatus.Active or StewardStatus.Planning))
+                return $"the Steward is {steward.Status}";
+            string? fleet;
+            try { fleet = FleetAdmissionBlock?.Invoke(); }
+            catch { fleet = null; }
+            return string.IsNullOrWhiteSpace(fleet) ? null : fleet;
         }
 
         /// <summary>Called by the queue reader when a confirmed envelope reaches the front for its agent.</summary>

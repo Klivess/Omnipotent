@@ -51,7 +51,7 @@ namespace Omnipotent.Profiles.Permissions
             ProfileRank.Klives, implies: new[] { "overview.view" });
 
         public static readonly PermissionDef HooksManage = G.Define("hooks.manage", "Hooks", PermissionTier.Critical,
-            "Manage hooks", "Create and delete Steward hooks and rotate their tokens.", ProfileRank.Klives,
+            "Manage hooks", "Create and delete Steward hooks and rotate their tokens. A script hook runs any C# inside the server process with its full rights, so this grants host code execution.", ProfileRank.Klives,
             implies: new[] { "details.read" }, sensitive: true);
 
         public static readonly PermissionDef ScreensControl = G.Define("screens.control", "Computers", PermissionTier.Critical,
