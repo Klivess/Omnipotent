@@ -14,14 +14,16 @@ namespace Omnipotent.Services.Omniscience.Search
     /// Corpus-wide semantic layer over message_embeddings (local MiniLM, 384-dim).
     /// A background job incrementally embeds every message authored by Tracked-tier
     /// persons; consumers are semantic search, person Q&amp;A retrieval, deduction
-    /// hypothesis watchers and replica stimulus-matching. Brute-force cosine at query
-    /// time — fine at expected scale, and person-scoped queries prune hard.
+    /// hypothesis watchers and replica stimulus-matching. <see cref="EmbeddingBacklog"/>
+    /// finds what is left to embed; <see cref="EmbeddingSearch"/> answers the searches.
     /// </summary>
     public class MessageEmbeddingIndex : IDisposable
     {
         private readonly Omniscience service;
         private readonly OmniscienceDb db;
         private readonly ReplicaEmbedder embedder;
+        private readonly EmbeddingBacklog backlog;
+        private readonly EmbeddingSearch search;
         private readonly SemaphoreSlim embedBatchLock = new(1, 1);
         private readonly CancellationTokenSource cts = new();
 
@@ -33,6 +35,8 @@ namespace Omnipotent.Services.Omniscience.Search
             this.service = service;
             this.db = db;
             embedder = new ReplicaEmbedder(http, msg => _ = service.ServiceLog(msg));
+            backlog = new EmbeddingBacklog(db);
+            search = new EmbeddingSearch(db, cts.Token);
         }
 
         public void Dispose()
@@ -52,6 +56,7 @@ namespace Omnipotent.Services.Omniscience.Search
                     try { embedded = await EmbedNextBatchAsync(cts.Token); }
                     catch (OperationCanceledException) { break; }
                     catch (Exception ex) { _ = service.ServiceLogError(ex, "[Omniscience] Embedding index batch failed"); }
+                    search.ReleaseIfIdle(TimeSpan.FromHours(1));
                     try { await Task.Delay(embedded >= BatchSize ? TimeSpan.FromSeconds(2) : TimeSpan.FromMinutes(10), cts.Token); }
                     catch { break; }
                 }
@@ -64,44 +69,10 @@ namespace Omnipotent.Services.Omniscience.Search
         /// </summary>
         public async Task<int> EmbedNextBatchAsync(CancellationToken ct)
         {
-            var rows = new List<(string MessageId, string Content)>();
-            using (var conn = db.Open())
-            {
-                using var cmd = conn.CreateCommand();
-                cmd.CommandText = @"SELECT m.message_id, m.content
-                    FROM messages m
-                    JOIN platform_identities pi ON pi.identity_id = m.author_identity_id
-                    JOIN persons p ON p.person_id = pi.person_id
-                    WHERE p.tier = 'tracked'
-                      AND m.content IS NOT NULL AND length(m.content) >= $min
-                      AND NOT EXISTS (SELECT 1 FROM message_embeddings e WHERE e.message_id = m.message_id)
-                    LIMIT $n";
-                cmd.Parameters.AddWithValue("$min", MinContentChars);
-                cmd.Parameters.AddWithValue("$n", BatchSize);
-                using var r = cmd.ExecuteReader();
-                while (r.Read()) rows.Add((r.GetString(0), r.GetString(1)));
-
-                // Second source: stimulus messages of tracked persons' reply pairs. Their
-                // authors are usually OTHER people (not tracked), but replica
-                // stimulus-matching needs them in the index.
-                if (rows.Count < BatchSize)
-                {
-                    using var cmd2 = conn.CreateCommand();
-                    cmd2.CommandText = @"SELECT DISTINCT m.message_id, m.content
-                        FROM stimulus_reply_pairs srp
-                        JOIN messages m ON m.message_id = srp.stimulus_message_id
-                        WHERE m.content IS NOT NULL AND length(m.content) >= $min
-                          AND NOT EXISTS (SELECT 1 FROM message_embeddings e WHERE e.message_id = m.message_id)
-                        LIMIT $n";
-                    cmd2.Parameters.AddWithValue("$min", MinContentChars);
-                    cmd2.Parameters.AddWithValue("$n", BatchSize - rows.Count);
-                    using var r2 = cmd2.ExecuteReader();
-                    while (r2.Read()) rows.Add((r2.GetString(0), r2.GetString(1)));
-                }
-            }
-            if (rows.Count == 0) return 0;
-            await EmbedAndStoreAsync(rows, ct);
-            return rows.Count;
+            var batch = backlog.Next(BatchSize, ct);
+            if (batch.Rows.Count > 0) await EmbedAndStoreAsync(batch.Rows, ct);
+            await backlog.CommitAsync(batch, ct);
+            return batch.Rows.Count;
         }
 
         /// <summary>
@@ -179,53 +150,13 @@ namespace Omnipotent.Services.Omniscience.Search
         }
 
         /// <summary>
-        /// Semantic search: top-K messages by cosine similarity. personId scopes the scan
-        /// to one person's messages; null scans the whole index (streamed, top-K kept).
+        /// Semantic search: top-K messages by cosine similarity. personId scopes it to one
+        /// person's messages; null searches the whole index.
         /// </summary>
         public async Task<List<(string MessageId, float Score)>> SearchAsync(string query, string? personId, int limit, CancellationToken ct)
         {
             var queryVec = await EmbedQueryAsync(query, ct);
-            var top = new List<(string MessageId, float Score)>();
-            float worstKept = float.MinValue;
-
-            using var conn = db.Open();
-            using var cmd = conn.CreateCommand();
-            if (!string.IsNullOrEmpty(personId))
-            {
-                var idents = AnalyticHelpers.GetPersonIdentityIds(conn, personId);
-                if (idents.Count == 0) return top;
-                string inC = AnalyticHelpers.BindInClause(cmd, "i", idents);
-                cmd.CommandText = $@"SELECT e.message_id, e.embedding FROM message_embeddings e
-                    JOIN messages m ON m.message_id = e.message_id
-                    WHERE m.author_identity_id IN ({inC})";
-            }
-            else
-            {
-                cmd.CommandText = "SELECT message_id, embedding FROM message_embeddings";
-            }
-
-            using var r = cmd.ExecuteReader();
-            while (r.Read())
-            {
-                ct.ThrowIfCancellationRequested();
-                var v = ReplicaEmbedder.UnpackEmbedding((byte[])r.GetValue(1));
-                if (v.Length != queryVec.Length) continue;
-                float score = ReplicaEmbedder.CosineSimilarity(queryVec, v);
-                if (top.Count < limit)
-                {
-                    top.Add((r.GetString(0), score));
-                    if (top.Count == limit) worstKept = top.Min(t => t.Score);
-                }
-                else if (score > worstKept)
-                {
-                    int worstIdx = 0; float worst = float.MaxValue;
-                    for (int i = 0; i < top.Count; i++)
-                        if (top[i].Score < worst) { worst = top[i].Score; worstIdx = i; }
-                    top[worstIdx] = (r.GetString(0), score);
-                    worstKept = top.Min(t => t.Score);
-                }
-            }
-            return top.OrderByDescending(t => t.Score).ToList();
+            return await search.SearchAsync(queryVec, personId, limit, ct);
         }
     }
 }

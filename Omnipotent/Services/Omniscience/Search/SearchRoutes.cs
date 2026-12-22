@@ -21,6 +21,9 @@ namespace Omnipotent.Services.Omniscience.Search
     /// </summary>
     public class SearchRoutes
     {
+        // HttpListener does not say when a caller has gone, so a search is given up after this long.
+        // Reading the index into memory goes on without it, so the next try finds it further along.
+        private static readonly TimeSpan SearchTimeout = TimeSpan.FromSeconds(60);
         private readonly Omniscience service;
 
         public SearchRoutes(Omniscience service) { this.service = service; }
@@ -39,7 +42,8 @@ namespace Omnipotent.Services.Omniscience.Search
                         await req.ReturnResponse("q is required", code: HttpStatusCode.BadRequest);
                         return;
                     }
-                    var hits = await service.SearchIndex.SearchAsync(q, string.IsNullOrWhiteSpace(personId) ? null : personId, limit, CancellationToken.None);
+                    using var timeout = new CancellationTokenSource(SearchTimeout);
+                    var hits = await service.SearchIndex.SearchAsync(q, string.IsNullOrWhiteSpace(personId) ? null : personId, limit, timeout.Token);
                     var detailed = HydrateHits(hits);
                     await req.ReturnResponse(new JObject(
                         new JProperty("query", q),
@@ -69,7 +73,9 @@ namespace Omnipotent.Services.Omniscience.Search
 
         private static async Task Err(KliveAPI.KliveAPI.UserRequest req, Exception ex)
         {
-            try { await req.ReturnResponse(new JObject(new JProperty("error", ex.Message)).ToString(Formatting.None), code: HttpStatusCode.InternalServerError); }
+            bool tooSlow = ex is OperationCanceledException;
+            string message = tooSlow ? "The message index is still being read into memory. Try again in a minute." : ex.Message;
+            try { await req.ReturnResponse(new JObject(new JProperty("error", message)).ToString(Formatting.None), code: tooSlow ? HttpStatusCode.ServiceUnavailable : HttpStatusCode.InternalServerError); }
             catch { }
         }
 
@@ -118,7 +124,8 @@ namespace Omnipotent.Services.Omniscience.Search
         // ── Person Q&A: retrieve → answer with citations ──
         private async Task<JObject> AnswerQuestionAsync(string? personId, string question)
         {
-            var hits = await service.SearchIndex.SearchAsync(question, personId, 14, CancellationToken.None);
+            using var timeout = new CancellationTokenSource(SearchTimeout);
+            var hits = await service.SearchIndex.SearchAsync(question, personId, 14, timeout.Token);
             var evidence = HydrateHits(hits);
             if (evidence.Count == 0)
                 return new JObject(

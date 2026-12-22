@@ -115,70 +115,34 @@ namespace Omnipotent.Services.Omniscience.Scheduling
                         _ = service.ServiceLogError(ex, $"Profiling failed for {pid}");
                     }
                 }
-                LastRunStatus = $"ok ({personIds.Count} targets, {analyticsOk} analytics ok, {analyticsFail} analytics failed, {profilesOk} dossiers, {profilesFail} dossier failed)";
-                FinishRun("ok");
-                _ = service.ServiceLog($"Omniscience targeted run complete. {LastRunStatus}");
+                string people = $"{personIds.Count} targets, {analyticsOk} analytics ok, {profilesOk} dossiers"
+                    + (analyticsFail > 0 ? $", {analyticsFail} analytics failed" : "") + (profilesFail > 0 ? $", {profilesFail} dossiers failed" : "");
 
                 // Deduction pipeline: extraction (budgeted) → graph assembly → alias
                 // resolution → detective synthesis per target → target suggestions.
-                try
+                await RunStageAsync("extraction", async () => await service.Extraction.RunPassAsync(ct), ct);
+                await RunStageAsync("graph", async () => await service.Graph.RunAsync(ct), ct);
+                await RunStageAsync("aliases", async () => await service.Aliases.RunAsync(ct), ct);
+                await RunStageAsync("detective", async () =>
                 {
-                    string summary = await service.Extraction.RunPassAsync(ct);
-                    LastRunStatus += $"; extraction: {summary}";
-                }
-                catch (Exception ex)
-                {
-                    _ = service.ServiceLogError(ex, "Nightly extraction pass failed");
-                }
-                try
-                {
-                    string summary = await service.Graph.RunAsync(ct);
-                    LastRunStatus += $"; graph: {summary}";
-                }
-                catch (Exception ex)
-                {
-                    _ = service.ServiceLogError(ex, "Nightly graph assembly failed");
-                }
-                try
-                {
-                    await service.Aliases.RunAsync(ct);
-                }
-                catch (Exception ex)
-                {
-                    _ = service.ServiceLogError(ex, "Nightly alias resolution failed");
-                }
-                int detectiveOk = 0;
-                foreach (var pid in personIds)
-                {
-                    ct.ThrowIfCancellationRequested();
-                    try { if (await service.Detective.RunForPersonAsync(pid, ct)) detectiveOk++; }
-                    catch (Exception ex) { _ = service.ServiceLogError(ex, $"Detective pass failed for {pid}"); }
-                }
-                LastRunStatus += $"; detective: {detectiveOk}/{personIds.Count}";
-                try
-                {
-                    await service.TargetSuggestions.RunAsync(ct);
-                }
-                catch (Exception ex)
-                {
-                    _ = service.ServiceLogError(ex, "Target suggestion engine failed");
-                }
-                try
-                {
-                    await service.IdentityLinks.RunAsync(ct);
-                }
-                catch (Exception ex)
-                {
-                    _ = service.ServiceLogError(ex, "Identity-link engine failed");
-                }
-                try
-                {
-                    await service.Briefing.ComposeAndSendAsync(ct);
-                }
-                catch (Exception ex)
-                {
-                    _ = service.ServiceLogError(ex, "Daily briefing failed");
-                }
+                    int ok = 0, failed = 0;
+                    foreach (var pid in personIds)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        try { if (await service.Detective.RunForPersonAsync(pid, ct)) ok++; }
+                        catch (Exception ex) when (!ct.IsCancellationRequested) { failed++; _ = service.ServiceLogError(ex, $"Detective pass failed for {pid}"); }
+                    }
+                    if (failed > 0) throw new InvalidOperationException($"{failed} of {personIds.Count} people, see the log");
+                    return $"{ok}/{personIds.Count}";
+                }, ct);
+                await RunStageAsync("target suggestions", async () => await service.TargetSuggestions.RunAsync(ct), ct);
+                await RunStageAsync("identity links", async () => await service.IdentityLinks.RunAsync(ct), ct);
+                await RunStageAsync("briefing", async () => { await service.Briefing.ComposeAndSendAsync(ct); return null; }, ct);
+
+                var (failedStages, stages) = StageOutcomes();
+                LastRunStatus = (failedStages.Count == 0 ? "ok" : "partial") + $" ({people}); {stages}";
+                FinishRun(failedStages.Count == 0 ? "ok" : "partial: " + string.Join(", ", failedStages) + " failed");
+                _ = service.ServiceLog($"Omniscience targeted run complete. {LastRunStatus}");
                 return true;
             }
             catch (Exception ex)
@@ -195,13 +159,61 @@ namespace Omnipotent.Services.Omniscience.Scheduling
             }
         }
 
+        // One stage's failure does not stop the later ones, but the run says which stages failed.
+        private async Task RunStageAsync(string name, Func<Task<string?>> work, CancellationToken ct)
+        {
+            ct.ThrowIfCancellationRequested();
+            var stage = new RunStage { Name = name };
+            lock (stateLock) currentRun?.Stages.Add(stage);
+            LastRunStatus = "running " + name;
+            string status = "ok";
+            string? detail = null;
+            try { detail = await work(); }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                status = "failed";
+                detail = ex.Message;
+                _ = service.ServiceLogError(ex, $"Nightly {name} stage failed");
+            }
+            catch (Exception ex)
+            {
+                status = "cancelled";
+                detail = ex.Message;
+                throw;
+            }
+            finally
+            {
+                lock (stateLock) { stage.Status = status; stage.Detail = detail; stage.FinishedAt = DateTime.UtcNow; }
+            }
+        }
+
+        private (List<string> Failed, string Text) StageOutcomes()
+        {
+            lock (stateLock)
+            {
+                var stages = currentRun?.Stages ?? new List<RunStage>();
+                return (stages.Where(s => s.Status == "failed").Select(s => s.Name).ToList(),
+                    string.Join("; ", stages.Select(s => s.Status == "failed" ? $"{s.Name} failed: {s.Detail}" : $"{s.Name}: {s.Detail ?? "ok"}")));
+            }
+        }
+
         public async Task<(bool Accepted, string RunId, string Message)> StartPersonRecomputeAsync(string personId, CancellationToken ct)
         {
             if (!await runLock.WaitAsync(0, ct))
                 return (false, currentRun?.RunId ?? "", "another recompute/profile run is already in progress");
 
-            bool profileTargeted = IsProfileTarget(personId);
-            string runId = StartRun("person_recompute", new List<string> { personId });
+            bool profileTargeted;
+            string runId;
+            try
+            {
+                profileTargeted = IsProfileTarget(personId);
+                runId = StartRun("person_recompute", new List<string> { personId });
+            }
+            catch
+            {
+                runLock.Release(); // the background task below, which releases it otherwise, never starts
+                throw;
+            }
             _ = Task.Run(async () =>
             {
                 try
@@ -410,6 +422,7 @@ namespace Omnipotent.Services.Omniscience.Scheduling
             public DateTime StartedAt;
             public DateTime? FinishedAt;
             public List<RunItem> Items = new();
+            public List<RunStage> Stages = new();
 
             public JObject ToJson() => new(
                 new JProperty("run_id", RunId),
@@ -423,7 +436,25 @@ namespace Omnipotent.Services.Omniscience.Scheduling
                 new JProperty("analytics_failed", Items.Count(i => i.AnalyticsStatus == "failed")),
                 new JProperty("profiles_ok", Items.Count(i => i.ProfileStatus == "ok")),
                 new JProperty("profiles_failed", Items.Count(i => i.ProfileStatus == "failed")),
-                new JProperty("profiles_skipped", Items.Count(i => i.ProfileStatus.StartsWith("skipped", StringComparison.OrdinalIgnoreCase)))
+                new JProperty("profiles_skipped", Items.Count(i => i.ProfileStatus.StartsWith("skipped", StringComparison.OrdinalIgnoreCase))),
+                new JProperty("stages", new JArray(Stages.Select(s => s.ToJson())))
+            );
+        }
+
+        private class RunStage
+        {
+            public string Name = "";
+            public string Status = "running";
+            public string? Detail;
+            public DateTime StartedAt = DateTime.UtcNow;
+            public DateTime? FinishedAt;
+
+            public JObject ToJson() => new(
+                new JProperty("name", Name),
+                new JProperty("status", Status),
+                new JProperty("detail", Detail),
+                new JProperty("started_at", StartedAt.ToString("o")),
+                new JProperty("finished_at", FinishedAt?.ToString("o"))
             );
         }
 

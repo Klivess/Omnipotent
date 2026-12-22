@@ -50,7 +50,7 @@ namespace Omnipotent.Services.Omniscience.Workspace
                 string id = Required(body.Value<string>("queryId"), "queryId");
                 store.UseQuery(id, body.Value<string>("queryText") ?? body.Value<string>("name") ?? "Saved investigation", body["query"] as JObject ?? new JObject());
                 return new JObject { ["ok"] = true };
-            }), HttpMethod.Post, OmnisciencePerms.PersonsRead);
+            }), HttpMethod.Post, OmnisciencePerms.ReviewAct);
 
             await service.CreateAPIRoute("/omniscience/workspace/history", async req => await Handle(req, () => new JObject { ["history"] = store.ListHistory() }), HttpMethod.Get, OmnisciencePerms.PersonsRead);
             await service.CreateAPIRoute("/omniscience/workspace/history", async req => await Handle(req, () =>
@@ -58,7 +58,7 @@ namespace Omnipotent.Services.Omniscience.Workspace
                 var body = Body(req);
                 store.RecordHistory(body.Value<string>("queryText") ?? "", body["scope"] as JObject ?? new JObject());
                 return new JObject { ["ok"] = true, ["history"] = store.ListHistory() };
-            }), HttpMethod.Post, OmnisciencePerms.PersonsRead);
+            }), HttpMethod.Post, OmnisciencePerms.ReviewAct);
             await service.CreateAPIRoute("/omniscience/workspace/history/clear", async req => await Handle(req, () => { store.ClearHistory(); return new JObject { ["ok"] = true }; }), HttpMethod.Post, OmnisciencePerms.ReviewAct);
 
             await service.CreateAPIRoute("/omniscience/workspace/pins/set", async req => await Handle(req, () =>
