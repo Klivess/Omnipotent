@@ -21,7 +21,7 @@ internal sealed record PolicyDecision(PolicyVerdict Verdict, string? Reason)
 ///
 /// Asking means an instruction: a clause that starts with the verb ("delete the old logs", "can you sell it"),
 /// not the word anywhere ("how are my orders doing?" asks for nothing), nor one in a question or a ban
-/// (<see cref="InstructionReader"/>). Whose words the goal holds, and what a
+/// (<see cref="InstructionReader"/>). Whose words the goal holds, what a scheduled instruction asks for, and what a
 /// "yes" to a held action allows, is <see cref="V2RunAuthority"/>'s part.
 ///
 /// Hard lines that no goal unlocks: writing under the source tree or the server build (he said: no editing
@@ -37,13 +37,13 @@ internal static class ActionPolicy
         + @"|prices?|performance|records?|reports?|summary|summaries|ideas?|engine|is|are|was|were|has|have|had|of|from)\b(?!.*\bto\b))";
     private static readonly Regex DeleteVerb = new(
         @"^(?:(?:delete|remove|wipe|purge|uninstall|erase|destroy|revoke|get rid of|free up|nuke|prune|trash|reset|clean(?: up| out)?)\b"
-        + @"|clear\b(?!\s+(?:explanation|answer|summary|up (?:what|why|how)|enough)\b)|drop\b(?!\s+(?:me|us|in|rate|off)\b)|empty (?:the|my|all|out|it|that|this)\b"
+        + @"|clear\b(?!\s+(?:explanation|answer|summary|up (?:what|why|how)|enough)\b)|drop\b(?!\s+(?:me|us|in|rate|off|\w+ an? (?:message|note|line|dm|e-?mail))\b)|empty (?:the|my|all|out|it|that|this)\b"
         + @"|(?:start|keep|finish) (?:deleting|removing|clearing|wiping|cleaning)\b|(?:get|i want|i need|have)\b(?!.*\bbeen\b)(?!\s+(?:you|they|we|i|it)\b).{1,60}\b(?:deleted|removed|cleared|wiped)\b)", Words);
     private static readonly Regex SpendVerb = new(
         @"^(?:(?:buy|sell|order(?!.*\bby\b)|trade|book|deposit|withdraw|purchase|relist|liquidate)\b" + NotANoun
         + @"|pay\b(?!\s+attention)|spend\b(?!\s+(?:some |more |a few |an? |the )*(?:time|hours?|minutes?|days?|effort))|transfer\b(?!\s+(?:the |my |these |those |all )*(?:files?|photos?|folders?|images?|videos?|data|logs?))" + NotANoun
         + @"|check ?out(?=\s+(?:the |my |your )?(?:cart|basket)|\s*$)|list\b.{1,60}?\b(?:for sale|at [£$€]?\d|on (?:steam|the market|csfloat|skinport|ebay|buff)\b)"
-        + @"|(?:start|keep) (?:buying|selling|trading)\b|(?:place|submit|put in|cancel|reject|propose|approve)\b.{1,40}?\b(?:orders?|trades?|bids?)\b"
+        + @"|(?:start|keep) (?:buying|selling|trading)\b|(?:place|submit|put in|cancel|reject|propose|approve)\b.{1,40}?\b(?:orders?|trades?|bids?)\b|(?:place|submit|put in)\s+(?:(?:an?|the|my|another)\s+)?(?:\w+\s+)?(?:buy|sell)s?\b"
         + @"|(?:halt|stop|pause|resume|start) (?:all |the |live )*trading\b|(?:hit|pull|trip|engage|release|reset|turn (?:on|off)|enable|disable|switch (?:on|off)|set|raise|lower|change|increase|reduce|enter|leave|exit)\b.{0,40}\b(?:kill ?switch|safe mode|risk limits?|exposure|positions?)\b"
         + @"|close\b.{0,40}\bpositions?\b|connect\b.{0,40}\b(?:venue|exchange|broker)\b|arm\b|promote\b"
         + @"|(?:go|(?:deploy|put|take|make|start|turn|set|run)\b.{1,60}?)\s+live\b(?=\s*$|\s+(?:trading|mode|now|again|on)\b))", Words);
@@ -56,7 +56,7 @@ internal static class ActionPolicy
         + @"|write\b.{0,60}\b(?:e-?mail|message|dm|reply)\b.{0,40}\bto\b|(?:start|keep) (?:sending|messaging|posting)\b|(?:get|have)\b(?!.*\bbeen\b)(?!\s+(?:you|they|we|i|it)\b).{1,60}\b(?:sent|posted)\b)", Words);
 
     internal static bool AsksToDelete(string? goal) => InstructionReader.AsksFor(DeleteVerb, goal);
-    internal static bool AsksToSpend(string? goal) => InstructionReader.AsksFor(SpendVerb, goal);
+    internal static bool AsksToSpend(string? goal) => InstructionReader.AsksFor(SpendVerb, goal, money: true);
     internal static bool AsksToMessage(string? goal) => InstructionReader.AsksFor(MessageVerb, goal);
 
     /// <summary>For a route call, from the route's safety class and the goal's words.</summary>

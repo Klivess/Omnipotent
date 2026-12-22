@@ -16,7 +16,7 @@ internal sealed record HeldAction(string? Tool, string Args, string Reason);
 /// Only what Klives typed for this run counts as asking. A service's brief can carry text strangers wrote (the
 /// Alpha Lab's embeds paper abstracts), and a "delete" from two messages back is not a request now. A scheduled
 /// task's instruction does count: it is what he asked to have done later, and schedule_task only takes a delete,
-/// payment or message his request asked for.
+/// payment or message his request asked for. KliveAgent worded it, so <see cref="ScheduledRequestReader"/> reads it.
 ///
 /// A yes to a held action allows that one call once, not its whole category for the rest of the run. In a run
 /// nobody is waiting on, a held action is refused with its reason and the run carries on.
@@ -44,7 +44,7 @@ internal sealed class V2RunAuthority
         this.hold = hold;
         this.background = background;
         var asked = AskedBy(conversation, message, sender);
-        request = string.Join("\n", asked.Where(m => m.Sender == Scheduler || isKlives(m.Sender)).Select(m => m.Text));
+        request = string.Join("\n", asked.Where(m => m.Sender == Scheduler || isKlives(m.Sender)).Select(m => m.Sender == Scheduler ? Scheduled(m.Text) : m.Text));
         klivesIsHere = isKlives(sender);
         ResearchOnly = asked.Count > 0 && asked.All(m => string.Equals(m.Sender, AlphaLab, StringComparison.OrdinalIgnoreCase));
     }
@@ -62,6 +62,13 @@ internal sealed class V2RunAuthority
             lock (gate) words = request;
             return granted.Value is { } approved ? words + "\n" + approved : words;
         }
+    }
+
+    /// <summary>A scheduled instruction, under the words that allow what it tells the run to do.</summary>
+    private static string Scheduled(string instruction)
+    {
+        var (delete, spend, message) = ScheduledRequestReader.Read(instruction);
+        return string.Concat(new[] { (delete, "delete"), (spend, "spend"), (message, "message_unnamed") }.Where(k => k.Item1).Select(k => WordsFor[k.Item2] + "\n")) + instruction;
     }
 
     /// <summary>The messages a run answers: its own, or for a restart's continuation those of the run it continues.</summary>
