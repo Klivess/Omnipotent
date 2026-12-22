@@ -173,7 +173,7 @@ VALUES($id, 'discord', $id, 'c1', 'i1', $at, 'hello there', $raw, $at)";
 
     public void Dispose()
     {
-        SqliteConnection.ClearAllPools();
+        TestSqlitePools.ClearUnder(root);
         try { Directory.Delete(root, recursive: true); } catch { }
     }
 }

@@ -43,7 +43,7 @@ namespace Omnipotent.Services.Demiurge
             {
                 // The index is derived from the event logs: an index that cannot be opened or migrated
                 // is set aside and rebuilt, rather than stopping Demiurge from starting.
-                SqliteConnection.ClearAllPools();
+                SqliteConnection.ClearPool(new SqliteConnection(connectionString));
                 string aside = path + $".unreadable-{DateTime.UtcNow:yyyyMMddHHmmss}";
                 File.Move(path, aside);
                 foreach (string suffix in new[] { "-wal", "-shm" })

@@ -27,7 +27,7 @@ namespace Omnipotent.Tests.OmniDefence
 
         public void Dispose()
         {
-            SqliteConnection.ClearAllPools();
+            TestSqlitePools.ClearUnder(dbPath);
             foreach (var suffix in new[] { "", "-wal", "-shm" })
             {
                 try { if (File.Exists(dbPath + suffix)) File.Delete(dbPath + suffix); } catch { }

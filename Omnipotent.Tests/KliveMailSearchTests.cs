@@ -26,7 +26,7 @@ namespace Omnipotent.Tests.KliveMail
         public void Dispose()
         {
             try { db.Dispose(); } catch { }
-            SqliteConnection.ClearAllPools();
+            TestSqlitePools.ClearUnder(dbPath);
             foreach (var ext in new[] { "", "-wal", "-shm" })
             {
                 try { File.Delete(dbPath + ext); } catch { }
@@ -134,7 +134,7 @@ namespace Omnipotent.Tests.KliveMail
             // Build a v1-only DB the way an old production store would exist: apply migration 1
             // (creates the 5-column messages_fts), stamp schema_versions(1), and insert one legacy
             // message row via raw SQL (the old insert path only wrote the 5 FTS columns).
-            SqliteConnection.ClearAllPools();
+            TestSqlitePools.ClearUnder(dbPath);
             File.Delete(dbPath);
             using (var legacy = new SqliteConnection("Data Source=" + dbPath))
             {
@@ -157,7 +157,7 @@ namespace Omnipotent.Tests.KliveMail
                     cmd.ExecuteNonQuery();
                 }
             }
-            SqliteConnection.ClearAllPools();
+            TestSqlitePools.ClearUnder(dbPath);
 
             // Re-initialise against the same file: migration 2 must run, and the C# backfill must
             // rebuild the extended FTS index from the messages table so the legacy row is searchable.
@@ -177,7 +177,7 @@ namespace Omnipotent.Tests.KliveMail
             finally
             {
                 upDb.Dispose();
-                SqliteConnection.ClearAllPools();
+                TestSqlitePools.ClearUnder(dbPath);
             }
         }
     }

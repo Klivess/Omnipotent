@@ -39,7 +39,7 @@ public sealed class BlockedIpGuessTests : IAsyncLifetime
     public async Task DisposeAsync()
     {
         if (store != null) await store.ShutdownAsync();
-        SqliteConnection.ClearAllPools();
+        TestSqlitePools.ClearUnder(dir);
         try { Directory.Delete(dir, true); } catch { }
     }
 

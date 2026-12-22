@@ -18,7 +18,7 @@ public sealed class TelemetryEngineTests : IDisposable
 
     public void Dispose()
     {
-        SqliteConnection.ClearAllPools();
+        TestSqlitePools.ClearUnder(_dbPath);
         foreach (string suffix in new[] { "", "-wal", "-shm" })
         {
             try { File.Delete(_dbPath + suffix); } catch { }

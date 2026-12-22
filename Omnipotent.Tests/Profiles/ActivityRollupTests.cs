@@ -30,7 +30,7 @@ public sealed class ActivityRollupTests : IDisposable
 
     public void Dispose()
     {
-        SqliteConnection.ClearAllPools();
+        TestSqlitePools.ClearUnder(dir);
         try { Directory.Delete(dir, true); } catch { }
     }
 
@@ -165,7 +165,7 @@ public sealed class ActivityRollupTests : IDisposable
         // Live rows written meanwhile go to the rollups as they are written.
         first.WriteBatch(Traffic("p1", 30, 12, TimeSpan.FromDays(2)).Cast<object>().ToList());
         first.Dispose();
-        SqliteConnection.ClearAllPools();
+        TestSqlitePools.ClearUnder(dir);
 
         using var second = NewStore(autoUpgrade: true, chunk: 20);
         Assert.Equal(40L, second.RollupProgress.Through); // carries on, not from 0
@@ -371,7 +371,7 @@ public sealed class ProfileInsightsTests : IDisposable
     public void Dispose()
     {
         store.Dispose();
-        SqliteConnection.ClearAllPools();
+        TestSqlitePools.ClearUnder(dir);
         try { Directory.Delete(dir, true); } catch { }
     }
 

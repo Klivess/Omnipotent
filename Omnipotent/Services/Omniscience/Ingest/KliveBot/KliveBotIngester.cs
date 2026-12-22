@@ -18,7 +18,8 @@ namespace Omnipotent.Services.Omniscience.Ingest.KliveBot
     /// pipeline. Everything the bot can see — every message in every server it's in,
     /// DMs sent to it, reactions, typing, voice states — flows through the same
     /// normaliser and dedupe path as the user-token gateway, so overlapping coverage
-    /// is free. Also runs a polite REST backfill through the bot token.
+    /// is free. Also runs a polite REST backfill through the bot token, which first pages forward
+    /// over what was sent while the bot was offline.
     /// Guild message *content* requires the privileged message-content intent.
     /// </summary>
     public class KliveBotIngester
@@ -30,8 +31,11 @@ namespace Omnipotent.Services.Omniscience.Ingest.KliveBot
         private readonly IngestPipeline pipeline;
         private readonly DiscordEventRecorder recorder;
         private static readonly TimeSpan ClientCheckInterval = TimeSpan.FromSeconds(2);
+        private static readonly TimeSpan RestPause = TimeSpan.FromMilliseconds(1200); // stay polite with the REST API
         private DiscordClient? client;
         private CancellationTokenSource? clientCts; // ends with the client it was made for
+        private readonly SemaphoreSlim newSession = new(0); // one release per gateway session begun since the last catch-up
+        private long connectedAtMs; // when the current gateway session began
 
         public KliveBotIngester(Omniscience service, OmniscienceDb db, IngestPipeline pipeline, DiscordEventRecorder recorder)
         {
@@ -94,6 +98,7 @@ namespace Omnipotent.Services.Omniscience.Ingest.KliveBot
             ct.ThrowIfCancellationRequested();
             var lifetime = CancellationTokenSource.CreateLinkedTokenSource(ct);
             clientCts = lifetime;
+            Volatile.Write(ref connectedAtMs, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
             Volatile.Write(ref client, next);
             Subscribe(next);
 
@@ -113,6 +118,7 @@ namespace Omnipotent.Services.Omniscience.Ingest.KliveBot
 
         private void Subscribe(DiscordClient c)
         {
+            c.Ready += OnNewSession;
             c.MessageCreated += OnMessageCreated;
             c.MessageUpdated += OnMessageUpdated;
             c.MessageDeleted += OnMessageDeleted;
@@ -126,6 +132,7 @@ namespace Omnipotent.Services.Omniscience.Ingest.KliveBot
         {
             try
             {
+                c.Ready -= OnNewSession;
                 c.MessageCreated -= OnMessageCreated;
                 c.MessageUpdated -= OnMessageUpdated;
                 c.MessageDeleted -= OnMessageDeleted;
@@ -135,6 +142,15 @@ namespace Omnipotent.Services.Omniscience.Ingest.KliveBot
                 c.VoiceStateUpdated -= OnVoiceStateUpdated;
             }
             catch (Exception ex) { _ = service.ServiceLogError(ex, "[Omniscience] Could not detach from the old KliveBot client", false); }
+        }
+
+        // A new gateway session, not a resumed one (Discord replays what a resumed session missed):
+        // whatever was sent since the last one only reaches us by paging forward.
+        private Task OnNewSession(DiscordClient s, ReadyEventArgs e)
+        {
+            Volatile.Write(ref connectedAtMs, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+            newSession.Release();
+            return Task.CompletedTask;
         }
 
         private async Task OnMessageCreated(DiscordClient s, MessageCreateEventArgs e)
@@ -247,12 +263,39 @@ namespace Omnipotent.Services.Omniscience.Ingest.KliveBot
             return json;
         }
 
-        // ── Backfill: page every readable channel backwards through history ──
+        // ── Backfill: catch up on what was missed, then page every readable channel backwards through history ──
 
         private async Task BackfillAsync(DiscordClient client, CancellationToken ct)
         {
-            await Task.Delay(TimeSpan.FromSeconds(30), ct); // let live traffic settle first
+            while (true)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(30), ct); // let live traffic settle first
+                TakeNewSessions(); // sessions begun by now are covered by the catch-up below
+                await CatchUpAllAsync(client, ct);
 
+                foreach (var channel in TextChannels(client))
+                {
+                    ct.ThrowIfCancellationRequested();
+                    try { await BackfillChannelAsync(client, channel, ct); }
+                    catch (OperationCanceledException) { throw; }
+                    catch (DSharpPlus.Exceptions.UnauthorizedException) { /* hidden channel */ }
+                    catch (Exception ex) { _ = service.ServiceLogError(ex, $"[Omniscience] KliveBot backfill failed for #{channel.Name}"); }
+                }
+                await service.ServiceLog("[Omniscience] KliveBot backfill pass complete.");
+                await newSession.WaitAsync(ct);
+            }
+        }
+
+        /// <summary>Whether a gateway session began since this was last asked.</summary>
+        private bool TakeNewSessions()
+        {
+            bool any = false;
+            while (newSession.Wait(0)) any = true;
+            return any;
+        }
+
+        private static List<DiscordChannel> TextChannels(DiscordClient client)
+        {
             var channels = new List<DiscordChannel>();
             foreach (var guild in client.Guilds.Values)
             {
@@ -263,31 +306,116 @@ namespace Omnipotent.Services.Omniscience.Ingest.KliveBot
                 }
                 catch { }
             }
-
-            foreach (var channel in channels)
-            {
-                ct.ThrowIfCancellationRequested();
-                try { await BackfillChannelAsync(channel, ct); }
-                catch (OperationCanceledException) { throw; }
-                catch (DSharpPlus.Exceptions.UnauthorizedException) { /* hidden channel */ }
-                catch (Exception ex) { _ = service.ServiceLogError(ex, $"[Omniscience] KliveBot backfill failed for #{channel.Name}"); }
-            }
-            await service.ServiceLog("[Omniscience] KliveBot backfill pass complete.");
+            return channels;
         }
 
-        private async Task BackfillChannelAsync(DiscordChannel channel, CancellationToken ct)
+        private async Task CatchUpAllAsync(DiscordClient client, CancellationToken ct)
         {
-            string conversationId = DiscordNormaliser.Platform + ":" + channel.Id;
-            var (earliest, fullyBackfilled) = LoadCursor(conversationId);
-            if (fullyBackfilled) return;
+            int count = 0;
+            async Task CatchUpAsync(string name, Func<Task<DiscordChannel>> open, string conversationId, bool isDm)
+            {
+                ct.ThrowIfCancellationRequested();
+                try
+                {
+                    if (CatchUpFrom(conversationId, isDm) == null) return; // costs no request
+                    var channel = await open();
+                    count += await CatchUpChannelAsync(conversationId, isDm, after => channel.GetMessagesAfterAsync(after, 100),
+                        m => m.Id, Normaliser(channel), RestPause, ct);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+                catch (DSharpPlus.Exceptions.UnauthorizedException) { /* hidden channel */ }
+                catch (DSharpPlus.Exceptions.NotFoundException) { /* deleted channel */ }
+                catch (Exception ex) { _ = service.ServiceLogError(ex, $"[Omniscience] KliveBot catch-up failed for {name}"); }
+            }
 
-            ulong? before = earliest != null && ulong.TryParse(earliest, out var e) ? e : null;
+            // Direct messages first: a bot is not told which it has, so they are the ones it has written in.
+            foreach (string conversationId in OwnDirectMessages(client.CurrentUser?.Id.ToString()))
+                if (ulong.TryParse(conversationId[(conversationId.IndexOf(':') + 1)..], out ulong id))
+                    await CatchUpAsync("a direct message", () => client.GetChannelAsync(id), conversationId, isDm: true);
+            foreach (var channel in TextChannels(client))
+                await CatchUpAsync("#" + channel.Name, () => Task.FromResult(channel), ConversationId(channel), isDm: false);
+            if (count > 0) await service.ServiceLog($"[Omniscience] KliveBot read {count} message(s) sent while it was offline.");
+        }
+
+        private static string ConversationId(DiscordChannel channel) => DiscordNormaliser.Platform + ":" + channel.Id;
+
+        private static Func<DiscordMessage, HarvestedMessage> Normaliser(DiscordChannel channel)
+        {
             string? guildId = channel.Guild?.Id.ToString();
             string? guildName = channel.Guild?.Name;
             string kind = channel.IsPrivate ? (channel.Type == ChannelType.Group ? "group_dm" : "dm") : "guild_channel";
+            return m => DiscordNormaliser.MessageFromJson(ToDiscordJson(m), guildId, guildName, kind, channel.Name);
+        }
+
+        internal List<string> OwnDirectMessages(string? botUserId)
+        {
+            var ids = new List<string>();
+            if (botUserId == null) return ids;
+            using var conn = db.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = @"SELECT c.conversation_id FROM platform_identities i
+                JOIN conversation_participants p ON p.identity_id = i.identity_id
+                JOIN conversations c ON c.conversation_id = p.conversation_id
+                WHERE i.platform=$p AND i.platform_user_id=$u AND c.kind='dm'";
+            cmd.Parameters.AddWithValue("$p", DiscordNormaliser.Platform);
+            cmd.Parameters.AddWithValue("$u", botUserId);
+            using var r = cmd.ExecuteReader();
+            while (r.Read()) ids.Add(r.GetString(0));
+            return ids;
+        }
+
+        /// <summary>
+        /// The message to page forward from, or null when there is nothing to catch up from: a channel never
+        /// read is left to the backward walk, which starts at the newest message and records it.
+        /// </summary>
+        internal ulong? CatchUpFrom(string conversationId, bool isDm)
+        {
+            var cursor = LoadCursor(conversationId);
+            if (cursor == null && !isDm) return null; // direct messages are not walked backwards, so they start without one
+            if (ulong.TryParse(cursor?.Latest, out ulong latest)) return latest;
+            // A cursor from before forward paging existed. Everything up to its last page is stored; what was missed
+            // since lies after the newest message stored by then. Live messages received since cannot hide it.
+            long readUntil = Math.Min(cursor?.SyncedAtMs ?? long.MaxValue, Volatile.Read(ref connectedAtMs));
+            if (ulong.TryParse(NewestStoredBefore(conversationId, readUntil), out ulong stored)) return stored;
+            if (ulong.TryParse(cursor?.Earliest, out ulong earliest)) return earliest;
+            return cursor?.FullyBackfilled == true ? 0UL : null; // it was empty when it was read, so all of it is new
+        }
+
+        /// <summary>Stores everything sent after <see cref="CatchUpFrom"/>, a page at a time. Returns how many messages were read.</summary>
+        internal async Task<int> CatchUpChannelAsync<T>(string conversationId, bool isDm, Func<ulong, Task<IReadOnlyList<T>>> pageAfter,
+            Func<T, ulong> idOf, Func<T, HarvestedMessage> normalise, TimeSpan pause, CancellationToken ct)
+        {
+            if (CatchUpFrom(conversationId, isDm) is not { } after) return 0;
+            bool fully = LoadCursor(conversationId)?.FullyBackfilled ?? false;
+            int count = 0;
+            while (true)
+            {
+                ct.ThrowIfCancellationRequested();
+                var page = await pageAfter(after);
+                ulong newest = page.Count == 0 ? after : Math.Max(after, page.Max(idOf));
+                await StorePageAsync(conversationId, page, normalise, earliest: null, fully, ct, latest: newest.ToString());
+                count += page.Count;
+                await Task.Delay(pause, ct);
+                if (page.Count < 100 || newest == after) return count;
+                after = newest;
+            }
+        }
+
+        private async Task BackfillChannelAsync(DiscordClient client, DiscordChannel channel, CancellationToken ct)
+        {
+            string conversationId = ConversationId(channel);
+            if (TakeNewSessions()) await CatchUpAllAsync(client, ct);
+            var cursor = LoadCursor(conversationId);
+            if (cursor?.FullyBackfilled == true) return;
+            // The catch-up of a cursor with no newest message failed. Moving the cursor on would lose where it has to start.
+            if (cursor is { Latest: null, Earliest: not null }) return;
+
+            ulong? before = ulong.TryParse(cursor?.Earliest, out var e) ? e : null;
+            var normalise = Normaliser(channel);
 
             while (!ct.IsCancellationRequested)
             {
+                if (TakeNewSessions()) await CatchUpAllAsync(client, ct);
                 IReadOnlyList<DiscordMessage> page;
                 try
                 {
@@ -299,16 +427,17 @@ namespace Omnipotent.Services.Omniscience.Ingest.KliveBot
 
                 if (page.Count == 0)
                 {
-                    await SaveCursor(conversationId, before?.ToString(), fully: true);
+                    // Empty from the first page: the catch-up takes whatever is sent from now on.
+                    await SaveCursor(conversationId, before?.ToString(), before == null ? "0" : null, fully: true);
                     return;
                 }
 
+                // The first page of a fresh walk starts at the newest message: the catch-up goes on from there.
+                string? newest = before == null ? page.Max(m => m.Id).ToString() : null;
                 before = page.Min(m => m.Id);
-                await StorePageAsync(conversationId, page,
-                    m => DiscordNormaliser.MessageFromJson(ToDiscordJson(m), guildId, guildName, kind, channel.Name),
-                    before.Value.ToString(), fully: page.Count < 100, ct);
+                await StorePageAsync(conversationId, page, normalise, before.Value.ToString(), fully: page.Count < 100, ct, newest);
                 if (page.Count < 100) return;
-                await Task.Delay(1200, ct); // stay polite with the REST API
+                await Task.Delay(RestPause, ct);
             }
         }
 
@@ -317,7 +446,7 @@ namespace Omnipotent.Services.Omniscience.Ingest.KliveBot
         /// so the next start reads the page again; the message in hand is finished first.
         /// </summary>
         internal async Task StorePageAsync<T>(string conversationId, IReadOnlyList<T> page, Func<T, HarvestedMessage> normalise,
-            string earliest, bool fully, CancellationToken ct)
+            string? earliest, bool fully, CancellationToken ct, string? latest = null)
         {
             foreach (var m in page)
             {
@@ -325,37 +454,54 @@ namespace Omnipotent.Services.Omniscience.Ingest.KliveBot
                 try { await pipeline.IngestAsync(normalise(m), CancellationToken.None); }
                 catch (Exception ex) { _ = service.ServiceLogError(ex, "[Omniscience] KliveBot backfill ingest failed"); }
             }
-            await SaveCursor(conversationId, earliest, fully);
+            await SaveCursor(conversationId, earliest, latest, fully);
         }
 
-        private (string? earliest, bool fullyBackfilled) LoadCursor(string conversationId)
+        private string? NewestStoredBefore(string conversationId, long beforeMs)
         {
             using var conn = db.Open();
             using var cmd = conn.CreateCommand();
-            cmd.CommandText = "SELECT earliest_message_id, fully_backfilled FROM ingest_cursors WHERE source_id=$s AND conversation_id=$c";
+            cmd.CommandText = @"SELECT platform_message_id FROM messages
+                WHERE conversation_id=$c AND sent_at < $t ORDER BY sent_at DESC LIMIT 1";
+            cmd.Parameters.AddWithValue("$c", conversationId);
+            cmd.Parameters.AddWithValue("$t", beforeMs);
+            return cmd.ExecuteScalar() as string;
+        }
+
+        private sealed record Cursor(string? Earliest, string? Latest, bool FullyBackfilled, long? SyncedAtMs);
+
+        private Cursor? LoadCursor(string conversationId)
+        {
+            using var conn = db.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT earliest_message_id, latest_message_id, fully_backfilled, last_synced_at FROM ingest_cursors WHERE source_id=$s AND conversation_id=$c";
             cmd.Parameters.AddWithValue("$s", CursorSourceId);
             cmd.Parameters.AddWithValue("$c", conversationId);
             using var r = cmd.ExecuteReader();
-            if (!r.Read()) return (null, false);
-            return (r.IsDBNull(0) ? null : r.GetString(0), !r.IsDBNull(1) && r.GetInt32(1) == 1);
+            if (!r.Read()) return null;
+            return new Cursor(r.IsDBNull(0) ? null : r.GetString(0), r.IsDBNull(1) ? null : r.GetString(1),
+                !r.IsDBNull(2) && r.GetInt32(2) == 1, r.IsDBNull(3) ? null : r.GetInt64(3));
         }
 
-        private async Task SaveCursor(string conversationId, string? earliest, bool fully)
+        /// <summary>Null for either end leaves what is stored.</summary>
+        private async Task SaveCursor(string conversationId, string? earliest, string? latest, bool fully)
         {
             await db.WriteLock.WaitAsync();
             try
             {
                 using var conn = db.Open();
                 using var cmd = conn.CreateCommand();
-                cmd.CommandText = @"INSERT INTO ingest_cursors(source_id, conversation_id, earliest_message_id, fully_backfilled, last_synced_at)
-                    VALUES($s,$c,$e,$f,$t)
+                cmd.CommandText = @"INSERT INTO ingest_cursors(source_id, conversation_id, earliest_message_id, latest_message_id, fully_backfilled, last_synced_at)
+                    VALUES($s,$c,$e,$l,$f,$t)
                     ON CONFLICT(source_id, conversation_id) DO UPDATE SET
-                        earliest_message_id=excluded.earliest_message_id,
+                        earliest_message_id=COALESCE(excluded.earliest_message_id, earliest_message_id),
+                        latest_message_id=COALESCE(excluded.latest_message_id, latest_message_id),
                         fully_backfilled=excluded.fully_backfilled,
                         last_synced_at=excluded.last_synced_at";
                 cmd.Parameters.AddWithValue("$s", CursorSourceId);
                 cmd.Parameters.AddWithValue("$c", conversationId);
                 cmd.Parameters.AddWithValue("$e", (object?)earliest ?? DBNull.Value);
+                cmd.Parameters.AddWithValue("$l", (object?)latest ?? DBNull.Value);
                 cmd.Parameters.AddWithValue("$f", fully ? 1 : 0);
                 cmd.Parameters.AddWithValue("$t", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
                 cmd.ExecuteNonQuery();

@@ -138,7 +138,7 @@ public sealed class TelemetrySnapshotTests
         }
         finally
         {
-            SqliteConnection.ClearAllPools();
+            TestSqlitePools.ClearUnder(path);
             foreach (string suffix in new[] { "", "-wal", "-shm" })
                 try { File.Delete(path + suffix); } catch { }
         }

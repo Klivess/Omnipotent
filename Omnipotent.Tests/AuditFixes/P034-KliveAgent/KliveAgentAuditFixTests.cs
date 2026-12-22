@@ -185,7 +185,7 @@ public sealed class KliveAgentAuditFixTests
         finally
         {
             db.Dispose();
-            Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+            TestSqlitePools.ClearUnder(path);
             foreach (var ext in new[] { "", "-wal", "-shm" }) { try { File.Delete(path + ext); } catch { } }
         }
     }

@@ -292,7 +292,7 @@ INSERT INTO person_statistics(person_id,module_name,module_version,computed_at,p
 
     public void Dispose()
     {
-        SqliteConnection.ClearAllPools();
+        TestSqlitePools.ClearUnder(dbPath);
         foreach (string suffix in new[] { "", "-wal", "-shm" })
             try { File.Delete(dbPath + suffix); } catch { }
     }

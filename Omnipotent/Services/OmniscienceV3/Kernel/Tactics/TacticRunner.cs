@@ -297,6 +297,7 @@ CREATE TABLE tactics_cursors(
                 await FinishAsync(runId, run.TacticKey, TacticRunStates.Failed, null, ex.Message, CancellationToken.None).ConfigureAwait(false);
                 return null;
             }
+            catch (JobFailureException ex) when (ex.DeferFor != null) { throw; } // it runs again, and this attempt is not counted
             catch (JobFailureException ex) when (ex.Class == ErrorClass.Permanent || job.Job.Attempts >= job.Job.MaxAttempts)
             {
                 await FinishAsync(runId, run.TacticKey, TacticRunStates.Failed, null, ex.Message, CancellationToken.None).ConfigureAwait(false);

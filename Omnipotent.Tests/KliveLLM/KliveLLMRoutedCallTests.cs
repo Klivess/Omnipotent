@@ -32,7 +32,7 @@ namespace Omnipotent.Tests.KliveLLM
         public async Task DisposeAsync()
         {
             await ledger.DisposeAsync();
-            SqliteConnection.ClearAllPools();
+            TestSqlitePools.ClearUnder(dir);
             try { Directory.Delete(dir, true); } catch { }
         }
 

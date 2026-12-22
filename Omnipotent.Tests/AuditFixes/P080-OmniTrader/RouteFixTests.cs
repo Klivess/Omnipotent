@@ -126,7 +126,7 @@ namespace Omnipotent.Tests.AuditFixes.P080OmniTrader
             finally
             {
                 await manager.ShutdownAsync();
-                SqliteConnection.ClearAllPools();
+                TestSqlitePools.ClearUnder(path);
                 try { File.Delete(path); } catch { }
             }
         }

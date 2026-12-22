@@ -26,7 +26,7 @@ namespace Omnipotent.Tests.KliveMail
         public void Dispose()
         {
             try { db.Dispose(); } catch { }
-            SqliteConnection.ClearAllPools();
+            TestSqlitePools.ClearUnder(dbPath);
             foreach (var ext in new[] { "", "-wal", "-shm" }) { try { File.Delete(dbPath + ext); } catch { } }
         }
 

@@ -273,7 +273,7 @@ public sealed class TripwireRuntimeTests : IDisposable
                 ALTER TABLE tripwires DROP COLUMN last_preview_agent;";
             await cmd.ExecuteNonQueryAsync();
         }
-        SqliteConnection.ClearAllPools();
+        TestSqlitePools.ClearUnder(directory);
 
         using var migrated = new TripwireStore(dbPath);
         await migrated.InitialiseAsync();
@@ -314,7 +314,7 @@ public sealed class TripwireRuntimeTests : IDisposable
 
     public void Dispose()
     {
-        SqliteConnection.ClearAllPools();
+        TestSqlitePools.ClearUnder(directory);
         try { Directory.Delete(directory, true); } catch { }
     }
 }

@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.Json;
+using Omnipotent.Profiles.Permissions;
 using Omnipotent.Services.OmniscienceV3.Kernel.Jobs;
 using Omnipotent.Services.OmniscienceV3.Storage.Sqlite;
 using Omnipotent.Services.OmniscienceV3.Temporal;
@@ -158,6 +159,33 @@ namespace Omnipotent.Services.OmniscienceV3.Kernel.Tactics
             JsonSerializer.Deserialize<PlaybookTrigger>(r.GetString(3), KernelJson.Options)!,
             r.GetInt32(4) == 1, r.GetInt64OrNull(5), r.GetInt64(6), r.GetInt64(7));
 
+        /// <summary>Who last saved a playbook, as the actor <see cref="SaveAsync"/> records in the audit log; null when nothing says.</summary>
+        internal static string? LastSavedBy(SqliteStore operatorStore, string playbookId)
+        {
+            using var c = operatorStore.OpenRead();
+            return c.Scalar<string>(null, "SELECT actor FROM audit_log WHERE action='playbook.save' AND target=$id ORDER BY id DESC LIMIT 1", ("$id", playbookId));
+        }
+
+        /// <summary>
+        /// Why a step may not run now, or null. A run somebody started needs that person's permissions; one its trigger
+        /// started needs those of whoever last saved the playbook, as they are today: a permission taken away since, or a
+        /// deleted profile, stops what they left running.
+        /// </summary>
+        private string? NotAllowed(string playbookId, string? startedBy, string tacticKey)
+        {
+            if (Context.ActorPermissions is not { } permissionsOf || runner.Find(tacticKey)?.Descriptor is not { } d) return null;
+            string who = "The person who started it";
+            var may = startedBy == null ? null : permissionsOf(startedBy);
+            if (may == null)
+            {
+                who = "Whoever last saved the playbook";
+                may = LastSavedBy(Context.Stores.Operator, playbookId) is { } author ? permissionsOf(author) : null;
+                if (may == null) return "nobody signed in is on record as having saved the playbook. Save it again to run it.";
+            }
+            string? missing = new[] { OmniscienceV3Perms.TacticsRun.Key, d.RequiredPermission }.FirstOrDefault(key => !may(key));
+            return missing == null ? null : $"{who} does not have the '{PermissionCatalog.Get(missing)?.Title ?? missing}' permission it needs.";
+        }
+
         // ── runs ─────────────────────────────────────────────────────────────────
 
         /// <summary>Starts a run of a playbook (manual starts and fired triggers alike).</summary>
@@ -208,6 +236,7 @@ namespace Omnipotent.Services.OmniscienceV3.Kernel.Tactics
             {
                 return await ExecuteRunCoreAsync(job, runId).ConfigureAwait(false);
             }
+            catch (JobFailureException ex) when (ex.DeferFor != null) { throw; } // it runs again, and this attempt is not counted
             catch (JobFailureException ex) when (ex.Class == ErrorClass.Permanent || job.Job.Attempts >= job.Job.MaxAttempts)
             {
                 await FinishAsync(runId, "failed", ex.Message, CancellationToken.None).ConfigureAwait(false);
@@ -235,9 +264,11 @@ namespace Omnipotent.Services.OmniscienceV3.Kernel.Tactics
 
             var steps = JsonSerializer.Deserialize<List<StepState>>(run.StepsJson ?? "[]", KernelJson.Options) ?? new List<StepState>();
             JsonElement? triggerPayload = null;
+            string? startedBy = null;
             if (run.TriggerJson != null)
             {
                 using var doc = JsonDocument.Parse(run.TriggerJson);
+                if (doc.RootElement.TryGetProperty("actor", out var a) && a.ValueKind == JsonValueKind.String) startedBy = a.GetString();
                 if (doc.RootElement.TryGetProperty("payload", out var p) && p.ValueKind != JsonValueKind.Null) triggerPayload = p.Clone();
             }
             var outputs = new List<IReadOnlyList<TacticOutput>>();
@@ -250,6 +281,11 @@ namespace Omnipotent.Services.OmniscienceV3.Kernel.Tactics
                 if (existing != null) tacticRun = existing.RunId; // resumed after a restart: re-attach, never start twice
                 else
                 {
+                    if (NotAllowed(playbook.Id, startedBy, step.Tactic) is { } denied)
+                    {
+                        await FinishAsync(runId, "failed", $"Step {i + 1} ({step.Tactic}) was refused: {denied}", job.Cancellation).ConfigureAwait(false);
+                        return null;
+                    }
                     var input = new TacticInput(ResolveInput(step.Input, triggerPayload, outputs), step.Parameters);
                     try
                     {

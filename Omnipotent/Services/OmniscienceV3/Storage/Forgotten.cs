@@ -13,6 +13,9 @@ namespace Omnipotent.Services.OmniscienceV3.Storage
 
         public bool Any => Identities.Count + Persons.Count + Conversations.Count > 0;
 
+        /// <summary>Their platform user ids, as a stored payload names them (<see cref="Modules.DataControls.RawPayloadScrub"/>).</summary>
+        public HashSet<string> UserIds() => Identities.Select(CorpusIds.Native).ToHashSet(StringComparer.Ordinal);
+
         /// <summary>True when something written by this identity, or in this conversation, must not be stored.</summary>
         public bool Blocks(string? identityId, string? conversationId) =>
             (identityId != null && Identities.Contains(identityId)) || (conversationId != null && Conversations.Contains(conversationId));

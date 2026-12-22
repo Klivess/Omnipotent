@@ -1,6 +1,7 @@
 using System.Globalization;
 using Microsoft.Data.Sqlite;
 using Omnipotent.Services.OmniscienceV3.Ingest;
+using Omnipotent.Services.OmniscienceV3.Modules.DataControls;
 using Omnipotent.Services.OmniscienceV3.Storage.Sqlite;
 using Omnipotent.Services.OmniscienceV3.Temporal;
 
@@ -362,12 +363,14 @@ namespace Omnipotent.Services.OmniscienceV3.Storage.Legacy
             private readonly SqliteTransaction tx;
             private readonly PreparedStatement message, version, mention, embed, sticker, poll, attachment, reactionCount;
             private readonly ForgottenSet gone;
+            private readonly HashSet<string> goneUserIds;
 
             public MessageWriter(SqliteConnection c, SqliteTransaction tx, ForgottenSet gone)
             {
                 this.c = c;
                 this.tx = tx;
                 this.gone = gone;
+                goneUserIds = gone.UserIds();
                 message = new PreparedStatement(c, tx, """
                     INSERT INTO messages(message_id, platform, platform_message_id, conversation_id, guild_id, author_identity_id, sent_at_ms, time_quality,
                         order_key, type, flags, is_bot, is_system, is_webhook, reply_to_message_id, forwarded_from_json, current_version, content, edited_at_ms,
@@ -403,7 +406,7 @@ namespace Omnipotent.Services.OmniscienceV3.Storage.Legacy
                 message.Run(p.MessageId, p.Platform, p.PlatformMessageId, p.ConversationId, p.GuildId, p.AuthorIdentityId, p.Time.Ms, (int)p.Time.Quality,
                     p.OrderKey, raw?.Type ?? 0, raw?.Flags ?? 0, raw?.AuthorBot == true ? 1 : 0, raw?.AuthorSystem == true ? 1 : 0, raw?.IsWebhook == true ? 1 : 0,
                     p.ReplyTo, raw?.ForwardJson, latest.Version, latest.Content, latest.EditedAtMs, p.DeletedAtMs, CorpusIds.LegacySourceId,
-                    p.IngestedAtMs, seq, p.RawJson);
+                    p.IngestedAtMs, seq, RawPayloadScrub.Scrub(p.RawJson, goneUserIds) ?? p.RawJson);
                 foreach (var v in p.Versions) version.Run(p.MessageId, v.Version, v.Content, v.EditedAtMs, p.IngestedAtMs, CorpusIds.LegacySourceId);
                 if (raw == null) return;
                 // Somebody else's message stays, but not the record that it pinged a forgotten person.

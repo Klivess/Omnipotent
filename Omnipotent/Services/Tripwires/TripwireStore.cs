@@ -1114,7 +1114,8 @@ CREATE TABLE IF NOT EXISTS tripwire_summary_snapshots (
         public void Dispose()
         {
             writeLock.Dispose();
-            SqliteConnection.ClearAllPools();
+            // This database's pool only: emptying every pool can close a connection another service is just opening.
+            SqliteConnection.ClearPool(new SqliteConnection(connectionString));
         }
     }
 }

@@ -44,7 +44,7 @@ public abstract class OmniscienceDbTest : IDisposable
 
     public void Dispose()
     {
-        SqliteConnection.ClearAllPools();
+        TestSqlitePools.ClearUnder(dbPath);
         foreach (var path in new[] { dbPath, dbPath + "-wal", dbPath + "-shm" })
             try { File.Delete(path); } catch (IOException) { }
     }

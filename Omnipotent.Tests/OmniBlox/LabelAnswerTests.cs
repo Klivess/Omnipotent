@@ -101,7 +101,7 @@ namespace Omnipotent.Tests.OmniBlox
                 Assert.Null(library.OpenNote);
                 Assert.Equal("failed", library.Get(1)!.Status);
             }
-            finally { library.Dispose(); SqliteConnection.ClearAllPools(); }
+            finally { library.Dispose(); TestSqlitePools.ClearUnder(dir.Path); }
         }
 
         private sealed class OneTurnLlm : IOmniBloxLlm

@@ -52,7 +52,7 @@ namespace Omnipotent.Tests.OmniBlox
             public void Dispose()
             {
                 Library.Dispose();
-                SqliteConnection.ClearAllPools();
+                TestSqlitePools.ClearUnder(dir.Path);
                 dir.Dispose();
             }
 
@@ -166,7 +166,7 @@ VALUES ($id, $name, $desc, $status, $attempts, $placeable, $tri, $scripts, $hasS
             finally { library.Dispose(); }
             var again = new AssetLibrary(dir.Path);
             try { again.Open(); Assert.Null(again.OpenNote); }
-            finally { again.Dispose(); SqliteConnection.ClearAllPools(); }
+            finally { again.Dispose(); TestSqlitePools.ClearUnder(dir.Path); }
         }
 
         [Fact]
@@ -221,7 +221,7 @@ VALUES ($id, $name, $desc, $status, $attempts, $placeable, $tri, $scripts, $hasS
                 // Once the lock is free the real counts come back.
                 Assert.False(library.Stats().Counting);
             }
-            finally { library.Dispose(); SqliteConnection.ClearAllPools(); }
+            finally { library.Dispose(); TestSqlitePools.ClearUnder(dir.Path); }
         }
 
         [Fact]
@@ -262,7 +262,7 @@ VALUES ($id, $name, $desc, $status, $attempts, $placeable, $tri, $scripts, $hasS
                 Assert.Equal(taken.Count, stats.Downloadable);
                 Assert.Equal(new long[] { 1 }, taken);
             }
-            finally { library.Dispose(); SqliteConnection.ClearAllPools(); }
+            finally { library.Dispose(); TestSqlitePools.ClearUnder(dir.Path); }
         }
 
         [Fact]
@@ -283,7 +283,7 @@ VALUES ($id, $name, $desc, $status, $attempts, $placeable, $tri, $scripts, $hasS
                 library.SaveLabel(7, new AssetLabel { What = "an oak", Category = "nature", Style = "low-poly", Quality = 7 }, DateTime.UtcNow, AssetLabeler.ScaleVersion);
                 Assert.True(library.CatalogVersion > before);
             }
-            finally { library.Dispose(); SqliteConnection.ClearAllPools(); }
+            finally { library.Dispose(); TestSqlitePools.ClearUnder(dir.Path); }
         }
 
         [Fact]

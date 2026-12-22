@@ -50,7 +50,7 @@ namespace Omnipotent.Tests.AuditFixes.P003Demiurge
         public void Dispose()
         {
             try { db.Dispose(); } catch { }
-            SqliteConnection.ClearAllPools();
+            TestSqlitePools.ClearUnder(root);
             try { Directory.Delete(root, recursive: true); } catch { }
         }
 
