@@ -163,6 +163,8 @@ namespace Omnipotent.Services.KliveLLM.Telemetry
         public long RoutingRevision { get; set; }
         public string? Error { get; set; }
         public List<LlmAttempt>? AttemptLog { get; set; }
+        /// <summary>Names the journal turn an imported call came from, so an import that is resumed skips it.</summary>
+        public string? ImportKey { get; set; }
 
         // Kept only when text capture is on for the lane; written to the content store, never to `calls`.
         [Newtonsoft.Json.JsonIgnore] public string? CapturedRequest { get; set; }

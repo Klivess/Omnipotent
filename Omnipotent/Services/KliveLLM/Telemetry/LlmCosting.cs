@@ -33,16 +33,21 @@ namespace Omnipotent.Services.KliveLLM.Telemetry
             if (billing != LlmBilling.PerToken)
                 return (0, full, price == null ? agg.TotalTokens : 0);
 
-            long uncoveredPrompt = Math.Max(0, agg.PromptTokens - agg.CostPromptTokens);
-            long uncoveredCompletion = Math.Max(0, agg.CompletionTokens - agg.CostCompletionTokens);
-            if (uncoveredPrompt + uncoveredCompletion == 0) return (agg.CostUsd, agg.CostUsd, 0);
-            // The cache split is only known for the row as a whole: share it out in proportion.
-            double share = agg.PromptTokens > 0 ? (double)uncoveredPrompt / agg.PromptTokens : 0;
-            long cached = (long)Math.Round(agg.CachedTokens * share);
-            long write = (long)Math.Round(agg.CacheWriteTokens * share);
-            if (price == null) return (agg.CostUsd, agg.CostUsd, uncoveredPrompt + uncoveredCompletion);
-            double priced = price.Cost(uncoveredPrompt, cached, write, uncoveredCompletion);
+            var (prompt, cached, write, completion) = Unreported(agg);
+            if (prompt + completion == 0) return (agg.CostUsd, agg.CostUsd, 0);
+            if (price == null) return (agg.CostUsd, agg.CostUsd, prompt + completion);
+            double priced = price.Cost(prompt, cached, write, completion);
             return (agg.CostUsd + priced, agg.CostUsd + priced, 0);
+        }
+
+        /// <summary>The tokens of a row whose router reported no cost for them.</summary>
+        public static (long Prompt, long Cached, long CacheWrite, long Completion) Unreported(LlmAggregate agg)
+        {
+            long prompt = Math.Max(0, agg.PromptTokens - agg.CostPromptTokens);
+            long completion = Math.Max(0, agg.CompletionTokens - agg.CostCompletionTokens);
+            // The cache split is only known for the row as a whole: share it out in proportion.
+            double share = agg.PromptTokens > 0 ? (double)prompt / agg.PromptTokens : 0;
+            return (prompt, (long)Math.Round(agg.CachedTokens * share), (long)Math.Round(agg.CacheWriteTokens * share), completion);
         }
 
         /// <summary>The cost booked for one call when it is recorded (budgets read this).</summary>

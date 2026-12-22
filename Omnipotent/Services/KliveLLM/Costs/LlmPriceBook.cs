@@ -2,6 +2,7 @@ using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using Omnipotent.Services.KliveAPI.Caching;
 using System.Globalization;
+using System.Text.RegularExpressions;
 
 namespace Omnipotent.Services.KliveLLM
 {
@@ -89,6 +90,12 @@ namespace Omnipotent.Services.KliveLLM
                 // OpenAI's own router names a model bare ("gpt-6-luna"); OpenRouter lists it as "openai/gpt-6-luna".
                 if (string.Equals(router, LlmRouterIds.OpenAI, StringComparison.OrdinalIgnoreCase) && !m.Contains('/')
                     && entries.TryGetValue(Key(LlmRouterIds.OpenRouter, "openai/" + m), out var openAiListed) && openAiListed.HasPrice) return openAiListed;
+                // Anthropic's own API names a model "claude-sonnet-4-5-20250929"; OpenRouter lists it as "anthropic/claude-sonnet-4.5".
+                if (m.StartsWith("claude-", StringComparison.OrdinalIgnoreCase))
+                {
+                    string listed = Regex.Replace(Regex.Replace(m, @"-\d{8}$", ""), @"(?<=-\d{1,2})-(?=\d{1,2}(-|$))", ".");
+                    if (entries.TryGetValue(Key(LlmRouterIds.OpenRouter, "anthropic/" + listed), out var claude) && claude.HasPrice) return claude;
+                }
                 // OpenRouter answers with a dated variant of the slug it was sent ("…-20250514").
                 int dash = m.LastIndexOf('-');
                 if (dash > 0 && m.Length - dash == 9 && m[(dash + 1)..].All(char.IsDigit)

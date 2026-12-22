@@ -37,5 +37,17 @@ namespace Omnipotent.Services.KliveLLM
             return new LlmBudgetStatus(exceeded, !exceeded && worst.Fraction >= WarnFraction, worst.Limit,
                 Math.Round(worst.Fraction, 4), worst.Detail, resets);
         }
+
+        /// <summary>What a USD budget had to guess: tokens whose router reported no cost and whose model has no
+        /// price. Null when the budget has no USD limit or everything in its period is priced.</summary>
+        public static string? UnpricedNote(LlmBudget budget, LlmUsageSnapshot spent)
+        {
+            var (tokens, usd, period) = budget.MonthlyUsd > 0 ? (spent.MonthUnpricedTokens, spent.MonthAssumedUsd, "this month")
+                : budget.DailyUsd > 0 ? (spent.DayUnpricedTokens, spent.DayAssumedUsd, "today") : (0, 0, "");
+            if (tokens <= 0) return null;
+            return $"{tokens:N0} tokens {period} ran on models with no price and " + (usd > 0
+                ? $"count towards its spend at an assumed ${usd:0.00}. Add their price on the KliveLLM page to count what they really cost."
+                : "are missing from its spend. Add their price on the KliveLLM page.");
+        }
     }
 }

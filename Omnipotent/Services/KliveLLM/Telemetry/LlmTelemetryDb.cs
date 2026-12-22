@@ -212,6 +212,7 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
                 using var conn = Open();
                 using var tx = conn.BeginTransaction();
                 if (batch.Calls.Count > 0) InsertCalls(conn, tx, batch.Calls);
+                NoteImported(conn, tx, batch.Calls);
                 if (batch.Aggregates.Count > 0)
                 {
                     var commands = new Dictionary<string, SqliteCommand>();
@@ -281,6 +282,88 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
                 tx.Commit();
             }
             finally { WriteLock.Release(); }
+        }
+
+        // ── a one-time import's progress ──
+
+        /// <summary>Notes imported calls in the transaction that counts them, so an interrupted import knows
+        /// exactly what is already in the aggregates (the calls themselves may be pruned by then).</summary>
+        private static void NoteImported(SqliteConnection conn, SqliteTransaction tx, IReadOnlyList<LlmCallRecord> calls)
+        {
+            SqliteCommand? cmd = null;
+            try
+            {
+                foreach (var call in calls)
+                {
+                    if (call.ImportKey == null) continue;
+                    if (cmd == null)
+                    {
+                        CreateImported(conn, tx);
+                        cmd = conn.CreateCommand();
+                        cmd.Transaction = tx;
+                        cmd.CommandText = "INSERT OR IGNORE INTO imported(key) VALUES ($k);";
+                        cmd.Parameters.Add(new SqliteParameter { ParameterName = "$k" });
+                    }
+                    cmd.Parameters["$k"].Value = call.ImportKey;
+                    cmd.ExecuteNonQuery();
+                }
+            }
+            finally { cmd?.Dispose(); }
+        }
+
+        private static void CreateImported(SqliteConnection conn, SqliteTransaction? tx)
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = "CREATE TABLE IF NOT EXISTS imported (key TEXT PRIMARY KEY) WITHOUT ROWID;";
+            cmd.ExecuteNonQuery();
+        }
+
+        /// <summary>The <see cref="LlmCallRecord.ImportKey"/> of every imported call written so far.</summary>
+        public HashSet<string> ImportedKeys()
+        {
+            var keys = new HashSet<string>(StringComparer.Ordinal);
+            WriteLock.Wait();
+            try
+            {
+                using var conn = Open();
+                CreateImported(conn, null);
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = "SELECT key FROM imported;";
+                using var reader = cmd.ExecuteReader();
+                while (reader.Read()) keys.Add(reader.GetString(0));
+            }
+            finally { WriteLock.Release(); }
+            return keys;
+        }
+
+        /// <summary>Drops the import's progress once the import is marked done.</summary>
+        public void ForgetImported()
+        {
+            WriteLock.Wait();
+            try
+            {
+                using var conn = Open();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = "DROP TABLE IF EXISTS imported;";
+                cmd.ExecuteNonQuery();
+            }
+            finally { WriteLock.Release(); }
+        }
+
+        /// <summary>Which of these calls are already written.</summary>
+        public HashSet<long> WrittenIds(IEnumerable<long> ids)
+        {
+            var written = new HashSet<long>();
+            using var conn = Open();
+            foreach (long[] chunk in ids.Chunk(500))
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = $"SELECT id FROM calls WHERE id IN ({string.Join(",", chunk)});";
+                using var reader = cmd.ExecuteReader();
+                while (reader.Read()) written.Add(reader.GetInt64(0));
+            }
+            return written;
         }
 
         private static readonly JsonSerializerSettings CompactJson = new() { NullValueHandling = NullValueHandling.Ignore };

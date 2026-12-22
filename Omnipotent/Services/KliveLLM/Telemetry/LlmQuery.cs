@@ -84,11 +84,12 @@ namespace Omnipotent.Services.KliveLLM.Telemetry
                 width = Widths.FirstOrDefault(w => span / w <= target);
                 if (width == 0) width = Widths[^1];
             }
-            // The finest tier still kept for the start of the window decides how fine buckets can be.
+            // The finest tier still kept for the start of the window decides how fine buckets can be, and every
+            // bucket is a whole number of its rows: 90m over 30 days has to become 2h to be read from hour rows.
             long minuteFloor = nowMs - retention.MinuteRetentionDays * 86_400_000L;
             long hourFloor = nowMs - retention.HourRetentionDays * 86_400_000L;
-            if (width < 3_600_000 && spec.FromMs < minuteFloor) width = Math.Max(width, 3_600_000);
-            if (width < 86_400_000 && spec.FromMs < hourFloor) width = Math.Max(width, 86_400_000);
+            long unit = LlmTiers.WidthMs(spec.FromMs < hourFloor ? LlmTier.D1 : spec.FromMs < minuteFloor ? LlmTier.H1 : LlmTier.M1);
+            width = (width + unit - 1) / unit * unit;
             if (span / width > 2000) { error = "That bucket is too fine for the window (2000 points at most)."; return false; }
 
             spec.BucketMs = width;

@@ -7,7 +7,8 @@ namespace Omnipotent.Services.KliveLLM.Telemetry
     /// One-time import of the Demiurge usage journals (Demiurge/AnalyticsUsage/*.usage.jsonl) into the
     /// ledger, so Demiurge has months of history on the day the ledger starts. Only turns from before
     /// the ledger's first live call are imported (later ones the ledger saw itself); reconciliation
-    /// entries are folded into the turn they correct. Marked done in the ledger's meta table.
+    /// entries are folded into the turn they correct. Marked done in the ledger's meta table; until then every
+    /// imported turn is noted as it is written, so an import that was interrupted goes on where it stopped.
     /// </summary>
     public static class LlmDemiurgeImport
     {
@@ -22,7 +23,11 @@ namespace Omnipotent.Services.KliveLLM.Telemetry
                 return 0;
             }
             long cutoff = ledger.FirstLiveMs;
-            int imported = 0, files = 0;
+            // Turns held from a failed write are in no table yet: importing now could count them twice.
+            if (ledger.Backlog > 0) throw new InvalidOperationException($"the ledger still has {ledger.Backlog:N0} calls to write");
+            var done = ledger.Db.ImportedKeys();
+            var sent = new List<string>();
+            int imported = 0, files = 0, unreadable = 0;
             foreach (string file in Directory.EnumerateFiles(journalDirectory, "*.usage.jsonl"))
             {
                 ct.ThrowIfCancellationRequested();
@@ -46,6 +51,7 @@ namespace Omnipotent.Services.KliveLLM.Telemetry
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
+                    unreadable++;
                     log($"KliveLLM import: {Path.GetFileName(file)} could not be read ({ex.Message}).");
                     continue;
                 }
@@ -60,14 +66,24 @@ namespace Omnipotent.Services.KliveLLM.Telemetry
                 {
                     long ended = new DateTimeOffset(DateTime.SpecifyKind(record.OccurredAt, DateTimeKind.Utc)).ToUnixTimeMilliseconds();
                     if (ended >= cutoff) continue;
-                    ledger.Enqueue(ToCall(record, ended));
                     imported++;
+                    string key = Path.GetFileName(file) + "|" + record.UsageID;
+                    if (done.Contains(key)) continue;
+                    var call = ToCall(record, ended);
+                    call.ImportKey = key;
+                    ledger.Enqueue(call);
+                    sent.Add(key);
                     // Let the writer keep up instead of filling the channel (a full channel drops).
-                    if (imported % 2000 == 0) await ledger.FlushAsync(TimeSpan.FromSeconds(60)).ConfigureAwait(false);
+                    if (sent.Count % 2000 == 0) await ledger.FlushAsync(TimeSpan.FromSeconds(60)).ConfigureAwait(false);
                 }
             }
             await ledger.FlushAsync(TimeSpan.FromSeconds(60)).ConfigureAwait(false);
+            if (sent.Count > 0) done = ledger.Db.ImportedKeys();
+            int missing = sent.Count(key => !done.Contains(key));
+            if (missing > 0 || unreadable > 0)
+                throw new InvalidOperationException($"{missing:N0} Demiurge turns were not written and {unreadable} journals could not be read; the rest is imported");
             ledger.Db.SetMeta(MetaKey, JsonConvert.SerializeObject(new { at = DateTime.UtcNow, imported, files, cutoffMs = cutoff }));
+            ledger.Db.ForgetImported();
             ledger.AddMark("import", $"Imported {imported:N0} Demiurge turns", $"From {files} usage journals, before the ledger started.");
             return imported;
         }
