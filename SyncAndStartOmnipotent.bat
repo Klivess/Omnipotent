@@ -31,10 +31,25 @@ set "DETAIL="
 set "HEADSHA="
 call :write_status running
 
-REM 1. Bring the tree to origin/master while the server keeps running. Nothing is stopped unless the
+REM This runs as Administrator: a hook or file monitor set in .git must not run with it.
+set "GIT_CONFIG_COUNT=2"
+set "GIT_CONFIG_KEY_0=core.hooksPath"
+set "GIT_CONFIG_VALUE_0=NUL"
+set "GIT_CONFIG_KEY_1=core.fsmonitor"
+set "GIT_CONFIG_VALUE_1=false"
+
+REM The commit to deploy: the one OmniUpdater announced, or origin/master when started by hand.
+set "TARGET=origin/master"
+if defined OMNIPOTENT_DEPLOY_SHA set "TARGET=%OMNIPOTENT_DEPLOY_SHA%"
+
+REM 1. Bring the tree to that commit while the server keeps running. Nothing is stopped unless the
 REM    tree is an unmodified copy of it: local edits, untracked sources or local commits refuse the deploy.
 set "STEP=git fetch"
 git fetch origin +refs/heads/master:refs/remotes/origin/master
+if errorlevel 1 goto fail_untouched
+
+set "STEP=check that %TARGET% is on origin/master"
+git merge-base --is-ancestor "%TARGET%" origin/master
 if errorlevel 1 goto fail_untouched
 
 set "STEP=check the working tree"
@@ -46,18 +61,18 @@ for %%F in ("%STATE%\tree-changes.txt") do if %%~zF GTR 0 goto refuse_tree
 
 set "STEP=check for local commits"
 set "AHEAD="
-for /f %%N in ('git rev-list --count origin/master..HEAD') do set "AHEAD=%%N"
+for /f %%N in ('git rev-list --count %TARGET%..HEAD') do set "AHEAD=%%N"
 if not defined AHEAD goto fail_untouched
 if not "%AHEAD%"=="0" goto refuse_commits
 
-set "STEP=git merge --ff-only origin/master"
-git merge --ff-only origin/master
+set "STEP=git merge --ff-only %TARGET%"
+git merge --ff-only "%TARGET%"
 if errorlevel 1 goto fail_untouched
 for /f %%H in ('git rev-parse HEAD') do set "HEADSHA=%%H"
 if not defined HEADSHA goto fail_untouched
-set "REMOTESHA="
-for /f %%H in ('git rev-parse origin/master') do set "REMOTESHA=%%H"
-if /i not "%HEADSHA%"=="%REMOTESHA%" goto refuse_commits
+set "TARGETSHA="
+for /f %%H in ('git rev-parse %TARGET%') do set "TARGETSHA=%%H"
+if /i not "%HEADSHA%"=="%TARGETSHA%" goto refuse_commits
 
 REM 2. Stop the server: ask it to stop its services (they save what is queued), then end it.
 set "STEP=stop the server"
@@ -128,7 +143,7 @@ type "%STATE%\tree-changes.txt"
 goto left_running
 
 :refuse_commits
-set "DETAIL=HEAD has commits that are not on origin/master; the server was not stopped"
+set "DETAIL=HEAD has commits that are not in %TARGET%; the server was not stopped"
 call :write_status refused
 goto left_running
 
@@ -151,6 +166,13 @@ if not errorlevel 1 goto report
 if not exist "%REPO%serverBuild\OmnipotentProcessMonitor.exe" goto report
 
 :start_server
+REM The server inherits this environment: these are for this run only.
+set "OMNIPOTENT_DEPLOY_SHA="
+set "GIT_CONFIG_COUNT="
+set "GIT_CONFIG_KEY_0="
+set "GIT_CONFIG_VALUE_0="
+set "GIT_CONFIG_KEY_1="
+set "GIT_CONFIG_VALUE_1="
 cd /d "%REPO%serverBuild"
 cls
 start OmnipotentProcessMonitor.exe

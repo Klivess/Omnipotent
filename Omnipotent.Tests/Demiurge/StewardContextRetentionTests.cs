@@ -160,13 +160,13 @@ public class StewardContextRetentionTests
         // which would silently reintroduce unbounded context growth.
         string seed = Seed(padChars: 8_000);
         var session = BuildSession(seed, exchanges: 20);
-        // Measured in tokens: with this much protected the reduction comes from clipping long results,
-        // which leaves the number of messages as it was.
+        int messages = session.structuredMessages.Count;
         int before = LlmService.EstimateToolSessionTokens(session.structuredMessages);
 
         Assert.True(LlmService.CompactToolSessionIfNeeded(
             session, aboveTokens: 4_000, keepRecent: 4, protectPrefixMessages: 9_999));
 
+        Assert.True(session.structuredMessages.Count < messages, "nothing was summarised");
         int after = LlmService.EstimateToolSessionTokens(session.structuredMessages);
         Assert.True(after < before / 2, $"the session still holds {after} of its {before} tokens");
     }

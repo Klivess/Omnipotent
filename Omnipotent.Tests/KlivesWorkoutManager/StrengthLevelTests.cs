@@ -1,4 +1,6 @@
+using System.Net;
 using System.Reflection;
+using Newtonsoft.Json;
 using Omnipotent.Services.KlivesWorkoutManager;
 
 namespace Omnipotent.Tests.KlivesWorkoutManager
@@ -121,7 +123,7 @@ namespace Omnipotent.Tests.KlivesWorkoutManager
             Assert.Equal(new double[] { 80, 56, 75, 98, 124, 151 }, new[] { s.Bodyweight, s.Beginner, s.Novice, s.Intermediate, s.Advanced, s.Elite });
         }
 
-        [Fact(Skip = "StrengthLevel.cs reads no stars since the site added data-nosnippet to their span; unskip once its pattern allows other attributes.")]
+        [Fact]
         public void ParseResponse_CountsTheFullStars() => Assert.Equal(3, Parse(ResultPage).Stars);
 
         [Fact]
@@ -136,6 +138,73 @@ namespace Omnipotent.Tests.KlivesWorkoutManager
             Assert.Equal(0, result.Stars);
             Assert.Equal(0, result.Standards.Elite);
         }
+
+        #endregion
+
+        #region HTTP
+
+        private sealed class Site(Func<string, string> answer, HttpStatusCode status = HttpStatusCode.OK) : HttpMessageHandler
+        {
+            public readonly List<(HttpMethod Method, string Url, string Body)> Requests = new();
+            protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            {
+                string url = request.RequestUri!.AbsoluteUri;
+                Requests.Add((request.Method, url, request.Content == null ? "" : await request.Content.ReadAsStringAsync(cancellationToken)));
+                return new HttpResponseMessage(status) { Content = new StringContent(answer(url)) };
+            }
+        }
+
+        private static async Task<T> With<T>(Site site, Func<Task<T>> call)
+        {
+            var real = StrengthLevel.httpClient;
+            StrengthLevel.httpClient = new HttpClient(site);
+            try { return await call(); }
+            finally { StrengthLevel.httpClient = real; }
+        }
+
+        private static string Search(params (string Name, string Url, string Category, string Alias)[] found) => JsonConvert.SerializeObject(new
+        {
+            data = found.Select(f => new { id = "1", name = f.Name, name_url = f.Url, bodypart = "Chest", count = 5, category = f.Category, aliases = new[] { f.Alias } }),
+        });
+
+        [Fact]
+        public async Task CalculateStrengthLevel_PostsTheLiftAndReadsTheResult()
+        {
+            var site = new Site(_ => ResultPage);
+            var result = await With(site, () => StrengthLevel.CalculateStrengthLevel(new StrengthLevel.StrengthLevelRequest
+                { Gender = "male", AgeYears = 30, BodyMassKg = 80, Exercise = "bench-press", LiftMassKg = 100, Repetitions = 5 }));
+
+            Assert.Equal("Intermediate", result.Level);
+            Assert.Equal(3, result.Stars);
+            var (method, url, body) = Assert.Single(site.Requests);
+            Assert.Equal((HttpMethod.Post, "https://strengthlevel.com/"), (method, url));
+            foreach (string field in new[] { "gender=male", "ageyears=30", "bodymass=80", "bodymassunit=kg", "exercise=bench-press", "liftmass=100", "liftmassunit=kg", "repetitions=5" })
+                Assert.Contains(field, body.Split('&'));
+        }
+
+        [Fact]
+        public Task CalculateStrengthLevel_ARefusedRequestThrows() =>
+            Assert.ThrowsAsync<HttpRequestException>(() => With(new Site(_ => ResultPage, HttpStatusCode.TooManyRequests), () =>
+                StrengthLevel.CalculateStrengthLevel(new StrengthLevel.StrengthLevelRequest { Gender = "male", Exercise = "bench-press" })));
+
+        [Theory]
+        [InlineData("Bench Press (Dumbbell)", "dumbbell-bench-press")] // by category
+        [InlineData("Bench Press (Smith Machine)", "smith-machine-bench-press")] // by name
+        [InlineData("Bench Press (Paused)", "pause-bench-press")] // by alias
+        [InlineData("Bench Press (Unheard Of)", "bench-press")] // the most relevant one
+        [InlineData("Bench Press", "bench-press")]
+        public async Task ResolveHevyExercise_MatchesTheEquipment(string hevyName, string expected)
+        {
+            var site = new Site(_ => Search(("Bench Press", "bench-press", "Barbell", "Flat Bench"), ("Dumbbell Bench Press", "dumbbell-bench-press", "Dumbbell", "DB Press"),
+                ("Smith Machine Bench Press", "smith-machine-bench-press", "Machine", "Smith"), ("Pause Bench Press", "pause-bench-press", "Barbell", "Paused Bench")));
+            var resolved = await With(site, () => StrengthLevel.ResolveHevyExercise(hevyName));
+            Assert.Equal(expected, resolved!.NameUrl);
+            Assert.Contains("query=Bench%20Press&", Assert.Single(site.Requests).Url);
+        }
+
+        [Fact]
+        public async Task ResolveHevyExercise_NothingFoundIsNull() =>
+            Assert.Null(await With(new Site(_ => Search()), () => StrengthLevel.ResolveHevyExercise("Sled Drag")));
 
         #endregion
 

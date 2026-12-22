@@ -120,6 +120,7 @@ public class CS2LiveTests
         {
             if (BalanceCents == null || force) BalanceCents = (await CSFloat.GetAccountInformation()).BalanceInCents;
         }
+        public PendingPurchaseStore PendingPurchases { get; } = new(null);
         public void DebitBalance(int cents) { }
         public int OpenPositionsFor(string marketHashName) => 0;
         public Task OnPurchasedAsync(CSFloatListing listing, OpportunityEvaluation evaluation, SteamOrderBook? book) =>

@@ -80,6 +80,7 @@ namespace Omnipotent.Services.CS2ArbitrageBot
         private readonly ConcurrentDictionary<string, byte> reviewsInFlight = new();
         // Discord alert cooldowns, kept on disk so a restart doesn't send every standing alert again (see AlertLedger).
         private AlertLedger alertLedger = new(null);
+        private readonly PendingPurchaseStore pendingPurchases = new(PendingPurchasesDirectory);
         // How long each start-up step took: the live start took 237 s to "running" with nothing saying where.
         private readonly List<(string Step, long Ms)> startupSteps = new();
         private string? startupStepName;
@@ -120,6 +121,7 @@ namespace Omnipotent.Services.CS2ArbitrageBot
         private static string ConversionModelPath => Path.Combine(LabsDirectory, "conversion-model.json");
         private static string BookCachePath => Path.Combine(LabsDirectory, "steam-book-cache.json");
         private static string MarketModelPath => Path.Combine(LabsDirectory, "market-drift-model.json");
+        private static string PendingPurchasesDirectory => Path.Combine(LabsDirectory, "PendingPurchases");
         private static string TradeTimelinePath => Path.Combine(LabsDirectory, "trade-timeline.json");
 
         // ───────────────────────────── Startup ─────────────────────────────
@@ -219,7 +221,12 @@ namespace Omnipotent.Services.CS2ArbitrageBot
             StartupStep("loading saved models");
             await LoadSnapshotsAsync();
             exitSignals = new ExitSignalsProvider(csFloatWrapper, steamAPIWrapper.Market);
-            Engine = new SnipeEngine(this);
+            var engine = new SnipeEngine(this);
+            engine.ResumePendingPurchases(pendingPurchases.Load((path, ex) => _ = AlertKlivesAsync("pending-purchase:" + Path.GetFileName(path),
+                "CS2 Arbitrage — a purchase record can't be read",
+                $"{path} holds a purchase that was not settled when the bot stopped, but it can't be read ({ex.Message}). Check the CSFloat trades for it by hand.",
+                TimeSpan.FromDays(7))), cancellationToken.Token);
+            Engine = engine;
             Exits = new ExitManager(this);
             StartupStep("reading the CSFloat balance");
             try { await RefreshBalanceAsync(true, cancellationToken.Token); }
@@ -607,6 +614,8 @@ namespace Omnipotent.Services.CS2ArbitrageBot
             }
         }
 
+        PendingPurchaseStore ISnipeHost.PendingPurchases => pendingPurchases;
+
         async Task ISnipeHost.OnPurchasedAsync(CSFloatListing listing, OpportunityEvaluation evaluation, SteamOrderBook? book)
         {
             double fx = ExchangeRate ?? 0;
@@ -731,7 +740,8 @@ namespace Omnipotent.Services.CS2ArbitrageBot
                 try
                 {
                     var purchases = scanalytics.PurchasesSnapshot();
-                    bool active = purchases.Any(p => p.CurrentStrategicStage < StrategicStages.JustRetrieved || p.CurrentStrategicStage == StrategicStages.WaitingForCSFloatResale);
+                    bool active = purchases.Any(p => p.CurrentStrategicStage < StrategicStages.JustRetrieved || p.CurrentStrategicStage == StrategicStages.WaitingForCSFloatResale)
+                                  || Engine?.HasUnansweredPurchases == true;
                     if (tradePollInFlight is { IsCompleted: false })
                     {
                         // Never start a second poll behind one that has not returned: it would hang the same way.
@@ -802,6 +812,7 @@ namespace Omnipotent.Services.CS2ArbitrageBot
                     lastSellerTradesError = ex.Message;
                 }
             }
+            Engine?.NoteTrades(trades.OfType<JObject>().ToList());
             // The same trades measure the locks and holds every exit decision depends on.
             var measured = tradeTimeline.Clone();
             measured.Measure(trades, DateTime.UtcNow);
@@ -1275,18 +1286,15 @@ namespace Omnipotent.Services.CS2ArbitrageBot
             var evaluation = OpportunityEvaluator.Evaluate(listing, book, CurrentConversionCoefficient, ExchangeRate ?? 0, engineSettings.Evaluation, DateTime.UtcNow, "manual");
             // A manual buy goes ahead regardless, but its plan (exit, trade lock, value) is still made and recorded
             // so the sale and the track record treat it like any other position.
-            if (Engine != null)
-            {
-                try { evaluation = await Engine.ConfirmWithExitModelAsync(listing, evaluation, book, cancellationToken.Token); }
-                catch (Exception ex) when (ex is not OperationCanceledException) { await ServiceLogError(ex, "Couldn't plan the exit of a manual purchase; buying anyway.", false); }
-            }
+            var engine = Engine ?? throw new InvalidOperationException("The CS2 engine is not running.");
+            try { evaluation = await engine.ConfirmWithExitModelAsync(listing, evaluation, book, cancellationToken.Token); }
+            catch (Exception ex) when (ex is not OperationCanceledException) { await ServiceLogError(ex, "Couldn't plan the exit of a manual purchase; buying anyway.", false); }
             await RefreshBalanceAsync(true, cancellationToken.Token);
             if ((csfloatAccountInformation?.BalanceInCents ?? 0) < listing.PriceCents) return null;
-            var result = await csFloatWrapper.BuyListingAsync(listing.Id, listing.PriceCents, cancellationToken.Token);
-            if (!result.Success) throw new Exception($"CSFloat rejected the purchase: {result.Message}");
             evaluation.BestRoute = evaluation.BestRoute == ExitRoute.None ? ExitRoute.SteamMarket : evaluation.BestRoute;
-            await ((ISnipeHost)this).OnPurchasedAsync(listing, evaluation, book);
-            return scanalytics.PurchasesSnapshot().FirstOrDefault(p => p.CSFloatListingID == listing.Id);
+            await engine.BuyOnRequestAsync(listing, evaluation, book, cancellationToken.Token);
+            return scanalytics.PurchasesSnapshot().FirstOrDefault(p => p.CSFloatListingID == listing.Id)
+                ?? throw new Exception($"{listing.MarketHashName} ({listing.Id}) was bought but could not be recorded yet; it is being tried again.");
         }
 
         // ───────────────────────────── Housekeeping & health ─────────────────────────────

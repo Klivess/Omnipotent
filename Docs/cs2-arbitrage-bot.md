@@ -233,6 +233,7 @@ The KM page (`/schemery/cs2arbitragebot`, rebuilt Nov 2026 as its own console, `
 - **Automation runs only on the server.** Elsewhere the routes work but nothing is bought or sold; set `CS2_ENGINE_LOCAL=1` to override.
 - **Storage is bounded.**
   - Purchases live in `PurchasedItems/`.
+  - A purchase is written to `PendingPurchases/` before CSFloat is asked and removed once its outcome is saved. One left there (no answer, or the process stopped) is settled from the CSFloat trades, at the next start if need be, and counts against the limits until then.
   - Evaluations feed `scan-aggregate.json`.
   - Notable evaluations go to `NotableEvaluations/yyyy-MM-dd.jsonl`, kept for 30 days.
   - The old `ScannedComparisons/` and `ScanResults/` folders are no longer read; their file count is shown on `/status`, and they can be archived.

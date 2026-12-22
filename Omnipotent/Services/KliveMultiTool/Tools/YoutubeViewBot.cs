@@ -35,7 +35,7 @@ namespace Omnipotent.Services.KliveMultiTool.Tools
             [KliveParam(Description = "Number of views to generate", Type = KliveToolParameterType.Int, Min = 1, Max = MaxViewCount, Required = true)] int viewCount,
             [KliveParam(Description = "Max parallel instances running at once", Type = KliveToolParameterType.Slider, Min = 1, Max = 20, Step = 1, Required = false, DefaultValue = "5")] int concurrency = 5)
         {
-            if (string.IsNullOrWhiteSpace(url) || (!url.Contains("youtube.com") && !url.Contains("youtu.be")))
+            if (!IsYoutubeUrl(url))
                 return KliveToolResult.Fail("Invalid YouTube URL.");
 
             if (viewCount < 1)
@@ -54,6 +54,13 @@ namespace Omnipotent.Services.KliveMultiTool.Tools
             await Log(summary);
             return KliveToolResult.Ok(summary);
         }
+
+        internal static bool IsYoutubeUrl(string? url) =>
+            Uri.TryCreate(url, UriKind.Absolute, out var uri)
+            && (uri.Scheme == Uri.UriSchemeHttps || uri.Scheme == Uri.UriSchemeHttp)
+            && (uri.Host.Equals("youtube.com", StringComparison.OrdinalIgnoreCase)
+                || uri.Host.EndsWith(".youtube.com", StringComparison.OrdinalIgnoreCase)
+                || uri.Host.Equals("youtu.be", StringComparison.OrdinalIgnoreCase));
 
         /// <summary>
         /// Runs <paramref name="watch"/> once per view on at most <paramref name="concurrency"/> workers. Cancelling
