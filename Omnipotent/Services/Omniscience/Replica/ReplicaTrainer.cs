@@ -28,7 +28,8 @@ namespace Omnipotent.Services.Omniscience.Replica
         private readonly OmniscienceDb db;
         // People being trained in this process → their job (0 until its row exists). This, not the job
         // table, decides whether a training is under way: a row can outlive the process that wrote it.
-        private readonly ConcurrentDictionary<string, long> active = new(StringComparer.Ordinal);
+        // Static because a service restart builds a new trainer while trainings already started keep going.
+        private static readonly ConcurrentDictionary<(string DbPath, string PersonId), long> active = new();
 
         // Tunables — modest by default to keep first training under a few minutes on a typical corpus.
         private const int MaxMessagesForVoice = 140;
@@ -68,34 +69,35 @@ namespace Omnipotent.Services.Omniscience.Replica
         /// </summary>
         public async Task<long?> TryStartTrainingAsync(string personId)
         {
-            if (!active.TryAdd(personId, 0)) return null;
+            var key = (db.DbPath, personId);
+            if (!active.TryAdd(key, 0)) return null;
             long jobId;
             try
             {
                 jobId = await CreateJobAsync(personId, CancellationToken.None);
-                active[personId] = jobId;
+                active[key] = jobId;
             }
             catch
             {
-                active.TryRemove(personId, out _);
+                active.TryRemove(key, out _);
                 throw;
             }
             _ = Task.Run(async () =>
             {
                 try { await TrainAsync(personId, jobId, CancellationToken.None); }
                 catch (Exception ex) { _ = service.ServiceLogError(ex, $"[Replica] Could not record the outcome of training job {jobId}."); }
-                finally { active.TryRemove(personId, out _); }
+                finally { active.TryRemove(key, out _); }
             });
             return jobId;
         }
 
         /// <summary>The job training this person right now, if any.</summary>
         public long? RunningJobId(string personId) =>
-            active.TryGetValue(personId, out long jobId) && jobId > 0 ? jobId : null;
+            active.TryGetValue((db.DbPath, personId), out long jobId) && jobId > 0 ? jobId : null;
 
         /// <summary>
-        /// Run once at service start, before any training can start: jobs a previous process left unfinished
-        /// are failed, and a replica that still has a dossier can be used again.
+        /// Run at service start: jobs a previous process left unfinished are failed, and a replica that still
+        /// has a dossier can be used again. People whose training is still going in this process are left alone.
         /// </summary>
         public async Task<int> RecoverInterruptedAsync(CancellationToken ct)
         {
@@ -104,17 +106,22 @@ namespace Omnipotent.Services.Omniscience.Replica
             {
                 using var conn = db.Open();
                 using var tx = conn.BeginTransaction();
+                // Read inside the write transaction: a person is claimed before their job row is written, so
+                // every live row this transaction can see belongs to someone listed here.
+                string stillTraining = JsonConvert.SerializeObject(active.Keys.Where(k => k.DbPath == db.DbPath).Select(k => k.PersonId));
                 using var cmd = conn.CreateCommand();
                 cmd.Transaction = tx;
                 cmd.CommandText = $@"UPDATE replicas SET last_status_at=$t,
                         status = {ServableOr("'failed'")},
                         last_error = CASE WHEN status='failed' AND person_id NOT IN ({UnfinishedJobPeople}) THEN last_error ELSE $e END
-                    WHERE status='training' OR (status='failed' AND dossier_json IS NOT NULL) OR person_id IN ({UnfinishedJobPeople})";
+                    WHERE (status='training' OR (status='failed' AND dossier_json IS NOT NULL) OR person_id IN ({UnfinishedJobPeople}))
+                      AND person_id NOT IN (SELECT value FROM json_each($live))";
                 cmd.Parameters.AddWithValue("$t", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
                 cmd.Parameters.AddWithValue("$e", "Training was interrupted by a server restart.");
+                cmd.Parameters.AddWithValue("$live", stillTraining);
                 cmd.ExecuteNonQuery();
                 cmd.CommandText = @"UPDATE replica_training_jobs SET status='failed', finished_at=$t, error=$e
-                    WHERE status IN ('queued','running')";
+                    WHERE status IN ('queued','running') AND person_id NOT IN (SELECT value FROM json_each($live))";
                 int jobs = cmd.ExecuteNonQuery();
                 tx.Commit();
                 return jobs;

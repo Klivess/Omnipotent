@@ -107,6 +107,42 @@ public sealed class ReplicaLifecycleTests : IDisposable
     }
 
     [Fact]
+    public async Task ServiceRestartInTheSameProcess_LeavesARunningTrainingAlone_AndStillRefusesASecondOne()
+    {
+        Exec(@"INSERT INTO persons(person_id,display_name,created_at,updated_at) VALUES('p1','P1',0,0);
+               INSERT INTO replicas(person_id,status,last_status_at) VALUES('p1','training',0),('gone','training',0);
+               INSERT INTO replica_training_jobs(person_id,started_at,status) VALUES('gone',1,'running');");
+        var before = new ReplicaTrainer(service, db, new HttpClient());
+        // A restarted service opens the same file with a store and trainer of its own.
+        var restarted = new ReplicaTrainer(service, new OmniscienceDb(db.DbPath), new HttpClient());
+
+        // Queued right behind the job insert, the test gets the old store's lock before the run's next write and holds it there.
+        await db.WriteLock.WaitAsync();
+        var starting = before.TryStartTrainingAsync("p1");
+        var held = db.WriteLock.WaitAsync();
+        db.WriteLock.Release();
+        await held;
+        long? job;
+        try
+        {
+            job = await starting;
+            Assert.NotNull(job);
+
+            Assert.Equal(1, await restarted.RecoverInterruptedAsync(CancellationToken.None));
+            Assert.Equal("running", Text($"SELECT status FROM replica_training_jobs WHERE job_id={job}"));
+            Assert.Equal("training", Text("SELECT status FROM replicas WHERE person_id='p1'"));
+            Assert.Equal("failed", Text("SELECT status FROM replicas WHERE person_id='gone'"));
+            Assert.Equal(job, restarted.RunningJobId("p1"));
+            Assert.Null(await restarted.TryStartTrainingAsync("p1"));
+        }
+        finally { db.WriteLock.Release(); }
+
+        await WaitUntil(() => restarted.RunningJobId("p1") == null);
+        Assert.Contains("no captured messages", Text($"SELECT error FROM replica_training_jobs WHERE job_id={job}")); // its own outcome
+        Assert.Equal(1, Number("SELECT COUNT(*) FROM replica_training_jobs WHERE person_id='p1'"));
+    }
+
+    [Fact]
     public void EmbeddingProgress_HasAtMostThirteenSteps()
     {
         var steps = Enumerable.Range(1, 6250).Select(i => ReplicaTrainer.EmbeddingProgressPct(i * 32, 200_000)).Distinct().ToList();
