@@ -53,8 +53,14 @@ public partial class KliveLLM
             {
                 BillingOf = id => RouterById(id)?.Billing,
             };
+            await ReadAssumedPriceAsync(ledger);
+            // A restarted service: two ledgers must not write to one file.
+            if (Ledger is { } previous) await previous.DisposeAsync();
             ledger.Start();
             Ledger = ledger;
+            // One last write when the process stops. Not when only this service does: other services can still
+            // make calls through it, and their budgets are counted by the ledger.
+            AppDomain.CurrentDomain.ProcessExit += (_, _) => { try { ledger.DisposeAsync().AsTask().Wait(TimeSpan.FromSeconds(12)); } catch { } };
             Queries = new LlmQueryEngine(ledger.Db, () => Prices, BillingOf, RouterNameOf);
             await ServiceLog($"KliveLLM ledger started ({ledger.Db.FileBytes / 1_048_576.0:0.0} MB, routing revision {Routing.Revision}).");
         }
@@ -82,6 +88,15 @@ public partial class KliveLLM
                 }
                 catch (Exception ex) { try { await ServiceLogError(ex, "KliveLLM: Demiurge history import failed (it will be retried at the next start)."); } catch { } }
             });
+    }
+
+    /// <summary>What budgets count a token at when no router or price book says what it costs (USD per
+    /// million tokens). Zero leaves such tokens out of USD budgets.</summary>
+    private async Task ReadAssumedPriceAsync(LlmTelemetry ledger)
+    {
+        int input = Math.Clamp(await GetIntOmniSetting("KliveLLM_UnpricedInputUsdPerMillion", 3), 0, 1_000);
+        int output = Math.Clamp(await GetIntOmniSetting("KliveLLM_UnpricedOutputUsdPerMillion", 15), 0, 1_000);
+        ledger.AssumedPrice = new LlmPriceEntry { InputPerMTok = input, OutputPerMTok = output };
     }
 
     private void OnRoutingChanged(LlmRoutingDocument doc, LlmRoutingHistoryEntry entry)
@@ -114,6 +129,7 @@ public partial class KliveLLM
             try { SampleGauges(); } catch { }
             if (tick % 6 == 0)
             {
+                if (Ledger is { } ledger) try { await ReadAssumedPriceAsync(ledger); } catch { }
                 try { await ProbeRoutersAsync(ct); }
                 catch (Exception ex) when (ex is not OperationCanceledException) { try { _ = ServiceLog($"KliveLLM router probes failed: {ex.Message}"); } catch { } }
             }

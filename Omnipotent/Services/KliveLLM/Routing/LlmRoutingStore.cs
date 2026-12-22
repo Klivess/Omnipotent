@@ -211,6 +211,12 @@ namespace Omnipotent.Services.KliveLLM
         private readonly object sync = new();
         private volatile LlmRoutingDocument current;
         private readonly List<LlmRoutingHistoryEntry> memoryHistory = new();
+        /// <summary>Guards the history file's writes and the fields below. Taken after <see cref="sync"/>.</summary>
+        private readonly object historySync = new();
+        /// <summary>The history without its documents, oldest first; null until it is read. Replaced, never changed.</summary>
+        private volatile List<LlmRoutingHistoryEntry>? historyIndex;
+        /// <summary>Entries of saved changes that could not be written; retried with the next change.</summary>
+        private readonly List<LlmRoutingHistoryEntry> unwrittenHistory = new();
 
         private LlmRoutingStore(string? directory, Action<string>? log)
         {
@@ -286,17 +292,15 @@ namespace Omnipotent.Services.KliveLLM
                     Before = before,
                     After = candidate,
                 };
-                try
-                {
-                    WriteDocument(candidate);
-                    AppendHistory(entry);
-                }
+                try { WriteDocument(candidate); }
                 catch (Exception ex)
                 {
                     log($"KliveLLM routing could not be saved: {ex.Message}");
                     return (false, "The routing could not be saved: " + ex.Message, false, before, null);
                 }
+                // routing.json holds the change now, so it is live whatever happens to its history entry.
                 current = candidate;
+                AppendHistory(entry);
                 CacheDeps.Bump(CacheKey);
                 try { Changed?.Invoke(candidate, entry); } catch (Exception ex) { log($"KliveLLM routing change handler failed: {ex.Message}"); }
                 return (true, null, false, candidate, entry);
@@ -318,20 +322,12 @@ namespace Omnipotent.Services.KliveLLM
 
         public IReadOnlyList<LlmRoutingHistoryEntry> History(int limit = 50, bool includeDocuments = false)
         {
+            CacheDeps.NoteRead(CacheKey);
             limit = Math.Clamp(limit, 1, MaxHistoryEntries);
-            List<LlmRoutingHistoryEntry> entries;
-            lock (sync) entries = ReadHistory();
-            return entries.OrderByDescending(e => e.Revision).Take(limit)
-                .Select(e => includeDocuments ? e : new LlmRoutingHistoryEntry
-                {
-                    Revision = e.Revision, AtUtc = e.AtUtc, By = e.By, Note = e.Note, Changes = e.Changes,
-                }).ToList();
+            return (includeDocuments ? ReadHistory() : HistoryIndex()).OrderByDescending(e => e.Revision).Take(limit).ToList();
         }
 
-        public LlmRoutingHistoryEntry? HistoryEntry(long revision)
-        {
-            lock (sync) return ReadHistory().LastOrDefault(e => e.Revision == revision);
-        }
+        public LlmRoutingHistoryEntry? HistoryEntry(long revision) => ReadHistory(revision).LastOrDefault();
 
         // ── persistence ──
 
@@ -372,40 +368,101 @@ namespace Omnipotent.Services.KliveLLM
 
         private void AppendHistory(LlmRoutingHistoryEntry entry)
         {
-            if (historyPath == null)
+            lock (historySync)
             {
-                memoryHistory.Add(entry);
-                if (memoryHistory.Count > MaxHistoryEntries) memoryHistory.RemoveAt(0);
-                return;
-            }
-            string line = JsonConvert.SerializeObject(entry, Formatting.None,
-                new JsonSerializerSettings { NullValueHandling = NullValueHandling.Ignore });
-            File.AppendAllText(historyPath, line + Environment.NewLine);
-            try
-            {
-                if (new FileInfo(historyPath).Length > MaxHistoryBytes)
+                if (historyPath == null)
                 {
-                    var keep = ReadHistory().OrderBy(e => e.Revision).TakeLast(MaxHistoryEntries / 2).ToList();
-                    string temp = historyPath + ".tmp";
-                    File.WriteAllLines(temp, keep.Select(e => JsonConvert.SerializeObject(e, Formatting.None,
-                        new JsonSerializerSettings { NullValueHandling = NullValueHandling.Ignore })));
-                    File.Move(temp, historyPath, overwrite: true);
+                    memoryHistory.Add(entry);
+                    if (memoryHistory.Count > MaxHistoryEntries) memoryHistory.RemoveAt(0);
                 }
-            }
-            catch (Exception ex) { log($"KliveLLM routing history could not be trimmed: {ex.Message}"); }
-        }
-
-        private List<LlmRoutingHistoryEntry> ReadHistory()
-        {
-            if (historyPath == null) return memoryHistory.ToList();
-            var result = new List<LlmRoutingHistoryEntry>();
-            if (!File.Exists(historyPath)) return result;
-            foreach (string line in File.ReadLines(historyPath))
-            {
-                if (string.IsNullOrWhiteSpace(line)) continue;
+                else
+                {
+                    bool retrying = unwrittenHistory.Count > 0;
+                    unwrittenHistory.Add(entry);
+                    try
+                    {
+                        // A write that failed part-way can have left half a line behind: a retry starts on a new one.
+                        File.AppendAllText(historyPath, (retrying ? Environment.NewLine : "")
+                            + string.Concat(unwrittenHistory.Select(e => HistoryLine(e) + Environment.NewLine)));
+                        unwrittenHistory.Clear();
+                    }
+                    catch (Exception ex)
+                    {
+                        if (unwrittenHistory.Count > 50) unwrittenHistory.RemoveAt(0);
+                        log($"KliveLLM routing revision {entry.Revision} is saved, but its history entry could not be written ({ex.Message}); it is kept in memory and written with the next change.");
+                    }
+                }
+                if (historyIndex is { } index) historyIndex = index.Append(WithoutDocuments(entry)).TakeLast(MaxHistoryEntries).ToList();
+                if (historyPath == null) return;
                 try
                 {
-                    var entry = JsonConvert.DeserializeObject<LlmRoutingHistoryEntry>(line);
+                    if (new FileInfo(historyPath) is { Exists: true } file && file.Length > MaxHistoryBytes)
+                    {
+                        var keep = ReadHistoryFile().OrderBy(e => e.Revision).TakeLast(MaxHistoryEntries / 2).ToList();
+                        string temp = historyPath + ".tmp";
+                        File.WriteAllLines(temp, keep.Select(HistoryLine));
+                        File.Move(temp, historyPath, overwrite: true);
+                        historyIndex = null;
+                    }
+                }
+                catch (Exception ex) { log($"KliveLLM routing history could not be trimmed: {ex.Message}"); }
+            }
+        }
+
+        private static string HistoryLine(LlmRoutingHistoryEntry entry) => JsonConvert.SerializeObject(entry, Formatting.None,
+            new JsonSerializerSettings { NullValueHandling = NullValueHandling.Ignore });
+
+        private static LlmRoutingHistoryEntry WithoutDocuments(LlmRoutingHistoryEntry e)
+            => new() { Revision = e.Revision, AtUtc = e.AtUtc, By = e.By, Note = e.Note, Changes = e.Changes };
+
+        /// <summary>An entry as the list shows it. Reading a line as this skips over the two documents in it.</summary>
+        private sealed class HistorySummary
+        {
+            public long Revision { get; set; }
+            public DateTime AtUtc { get; set; }
+            public string? By { get; set; }
+            public string? Note { get; set; }
+            public List<string>? Changes { get; set; }
+        }
+
+        private List<LlmRoutingHistoryEntry> HistoryIndex()
+        {
+            if (historyIndex is { } index) return index;
+            lock (historySync)
+            {
+                if (historyIndex is { } read) return read;
+                var stored = historyPath == null ? memoryHistory.Select(WithoutDocuments)
+                    : ReadLines<HistorySummary>(null).Select(s => new LlmRoutingHistoryEntry { Revision = s.Revision, AtUtc = s.AtUtc, By = s.By, Note = s.Note, Changes = s.Changes ?? new() })
+                        .Concat(unwrittenHistory.Select(WithoutDocuments));
+                return historyIndex = stored.DistinctBy(e => (e.Revision, e.AtUtc)).TakeLast(MaxHistoryEntries).ToList();
+            }
+        }
+
+        /// <summary>Whole entries, documents included; only those of one revision when it is given.</summary>
+        private List<LlmRoutingHistoryEntry> ReadHistory(long? revision = null)
+        {
+            List<LlmRoutingHistoryEntry> held;
+            lock (historySync) held = (historyPath == null ? memoryHistory : unwrittenHistory).ToList();
+            var entries = historyPath == null ? held : ReadHistoryFile(revision).Concat(held);
+            return entries.Where(e => revision == null || e.Revision == revision).ToList();
+        }
+
+        private List<LlmRoutingHistoryEntry> ReadHistoryFile(long? revision = null) => ReadLines<LlmRoutingHistoryEntry>(revision);
+
+        private List<T> ReadLines<T>(long? revision) where T : class
+        {
+            var result = new List<T>();
+            if (historyPath == null || !File.Exists(historyPath)) return result;
+            // Every line starts with its revision, so one entry is found without parsing the others.
+            string? prefix = revision is { } wanted ? $"{{\"Revision\":{wanted}," : null;
+            // Shared for writing: a change saved meanwhile must not fail on this read.
+            using var reader = new StreamReader(new FileStream(historyPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete));
+            while (reader.ReadLine() is { } line)
+            {
+                if (string.IsNullOrWhiteSpace(line) || (prefix != null && !line.StartsWith(prefix, StringComparison.Ordinal))) continue;
+                try
+                {
+                    var entry = JsonConvert.DeserializeObject<T>(line);
                     if (entry != null) result.Add(entry);
                 }
                 catch { /* one bad line must not hide the rest */ }

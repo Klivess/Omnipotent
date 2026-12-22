@@ -2,8 +2,10 @@ namespace Omnipotent.Services.KliveLLM
 {
     public sealed record LlmFallbackCandidate(LlmRouterDefinition Router, string? Model);
 
-    /// <summary>What a lane has spent so far today and this month (UTC).</summary>
-    public sealed record LlmUsageSnapshot(double DayCostUsd, double MonthCostUsd, long DayTokens, long MonthTokens)
+    /// <summary>What a lane has spent so far today and this month (UTC). The assumed figures are the part of
+    /// the cost that no router reported and no price covers, booked at the ledger's assumed price.</summary>
+    public sealed record LlmUsageSnapshot(double DayCostUsd, double MonthCostUsd, long DayTokens, long MonthTokens,
+        long DayUnpricedTokens = 0, long MonthUnpricedTokens = 0, double DayAssumedUsd = 0, double MonthAssumedUsd = 0)
     {
         public static readonly LlmUsageSnapshot Zero = new(0, 0, 0, 0);
     }
@@ -172,22 +174,36 @@ namespace Omnipotent.Services.KliveLLM
             }
 
             // ── the primary must exist and be usable ──
-            if (!routers.TryGetValue(routerId, out var primary))
+            bool primaryExists = routers.TryGetValue(routerId, out var primary);
+            // A fallback standing in for the primary obeys the lane's spending rule as one used after a failure
+            // does, so what the primary charged is read before it is replaced (a missing router counts as unpaid).
+            bool unbilledOnly = d.Spending == LlmSpending.Never || (d.Spending == LlmSpending.PrimaryOnly && primary?.BillsPerToken != true);
+            bool Replace(string why, string refusal)
+            {
+                if (Promote(d, why, unbilledOnly)) return true;
+                if (d.Fallbacks.Count > 0)
+                    Blocked(d, RemoteLLMFailureKind.SpendingNotAllowed, $"{refusal} {string.Join(" and ", d.Fallbacks.Select(f => f.Router.Name))} could stand in, but bills per token, and {caller.Service} "
+                        + (d.Spending == LlmSpending.Never ? "only runs on free or flat-fee routers." : "never moves onto a paid router from a free or flat-fee one unless its spending is set to Anywhere."));
+                else Blocked(d, RemoteLLMFailureKind.RouterUnavailable, refusal);
+                return false;
+            }
+
+            if (!primaryExists)
             {
                 d.Warnings.Add($"Router '{routerId}' does not exist.");
-                if (!Promote(d, "the router it names does not exist")) { Blocked(d, RemoteLLMFailureKind.RouterUnavailable, $"{caller.Service} is routed to '{routerId}', which does not exist."); return d; }
+                if (!Replace("the router it names does not exist", $"{caller.Service} is routed to '{routerId}', which does not exist.")) return d;
             }
             else d.Primary = primary;
 
             if (d.Primary != null && !d.Primary.Enabled)
             {
                 d.Warnings.Add($"{d.Primary.Name} is switched off.");
-                if (!Promote(d, $"{d.Primary.Name} is switched off")) { Blocked(d, RemoteLLMFailureKind.RouterUnavailable, $"{caller.Service} is routed to {d.Primary.Name}, which is switched off."); return d; }
+                if (!Replace($"{d.Primary.Name} is switched off", $"{caller.Service} is routed to {d.Primary.Name}, which is switched off.")) return d;
             }
 
             if (lane?.NeedsToolCalling == true && d.Primary?.IsLocal == true)
             {
-                if (!Promote(d, "the local model has no tool calling")) { Blocked(d, RemoteLLMFailureKind.RouterUnavailable, $"{lane.Label} needs native tool calling, which the local model does not have."); return d; }
+                if (!Replace("the local model has no tool calling", $"{lane.Label} needs native tool calling, which the local model does not have.")) return d;
             }
 
             // ── pause ──
@@ -217,37 +233,45 @@ namespace Omnipotent.Services.KliveLLM
             }
 
             // ── budget ──
+            // Every level's budget holds at once: the strictest answer (block, then fall back, then warn) is
+            // acted on and shown, and what the other level has to say is kept as a warning.
+            var budgets = new List<(string Scope, LlmBudget Budget, LlmBudgetStatus Status, int Severity, string Reached)>();
             foreach (var (name, p) in levels.Take(2))
             {
                 if (p?.Budget is not { IsEmpty: false } budget) continue;
-                d.Budget = budget;
-                d.BudgetScope = name;
                 var spent = usage?.Invoke(name == "lane" ? caller.Key : caller.Service) ?? LlmUsageSnapshot.Zero;
-                d.BudgetStatus = LlmBudgets.Evaluate(budget, spent, nowUtc);
-                break;
+                var status = LlmBudgets.Evaluate(budget, spent, nowUtc);
+                int severity = !status.Exceeded ? (status.Warning ? 1 : 0)
+                    : budget.Action == "block" ? 4
+                    : budget.Action == "fallback" && d.Primary!.BillsPerToken ? 3 : 2;
+                string who = caller.Service + (name == "lane" ? " › " + (lane?.Label ?? caller.Lane) : "");
+                budgets.Add((name, budget, status, severity, $"{who} has reached its {status.Limit} budget ({status.Detail})"));
+                if (LlmBudgets.UnpricedNote(budget, spent) is { } unpriced) d.Warnings.Add($"{who}: {unpriced}");
             }
-            if (d.BudgetStatus is { Exceeded: true } status)
+            if (budgets.Count > 0)
             {
-                string what = $"{caller.Service}{(d.BudgetScope == "lane" ? " › " + (lane?.Label ?? caller.Lane) : "")} has reached its {status.Limit} budget ({status.Detail})";
-                switch (d.Budget!.Action)
+                var strictest = budgets.MaxBy(b => b.Severity);
+                d.Budget = strictest.Budget;
+                d.BudgetScope = strictest.Scope;
+                d.BudgetStatus = strictest.Status;
+                foreach (var b in budgets)
                 {
-                    case "block":
-                        Blocked(d, RemoteLLMFailureKind.BudgetExceeded, what + ".", status.ResetsIn);
-                        return d;
-                    case "fallback" when d.Primary!.BillsPerToken:
-                        if (!Promote(d, "the budget is spent", requireUnbilled: true))
-                        {
-                            Blocked(d, RemoteLLMFailureKind.BudgetExceeded, what + ", and no free or flat-fee fallback is set.", status.ResetsIn);
-                            return d;
-                        }
-                        break;
-                    default:
-                        d.Warnings.Add(what + ".");
-                        break;
+                    if (b.Severity == 1) d.Warnings.Add($"{b.Status.Detail} of the {b.Status.Limit} budget used.");
+                    else if (b.Severity == 2 || (b.Severity > 2 && b.Scope != strictest.Scope)) d.Warnings.Add(b.Reached + ".");
+                }
+                // Calls resume once every budget that stopped them has reset.
+                TimeSpan? resetsIn = budgets.Where(b => b.Severity == strictest.Severity).Max(b => b.Status.ResetsIn);
+                if (strictest.Severity == 4)
+                {
+                    Blocked(d, RemoteLLMFailureKind.BudgetExceeded, strictest.Reached + ".", resetsIn);
+                    return d;
+                }
+                if (strictest.Severity == 3 && !Promote(d, "the budget is spent", requireUnbilled: true))
+                {
+                    Blocked(d, RemoteLLMFailureKind.BudgetExceeded, strictest.Reached + ", and no free or flat-fee fallback is set.", resetsIn);
+                    return d;
                 }
             }
-            else if (d.BudgetStatus is { Warning: true } warning)
-                d.Warnings.Add($"{warning.Detail} of the {warning.Limit} budget used.");
 
             if (d.Fallbacks.Count > 0)
                 d.Chain.Add("On a router failure: " + string.Join(", then ", d.Fallbacks.Select(f => f.Router.Name + (f.Model != null ? $" ({f.Model})" : ""))) + ".");

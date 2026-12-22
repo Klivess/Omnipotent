@@ -205,6 +205,22 @@ namespace Omnipotent.Services.KliveLLM.Telemetry
                 if (openTs < 0) { openTs = current; return rows; }
                 if (current <= openTs) return rows;
 
+                // Every stored hour is read before anything is folded in: a read that fails leaves the minute
+                // open to be rolled again, not half counted.
+                foreach (var (router, minute) in open)
+                {
+                    long hourTs = LlmTiers.Align(minute.Ts, LlmTier.H1);
+                    string hourKey = router + "|" + hourTs;
+                    if (hours.ContainsKey(hourKey)) continue;
+                    string? stored = loadHour(hourTs, router);
+                    LlmRouterHour? hour = null;
+                    // An hour that is damaged stays damaged: start it afresh rather than fail on it at every pass.
+                    try { hour = stored != null ? JsonConvert.DeserializeObject<LlmRouterHour>(stored) : null; } catch (JsonException) { }
+                    hour ??= new();
+                    hour.Ts = hourTs;
+                    hours[hourKey] = hour;
+                }
+
                 foreach (var (router, minute) in open)
                 {
                     minute.State = Judge(minute.Attempts, minute.ProbeOk, minute.ProbeFail);
@@ -217,14 +233,7 @@ namespace Omnipotent.Services.KliveLLM.Telemetry
                     if (state.RecentStates.Count > 60) state.RecentStates.RemoveAt(0);
 
                     long hourTs = LlmTiers.Align(minute.Ts, LlmTier.H1);
-                    string hourKey = router + "|" + hourTs;
-                    if (!hours.TryGetValue(hourKey, out var hour))
-                    {
-                        string? stored = loadHour(hourTs, router);
-                        hour = stored != null ? JsonConvert.DeserializeObject<LlmRouterHour>(stored) ?? new() : new();
-                        hour.Ts = hourTs;
-                        hours[hourKey] = hour;
-                    }
+                    var hour = hours[router + "|" + hourTs];
                     switch (minute.State)
                     {
                         case Up: hour.Up++; break;
