@@ -158,13 +158,13 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
             var pairs = new List<ReplicaPair>();
             var byContext = ContextKinds.All.ToDictionary(k => k, _ => 0, StringComparer.Ordinal);
             int replies = 0, initiations = 0, explicitReplies = 0, toSelf = 0, nonAuthored = 0, botCommands = 0;
-            var conversations = own.Select(m => m.ConversationId).Distinct(StringComparer.Ordinal).ToList();
-            var convInfo = LoadConversations(conversations);
+            var conversations = own.GroupBy(m => m.ConversationId, StringComparer.Ordinal).ToList();
+            var convInfo = LoadConversations(conversations.Select(g => g.Key).ToList());
 
-            foreach (var convId in conversations)
+            foreach (var myMessages in conversations)
             {
+                string convId = myMessages.Key;
                 var info = convInfo.GetValueOrDefault(convId) ?? new ConvInfo(convId, ContextKinds.Other, null, Array.Empty<string>());
-                var myMessages = own.Where(m => m.ConversationId == convId).ToList();
                 foreach (var cluster in Clusters(myMessages, o.StimulusWindow))
                 {
                     var timeline = Timeline(convId, cluster, mine, o);
@@ -229,25 +229,40 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
             r.GetInt32(8) == 1, r.GetInt32(9) == 1, r.GetInt32(10) == 1, r.GetStringOrNull(11), r.GetInt32(12) == 1, r.GetStringOrNull(13),
             r.GetInt32(14) == 1, r.GetInt32(15) == 1, r.GetInt64(16));
 
-        /// <summary>The conversation around one cluster of own messages: one range read (capped for very busy channels),
-        /// own rows replaced by their version-1 copies, minor-period own rows removed.</summary>
+        /// <summary>The conversation around one cluster of own messages: one range read, own rows replaced by their version-1
+        /// copies, minor-period own rows removed. Of what the others wrote only the messages a pair can use are kept: the
+        /// last few before each own message (its stimulus and context) and the one right after it (a bot's answer, the end
+        /// of a burst). So a session of any length in a busy channel is read to its end without being held in memory.</summary>
         private List<Msg> Timeline(string conversationId, List<Msg> cluster, HashSet<string> mine, IndexOptions o)
         {
             long from = cluster[0].SentAt - (long)o.StimulusWindow.TotalMilliseconds;
             // A little past the last own message, so a bot's answer to a command is seen (it marks the command non-authored).
             long to = cluster[^1].SentAt + BotAnswerWindowMs;
-            var rows = corpus.Query(null, $"SELECT {MsgColumns} FROM messages WHERE conversation_id=$c AND sent_at_ms >= $f AND sent_at_ms <= $t ORDER BY sent_at_ms, order_key LIMIT 5000",
-                MapMsg, ("$c", conversationId), ("$f", from), ("$t", to));
             var ownById = cluster.ToDictionary(m => m.Id, StringComparer.Ordinal);
-            var result = new List<Msg>(rows.Count + cluster.Count);
+            var result = new List<Msg>();
             var seen = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var m in rows)
+            int before = o.MaxStimulusMessages + o.MaxContextMessages;
+            var recent = new Queue<Msg>(before + 1);
+            bool afterOwn = false;
+            corpus.Scan(null, $"SELECT {MsgColumns} FROM messages WHERE conversation_id=$c AND sent_at_ms >= $f AND sent_at_ms <= $t ORDER BY sent_at_ms, order_key", r =>
             {
-                if (ownById.TryGetValue(m.Id, out var own)) { result.Add(own); seen.Add(m.Id); continue; }
+                var m = MapMsg(r);
+                if (ownById.TryGetValue(m.Id, out var own))
+                {
+                    result.AddRange(recent);
+                    recent.Clear();
+                    result.Add(own);
+                    seen.Add(m.Id);
+                    afterOwn = true;
+                    return true;
+                }
                 // Own messages outside this cluster (a minor period, beyond the read bound) are not the person's to use.
-                if (mine.Contains(m.Author)) continue;
-                result.Add(Masked(m));
-            }
+                if (mine.Contains(m.Author)) return true;
+                if (afterOwn) { result.Add(Masked(m)); afterOwn = false; return true; }
+                recent.Enqueue(Masked(m));
+                if (recent.Count > before) recent.Dequeue();
+                return true;
+            }, ("$c", conversationId), ("$f", from), ("$t", to));
             foreach (var m in cluster) if (!seen.Contains(m.Id)) result.Add(m);
             return result.OrderBy(m => m.SentAt).ThenBy(m => m.OrderKey).ToList();
         }
@@ -321,7 +336,7 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
         // ── segmentation ─────────────────────────────────────────────────────────
 
         /// <summary>Own messages grouped where consecutive ones are within the stimulus window (one range read each).</summary>
-        private static IEnumerable<List<Msg>> Clusters(List<Msg> mine, TimeSpan window)
+        private static IEnumerable<List<Msg>> Clusters(IEnumerable<Msg> mine, TimeSpan window)
         {
             var current = new List<Msg>();
             foreach (var m in mine)

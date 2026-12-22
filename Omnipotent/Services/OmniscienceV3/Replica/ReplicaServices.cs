@@ -22,7 +22,7 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
     {
         private readonly object avSync = new();
         private AssistantVoiceModel? assistantVoice;
-        private long assistantVoiceCheckedMs = long.MinValue;
+        private long? assistantVoiceCheckedMs;
         private long assistantVoiceUpdatedMs = -1;
 
         public ReplicaServices(ModuleContext kernel, Func<IEmbeddingEncoder?> encoder, int moduleVersion)
@@ -71,7 +71,7 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
             long now = Clock.NowMs;
             lock (avSync)
             {
-                if (now - assistantVoiceCheckedMs < 60_000) return assistantVoice;
+                if (assistantVoiceCheckedMs is long at && now - at < 60_000) return assistantVoice;
                 assistantVoiceCheckedMs = now;
             }
             using var c = Stores.Intel.OpenRead();
@@ -92,7 +92,7 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
         /// <summary>Forces the next <see cref="AssistantVoice"/> call to re-read the model.</summary>
         public void InvalidateAssistantVoice()
         {
-            lock (avSync) assistantVoiceCheckedMs = long.MinValue;
+            lock (avSync) assistantVoiceCheckedMs = null;
         }
     }
 }

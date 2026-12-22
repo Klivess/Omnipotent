@@ -171,7 +171,7 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
             var eligible = pairs.Where(Eligible).ToList();
             if (eligible.Count < 8) return result;
             int target = (int)Math.Round(o.Fraction * eligible.Count);
-            target = Math.Clamp(target, Math.Min(o.Min, eligible.Count / 4), o.Max);
+            target = Math.Clamp(target, Math.Min(Math.Min(o.Min, eligible.Count / 4), o.Max), o.Max);
             if (target <= 0) return result;
 
             var strata = eligible.GroupBy(p => (p.EraIndex, p.ContextKind)).OrderBy(g => g.Key.EraIndex).ThenBy(g => g.Key.ContextKind, StringComparer.Ordinal)

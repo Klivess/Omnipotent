@@ -47,6 +47,40 @@ namespace Omnipotent.Services.OmniscienceV3.Kernel.Jobs
             return id;
         }
 
+        /// <summary>
+        /// Enqueues <paramref name="request"/>, or hands it to the job that already holds its dedupe key: that job's payload
+        /// is replaced by <paramref name="merge"/> of it in the same transaction, so what was asked for is not dropped.
+        /// Returns the job that will do the work and its run id. The running handler sees what was added through
+        /// <see cref="PayloadOrCloseAsync"/>.
+        /// </summary>
+        public async Task<(long JobId, string? RunId, bool Merged)> EnqueueOrMergeAsync(JobRequest request, Func<string?, string?> merge, CancellationToken ct = default)
+        {
+            ArgumentException.ThrowIfNullOrWhiteSpace(request.DedupeKey);
+            var result = await intel.WriteAsync((c, tx) =>
+            {
+                var live = c.Query(tx, "SELECT job_id, run_id, payload_json FROM jobs WHERE dedupe_key=$k AND state IN ('queued','leased') LIMIT 1",
+                    r => (JobId: r.GetInt64(0), RunId: r.GetStringOrNull(1), Payload: r.GetStringOrNull(2)), ("$k", request.DedupeKey)).FirstOrDefault();
+                if (live.JobId == 0) return (EnqueueCore(c, tx, request), request.RunId, false);
+                c.Exec(tx, "UPDATE jobs SET payload_json=$p WHERE job_id=$id", ("$p", merge(live.Payload)), ("$id", live.JobId));
+                return (live.JobId, live.RunId, true);
+            }, ct).ConfigureAwait(false);
+            JobEnqueued?.Invoke(request.Lane);
+            return result;
+        }
+
+        /// <summary>
+        /// A running job's payload as it stands now (<see cref="EnqueueOrMergeAsync"/> may have added to it). When
+        /// <paramref name="finished"/> says nothing of it is left to do, the job gives up its dedupe key in the same
+        /// transaction: a request that comes after that starts a job of its own and is not added to one about to end.
+        /// </summary>
+        public Task<string?> PayloadOrCloseAsync(long jobId, Func<string?, bool> finished, CancellationToken ct = default) =>
+            intel.WriteAsync((c, tx) =>
+            {
+                string? payload = c.Scalar<string?>(tx, "SELECT payload_json FROM jobs WHERE job_id=$id", ("$id", jobId));
+                if (finished(payload)) c.Exec(tx, "UPDATE jobs SET dedupe_key=NULL WHERE job_id=$id", ("$id", jobId));
+                return payload;
+            }, ct);
+
         /// <summary>Enqueue inside an existing intel transaction (used by the planner to make dirty-set
         /// consumption and job creation atomic).</summary>
         internal long EnqueueCore(SqliteConnection c, SqliteTransaction tx, JobRequest r)

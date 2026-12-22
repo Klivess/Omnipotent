@@ -1,4 +1,5 @@
 using Omnipotent.Services.OmniscienceV3.Storage;
+using Omnipotent.Services.OmniscienceV3.Storage.Sqlite;
 
 namespace Omnipotent.Services.OmniscienceV3.Replica
 {
@@ -35,13 +36,28 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
                 building == null ? null : Summary(building), trend, person.UpdatedAtMs);
         }
 
+        /// <summary>Writes the person's card, or removes it when they have no replica row (erased, or merged into someone else).</summary>
         public static async Task RefreshAsync(ReplicaServices s, string personId, CancellationToken ct)
         {
             var card = Build(s, personId);
-            if (card == null) return;
+            if (card == null)
+            {
+                await s.Kernel.ReadModels.DeleteAsync(ReadModelId, personId, ct).ConfigureAwait(false);
+                return;
+            }
             long seq;
             using (var c = s.Stores.Corpus.OpenRead()) seq = ChangeLog.MaxSeq(c);
             await s.Kernel.ReadModels.PutAsync(ReadModelId, personId, SchemaVersion, s.Clock.NowMs, seq, card, ct).ConfigureAwait(false);
+        }
+
+        /// <summary>Removes the cards of people who have no replica row (any more). Returns how many.</summary>
+        public static async Task<int> RemoveOrphansAsync(ReplicaServices s, CancellationToken ct)
+        {
+            List<string> orphans;
+            using (var c = s.Stores.Intel.OpenRead())
+                orphans = c.Query(null, "SELECT key FROM read_models WHERE model_id=$m AND key NOT IN (SELECT person_id FROM replica_persons)", r => r.GetString(0), ("$m", ReadModelId));
+            foreach (string key in orphans) await RefreshAsync(s, key, ct).ConfigureAwait(false);
+            return orphans.Count;
         }
     }
 }

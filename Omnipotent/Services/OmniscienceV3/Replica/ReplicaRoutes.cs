@@ -5,6 +5,7 @@ using Omnipotent.Profiles.Permissions;
 using Omnipotent.Services.OmniscienceV3.Api;
 using Omnipotent.Services.OmniscienceV3.Kernel.Events;
 using Omnipotent.Services.OmniscienceV3.Kernel.Jobs;
+using Omnipotent.Services.OmniscienceV3.ReadModels;
 using Omnipotent.Services.OmniscienceV3.Storage.Sqlite;
 using UserRequest = Omnipotent.Services.KliveAPI.KliveAPI.UserRequest;
 
@@ -15,7 +16,8 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
     /// is a read model); commands validate synchronously and return what they created (F013/F014: the version and its job
     /// id, never "ok, job 0"); chat replies and group turns stream as NDJSON (fetch + ReadableStream keeps the Bearer
     /// header) with a heartbeat every few seconds, and a client that goes away cancels the reply it was waiting for (F285).
-    /// Permissions: replica.read for reads, replica.chat for chats, blind tests and simulations, replica.train for training.
+    /// Permissions: replica.read for reads, replica.chat for chats, blind tests and simulations, replica.train for training and
+    /// for counting what someone has written (a pass over their whole history that also gives them a replica row).
     /// </summary>
     public sealed class ReplicaRoutes
     {
@@ -41,9 +43,7 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
                 var q = ApiQuery.Of(req);
                 string? status = q.Str("status", 16);
                 int limit = q.Int("limit", 50, 1, 200);
-                var rows = host.Require().Host.ReadModels.List(ReplicaCards.ReadModelId, null, q.Str("cursor", 256), limit);
-                var items = rows.Select(r => JsonSerializer.Deserialize<ReplicaPersonDto>(r.BodyJson, ApiJson.Options)!).Where(p => status == null || p.Status == status).Select(Guard).ToList();
-                return ApiResponses.OkAsync(req, new ReplicaPersonPageDto(items, rows.Count < limit ? null : rows[^1].Key));
+                return ApiResponses.OkAsync(req, PersonsPage(host.Require().Host.ReadModels, status, q.Str("cursor", 256), limit));
             }, ct).ConfigureAwait(false);
 
             await Get("replica/person", OmnisciencePerms.ReplicaRead, req =>
@@ -56,7 +56,7 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
                 return ApiResponses.OkAsync(req, Guard(JsonSerializer.Deserialize<ReplicaPersonDto>(row.BodyJson, ApiJson.Options)!));
             }, ct).ConfigureAwait(false);
 
-            await Post("replica/readiness", OmnisciencePerms.ReplicaRead, async req =>
+            await Post("replica/readiness", OmnisciencePerms.ReplicaTrain, async req =>
             {
                 var body = ApiBody.Read<ReplicaPersonRequest>(req);
                 long job = await Refusals(() => R.Trainer.RequestReadinessAsync(body.PersonId, host.Stopping)).ConfigureAwait(false);
@@ -239,6 +239,27 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
             catch (ArgumentException ex) { throw ApiException.BadRequest(ex.Message); }
         }
 
+        /// <summary>One page of replica cards. The status is part of the card, so cards are read until the page is full or
+        /// none are left; the cursor is the last card looked at.</summary>
+        internal static ReplicaPersonPageDto PersonsPage(ReadModelStore cards, string? status, string? cursor, int limit)
+        {
+            int batch = status == null ? limit + 1 : 200;
+            var items = new List<ReplicaPersonDto>();
+            while (true)
+            {
+                var rows = cards.List(ReplicaCards.ReadModelId, null, cursor, batch);
+                for (int i = 0; i < rows.Count; i++)
+                {
+                    cursor = rows[i].Key;
+                    var card = JsonSerializer.Deserialize<ReplicaPersonDto>(rows[i].BodyJson, ApiJson.Options)!;
+                    if (status != null && card.Status != status) continue;
+                    items.Add(Guard(card));
+                    if (items.Count == limit) return new ReplicaPersonPageDto(items, i + 1 < rows.Count || rows.Count == batch ? cursor : null);
+                }
+                if (rows.Count < batch) return new ReplicaPersonPageDto(items, null);
+            }
+        }
+
         /// <summary>MinorGuard at serialisation (defence in depth): a blocked card carries its status and nothing else.</summary>
         private static ReplicaPersonDto Guard(ReplicaPersonDto p) => p.Status == PersonStatus.Blocked
             ? p with { Readiness = p.Readiness == null ? null : p.Readiness with { ByContext = new Dictionary<string, int>(), FirstMs = null, LastMs = null }, Serving = null, Building = null, FidelityTrend = Array.Empty<ReplicaFidelityPointDto>() }
@@ -375,7 +396,27 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
             _ => new ReplicaStreamEventDto("cancelled", chatId, turnId, Code: "cancelled", Text: state.Error),
         };
 
-        /// <summary>Streams group-simulation turns until the advance job reports done/failed (cancelled if the client leaves).</summary>
+        /// <summary>How many open streams follow each group advance (two requests can share one, see <see cref="GroupSimulation.AdvanceAsync"/>).</summary>
+        private readonly Dictionary<string, int> groupStreams = new(StringComparer.Ordinal);
+
+        private void FollowGroup(string token)
+        {
+            lock (groupStreams) groupStreams[token] = groupStreams.GetValueOrDefault(token) + 1;
+        }
+
+        /// <summary>True when nobody follows the advance any more.</summary>
+        private bool UnfollowGroup(string token)
+        {
+            lock (groupStreams)
+            {
+                int left = groupStreams.GetValueOrDefault(token) - 1;
+                if (left > 0) { groupStreams[token] = left; return false; }
+                groupStreams.Remove(token);
+                return true;
+            }
+        }
+
+        /// <summary>Streams group-simulation turns until the advance job reports done/failed (cancelled if the last client following it leaves).</summary>
         private async Task StreamGroupAsync(UserRequest req, string chatId, Func<Task<string>> start)
         {
             var rt = host.Require();
@@ -394,6 +435,7 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
             {
                 bool finished = false;
                 int sent = before;
+                FollowGroup(token);
                 try
                 {
                     yield return new ReplicaStreamEventDto("accepted", chatId, token);
@@ -445,7 +487,7 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
                 }
                 finally
                 {
-                    if (!finished)
+                    if (UnfollowGroup(token) && !finished)
                         foreach (var state in new[] { JobStates.Queued, JobStates.Leased })
                             foreach (var job in replica.Services.Kernel.Jobs.Query(new JobQuery { ModuleId = ReplicaSchema.ModuleId, RunId = token, State = state, Limit = 5 }).Items)
                                 await replica.Services.Kernel.Jobs.CancelAsync(job.JobId, CancellationToken.None).ConfigureAwait(false);
