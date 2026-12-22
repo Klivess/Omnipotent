@@ -2,6 +2,15 @@ using System.Text;
 
 namespace Omnipotent.Services.KliveTechHub
 {
+    /// <summary>
+    /// A command that could not be put on the wire, so the gadget never saw it. An InvalidDataException
+    /// says no such thing: the receiving side also fails requests with it after they were sent.
+    /// </summary>
+    internal sealed class UnsendableCommandException : Exception
+    {
+        internal UnsendableCommandException(InvalidDataException reason) : base(reason.Message, reason) { }
+    }
+
     internal static class KliveTechProtocol
     {
         internal const string StartCommand = "{startComm}";

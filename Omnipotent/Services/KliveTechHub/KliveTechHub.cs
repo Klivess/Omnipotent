@@ -33,8 +33,13 @@ namespace Omnipotent.Services.KliveTechHub
         private readonly ConcurrentDictionary<int, PendingRequest> pendingRequests = new();
         private readonly ConcurrentDictionary<string, RememberedGadget> rememberedDevices =
             new(StringComparer.OrdinalIgnoreCase);
+        /// <summary>Addresses whose remembered file exists but could not be read at start-up.</summary>
+        private readonly ConcurrentDictionary<string, byte> unreadableRememberedDevices =
+            new(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentDictionary<string, byte> connectionsInProgress =
             new(StringComparer.OrdinalIgnoreCase);
+        /// <summary>Held while deciding which connection owns an address in <see cref="gadgetsByAddress"/>.</summary>
+        private readonly object gadgetRegistrationLock = new();
 
         private BluetoothClient? discoveryClient;
         private Channel<OutboundCommand>? sendQueue;
@@ -205,6 +210,8 @@ namespace Omnipotent.Services.KliveTechHub
                 CancellationToken serviceToken = cancellationToken.Token;
                 sendLoopTask = Task.Run(() => SendDataLoopAsync(serviceToken), serviceToken);
                 StartStreamableRuntime(serviceToken);
+                // Before the relay route exists: a hub that connects first must find its stored gadget ID.
+                await LoadRememberedDevicesAsync(serviceToken);
 
                 routes = new KliveTechRoutes(this);
                 await routes.RegisterRoutes();
@@ -244,6 +251,7 @@ namespace Omnipotent.Services.KliveTechHub
             StopRuntimeState();
             gadgetsByAddress.Clear();
             rememberedDevices.Clear();
+            unreadableRememberedDevices.Clear();
             connectionsInProgress.Clear();
             pendingRequests.Clear();
             ResetStreamableRuntime();
@@ -311,6 +319,15 @@ namespace Omnipotent.Services.KliveTechHub
             };
 
             rememberedDevices[normalizedAddress] = persisted;
+            if (unreadableRememberedDevices.ContainsKey(normalizedAddress))
+            {
+                // The old file may hold a gadget ID that links still use, so it is kept.
+                if (File.Exists(path))
+                {
+                    File.Copy(path, $"{path}.unreadable", overwrite: true);
+                }
+                unreadableRememberedDevices.TryRemove(normalizedAddress, out _);
+            }
             return GetDataHandler().WriteToFile(path, JsonConvert.SerializeObject(persisted));
         }
 
@@ -319,9 +336,12 @@ namespace Omnipotent.Services.KliveTechHub
             return ReconnectToRememberedDevices(cancellationToken.Token);
         }
 
-        private async Task ReconnectToRememberedDevices(CancellationToken serviceToken)
+        /// <summary>
+        /// Reads every remembered gadget into memory without connecting to any. Runs with or without a
+        /// Bluetooth adapter: relayed gadgets take their stable gadget ID from here too.
+        /// </summary>
+        internal async Task LoadRememberedDevicesAsync(CancellationToken serviceToken)
         {
-            await ServiceLog("Reconnecting to remembered KliveTech gadgets.");
             string directory = Path.GetFullPath(
                 OmniPaths.GetPath(OmniPaths.GlobalPaths.KliveTechHubGadgetsDirectory));
             Directory.CreateDirectory(directory);
@@ -335,17 +355,29 @@ namespace Omnipotent.Services.KliveTechHub
                     RememberedGadget? remembered = JsonConvert.DeserializeObject<RememberedGadget>(json);
                     if (remembered == null || remembered.IPAddressLong <= 0)
                     {
-                        await ServiceLogError($"Ignoring invalid remembered KliveTech file: {file}");
-                        continue;
+                        throw new InvalidDataException("The file does not describe a gadget.");
                     }
+                    rememberedDevices.TryAdd(AddressKey(remembered.IPAddressLong), remembered);
+                }
+                catch (Exception ex)
+                {
+                    unreadableRememberedDevices[NormalizeAddress(Path.GetFileNameWithoutExtension(file))] = 0;
+                    await ServiceLogError(ex, $"Could not read remembered KliveTech file '{file}'.");
+                }
+            }
+        }
 
-                    BluetoothAddress address = new(remembered.IPAddressLong);
-                    string normalizedAddress = NormalizeAddress(address.ToString());
-                    if (!rememberedDevices.TryAdd(normalizedAddress, remembered))
-                    {
-                        continue;
-                    }
+        private static string AddressKey(long address) =>
+            address.ToString("X12", CultureInfo.InvariantCulture);
 
+        private async Task ReconnectToRememberedDevices(CancellationToken serviceToken)
+        {
+            await ServiceLog("Reconnecting to remembered KliveTech gadgets.");
+            foreach (RememberedGadget remembered in rememberedDevices.Values)
+            {
+                serviceToken.ThrowIfCancellationRequested();
+                try
+                {
                     if (string.Equals(
                             remembered.connectionType,
                             "Relayed",
@@ -361,7 +393,7 @@ namespace Omnipotent.Services.KliveTechHub
                     }
 
                     await TryConnectToDeviceInternal(
-                        new BluetoothDeviceInfo(address),
+                        new BluetoothDeviceInfo(new BluetoothAddress(remembered.IPAddressLong)),
                         remembered,
                         startingAttempt: 0,
                         serviceToken);
@@ -372,7 +404,7 @@ namespace Omnipotent.Services.KliveTechHub
                 }
                 catch (Exception ex)
                 {
-                    await ServiceLogError(ex, $"Could not reconnect remembered KliveTech file '{file}'.");
+                    await ServiceLogError(ex, $"Could not reconnect remembered KliveTech gadget '{remembered.name}'.");
                 }
             }
 
@@ -502,15 +534,18 @@ namespace Omnipotent.Services.KliveTechHub
 
             try
             {
-                if (gadgetsByAddress.TryGetValue(address, out KliveTechGadget? current) && current.isOnline)
+                lock (gadgetRegistrationLock)
                 {
-                    return true;
-                }
+                    if (gadgetsByAddress.TryGetValue(address, out KliveTechGadget? current) && current.isOnline)
+                    {
+                        return true;
+                    }
 
-                if (current != null)
-                {
-                    current.DisconnectDevice();
-                    gadgetsByAddress.TryRemove(address, out _);
+                    if (current != null)
+                    {
+                        current.DisconnectDevice();
+                        gadgetsByAddress.TryRemove(address, out _);
+                    }
                 }
 
                 for (int attempt = startingAttempt; attempt < MaximumConnectionAttempts; attempt++)
@@ -555,8 +590,13 @@ namespace Omnipotent.Services.KliveTechHub
                             ConnectionCancellation = CancellationTokenSource.CreateLinkedTokenSource(serviceToken)
                         };
 
+                        if (!TryRegisterDirectGadget(address, gadget))
+                        {
+                            // Its relay hub reported it while this connect was running.
+                            gadget.ConnectionCancellation.Dispose();
+                            return true;
+                        }
                         connected = true;
-                        gadgetsByAddress[address] = gadget;
                         try
                         {
                             await RememberKliveTechDevice(gadget);
@@ -649,6 +689,24 @@ namespace Omnipotent.Services.KliveTechHub
             }
         }
 
+        /// <summary>
+        /// Puts a gadget that has just connected over Bluetooth in the map, unless another connection to
+        /// the same address came online first.
+        /// </summary>
+        internal bool TryRegisterDirectGadget(string address, KliveTechGadget gadget)
+        {
+            lock (gadgetRegistrationLock)
+            {
+                if (gadgetsByAddress.TryGetValue(address, out KliveTechGadget? other) && other.isOnline)
+                {
+                    return false;
+                }
+                other?.DisconnectDevice();
+                gadgetsByAddress[address] = gadget;
+                return true;
+            }
+        }
+
         private async Task NotifyGadgetConnected(string gadgetName)
         {
             try
@@ -729,7 +787,10 @@ namespace Omnipotent.Services.KliveTechHub
                 }
             }
 
-            MarkGadgetOffline(gadget, new TimeoutException("Action discovery exhausted its retries."));
+            if (!connectionToken.IsCancellationRequested)
+            {
+                MarkGadgetOffline(gadget, new TimeoutException("Action discovery exhausted its retries."));
+            }
             return false;
         }
 
@@ -749,6 +810,11 @@ namespace Omnipotent.Services.KliveTechHub
                     await Task.Delay(TimeSpan.FromSeconds(5), connectionToken);
                     if (!await IsDeviceConnected(gadget, connectionToken))
                     {
+                        if (connectionToken.IsCancellationRequested)
+                        {
+                            // Already taken offline, and perhaps online again on a newer connection.
+                            return;
+                        }
                         MarkGadgetOffline(
                             gadget,
                             new IOException($"KliveTech gadget '{gadget.name}' stopped responding."));
@@ -877,8 +943,8 @@ namespace Omnipotent.Services.KliveTechHub
                 return;
             }
 
+            // No log line here: a firmware update alone gets one response per 2 KB chunk.
             gadget.lastMessageReceived = DateTime.UtcNow;
-            await ServiceLog($"Received response {response.ID} from {gadget.name}.", false);
 
             if (pendingRequests.TryRemove(response.ID, out PendingRequest? pending))
             {
@@ -1013,6 +1079,12 @@ namespace Omnipotent.Services.KliveTechHub
                     catch (OperationCanceledException) when (command.CancellationToken.IsCancellationRequested)
                     {
                         command.Sent.TrySetCanceled(command.CancellationToken);
+                    }
+                    catch (InvalidDataException ex)
+                    {
+                        // The command itself cannot be framed or is too large. Nothing was sent, so
+                        // only this command fails and the connection stays up.
+                        command.Sent.TrySetException(new UnsendableCommandException(ex));
                     }
                     catch (Exception ex)
                     {
@@ -1220,6 +1292,12 @@ namespace Omnipotent.Services.KliveTechHub
                 {
                     removed.Completion.TrySetException(reason);
                 }
+            }
+            if (relayHubConnections.TryGetValue(
+                    NormalizeAddress(gadget.IPAddress),
+                    out RelayHubConnection? ownRelay))
+            {
+                ScheduleHubRecovery(ownRelay);
             }
         }
 

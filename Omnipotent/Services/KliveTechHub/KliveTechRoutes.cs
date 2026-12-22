@@ -293,13 +293,17 @@ namespace Omnipotent.Services.KliveTechHub
                     afterSequence = parsedSequence;
                 }
 
+                IReadOnlyList<KliveTechHub.StreamableSample> samples = parent.GetStreamableHistory(
+                    gadgetId,
+                    streamId,
+                    limit,
+                    afterSequence,
+                    out bool hasMore);
+                // A header, because the body is a bare array the website already reads.
                 await request.ReturnResponse(
-                    JsonConvert.SerializeObject(parent.GetStreamableHistory(
-                        gadgetId,
-                        streamId,
-                        limit,
-                        afterSequence)),
-                    "application/json");
+                    JsonConvert.SerializeObject(samples),
+                    "application/json",
+                    new NameValueCollection { ["X-KliveTech-Has-More"] = hasMore ? "true" : "false" });
             }
             catch (KeyNotFoundException ex)
             {
@@ -410,7 +414,7 @@ namespace Omnipotent.Services.KliveTechHub
             {
                 await ReturnJsonError(request, ex.Message, HttpStatusCode.BadRequest);
             }
-            catch (InvalidDataException ex)
+            catch (Exception ex) when (ex is InvalidDataException or UnsendableCommandException)
             {
                 await ReturnJsonError(request, ex.Message, HttpStatusCode.BadRequest);
             }
@@ -691,13 +695,26 @@ namespace Omnipotent.Services.KliveTechHub
                     $"Request from {by} to execute gadget '{gadget.name}' action '{action.name}'.");
 
                 string described = DescribeActionRun(action, actionParameter);
+                if (!gadget.isOnline)
+                {
+                    parent.RecordHubEvent(
+                        "action-failed",
+                        "warn",
+                        $"{described} was not sent: the gadget is offline.",
+                        gadget,
+                        by);
+                    await ReturnJsonError(request, "The gadget is offline.", HttpStatusCode.ServiceUnavailable);
+                    return;
+                }
+
                 Stopwatch timer = Stopwatch.StartNew();
                 bool executed;
                 try
                 {
                     executed = await parent.ExecuteActionByName(gadget, action.name, actionParameter);
                 }
-                catch (Exception ex) when (ex is TimeoutException or IOException or OperationCanceledException)
+                catch (Exception ex) when (ex is TimeoutException or IOException or OperationCanceledException or
+                    InvalidDataException)
                 {
                     parent.RecordHubEvent(
                         "action-failed",
@@ -707,6 +724,17 @@ namespace Omnipotent.Services.KliveTechHub
                         gadget,
                         by);
                     throw;
+                }
+                catch (UnsendableCommandException ex)
+                {
+                    parent.RecordHubEvent(
+                        "action-failed",
+                        "warn",
+                        $"{described} was not sent: {ex.Message}",
+                        gadget,
+                        by);
+                    await ReturnJsonError(request, ex.Message, HttpStatusCode.BadRequest);
+                    return;
                 }
 
                 if (!executed)
@@ -735,7 +763,7 @@ namespace Omnipotent.Services.KliveTechHub
                 await parent.ServiceLogError(ex, "KliveTech action timed out.");
                 await ReturnJsonError(request, "The gadget timed out.", HttpStatusCode.GatewayTimeout);
             }
-            catch (IOException ex)
+            catch (Exception ex) when (ex is IOException or InvalidDataException)
             {
                 await parent.ServiceLogError(ex, "KliveTech gadget became unavailable.");
                 await ReturnJsonError(request, "The gadget is unavailable.", HttpStatusCode.ServiceUnavailable);
@@ -764,7 +792,7 @@ namespace Omnipotent.Services.KliveTechHub
                 : $"{action.name} → {shown}";
         }
 
-        private static bool IsValidParameter(
+        internal static bool IsValidParameter(
             KliveTechActions.KliveTechAction action,
             string parameter,
             out string? error)
@@ -789,6 +817,15 @@ namespace Omnipotent.Services.KliveTechHub
                     return true;
 
                 case KliveTechActions.ActionParameterType.String:
+                    if (parameter.Contains(KliveTechProtocol.StartCommand, StringComparison.Ordinal) ||
+                        parameter.Contains(KliveTechProtocol.EndCommand, StringComparison.Ordinal))
+                    {
+                        error = $"actionParam cannot contain {KliveTechProtocol.StartCommand} or " +
+                            $"{KliveTechProtocol.EndCommand}.";
+                        return false;
+                    }
+                    return true;
+
                 case KliveTechActions.ActionParameterType.None:
                     return true;
 
