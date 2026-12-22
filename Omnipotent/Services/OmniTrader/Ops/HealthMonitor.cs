@@ -16,6 +16,8 @@ namespace Omnipotent.Services.OmniTrader.Ops
     /// </summary>
     public sealed class HealthMonitor
     {
+        internal const string SafeModeSignal = "Safe mode";
+
         private readonly VenueRegistry venues;
         private readonly InstrumentMaster instruments;
         private readonly FirmOrderRepository orderRepo;
@@ -206,7 +208,7 @@ namespace Omnipotent.Services.OmniTrader.Ops
 
             var signals = new List<HealthSignal>
             {
-                new() { Name = "Safe mode", Ok = !emergency.SafeModeActive,
+                new() { Name = SafeModeSignal, Ok = !emergency.SafeModeActive,
                         Value = emergency.SafeModeActive ? "ACTIVE" : "clear",
                         Detail = emergency.SafeModeReason },
                 new() { Name = "Kill switches", Ok = emergency.Active.Count == 0,
