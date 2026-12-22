@@ -66,15 +66,19 @@ namespace Omnipotent.Services.KliveAPI.Telemetry
             s = s.Trim().ToLowerInvariant();
             char unit = s[^1];
             if (!long.TryParse(s[..^1], out long n) || n <= 0) return false;
-            ms = unit switch
+            try
             {
-                's' => n * 1000,
-                'm' => n * 60_000,
-                'h' => n * 3_600_000,
-                'd' => n * 86_400_000,
-                'w' => n * 604_800_000,
-                _ => 0,
-            };
+                ms = checked(unit switch
+                {
+                    's' => n * 1000,
+                    'm' => n * 60_000,
+                    'h' => n * 3_600_000,
+                    'd' => n * 86_400_000,
+                    'w' => n * 604_800_000,
+                    _ => 0,
+                });
+            }
+            catch (OverflowException) { ms = 0; return false; }
             return ms > 0;
         }
 
@@ -149,6 +153,34 @@ namespace Omnipotent.Services.KliveAPI.Telemetry
                 Open[series] = b;
             }
             return b;
+        }
+
+        /// <summary>
+        /// Folds into the bucket that holds <paramref name="atMs"/>: the open one when it is that
+        /// late or later, else the closed one (created if that window had nothing yet). Returns the
+        /// start of the bucket folded into.
+        /// </summary>
+        public long FoldAt(long atMs, string series, Action<T> fold)
+        {
+            long start = TelemetryTiers.Align(atMs, Tier);
+            if (OpenStart == long.MinValue || start >= OpenStart)
+            {
+                fold(GetOrCreateOpen(series));
+                return OpenStart;
+            }
+            if (!_closed.TryGetValue(start, out var set))
+            {
+                set = new Dictionary<string, T>(StringComparer.Ordinal);
+                _closed[start] = set;
+            }
+            if (!set.TryGetValue(series, out T? b))
+            {
+                b = _factory();
+                set[series] = b;
+            }
+            fold(b);
+            _freeze(b);
+            return start;
         }
 
         /// <summary>Seeds the open bucket (after restart) from a persisted partial.</summary>

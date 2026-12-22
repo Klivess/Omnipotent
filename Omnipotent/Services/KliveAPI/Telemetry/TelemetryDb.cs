@@ -102,7 +102,7 @@ CREATE TABLE IF NOT EXISTS traces (
     client BLOB
 );
 CREATE INDEX IF NOT EXISTS ix_traces_ts ON traces(ts);
-CREATE INDEX IF NOT EXISTS ix_traces_route_ts ON traces(route, ts);
+CREATE INDEX IF NOT EXISTS ix_traces_route_nocase_ts ON traces(route COLLATE NOCASE, ts);
 CREATE INDEX IF NOT EXISTS ix_traces_total ON traces(total_us);
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 PRAGMA user_version = 1;");
@@ -113,6 +113,23 @@ PRAGMA user_version = 1;");
                 cmd.ExecuteNonQuery();
             }
             tx.Commit();
+        }
+
+        /// <summary>
+        /// Replaces the case-sensitive route index of a store made before traces were looked up without
+        /// regard to case. Queries are right without it, only slower, so it runs behind the history load.
+        /// </summary>
+        public void IndexTraceRoutes()
+        {
+            WriteLock.Wait();
+            try
+            {
+                using var conn = Open();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = "CREATE INDEX IF NOT EXISTS ix_traces_route_nocase_ts ON traces(route COLLATE NOCASE, ts); DROP INDEX IF EXISTS ix_traces_route_ts;";
+                cmd.ExecuteNonQuery();
+            }
+            finally { WriteLock.Release(); }
         }
 
         // ── buckets ──
@@ -177,6 +194,30 @@ PRAGMA user_version = 1;");
             while (reader.Read())
             {
                 yield return (reader.GetInt64(0), reader.GetString(1), (byte[])reader.GetValue(2));
+            }
+        }
+
+        /// <summary>
+        /// Streams persisted buckets of the pseudo-series only (names starting '*' or '('), read
+        /// through the series index so per-route rows in the same window are never touched.
+        /// </summary>
+        public IEnumerable<(long Ts, string Series, byte[] Payload)> ReadPseudoSeriesBuckets(string kind, TelemetryTier tier, long fromMs, long toMs)
+        {
+            string table = BucketTable(kind, tier);
+            using var conn = Open();
+            foreach (var (lo, hi) in new[] { ("(", ")"), ("*", "+") })
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = $"SELECT ts, series, payload FROM {table} INDEXED BY ix_{table}_series WHERE series >= $lo AND series < $hi AND ts >= $from AND ts < $to;";
+                cmd.Parameters.AddWithValue("$lo", lo);
+                cmd.Parameters.AddWithValue("$hi", hi);
+                cmd.Parameters.AddWithValue("$from", fromMs);
+                cmd.Parameters.AddWithValue("$to", toMs);
+                using var reader = cmd.ExecuteReader();
+                while (reader.Read())
+                {
+                    yield return (reader.GetInt64(0), reader.GetString(1), (byte[])reader.GetValue(2));
+                }
             }
         }
 
@@ -296,7 +337,9 @@ VALUES ($id, $ts, $route, $method, $status, $total, $cache, $origin, $profile, $
             finally { WriteLock.Release(); }
         }
 
-        public List<TraceRow> QueryTraces(string? route, string? method, long? minMicros, int? statusMin, long fromMs, long toMs, string sort, int limit)
+        /// <param name="summaryOnly">Leaves out the span text and the client timing blob (only whether there is one is kept),
+        /// which a trace list never shows: the detail view reads them per trace.</param>
+        public List<TraceRow> QueryTraces(string? route, string? method, long? minMicros, int? statusMin, long fromMs, long toMs, string sort, int limit, bool summaryOnly = false)
         {
             var result = new List<TraceRow>();
             using var conn = Open();
@@ -304,12 +347,13 @@ VALUES ($id, $ts, $route, $method, $status, $total, $cache, $origin, $profile, $
             var where = new List<string> { "ts >= $from", "ts < $to" };
             cmd.Parameters.AddWithValue("$from", fromMs);
             cmd.Parameters.AddWithValue("$to", toMs);
-            if (!string.IsNullOrEmpty(route)) { where.Add("route = $route"); cmd.Parameters.AddWithValue("$route", route); }
+            if (!string.IsNullOrEmpty(route)) { where.Add("route = $route COLLATE NOCASE"); cmd.Parameters.AddWithValue("$route", route); }
             if (!string.IsNullOrEmpty(method)) { where.Add("method = $method"); cmd.Parameters.AddWithValue("$method", method); }
             if (minMicros.HasValue) { where.Add("total_us >= $min"); cmd.Parameters.AddWithValue("$min", minMicros.Value); }
             if (statusMin.HasValue) { where.Add("status >= $smin"); cmd.Parameters.AddWithValue("$smin", statusMin.Value); }
             string order = sort == "slowest" ? "total_us DESC" : "ts DESC";
-            cmd.CommandText = $"SELECT id, ts, route, method, status, total_us, cache, origin, profile, bytes_in, bytes_out, bytes_raw, encoding, flags, reason, stages, spans, client FROM traces WHERE {string.Join(" AND ", where)} ORDER BY {order} LIMIT $limit;";
+            string detailColumns = summaryOnly ? "NULL, CASE WHEN client IS NULL THEN NULL ELSE x'00' END" : "spans, client";
+            cmd.CommandText = $"SELECT id, ts, route, method, status, total_us, cache, origin, profile, bytes_in, bytes_out, bytes_raw, encoding, flags, reason, stages, {detailColumns} FROM traces WHERE {string.Join(" AND ", where)} ORDER BY {order} LIMIT $limit;";
             cmd.Parameters.AddWithValue("$limit", Math.Clamp(limit, 1, 500));
             using var reader = cmd.ExecuteReader();
             while (reader.Read()) result.Add(ReadTrace(reader));

@@ -44,6 +44,7 @@ namespace Omnipotent.Services.KliveAPI.Telemetry
         private readonly Thread _worker;
         private readonly ListQuery _defaultList = new("24h", null, null, null, null, null, null, "slowest", 150);
         private long _lastDefaultRefreshMs;
+        private const long DefaultListIdleMs = 5 * 60_000;
         private volatile bool _running = true;
 
         public TelemetryTraceViews(TelemetryDb db, Func<long> nowMs)
@@ -115,10 +116,13 @@ namespace Omnipotent.Services.KliveAPI.Telemetry
             while (_running)
             {
                 long now = _nowMs();
+                // Kept warm only while someone reads it: the query sorts a whole day of traces.
                 if (now - _lastDefaultRefreshMs >= 5_000)
                 {
                     _lastDefaultRefreshMs = now;
-                    Queue(_defaultList);
+                    if (_views.TryGetValue(_defaultList.Key, out Snapshot? current)
+                        && now - Interlocked.Read(ref current.AccessMs) <= DefaultListIdleMs)
+                        Queue(_defaultList);
                 }
                 if (!_priorityJobs.TryDequeue(out var job) && !_jobs.TryDequeue(out job))
                 { _wake.WaitOne(250); continue; }
@@ -126,7 +130,9 @@ namespace Omnipotent.Services.KliveAPI.Telemetry
                 {
                     CacheEntry entry = job.Build();
                     long builtAt = _nowMs();
-                    _views[job.Key] = new Snapshot { Entry = entry, BuiltAtMs = builtAt, AccessMs = builtAt };
+                    // A rebuild is not a read: keep the last read time so idle views stop refreshing.
+                    long accessMs = _views.TryGetValue(job.Key, out Snapshot? previous) ? Interlocked.Read(ref previous.AccessMs) : builtAt;
+                    _views[job.Key] = new Snapshot { Entry = entry, BuiltAtMs = builtAt, AccessMs = accessMs };
                     if (_views.Count > 128)
                     {
                         foreach (var old in _views.OrderBy(kv => Interlocked.Read(ref kv.Value.AccessMs)).Take(_views.Count - 128))
@@ -152,7 +158,7 @@ namespace Omnipotent.Services.KliveAPI.Telemetry
             long from = query.FromMs ?? (query.Range == "all" ? 0 : now - TelemetryQuery.PresetDurationMs(query.Range));
             long to = query.ToMs ?? now + 60_000;
             List<TelemetryDb.TraceRow> rows = _db.QueryTraces(query.Route, query.Method, query.MinMicros,
-                query.StatusMin, from, to, query.Sort, query.Limit);
+                query.StatusMin, from, to, query.Sort, query.Limit, summaryOnly: true);
             return Entry(TelemetryRoutes.BuildTraceListJson(rows, now, from, to), 200);
         }
 

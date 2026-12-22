@@ -22,6 +22,22 @@ namespace Omnipotent.Services.KliveAPI
         // These are counters, so losing the last half minute to a hard kill costs nothing that matters.
         public static readonly TimeSpan DefaultSaveInterval = TimeSpan.FromSeconds(30);
 
+        // Route buckets are keyed by verb and route, and the verb is whatever the caller sent. Only the
+        // standard verbs get their own bucket, a 405 is not a use of the route, and the count is capped,
+        // so invented verbs cannot grow the map and the file it is rewritten into.
+        private static readonly HashSet<string> KnownMethods = new(StringComparer.Ordinal)
+        {
+            "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"
+        };
+        private const string OtherMethod = "OTHER";
+        public const int MaxRouteBuckets = 5000;
+
+        internal static string BucketMethod(string? method)
+        {
+            string m = string.IsNullOrWhiteSpace(method) ? "GET" : method.Trim().ToUpperInvariant();
+            return KnownMethods.Contains(m) ? m : OtherMethod;
+        }
+
         public KliveApiStatisticsStore(string persistencePath, TimeSpan? saveInterval = null)
         {
             this.persistencePath = persistencePath;
@@ -87,7 +103,24 @@ namespace Omnipotent.Services.KliveAPI
                         continue;
                     }
 
-                    _routes[route.RouteKey] = route;
+                    // Buckets saved before verbs were bounded: fold any invented verb into OTHER.
+                    string method = BucketMethod(route.Method);
+                    string routePath = string.IsNullOrWhiteSpace(route.Route) ? "/" : route.Route;
+                    string key = $"{method} {routePath}";
+                    if (_routes.TryGetValue(key, out var existing))
+                    {
+                        MergeRouteBucket(existing, route);
+                        continue;
+                    }
+                    if (_routes.Count >= MaxRouteBuckets)
+                    {
+                        continue;
+                    }
+
+                    route.RouteKey = key;
+                    route.Route = routePath;
+                    route.Method = method;
+                    _routes[key] = route;
                 }
             }
             catch
@@ -98,7 +131,7 @@ namespace Omnipotent.Services.KliveAPI
         public void RecordRequest(string route, string method, int statusCode, TimeSpan duration, bool matchedRoute)
         {
             route = string.IsNullOrWhiteSpace(route) ? "/" : route.Trim();
-            method = string.IsNullOrWhiteSpace(method) ? "GET" : method.Trim().ToUpperInvariant();
+            method = BucketMethod(method);
             double durationMs = Math.Max(duration.TotalMilliseconds, 0);
             DateTime now = DateTime.UtcNow;
 
@@ -164,40 +197,62 @@ namespace Omnipotent.Services.KliveAPI
                 }
             }
 
-            if (matchedRoute)
+            // A 405 is a verb the route does not serve, so it is counted above but not as a use of the route.
+            if (matchedRoute && statusCode != 405)
             {
                 string routeKey = $"{method} {route}";
-                var routeBucket = _routes.GetOrAdd(routeKey, _ => new ApiRouteBucket
+                if (!_routes.TryGetValue(routeKey, out ApiRouteBucket? routeBucket) && _routes.Count < MaxRouteBuckets)
                 {
-                    RouteKey = routeKey,
-                    Route = route,
-                    Method = method
-                });
+                    routeBucket = _routes.GetOrAdd(routeKey, _ => new ApiRouteBucket
+                    {
+                        RouteKey = routeKey,
+                        Route = route,
+                        Method = method
+                    });
+                }
 
-                lock (routeBucket)
+                if (routeBucket != null)
                 {
-                    routeBucket.Requests++;
-                    routeBucket.TotalResponseTimeMs += durationMs;
-                    routeBucket.MaxResponseTimeMs = Math.Max(routeBucket.MaxResponseTimeMs, durationMs);
-                    routeBucket.LastStatusCode = statusCode;
-                    routeBucket.LastRequestAtUtc = now;
+                    lock (routeBucket)
+                    {
+                        routeBucket.Requests++;
+                        routeBucket.TotalResponseTimeMs += durationMs;
+                        routeBucket.MaxResponseTimeMs = Math.Max(routeBucket.MaxResponseTimeMs, durationMs);
+                        routeBucket.LastStatusCode = statusCode;
+                        routeBucket.LastRequestAtUtc = now;
 
-                    if (statusCode >= 500)
-                    {
-                        routeBucket.ServerErrors++;
-                    }
-                    else if (statusCode >= 400)
-                    {
-                        routeBucket.ClientErrors++;
-                    }
-                    else
-                    {
-                        routeBucket.Successes++;
+                        if (statusCode >= 500)
+                        {
+                            routeBucket.ServerErrors++;
+                        }
+                        else if (statusCode >= 400)
+                        {
+                            routeBucket.ClientErrors++;
+                        }
+                        else
+                        {
+                            routeBucket.Successes++;
+                        }
                     }
                 }
             }
 
             QueueSave();
+        }
+
+        private static void MergeRouteBucket(ApiRouteBucket into, ApiRouteBucket from)
+        {
+            into.Requests += from.Requests;
+            into.Successes += from.Successes;
+            into.ClientErrors += from.ClientErrors;
+            into.ServerErrors += from.ServerErrors;
+            into.TotalResponseTimeMs += from.TotalResponseTimeMs;
+            into.MaxResponseTimeMs = Math.Max(into.MaxResponseTimeMs, from.MaxResponseTimeMs);
+            if (from.LastRequestAtUtc > into.LastRequestAtUtc || into.LastRequestAtUtc == null)
+            {
+                into.LastRequestAtUtc = from.LastRequestAtUtc;
+                into.LastStatusCode = from.LastStatusCode;
+            }
         }
 
         private void QueueSave()

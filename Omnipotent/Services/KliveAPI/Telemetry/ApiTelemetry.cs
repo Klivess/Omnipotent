@@ -22,6 +22,12 @@ namespace Omnipotent.Services.KliveAPI.Telemetry
         public int Retention1mDays = 14;
         public int Retention1hDays = 400;
         public int TraceRetentionDays = 7;
+        /// <summary>
+        /// The registered spelling of a path (any casing), or null when no such route is registered.
+        /// Kept here because these options outlive the engine, which is recreated on a restart.
+        /// Called from the engine thread.
+        /// </summary>
+        public volatile Func<string, string?>? RegisteredPath;
     }
 
     /// <summary>
@@ -71,9 +77,11 @@ namespace Omnipotent.Services.KliveAPI.Telemetry
         private readonly TierStore<TelemetryBucket>[] _req = new TierStore<TelemetryBucket>[4];
         private readonly TierStore<RumBucket>[] _rum = new TierStore<RumBucket>[4];
         private readonly TierStore<RuntimeBucket>[] _rt = new TierStore<RuntimeBucket>[4];
-        private readonly HashSet<string> _knownRouteSeries = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, string> _knownRouteSeries = new(StringComparer.OrdinalIgnoreCase); // any casing → key in use
+        private readonly Dictionary<string, HashSet<string>> _storedCasings = new(StringComparer.OrdinalIgnoreCase); // any casing → every casing with buckets
         private readonly Dictionary<string, int> _sampledThisMinute = new(StringComparer.Ordinal);
         private readonly Dictionary<long, long> _keptTraceIds = new(); // id → kept-at ms (for RUM join)
+        private readonly HashSet<(TelemetryTier Tier, long Start, string Series)> _lateRum = new();
         private readonly List<TelemetryDb.TraceRow> _pendingTraces = new();
         private readonly Dictionary<long, TelemetryDb.TraceRow> _pendingById = new();
 
@@ -103,6 +111,8 @@ namespace Omnipotent.Services.KliveAPI.Telemetry
 
         private Thread? _thread;
         private volatile bool _running;
+        private volatile bool _stopRequested;
+        private bool _historyLoaded; // engine thread only
         private long _startedUtcMs;
 
         public ApiTelemetry(TelemetryOptions? options = null, TelemetryDb? db = null, string? legacyStatsPath = null)
@@ -180,20 +190,51 @@ namespace Omnipotent.Services.KliveAPI.Telemetry
         {
             if (!_running) return;
             _running = false;
+            _stopRequested = true;
             _wake.Set();
+            // The engine thread closes the DB queue itself once its final checkpoint is queued, so a
+            // thread still loading history when the join gives up never meets a completed queue.
             try { _thread?.Join(5000); } catch { }
-            try { _dbWork.CompleteAdding(); _dbThread?.Join(10_000); } catch { }
+            try { _dbThread?.Join(10_000); } catch { }
         }
 
         public void Dispose() => Stop();
 
         private void EngineLoop()
         {
+            try
+            {
+                EngineRun();
+            }
+            catch (Exception ex)
+            {
+                // An exception on this dedicated thread would end the whole process.
+                Log?.Invoke("Telemetry engine stopped: " + ex);
+            }
+            finally
+            {
+                try { _dbWork.CompleteAdding(); } catch { }
+            }
+        }
+
+        private void EngineRun()
+        {
             try { LoadHistory(); }
             catch (Exception ex) { Log?.Invoke("Telemetry history load failed: " + ex.Message); }
 
-            AdvanceClock(NowMs());
-            RebuildViews(ViewGroup.All);
+            // Stopped while loading: the open buckets hold only part of what is on disk, and nothing
+            // may be saved over it.
+            if (_stopRequested && !_historyLoaded) return;
+
+            if (_running)
+            {
+                try
+                {
+                    AdvanceClock(NowMs());
+                    RebuildViews(ViewGroup.All);
+                }
+                catch (Exception ex) { Log?.Invoke("Telemetry engine error: " + ex); }
+            }
 
             while (_running)
             {
@@ -263,16 +304,84 @@ namespace Omnipotent.Services.KliveAPI.Telemetry
 
         public static string RouteSeriesKey(string method, string route) => method + " " + route;
 
+        /// <summary>
+        /// Routes are looked up without regard to case, so one route reached as /KliveAPI/x and
+        /// /kliveapi/x is one series, named by <see cref="CanonicalSeries"/>. A 405 from the method
+        /// check never reached the route and counts as unmatched, so neither casing nor invented
+        /// verbs can fill <see cref="MaxRouteSeries"/>.
+        /// </summary>
         private string ResolveSeries(RequestTrace t)
         {
             if (t.SeriesOverride != null) return t.SeriesOverride;
             if (t.Denied) return DeniedSeries;
-            if (!t.Matched) return UnmatchedSeries;
-            string key = RouteSeriesKey(t.Method, t.Route);
-            if (_knownRouteSeries.Contains(key)) return key;
-            if (_knownRouteSeries.Count >= MaxRouteSeries) return OtherSeries;
-            _knownRouteSeries.Add(key);
-            return key;
+            if (!t.Matched || IsMethodMismatch(t)) return UnmatchedSeries;
+            string series = CanonicalSeries(RouteSeriesKey(t.Method, t.Route));
+            if (_knownRouteSeries.TryGetValue(series, out string? known))
+            {
+                if (known == series) return series;
+            }
+            else if (_knownRouteSeries.Count >= MaxRouteSeries) return OtherSeries;
+            _knownRouteSeries[series] = series;
+            NoteStoredCasing(series);
+            return series;
+        }
+
+        /// <summary>
+        /// The one name of a route series, whatever casing it is asked for in: the registered path,
+        /// or for a route that is not (or not yet) registered, the casing already in use.
+        /// </summary>
+        private string CanonicalSeries(string series)
+        {
+            int space = series.IndexOf(' ');
+            if (space <= 0 || IsLongLived(series)) return series;
+            string route = series[(space + 1)..];
+            string? registered = Options.RegisteredPath?.Invoke(route);
+            if (registered != null) return registered == route ? series : RouteSeriesKey(series[..space], registered);
+            return _knownRouteSeries.GetValueOrDefault(series) ?? series;
+        }
+
+        private void NoteStoredCasing(string series)
+        {
+            if (IsLongLived(series)) return;
+            if (!_storedCasings.TryGetValue(series, out HashSet<string>? casings))
+                _storedCasings[series] = casings = new HashSet<string>(StringComparer.Ordinal);
+            casings.Add(series);
+        }
+
+        /// <summary>
+        /// Joins series that differ only in casing (rows saved before the route was registered, or
+        /// under a caller's casing) under their canonical name.
+        /// </summary>
+        private Dictionary<string, T> ByCanonicalName<T>(Dictionary<string, T> stored, Action<T, T> mergeInto)
+        {
+            var result = new Dictionary<string, T>(stored.Count, StringComparer.Ordinal);
+            foreach (var (series, value) in stored)
+            {
+                string name = CanonicalSeries(series);
+                if (!result.TryAdd(name, value)) mergeInto(result[name], value);
+            }
+            return result;
+        }
+
+        private static bool IsMethodMismatch(RequestTrace t) =>
+            t.StatusCode == 405 && string.Equals(t.DenyReason, "IncorrectHTTPMethod", StringComparison.Ordinal);
+
+        /// <summary>Adds a series read back from history to the known set (recent tiers only).</summary>
+        private void RememberRouteSeries(string series)
+        {
+            series = CanonicalSeries(series);
+            if (IsLongLived(series) || _knownRouteSeries.ContainsKey(series) || _knownRouteSeries.Count >= MaxRouteSeries) return;
+            int space = series.IndexOf(' ');
+            // Series saved before methods were bounded may carry an invented verb.
+            if (space <= 0 || KliveApiStatisticsStore.BucketMethod(series[..space]) != series[..space]) return;
+            _knownRouteSeries[series] = series;
+        }
+
+        /// <summary>The route part of a route series key ("GET /x" → "/x").</summary>
+        private static string RouteOfSeries(string series, string fallback)
+        {
+            int space = series.IndexOf(' ');
+            return space > 0 && !IsLongLived(series) ? series[(space + 1)..] : fallback;
         }
 
         internal void Fold(RequestTrace t)
@@ -320,7 +429,7 @@ namespace Omnipotent.Services.KliveAPI.Telemetry
             {
                 Id = t.TraceId,
                 Ts = endMs,
-                Route = t.Route,
+                Route = RouteOfSeries(series, t.Route),
                 Method = t.Method,
                 Status = t.StatusCode,
                 TotalMicros = totalMicros,
@@ -393,15 +502,19 @@ namespace Omnipotent.Services.KliveAPI.Telemetry
 
         private void FoldRum(RumSample s)
         {
-            string series = RouteSeriesKey(s.Method, s.Route);
-            if (!_knownRouteSeries.Contains(series)) series = series.EndsWith(" /batch", StringComparison.Ordinal) ? series : UnmatchedSeries;
+            string series = CanonicalSeries(RouteSeriesKey(s.Method, s.Route));
+            if (!_knownRouteSeries.ContainsKey(series) && !series.EndsWith(" /batch", StringComparison.Ordinal)) series = UnmatchedSeries;
+
+            // Beacons arrive batched (the website flushes every 15 s), so each sample is binned by
+            // when the request was made, which can be a bucket that has already closed.
+            long at = s.TimestampUtcMs > 0 ? s.TimestampUtcMs : NowMs();
             TelemetryTier[] tiers = { TelemetryTier.M1, TelemetryTier.H1, TelemetryTier.D1 };
             foreach (TelemetryTier tier in tiers)
             {
-                _rum[(int)tier].GetOrCreateOpen(series).Fold(s);
-                _rum[(int)tier].GetOrCreateOpen(GlobalSeries).Fold(s);
+                FoldRumAt(tier, at, series, s);
+                FoldRumAt(tier, at, GlobalSeries, s);
             }
-            _rum[(int)TelemetryTier.S10].GetOrCreateOpen(GlobalSeries).Fold(s);
+            _rum[(int)TelemetryTier.S10].FoldAt(at, GlobalSeries, b => b.Fold(s));
 
             if (s.TraceId != 0 && _pendingById.TryGetValue(s.TraceId, out TelemetryDb.TraceRow? pendingRow))
             {
@@ -414,6 +527,30 @@ namespace Omnipotent.Services.KliveAPI.Telemetry
                 long id = s.TraceId;
                 EnqueueDb(db => db.UpdateTraceClient(new[] { (id, client) }));
             }
+        }
+
+        private void FoldRumAt(TelemetryTier tier, long atMs, string series, RumSample s)
+        {
+            var store = _rum[(int)tier];
+            long start = store.FoldAt(atMs, series, b => b.Fold(s));
+            // A closed bucket was already written when it closed: write it again with the late sample.
+            // Without the loaded history this copy may be missing what is on disk, so it stays in memory.
+            if (start != store.OpenStart && _db != null && _historyLoaded) _lateRum.Add((tier, start, series));
+        }
+
+        private void PersistLateRum()
+        {
+            if (_lateRum.Count == 0) return;
+            var rows = new List<TelemetryDb.BucketRow>();
+            foreach (var (tier, start, series) in _lateRum)
+            {
+                var store = _rum[(int)tier];
+                if (start == store.OpenStart) continue; // checkpointed with the open bucket
+                RumBucket? b = store.Get(start, series);
+                if (b != null) rows.Add(new(TelemetryDb.KindRum, tier, start, series, b.Serialize()));
+            }
+            _lateRum.Clear();
+            if (rows.Count > 0) EnqueueDb(db => db.UpsertBuckets(rows), wait: !_running);
         }
 
         public static byte[] EncodeClient(RumSample s)
@@ -471,6 +608,7 @@ namespace Omnipotent.Services.KliveAPI.Telemetry
                 Interlocked.Increment(ref _viewEpoch);
                 PruneMemory(TelemetryTier.S10, nowMs);
                 FlushPendingTraces();
+                PersistLateRum();
             }
 
             var m1 = _req[1].Advance(nowMs);
@@ -579,15 +717,15 @@ namespace Omnipotent.Services.KliveAPI.Telemetry
                 if (_rt[i].OpenStart != long.MinValue)
                     foreach (var (s, b) in _rt[i].Open) rows.Add(new(TelemetryDb.KindRuntime, tier, _rt[i].OpenStart, s, b.Serialize()));
             }
-            if (final) FlushPendingTraces();
-            if (rows.Count == 0) return;
             if (final)
             {
-                // Engine is stopping: write synchronously so the process can exit safely.
-                try { _db.UpsertBuckets(rows); } catch (Exception ex) { Log?.Invoke("Telemetry final checkpoint failed: " + ex.Message); }
-                return;
+                FlushPendingTraces();
+                PersistLateRum();
             }
-            EnqueueDb(db => db.UpsertBuckets(rows));
+            if (rows.Count == 0) return;
+            // The final checkpoint goes through the same queue, behind any older checkpoint still
+            // waiting there, so an older row can never replace it. Stop() waits for the writer.
+            EnqueueDb(db => db.UpsertBuckets(rows), wait: final);
         }
 
         private void FlushPendingTraces()
@@ -597,12 +735,7 @@ namespace Omnipotent.Services.KliveAPI.Telemetry
             _pendingTraces.Clear();
             _pendingById.Clear();
             if (_db == null) return;
-            if (!_running)
-            {
-                try { _db.InsertTraces(batch); } catch { }
-                return;
-            }
-            EnqueueDb(db => db.InsertTraces(batch));
+            EnqueueDb(db => db.InsertTraces(batch), wait: !_running);
         }
 
         private void PruneDisk(long nowMs)
@@ -622,16 +755,21 @@ namespace Omnipotent.Services.KliveAPI.Telemetry
             });
         }
 
-        private void EnqueueDb(Action<TelemetryDb> work)
+        /// <param name="wait">Wait for room in a full queue (shutdown writes) instead of dropping the work.</param>
+        private void EnqueueDb(Action<TelemetryDb> work, bool wait = false)
         {
             if (_db == null) return;
-            if (_dbThread == null)
+            if (_dbThread != null && !_dbWork.IsAddingCompleted)
             {
-                // No writer thread (tests / not started): run inline.
-                try { work(_db); } catch (Exception ex) { Interlocked.Increment(ref _dbErrors); Log?.Invoke("Telemetry DB write failed: " + ex.Message); }
-                return;
+                try
+                {
+                    if (!_dbWork.TryAdd(work, wait ? 10_000 : 0)) Interlocked.Increment(ref _dbErrors);
+                    return;
+                }
+                catch (InvalidOperationException) { /* queue closed meanwhile: write inline below */ }
             }
-            if (!_dbWork.TryAdd(work)) Interlocked.Increment(ref _dbErrors);
+            // No writer thread (tests / not started) or its queue is closed: run inline.
+            try { work(_db); } catch (Exception ex) { Interlocked.Increment(ref _dbErrors); Log?.Invoke("Telemetry DB write failed: " + ex.Message); }
         }
 
         private void DbWriterLoop()
@@ -659,6 +797,7 @@ namespace Omnipotent.Services.KliveAPI.Telemetry
 
             SeedLegacyStatistics();
 
+            var recentRoutes = new Dictionary<string, long>(StringComparer.Ordinal);
             foreach (TelemetryTier tier in new[] { TelemetryTier.M1, TelemetryTier.H1, TelemetryTier.D1 })
             {
                 var (routeMs, longMs) = MemoryRetention(tier);
@@ -667,21 +806,25 @@ namespace Omnipotent.Services.KliveAPI.Telemetry
                 int i = (int)tier;
                 long openStart = _req[i].OpenStart;
 
-                foreach (var (ts, series, payload) in _db.ReadBuckets(TelemetryDb.KindRequests, tier, from, long.MaxValue))
+                foreach (var (ts, series, payload) in ReadHistory(TelemetryDb.KindRequests, tier, from, routeFrom))
                 {
-                    if (!IsLongLived(series) && ts < routeFrom) continue;
+                    if (_stopRequested) return;
                     try
                     {
                         var b = TelemetryBucket.Deserialize(payload);
-                        if (!IsLongLived(series)) _knownRouteSeries.Add(series);
+                        // The known routes come from the last days only (1m, 1h), not from a year of
+                        // daily rows, so a series nobody calls any more stops holding a place.
+                        if (tier != TelemetryTier.D1 && !IsLongLived(series))
+                            recentRoutes[series] = recentRoutes.GetValueOrDefault(series) + b.Count;
+                        NoteStoredCasing(series);
                         if (ts == openStart) _req[i].SeedOpen(ts, series, b);
                         else if (ts < openStart) _req[i].LoadClosed(ts, series, b);
                     }
                     catch { /* skip a corrupt row rather than losing all history */ }
                 }
-                foreach (var (ts, series, payload) in _db.ReadBuckets(TelemetryDb.KindRum, tier, from, long.MaxValue))
+                foreach (var (ts, series, payload) in ReadHistory(TelemetryDb.KindRum, tier, from, routeFrom))
                 {
-                    if (!IsLongLived(series) && ts < routeFrom) continue;
+                    if (_stopRequested) return;
                     try
                     {
                         var b = RumBucket.Deserialize(payload);
@@ -692,6 +835,7 @@ namespace Omnipotent.Services.KliveAPI.Telemetry
                 }
                 foreach (var (ts, series, payload) in _db.ReadBuckets(TelemetryDb.KindRuntime, tier, from, long.MaxValue))
                 {
+                    if (_stopRequested) return;
                     try
                     {
                         var b = RuntimeBucket.Deserialize(payload);
@@ -701,6 +845,24 @@ namespace Omnipotent.Services.KliveAPI.Telemetry
                     catch { }
                 }
             }
+            // Busiest first, so the casing most callers use is the one kept.
+            foreach (var (series, _) in recentRoutes.OrderByDescending(kv => kv.Value)) RememberRouteSeries(series);
+            _historyLoaded = true;
+            EnqueueDb(db => db.IndexTraceRoutes());
+        }
+
+        /// <summary>
+        /// Rows of one tier from <paramref name="from"/>: route series only from <paramref name="routeFrom"/>
+        /// (older ones are not kept in memory), so the stretch before it is read for the pseudo-series alone.
+        /// </summary>
+        private IEnumerable<(long Ts, string Series, byte[] Payload)> ReadHistory(string kind, TelemetryTier tier, long from, long routeFrom)
+        {
+            if (routeFrom > from)
+            {
+                foreach (var row in _db!.ReadPseudoSeriesBuckets(kind, tier, from, routeFrom)) yield return row;
+                from = routeFrom;
+            }
+            foreach (var row in _db!.ReadBuckets(kind, tier, from, long.MaxValue)) yield return row;
         }
 
         /// <summary>
