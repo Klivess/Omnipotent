@@ -16,6 +16,8 @@ namespace Omnipotent.Services.KliveMail
 
         private KliveMailRepository Repo => service.Repo;
 
+        private const long MaxBufferedAttachmentBytes = 4 * 1024 * 1024;
+
         public async Task RegisterRoutes()
         {
             await service.CreateAPIRoute("/klivemail/stats", HandleStats, HttpMethod.Get, KliveMailPerms.OverviewView);
@@ -241,12 +243,23 @@ namespace Omnipotent.Services.KliveMail
                     return;
                 }
 
-                var bytes = await File.ReadAllBytesAsync(att.StoragePath);
                 var headers = new NameValueCollection
                 {
                     { "Content-Disposition", $"attachment; filename=\"{att.FileName}\"" }
                 };
-                await req.ReturnBinaryResponse(bytes, att.ContentType ?? "application/octet-stream", HttpStatusCode.OK, headers);
+                string contentType = att.ContentType ?? "application/octet-stream";
+                await using var source = new FileStream(att.StoragePath, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, useAsync: true);
+                // Small files keep the buffered reply (it also works inside /batch); a large one is
+                // streamed, so a mailed file of any size is never one array per request.
+                if (source.Length <= MaxBufferedAttachmentBytes)
+                {
+                    var bytes = new byte[source.Length];
+                    await source.ReadExactlyAsync(bytes);
+                    await req.ReturnBinaryResponse(bytes, contentType, HttpStatusCode.OK, headers);
+                    return;
+                }
+                await using Stream destination = req.PrepareStreamResponse(contentType, source.Length, headers: headers);
+                await source.CopyToAsync(destination);
             }
             catch (Exception ex) { await Fail(req, ex); }
         }

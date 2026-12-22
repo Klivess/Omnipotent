@@ -88,6 +88,8 @@ namespace Omnipotent.Services.KliveMail.Models
         public List<MailboxInfo> Mailboxes { get; set; } = new();
         /// <summary>Addresses with mail that nobody pinned: catch-all arrivals that only showed in All mail.</summary>
         public List<MailboxInfo> Others { get; set; } = new();
+        /// <summary>How many such addresses there are; Others lists only the most recent of them.</summary>
+        public int OthersTotal { get; set; }
         /// <summary>Arrivals per UTC day, oldest first, days without mail included as 0.</summary>
         public List<DayCount> Daily { get; set; } = new();
     }
