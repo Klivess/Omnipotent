@@ -59,8 +59,8 @@ namespace Omnipotent.Services.OmniBlox.Insights
                 s.Playbook.Add(lesson);
                 if (s.Playbook.Count > MaxLessons)
                 {
-                    // Drop the weakest, oldest lessons first.
-                    var drop = s.Playbook.OrderBy(l => l.Confidence + l.TimesUsed * 0.02).ThenBy(l => l.Utc).Take(s.Playbook.Count - MaxLessons).ToList();
+                    // Drop the weakest, oldest lessons first, never the one just added (its id is what the caller gets).
+                    var drop = s.Playbook.Where(l => !ReferenceEquals(l, lesson)).OrderBy(l => l.Confidence + l.TimesUsed * 0.02).ThenBy(l => l.Utc).Take(s.Playbook.Count - MaxLessons).ToList();
                     foreach (var l in drop) s.Playbook.Remove(l);
                 }
                 s.MarkPlaybook();

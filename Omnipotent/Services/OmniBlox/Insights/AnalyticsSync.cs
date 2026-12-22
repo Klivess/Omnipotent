@@ -81,6 +81,11 @@ namespace Omnipotent.Services.OmniBlox.Insights
                 {
                     errors.Add($"{metric}: {ex.Message}");
                 }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                {
+                    // The HTTP client's own timeout on the last retry: this metric failed, the rest still count.
+                    errors.Add($"{metric}: timed out");
+                }
             }
             foreach (var row in rows.Values)
                 if (row.Impressions is > 0 && row.Clicks is double clicks) row.ClickThrough = clicks / row.Impressions.Value;
@@ -124,8 +129,10 @@ namespace Omnipotent.Services.OmniBlox.Insights
             var rows = game.Stats.Daily.OrderBy(d => d.Date).TakeLast(days).ToList();
             if (rows.Count == 0) return reach + "No Roblox analytics yet" + (game.Stats.LastSyncError != null ? $" ({game.Stats.LastSyncError})" : "") + ".";
             string F(double? v, string fmt = "0.##") => v is double d ? d.ToString(fmt, System.Globalization.CultureInfo.InvariantCulture) : "–";
-            // Retention may arrive as a fraction or as a percentage; show it as a percentage either way.
-            double? Pct(double? v) => v is double d ? (d <= 1 ? d * 100 : d) : null;
+            // Retention may arrive as a fraction or as a percentage. The unit is decided once for the whole series (any
+            // value above 1 means percentages), so a 0.6% day is not read as 60%.
+            bool percent = game.Stats.Daily.Any(d => d.D1Retention > 1 || d.D7Retention > 1);
+            double? Pct(double? v) => v is double d ? (percent ? d : d * 100) : null;
             string Reach(DailyMetrics d) => d.Impressions is null ? "" : $", impressions {F(d.Impressions, "0")}, clicks {F(d.Clicks, "0")}" + (d.ClickThrough is double ctr ? $" ({ctr * 100:0.#}% click-through)" : "");
             var lines = rows.Select(d => $"{d.Date:MM-dd}: DAU {F(d.DailyActiveUsers, "0")}, visits {F(d.Visits, "0")}, session {F(d.AvgSessionMinutes, "0.#")} min, D1 {F(Pct(d.D1Retention), "0.#")}%, D7 {F(Pct(d.D7Retention), "0.#")}%, revenue {F(d.RevenueRobux, "0")} R$, payers {F(d.PayingUsers, "0")}, peak CCU {F(d.PeakConcurrent, "0")}{Reach(d)}");
             double revenue = rows.Sum(d => d.RevenueRobux ?? 0);

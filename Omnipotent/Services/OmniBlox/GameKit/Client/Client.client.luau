@@ -271,6 +271,14 @@ if template == "obby" then
 			skip = product
 		end
 	end
+	local skipButton: TextButton? = nil
+	if skip then
+		local button = UI.Button(root, "Skip stage", UDim2.fromOffset(190, 50), UDim2.new(0.5, 0, 0, 76), Theme.Gold, function()
+			Net.Event("ShopPrompt"):FireServer(skip.Key)
+		end, "⏭️")
+		button.AnchorPoint = Vector2.new(0.5, 0)
+		skipButton = button
+	end
 	local function show(state: any)
 		if type(state) ~= "table" then
 			return
@@ -278,14 +286,12 @@ if template == "obby" then
 		local total = math.max(1, tonumber(state.total) or 1)
 		local stage = tonumber(state.stage) or 1
 		top.Set(stage / total, if state.completed then "🏆 Obby complete!" else string.format("Stage %d / %d", stage, total))
+		if skipButton then
+			-- Nothing left to skip on the last stage.
+			skipButton.Visible = stage < total
+		end
 	end
 	Net.Event("ObbyState").OnClientEvent:Connect(show)
-	if skip then
-		local button = UI.Button(root, "Skip stage", UDim2.fromOffset(190, 50), UDim2.new(0.5, 0, 0, 76), Theme.Gold, function()
-			Net.Event("ShopPrompt"):FireServer(skip.Key)
-		end, "⏭️")
-		button.AnchorPoint = Vector2.new(0.5, 0)
-	end
 	task.spawn(function()
 		local ok, info = pcall(function()
 			return Net.Function("ObbyInfo"):InvokeServer()

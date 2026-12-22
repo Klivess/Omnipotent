@@ -5,7 +5,8 @@
 -- reward and starts the next. The chain is game.json "quests" (update_manifest).
 --
 -- Progress comes from events. The kit reports its own ("collect", "sell", "upgrade", "stage", "unlock",
--- "zone", "rebirth", "buy", "coin"); a game reports its own with Quests.Track(player, "chop", 1).
+-- "zone", "rebirth", "buy" for a shop purchase, "coin" counting the main currency earned); a game reports
+-- its own with Quests.Track(player, "chop", 1).
 -- A quest { Id, Text, Event, Count, Reward, RewardCurrency?, Target? } — Target is the name of a part or
 -- model in the world, or a tag, that the guide line points at.
 
@@ -14,6 +15,7 @@ local Data = require(script.Parent.Data)
 local Currency = require(script.Parent.Currency)
 local Analytics = require(script.Parent.Analytics)
 local Effects = require(script.Parent.Effects)
+local Shop = require(script.Parent.Shop)
 local Kit = game:GetService("ReplicatedStorage"):WaitForChild("OmniKit")
 local Net = require(Kit:WaitForChild("Net"))
 local Util = require(Kit:WaitForChild("Util"))
@@ -27,6 +29,10 @@ for _, q in ipairs(Config.Quests or {}) do
 	end
 end
 Quests.Completed = Util.Signal()
+
+-- Players being paid a quest reward: that payment is not "coin" progress (it would finish a coin quest
+-- again from inside its own reward).
+local paying: { [any]: boolean } = {}
 
 local function current(player: any): (any?, any?)
 	local profile = Data.Get(player)
@@ -75,7 +81,9 @@ function Quests.Track(player: any, event: string, amount: number?): boolean
 	-- Done: pay, celebrate, move on.
 	local reward = tonumber(quest.Reward) or 0
 	if reward > 0 then
-		Currency.Add(player, reward, "Quest", false, quest.RewardCurrency)
+		paying[player] = true
+		pcall(Currency.Add, player, reward, "Quest", false, quest.RewardCurrency)
+		paying[player] = nil
 	end
 	Analytics.Event("quest_done", player, { id = quest.Id, index = profile.Quest.Index })
 	Analytics.Funnel(player, "Quests", profile.Quest.Index, tostring(quest.Id or quest.Text))
@@ -92,6 +100,14 @@ function Quests.Start()
 	Data.Loaded:Connect(function(player)
 		task.wait(2)
 		push(player)
+	end)
+	Currency.Changed:Connect(function(player, currencyName, _balance, delta)
+		if currencyName == Currency.Name and type(delta) == "number" and delta > 0 and not paying[player] then
+			Quests.Track(player, "coin", delta)
+		end
+	end)
+	Shop.Purchased:Connect(function(player)
+		Quests.Track(player, "buy", 1)
 	end)
 	Net.Function("QuestInfo").OnServerInvoke = function(player)
 		return Quests.State(player)
