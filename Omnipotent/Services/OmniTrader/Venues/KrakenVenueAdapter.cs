@@ -20,6 +20,7 @@ namespace Omnipotent.Services.OmniTrader.Venues
         private readonly SemaphoreSlim instrumentLock = new(1, 1);
         private List<VenueInstrumentDescriptor>? instrumentCache;
         private DateTime instrumentCacheUtc = DateTime.MinValue;
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (decimal UsdPerUnit, DateTime AtUtc)> usdRates = new(StringComparer.OrdinalIgnoreCase);
 
         public VenueId Venue => VenueId.Kraken;
         public TradingEnvironment Environment => TradingEnvironment.Live;
@@ -156,11 +157,14 @@ namespace Omnipotent.Services.OmniTrader.Venues
         {
             var inventory = new Dictionary<string, decimal>(StringComparer.OrdinalIgnoreCase);
             var reserved = new Dictionary<string, decimal>(StringComparer.OrdinalIgnoreCase);
-            decimal? cash = null;
 
             try
             {
                 var balances = await router.QueryPrivateAsync("/0/private/Balance", null, ct);
+                // An error answer carries no balances. Reporting it as an empty account would tell
+                // reconciliation every holding had vanished.
+                if (balances["error"] is JArray { Count: > 0 } errors)
+                    throw new InvalidOperationException("Kraken Balance: " + string.Join(", ", errors));
                 if (balances["result"] is JObject result)
                 {
                     foreach (var p in result.Properties())
@@ -169,10 +173,12 @@ namespace Omnipotent.Services.OmniTrader.Venues
                         if (amount == 0m) continue;
                         string asset = NormalizeAsset(p.Name);
                         inventory[asset] = amount;
-                        if (IsCashAsset(asset)) cash = (cash ?? 0m) + amount;
                     }
                 }
                 MarkChannel(privateHealth, true, null);
+                // A good private read proves the key works, so the order path follows it back up
+                // after a failed start-up connect.
+                IsConfigured = true;
             }
             catch (Exception ex)
             {
@@ -180,7 +186,8 @@ namespace Omnipotent.Services.OmniTrader.Venues
                 throw;
             }
 
-            // Inventory committed to resting sell orders is not free to sell again.
+            // What resting orders have already committed is not free to spend again: the base asset
+            // of a sell, and the quote currency of a buy at its limit price.
             try
             {
                 var open = await router.QueryPrivateAsync("/0/private/OpenOrders", null, ct);
@@ -191,16 +198,45 @@ namespace Omnipotent.Services.OmniTrader.Venues
                         if (p.Value is not JObject o) continue;
                         var descr = o["descr"] as JObject;
                         string type = (string?)descr?["type"] ?? "buy";
-                        if (!string.Equals(type, "sell", StringComparison.OrdinalIgnoreCase)) continue;
                         string pair = (string?)descr?["pair"] ?? "";
                         decimal remaining = ParseDec(o["vol"]) - ParseDec(o["vol_exec"]);
                         if (remaining <= 0m) continue;
-                        string asset = NormalizeAsset(GuessBaseAsset(pair));
-                        reserved[asset] = reserved.TryGetValue(asset, out var r) ? r + remaining : remaining;
+
+                        string asset;
+                        decimal amount;
+                        if (string.Equals(type, "sell", StringComparison.OrdinalIgnoreCase))
+                        {
+                            asset = NormalizeAsset(GuessBaseAsset(pair));
+                            amount = remaining;
+                        }
+                        else
+                        {
+                            decimal price = ParseDec(descr?["price"]);
+                            string? quote = GuessQuoteAsset(pair);
+                            if (price <= 0m || quote == null) continue;
+                            asset = NormalizeAsset(quote);
+                            amount = remaining * price;
+                        }
+                        reserved[asset] = reserved.TryGetValue(asset, out var r) ? r + amount : amount;
                     }
                 }
             }
             catch { /* reserved is best-effort; a failure here must not hide the balance read */ }
+
+            // Cash is held in several currencies. Each is converted to USD, the currency this account
+            // reports in, instead of being added up as though a pound, a euro and a tether were each
+            // a dollar. A currency with no rate is left out, which understates funds rather than
+            // inventing them; every amount stays in Inventory in its own currency.
+            decimal? cash = null, available = null;
+            foreach (var (asset, amount) in inventory)
+            {
+                if (!IsCashAsset(asset)) continue;
+                decimal rate = await UsdPerUnitAsync(asset, ct);
+                if (rate <= 0m) continue;
+                decimal free = Math.Max(0m, amount - (reserved.TryGetValue(asset, out var r) ? r : 0m));
+                cash = (cash ?? 0m) + amount * rate;
+                available = (available ?? 0m) + free * rate;
+            }
 
             return new VenueAccountSnapshot
             {
@@ -210,7 +246,7 @@ namespace Omnipotent.Services.OmniTrader.Venues
                 AsOfUtc = DateTime.UtcNow,
                 BaseCurrency = "USD",
                 Balance = cash,
-                AvailableFunds = cash,
+                AvailableFunds = available,
                 // Deliberately null: spot has no equity/margin concept in this baseline.
                 Equity = null,
                 MarginUsed = null,
@@ -258,22 +294,49 @@ namespace Omnipotent.Services.OmniTrader.Venues
             return list;
         }
 
+        /// <summary>
+        /// Orders by Kraken txid, or — for a submission whose outcome is unknown and so has no txid —
+        /// by the client reference sent as <c>cl_ord_id</c>, looked up in the open and closed order
+        /// lists. A reference match must equal the order's own <c>cl_ord_id</c> exactly.
+        /// </summary>
         public async Task<IReadOnlyList<VenueOrderSnapshot>> QueryOrdersAsync(IEnumerable<string> venueOrderIds, CancellationToken ct = default)
         {
             var ids = venueOrderIds.Where(s => !string.IsNullOrWhiteSpace(s)).Distinct().ToList();
             if (ids.Count == 0) return Array.Empty<VenueOrderSnapshot>();
+            var txids = ids.Where(IsTxid).ToList();
             var list = new List<VenueOrderSnapshot>();
             try
             {
-                var resp = await router.QueryOrdersAsync(ids, ct);
-                if (resp?["result"] is JObject result)
-                    foreach (var p in result.Properties())
-                        if (p.Value is JObject o) list.Add(ToSnapshot(p.Name, o));
+                if (txids.Count > 0)
+                {
+                    var resp = await router.QueryOrdersAsync(txids, ct);
+                    if (resp?["result"] is JObject result)
+                        foreach (var p in result.Properties())
+                            if (p.Value is JObject o) list.Add(ToSnapshot(p.Name, o));
+                }
+
+                foreach (var reference in ids.Except(txids))
+                {
+                    foreach (var (path, key) in new[] { ("/0/private/OpenOrders", "open"), ("/0/private/ClosedOrders", "closed") })
+                    {
+                        var resp = await router.QueryPrivateAsync(path, new Dictionary<string, string> { ["cl_ord_id"] = reference }, ct);
+                        if (resp["result"]?[key] is not JObject found) continue;
+                        var match = found.Properties()
+                            .Where(p => p.Value is JObject o && string.Equals((string?)o["cl_ord_id"], reference, StringComparison.Ordinal))
+                            .Select(p => ToSnapshot(p.Name, (JObject)p.Value))
+                            .FirstOrDefault();
+                        if (match != null) { list.Add(match); break; }
+                    }
+                }
                 MarkChannel(privateHealth, true, null);
             }
             catch (Exception ex) { MarkChannel(privateHealth, false, ex.Message); throw; }
             return list;
         }
+
+        /// <summary>Kraken order ids look like <c>OQCLML-BW3P3-BUCMWZ</c>.</summary>
+        private static bool IsTxid(string id)
+            => System.Text.RegularExpressions.Regex.IsMatch(id, @"^[A-Z0-9]{6}-[A-Z0-9]{5}-[A-Z0-9]{6}$");
 
         public async Task<VenueSubmissionResult> SubmitOrderAsync(OrderRequest request, string clientReference, CancellationToken ct = default)
         {
@@ -296,9 +359,19 @@ namespace Omnipotent.Services.OmniTrader.Venues
             try
             {
                 var intent = await router.PlaceOrderAsync("firm", withRef, ct);
-                MarkChannel(privateHealth, true, null);
                 if (intent.Status == OrderStatus.Rejected)
-                    return VenueSubmissionResult.Rejected(intent.Error ?? "Kraken rejected the order");
+                {
+                    // The router reports a timeout, a 5xx or a dropped connection as Rejected too,
+                    // although AddOrder may have executed. Only an actual refusal proves it did not.
+                    if (!IsDefiniteRejection(intent.Error))
+                    {
+                        MarkChannel(privateHealth, false, intent.Error);
+                        return VenueSubmissionResult.Unknown(intent.Error ?? "AddOrder outcome unknown", clientReference);
+                    }
+                    MarkChannel(privateHealth, true, null);
+                    return VenueSubmissionResult.Rejected(intent.Error!);
+                }
+                MarkChannel(privateHealth, true, null);
                 if (string.IsNullOrWhiteSpace(intent.ExchangeOrderId))
                     return VenueSubmissionResult.Unknown("Kraken accepted the request but returned no txid", clientReference);
                 return VenueSubmissionResult.Accepted(intent.ExchangeOrderId!, clientReference);
@@ -375,12 +448,13 @@ namespace Omnipotent.Services.OmniTrader.Venues
             };
         }
 
-        private static OrderStatus MapStatus(string krakenStatus, decimal vol, decimal volExec) => krakenStatus switch
+        internal static OrderStatus MapStatus(string krakenStatus, decimal vol, decimal volExec) => krakenStatus switch
         {
             "pending" => OrderStatus.Pending,
             "open" => volExec > 0m && volExec < vol ? OrderStatus.PartiallyFilled : OrderStatus.Open,
             "closed" => OrderStatus.Filled,
-            "canceled" => volExec > 0m ? OrderStatus.PartiallyFilled : OrderStatus.Cancelled,
+            // Cancelled is final even after a partial fill; the filled part is carried in FilledQuantity.
+            "canceled" => OrderStatus.Cancelled,
             "expired" => OrderStatus.Cancelled,
             _ => OrderStatus.Open
         };
@@ -403,25 +477,99 @@ namespace Omnipotent.Services.OmniTrader.Venues
             return v;
         }
 
+        /// <summary>Kraken's legacy four-letter codes: an X before a crypto ticker, a Z before a fiat
+        /// one. Only these carry the prefix; newer assets such as ZEUS or XCN are their own ticker.</summary>
+        private static readonly HashSet<string> LegacyPrefixed = new(StringComparer.Ordinal)
+        {
+            "XXBT", "XETH", "XETC", "XLTC", "XXRP", "XXLM", "XXMR", "XXDG", "XZEC", "XMLN", "XREP",
+            "XICN", "XNMC", "XXVN", "XDAO",
+            "ZUSD", "ZEUR", "ZGBP", "ZCAD", "ZJPY", "ZAUD", "ZCHF", "ZKRW"
+        };
+
         /// <summary>Kraken prefixes legacy assets (XXBT, ZUSD). Strip to the common ticker.</summary>
         public static string NormalizeAsset(string raw)
         {
             if (string.IsNullOrWhiteSpace(raw)) return "";
             string a = raw.ToUpperInvariant();
-            if (a.Length > 3 && (a[0] == 'X' || a[0] == 'Z') && a is not ("XRP" or "XLM" or "XTZ" or "XDG"))
-                a = a[1..];
+            if (LegacyPrefixed.Contains(a)) a = a[1..];
             return a switch { "XBT" => "BTC", "XDG" => "DOGE", _ => a };
         }
 
         private static bool IsCashAsset(string asset)
             => asset is "USD" or "GBP" or "EUR" or "USDT" or "USDC" or "ZUSD" or "ZGBP" or "ZEUR";
 
+        private static readonly string[] QuoteSuffixes = { "USDT", "USDC", "ZUSD", "USD", "ZGBP", "GBP", "ZEUR", "EUR", "XBT", "BTC" };
+
         private static string GuessBaseAsset(string pair)
         {
             string p = pair.ToUpperInvariant();
-            foreach (var q in new[] { "USDT", "USDC", "ZUSD", "USD", "ZGBP", "GBP", "ZEUR", "EUR", "XBT", "BTC" })
+            foreach (var q in QuoteSuffixes)
                 if (p.EndsWith(q, StringComparison.Ordinal) && p.Length > q.Length) return p[..^q.Length];
             return p;
+        }
+
+        private static string? GuessQuoteAsset(string pair)
+        {
+            string p = pair.ToUpperInvariant();
+            foreach (var q in QuoteSuffixes)
+                if (p.EndsWith(q, StringComparison.Ordinal) && p.Length > q.Length) return q;
+            return null;
+        }
+
+        /// <summary>
+        /// Error categories Kraken puts in the <c>error</c> array of an answer it actually gave.
+        /// </summary>
+        private static readonly System.Text.RegularExpressions.Regex KrakenError =
+            new(@"^E(General|API|Query|Order|Trade|Funding|Service|Session|Database|Auth):", System.Text.RegularExpressions.RegexOptions.Compiled);
+
+        /// <summary>Answers where Kraken itself does not know whether the order was placed.</summary>
+        private static readonly string[] AmbiguousKrakenErrors =
+            { "EGeneral:Internal", "EService:Timeout", "EService:Unavailable", "EService:Busy", "EDatabase:" };
+
+        /// <summary>The message KrakenOrderRouter gives a non-2xx answer to AddOrder; the group is the
+        /// <see cref="System.Net.HttpStatusCode"/>.</summary>
+        private static readonly System.Text.RegularExpressions.Regex AddOrderHttpFailure =
+            new(@"^Kraken /0/private/AddOrder (\w+):", System.Text.RegularExpressions.RegexOptions.Compiled);
+
+        /// <summary>True only when the order provably was not placed: every part of the error is a Kraken
+        /// refusal, or the request was turned away with an HTTP 4xx other than 408. Anything else — a
+        /// transport failure, a 5xx, an empty error, an internal error — is ambiguous.</summary>
+        internal static bool IsDefiniteRejection(string? error)
+        {
+            if (string.IsNullOrWhiteSpace(error)) return false;
+            var http = AddOrderHttpFailure.Match(error);
+            if (http.Success)
+                return Enum.TryParse<System.Net.HttpStatusCode>(http.Groups[1].Value, out var status)
+                    && (int)status is >= 400 and < 500 and not 408;
+            foreach (var part in error.Split(", ", StringSplitOptions.RemoveEmptyEntries))
+            {
+                string e = part.Trim();
+                if (!KrakenError.IsMatch(e)) return false;
+                if (AmbiguousKrakenErrors.Any(a => e.StartsWith(a, StringComparison.OrdinalIgnoreCase)))
+                    return false;
+            }
+            return true;
+        }
+
+        /// <summary>USD value of one unit of a cash currency, or 0 when no rate can be found. Dollar
+        /// stablecoins count at par, as everywhere else in the platform; GBP and EUR come from the
+        /// bitcoin cross, cached for half an hour.</summary>
+        private async Task<decimal> UsdPerUnitAsync(string currency, CancellationToken ct)
+        {
+            if (currency is "USD" or "USDT" or "USDC") return 1m;
+            if (usdRates.TryGetValue(currency, out var cached) && DateTime.UtcNow - cached.AtUtc < TimeSpan.FromMinutes(30))
+                return cached.UsdPerUnit;
+
+            decimal rate = 0m;
+            try
+            {
+                decimal btcLocal = await marketData.GetLatestPriceAsync("BTC" + currency, ct);
+                decimal btcUsd = await marketData.GetLatestPriceAsync("BTCUSDT", ct);
+                if (btcLocal > 0m && btcUsd > 0m) rate = btcUsd / btcLocal;
+            }
+            catch { }
+            if (rate > 0m) usdRates[currency] = (rate, DateTime.UtcNow);
+            return rate;
         }
 
         private static void MarkChannel(ChannelHealth h, bool ok, string? error)
