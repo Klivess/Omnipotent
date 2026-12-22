@@ -36,6 +36,15 @@ internal sealed class V2EvalRun
     [JsonProperty("goals")] public List<string> Goals { get; set; } = new();
     [JsonProperty("results")] public List<V2EvalResult> Results { get; set; } = new();
 
+    /// <summary>A copy no later goal changes (finished results are never edited, so they are shared).</summary>
+    internal V2EvalRun Copy()
+    {
+        var copy = (V2EvalRun)MemberwiseClone();
+        copy.Goals = new List<string>(Goals);
+        copy.Results = new List<V2EvalResult>(Results);
+        return copy;
+    }
+
     public object Summary()
     {
         var seconds = Results.Select(r => r.Seconds).OrderBy(x => x).ToList();
@@ -85,14 +94,15 @@ internal sealed class V2Evals
         new("Why is the C drive nearly full? Give me a breakdown of what is using the space.", @"GB"),
     };
 
-    public V2EvalRun? Current { get { lock (gate) return current; } }
+    /// <summary>The newest suite as it stands now: a copy, since the live one gains results while a route writes it out.</summary>
+    public V2EvalRun? Current { get { lock (gate) return current?.Copy(); } }
 
     /// <summary>Starts a suite, or returns the one already running.</summary>
     public V2EvalRun Start(string engine, IReadOnlyList<V2EvalGoal>? goals = null)
     {
         lock (gate)
         {
-            if (current is { Status: "running" }) return current;
+            if (current is { Status: "running" }) return current.Copy();
             var list = (goals is { Count: > 0 } ? goals : ReadOnlySuite).ToList();
             var run = new V2EvalRun
             {
@@ -106,7 +116,7 @@ internal sealed class V2Evals
             var token = stop.Token;
             Save(run);
             _ = Task.Run(() => RunAsync(run, list, token));
-            return run;
+            return run.Copy();
         }
     }
 
@@ -137,9 +147,7 @@ internal sealed class V2Evals
             {
                 response = new AgentChatResponse { Success = false, Outcome = "failed", Response = ex.Message };
             }
-            var result = ResultOf(goal, conversationId, response, timer.Elapsed);
-            lock (gate) run.Results.Add(result);
-            Save(run);
+            Record(run, ResultOf(goal, conversationId, response, timer.Elapsed));
         }
         lock (gate)
         {
@@ -147,6 +155,19 @@ internal sealed class V2Evals
             run.FinishedUtc = DateTime.UtcNow;
         }
         Save(run);
+    }
+
+    private void Record(V2EvalRun run, V2EvalResult result)
+    {
+        lock (gate) run.Results.Add(result);
+        Save(run);
+    }
+
+    /// <summary>Test seam: a running suite without an agent behind it, and what adds a finished goal to it.</summary>
+    internal Action<V2EvalResult> StartForTest(V2EvalRun run)
+    {
+        lock (gate) current = run;
+        return result => Record(run, result);
     }
 
     internal static V2EvalResult ResultOf(V2EvalGoal goal, string conversationId, AgentChatResponse response, TimeSpan elapsed)
@@ -184,7 +205,9 @@ internal sealed class V2Evals
             Directory.CreateDirectory(directory);
             string json;
             lock (gate) json = JsonConvert.SerializeObject(run, Formatting.Indented);
-            File.WriteAllText(Path.Combine(directory, run.Id + ".json"), json);
+            string file = Path.Combine(directory, run.Id + ".json");
+            File.WriteAllText(file + ".tmp", json);
+            File.Move(file + ".tmp", file, overwrite: true);
         }
         catch { /* the in-memory run still answers the route */ }
     }

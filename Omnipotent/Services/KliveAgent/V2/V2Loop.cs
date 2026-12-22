@@ -76,6 +76,8 @@ internal sealed class V2LoopContext
     public Action<AgentSteeringMessage>? OnSteeringApplied { get; init; }
     public Action<string>? OnSteeringText { get; init; }
     public Action<string>? OnHeld { get; init; }
+    /// <summary>ask_klives ended the run with a question; the argument is its reason.</summary>
+    public Action<string>? OnAsked { get; init; }
     public Action<V2RunState, string, string?, AgentActivityEvent?, byte[]?>? Report { get; init; }
 }
 
@@ -224,6 +226,7 @@ internal static class V2Loop
                                 ctx.Model.AppendToolResult(callId, name, "Asked. The run waits for his answer.");
                                 state.Outcome = "needs_you";
                                 state.Reply = state.WithProgress(question);
+                                ctx.OnAsked?.Invoke(reason.Trim().ToLowerInvariant());
                                 ended = true;
                             }
                             else ctx.Model.AppendToolResult(callId, name,

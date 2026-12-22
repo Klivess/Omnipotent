@@ -100,10 +100,12 @@ internal sealed class KliveAgentV2Engine
         var results = new AgentResultStore();
         var catalogTask = runtime.GetCatalogAsync(cancellationToken);   // built in the background; tools await it
 
-        // Policy reads what was asked: this message and the ones just before it (so "yes" after "delete X?" counts).
-        string policyGoal = string.Join("\n", (conversation.Messages ?? new List<AgentMessage>())
-            .Where(m => m.Role == AgentMessageRole.User).TakeLast(3).Select(m => m.Content ?? "").Append(userMessage));
-        if (runtime.TakeApproval(conversation.ConversationId, userMessage) is { } approved) policyGoal += "\n" + approved;
+        // Policy reads what Klives asked for in this run; a "yes" to what the last run held approves that call.
+        var authority = new V2RunAuthority(conversation, userMessage, senderName, background, IsKlives,
+            held => runtime.RecordHeld(conversation.ConversationId, held));
+        string? approval = HearKlives(senderName, userMessage, first: true);
+        string? HearKlives(string? sender, string text, bool first = false) =>
+            IsKlives(sender) ? authority.Hear(sender, text, runtime.TakeHeld(conversation.ConversationId), first) : null;
 
         ScriptGlobals globals;
         KliveAgentScriptEngine.ScriptExecutionSession? scripts = null;
@@ -120,9 +122,14 @@ internal sealed class KliveAgentV2Engine
             globals = new ScriptGlobals(agent, cancellationToken) { ConversationId = conversation.ConversationId };
         }
         globals.CancellationToken = cancellationToken;
-        globals.PolicyGoal = policyGoal;
+        globals.PolicyGoal = authority.Goal;
         globals.RunLedger = runControl?.Ledger;
-        var tools = new V2ToolRunner(agent, runtime, globals, scripts, results, () => policyGoal, conversation.ConversationId, cancellationToken);
+        var tools = new V2ToolRunner(agent, runtime, globals, scripts, results, () => authority.Goal, conversation.ConversationId, cancellationToken);
+        async Task<ToolOutcome> RunTool(string name, string? args)
+        {
+            try { return await authority.RunAsync(name, args, tools.RunAsync); }
+            finally { globals.PolicyGoal = authority.Goal; }   // an approved script's own approval ends with it
+        }
 
         // Progress: every report goes to the run record, and the heartbeat repeats the current one while a step waits.
         V2RunState? live = null;
@@ -149,7 +156,7 @@ internal sealed class KliveAgentV2Engine
         }
         var deadline = background ? budgets.Background : budgets.Interactive;
         using var heartbeat = new V2Heartbeat((phase, line) => Send(live, phase, line, null, null, full: false),
-            TimeSpan.FromSeconds(10), DateTime.UtcNow + deadline + TimeSpan.FromMinutes(5));
+            TimeSpan.FromSeconds(10), HeartbeatStopsAt(DateTime.UtcNow, deadline, budgets));
         void Report(V2RunState state, string phase, string? note, AgentActivityEvent? activity, byte[]? frame)
         {
             live = state;
@@ -170,22 +177,22 @@ internal sealed class KliveAgentV2Engine
         catch (Exception) when (!cancellationToken.IsCancellationRequested) { }
         try
         {
-            var memories = await agent.Memory.GetAllMemoriesAsync().WaitAsync(TimeSpan.FromSeconds(3), cancellationToken);
-            recalled = V2Knowledge.Format(V2Knowledge.Rank(memories, userMessage, named).Select(x => x.Memory));
+            if (!authority.ResearchOnly)
+            {
+                var memories = await agent.Memory.GetAllMemoriesAsync().WaitAsync(TimeSpan.FromSeconds(3), cancellationToken);
+                recalled = V2Knowledge.Format(V2Knowledge.Rank(memories, userMessage, named).Select(x => x.Memory));
+            }
         }
         catch (Exception) when (!cancellationToken.IsCancellationRequested) { recalled = ""; }
 
         string sessionId = $"kliveagent-{conversation.ConversationId}-v2-{Guid.NewGuid():N}";
-        llm.StartToolSession(sessionId, V2Prompt.Build(recalled, DateTime.UtcNow), LlmConsumerCatalog.Callers.KliveAgentChat);
         string firstTurn = V2Prompt.FirstTurn(conversation, userMessage, senderName);
         if (runControl?.Ledger is { IsEmpty: false } carried)
             firstTurn += "\n\n[This continues an earlier run that was interrupted. What it had planned, done and found:]\n" + carried.Render()
                 + "\nCarry on from the first step that isn't done; don't redo the done ones.";
         var preparedAttachments = await agent.Attachments.PrepareForModelAsync(messageAttachments ?? Array.Empty<AgentAttachment>(), cancellationToken);
         if (!string.IsNullOrEmpty(preparedAttachments.text)) firstTurn += "\n[Files attached to this message]\n" + preparedAttachments.text;
-        if (preparedAttachments.images.Count > 0)
-            llm.AppendUserContentToToolSession(sessionId, firstTurn, preparedAttachments.images, keepRecentImages: 4, preservePromptPrefix: true);
-        else llm.AppendUserMessageToToolSession(sessionId, firstTurn);
+        if (approval != null) firstTurn += "\n\n" + approval;
 
         string previous = (conversation.Messages ?? new List<AgentMessage>()).LastOrDefault(m => m.Role == AgentMessageRole.User && m.Content?.Trim() != userMessage.Trim())?.Content ?? "";
         var intakeTask = V2Judge.ClassifyAsync(llm, userMessage, previous, background, cancellationToken);
@@ -193,13 +200,18 @@ internal sealed class KliveAgentV2Engine
 
         V2RunState state;
         int modelCalls = 0;
+        // Nothing that can throw comes between the session and the finally that drops it.
         try
         {
+            llm.StartToolSession(sessionId, V2Prompt.Build(recalled, DateTime.UtcNow), LlmConsumerCatalog.Callers.KliveAgentChat);
+            if (preparedAttachments.images.Count > 0)
+                llm.AppendUserContentToToolSession(sessionId, firstTurn, preparedAttachments.images, keepRecentImages: 4, preservePromptPrefix: true);
+            else llm.AppendUserMessageToToolSession(sessionId, firstTurn);
             state = await V2Loop.RunAsync(new V2LoopContext
             {
                 Model = new SessionModel(llm, sessionId, background,
                     response => agent.PromptCache.Record(conversation.ConversationId, ++modelCalls, response)),
-                RunTool = tools.RunAsync,
+                RunTool = RunTool,
                 Intake = Intake,
                 Verify = async (summary, plan, views) =>
                     await V2Judge.VerifyAsync(llm, userMessage, (await Intake()).DoneWhen, summary, plan, views, cancellationToken),
@@ -207,15 +219,14 @@ internal sealed class KliveAgentV2Engine
                 Budgets = budgets,
                 Background = background,
                 RunControl = runControl,
-                OnSteeringApplied = onSteeringApplied,
-                OnSteeringText = text =>
+                OnSteeringApplied = steer =>
                 {
-                    // What he says while it works widens what was asked; a "yes" after a held action approves it.
-                    policyGoal += "\n" + text;
-                    if (runtime.TakeApproval(conversation.ConversationId, text) is { } approval) policyGoal += "\n" + approval;
-                    globals.PolicyGoal = policyGoal;
+                    // What Klives says while it works widens what was asked; a "yes" after a held action approves it.
+                    if (HearKlives(steer.SenderName, steer.Message) is { } yes) llm.AppendUserMessageToToolSession(sessionId, yes);
+                    globals.PolicyGoal = authority.Goal;
+                    onSteeringApplied?.Invoke(steer);
                 },
-                OnHeld = reason => runtime.RecordHeld(conversation.ConversationId, reason),
+                OnAsked = reason => runtime.RecordHeld(conversation.ConversationId, new HeldAction(null, "", reason)),
                 Report = Report,
             }, cancellationToken);
         }
@@ -276,6 +287,25 @@ internal sealed class KliveAgentV2Engine
         {
             try { await agent.ServiceLog($"[KliveAgent v2] Could not save what a run learned: {ex.Message}"); } catch { }
         }
+    }
+
+    /// <summary>When the heartbeat stops: past the last step a run can start, which begins just before the deadline
+    /// and may take a whole model call or tool call. Stopping sooner has the stall watchdog kill a healthy run.</summary>
+    internal static DateTime HeartbeatStopsAt(DateTime startUtc, TimeSpan deadline, Budgets budgets) =>
+        startUtc + deadline + budgets.ModelHardLimit + budgets.ToolHardLimit + TimeSpan.FromMinutes(5);
+
+    /// <summary>Whether a message's sender is Klives: the owner's profile on the website, or his own name as Discord,
+    /// talk mode and the goal suite send it. Another person's profile is not, nor is a service.</summary>
+    private bool IsKlives(string? sender) =>
+        IsKlives(sender, agent.GetActiveServices().OfType<Profiles.KMProfileManager>().FirstOrDefault()?.Profiles
+            .Select(p => (p.Name, p.IsOwner)));
+
+    internal static bool IsKlives(string? sender, IEnumerable<(string Name, bool Owner)>? profiles)
+    {
+        string name = (sender ?? "").Trim();
+        if (name.Length == 0) return false;
+        var named = (profiles ?? Array.Empty<(string, bool)>()).Where(p => string.Equals(p.Name?.Trim(), name, StringComparison.OrdinalIgnoreCase)).ToList();
+        return named.Count > 0 ? named.Any(p => p.Owner) : name.Equals("Klives", StringComparison.OrdinalIgnoreCase);
     }
 
     private static async Task<V2Intake> IntakeAsync(Task<V2Intake> intakeTask, string message)

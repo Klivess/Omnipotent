@@ -47,7 +47,10 @@ internal sealed record RouteEntry(
 /// </summary>
 internal static class RouteCatalog
 {
-    /// <summary>Routes KliveAgent never calls: ones that start KliveAgent runs (a run calling itself).</summary>
+    internal const string DeployRefusal = "it starts the server update, which stops every service and rebuilds from source; that is Klives's to start";
+
+    /// <summary>Routes KliveAgent never calls: ones that start KliveAgent runs (a run calling itself), and the
+    /// one that rebuilds and restarts the server under it.</summary>
     internal static string? ExclusionFor(string method, string path)
     {
         string p = path.ToLowerInvariant();
@@ -56,6 +59,7 @@ internal static class RouteCatalog
             return "starts or steers a KliveAgent run (a run cannot call itself)";
         if (method != "GET" && (p.StartsWith("/kliveagent/evals", StringComparison.Ordinal) || p == "/kliveagent/conversations/engine"))
             return "changes how KliveAgent itself is run or judged";
+        if (p.TrimEnd('/') == "/generalbotstatistics/updatebot") return DeployRefusal;
         return null;
     }
 
@@ -76,6 +80,11 @@ internal static class RouteCatalog
         if (method == "DELETE" || (!reads && DestructiveWords.Any(words.Contains))) return ActionSafety.Destructive;
         if (!reads && MoneyWords.Any(words.Contains) && (tier == PermissionTier.Critical || permissionKey.StartsWith("omnitrader", StringComparison.OrdinalIgnoreCase)
                                                          || permissionKey.StartsWith("cs2", StringComparison.OrdinalIgnoreCase)))
+            return ActionSafety.Money;
+        // OmniTrader's and CS2's critical permissions guard live money whatever the path says: arming a deployment,
+        // promoting a strategy, closing positions to cut risk, connecting a venue. A preview changes nothing.
+        if (!reads && tier == PermissionTier.Critical && !words.Contains("preview")
+            && (permissionKey.StartsWith("omnitrader", StringComparison.OrdinalIgnoreCase) || permissionKey.StartsWith("cs2", StringComparison.OrdinalIgnoreCase)))
             return ActionSafety.Money;
         if (!reads && MessagingWords.Any(words.Contains)) return ActionSafety.Messaging;
         if (reads)
@@ -216,11 +225,13 @@ internal sealed class RouteSourceIndex
     }
 
     /// <summary>The handler registered for <paramref name="path"/>: the literal that is the path, or failing that
-    /// its longest ending of at least two segments, followed within a few lines by a lambda.</summary>
+    /// its longest ending of at least two segments, followed within a few lines by a lambda. A registration that
+    /// names another HTTP method is a different route on the same path and is left out.</summary>
     internal Handler? FindHandler(string path, string method)
     {
         string wanted = path.TrimEnd('/');
-        (string File, string Text, int Offset, int Length)? best = null;
+        (string File, string Text, int Offset, int Length, string Body)? best = null;
+        bool bestNamesMethod = false;
         foreach (var (file, text, literals) in files)
         {
             foreach (var (literal, offset) in literals)
@@ -233,23 +244,48 @@ internal sealed class RouteSourceIndex
                               && (wanted.Length == lit.Length || wanted[wanted.Length - lit.Length - 1] != '-');
                 if (!exact && !ending) continue;
                 int score = exact ? 10_000 + lit.Length : lit.Length;
-                if (!LooksLikeRegistration(text, offset, method)) continue;
-                if (best == null || score > best.Value.Length) best = (file, text, offset, score);
+                if (best != null && (score < best.Value.Length || (score == best.Value.Length && bestNamesMethod))) continue;
+                if (!LooksLikeRegistration(text, offset)) continue;
+                string handler = HandlerBody(text, offset);
+                string? registered = RegisteredMethod(text, offset, handler);
+                bool namesMethod = string.Equals(registered, method, StringComparison.OrdinalIgnoreCase);
+                if (registered != null && !namesMethod) continue;
+                if (best != null && score == best.Value.Length && !namesMethod) continue;
+                best = (file, text, offset, score, handler);
+                bestNamesMethod = namesMethod;
             }
         }
         if (best == null) return null;
-        var (bestFile, bestText, bestOffset, _) = best.Value;
-        string body = HandlerBody(bestText, bestOffset);
+        var (bestFile, bestText, bestOffset, _, body) = best.Value;
         int line = 1 + bestText.Take(bestOffset).Count(c => c == '\n');
         return new Handler(bestFile, line, body);
     }
 
     /// <summary>A literal followed by a lambda in the same call (a route registration), not a URL in a string.</summary>
-    private static bool LooksLikeRegistration(string text, int offset, string method)
+    private static bool LooksLikeRegistration(string text, int offset)
     {
         int end = Math.Min(text.Length, offset + 400);
         string after = text[offset..end];
         return after.Contains("=>", StringComparison.Ordinal);
+    }
+
+    private static readonly Regex MethodWrapper = new(@"\b(?:Map)?(?<m>Get|Post|Put|Delete|Patch)(?:Async|Route)?\s*\(\s*\$?$", RegexOptions.Compiled);
+    private static readonly Regex MethodArgument = new(@"\bHttpMethods?\.(?<m>Get|Post|Put|Delete|Patch)\b", RegexOptions.Compiled);
+
+    /// <summary>The HTTP method a registration names: its wrapper (<c>Post("/x", …</c>), or the HttpMethod argument
+    /// before or after the handler. Null when the source doesn't say.</summary>
+    private static string? RegisteredMethod(string text, int offset, string handler)
+    {
+        int from = Math.Max(0, offset - 40);
+        if (MethodWrapper.Match(text[from..offset]) is { Success: true } wrapper) return wrapper.Groups["m"].Value;
+        int arrow = text.IndexOf("=>", offset, StringComparison.Ordinal);
+        if (arrow > offset && MethodArgument.Match(text[offset..arrow]) is { Success: true } before) return before.Groups["m"].Value;
+        // An expression handler runs to the end of the call, so the arguments after it are part of its text.
+        if (!handler.EndsWith('}') && handler.Length < 20_000 && MethodArgument.Matches(handler) is { Count: > 0 } inside) return inside[^1].Groups["m"].Value;
+        int end = offset + handler.Length;
+        int stop = end >= text.Length ? -1 : text.IndexOf(';', end);
+        if (stop < 0) stop = text.Length;
+        return stop > end && stop - end <= 400 && MethodArgument.Match(text[end..stop]) is { Success: true } after ? after.Groups["m"].Value : null;
     }
 
     /// <summary>The lambda after the literal: its brace block, or the expression up to the call's end.</summary>
