@@ -203,8 +203,8 @@ internal static class KliveAgentOutsideContent
         if (tool is "run_powershell" or "run_bash")
         {
             string command = ReadString(argsJson, "script") ?? ReadString(argsJson, "command") ?? "";
-            return FetchesFromTheWeb.IsMatch(command)
-                || ReadsOutsideDataFile(command + "\n" + (ReadString(argsJson, "workingDirectory") ?? ReadString(argsJson, "cwd")));
+            string? folder = ReadString(argsJson, "workingDirectory") ?? ReadString(argsJson, "cwd");
+            return FetchesFromTheWeb.IsMatch(command) || ReadsOutsideDataFile(command + "\n" + folder) || ReadsOutsideDataFrom(command, folder);
         }
         if (tool is "execute_js" or "wait_for") return ScriptBringsOutsideText(ReadString(argsJson, tool == "wait_for" ? "check" : "code"));
         string Arg(string name) => KliveAgentServiceTools.ReadString(argsJson, name) ?? "";
@@ -241,11 +241,13 @@ internal static class KliveAgentOutsideContent
         @"^KliveAgent(?!(?:Directory)?[\\/]*(?:Conversations|ChatRuns|Attachments))(?:\w*Directory)?[\\/](?!.*\.\.)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
     // A data path written out in a command or script: GetGlobalPath('<key>'), a quoted "<Name>Directory" key, or SavedData/<path>
-    // (also joined to it: 'SavedData', '<path>').
+    // (also joined to it: 'SavedData', '<path>'), with the literals (by +, or a comma in Path.Combine) or the rest of the
+    // template joined to any of them.
     private static readonly Regex DataPath = new(
-        @"\bGetGlobalPath\s*\(\s*(?!" + Quote + "SavedDataDirectory" + Quote + ")" + Quoted
+        @"(?:\bGetGlobalPath\s*\(\s*(?!" + Quote + "SavedDataDirectory" + Quote + ")" + Quoted + @"(?:\s*\)(?:\s*\}([\\/][^\s""'`|;<>(){}]+))?)?"
         + "|" + Quote + @"(?!SavedDataDirectory\\?[""'`])(\w+Directory\b[^""'`]*)" + Quote
-        + @"|\bSavedData(?:Directory)?(?:[\\/]+|" + Quote + @"\s*\)?\s*[+,]\s*" + Quote + @"[\\/]*)([^\s""'`|;<>(){}]+)",
+        + @"|\bSavedData(?:Directory)?(?:[\\/]+|" + Quote + @"\s*\)?\s*[+,]\s*" + Quote + @"[\\/]*)([^\s""'`|;<>(){}]+))"
+        + @"(?:(?:\\*[""'`])?\s*(?:\+|(?<=\b(?:Combine|Join)\s*\((?:[^()]|\([^()]*\))*),)\s*" + Quote + @"((?:[^""'`\\]|\\+(?![""'`\\]))+)\\*[""'`])*",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
     // head, tail and the like read a file only where nothing is piped into them; "type" is also an ordinary word.
     private static readonly Regex ReadsAFile = new(
@@ -256,7 +258,31 @@ internal static class KliveAgentOutsideContent
     /// <summary>Whether a command or script reads files and names a data path that holds other people's text. Only its paths
     /// are judged, never its other words.</summary>
     private static bool ReadsOutsideDataFile(string text) => ReadsAFile.IsMatch(text)
-        && DataPath.Matches(text).Any(m => DataPathCarriesOutsideText(m.Groups[1].Value + m.Groups[2].Value + m.Groups[3].Value));
+        && DataPath.Matches(text).Any(m => DataPathCarriesOutsideText(string.Join("/",
+            m.Groups.Cast<Group>().Skip(1).SelectMany(g => g.Captures).Select(c => c.Value))));
+
+    // Where a command goes (1), what Join-Path joins (2, 3), and its other words (4), quoted or not.
+    private static readonly Regex CommandPath = new(KliveAgentBrain.ShellGoesToPattern
+        + @"|\bJoin-Path\s+(?:-Path\s+)?" + KliveAgentBrain.ShellWord + @"\s+(?:-ChildPath\s+)?" + KliveAgentBrain.ShellWord
+        + @"|([^\s;|&<>()""'`=,]+)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex InSavedData = new(@"[\\/]SavedData[\\/]+[^\\/]", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    /// <summary>The same for a command's relative paths, followed from its working folder and every folder it goes to.</summary>
+    private static bool ReadsOutsideDataFrom(string command, string? folder)
+    {
+        if (!ReadsAFile.IsMatch(command)) return false;
+        folder = string.IsNullOrWhiteSpace(folder) ? null : KliveAgentBrain.ResolvePath(folder, Environment.CurrentDirectory);
+        foreach (Match m in CommandPath.Matches(command))
+        {
+            string word = m.Groups[2].Success ? m.Groups[2].Value.Trim('"', '\'') + "/" + m.Groups[3].Value.Trim('"', '\'') : m.Groups[1].Value + m.Groups[4].Value;
+            if (m.Groups[4].Success && word.IndexOfAny(new[] { '/', '\\' }) < 0) continue;
+            string? path = KliveAgentBrain.ResolvePath(word, folder);
+            if (path != null && InSavedData.IsMatch(path) && DataPathCarriesOutsideText(path)) return true;
+            if (m.Groups[1].Success) folder = path ?? folder;
+        }
+        return false;
+    }
 
     private static readonly Regex ScriptRoute = new(@"\bRoute\s*\(\s*" + Quote + @"\w+" + Quote + @"\s*,\s*" + Quote + @"([^""'`\\]+)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
@@ -272,6 +298,7 @@ internal static class KliveAgentOutsideContent
     {
         code ??= "";
         return ScriptMayReadOutside(code) || FetchesFromTheWeb.IsMatch(code) || ScriptSearchesKnowledge.IsMatch(code) || ReadsOutsideDataFile(code)
+            || ReadsOutsideDataFrom(code, null)   // a command it hands to the host shell
             || ScriptRoute.Matches(code).Any(m => RouteCarriesOutsideText(m.Groups[1].Value))
             || ScriptService.Matches(code).Any(m => ServiceCarriesOutsideText(m.Groups[1].Value, m.Groups[2].Value))
             || ScriptMember.Matches(code).Any(m => ServiceCarriesOutsideText(m.Groups[1].Value));
