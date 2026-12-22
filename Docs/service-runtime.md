@@ -169,6 +169,13 @@ the last hour of them:
   `OmniUpdater` last saw on GitHub) it shows whether the running process is the latest commit. A
   publish that fails leaves the previous binaries in place and starts them again, so the two
   disagreeing is how a deploy that did not take becomes visible.
+- **Automatic updates** — `OmniUpdater` (not registered in `Program.cs` at present, so updates are
+  started by hand) deploys a new `master` commit only when it adds to the commit the server last had
+  or is running. A rewritten history is announced on Discord and held. It checks GitHub at most every
+  90 seconds unless the `OmniUpdaterGitHubToken` setting holds a token, and waits as long as GitHub
+  asks when the request limit is used up. `OmniUpdaterRequireSignedCommits` (off by default) also
+  holds commits without a signature GitHub verified as the owner's. The update script receives the
+  announced commit in `OMNIPOTENT_DEPLOY_SHA`.
 
 The polled routes take a window so a poll does not carry the whole history:
 `/System/UptimeStatistics?days=N` (periods overlapping the last N days) or `?periods=0` (totals
