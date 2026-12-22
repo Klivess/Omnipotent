@@ -425,14 +425,17 @@ namespace Omnipotent.Tests.KliveLLM
                     wasResident: true, outsideCohort: false, TimeSpan.FromSeconds(30), T0.AddSeconds(i * 30));
             Assert.True(meter.HasEnoughEvidence, "the scheduler must actually be in charge for this to mean anything");
 
-            var limiter = new AIRouterFairUseLimiter(3, 240, 10_000_000, null, null, meter);
+            // On a clock only the limiter's own waits move, so what is measured is the wait it imposed and
+            // not how busy the machine running the test is.
+            var clock = new VirtualClock();
+            var limiter = new AIRouterFairUseLimiter(3, 240, 10_000_000, clock.Now, clock.DelayAsync, meter);
             limiter.SetMode(AIRouterSchedulerMode.Enforce);
             var ticket = Ticket("demiurge-commander-solo#e1|qwen");
 
             for (int turn = 0; turn < 40; turn++)
             {
                 var lease = await limiter.AcquireAsync(60_000, ticket).WaitAsync(TimeSpan.FromSeconds(5));
-                Assert.True(lease.QueueDurationMs < 250, $"turn {turn} waited {lease.QueueDurationMs}ms");
+                Assert.True(lease.QueueDurationMs == 0, $"turn {turn} waited {lease.QueueDurationMs}ms");
                 lease.Dispose();
             }
 
@@ -443,6 +446,88 @@ namespace Omnipotent.Tests.KliveLLM
         }
 
         [Fact]
+        public async Task Enforce_AdmitsByWhoIsWaiting_ThenByWhatACacheIsWorth()
+        {
+            // One slot and a queue in the worst possible order. Every lease is held past the cache lifetime, so
+            // when it is returned nobody is warm and only the order of the bands is left to decide.
+            var clock = new LimiterClock(T0);
+            var limiter = new AIRouterFairUseLimiter(1, 240, 10_000_000, clock.Now, clock.DelayAsync, MeterWithEvidence());
+            limiter.SetMode(AIRouterSchedulerMode.Enforce);
+            var holder = await limiter.AcquireAsync(1_000, Ticket("holder#e1|qwen"));
+
+            var background = clock.Enqueue(limiter, 1_000, Ticket("background#e1|qwen", AIRouterWorkClass.Background));
+            var oneShot = clock.Enqueue(limiter, 1_000, Ticket("oneshot#e1|qwen", AIRouterWorkClass.OneShot));
+            var agent = clock.Enqueue(limiter, 1_000, Ticket("agent#e1|qwen"));
+            var klives = clock.Enqueue(limiter, 1_000, Ticket("kliveagent-1#e1|qwen", AIRouterWorkClass.Interactive));
+            Assert.Empty(clock.Settle());
+
+            foreach (var next in new[] { klives, agent, oneShot, background })
+            {
+                clock.Advance(TimeSpan.FromMinutes(11));
+                holder.Dispose();
+                Assert.Same(next, Assert.Single(clock.Settle()));
+                holder = await next.Lease;
+            }
+            holder.Dispose();
+        }
+
+        [Fact]
+        public async Task Enforce_KeepsArrivalOrderUntilTheCurveHasEvidence()
+        {
+            // The same queue on a curve nobody has measured: scheduling on a guess is what the gate is there to stop.
+            var clock = new LimiterClock(T0);
+            var limiter = new AIRouterFairUseLimiter(1, 240, 10_000_000, clock.Now, clock.DelayAsync, new PrefixSurvivalMeter());
+            limiter.SetMode(AIRouterSchedulerMode.Enforce);
+            var holder = await limiter.AcquireAsync(1_000, Ticket("holder#e1|qwen"));
+
+            var background = clock.Enqueue(limiter, 1_000, Ticket("background#e1|qwen", AIRouterWorkClass.Background));
+            var oneShot = clock.Enqueue(limiter, 1_000, Ticket("oneshot#e1|qwen", AIRouterWorkClass.OneShot));
+            var agent = clock.Enqueue(limiter, 1_000, Ticket("agent#e1|qwen"));
+            foreach (var next in new[] { background, oneShot, agent })
+            {
+                holder.Dispose();
+                Assert.Same(next, Assert.Single(clock.Settle()));
+                holder = await next.Lease;
+            }
+            holder.Dispose();
+        }
+
+        [Fact]
+        public async Task Enforce_SendsAWarmContinuationAheadOfAnEarlierColdStart()
+        {
+            var clock = new LimiterClock(T0);
+            var limiter = new AIRouterFairUseLimiter(2, 240, 10_000_000, clock.Now, clock.DelayAsync, MeterWithEvidence());
+            limiter.SetMode(AIRouterSchedulerMode.Enforce);
+
+            (await limiter.AcquireAsync(1_000, Ticket("warm#e1|qwen"))).Dispose();
+            clock.Advance(TimeSpan.FromSeconds(10)); // past the slot held for it
+            var first = await limiter.AcquireAsync(1_000, Ticket("audio-a", AIRouterWorkClass.Audio));
+            var second = await limiter.AcquireAsync(1_000, Ticket("audio-b", AIRouterWorkClass.Audio));
+            var cold = clock.Enqueue(limiter, 1_000, Ticket("cold#e1|qwen"));
+            var warm = clock.Enqueue(limiter, 1_000, Ticket("warm#e1|qwen"));
+            Assert.Empty(clock.Settle());
+
+            // There is room for both in the warm cohort, so only the order decides who goes first.
+            Assert.True(limiter.Describe().WarmCohortSize >= 2, $"cohort of {limiter.Describe().WarmCohortSize}");
+            first.Dispose();
+            Assert.Same(warm, Assert.Single(clock.Settle()));
+            second.Dispose();
+            Assert.Same(cold, Assert.Single(clock.Settle()));
+            (await warm.Lease).Dispose();
+            (await cold.Lease).Dispose();
+        }
+
+        /// <summary>A curve the limiter will schedule on, still at its default lifetime.</summary>
+        private static PrefixSurvivalMeter MeterWithEvidence()
+        {
+            var meter = new PrefixSurvivalMeter();
+            for (int i = 0; i < PrefixSurvivalMeter.MinSamplesToSchedule; i++)
+                meter.RecordOutcome($"earlier-{i}", null, 50_000, 0, wasResident: false, outsideCohort: false, TimeSpan.Zero, T0);
+            Assert.True(meter.HasEnoughEvidence);
+            return meter;
+        }
+
+        [Fact]
         public async Task SlotReservationsCanNeverOwnEverySlot()
         {
             // Regression. Holding a just-freed slot for the conversation that released it pays for
@@ -450,7 +535,8 @@ namespace Omnipotent.Tests.KliveLLM
             // every slot at once it stalls everyone else for the full window on every release, and a
             // queue that idles its own scarce capacity waiting for callers who are not coming is worse
             // than no reservation at all. At least one slot always stays open to whoever is waiting.
-            var limiter = new AIRouterFairUseLimiter(3, 240, 10_000_000, null, null, new PrefixSurvivalMeter());
+            var clock = new VirtualClock();
+            var limiter = new AIRouterFairUseLimiter(3, 240, 10_000_000, clock.Now, clock.DelayAsync, new PrefixSurvivalMeter());
             limiter.SetMode(AIRouterSchedulerMode.Enforce);
 
             // Distinct conversations, each releasing its slot and never returning.
@@ -458,14 +544,13 @@ namespace Omnipotent.Tests.KliveLLM
                 (await limiter.AcquireAsync(1_000, Ticket($"drive-by{i}#e1|qwen"))
                     .WaitAsync(TimeSpan.FromSeconds(2))).Dispose();
 
-            // A newcomer must still get in promptly rather than waiting out somebody else's window.
-            var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+            // A newcomer must still get in at once rather than waiting out somebody else's window: no time
+            // has passed on this clock, so every reservation granted above is still running.
             var lease = await limiter.AcquireAsync(1_000, Ticket("newcomer#e1|qwen"))
                 .WaitAsync(TimeSpan.FromSeconds(2));
-            stopwatch.Stop();
             lease.Dispose();
-            Assert.True(stopwatch.ElapsedMilliseconds < 500,
-                $"a newcomer waited {stopwatch.ElapsedMilliseconds}ms behind stale slot reservations");
+            Assert.True(lease.QueueDurationMs == 0,
+                $"a newcomer waited {lease.QueueDurationMs}ms behind stale slot reservations");
         }
 
         [Fact]

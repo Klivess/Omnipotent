@@ -1,5 +1,6 @@
 using Microsoft.Data.Sqlite;
 using Omnipotent.Services.KliveRAG;
+using Omnipotent.Tests.AuditFixes.P103;
 
 namespace Omnipotent.Tests.KliveRAG
 {
@@ -27,6 +28,9 @@ namespace Omnipotent.Tests.KliveRAG
             SqliteConnection.ClearAllPools();
             try { File.Delete(dbPath); } catch { }
         }
+
+        /// <summary>A retriever whose embedder cannot fetch its model: these tests cover the lexical leg.</summary>
+        private HybridRetriever NewRetriever() => new(db, new RagEmbedQueue(db, OfflineHttp.Refused(), _ => { }));
 
         private static RagDocument Doc(string id, string content, string source = RagSource.RepoDocs, bool single = false, bool md = false) => new()
         {
@@ -137,7 +141,7 @@ namespace Omnipotent.Tests.KliveRAG
             await writer.UpsertAsync(Doc("repodoc:trader", "The OmniTrader backtester runs a single multi-asset BacktestSession."));
             await writer.UpsertAsync(Doc("repodoc:agent", "KliveAgent is a runtime service orchestrator for Klives."));
 
-            var retriever = new HybridRetriever(db, new RagEmbedQueue(db, new HttpClient(), _ => { }));
+            var retriever = NewRetriever();
             // Cold embedder → vector leg returns empty; the FTS lexical leg must still find the match.
             var hits = await retriever.SearchAsync("OmniTrader backtester", new RagSearchOptions { MaxResults = 5 });
 
@@ -152,7 +156,7 @@ namespace Omnipotent.Tests.KliveRAG
             await writer.UpsertAsync(Doc("projevt:P1:5", "decision to use SearXNG for web search", RagSource.DemiurgeEvents, single: true));
             await writer.UpsertAsync(Doc("projevt:P2:9", "another Steward also discussed SearXNG web search", RagSource.DemiurgeEvents, single: true));
 
-            var retriever = new HybridRetriever(db, new RagEmbedQueue(db, new HttpClient(), _ => { }));
+            var retriever = NewRetriever();
             var hits = await retriever.SearchAsync("SearXNG web search", new RagSearchOptions { MaxResults = 5, ExcludeStewardId = "P1" });
 
             Assert.NotEmpty(hits);
@@ -215,7 +219,7 @@ namespace Omnipotent.Tests.KliveRAG
             await writer.UpsertAsync(Doc("omnilog:e1", "NullReferenceException in OmniTrader backtester engine", RagSource.OmniLogs, single: true));
             await writer.UpsertAsync(Doc("repodoc:t", "OmniTrader backtester runs one BacktestSession.", RagSource.RepoDocs));
 
-            var retriever = new HybridRetriever(db, new RagEmbedQueue(db, new HttpClient(), _ => { }));
+            var retriever = NewRetriever();
 
             // Injection-style: omni-logs excluded.
             var injected = await retriever.SearchAsync("OmniTrader backtester", new RagSearchOptions

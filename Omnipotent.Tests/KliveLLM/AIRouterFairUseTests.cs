@@ -33,17 +33,18 @@ namespace Omnipotent.Tests.KliveLLM
         [Fact]
         public async Task ParallelCeiling_QueuesTheFourthRequestUntilASlotIsReturned()
         {
-            var limiter = new AIRouterFairUseLimiter(maxParallelRequests: 3);
+            var clock = new LimiterClock();
+            var limiter = new AIRouterFairUseLimiter(maxParallelRequests: 3, nowUtc: clock.Now, delay: clock.DelayAsync);
             var held = new List<AIRouterFairUseLease>();
             for (int i = 0; i < 3; i++) held.Add(await limiter.AcquireAsync(10));
             Assert.Equal(3, limiter.Describe().InFlight);
 
-            var fourth = limiter.AcquireAsync(10);
-            await Task.Delay(100);
-            Assert.False(fourth.IsCompleted); // queued, not rejected
+            var fourth = clock.Enqueue(limiter, 10, AIRouterWorkTicket.Anonymous("fourth"));
+            Assert.Empty(clock.Settle()); // queued, not rejected
 
             held[0].Dispose();
-            var admitted = await fourth.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Same(fourth, Assert.Single(clock.Settle()));
+            var admitted = await fourth.Lease;
             Assert.Equal(3, limiter.Describe().InFlight);
 
             admitted.Dispose();
@@ -153,8 +154,8 @@ namespace Omnipotent.Tests.KliveLLM
             var held = await limiter.AcquireAsync(10);
 
             using var cts = new CancellationTokenSource();
-            var queued = limiter.AcquireAsync(10, cts.Token);
-            await Task.Delay(50);
+            var queued = limiter.AcquireAsync(10, cts.Token); // in the queue by the time this returns
+            Assert.Equal(1, limiter.Describe().Waiting);
             cts.Cancel();
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => queued);
 

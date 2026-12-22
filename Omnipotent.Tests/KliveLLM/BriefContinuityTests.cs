@@ -277,9 +277,16 @@ public class BriefContinuityTests(ITestOutputHelper output)
         Assert.True(Llm.MinimumBriefSessionIdleLimit < Llm.BriefSessionIdleLimit);
         Assert.True(Llm.EffectiveBriefIdleLimit() <= Llm.BriefSessionIdleLimit);
         Assert.True(Llm.EffectiveBriefIdleLimit() >= Llm.MinimumBriefSessionIdleLimit);
-        // Nothing has measured the shared AIRouter curve in a unit-test process, so the honest answer
-        // is the constant: a rotation policy must not act on a lifetime nobody has observed.
-        Assert.Equal(Llm.BriefSessionIdleLimit, Llm.EffectiveBriefIdleLimit());
+        // With nothing measured the honest answer is the constant: a rotation policy must not act on a
+        // lifetime nobody has observed. Asked with the measurement given, because the process-wide curve
+        // is fed by every test that completes AIRouter calls.
+        Assert.Equal(Llm.BriefSessionIdleLimit, Llm.EffectiveBriefIdleLimit(null));
+
+        // A measured lifetime is used as it is between the floor and the ceiling, and never outside them.
+        TimeSpan between = (Llm.MinimumBriefSessionIdleLimit + Llm.BriefSessionIdleLimit) / 2;
+        Assert.Equal(between, Llm.EffectiveBriefIdleLimit(between));
+        Assert.Equal(Llm.MinimumBriefSessionIdleLimit, Llm.EffectiveBriefIdleLimit(TimeSpan.FromSeconds(1)));
+        Assert.Equal(Llm.BriefSessionIdleLimit, Llm.EffectiveBriefIdleLimit(Llm.BriefSessionIdleLimit + TimeSpan.FromHours(1)));
     }
 
     [Fact]

@@ -12,24 +12,23 @@ namespace Omnipotent.Tests.KliveLLM
         [Fact]
         public async Task InFifoMode_AnInteractiveRequestTakesTheNextFreeSlotAheadOfEarlierAgentTurns()
         {
-            var limiter = new AIRouterFairUseLimiter(maxParallelRequests: 3);
+            var clock = new LimiterClock();
+            var limiter = new AIRouterFairUseLimiter(maxParallelRequests: 3, nowUtc: clock.Now, delay: clock.DelayAsync);
             Assert.Equal("Fifo", limiter.Describe().Mode);
             var held = new List<AIRouterFairUseLease>();
             for (int i = 0; i < 3; i++)
                 held.Add(await limiter.AcquireAsync(10, Ticket($"demiurge-agent-{i}", AIRouterWorkClass.Agent)));
 
-            var earlierAgent = limiter.AcquireAsync(10, Ticket("demiurge-agent-x", AIRouterWorkClass.Agent));
-            await Task.Delay(50);
-            var klives = limiter.AcquireAsync(10, Ticket("demiurge-commander-p#1", AIRouterWorkClass.Interactive));
-            await Task.Delay(50);
+            var earlierAgent = clock.Enqueue(limiter, 10, Ticket("demiurge-agent-x", AIRouterWorkClass.Agent));
+            var klives = clock.Enqueue(limiter, 10, Ticket("demiurge-commander-p#1", AIRouterWorkClass.Interactive));
+            Assert.Empty(clock.Settle());
 
             held[0].Dispose();
-            var admitted = await klives.WaitAsync(TimeSpan.FromSeconds(5));
-            await Task.Delay(150);
-            Assert.False(earlierAgent.IsCompleted); // arrival order did not win over a waiting human
+            Assert.Same(klives, Assert.Single(clock.Settle())); // arrival order did not win over a waiting human
 
-            admitted.Dispose();
-            (await earlierAgent.WaitAsync(TimeSpan.FromSeconds(5))).Dispose();
+            (await klives.Lease).Dispose();
+            Assert.Same(earlierAgent, Assert.Single(clock.Settle()));
+            (await earlierAgent.Lease).Dispose();
             held[1].Dispose();
             held[2].Dispose();
         }
@@ -37,19 +36,18 @@ namespace Omnipotent.Tests.KliveLLM
         [Fact]
         public async Task InFifoMode_BackgroundWorkKeepsArrivalOrderAmongItself()
         {
-            var limiter = new AIRouterFairUseLimiter(maxParallelRequests: 1);
+            var clock = new LimiterClock();
+            var limiter = new AIRouterFairUseLimiter(maxParallelRequests: 1, nowUtc: clock.Now, delay: clock.DelayAsync);
             var holder = await limiter.AcquireAsync(10, Ticket("demiurge-agent-0", AIRouterWorkClass.Agent));
-            var first = limiter.AcquireAsync(10, Ticket("demiurge-agent-1", AIRouterWorkClass.Agent));
-            await Task.Delay(50);
-            var second = limiter.AcquireAsync(10, Ticket("demiurge-agent-2", AIRouterWorkClass.OneShot));
-            await Task.Delay(50);
+            var first = clock.Enqueue(limiter, 10, Ticket("demiurge-agent-1", AIRouterWorkClass.Agent));
+            var second = clock.Enqueue(limiter, 10, Ticket("demiurge-agent-2", AIRouterWorkClass.OneShot));
+            Assert.Empty(clock.Settle());
 
             holder.Dispose();
-            var admitted = await first.WaitAsync(TimeSpan.FromSeconds(5));
-            await Task.Delay(100);
-            Assert.False(second.IsCompleted);
-            admitted.Dispose();
-            (await second.WaitAsync(TimeSpan.FromSeconds(5))).Dispose();
+            Assert.Same(first, Assert.Single(clock.Settle()));
+            (await first.Lease).Dispose();
+            Assert.Same(second, Assert.Single(clock.Settle()));
+            (await second.Lease).Dispose();
         }
 
         private static AIRouterWorkTicket Ticket(string key, AIRouterWorkClass cls) => new(key, cls, AIRouterSlotIntent.Turn);

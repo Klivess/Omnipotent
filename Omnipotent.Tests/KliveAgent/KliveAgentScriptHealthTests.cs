@@ -3,6 +3,7 @@ using Omnipotent.Services.KliveAgent;
 using Omnipotent.Services.KliveAgent.Models;
 using Omnipotent.Services.KliveLLM;
 using Omnipotent.Services.Demiurge.Stimulus;
+using Omnipotent.Tests.AuditFixes.P103;
 
 namespace Omnipotent.Tests.KliveAgent
 {
@@ -74,8 +75,7 @@ namespace Omnipotent.Tests.KliveAgent
                 var first = new KliveAgentStats(path);
                 first.RecordScriptOutcome(Script(false, "compile", runMs: null, error: "[CS0103] line 1:1 — The name 'x' does not exist"), 4);
                 first.RecordScriptOutcome(Script(true, compileMs: 300, cold: true, repairs: "added `using System.Xml.Linq;` for `XElement`"));
-                for (int i = 0; i < 40 && !File.Exists(path); i++) await Task.Delay(100);
-                await Task.Delay(700);
+                await PersistedJson.WaitForAsync(path, saved => (saved["ScriptHealth"] as JArray)?.Sum(day => (int)day["Total"]!) == 2);
 
                 var second = new KliveAgentStats(path);
                 await second.InitializeAsync();

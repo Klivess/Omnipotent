@@ -2,6 +2,7 @@ using Newtonsoft.Json.Linq;
 using Omnipotent.Services.KliveAgent;
 using Omnipotent.Services.KliveAgent.Models;
 using Omnipotent.Services.KliveLLM;
+using Omnipotent.Tests.AuditFixes.P103;
 using LlmService = Omnipotent.Services.KliveLLM.KliveLLM;
 
 namespace Omnipotent.Tests.KliveAgent
@@ -129,8 +130,8 @@ namespace Omnipotent.Tests.KliveAgent
                 var (first, firstAlerts, _) = NewWatch(path);
                 for (int i = 0; i < 50; i++) first.RecordScriptOutcome(Failed());
                 Assert.Single(firstAlerts);
-                for (int i = 0; i < 40 && !File.Exists(path); i++) await Task.Delay(100);
-                await Task.Delay(700);
+                await PersistedJson.WaitForAsync(path, saved => (saved["WatchScripts"] as JArray)?.Count == 50
+                    && saved["WatchScriptAlertAt"]?.Type == JTokenType.Date);
 
                 // Live: 15 process starts on 5 Nov. Each one must not send the same message again.
                 var (second, secondAlerts, advance) = NewWatch(path);

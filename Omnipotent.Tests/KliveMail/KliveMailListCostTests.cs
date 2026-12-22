@@ -2,6 +2,7 @@ using System.Runtime.InteropServices;
 using Microsoft.Data.Sqlite;
 using Omnipotent.Services.KliveMail.Models;
 using Omnipotent.Services.KliveMail.Persistence;
+using Omnipotent.Tests.AuditFixes.P103;
 
 namespace Omnipotent.Tests.KliveMail
 {
@@ -185,7 +186,8 @@ namespace Omnipotent.Tests.KliveMail
 
         private static ulong ProcessReads()
         {
-            GetProcessIoCounters(System.Diagnostics.Process.GetCurrentProcess().Handle, out var counters);
+            Assert.True(GetProcessIoCounters(System.Diagnostics.Process.GetCurrentProcess().Handle, out var counters),
+                $"the process's read count could not be read (error {Marshal.GetLastWin32Error()})");
             return counters.ReadOperationCount;
         }
 
@@ -193,8 +195,23 @@ namespace Omnipotent.Tests.KliveMail
         /// Runs one query on a fresh connection and counts the file reads it made (Windows), with
         /// the plan and the row count. A fresh connection has an empty page cache, as the server's
         /// pooled connections effectively do for pages another database pushed out of memory.
+        ///
+        /// The count covers the whole process, so work left running by an earlier test can add to it but never take
+        /// away. The query itself makes the same reads every time: the lowest of three runs is its own cost.
         /// </summary>
         private static async Task<(int Pages, List<string> Plan, int Rows)> CostAsync(string path, string sql, params (string Name, object Value)[] parameters)
+        {
+            var lowest = await MeasureOnceAsync(path, sql, parameters);
+            for (int run = 1; run < 3; run++)
+            {
+                var again = await MeasureOnceAsync(path, sql, parameters);
+                Assert.Equal(lowest.Rows, again.Rows);
+                if (again.Pages < lowest.Pages) lowest = again;
+            }
+            return lowest;
+        }
+
+        private static async Task<(int Pages, List<string> Plan, int Rows)> MeasureOnceAsync(string path, string sql, (string Name, object Value)[] parameters)
         {
             using var conn = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path, Mode = SqliteOpenMode.ReadWrite, Pooling = false }.ToString());
             await conn.OpenAsync();
@@ -230,7 +247,7 @@ namespace Omnipotent.Tests.KliveMail
         private static (string, object)[] ListParams(bool trash = false) =>
             new (string, object)[] { ("$deleted", trash ? 1 : 0), ("$limit", 50), ("$offset", 0) };
 
-        [Fact]
+        [WindowsFact]
         public async Task OldLists_ReadEveryMessage_ToShowFifty()
         {
             // The cause, reproduced. No statistics: every list picks the one-bit is_deleted index and
@@ -251,7 +268,7 @@ namespace Omnipotent.Tests.KliveMail
             Assert.True(unread > Messages / 2, detail);
         }
 
-        [Fact]
+        [WindowsFact]
         public async Task NewLists_ReadTheirPage_NotTheStore()
         {
             var (path, db, repo) = await BuildUpgradedStoreAsync();
@@ -289,7 +306,7 @@ namespace Omnipotent.Tests.KliveMail
             db.Dispose();
         }
 
-        [Fact]
+        [WindowsFact]
         public async Task Summary_CostsTheIndex_NotEveryMailboxTimesEveryRow()
         {
             var (path, db, _) = await BuildUpgradedStoreAsync();
@@ -310,7 +327,7 @@ namespace Omnipotent.Tests.KliveMail
             db.Dispose();
         }
 
-        [Fact]
+        [WindowsFact]
         public async Task ThreadAndSearch_ReadOnlyTheRowsTheyReturn()
         {
             var (path, db, repo) = await BuildUpgradedStoreAsync();
