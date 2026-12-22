@@ -179,6 +179,7 @@ namespace Omnipotent.Services.OmniTumblr.Engine
         /// Under a duration limit a clip whose length can't be read is passed over; <paramref name="outOfProbes"/> is
         /// called when the search stopped short of one it had no probes left for, so calling again gets further.
         /// Only without ffprobe on the machine, when no length can ever be read, does the limit go unenforced.
+        /// A search cut off by <paramref name="ct"/> throws: a short list would read as "nothing left".
         /// </summary>
         public async Task<List<ContentCandidate>> FindCandidatesAsync(OmniTumblrStrategy strategy, string blogId,
             IReadOnlySet<string> excluded, int needed, DateTime nowUtc, CancellationToken ct,
@@ -190,7 +191,8 @@ namespace Omnipotent.Services.OmniTumblr.Engine
             int probed = 0, failed = 0;
             foreach (var candidate in ordered)
             {
-                if (picked.Count >= needed || ct.IsCancellationRequested) break;
+                if (picked.Count >= needed) break;
+                ThrowIfCutOff(ct);
                 if (!File.Exists(candidate.FilePath)) continue;
                 if (candidate.Kind == PostKind.Video)
                 {
@@ -200,7 +202,7 @@ namespace Omnipotent.Services.OmniTumblr.Engine
                     {
                         probed++;
                         duration = (await Probe(candidate.FilePath, ct))?.DurationSeconds;
-                        if (ct.IsCancellationRequested) break; // the probe was cut off: that says nothing about the clip
+                        ThrowIfCutOff(ct); // a probe that was cut off says nothing about the clip
                         looked = true;
                         if (duration == null) failed++;
                         FailedProbesInARow = duration == null ? FailedProbesInARow + 1 : 0;
@@ -223,6 +225,13 @@ namespace Omnipotent.Services.OmniTumblr.Engine
                 picked.Add(candidate);
             }
             return picked;
+        }
+
+        /// <summary>The message is what a route that has run out of time shows.</summary>
+        private static void ThrowIfCutOff(CancellationToken ct)
+        {
+            if (ct.IsCancellationRequested)
+                throw new OperationCanceledException("Looking through the videos took too long; try again in a minute.", ct);
         }
 
         /// <summary>

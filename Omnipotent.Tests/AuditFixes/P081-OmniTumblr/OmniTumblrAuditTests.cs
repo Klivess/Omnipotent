@@ -89,6 +89,112 @@ namespace Omnipotent.Tests.AuditFixes.P081OmniTumblr
             Assert.Contains(h.Store.Read(s => s.Events.ToList()), e => e.Kind == "content.duration" && e.Level == EventLevel.Warning);
         }
 
+        /// <summary>As the real probe: a cancelled one comes back with nothing.</summary>
+        private static CancellationTokenSource CancelledByTheProbe(Harness h)
+        {
+            var cts = new CancellationTokenSource();
+            h.Content.ProbeToolMissing = () => false;
+            h.Content.Probe = (_, _) =>
+            {
+                cts.Cancel();
+                return Task.FromResult<MediaProbe?>(null);
+            };
+            return cts;
+        }
+
+        [Theory]
+        [InlineData(0)]
+        [InlineData(60)]
+        public async Task PlanningStoppedDuringAProbe_DoesNotSayTheContentRanOut(int maxSeconds)
+        {
+            using var h = new Harness(Start);
+            string blogId = AutopilotBlog(h, s => s.MemeScraper.MaxDurationSeconds = maxSeconds);
+            h.AddReel("a");
+            using var cts = CancelledByTheProbe(h);
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => h.Planner.PlanBlogAsync(blogId, cts.Token));
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => h.Planner.PlanBlogAsync(blogId, cts.Token)); // cancelled before it looks
+
+            Assert.DoesNotContain(h.Store.Read(s => s.Events.ToList()), e => e.Kind == "content.exhausted");
+            Assert.Null(h.Blog(blogId).Health.ContentWarning);
+            Assert.Empty(h.Posts(blogId));
+        }
+
+        [Fact]
+        public async Task ARepeatSweepStoppedDuringAProbe_DoesNotCancelThePost()
+        {
+            using var h = new Harness(Start);
+            string blogId = AutopilotBlog(h, s => s.MemeScraper.MaxDurationSeconds = 60);
+            var published = h.AddReel("pub", views: 5);
+            var repost = h.AddReel("rep", views: 4);
+            h.Fingerprinter.SameClip(published.FilePath!, repost.FilePath!);
+            h.AddReel("spare", views: 900);
+            string Add(ReelInfo reel, PostStatus status, int hours) => h.AddReadyPost(blogId, p =>
+            {
+                p.Origin = PostOrigin.Autopilot;
+                p.Status = status;
+                p.ScheduledUtc = Start.AddHours(hours);
+                p.Media[0].Path = reel.FilePath!;
+                p.Content = new ContentRef { Key = "ig:" + reel.PostId };
+                h.Store.Mutate(s => s.Blog(blogId)!.UsedContentKeys.Add("ig:" + reel.PostId));
+            });
+            Add(published, PostStatus.Published, -24);
+            string postId = Add(repost, PostStatus.Ready, 5);
+            using (var cts = CancelledByTheProbe(h))
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => h.Planner.SwapRepeatsAsync(cts.Token));
+
+            Assert.Equal(PostStatus.Ready, h.Post(postId).Status);
+            Assert.Null(h.Post(postId).LastError);
+            Assert.DoesNotContain(h.Store.Read(s => s.Events.ToList()), e => e.Kind is "post.repeat" or "content.exhausted");
+
+            Lengths(h, _ => 20); // after the restart the sweep swaps it as usual
+            Assert.Equal(1, await h.Planner.SwapRepeatsAsync(CancellationToken.None));
+            Assert.Equal("ig:spare", h.Post(postId).Content!.Key);
+        }
+
+        private static string FailedPost(Harness h, string blogId) => h.AddReadyPost(blogId, p =>
+        {
+            p.Origin = PostOrigin.Autopilot;
+            p.Status = PostStatus.Failed;
+            p.ScheduledUtc = Start.AddMinutes(-1);
+            p.SlotUtc = p.ScheduledUtc;
+            p.Content = new ContentRef { Key = "ig:broken" };
+        });
+
+        [Theory]
+        [InlineData(95, 300.0)] // over length, more than two calls may probe
+        [InlineData(12, null)]  // unreadable, more than two calls put up with
+        public async Task ARefill_LooksPastTheProbeBudget_ForAClipThatFits(int unusable, double? length)
+        {
+            using var h = new Harness(Start);
+            string blogId = AutopilotBlog(h, s => s.MemeScraper.MaxDurationSeconds = 60);
+            for (int i = 0; i < unusable; i++) h.AddReel("bad" + i, views: 100000 - i);
+            h.AddReel("short", views: 5);
+            Lengths(h, name => name == "short" ? 20 : length);
+            string failedId = FailedPost(h, blogId);
+
+            string? newPostId = await h.Planner.RefillSlotAsync(failedId, CancellationToken.None);
+
+            Assert.NotNull(newPostId);
+            Assert.Equal("ig:short", h.Post(newPostId!).Content!.Key);
+            Assert.Equal(h.Post(failedId).SlotUtc, h.Post(newPostId!).SlotUtc);
+        }
+
+        [Fact]
+        public async Task ARefillWithNothingThatFits_EndsAndSaysSoOnce()
+        {
+            using var h = new Harness(Start);
+            string blogId = AutopilotBlog(h, s => s.MemeScraper.MaxDurationSeconds = 60);
+            for (int i = 0; i < 45; i++) h.AddReel("long" + i);
+            int probes = 0;
+            Lengths(h, _ => 300, () => probes++);
+
+            Assert.Null(await h.Planner.RefillSlotAsync(FailedPost(h, blogId), CancellationToken.None));
+
+            Assert.Equal(45, probes);
+            Assert.Single(h.Store.Read(s => s.Events.ToList()), e => e.Kind == "plan.refill");
+        }
+
         // ─────────────────────────────── Tag vetting ───────────────────────────────
 
         [Fact]

@@ -29,6 +29,12 @@ namespace Omnipotent.Services.OmniTumblr.Engine
         /// <summary>New fingerprints (two ffmpeg runs each) one pick or one repeat sweep may compute.</summary>
         private const int MaxFingerprintsPerPass = 12;
         private const int MaxRepeatSwapsPerPass = 3;
+        /// <summary>
+        /// How often one refill goes on with a search that ran out of its probe or fingerprint budget, and for how
+        /// long: publishing waits for it.
+        /// </summary>
+        private const int MaxRefillPasses = 20;
+        private static readonly TimeSpan RefillSearchLimit = TimeSpan.FromMinutes(4);
         /// <summary>How long one caption's tags may take to check, and how many calls fit in that at the usual spacing.</summary>
         internal TimeSpan TagVettingLimit { get; set; } = TimeSpan.FromSeconds(75);
         private static readonly int MaxTagLookups = (int)(TimeSpan.FromSeconds(75) / OmniTumblr.DefaultCallSpacing);
@@ -545,9 +551,7 @@ namespace Omnipotent.Services.OmniTumblr.Engine
                 if (blog == null || !blog.Autopilot || blog.Paused || blog.Strategy.Source == ContentSourceKind.None) return null;
                 var grace = TimeSpan.FromHours(Math.Clamp(blog.Strategy.MissedSlotGraceHours, 0, 72));
                 if (now - failed.SlotUtc.Value > grace) return null;
-                bool filled = s.PostsOf(blog.BlogId).Any(p => p.PostId != failedPostId && p.SlotUtc == failed.SlotUtc
-                    && (p.IsPending || p.Status is PostStatus.Published or PostStatus.Skipped));
-                if (filled) return null;
+                if (SlotFilled(s, blog.BlogId, failedPostId, failed.SlotUtc.Value)) return null;
                 return new
                 {
                     BlogId = blog.BlogId,
@@ -557,12 +561,22 @@ namespace Omnipotent.Services.OmniTumblr.Engine
                 };
             });
             if (snap == null) return null;
-            var (candidates, _) = await FindFreshCandidatesAsync(snap.BlogId, snap.Strategy, snap.Excluded, 3, now, ct);
+            // Nobody comes back to a slot that has passed, so a search that stopped short is carried on here.
+            var searching = System.Diagnostics.Stopwatch.StartNew();
+            List<ContentCandidate> candidates;
+            bool stillChecking;
+            int passes = 0;
+            do
+            {
+                (candidates, stillChecking) = await FindFreshCandidatesAsync(snap.BlogId, snap.Strategy, snap.Excluded, 3, now, ct);
+            }
+            while (candidates.Count == 0 && stillChecking && ++passes < MaxRefillPasses && searching.Elapsed < RefillSearchLimit);
+            now = clock();
 
             return store.Mutate(s =>
             {
                 var blog = s.Blog(snap.BlogId);
-                if (blog == null) return null;
+                if (blog == null || SlotFilled(s, snap.BlogId, failedPostId, snap.Slot)) return null;
                 var excludedNow = ExcludedKeys(s, blog, blog.Strategy);
                 var candidate = candidates.FirstOrDefault(c => !excludedNow.Contains(c.Key));
                 if (candidate == null)
@@ -580,6 +594,10 @@ namespace Omnipotent.Services.OmniTumblr.Engine
                 return post.PostId;
             });
         }
+
+        private static bool SlotFilled(OmniTumblrState s, string blogId, string failedPostId, DateTime slotUtc) =>
+            s.PostsOf(blogId).Any(p => p.PostId != failedPostId && p.SlotUtc == slotUtc
+                && (p.IsPending || p.Status is PostStatus.Published or PostStatus.Skipped));
 
         /// <summary>
         /// Replaces a pending post's content with the next candidate in line (the old content stays marked
