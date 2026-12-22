@@ -455,19 +455,23 @@ public class StewardCacheHealthMonitorTests : IDisposable
     [Fact]
     public void OnlyOneHaltIsDispatchedPerTrip()
     {
-        var monitor = Monitor();
+        var logged = new List<string>();
+        var monitor = new StewardCacheHealthMonitor(directory, log: logged.Add, clock: () => now, options: Options());
         int trips = 0;
-        monitor.HaltAction = (_, _) => { trips++; return Task.CompletedTask; };
+        monitor.HaltAction = (_, _) => { Interlocked.Increment(ref trips); return Task.CompletedTask; };
 
         Feed(monitor, 25, prompt: 55_000, cached: 16_500, span: TimeSpan.FromMinutes(12));
-        Assert.True(SpinFor(() => trips == 1));
+        Assert.True(SpinFor(() => Volatile.Read(ref trips) == 1));
         for (int index = 0; index < 10; index++)
         {
             now += TimeSpan.FromSeconds(5);
             monitor.Observe(Record(55_000, 0));
         }
 
-        Assert.Equal(1, trips);
+        // The halt itself runs on another thread, so a second one might not have counted yet. Each is
+        // announced in the log by the observing thread first, which is settled by now.
+        Assert.Single(logged, line => line.Contains("HALTING the fleet", StringComparison.Ordinal));
+        Assert.Equal(1, Volatile.Read(ref trips));
     }
 
     [Fact]

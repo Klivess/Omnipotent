@@ -49,9 +49,14 @@ namespace Omnipotent.Tests.DataHandling
         [Fact]
         public void ClockLine_CarriesWeekdayAndUtcMarker()
         {
+            DateTime before = DateTime.UtcNow;
             var line = TemporalFormat.ClockLine();
-            Assert.EndsWith(" UTC", line);
-            Assert.Contains(DateTime.UtcNow.DayOfWeek.ToString(), line);
+            DateTime after = DateTime.UtcNow;
+
+            // ParseExact rejects a weekday that is not the one of the date beside it, so the line is
+            // judged on its own and not against a second clock read that may fall on the next day.
+            var shown = DateTime.ParseExact(line, "dddd yyyy-MM-dd HH:mm:ss 'UTC'", null);
+            Assert.InRange(shown, before.AddSeconds(-1), after);
         }
 
         [Fact]

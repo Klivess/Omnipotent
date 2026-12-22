@@ -7,10 +7,9 @@ namespace Omnipotent.Tests.CS2ArbitrageBot;
 
 public sealed class CSFloatSettingsTests
 {
-    [Fact]
+    [WindowsFact]
     public async Task EncryptedApiReplacement_ReachesListingsTradesAndPurchasesWithoutRecreatingClient()
     {
-        if (!OperatingSystem.IsWindows()) return;
         string root = Path.Combine(Path.GetTempPath(), "csfloat-secret-refresh-" + Guid.NewGuid().ToString("N"));
         string settingsDirectory = Path.Combine(root, "settings");
         string keyDirectory = Path.Combine(root, "keys");

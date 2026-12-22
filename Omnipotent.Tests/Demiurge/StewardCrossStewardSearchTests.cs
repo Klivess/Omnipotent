@@ -106,11 +106,12 @@ namespace Omnipotent.Tests.Demiurge
             string pidA = "test_" + Guid.NewGuid().ToString("N");
             string pidB = "test_" + Guid.NewGuid().ToString("N");
             Seed(log, pidA, $"{marker} alpha only lives here", 1);
-            Seed(log, pidB, "zebra noise that shares no marker", 1);
+            Seed(log, pidB, $"{marker} zebra only lives there", 1);
+            index.EnsureAllFresh();   // Search refreshes only its own Steward; both must be in the shared index
+            Assert.Equal(2, index.SearchAll(marker, 12).Count);
 
-            var hits = index.Search(pidA, marker, 12);
-            Assert.Single(hits);
-            Assert.Contains("alpha only lives here", hits[0].Snippet, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("alpha only lives here", Assert.Single(index.Search(pidA, marker, 12)).Snippet, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("zebra only lives there", Assert.Single(index.Search(pidB, marker, 12)).Snippet, StringComparison.OrdinalIgnoreCase);
         }
 
         [Fact]

@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+using System.Reflection;
 using Newtonsoft.Json.Linq;
 using Omnipotent.Services.Demiurge;
 
@@ -74,6 +76,24 @@ namespace Omnipotent.Tests.Demiurge
             // Approval is per Steward.
             StewardAutonomyPolicy.FindViolation("other", s, "computer_navigate", "{\"url\":\"https://www.paypal.com/\"}", out ask);
             Assert.Equal("paypal.com", ask);
+
+            LetApprovalsAge(TimeSpan.FromHours(23));
+            StewardAutonomyPolicy.FindViolation("p", s, "computer_navigate", "{\"url\":\"https://www.paypal.com/signin\"}", out ask);
+            Assert.Null(ask);
+
+            LetApprovalsAge(TimeSpan.FromHours(1) + TimeSpan.FromSeconds(1));
+            StewardAutonomyPolicy.FindViolation("p", s, "computer_navigate", "{\"url\":\"https://www.paypal.com/signin\"}", out ask);
+            Assert.Equal("paypal.com", ask);
+        }
+
+        /// <summary>Moves every recorded approval back in time. The policy reads the real clock, so this
+        /// is how a test gets past the day an approval lasts.</summary>
+        private static void LetApprovalsAge(TimeSpan age)
+        {
+            var approvals = typeof(StewardAutonomyPolicy).GetFields(BindingFlags.Static | BindingFlags.NonPublic)
+                .Select(field => field.GetValue(null)).OfType<ConcurrentDictionary<string, DateTime>>().Single();
+            Assert.NotEmpty(approvals);
+            foreach (var (key, until) in approvals) approvals[key] = until - age;
         }
 
         [Fact]

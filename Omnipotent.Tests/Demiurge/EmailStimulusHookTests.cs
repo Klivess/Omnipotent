@@ -98,9 +98,13 @@ namespace Omnipotent.Tests.Demiurge
             Assert.True(count >= expected, $"expected >= {expected} delivered envelopes, got {count}");
         }
 
-        private static int DeliveredCount(List<StimulusEnvelope> delivered)
+        /// <summary>The delivered mails as "to &lt; from", oldest first, read from the durable payload.</summary>
+        private static string[] DeliveredMails(List<StimulusEnvelope> delivered)
         {
-            lock (delivered) return delivered.Count;
+            string Header(string payload, string name) =>
+                payload.Split('\n').Single(line => line.StartsWith(name + ": ", StringComparison.Ordinal))[(name.Length + 2)..];
+            lock (delivered)
+                return delivered.Select(e => $"{Header(e.Payload, "To")} < {Header(e.Payload, "From")}").ToArray();
         }
 
         [Fact]
@@ -143,11 +147,17 @@ namespace Omnipotent.Tests.Demiurge
                 // Non-match: body without the literal must NOT be delivered.
                 await Deliver(handler, new InboundMailStimulus
                 {
-                    To = "a@klive.dev", From = "b@x.com", Subject = "hello",
+                    To = "a@klive.dev", From = "unmatched@x.com", Subject = "hello",
                     BodyPreview = "Nothing in this body is relevant at all.",
                 });
-                await Task.Delay(1500);
-                Assert.Equal(1, DeliveredCount(delivered)); // count unchanged - no second envelope
+
+                // Delivered in order, so by the time this match arrives the one above would have too.
+                await Deliver(handler, new InboundMailStimulus
+                {
+                    To = "a@klive.dev", From = "last@x.com", Subject = "hello", BodyPreview = "secret-token-value",
+                });
+                await WaitDeliveredAsync(delivered, 2);
+                Assert.Equal(new[] { "a@klive.dev < b@x.com", "a@klive.dev < last@x.com" }, DeliveredMails(delivered));
             }
             finally { mgr.Dispose(); }
         }
@@ -172,8 +182,15 @@ namespace Omnipotent.Tests.Demiurge
                     To = "instagram.memesquad@klive.dev", From = "no-reply@instagram.com",
                     Subject = "Your code", BodyPreview = "8123",
                 });
-                await Task.Delay(1500);
-                Assert.Equal(1, DeliveredCount(delivered)); // count unchanged - no second envelope
+
+                // Delivered in order, so by the time this match arrives the one above would have too.
+                await Deliver(handler, new InboundMailStimulus
+                {
+                    To = "tiktok.memesquad@klive.dev", From = "last@tiktok.com", Subject = "Your code", BodyPreview = "8123",
+                });
+                await WaitDeliveredAsync(delivered, 2);
+                Assert.Equal(new[] { "tiktok.memesquad@klive.dev < no-reply@tiktok.com", "tiktok.memesquad@klive.dev < last@tiktok.com" },
+                    DeliveredMails(delivered));
             }
             finally { mgr.Dispose(); }
         }
@@ -215,8 +232,14 @@ namespace Omnipotent.Tests.Demiurge
                     To = "buyer@klive.dev", From = "spam@evil.com",
                     Subject = "Lottery 99", BodyPreview = "",
                 });
-                await Task.Delay(1500);
-                Assert.Equal(1, DeliveredCount(delivered)); // count unchanged - no second envelope
+
+                // Delivered in order, so by the time this match arrives the one above would have too.
+                await Deliver(handler, new InboundMailStimulus
+                {
+                    To = "last@klive.dev", From = "vendor@corp.com", Subject = "Invoice 43", BodyPreview = "",
+                });
+                await WaitDeliveredAsync(delivered, 2);
+                Assert.Equal(new[] { "buyer@klive.dev < vendor@corp.com", "last@klive.dev < vendor@corp.com" }, DeliveredMails(delivered));
             }
             finally { mgr.Dispose(); }
         }
@@ -238,19 +261,18 @@ namespace Omnipotent.Tests.Demiurge
                 // Right mailbox, wrong body: no delivery.
                 await Deliver(handler, new InboundMailStimulus
                 {
-                    To = "buyer@klive.dev", From = "x@y.com",
+                    To = "buyer@klive.dev", From = "wrong-body@y.com",
                     Subject = "s", BodyPreview = "irrelevant",
                 });
-                await Task.Delay(1500);
-                Assert.Equal(0, DeliveredCount(delivered));
 
-                // Both match: delivered.
+                // Both match: delivered, and in order, so either mail above would have arrived first.
                 await Deliver(handler, new InboundMailStimulus
                 {
                     To = "buyer@klive.dev", From = "x@y.com",
                     Subject = "s", BodyPreview = "see " + marker,
                 });
                 await WaitDeliveredAsync(delivered, 1);
+                Assert.Equal(new[] { "buyer@klive.dev < x@y.com" }, DeliveredMails(delivered));
             }
             finally { mgr.Dispose(); }
         }
