@@ -61,8 +61,10 @@ namespace Omnipotent.Services.Omniscience
 
         public HttpClient Http { get; private set; } = null!;
 
-        // Allow other services / routes to cancel everything cleanly.
-        private readonly CancellationTokenSource cts = new();
+        // One per start: cancelled when the service quits, replaced when it starts again.
+        private CancellationTokenSource cts = new();
+        internal CancellationToken LifetimeToken => cts.Token;
+        private bool scheduleHooked;
 
         public Omniscience()
         {
@@ -72,14 +74,20 @@ namespace Omnipotent.Services.Omniscience
 
         protected override async void ServiceMain()
         {
+            var lifetime = new CancellationTokenSource();
+            cts = lifetime;
+            var ct = lifetime.Token;
+            ServiceQuitRequest += () => StopRuntime(lifetime);
+
             await ServiceLog("[Omniscience] Bringing up SQLite store and ingest pipeline...");
 
-            Db = new OmniscienceDb();
+            // Kept across restarts: a second instance would have its own WriteLock over the same file, so work
+            // still finishing from before the restart would write past the new one's lock.
+            Db ??= new OmniscienceDb();
             Db.Migrate();
             RouteSnapshots = new OmniscienceBackgroundSnapshots(
                 Path.Combine(Path.GetDirectoryName(Db.DbPath)!, "route-snapshots"),
                 (key, ex) => { _ = ServiceLogError(ex, $"[Omniscience] Snapshot {key} refresh failed.", false); });
-            ServiceQuitRequest += RouteSnapshots.Dispose;
 
             // Recency weighting for analytics/profiling: floored exponential decay so 6+
             // year old corpora stay audible while recent behaviour dominates.
@@ -93,6 +101,7 @@ namespace Omnipotent.Services.Omniscience
             {
                 _ = ServiceLogError(ex, "[Omniscience] Failed to read recency settings; using defaults.");
             }
+            if (ct.IsCancellationRequested) return;
 
             Http = new HttpClient { Timeout = TimeSpan.FromMinutes(2) };
 
@@ -111,18 +120,27 @@ namespace Omnipotent.Services.Omniscience
             await Ocr.ConfigureAsync();
             Pipeline.OnImageAttachmentSaved += (attachmentId, path) => Ocr.Enqueue(attachmentId, path);
 
-            Analytics = new AnalyticsEngine(this, Db);
+            // Quitting during the awaits above stops what existed then; this stops what was built since.
+            if (ct.IsCancellationRequested) { StopRuntime(lifetime); return; }
+
+            // The scheduler never lets go of its TimeManager hook, so it and what it runs are kept across
+            // restarts: a second one would run every nightly pass twice.
+            Analytics ??= new AnalyticsEngine(this, Db);
             ActivitySummaries = new ActivitySummaryStore(Db, msg => _ = ServiceLog(msg));
             ReplicaReadiness = Replica.ReplicaReadinessCounts.ForDatabase(Db,
                 (personId, ex) => _ = ServiceLogError(ex, $"[Replica] Readiness count failed for person {personId}.", false));
-            Profiler = new PersonalityProfiler(this, Db);
-            Scheduler = new OmniscienceScheduler(this, Analytics, Profiler);
+            Profiler ??= new PersonalityProfiler(this, Db);
+            Scheduler ??= new OmniscienceScheduler(this, Analytics, Profiler);
             Maintenance = new MaintenanceJobs(this, Db, Ocr);
             Maintenance.Start();
 
             // Corpus-wide semantic index: embeds Tracked persons' messages incrementally.
-            SearchIndex = new MessageEmbeddingIndex(this, Db, Http);
-            SearchIndex.StartBackgroundIndexing();
+            // One for the life of the process: disposing it frees the ONNX session under any embed still running.
+            if (SearchIndex == null)
+            {
+                SearchIndex = new MessageEmbeddingIndex(this, Db, Http);
+                SearchIndex.StartBackgroundIndexing();
+            }
 
             // Deduction engine: extraction (stage 1) → knowledge graph (stage 2) →
             // detective synthesis (stage 3), plus alias resolution, target suggestions
@@ -188,7 +206,7 @@ namespace Omnipotent.Services.Omniscience
             {
                 try
                 {
-                    string md = await Briefing.ComposeAndSendAsync(cts.Token);
+                    string md = await Briefing.ComposeAndSendAsync(ct);
                     await req.ReturnResponse(new Newtonsoft.Json.Linq.JObject(
                         new Newtonsoft.Json.Linq.JProperty("ok", true),
                         new Newtonsoft.Json.Linq.JProperty("markdown", md)).ToString(Newtonsoft.Json.Formatting.None));
@@ -204,18 +222,19 @@ namespace Omnipotent.Services.Omniscience
             // ingester starts until it finishes, preserving exact incremental counts.
             try
             {
-                await ActivitySummaries.EnsureBackfilledAsync(cts.Token);
+                await ActivitySummaries.EnsureBackfilledAsync(ct);
                 OmniscienceRoutes.InvalidateCachePrefix("persons|");
                 OmniscienceRoutes.InvalidateCachePrefix("conversations|");
             }
-            catch (OperationCanceledException) when (cts.IsCancellationRequested) { return; }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
             catch { /* already logged; ingesters can still populate summaries incrementally */ }
+            if (ct.IsCancellationRequested) { StopRuntime(lifetime); return; }
             Imports.Start();
 
             // Start Discord ingest (will start gateways for every saved source).
             try
             {
-                await Discord.StartAsync(cts.Token);
+                await Discord.StartAsync(ct);
             }
             catch (Exception ex)
             {
@@ -225,14 +244,58 @@ namespace Omnipotent.Services.Omniscience
             // KliveBot sensor: live events + REST backfill through the bot token.
             _ = Task.Run(async () =>
             {
-                try { await KliveBotFeed.StartAsync(cts.Token); }
+                try { await KliveBotFeed.StartAsync(ct); }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
                 catch (Exception ex) { _ = ServiceLogError(ex, "[Omniscience] KliveBot feed failed to start"); }
             });
 
             // Hook nightly schedule.
-            Scheduler.HookSchedule();
+            if (!scheduleHooked)
+            {
+                scheduleHooked = true;
+                Scheduler.HookSchedule();
+            }
 
             await ServiceLog("[Omniscience] Online.");
+        }
+
+        /// <summary>
+        /// Stops everything this start brought up: gateways, backfills, KliveBot handlers, the recorder, and the
+        /// import, OCR, radar and maintenance loops. Without it a restart ran a second copy of each beside the first.
+        /// Safe to call more than once.
+        /// </summary>
+        private void StopRuntime(CancellationTokenSource lifetime)
+        {
+            void Try(Action stop)
+            {
+                try { stop(); }
+                catch (Exception ex) { _ = ServiceLogError(ex, "[Omniscience] A component did not stop cleanly.", false); }
+            }
+
+            Try(lifetime.Cancel);
+            // A stopped start that wakes up late must not stop the components of the one after it.
+            if (!ReferenceEquals(cts, lifetime)) return;
+            Try(() => KliveBotFeed?.Stop());
+            Try(() => Imports?.Stop());
+            Try(() => Maintenance?.Stop());
+            Try(() => Radar?.Stop());
+            Try(() => Ocr?.Dispose());
+            Try(() => RouteSnapshots?.Dispose());
+
+            // Gateways first, so the recorder's last flush holds everything they delivered. Bounded: the
+            // caller is a service restart, and a gateway close waits on the network.
+            var discord = Discord;
+            var recorder = EventRecorder;
+            var drain = Task.Run(async () =>
+            {
+                try
+                {
+                    if (discord != null) await discord.StopAsync();
+                    if (recorder != null) await recorder.DisposeAsync();
+                }
+                catch (Exception ex) { _ = ServiceLogError(ex, "[Omniscience] Discord ingest did not stop cleanly.", false); }
+            });
+            drain.Wait(TimeSpan.FromSeconds(10));
         }
 
         // Runs only in the briefing snapshot's background worker.

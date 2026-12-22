@@ -23,6 +23,9 @@ namespace Omnipotent.Services.Omniscience.Ingest
         private readonly OmniscienceDb db;
         private readonly HttpClient http;
 
+        private const int DefaultMaxAttachmentMegabytes = 25;
+        private static readonly TimeSpan AttachmentTimeout = TimeSpan.FromMinutes(2);
+
         public IngestPipeline(Omniscience service, OmniscienceDb db, HttpClient http)
         {
             this.service = service;
@@ -315,17 +318,22 @@ namespace Omnipotent.Services.Omniscience.Ingest
             if (string.IsNullOrWhiteSpace(att.OriginalUrl)) return;
 
             // Download to temp, hash, move to content-addressed location.
+            int maxMegabytes = DefaultMaxAttachmentMegabytes;
+            try { maxMegabytes = Math.Clamp(await service.GetIntOmniSetting("OmniscienceMaxAttachmentMegabytes", DefaultMaxAttachmentMegabytes), 1, 2048); }
+            catch { /* settings unavailable: the default still bounds the download */ }
             string tmp = Path.GetTempFileName();
             byte[] hashBytes;
             long size;
             string ext = Path.GetExtension(att.Filename ?? "") ?? "";
             try
             {
-                using (var fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
-                using (var resp = await http.GetAsync(att.OriginalUrl, HttpCompletionOption.ResponseHeadersRead, ct))
+                var (stored, knownSize) = await DownloadCappedAsync(http, att.OriginalUrl, tmp, att.SizeBytes, maxMegabytes * 1024L * 1024L, AttachmentTimeout, ct);
+                if (!stored)
                 {
-                    resp.EnsureSuccessStatusCode();
-                    await resp.Content.CopyToAsync(fs, ct);
+                    // Too big to keep: the row still records what was posted and where, with no local copy.
+                    try { File.Delete(tmp); } catch { }
+                    await SaveAttachmentRowAsync(Guid.NewGuid().ToString("N"), messageId, att, null, knownSize, null, ct);
+                    return;
                 }
                 using (var fs = File.OpenRead(tmp))
                 using (var sha = SHA256.Create())
@@ -355,6 +363,52 @@ namespace Omnipotent.Services.Omniscience.Ingest
             }
 
             string attachmentId = Guid.NewGuid().ToString("N");
+            await SaveAttachmentRowAsync(attachmentId, messageId, att, finalPath, size, hex, ct);
+
+            if (att.Kind == "image")
+            {
+                try { OnImageAttachmentSaved?.Invoke(attachmentId, finalPath); } catch { }
+            }
+        }
+
+        /// <summary>
+        /// Streams <paramref name="url"/> to <paramref name="destination"/>, giving up past <paramref name="maxBytes"/>
+        /// (Stored = false, with the size where it is known) or once headers and body together pass <paramref name="timeout"/>:
+        /// HttpClient's own timeout ends at the headers.
+        /// </summary>
+        internal static async Task<(bool Stored, long? KnownSize)> DownloadCappedAsync(HttpClient http, string url, string destination,
+            long? declaredSize, long maxBytes, TimeSpan timeout, CancellationToken ct)
+        {
+            if (declaredSize > maxBytes) return (false, declaredSize);
+            using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            limit.CancelAfter(timeout);
+            try
+            {
+                using var resp = await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, limit.Token);
+                resp.EnsureSuccessStatusCode();
+                if (resp.Content.Headers.ContentLength > maxBytes) return (false, resp.Content.Headers.ContentLength);
+                await using var body = await resp.Content.ReadAsStreamAsync(limit.Token);
+                await using var file = new FileStream(destination, FileMode.Create, FileAccess.Write, FileShare.None);
+                var buffer = new byte[81920];
+                long total = 0;
+                int read;
+                while ((read = await body.ReadAsync(buffer, limit.Token)) > 0)
+                {
+                    total += read;
+                    if (total > maxBytes) return (false, null);
+                    await file.WriteAsync(buffer.AsMemory(0, read), limit.Token);
+                }
+                return (true, total);
+            }
+            catch (OperationCanceledException) when (limit.IsCancellationRequested && !ct.IsCancellationRequested)
+            {
+                throw new TimeoutException($"Attachment download did not finish within {timeout.TotalSeconds:0} s.");
+            }
+        }
+
+        private async Task SaveAttachmentRowAsync(string attachmentId, string messageId, HarvestedAttachment att,
+            string? localPath, long? size, string? sha256, CancellationToken ct)
+        {
             await db.WriteLock.WaitAsync(ct);
             try
             {
@@ -367,20 +421,15 @@ namespace Omnipotent.Services.Omniscience.Ingest
                 cmd.Parameters.AddWithValue("$msg", messageId);
                 cmd.Parameters.AddWithValue("$k", (object?)att.Kind ?? DBNull.Value);
                 cmd.Parameters.AddWithValue("$u", att.OriginalUrl);
-                cmd.Parameters.AddWithValue("$lp", finalPath);
+                cmd.Parameters.AddWithValue("$lp", (object?)localPath ?? DBNull.Value);
                 cmd.Parameters.AddWithValue("$m", (object?)att.Mime ?? DBNull.Value);
-                cmd.Parameters.AddWithValue("$s", size);
-                cmd.Parameters.AddWithValue("$h", hex);
+                cmd.Parameters.AddWithValue("$s", (object?)size ?? DBNull.Value);
+                cmd.Parameters.AddWithValue("$h", (object?)sha256 ?? DBNull.Value);
                 cmd.ExecuteNonQuery();
             }
             finally
             {
                 db.WriteLock.Release();
-            }
-
-            if (att.Kind == "image")
-            {
-                try { OnImageAttachmentSaved?.Invoke(attachmentId, finalPath); } catch { }
             }
         }
     }

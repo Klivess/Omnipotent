@@ -50,7 +50,7 @@ namespace Omnipotent.Tests.Omniscience
             for (int i = 0; i < 1000; i++) msgs.Add(($"mid{i}", now.AddDays(-100 - i % 200)));
             for (int i = 0; i < 1000; i++) msgs.Add(($"new{i}", now.AddDays(-(i % 80))));
 
-            var sample = PersonalityProfiler.StratifiedSample(msgs, 100);
+            var sample = PersonalityProfiler.StratifiedSample(msgs.OrderBy(m => m.SentAt).ToList(), m => m.SentAt, m => m.Content, 100);
             Assert.Equal(100, sample.Count);
             int recent = sample.Count(s => s.StartsWith("new"));
             int old = sample.Count(s => s.StartsWith("old"));
@@ -64,7 +64,7 @@ namespace Omnipotent.Tests.Omniscience
             // Person inactive for a year: budget must still fill from older eras.
             var now = DateTime.UtcNow;
             var msgs = Enumerable.Range(0, 500).Select(i => ($"old{i}", now.AddDays(-400 - i))).ToList();
-            var sample = PersonalityProfiler.StratifiedSample(msgs, 100);
+            var sample = PersonalityProfiler.StratifiedSample(msgs.OrderBy(m => m.Item2).ToList(), m => m.Item2, m => m.Item1, 100);
             Assert.Equal(100, sample.Count);
         }
 

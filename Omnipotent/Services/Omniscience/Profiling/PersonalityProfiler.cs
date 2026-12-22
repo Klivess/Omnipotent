@@ -27,7 +27,7 @@ namespace Omnipotent.Services.Omniscience.Profiling
 
         public async Task<bool> GenerateForPersonAsync(string personId, CancellationToken ct)
         {
-            int messageLimit = Math.Clamp(await service.GetIntOmniSetting("OmniscienceProfilerLLMMessageLimit", 200), 20, 500);
+            int messageLimit = Math.Clamp(await service.GetIntOmniSetting("OmniscienceProfilerLLMMessageLimit", 200), 20, ProfilePromptBuilder.MaxSampleMessages);
 
             // 1. Pull display name + handles.
             string displayName, handlesJoined;
@@ -70,21 +70,13 @@ namespace Omnipotent.Services.Omniscience.Profiling
             // 3. Sampled messages: stratified recent-heavy (≈50% last 90 days, 30% last year,
             //    20% lifetime) so the dossier reflects the *current* persona while older
             //    eras still provide historical context. Chronological order preserved.
-            var samples = new List<(string Content, DateTime SentAt)>();
+            List<string> trimmed;
             using (var conn = db.Open())
             {
                 var idents = AnalyticHelpers.GetPersonIdentityIds(conn, personId);
                 if (idents.Count == 0) return false;
-                string inC = string.Join(",", idents.Select((_, i) => "$i" + i));
-                using var cmd = conn.CreateCommand();
-                cmd.CommandText = $@"SELECT content, sent_at FROM messages
-                    WHERE author_identity_id IN ({inC}) AND content IS NOT NULL AND length(content) >= 10
-                    ORDER BY sent_at ASC";
-                int idx = 0; foreach (var i in idents) cmd.Parameters.AddWithValue("$i" + idx++, i);
-                using var r = cmd.ExecuteReader();
-                while (r.Read()) samples.Add((r.GetString(0), DateTimeOffset.FromUnixTimeMilliseconds(r.GetInt64(1)).UtcDateTime));
+                trimmed = SampleMessages(conn, idents, messageLimit, ct);
             }
-            var trimmed = StratifiedSample(samples, messageLimit);
 
             // 4. Social graph one-liner from social_graph module.
             var social = new List<string>();
@@ -348,39 +340,77 @@ namespace Omnipotent.Services.Omniscience.Profiling
         /// Recent-heavy stratified sampling: 50% from the last 90 days, 30% from the last
         /// year, 20% lifetime. Shortfalls in one stratum are redistributed to the others
         /// (a person inactive for 6 months still fills the budget from older eras).
+        /// Only the author index is read for the whole history; message text is fetched for
+        /// the picks alone. Returned oldest first.
         /// </summary>
-        internal static List<string> StratifiedSample(List<(string Content, DateTime SentAt)> msgs, int limit)
+        internal static List<string> SampleMessages(SqliteConnection conn, List<string> identityIds, int limit, CancellationToken ct = default)
         {
-            if (msgs.Count == 0) return new List<string>();
-            if (msgs.Count <= limit) return msgs.Select(m => m.Content).ToList();
+            var all = new List<(long Rowid, long SentAt)>();
+            using (var cmd = conn.CreateCommand())
+            {
+                cmd.CommandText = $"SELECT rowid, sent_at FROM messages WHERE author_identity_id IN ({AnalyticHelpers.BindInClause(cmd, "i", identityIds)})";
+                using var r = cmd.ExecuteReader();
+                while (r.Read()) all.Add((r.GetInt64(0), r.GetInt64(1)));
+            }
+            all.Sort((a, b) => a.SentAt != b.SentAt ? a.SentAt.CompareTo(b.SentAt) : a.Rowid.CompareTo(b.Rowid));
 
+            using var fetch = conn.CreateCommand();
+            fetch.CommandText = "SELECT content FROM messages WHERE rowid=$r AND length(content) >= 10";
+            var rowid = fetch.Parameters.Add("$r", SqliteType.Integer);
+            return StratifiedSample(all, x => DateTimeOffset.FromUnixTimeMilliseconds(x.SentAt).UtcDateTime, x =>
+            {
+                ct.ThrowIfCancellationRequested();
+                rowid.Value = x.Rowid;
+                return fetch.ExecuteScalar() as string;
+            }, limit);
+        }
+
+        /// <param name="items">Oldest first.</param>
+        /// <param name="load">The item's text, or null when it is not usable and a neighbour should stand in.</param>
+        internal static List<string> StratifiedSample<T>(IReadOnlyList<T> items, Func<T, DateTime> sentAt, Func<T, string?> load, int limit)
+        {
             var now = DateTime.UtcNow;
-            var recent = msgs.Where(m => (now - m.SentAt).TotalDays <= 90).ToList();
-            var mid = msgs.Where(m => (now - m.SentAt).TotalDays is > 90 and <= 365).ToList();
-            var old = msgs.Where(m => (now - m.SentAt).TotalDays > 365).ToList();
+            // Oldest first, so each stratum is one run of positions.
+            int midFrom = 0, recentFrom;
+            while (midFrom < items.Count && (now - sentAt(items[midFrom])).TotalDays > 365) midFrom++;
+            for (recentFrom = midFrom; recentFrom < items.Count && (now - sentAt(items[recentFrom])).TotalDays > 90;) recentFrom++;
+            int old = midFrom, mid = recentFrom - midFrom, recent = items.Count - recentFrom;
 
             int wantRecent = (int)(limit * 0.5), wantMid = (int)(limit * 0.3);
             int wantOld = limit - wantRecent - wantMid;
-            int takeRecent = Math.Min(wantRecent, recent.Count);
-            int takeMid = Math.Min(wantMid, mid.Count);
-            int takeOld = Math.Min(wantOld, old.Count);
+            int takeRecent = Math.Min(wantRecent, recent);
+            int takeMid = Math.Min(wantMid, mid);
+            int takeOld = Math.Min(wantOld, old);
             int leftover = limit - takeRecent - takeMid - takeOld;
             // Redistribute spare budget, newest strata first.
-            int spareRecent = Math.Min(leftover, recent.Count - takeRecent); takeRecent += spareRecent; leftover -= spareRecent;
-            int spareMid = Math.Min(leftover, mid.Count - takeMid); takeMid += spareMid; leftover -= spareMid;
-            takeOld += Math.Min(leftover, old.Count - takeOld);
+            int spareRecent = Math.Min(leftover, recent - takeRecent); takeRecent += spareRecent; leftover -= spareRecent;
+            int spareMid = Math.Min(leftover, mid - takeMid); takeMid += spareMid; leftover -= spareMid;
+            takeOld += Math.Min(leftover, old - takeOld);
 
-            var picked = new List<(string Content, DateTime SentAt)>();
-            void Stride(List<(string Content, DateTime SentAt)> source, int take)
+            var picked = new SortedDictionary<int, string>();
+            var tried = new HashSet<int>();
+            bool Try(int position)
             {
-                if (take <= 0 || source.Count == 0) return;
-                double step = (double)source.Count / take;
-                for (int i = 0; i < take; i++) picked.Add(source[(int)(i * step)]);
+                if (!tried.Add(position) || load(items[position]) is not { } text) return false;
+                picked[position] = text;
+                return true;
             }
-            Stride(old, takeOld);
-            Stride(mid, takeMid);
-            Stride(recent, takeRecent);
-            return picked.OrderBy(p => p.SentAt).Select(p => p.Content).ToList();
+            void Stride(int from, int count, int take)
+            {
+                if (take <= 0) return;
+                double step = (double)count / take;
+                for (int i = 0; i < take; i++)
+                {
+                    int end = i == take - 1 ? count : (int)((i + 1) * step);
+                    for (int j = (int)(i * step); j < end && !Try(from + j); j++) { }
+                }
+            }
+            Stride(0, old, takeOld);
+            Stride(midFrom, mid, takeMid);
+            Stride(recentFrom, recent, takeRecent);
+            // Steps that held nothing usable leave the sample short: fill it from whatever is left, newest first.
+            for (int i = items.Count - 1; i >= 0 && picked.Count < limit; i--) Try(i);
+            return picked.Values.ToList();
         }
     }
 }

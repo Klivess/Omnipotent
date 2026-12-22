@@ -16,6 +16,7 @@ namespace Omnipotent.Services.Omniscience.Replica
     {
         private const int VerbatimTurns = 12;
         private const int SummariseAfterNewRows = 12;
+        private const int MaxHistoryRows = 48;
         private readonly OmniscienceDb db;
 
         public ReplicaChatMemory(OmniscienceDb db) { this.db = db; }
@@ -27,24 +28,33 @@ namespace Omnipotent.Services.Omniscience.Replica
             await Task.Yield();
             using var conn = db.Open();
             string summary = "";
+            long watermark = 0;
             using (var chat = conn.CreateCommand())
             {
-                chat.CommandText = "SELECT COALESCE(summary,'') FROM replica_chats WHERE chat_id=$c";
+                chat.CommandText = "SELECT COALESCE(summary,''), COALESCE(summary_through_message_id,0) FROM replica_chats WHERE chat_id=$c";
                 chat.Parameters.AddWithValue("$c", chatId);
-                summary = cmdString(chat.ExecuteScalar());
+                using var chatReader = chat.ExecuteReader();
+                if (chatReader.Read())
+                {
+                    summary = chatReader.GetString(0);
+                    watermark = chatReader.GetInt64(1);
+                }
             }
 
             using var cmd = conn.CreateCommand();
+            // The last VerbatimTurns, plus every older turn the summary does not cover yet: a turn is always in
+            // one or the other. The cap only bites when compaction has been failing for a while.
             // message_id, not sent_at: immediate consecutive turns can share a millisecond.
-            cmd.CommandText = @"SELECT role, content FROM replica_chat_messages
+            cmd.CommandText = @"SELECT role, content, message_id FROM replica_chat_messages
                 WHERE chat_id=$c AND role IN ('user','assistant')
                 ORDER BY message_id DESC LIMIT $n";
             cmd.Parameters.AddWithValue("$c", chatId);
-            cmd.Parameters.AddWithValue("$n", VerbatimTurns);
+            cmd.Parameters.AddWithValue("$n", MaxHistoryRows);
             var history = new List<(string Role, string Content)>();
             using (var r = cmd.ExecuteReader())
             {
-                while (r.Read()) history.Add((r.GetString(0), r.GetString(1)));
+                while (r.Read() && (history.Count < VerbatimTurns || r.GetInt64(2) > watermark))
+                    history.Add((r.GetString(0), r.GetString(1)));
             }
             history.Reverse();
             return new MemoryState(summary, history);
@@ -79,7 +89,7 @@ namespace Omnipotent.Services.Omniscience.Replica
             var older = rows.Where(r => r.Id < cutoffId && r.Id > watermark).ToList();
             if (older.Count < SummariseAfterNewRows) return;
 
-            string prompt = BuildSummaryPrompt(previousSummary, older);
+            string prompt = BuildSummaryPrompt(previousSummary, older, out long summarisedThrough);
             var response = await OmniscienceLlm.AskAsync(llm, prompt,
                 "You compress an AI-simulation chat into durable interaction memory. " +
                 "Retain unresolved topics, references, preferences expressed by the user and commitments made in the chat. " +
@@ -95,7 +105,7 @@ namespace Omnipotent.Services.Omniscience.Replica
                 cmd.CommandText = @"UPDATE replica_chats SET summary=$s, summary_through_message_id=$w
                     WHERE chat_id=$c AND COALESCE(summary_through_message_id,0)=$expected";
                 cmd.Parameters.AddWithValue("$s", response.Response.Trim());
-                cmd.Parameters.AddWithValue("$w", cutoffId - 1);
+                cmd.Parameters.AddWithValue("$w", summarisedThrough);
                 cmd.Parameters.AddWithValue("$expected", watermark);
                 cmd.Parameters.AddWithValue("$c", chatId);
                 cmd.ExecuteNonQuery();
@@ -103,8 +113,10 @@ namespace Omnipotent.Services.Omniscience.Replica
             finally { db.WriteLock.Release(); }
         }
 
-        internal static string BuildSummaryPrompt(string previousSummary, IReadOnlyList<(long Id, string Role, string Content)> older)
+        /// <param name="throughId">The last turn that fitted the prompt; turns after it wait for the next compaction.</param>
+        internal static string BuildSummaryPrompt(string previousSummary, IReadOnlyList<(long Id, string Role, string Content)> older, out long throughId)
         {
+            throughId = 0;
             var sb = new StringBuilder();
             if (!string.IsNullOrWhiteSpace(previousSummary))
             {
@@ -120,12 +132,12 @@ namespace Omnipotent.Services.Omniscience.Replica
                 if (budget - line.Length < 0) break;
                 sb.AppendLine(line);
                 budget -= line.Length;
+                throughId = row.Id;
             }
             sb.AppendLine("Return only the updated compact memory.");
             return sb.ToString();
         }
 
         private static string Truncate(string? value, int max) => string.IsNullOrEmpty(value) || value.Length <= max ? value ?? "" : value[..max] + "…";
-        private static string cmdString(object? value) => value == null || value == DBNull.Value ? "" : value.ToString() ?? "";
     }
 }
