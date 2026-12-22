@@ -222,6 +222,151 @@ namespace Omnipotent.Tests.OmniTrader.AuditFixes.P049
             Assert.Empty(t212.HistoryCalls);
         }
 
+        // ── history that lags the book ────────────────────────────────────────────
+
+        private static JObject Partial(string id, decimal quantity, decimal filled, decimal price, DateTime created, string fillId = "a")
+        {
+            var row = Row(id, quantity, filled, price, created, fillId, "PARTIALLY_FILLED");
+            row["order"]!["filledQuantity"] = filled;
+            return row;
+        }
+
+        /// <summary>History catches up: the order's old row now says filled, with the last fill above it.</summary>
+        private static void Complete(FakeT212 t212, string id, decimal quantity, decimal lastFill, decimal price)
+        {
+            int at = t212.History.FindIndex(r => r["order"]!["id"]!.Value<string>() == id);
+            var old = t212.History[at];
+            var created = old["order"]!["createdAt"]!.Value<DateTime>();
+            t212.History[at] = Row(id, quantity, old["fill"]!["quantity"]!.Value<decimal>(), old["fill"]!["price"]!.Value<decimal>(), created, "a");
+            t212.History.Insert(at, Row(id, quantity, lastFill, price, created, "b"));
+        }
+
+        [Theory]
+        [InlineData(0, 0)]    // on the newest page both times
+        [InlineData(20, 40)]  // pushed off the newest page in between
+        [InlineData(49, 1)]   // the last row of the newest page, pushed off by one
+        [InlineData(120, 0)]  // on the third page
+        [InlineData(99, 1)]   // the last row of the second page, pushed on to the third
+        public async Task AnOrderOffTheBookIsReadAgainUntilHistoryHasItsLastFill(int rowsAbove, int newRows)
+        {
+            var t212 = new FakeT212();
+            t212.Book["7"] = Order("7", 100m, 0m, "NEW", t212.Now);
+            await t212.Ask("7");
+            t212.Book.Remove("7");
+            t212.Fillers(rowsAbove);
+            t212.History.Add(Partial("7", 100m, 40m, 10.50m, t212.Now));
+            t212.Fillers(100, firstId: 700_000);
+
+            VenueOrderSnapshot? partial = null;
+            for (int pass = 0; pass < 2 && partial == null; pass++) { partial = await t212.Ask("7"); t212.NextPass(); }
+            Assert.Equal(40m, partial!.FilledQuantity);
+            Assert.Equal(OrderStatus.PartiallyFilled, partial.Status);
+
+            Complete(t212, "7", 100m, 60m, 10.00m);
+            for (int i = 0; i < newRows; i++) t212.History.Insert(0, Row((600_000 + i).ToString(), 1m, 1m, 5m, t212.Now));
+            int before = t212.HistoryCalls.Count;
+            var order = await t212.Ask("7");
+
+            Assert.Equal(OrderStatus.Filled, order!.Status);
+            Assert.Equal(100m, order.FilledQuantity);
+            Assert.Equal(10.20m, order.AverageFillPrice);
+            Assert.InRange(t212.HistoryCalls.Count - before, 1, 3);
+        }
+
+        [Fact]
+        public async Task AFilledRowWhoseLastFillIsMissingIsReadAgainOnItsOwnPage()
+        {
+            var t212 = new FakeT212();
+            t212.Fillers(70);
+            t212.History.Add(Row("7", 100m, 40m, 10.50m, t212.Now.AddDays(-2), "a"));
+            t212.Fillers(60, firstId: 700_000);
+            Assert.Null(await t212.Ask("7")); // reads to the end of history
+
+            t212.NextPass();
+            Complete(t212, "7", 100m, 60m, 10.00m);
+            Assert.Equal(10.20m, (await t212.Ask("7"))!.AverageFillPrice);
+        }
+
+        [Theory]
+        [InlineData(49)] // its newest fill ends the newest page
+        [InlineData(99)] // its newest fill ends the second page
+        public async Task FillsThatCrossOntoAPageAlreadyReadAreFound(int rowsAbove)
+        {
+            var t212 = new FakeT212();
+            t212.Fillers(rowsAbove);
+            t212.History.Add(Row("7", 100m, 40m, 10.50m, t212.Now.AddDays(-2), "a"));
+            t212.Fillers(40, firstId: 700_000);
+            Assert.Null(await t212.Ask("7")); // reads to the end of history
+
+            t212.History.Insert(rowsAbove, Row("7", 100m, 30m, 10.00m, t212.Now.AddDays(-2), "b"));
+            t212.History.Insert(rowsAbove, Row("7", 100m, 30m, 10.00m, t212.Now.AddDays(-2), "c"));
+            VenueOrderSnapshot? order = null;
+            for (int pass = 0; pass < 2 && order == null; pass++) { t212.NextPass(); order = await t212.Ask("7"); }
+
+            Assert.Equal(100m, order!.FilledQuantity);
+            Assert.Equal(10.20m, order.AverageFillPrice);
+        }
+
+        [Fact]
+        public async Task HistoryShowingLessThanTheBookOnceDidIsHeldBack()
+        {
+            var t212 = new FakeT212();
+            t212.Book["7"] = Order("7", 100m, 60m, "PARTIALLY_FILLED", t212.Now);
+            t212.Book["7"]["filledValue"] = 600m;
+            Assert.Equal(60m, (await t212.Ask("7"))!.FilledQuantity);
+
+            t212.Book.Remove("7");
+            t212.History.Add(Partial("7", 100m, 40m, 10.50m, t212.Now));
+            for (int pass = 0; pass < 2; pass++) { Assert.Null(await t212.Ask("7")); t212.NextPass(); }
+
+            Complete(t212, "7", 100m, 60m, 10.00m);
+            Assert.Equal(100m, (await t212.Ask("7"))!.FilledQuantity);
+        }
+
+        [Fact]
+        public async Task AnUnknownSubmissionFoundPartFilledIsFollowedToItsLastFill()
+        {
+            var t212 = new FakeT212 { SubmitStatus = HttpStatusCode.BadGateway };
+            await Submit(t212, "OTREF", 100m);
+            t212.History.Add(Partial("7", 100m, 40m, 10.50m, t212.Now));
+            Assert.Equal(40m, (await t212.Ask("OTREF"))!.FilledQuantity);
+
+            t212.NextPass();
+            Assert.Equal(40m, (await t212.Ask("7"))!.FilledQuantity);
+            Complete(t212, "7", 100m, 60m, 10.00m);
+            t212.NextPass();
+            Assert.Equal(100m, (await t212.Ask("7"))!.FilledQuantity);
+
+            // A final, priced answer lasts.
+            int calls = t212.HistoryCalls.Count;
+            t212.NextPass();
+            Assert.Equal(100m, (await t212.Ask("7"))!.FilledQuantity);
+            Assert.Equal(calls, t212.HistoryCalls.Count);
+        }
+
+        [Fact]
+        public async Task OrdersStuckPartFilledAndOrdersNotYetFoundDoNotStarveEachOther()
+        {
+            var t212 = new FakeT212();
+            t212.Fillers(60);
+            t212.History.Add(Partial("1", 100m, 40m, 10.50m, t212.Now.AddDays(-2)));
+            t212.Fillers(60, firstId: 700_000);
+            t212.History.Add(Partial("2", 100m, 40m, 10.50m, t212.Now.AddDays(-3)));
+            t212.Fillers(400, firstId: 710_000);
+            t212.History.Add(Row("3", 2m, 2m, 7m, t212.Now.AddDays(-30)));
+
+            var answered = new Dictionary<string, int> { ["1"] = 0, ["2"] = 0, ["3"] = 0 };
+            for (int pass = 0; pass < 14; pass++)
+            {
+                int before = t212.HistoryCalls.Count;
+                foreach (var id in answered.Keys.ToList()) if (await t212.Ask(id) != null) answered[id]++;
+                Assert.InRange(t212.HistoryCalls.Count - before, 0, 3);
+                t212.NextPass();
+            }
+
+            Assert.True(answered.Values.All(n => n >= 3), string.Join(", ", answered));
+        }
+
         // ── one shared walk ───────────────────────────────────────────────────────
 
         [Fact]

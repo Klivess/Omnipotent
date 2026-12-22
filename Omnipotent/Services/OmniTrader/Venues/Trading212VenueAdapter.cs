@@ -61,9 +61,15 @@ namespace Omnipotent.Services.OmniTrader.Venues
         private readonly SemaphoreSlim historyLock = new(1, 1);
         private DateTime passStartedUtc;
         private int passPages;
+        private int passRechecks;
         private HistoryCursor newestPage = new(null, DateTime.MaxValue, DateTime.MinValue);
         private HistoryCursor walk = new(null, DateTime.MaxValue, DateTime.MinValue);
         private DateTime historyRefusedUntilUtc;
+
+        // An order whose row is not its last word yet has its page read again, which must neither
+        // starve the walk nor be starved by it: whichever was asked for lately keeps one page a pass.
+        private static readonly TimeSpan AskedLately = TimeSpan.FromMinutes(15);
+        private DateTime walkAskedUtc;
 
         /// <summary>How far a read of history has got: the page that comes next (null at the end), the
         /// age of the last row read, and when the newest page it started from was read.</summary>
@@ -74,9 +80,9 @@ namespace Omnipotent.Services.OmniTrader.Venues
 
         // The filled quantity an order last showed on the book (or LeftBook), and since when. Pages
         // read before that change prove nothing about it. An order first asked about after a restart
-        // counts as unchanged since before the first page.
+        // counts as unchanged since before the first page. Most is the largest fill it ever showed.
         private const decimal LeftBook = -1m;
-        private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (decimal Filled, DateTime SinceUtc)> bookStates = new();
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (decimal Filled, DateTime SinceUtc, decimal Most)> bookStates = new();
 
         // T212 takes no client reference, so a submission whose outcome is unknown can only be found
         // again by what it asked for. Held from just before the POST until it is proven either way.
@@ -418,8 +424,8 @@ namespace Omnipotent.Services.OmniTrader.Venues
 
         /// <summary>Record what the book says about an order; returns when it last changed.</summary>
         private DateTime NoteBookState(string id, decimal filled)
-            => bookStates.AddOrUpdate(id, _ => (filled, DateTime.MinValue),
-                (_, known) => known.Filled == filled ? known : (filled, clock())).SinceUtc;
+            => bookStates.AddOrUpdate(id, _ => (filled, DateTime.MinValue, filled),
+                (_, known) => known.Filled == filled ? known : (filled, clock(), Math.Max(known.Most, filled))).SinceUtc;
 
         /// <summary>
         /// The book reports filled quantities but not always a price. A fill passed on without one is
@@ -445,15 +451,79 @@ namespace Omnipotent.Services.OmniTrader.Venues
         private bool InHistory(string id) { lock (historyOrders) return historyOrders.ContainsKey(id); }
 
         /// <summary>What the pages read so far prove about an order: its final outcome, or a fill of at
-        /// least the quantity the book reported, or the row as it stood after the order left the book.</summary>
+        /// least the quantity the book reported. History can lag the book, so any other row counts only
+        /// in the pass that read it, and is read again by the next; one showing less than the book once
+        /// did is held back, as passing it on would have the difference booked twice.</summary>
         private VenueOrderSnapshot? KnownFromHistory(string id, DateTime sinceUtc, decimal minFilled)
         {
             lock (historyOrders)
             {
-                if (!historyOrders.TryGetValue(id, out var known) || known.Resolve() is not { } order) return null;
-                if (order.FilledQuantity < minFilled) return null;
-                return IsFinal(order.Status) || minFilled > 0m || known.ReadUtc >= sinceUtc ? order : null;
+                if (!historyOrders.TryGetValue(id, out var known)) return null;
+                known.AskedUtc = clock();
+                if (known.Resolve() is not { } order || order.FilledQuantity < minFilled) return null;
+                if (IsFinal(order.Status) || minFilled > 0m) { known.AskedUtc = default; return order; }
+                if (bookStates.TryGetValue(id, out var book) && order.FilledQuantity < book.Most) return null;
+                return known.ReadUtc >= sinceUtc && clock() - known.ReadUtc <= HistoryPass ? order : null;
             }
+        }
+
+        /// <summary>True when the order's row was last read before the current newest page and is not on
+        /// it, so its own page has to be read again, or when missing fills may be on the page after.</summary>
+        private bool NeedsRecheck(HistoryOrder order)
+            => order.ReadUtc < newestPage.StartedUtc || (order.RestOnPage != null && order.Resolve() == null);
+
+        private bool NeedsRecheck(string id)
+        {
+            lock (historyOrders) return historyOrders.TryGetValue(id, out var known) && NeedsRecheck(known);
+        }
+
+        /// <summary>The order whose row has gone unread longest, of those asked for lately.</summary>
+        private HistoryOrder? NextRecheck()
+        {
+            lock (historyOrders)
+                return historyOrders.Values
+                    .Where(o => clock() - o.AskedUtc <= AskedLately && NeedsRecheck(o))
+                    .MinBy(o => o.ReadUtc);
+        }
+
+        /// <summary>Read the page that held the most overdue row. If the row has moved down since, the
+        /// next recheck looks one page further, and starts below the newest page after the last one.</summary>
+        private async Task<bool> TryRecheckAsync(CancellationToken ct)
+        {
+            StartPassIfDue();
+            if (passRechecks > 0 && clock() - walkAskedUtc <= AskedLately) return false;
+            if (NextRecheck() is not { } order) return false;
+            string? rest;
+            lock (historyOrders) rest = order.Resolve() == null ? order.RestOnPage : null;
+            if ((rest ?? order.Page ?? newestPage.NextPage) is not { } page) return false;
+            HistoryCursor? read;
+            try { read = await TryReadHistoryPageAsync(page, ct); }
+            catch (Trading212ApiException ex) when (ex.Status is HttpStatusCode.BadRequest or HttpStatusCode.NotFound)
+            {
+                // The page's address is no longer good; look for the row from the top instead.
+                order.Page = order.RestOnPage = null;
+                throw;
+            }
+            if (read == null) return false;
+            passRechecks++;
+            lock (historyOrders)
+            {
+                if (rest == null) order.Page = order.ReadUtc >= read.StartedUtc ? page : read.NextPage;
+                // Not on the page after either, so the next recheck starts at its newest row again.
+                else if (order.RestOnPage == rest) order.RestOnPage = null;
+            }
+            return true;
+        }
+
+        /// <summary>Read the next page of the shared walk, leaving a page for a recheck that is due.</summary>
+        private async Task<bool> TryWalkAsync(string page, CancellationToken ct)
+        {
+            StartPassIfDue();
+            walkAskedUtc = clock();
+            if (passPages == HistoryPagesPerPass - 1 && passRechecks == 0 && NextRecheck() != null) return false;
+            if (await TryReadHistoryPageAsync(page, ct) is not { } read) return false;
+            walk = read with { StartedUtc = walk.StartedUtc };
+            return true;
         }
 
         /// <summary>
@@ -465,18 +535,31 @@ namespace Omnipotent.Services.OmniTrader.Venues
             await historyLock.WaitAsync(ct);
             try
             {
+                bool walked = false;
                 while (true)
                 {
-                    if (KnownFromHistory(id, sinceUtc, minFilled) is { } found) return found;
-                    string? page = NewestHistoryPage;
-                    if (NewestPageIsCurrent(sinceUtc))
+                    if (KnownFromHistory(id, sinceUtc, minFilled) is { } found)
+                    {
+                        // Found by the walk, so the walk is no longer waited for on its account.
+                        if (walked) walkAskedUtc = default;
+                        return found;
+                    }
+                    if (!NewestPageIsCurrent(sinceUtc))
+                    {
+                        if (await TryReadHistoryPageAsync(NewestHistoryPage, ct) == null) return null;
+                    }
+                    else if (NeedsRecheck(id))
+                    {
+                        if (!await TryRecheckAsync(ct)) return null;
+                    }
+                    else
                     {
                         // An order that changed a moment ago belongs on the newest page. If it is not
                         // there yet, older pages will not have it; the next pass reads the newest again.
                         if (clock() - sinceUtc < HistoryPass && !InHistory(id)) return null;
-                        page = NextWalkPage(sinceUtc);
+                        if (NextWalkPage(sinceUtc) is not { } page || !await TryWalkAsync(page, ct)) return null;
+                        walked = true;
                     }
-                    if (page == null || !await TryReadHistoryPageAsync(page, ct)) return null;
                 }
             }
             finally { historyLock.Release(); }
@@ -491,14 +574,14 @@ namespace Omnipotent.Services.OmniTrader.Venues
             {
                 while (true)
                 {
-                    string? page = NewestHistoryPage;
-                    if (NewestPageIsCurrent(sinceUtc))
+                    if (!NewestPageIsCurrent(sinceUtc))
                     {
-                        if (newestPage.OldestUtc < oldestUtc) return true;
-                        page = NextWalkPage(sinceUtc);
-                        if (page == null || walk.OldestUtc < oldestUtc) return true;
+                        if (await TryReadHistoryPageAsync(NewestHistoryPage, ct) == null) return HistoryRefused;
+                        continue;
                     }
-                    if (!await TryReadHistoryPageAsync(page, ct)) return HistoryRefused;
+                    if (newestPage.OldestUtc < oldestUtc) return true;
+                    if (NextWalkPage(sinceUtc) is not { } page || walk.OldestUtc < oldestUtc) return true;
+                    if (!await TryWalkAsync(page, ct)) return HistoryRefused;
                 }
             }
             finally { historyLock.Release(); }
@@ -517,13 +600,18 @@ namespace Omnipotent.Services.OmniTrader.Venues
             return walk.NextPage;
         }
 
-        /// <summary>Read one page of history into <see cref="historyOrders"/>. False when this pass has
-        /// used its pages or the key may not read history.</summary>
-        private async Task<bool> TryReadHistoryPageAsync(string path, CancellationToken ct)
+        private void StartPassIfDue()
         {
-            if (HistoryRefused) return false;
-            if (clock() - passStartedUtc > HistoryPass) { passStartedUtc = clock(); passPages = 0; }
-            if (passPages >= HistoryPagesPerPass) return false;
+            if (clock() - passStartedUtc > HistoryPass) { passStartedUtc = clock(); passPages = 0; passRechecks = 0; }
+        }
+
+        /// <summary>Read one page of history into <see cref="historyOrders"/>. Null when this pass has
+        /// used its pages or the key may not read history.</summary>
+        private async Task<HistoryCursor?> TryReadHistoryPageAsync(string path, CancellationToken ct)
+        {
+            if (HistoryRefused) return null;
+            StartPassIfDue();
+            if (passPages >= HistoryPagesPerPass) return null;
             passPages++;
 
             await PaceAsync(path, ct);
@@ -539,7 +627,7 @@ namespace Omnipotent.Services.OmniTrader.Venues
                 historyRefusedUntilUtc = clock() + HistoryRefusalHold;
                 MarkFailed("t212-history", "This Trading 212 key cannot read order history (403), so orders that have left the "
                     + "book cannot be confirmed or booked. Give the key the history:orders scope, then use Reconnect venues.");
-                return false;
+                return null;
             }
             NoteOutcome(response, described);
             if (!response.IsSuccessStatusCode)
@@ -553,7 +641,7 @@ namespace Omnipotent.Services.OmniTrader.Venues
             var body = string.IsNullOrWhiteSpace(text) ? null : JObject.Parse(text);
             bool meetsKnown;
             DateTime oldest;
-            lock (historyOrders) (meetsKnown, oldest) = ReadHistoryPage(body, historyOrders, readUtc);
+            lock (historyOrders) (meetsKnown, oldest) = ReadHistoryPage(body, historyOrders, readUtc, path == NewestHistoryPage ? null : path);
             var cursor = new HistoryCursor(NextHistoryPath(body), oldest, readUtc);
             if (path == NewestHistoryPage)
             {
@@ -561,8 +649,7 @@ namespace Omnipotent.Services.OmniTrader.Venues
                 // More new rows than one page holds: walk down again rather than leave a gap.
                 if (walk.StartedUtc == default || (!meetsKnown && cursor.NextPage != null)) walk = cursor;
             }
-            else walk = cursor with { StartedUtc = walk.StartedUtc };
-            return true;
+            return cursor;
         }
 
         /// <summary>
@@ -630,10 +717,11 @@ namespace Omnipotent.Services.OmniTrader.Venues
         /// order filled in parts spans several rows and possibly several pages. Returns whether the page
         /// reached rows that were known before it, and the age of its last row.
         /// </summary>
-        internal static (bool MeetsKnown, DateTime OldestUtc) ReadHistoryPage(JObject? response, Dictionary<string, HistoryOrder> orders, DateTime readUtc)
+        internal static (bool MeetsKnown, DateTime OldestUtc) ReadHistoryPage(JObject? response, Dictionary<string, HistoryOrder> orders, DateTime readUtc, string? page = null)
         {
             bool meetsKnown = false;
             var oldest = DateTime.MinValue;
+            HistoryOrder? last = null;
             foreach (var item in response?["items"] as JArray ?? new JArray())
             {
                 if ((item["order"] as JObject ?? item as JObject) is not { } order) continue;
@@ -641,10 +729,15 @@ namespace Omnipotent.Services.OmniTrader.Venues
                 if (string.IsNullOrWhiteSpace(id)) continue;
 
                 var row = ToHistoryRow(id!, order);
-                if (!orders.TryGetValue(id!, out var known)) orders[id!] = known = new HistoryOrder(row);
+                if (!orders.TryGetValue(id!, out var known)) orders[id!] = known = new HistoryOrder(row) { Page = page };
+                // A row that was on the newest page can only move to the pages just below it.
+                if (page == null) known.Page = null;
+                known.RestOnPage = null;
+                last = known;
                 meetsKnown |= known.Add(row, order, item["fill"] as JObject, readUtc);
                 oldest = row.CreatedUtc ?? DateTime.MaxValue;
             }
+            if (last != null) last.RestOnPage = NextHistoryPath(response);
             return (meetsKnown, oldest);
         }
 
@@ -684,6 +777,12 @@ namespace Omnipotent.Services.OmniTrader.Venues
 
             public VenueOrderSnapshot Row { get; private set; } = row;
             public DateTime ReadUtc { get; private set; }
+            /// <summary>The page to read for its newest row; null for the one below the newest page.</summary>
+            public string? Page { get; set; }
+            /// <summary>The page after, when its rows ran to the end of a page and may go on there.</summary>
+            public string? RestOnPage { get; set; }
+            /// <summary>When it was last asked for without a lasting answer.</summary>
+            public DateTime AskedUtc { get; set; }
 
             /// <summary>Fold in one row. True when that row had been read before.</summary>
             public bool Add(VenueOrderSnapshot latest, JObject order, JObject? fill, DateTime readUtc)
