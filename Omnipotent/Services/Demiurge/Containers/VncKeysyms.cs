@@ -15,6 +15,11 @@ namespace Omnipotent.Services.Demiurge.Containers
             return 0x01000000u + c;                    // X11 Unicode rule
         }
 
+        /// <summary>A whole Unicode scalar. Text must be walked by rune, not by char: a character
+        /// outside the BMP (an emoji) is two UTF-16 surrogates, and each alone is no keysym.</summary>
+        public static uint FromRune(System.Text.Rune r)
+            => r.IsBmp ? FromChar((char)r.Value) : 0x01000000u + (uint)r.Value;
+
         public const uint BackSpace = 0xFF08;
         public const uint Tab = 0xFF09;
         public const uint Return = 0xFF0D;

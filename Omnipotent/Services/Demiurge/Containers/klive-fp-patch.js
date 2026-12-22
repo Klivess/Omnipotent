@@ -71,27 +71,51 @@
       try { CtxProto.getImageData.toString = () => "function getImageData() { [native code] }"; } catch (e) {}
 
       const CanvasProto = self.HTMLCanvasElement && HTMLCanvasElement.prototype;
-      const perturbSelf = (canvas) => {
+      // Exports are perturbed on a scratch copy, never written back: writing the tweak into the
+      // live canvas shifted the same pixels again on every export, so two toDataURL calls hashed
+      // differently and an app's own image drifted. Only canvases the page gave a 2D context are
+      // touched; asking a fresh canvas for "2d" would block it from ever getting WebGL.
+      const has2d = new WeakSet();
+      if (CanvasProto && CanvasProto.getContext) {
+        const origGetContext = CanvasProto.getContext;
+        CanvasProto.getContext = function (...args) {
+          const ctx = origGetContext.apply(this, args);
+          try { if (ctx && args[0] === "2d") has2d.add(this); } catch (e) {}
+          return ctx;
+        };
+        try { Object.defineProperty(CanvasProto.getContext, "name", { value: "getContext" }); } catch (e) {}
+        try { Object.defineProperty(CanvasProto.getContext, "length", { value: origGetContext.length }); } catch (e) {}
+        try { CanvasProto.getContext.toString = () => "function getContext() { [native code] }"; } catch (e) {}
+      }
+      const perturbedCopy = (canvas) => {
         try {
           const w = canvas.width, h = canvas.height;
-          if (w > 0 && h > 0 && w * h <= 4_000_000) {
-            const ctx = canvas.getContext("2d");
-            if (ctx) {
-              const img = origGetImageData.call(ctx, 0, 0, w, h);
-              tweak(img.data);
-              ctx.putImageData(img, 0, 0);
-            }
-          }
-        } catch (e) {}
+          if (!has2d.has(canvas) || !(w > 0 && h > 0 && w * h <= 4_000_000)) return null;
+          const copy = document.createElement("canvas");
+          copy.width = w; copy.height = h;
+          const source = canvas.getContext("2d");
+          const attributes = source && source.getContextAttributes ? source.getContextAttributes() : {};
+          const copyCtx = copy.getContext("2d", { colorSpace: attributes.colorSpace || "srgb" });
+          if (!copyCtx) return null;
+          copyCtx.drawImage(canvas, 0, 0);
+          const img = origGetImageData.call(copyCtx, 0, 0, w, h);
+          tweak(img.data);
+          copyCtx.putImageData(img, 0, 0);
+          return copy;
+        } catch (e) { return null; }
       };
       if (CanvasProto && CanvasProto.toDataURL) {
         const origToDataURL = CanvasProto.toDataURL;
-        CanvasProto.toDataURL = function (...args) { perturbSelf(this); return origToDataURL.apply(this, args); };
+        CanvasProto.toDataURL = function (...args) {
+          return origToDataURL.apply(perturbedCopy(this) || this, args);
+        };
         try { CanvasProto.toDataURL.toString = () => "function toDataURL() { [native code] }"; } catch (e) {}
       }
       if (CanvasProto && CanvasProto.toBlob) {
         const origToBlob = CanvasProto.toBlob;
-        CanvasProto.toBlob = function (...args) { perturbSelf(this); return origToBlob.apply(this, args); };
+        CanvasProto.toBlob = function (...args) {
+          return origToBlob.apply(perturbedCopy(this) || this, args);
+        };
         try { CanvasProto.toBlob.toString = () => "function toBlob() { [native code] }"; } catch (e) {}
       }
     }

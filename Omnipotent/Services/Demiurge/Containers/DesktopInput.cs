@@ -42,6 +42,7 @@ namespace Omnipotent.Services.Demiurge.Containers
         private readonly ComputerDaemonClient daemon;
         private int pointerX;
         private int pointerY;
+        private readonly object held = new();
         private readonly HashSet<string> heldKeys = new(StringComparer.OrdinalIgnoreCase);
         private readonly HashSet<int> heldButtons = new();
 
@@ -114,8 +115,7 @@ namespace Omnipotent.Services.Demiurge.Containers
         {
             pointerX = ClampX(x);
             pointerY = ClampY(y);
-            await PlayAsync(new() { DesktopInputEvent.Move(pointerX, pointerY), DesktopInputEvent.Down(button) }, ct);
-            heldButtons.Add(button);
+            await PressAsync(new() { DesktopInputEvent.Move(pointerX, pointerY), DesktopInputEvent.Down(button) }, () => heldButtons.Add(button), ct);
         }
 
         public async Task MouseUpAsync(int x, int y, int button = 1, CancellationToken ct = default)
@@ -123,7 +123,7 @@ namespace Omnipotent.Services.Demiurge.Containers
             pointerX = ClampX(x);
             pointerY = ClampY(y);
             await PlayAsync(new() { DesktopInputEvent.Move(pointerX, pointerY), DesktopInputEvent.Up(button) }, ct);
-            heldButtons.Remove(button);
+            lock (held) heldButtons.Remove(button);
         }
 
         public Task ClickAsync(int x, int y, int button = 1, int clicks = 1, CancellationToken ct = default)
@@ -176,26 +176,35 @@ namespace Omnipotent.Services.Demiurge.Containers
         public Task KeyChordAsync(string chord, int holdMs = 55, int repeats = 1, CancellationToken ct = default) =>
             PlayAsync(new() { DesktopInputEvent.Key(chord, Math.Clamp(holdMs, 1, 1000), Math.Clamp(repeats, 1, 50)) }, ct);
 
-        public async Task KeyDownAsync(string key, CancellationToken ct = default)
+        public Task KeyDownAsync(string key, CancellationToken ct = default) =>
+            PressAsync(new() { DesktopInputEvent.KeyDown(key) }, () => heldKeys.Add(key), ct);
+
+        /// <summary>A press cancelled half-way may still have reached the display, so it is recorded
+        /// as held too; one the daemon refused was never pressed.</summary>
+        private async Task PressAsync(List<DesktopInputEvent> events, Action record, CancellationToken ct)
         {
-            await PlayAsync(new() { DesktopInputEvent.KeyDown(key) }, ct);
-            heldKeys.Add(key);
+            try { await PlayAsync(events, ct); }
+            catch (OperationCanceledException) { lock (held) record(); throw; }
+            lock (held) record();
         }
 
         public async Task KeyUpAsync(string key, CancellationToken ct = default)
         {
             await PlayAsync(new() { DesktopInputEvent.KeyUp(key) }, ct);
-            heldKeys.Remove(key);
+            lock (held) heldKeys.Remove(key);
         }
 
         public async Task ReleaseAllAsync(CancellationToken ct = default)
         {
             var events = new List<DesktopInputEvent>();
-            foreach (int button in heldButtons) events.Add(DesktopInputEvent.Up(button));
-            foreach (string key in new[] { "shift", "ctrl", "alt", "super" }.Concat(heldKeys).Distinct(StringComparer.OrdinalIgnoreCase))
-                events.Add(DesktopInputEvent.KeyUp(key));
-            heldButtons.Clear();
-            heldKeys.Clear();
+            lock (held)
+            {
+                foreach (int button in heldButtons) events.Add(DesktopInputEvent.Up(button));
+                foreach (string key in new[] { "shift", "ctrl", "alt", "super" }.Concat(heldKeys).Distinct(StringComparer.OrdinalIgnoreCase))
+                    events.Add(DesktopInputEvent.KeyUp(key));
+                heldButtons.Clear();
+                heldKeys.Clear();
+            }
             try { await PlayAsync(events, ct); } catch { /* releasing is best effort by definition */ }
         }
     }
