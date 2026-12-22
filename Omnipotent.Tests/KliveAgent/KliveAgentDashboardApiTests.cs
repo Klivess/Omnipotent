@@ -10,15 +10,19 @@ public class KliveAgentDashboardApiTests
     [Fact]
     public void BuildFlatSummary_IncludesTodaysMessageTokenIterationAndCostTotals()
     {
-        var stats = new KliveAgentStats(Path.Combine(
-            Path.GetTempPath(), "omnipotent-tests", Guid.NewGuid().ToString("N"), "stats.json"));
+        // The stats read the clock themselves, so take the reading again if midnight UTC fell inside it.
+        AgentStatsSummary summary;
+        DateTime day;
+        do
+        {
+            day = DateTime.UtcNow.Date;
+            var stats = new KliveAgentStats(TestRunData.NewPath("stats.json"));
+            stats.Record(promptTokens: 1_000, completionTokens: 2_000, iterations: 3, scripts: 1, scriptFailures: 0);
+            stats.Record(promptTokens: 3_000, completionTokens: 4_000, iterations: 4, scripts: 2, scriptFailures: 1);
+            summary = stats.BuildFlatSummary();
+        } while (DateTime.UtcNow.Date != day);
 
-        stats.Record(promptTokens: 1_000, completionTokens: 2_000, iterations: 3, scripts: 1, scriptFailures: 0);
-        stats.Record(promptTokens: 3_000, completionTokens: 4_000, iterations: 4, scripts: 2, scriptFailures: 1);
-
-        AgentStatsSummary summary = stats.BuildFlatSummary();
-
-        Assert.Equal(DateTime.UtcNow.ToString("yyyy-MM-dd"), summary.TodayUtcDate);
+        Assert.Equal(day.ToString("yyyy-MM-dd"), summary.TodayUtcDate);
         Assert.Equal(2, summary.TodayMessages);
         Assert.Equal(4_000, summary.TodayPromptTokens);
         Assert.Equal(6_000, summary.TodayCompletionTokens);
@@ -30,8 +34,7 @@ public class KliveAgentDashboardApiTests
     [Fact]
     public void PerformanceSummary_RecordsStageCallsAndContentFreeRecentRuns()
     {
-        var stats = new KliveAgentStats(Path.Combine(
-            Path.GetTempPath(), "omnipotent-tests", Guid.NewGuid().ToString("N"), "stats.json"));
+        var stats = new KliveAgentStats(TestRunData.NewPath("stats.json"));
         var run = new KliveAgentPerformance { Outcome = "completed" };
         run.Add("model", 800);
         run.Add("model", 1200);

@@ -9,8 +9,12 @@ namespace Omnipotent.Tests.Demiurge
     /// build + the ForceWake unit below; the timing loop itself isn't unit-tested.
     /// </summary>
     [Collection("DemiurgeSerial")]
-    public class StewardWatchdogTests
+    public class StewardWatchdogTests : IDisposable
     {
+        // Gates these tests leave unanswered: their waits end with the test.
+        private readonly CancellationTokenSource gateWaits = new();
+        public void Dispose() => gateWaits.Cancel();
+
         private static (DemiurgeService svc, string pid) NewStewardService()
         {
             // A Demiurge service far enough constructed for the watchdog's read-only diagnosis:
@@ -166,7 +170,7 @@ namespace Omnipotent.Tests.Demiurge
                 .SetValue(svc, new StewardGateManager(svc.EventLog, _ => { }));
             Wake(svc, pid, DateTime.UtcNow.AddHours(-2)); // stale by the heartbeat rule
             _ = svc.Gates.OpenGateAndWaitAsync(
-                new StewardGate { StewardID = pid, Kind = "money", Title = "Spend $50" }, CancellationToken.None);
+                new StewardGate { StewardID = pid, Kind = "money", Title = "Spend $50" }, gateWaits.Token);
             await Task.Delay(20);
             var wd = new StewardWatchdog(svc, _ => { });
             Assert.Null(wd.Diagnose(svc.Store.GetSteward(pid)!));
@@ -220,7 +224,7 @@ namespace Omnipotent.Tests.Demiurge
 
             // Open a pending "plan" gate (never resolved) — the Commander is blocked here.
             _ = svc.Gates.OpenGateAndWaitAsync(
-                new StewardGate { StewardID = pid, Kind = "plan", Title = "Grand Plan v1" }, CancellationToken.None);
+                new StewardGate { StewardID = pid, Kind = "plan", Title = "Grand Plan v1" }, gateWaits.Token);
             await Task.Delay(20);
 
             var wd = new StewardWatchdog(svc, _ => { });

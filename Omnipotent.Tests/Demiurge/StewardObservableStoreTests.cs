@@ -3,8 +3,7 @@ using Omnipotent.Services.Demiurge;
 namespace Omnipotent.Tests.Demiurge
 {
     /// <summary>
-    /// Observable store tests run against the test bin's SavedData directory (OmniPaths roots
-    /// under AppDomain.BaseDirectory). Each test uses a unique Steward ID so runs are isolated.
+    /// Observable store tests run against this test run's own data folder (<see cref="TestRunData"/>). Each test uses a unique Steward ID so runs are isolated.
     /// The store is multi-writer (Commander + sub-agents adjust concurrently), hence the
     /// shared-instance concurrency test.
     /// </summary>

@@ -467,13 +467,14 @@ public class PromptPrefixStabilityTests
         // prompts tell it to do.
         string pid = "prefix-approvals-" + Guid.NewGuid().ToString("N");
         var gates = new StewardGateManager(new StewardEventLogStore(_ => { }), _ => { });
+        using var gateWaits = new CancellationTokenSource();
 
         var pending = new StewardGate
         {
             GateID = Guid.NewGuid().ToString("N"), StewardID = pid,
             Title = "Buy the domain?", Description = "costs $12", Kind = "money",
         };
-        _ = gates.OpenGateAndWaitAsync(pending, CancellationToken.None);
+        _ = gates.OpenGateAndWaitAsync(pending, gateWaits.Token);
 
         var resolved = new StewardGate
         {
@@ -489,5 +490,6 @@ public class PromptPrefixStabilityTests
         Assert.Contains("RESOLVED: \"Publish the first post?\"", approvals, StringComparison.Ordinal);
         Assert.DoesNotContain(" ago)", approvals, StringComparison.Ordinal);
         Assert.Contains(" UTC", approvals, StringComparison.Ordinal);
+        gateWaits.Cancel(); // nobody answers the pending gate
     }
 }

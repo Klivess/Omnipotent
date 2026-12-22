@@ -1,10 +1,8 @@
 using System.Collections.Concurrent;
-using System.Diagnostics;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using Omnipotent.Services.KliveAgent;
 using Omnipotent.Services.KliveAgent.Models;
-using Xunit.Abstractions;
 
 namespace Omnipotent.Tests.KliveAgent;
 
@@ -13,9 +11,6 @@ namespace Omnipotent.Tests.KliveAgent;
 /// </summary>
 public class KliveAgentConsoleBackendTests
 {
-    private readonly ITestOutputHelper output;
-    public KliveAgentConsoleBackendTests(ITestOutputHelper output) => this.output = output;
-
     private static global::Omnipotent.Services.KliveLLM.KliveLLM.KliveLLMResponse Call(int prompt, int cached) => new()
     {
         PromptTokens = prompt, CachedPromptTokens = cached, CacheMetricsAvailable = true,
@@ -43,24 +38,17 @@ public class KliveAgentConsoleBackendTests
 
             // A new process: nothing parsed yet.
             var journal = new KliveAgentPromptCache(path);
-            var first = Stopwatch.StartNew();
             var month = journal.GetSnapshot("30d");
-            first.Stop();
             Assert.Equal(3_200, month.Requests);
             Assert.Equal(3_200, journal.ParsedLines);
 
-            var second = Stopwatch.StartNew();
             var week = journal.GetSnapshot("7d");
-            second.Stop();
             Assert.Equal(3_200, week.Requests);
             Assert.Equal(3_200, journal.ParsedLines); // nothing re-read
 
             journal.Record("conv_new", 1, Call(50_000, 0));
             Assert.Equal(3_201, journal.GetSnapshot("7d").Requests);
             Assert.Equal(3_201, journal.ParsedLines);
-
-            output.WriteLine($"first {first.ElapsedMilliseconds} ms · second {second.ElapsedMilliseconds} ms");
-            Assert.True(second.ElapsedMilliseconds < 1_000, $"second read took {second.ElapsedMilliseconds} ms");
         }
         finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
     }
@@ -110,37 +98,39 @@ public class KliveAgentConsoleBackendTests
     [Fact]
     public async Task MarkAllRead_MarksAtOnceAndAnswersWithoutWaitingForEveryWrite()
     {
+        var readBefore = DateTime.UtcNow.AddDays(-1);
         var all = Enumerable.Range(0, 40)
             .Select(i => new AgentNotification { NotificationId = $"n{i}", CreatedAt = DateTime.UtcNow.AddMinutes(-i) })
-            .Append(new AgentNotification { NotificationId = "already", CreatedAt = DateTime.UtcNow, ReadAt = DateTime.UtcNow.AddDays(-1) })
+            .Append(new AgentNotification { NotificationId = "already", CreatedAt = DateTime.UtcNow, ReadAt = readBefore })
             .ToList();
         var written = new ConcurrentBag<string>();
         int inFlight = 0, peak = 0;
+        var diskFrees = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         async Task SlowPersist(AgentNotification n)
         {
             int now = Interlocked.Increment(ref inFlight);
             InterlockedMax(ref peak, now);
-            await Task.Delay(250); // one queued, fsync'd write on a busy disk
+            await diskFrees.Task; // a disk so busy that no write finishes while the request is answered
             written.Add(n.NotificationId);
             Interlocked.Decrement(ref inFlight);
         }
 
-        var clock = Stopwatch.StartNew();
+        // Were it to wait for the writes it would never return; the timeout only ends such a hang.
         int marked = await global::Omnipotent.Services.KliveAgent.KliveAgent.MarkAllReadAsync(
-            all, SlowPersist, TimeSpan.FromMilliseconds(600), _ => { }, concurrency: 6);
-        clock.Stop();
+            all, SlowPersist, TimeSpan.FromMilliseconds(100), _ => { }, concurrency: 6).WaitAsync(TimeSpan.FromSeconds(60));
 
         Assert.Equal(40, marked);
+        Assert.Empty(written);
         Assert.All(all, n => Assert.NotNull(n.ReadAt));
-        Assert.Equal(DateTime.UtcNow.AddDays(-1).Date, all.Single(n => n.NotificationId == "already").ReadAt!.Value.Date);
-        // One after another this was 40 × 250 ms = 10 s; the request now waits ~0.6 s at most.
-        Assert.True(clock.ElapsedMilliseconds < 2_500, $"took {clock.ElapsedMilliseconds} ms");
-        Assert.True(peak <= 6, $"peak {peak} concurrent writes");
+        Assert.Equal(readBefore, all.Single(n => n.NotificationId == "already").ReadAt);
+        Assert.Equal(6, peak);
 
-        // The rest finish in the background.
-        var deadline = DateTime.UtcNow.AddSeconds(10);
+        // They finish in the background, still at most six at a time.
+        diskFrees.SetResult();
+        var deadline = DateTime.UtcNow.AddSeconds(30);
         while (written.Count < 40 && DateTime.UtcNow < deadline) await Task.Delay(50);
         Assert.Equal(40, written.Distinct().Count());
+        Assert.Equal(6, peak);
     }
 
     [Fact]

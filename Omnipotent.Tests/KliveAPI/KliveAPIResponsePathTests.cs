@@ -92,10 +92,7 @@ public sealed class KliveAPIResponsePathTests
         bool reached = false;
         await api.CreateRoute("/upload", req => { reached = true; return req.ReturnResponse("{}", "application/json"); }, HttpMethod.Post, Perms.Public);
 
-        int port = FreePort();
-        using var listener = new HttpListener();
-        listener.Prefixes.Add($"http://127.0.0.1:{port}/");
-        listener.Start();
+        using HttpListener listener = LoopbackHttpListener.Start(out int port);
         using var tcp = new TcpClient();
         await tcp.ConnectAsync(IPAddress.Loopback, port);
         byte[] partial = Encoding.ASCII.GetBytes(
@@ -112,21 +109,9 @@ public sealed class KliveAPIResponsePathTests
         Assert.Equal(499, context.Response.StatusCode);
     }
 
-    private static int FreePort()
-    {
-        var probe = new TcpListener(IPAddress.Loopback, 0);
-        probe.Start();
-        int port = ((IPEndPoint)probe.LocalEndpoint).Port;
-        probe.Stop();
-        return port;
-    }
-
     private static async Task<HttpResponseMessage> SendAsync(ApiService api, HttpRequestMessage request)
     {
-        int port = FreePort();
-        using var listener = new HttpListener();
-        listener.Prefixes.Add($"http://127.0.0.1:{port}/");
-        listener.Start();
+        using HttpListener listener = LoopbackHttpListener.Start(out int port);
         using var client = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}") };
         Task<HttpResponseMessage> responseTask = client.SendAsync(request);
         HttpListenerContext context = await listener.GetContextAsync().WaitAsync(TimeSpan.FromSeconds(10));

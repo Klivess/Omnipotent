@@ -220,7 +220,7 @@ namespace Omnipotent.Tests.Demiurge
             Assert.Contains("80", second.ResultText);
         }
 
-        [Fact]
+        [WindowsFact]
         public async Task AllExecutionAliases_AreAvailableDuringPlanning()
         {
             var (tools, _) = NewTools(StewardStatus.Planning);
@@ -231,12 +231,13 @@ namespace Omnipotent.Tests.Demiurge
                     code = "var sample = new { Name = \"MemeScraper\" }; Output(GetObjectMembers(sample).Count);"
                 }), CancellationToken.None);
             var executionAlias = await tools.DispatchAsync("run_script",
-                JsonConvert.SerializeObject(new { code = "Output(\"must remain gated\");" }), CancellationToken.None);
+                JsonConvert.SerializeObject(new { code = "Output(\"script-available\");" }), CancellationToken.None);
             var hostShell = await tools.DispatchAsync("run_powershell",
                 JsonConvert.SerializeObject(new { script = "Write-Output planning-available" }), CancellationToken.None);
 
             Assert.True(inspection.Succeeded, inspection.ResultText);
             Assert.True(executionAlias.Succeeded, executionAlias.ResultText);
+            Assert.Contains("script-available", executionAlias.ResultText);
             Assert.True(hostShell.Succeeded, hostShell.ResultText);
         }
 

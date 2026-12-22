@@ -441,8 +441,12 @@ public class StewardProviderFailureTelemetryTests
         Assert.Equal(400, failure.HttpStatus);
         Assert.Equal(8192, failure.RequestedMaxTokens);
         Assert.Equal(4096, failure.AffordableMaxTokens);
-        Assert.DoesNotContain("secret-value", failure.Summary);
-        Assert.DoesNotContain("raw-token", payload);
+        foreach (string output in new[] { failure.Summary, payload })
+        {
+            Assert.DoesNotContain("secret-value", output);
+            Assert.DoesNotContain("raw-token", output);
+            Assert.Contains("bad max_tokens", output); // the diagnosis itself is kept
+        }
     }
 
     [Fact]
@@ -528,7 +532,7 @@ public class StewardDesktopReadinessInvariantTests
 
 public class StewardPowerShellExitCodeTests
 {
-    [Fact]
+    [WindowsFact]
     public async Task FailedNativeCommand_CannotMasqueradeAsPowerShellSuccess()
     {
         var result = await HostShell.RunPowerShellAsync("cmd.exe /c exit 7", TimeSpan.FromSeconds(20));

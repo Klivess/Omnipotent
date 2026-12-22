@@ -1,3 +1,4 @@
+using Omnipotent.Data_Handling;
 using Omnipotent.Services.Demiurge;
 
 namespace Omnipotent.Tests.Demiurge
@@ -36,6 +37,13 @@ namespace Omnipotent.Tests.Demiurge
             // p2 never stored 'key' — must not see p1's.
             Assert.Null(vault.GetDecrypted(p2, "key"));
             Assert.False(vault.Exists(p2, "key"));
+
+            // Even p1's ciphertext placed in p2's own vault stays unreadable: each Steward has its own key.
+            string vaults = OmniPaths.GetPath(OmniPaths.GlobalPaths.DemiurgeVaultsDirectory);
+            File.Copy(Path.Combine(vaults, p1 + ".vault.json"), Path.Combine(vaults, p2 + ".vault.json"));
+            Assert.True(vault.Exists(p2, "key"));
+            Assert.Null(vault.GetDecrypted(p2, "key"));
+            Assert.Equal("value-for-p1", vault.GetDecrypted(p1, "key"));
         }
 
         [Fact]
@@ -344,6 +352,24 @@ namespace Omnipotent.Tests.Demiurge
             var (ledger, _, _, pid) = NewSetup(tokenBudget: 100);
             ledger.RecordMoneySpend(pid, 95, "bulk order"); // $95 of $100 spent
             Assert.False(ledger.IsMoneySpendAutonomous(pid, 8)); // 95+8 > 100 even though 8 < threshold
+        }
+
+        [Theory]
+        [InlineData(0)]
+        [InlineData(-1)]
+        [InlineData(double.NaN)]
+        [InlineData(double.PositiveInfinity)]
+        [InlineData(double.NegativeInfinity)]
+        public void MoneySpend_NonPositiveOrNonFiniteAmount_IsRefusedAndLeavesTheLedgerAlone(double amount)
+        {
+            var (ledger, _, log, pid) = NewSetup(tokenBudget: 100);
+            ledger.RecordMoneySpend(pid, 7, "hosting");
+
+            Assert.False(ledger.IsMoneySpendAutonomous(pid, amount));
+            Assert.Throws<ArgumentOutOfRangeException>(() => ledger.RecordMoneySpend(pid, amount, "bad amount"));
+
+            Assert.Equal(7, ledger.GetLedger(pid).MoneySpendUsd);
+            Assert.Single(log.ReadSince(pid, 0), e => e.Type == StewardEventTypes.MoneySpent);
         }
 
         [Fact]

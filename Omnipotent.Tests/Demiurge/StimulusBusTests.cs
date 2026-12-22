@@ -6,6 +6,9 @@ namespace Omnipotent.Tests.Demiurge
 {
     public class StimulusQueueTests
     {
+        // Only ends a hang: every envelope is flushed to disk, which takes seconds on a busy machine.
+        private static readonly TimeSpan Patience = TimeSpan.FromSeconds(60);
+
         private static string NewPid() => "test_" + Guid.NewGuid().ToString("N");
 
         private static StimulusEnvelope Env(string pid, string hookID, string payload,
@@ -29,7 +32,7 @@ namespace Omnipotent.Tests.Demiurge
             q.OnDeliver = e => { delivered.Add(e); done.TrySetResult(); return Task.CompletedTask; };
             string pid = NewPid();
             await q.EnqueueAsync(Env(pid, "hook1", "hello"), "commander");
-            await done.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            await done.Task.WaitAsync(Patience);
             Assert.Single(delivered);
             Assert.Equal("hello", delivered[0].Payload);
         }
@@ -59,15 +62,17 @@ namespace Omnipotent.Tests.Demiurge
             try
             {
                 await q.EnqueueAsync(Env(pid, "full-channel", "initial"), "worker");
-                await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                await entered.Task.WaitAsync(Patience);
                 // The reader is inside OnClaim. Fill all 256 channel slots before allowing
                 // the null receipt; an awaited write by that reader can never make room.
                 for (int i = 0; i < 256; i++)
                     await q.EnqueueAsync(Env(pid, "full-channel", "message-" + i), "worker");
                 release.TrySetResult();
-                await delivered.Task.WaitAsync(TimeSpan.FromSeconds(15));
+                await delivered.Task.WaitAsync(Patience);
                 Assert.Equal(257, seen.Count);
                 Assert.Equal(2, firstAttempts);
+                // Its 257 rewrites hold the gate every queue shares; the next test must not start behind them.
+                await AssertQueueFileGoesAsync(pid, "full-channel");
             }
             finally
             {
@@ -87,7 +92,7 @@ namespace Omnipotent.Tests.Demiurge
             string pid = NewPid();
             await q.EnqueueAsync(Env(pid, "h1", "for-A"), "agentA");
             await q.EnqueueAsync(Env(pid, "h2", "for-B"), "agentB");
-            await done.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            await done.Task.WaitAsync(Patience);
             Assert.Contains("for-A", byAgent);
             Assert.Contains("for-B", byAgent);
         }
@@ -96,13 +101,41 @@ namespace Omnipotent.Tests.Demiurge
         public async Task ExpiredSuperseding_IsDroppedNotDelivered()
         {
             var q = new StimulusQueue(_ => { });
-            int delivered = 0;
-            q.OnDeliver = _ => { Interlocked.Increment(ref delivered); return Task.CompletedTask; };
+            var (delivered, afterDelivered) = RecordDeliveries(q);
             string pid = NewPid();
             // Already-expired TTL → the reader drops it.
             await q.EnqueueAsync(Env(pid, "screen", "stale frame", StimulusDurability.SupersedingByKey, "region1", TimeSpan.FromMilliseconds(-1)), "commander");
-            await Task.Delay(200);
-            Assert.Equal(0, delivered);
+            await q.EnqueueAsync(Env(pid, "after", After), "commander");
+            await afterDelivered.WaitAsync(Patience);
+            Assert.Equal(new[] { After }, delivered);
+        }
+
+        // Each destination has one reader that takes its envelopes in order, so once this one arrives
+        // everything enqueued before it has been delivered or dropped.
+        private const string After = "after";
+
+        private static (System.Collections.Concurrent.ConcurrentQueue<string> Delivered, Task AfterDelivered) RecordDeliveries(
+            StimulusQueue q, string? onlySteward = null)
+        {
+            var delivered = new System.Collections.Concurrent.ConcurrentQueue<string>();
+            var after = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            q.OnDeliver = e =>
+            {
+                if (onlySteward != null && e.StewardID != onlySteward) return Task.CompletedTask;
+                delivered.Enqueue(e.Payload);
+                if (e.Payload == After) after.TrySetResult();
+                return Task.CompletedTask;
+            };
+            return (delivered, after.Task);
+        }
+
+        /// <summary>The queue file is deleted once nothing in it is undelivered.</summary>
+        private static async Task AssertQueueFileGoesAsync(string pid, string hook)
+        {
+            string file = Path.Combine(OmniPaths.GetPath(OmniPaths.GlobalPaths.DemiurgeStimulusDirectory), $"{pid}__{hook}.queue.jsonl");
+            var deadline = DateTime.UtcNow + Patience;
+            while (File.Exists(file) && DateTime.UtcNow < deadline) await Task.Delay(20);
+            Assert.False(File.Exists(file), $"{Path.GetFileName(file)} still holds undelivered work");
         }
 
         [Fact]
@@ -126,7 +159,7 @@ namespace Omnipotent.Tests.Demiurge
                 return Task.CompletedTask;
             };
             q2.ReplayUndelivered();
-            string got = await redelivered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            string got = await redelivered.Task.WaitAsync(Patience);
             Assert.Equal("durable-payload", got);
         }
 
@@ -138,24 +171,20 @@ namespace Omnipotent.Tests.Demiurge
             var done = new TaskCompletionSource();
             q1.OnDeliver = _ => { done.TrySetResult(); return Task.CompletedTask; };
             await q1.EnqueueAsync(Env(pid, "hookD", "one-shot"), "commander");
-            await done.Task.WaitAsync(TimeSpan.FromSeconds(2));
-            await Task.Delay(100); // let MarkDelivered persist
+            await done.Task.WaitAsync(Patience);
+            await AssertQueueFileGoesAsync(pid, "hookD"); // MarkDelivered has persisted
 
             var q2 = new StimulusQueue(_ => { });
-            int replayed = 0;
             // Count only THIS test's envelopes. Replay scans the durable global inbox, which also
-            // holds envelopes left by other tests in this run and by previously interrupted runs —
+            // holds envelopes left by other tests in this run —
             // the same reason DurableEnvelope_IsReplayedAfterRestart above filters on StewardID.
             // Counting every delivery made this assertion fail on accumulated state rather than on
             // the behaviour under test.
-            q2.OnDeliver = e =>
-            {
-                if (e.StewardID == pid) Interlocked.Increment(ref replayed);
-                return Task.CompletedTask;
-            };
+            var (delivered, afterDelivered) = RecordDeliveries(q2, onlySteward: pid);
             q2.ReplayUndelivered();
-            await Task.Delay(200);
-            Assert.Equal(0, replayed); // already delivered, nothing to replay
+            await q2.EnqueueAsync(Env(pid, "after", After), "commander");
+            await afterDelivered.WaitAsync(Patience);
+            Assert.Equal(new[] { After }, delivered); // already delivered, nothing to replay
         }
 
         [Fact]
@@ -204,20 +233,15 @@ namespace Omnipotent.Tests.Demiurge
             };
 
             await q.EnqueueAsync(Env(pid, hook, "first"), "agentA");
-            await firstClaim.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            await firstClaim.Task.WaitAsync(Patience);
             await Task.Delay(100); // let the first claim reach disk
             q.AcknowledgeWake(wake, succeeded: true);
 
             // The same live wake accepts another message just after completing. Its retained
             // outcome must reconcile this late claim too; otherwise it remains stuck until boot.
             await q.EnqueueAsync(Env(pid, hook, "second"), "agentA");
-            await secondClaim.Task.WaitAsync(TimeSpan.FromSeconds(2));
-            await Task.Delay(150);
-
-            string file = Path.Combine(
-                OmniPaths.GetPath(OmniPaths.GlobalPaths.DemiurgeStimulusDirectory),
-                $"{pid}__{hook}.queue.jsonl");
-            Assert.False(File.Exists(file));
+            await secondClaim.Task.WaitAsync(Patience);
+            await AssertQueueFileGoesAsync(pid, hook);
         }
     }
 

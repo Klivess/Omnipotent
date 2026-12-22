@@ -1,6 +1,5 @@
 using System.Collections.Specialized;
 using System.Net;
-using System.Net.Sockets;
 using System.Reflection;
 using System.Text;
 using Newtonsoft.Json.Linq;
@@ -139,13 +138,7 @@ public sealed class OmniSettingsRequestSecurityTests
 
     private static async Task<HttpResponseMessage> ServeAsync(HttpRequestMessage request, Func<HttpListenerContext, Task> handler)
     {
-        var portProbe = new TcpListener(IPAddress.Loopback, 0);
-        portProbe.Start();
-        int port = ((IPEndPoint)portProbe.LocalEndpoint).Port;
-        portProbe.Stop();
-        using var listener = new HttpListener();
-        listener.Prefixes.Add($"http://127.0.0.1:{port}/");
-        listener.Start();
+        using HttpListener listener = LoopbackHttpListener.Start(out int port);
         using var client = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}") };
         Task<HttpResponseMessage> responseTask = client.SendAsync(request);
         HttpListenerContext context = await listener.GetContextAsync().WaitAsync(TimeSpan.FromSeconds(10));
