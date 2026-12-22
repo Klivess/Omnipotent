@@ -76,6 +76,10 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
                 case "public":
                     if (game.Slot == null || game.Publish.LastPublishedVersion == null)
                         throw new GameActionRefused("It has never been published; it goes public through its launch.");
+                    if (game.Stage is not (GameStage.Live or GameStage.Sunset) && game.Publish.HeldByOwner)
+                        throw new GameActionRefused(game.PausedByHold
+                            ? "You held its launch (taken down or made private while launching): resume the game and its launch makes it public."
+                            : "It is on its way through its launch again after you took it down or made it private: the launch puts its products back on sale and makes it public.");
                     title = $"Make \"{name}\" public";
                     break;
                 case "takedown":
@@ -201,8 +205,15 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
             var now = ctx.Clock();
             if (!makePublic)
             {
+                const string reason = "made private by the owner while launching; resume it to carry on with the launch (which makes it public)";
+                HoldLaunchNow(gameId, reason, step);
+                using var gate = await ctx.EnterLaunchGateAsync(gameId, ct);
                 await ctx.Cloud.UpdateUniverseAsync(slot.UniverseId, new UniverseUpdate { Visibility = "PRIVATE" }, ct);
-                ctx.Update(gameId, g => g.Publish.IsPublic = false);
+                ctx.Update(gameId, g =>
+                {
+                    g.Publish.IsPublic = false;
+                    HoldLaunch(g, reason);
+                });
                 step($"Experience {slot.UniverseId} is private: nobody but you can join.");
                 return "Private.";
             }
@@ -241,7 +252,10 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
 
         private async Task<string> TakeDownAsync(string gameId, bool archive, Action<string> step, CancellationToken ct)
         {
+            const string reason = TakenDown + " while launching; resume it to carry on with the launch (its products go back on sale and it goes public)";
             var slot = ctx.Game(gameId)!.Slot!;
+            HoldLaunchNow(gameId, reason, step);
+            using var gate = await ctx.EnterLaunchGateAsync(gameId, ct);
             await ctx.Cloud.UpdateUniverseAsync(slot.UniverseId, new UniverseUpdate { Visibility = "PRIVATE" }, ct);
             step($"Experience {slot.UniverseId} is private.");
             step(await ProductsOffSaleAsync(gameId, slot, ct));
@@ -251,6 +265,7 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
                 step($"Experience {slot.UniverseId} is archived (restore it from the Creator Dashboard → Archived); the studio never uses it again.");
             }
             var now = ctx.Clock();
+            bool held = false;
             ctx.Store.Mutate(s =>
             {
                 var g = s.Game(gameId)!;
@@ -263,15 +278,46 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
                     g.NextMaintenanceUtc = null;
                     g.UrgentMaintenance = false;
                 }
-                if (archive) Retire(s, g, slot.UniverseId);
+                else held = HoldLaunch(g, reason);
+                if (archive)
+                {
+                    Retire(s, g, slot.UniverseId);
+                    // A game still launching gets a fresh experience when it is resumed; nothing of the archived one is used.
+                    if (held) ForgetExperience(s, g, now);
+                }
                 s.Touch(g, now);
             });
+            if (held) return "Taken down: private, nothing on sale, and its launch is paused so it does not go public on its own. Resume the game to carry on launching it.";
             return archive ? "Taken down and archived." : "Taken down: private, nothing on sale, no more maintenance. Make it public again to bring it back.";
+        }
+
+        /// <summary>
+        /// A game still in production that the owner takes down or makes private: its launch would otherwise make it public
+        /// again at its next step. It is paused until they resume it (see LaunchSequence, which also puts back on sale the
+        /// products taken off). True when it was held.
+        /// </summary>
+        private static bool HoldLaunch(GameDossier g, string reason)
+        {
+            if (g.Stage is GameStage.Live or GameStage.Sunset or GameStage.Abandoned) return false;
+            g.Paused = true;
+            g.PausedByHold = true;
+            g.Publish.HeldByOwner = true;
+            g.WaitingReason = reason;
+            return true;
+        }
+
+        /// <summary>Holds the launch before anything is asked of Roblox: a launch step running now stops at its next check, and the action then works alone (the launch gate).</summary>
+        private void HoldLaunchNow(string gameId, string reason, Action<string> step)
+        {
+            bool held = false;
+            ctx.Update(gameId, g => held = HoldLaunch(g, reason));
+            if (held) step("Its launch is paused, so it does not go public on its own; resume the game to carry on.");
         }
 
         private async Task<string> MoveAsync(string gameId, ExperienceSlot? moveTo, Action<string> step, CancellationToken ct)
         {
             var old = ctx.Game(gameId)!.Slot;
+            bool launched = ctx.Game(gameId)!.Stage is GameStage.Live or GameStage.Sunset;
             if (old != null)
             {
                 try
@@ -318,31 +364,42 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
             }
 
             // Moving a launched game is the owner approving it again as it is: the same build, store page and products.
+            // A game still launching keeps its gates: what it waited for the owner to sign off or approve, it still does.
+            bool unsigned = false;
             ctx.Store.Mutate(s =>
             {
                 var g = s.Game(gameId)!;
                 string note = $"moved to experience {slot.UniverseId} by the owner";
-                if (ctx.Settings.RequireBuildSignoff && g.Publish.SignoffRevision != g.Build.Revision)
+                if (launched)
                 {
-                    g.Publish.SignoffRevision = g.Build.Revision;
-                    g.Publish.SignoffUtc = now;
-                    g.Publish.Approvals.Add(new ApprovalRecord { Gate = Approvals.BuildGate, Decision = "approved", Note = note, Revision = g.Build.Revision, Utc = now });
+                    if (ctx.Settings.RequireBuildSignoff && g.Publish.SignoffRevision != g.Build.Revision)
+                    {
+                        g.Publish.SignoffRevision = g.Build.Revision;
+                        g.Publish.SignoffUtc = now;
+                        g.Publish.Approvals.Add(new ApprovalRecord { Gate = Approvals.BuildGate, Decision = "approved", Note = note, Revision = g.Build.Revision, Utc = now });
+                    }
+                    g.Publish.ApprovedRevision = g.Build.Revision;
+                    g.Publish.ApprovedFingerprint = Approvals.Fingerprint(g);
+                    g.Publish.LaunchApprovedUtc = now;
+                    g.Publish.Approvals.Add(new ApprovalRecord { Gate = Approvals.LaunchGate, Decision = "approved", Note = note, Revision = g.Build.Revision, Utc = now });
                 }
-                g.Publish.ApprovedRevision = g.Build.Revision;
-                g.Publish.ApprovedFingerprint = Approvals.Fingerprint(g);
-                g.Publish.LaunchApprovedUtc = now;
-                g.Publish.Approvals.Add(new ApprovalRecord { Gate = Approvals.LaunchGate, Decision = "approved", Note = note, Revision = g.Build.Revision, Utc = now });
                 g.Publish.LaunchRequestedUtc ??= now;
+                // Moving is the owner relaunching it: a launch they held carries on.
+                g.Paused = false;
+                g.Publish.HeldByOwner = false;
                 if (g.Stage != GameStage.Launch) { g.Stage = GameStage.Launch; g.StageEnteredUtc = now; }
-                g.WaitingReason = null;
+                unsigned = Approvals.SignoffNeeded(ctx, g);
+                g.WaitingReason = unsigned ? $"waiting for you to play r{g.Build.Revision} and sign it off" : null;
                 g.SunsetReason = null;
                 g.NextMaintenanceUtc = null;
                 g.UrgentMaintenance = false;
-                // The studio's loop leaves it to this action for now.
-                g.NextAttemptUtc = now + Orchestrator.WaitRecheck;
+                // The studio's loop leaves it to this action for now, unless its build sign-off comes first (the loop's gate).
+                g.NextAttemptUtc = unsigned ? now : now + Orchestrator.WaitRecheck;
                 s.Touch(g, now);
-                s.AddEvent(EventLevel.Info, "game.moved", $"\"{g.DisplayTitle}\" moved from experience {old?.UniverseId.ToString() ?? "none"} to {slot.UniverseId}; relaunching it there.", gameId, now);
+                s.AddEvent(EventLevel.Info, "game.moved", $"\"{g.DisplayTitle}\" moved from experience {old?.UniverseId.ToString() ?? "none"} to {slot.UniverseId}; {(unsigned ? "it launches there once its build is signed off" : "relaunching it there")}.", gameId, now);
             });
+            if (unsigned)
+                return $"Moved to experience {slot.UniverseId}; the game waits for your build sign-off (play r{ctx.Game(gameId)!.Build.Revision}, then approve the build) and launches there after it" + (ctx.Settings.Enabled ? "." : " (switch the studio on so it carries on).");
 
             step("Relaunching it in the new experience…");
             await relaunch(gameId, ct);
@@ -361,8 +418,9 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
         {
             foreach (var key in s.Studio.SlotAssignments.Where(kv => kv.Value == g.GameId).Select(kv => kv.Key).ToList()) s.Studio.SlotAssignments.Remove(key);
             g.Slot = null;
-            foreach (var p in g.Products) { p.RobloxId = null; p.SyncedUtc = null; p.Retired = false; p.RetiredUtc = null; }
+            foreach (var p in g.Products) { p.RobloxId = null; p.SyncedUtc = null; p.Retired = false; p.RetiredUtc = null; p.IconHash = null; }
             var pub = g.Publish;
+            pub.UnconfirmedCreates.Clear();
             pub.IsPublic = false;
             pub.LastPublishedVersion = null;
             pub.LastPublishedRevision = null;
@@ -438,14 +496,22 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
             StorePageChores.MakeDue(ctx, StorePageChores.IconKey(gameId));
             StorePageChores.MakeDue(ctx, StorePageChores.QuestionnaireKey(gameId));
             bool session = ctx.Session is { HasSession: true };
-            bool icon = await StorePageChores.IconAsync(ctx, gameId, ct);
-            bool rated = await StorePageChores.QuestionnaireAsync(ctx, gameId, ct);
+            bool icon = await UnderChoreGateAsync(() => StorePageChores.IconAsync(ctx, gameId, ct), ct);
+            bool rated = await UnderChoreGateAsync(() => StorePageChores.QuestionnaireAsync(ctx, gameId, ct), ct);
             if (!session) step("The icon and the maturity questionnaire wait for your Roblox account (connect it in the Roblox account card); their tasks say what to do meanwhile.");
             else
             {
                 step(icon ? "Icon uploaded." : "The icon did not go up yet; the studio keeps trying.");
                 step(rated ? "Maturity questionnaire answered." : "The maturity questionnaire is not done yet (see its task).");
             }
+        }
+
+        /// <summary>One store-page chore at a time with the housekeeping sweep: an icon uploaded twice, or a questionnaire answered twice, otherwise.</summary>
+        private async Task<bool> UnderChoreGateAsync(Func<Task<bool>> chore, CancellationToken ct)
+        {
+            await ctx.ChoreGate.WaitAsync(ct);
+            try { return await chore(); }
+            finally { ctx.ChoreGate.Release(); }
         }
 
         private async Task ReachAsync(string gameId, Action<string> step, CancellationToken ct)
@@ -489,13 +555,13 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
                         if (icon)
                         {
                             StorePageChores.MakeDue(ctx, StorePageChores.IconKey(id));
-                            bool done = await StorePageChores.IconAsync(ctx, id, ct);
+                            bool done = await UnderChoreGateAsync(() => StorePageChores.IconAsync(ctx, id, ct), ct);
                             if (!done) throw new GameActionRefused("Roblox did not take the upload yet; the studio keeps trying (see the task).");
                             step("Uploaded.");
                             return "Uploaded the icon.";
                         }
                         StorePageChores.MakeDue(ctx, StorePageChores.QuestionnaireKey(id));
-                        bool rated = await StorePageChores.QuestionnaireAsync(ctx, id, ct);
+                        bool rated = await UnderChoreGateAsync(() => StorePageChores.QuestionnaireAsync(ctx, id, ct), ct);
                         if (!rated) throw new GameActionRefused("The questionnaire is not done (see the task for why).");
                         step("Answered and published the rating.");
                         await ReachAsync(id, step, ct);
@@ -560,7 +626,8 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
                 if (excess > 0)
                     foreach (var old in g.Directives.Where(d => d.Status != DirectiveStatus.Open).Take(excess).ToList()) g.Directives.Remove(old);
                 g.NextAttemptUtc = null;
-                if (g.Paused && g.Progress.Level >= 3)
+                // Not a launch the owner held by taking the game down or making it private: only resuming carries that on.
+                if (g.Paused && g.Progress.Level >= 3 && !g.PausedByHold)
                 {
                     g.Paused = false;
                     g.WaitingReason = null;

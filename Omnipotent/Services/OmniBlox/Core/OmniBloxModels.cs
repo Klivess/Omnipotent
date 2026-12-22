@@ -34,7 +34,14 @@ namespace Omnipotent.Services.OmniBlox.Core
         /// <summary>Why the game is not moving (e.g. waiting on an owner task). Null when it can run.</summary>
         public string? WaitingReason { get; set; }
         public string? WaitingOnTaskId { get; set; }
-        public bool Paused { get; set; }
+        public bool Paused
+        {
+            get => paused;
+            set { paused = value; if (!value) PausedByHold = false; }
+        }
+        private bool paused;
+        /// <summary>It is paused because the owner took it down or made it private while launching: a direction does not resume it. Whatever unpauses the game ends it (Publish.HeldByOwner stays until the launch has put its products back on sale).</summary>
+        public bool PausedByHold { get; set; }
 
         // Research
         public List<GameConcept> Concepts { get; set; } = new();
@@ -498,6 +505,8 @@ namespace Omnipotent.Services.OmniBlox.Core
         public bool Retired { get; set; }
         /// <summary>When Roblox confirmed it is off sale (null on products marked before that was checked).</summary>
         public DateTime? RetiredUtc { get; set; }
+        /// <summary>The icon last sent to Roblox, by content (an unchanged icon is not uploaded again).</summary>
+        public string? IconHash { get; set; }
     }
 
     /// <summary>The owner's decision at a launch gate.</summary>
@@ -512,6 +521,16 @@ namespace Omnipotent.Services.OmniBlox.Core
         public DateTime Utc { get; set; }
     }
 
+    /// <summary>A game pass or developer product sent to Roblox to be made, and not known to be made or refused.</summary>
+    public sealed class UnconfirmedCreate
+    {
+        public string Key { get; set; } = "";
+        public ProductKind Kind { get; set; }
+        /// <summary>The name it was sent under (the product may be renamed since).</summary>
+        public string Name { get; set; } = "";
+        public DateTime Utc { get; set; }
+    }
+
     public sealed class PublishRecord
     {
         public long? LastSavedVersion { get; set; }
@@ -522,6 +541,10 @@ namespace Omnipotent.Services.OmniBlox.Core
         public DateTime? LastPublishedUtc { get; set; }
         public bool IsPublic { get; set; }
         public DateTime? LaunchRequestedUtc { get; set; }
+        /// <summary>The owner took the game down or made it private while it was launching, and its launch has yet to put its products back on sale. Stays set after they resume it; PausedByHold says whether it is held now.</summary>
+        public bool HeldByOwner { get; set; }
+        /// <summary>Products being created on Roblox, or whose create never got a clear answer: Roblox may have made them, so the next sync adopts the one under that name before making another. Kept here, not on the product: the agents replace the product list.</summary>
+        public List<UnconfirmedCreate> UnconfirmedCreates { get; set; } = new();
         public DateTime? LaunchApprovedUtc { get; set; }
         /// <summary>The owner played this revision and signed it off for marketing (the build gate).</summary>
         public int? SignoffRevision { get; set; }

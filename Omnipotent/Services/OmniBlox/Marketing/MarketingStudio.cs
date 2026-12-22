@@ -144,18 +144,35 @@ namespace Omnipotent.Services.OmniBlox.Marketing
                     }
                 }
                 Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outputPath))!);
-                var psi = new ProcessStartInfo(ffmpegPath!, $"-y -loglevel error -framerate {fps} -i \"{Path.Combine(frames, "f%05d.png")}\" -c:v libx264 -pix_fmt yuv420p -crf 22 -movflags +faststart \"{outputPath}\"")
+                // Encoded beside the trailer and swapped in only when complete: a failed or cancelled encode never
+                // leaves a truncated file where the last good one was.
+                string encoding = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(outputPath))!, Path.GetFileNameWithoutExtension(outputPath) + ".encoding" + Path.GetExtension(outputPath));
+                var psi = new ProcessStartInfo(ffmpegPath!, $"-y -loglevel error -framerate {fps} -i \"{Path.Combine(frames, "f%05d.png")}\" -c:v libx264 -pix_fmt yuv420p -crf 22 -movflags +faststart \"{encoding}\"")
                 {
                     RedirectStandardError = true,
                     UseShellExecute = false,
                     CreateNoWindow = true,
                 };
                 using var process = Process.Start(psi)!;
-                string err = await process.StandardError.ReadToEndAsync(ct);
-                await process.WaitForExitAsync(ct);
-                return process.ExitCode == 0 && File.Exists(outputPath)
-                    ? (outputPath, $"{frame} frames, {frame / (double)fps:0.#} s")
-                    : (null, "FFmpeg failed: " + err.Trim());
+                string err;
+                try
+                {
+                    err = await process.StandardError.ReadToEndAsync(ct);
+                    await process.WaitForExitAsync(ct);
+                }
+                catch (OperationCanceledException)
+                {
+                    try { process.Kill(entireProcessTree: true); process.WaitForExit(5000); } catch { }
+                    try { File.Delete(encoding); } catch { }
+                    throw;
+                }
+                if (process.ExitCode != 0 || !File.Exists(encoding))
+                {
+                    try { File.Delete(encoding); } catch { }
+                    return (null, "FFmpeg failed: " + err.Trim());
+                }
+                File.Move(encoding, outputPath, overwrite: true);
+                return (outputPath, $"{frame} frames, {frame / (double)fps:0.#} s");
             }
             finally
             {

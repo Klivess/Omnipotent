@@ -80,6 +80,25 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
         /// <summary>One store-page chore sweep at a time (housekeeping and a fresh Roblox connection could both start one; a questionnaire must not be answered twice).</summary>
         public SemaphoreSlim ChoreGate { get; } = new(1, 1);
 
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<string, SemaphoreSlim> launchGates = new(StringComparer.Ordinal);
+
+        /// <summary>
+        /// Held by a launch from its first change on Roblox to its last, and by the owner's takedown or "make private": one
+        /// never works on the experience while the other does. Dispose the result to let go.
+        /// </summary>
+        public async Task<IDisposable> EnterLaunchGateAsync(string gameId, CancellationToken ct)
+        {
+            var gate = launchGates.GetOrAdd(gameId, _ => new SemaphoreSlim(1, 1));
+            await gate.WaitAsync(ct);
+            return new GateRelease(gate);
+        }
+
+        private sealed class GateRelease(SemaphoreSlim gate) : IDisposable
+        {
+            private int released;
+            public void Dispose() { if (Interlocked.Exchange(ref released, 1) == 0) gate.Release(); }
+        }
+
         /// <summary>The Luau type checker (luau-lsp); null where the studio runs without it (unit tests).</summary>
         public LuauToolchain? Luau { get; init; }
 
