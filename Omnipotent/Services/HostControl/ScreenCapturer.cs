@@ -385,6 +385,9 @@ namespace Omnipotent.Services.HostControl
             /// <summary>Signal that the action has fired — start watching for the screen to settle.</summary>
             public void RequestFinish() => finishing = true;
 
+            /// <summary>Stop sampling now, keeping nothing further (an action that never fired or already collected its clip).</summary>
+            public void Cancel() { try { cts.Cancel(); } catch (ObjectDisposedException) { } }
+
             /// <summary>Stop the sampler (after the settle window) and return all captured samples.</summary>
             public async Task<List<ClipSample>> FinishAsync(CancellationToken ct)
             {

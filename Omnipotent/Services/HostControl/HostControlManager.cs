@@ -131,7 +131,9 @@ namespace Omnipotent.Services.HostControl
             await GetStringOmniSetting(key, defaultValue: "", sensitive: true);
 
         // ── Discord approval channel (reuses the existing blocking tracked-prompt mechanism) ──
-        internal async Task<bool> SendDiscordApprovalAsync(string approvalId, string message, CancellationToken ct)
+        /// <summary>Klives' Discord answer, or null when the channel failed (service down, send error, prompt
+        /// expired or dismissed): a failure is not a deny, so the broker keeps waiting on the website card.</summary>
+        internal async Task<bool?> SendDiscordApprovalAsync(string approvalId, string message, CancellationToken ct)
         {
             try
             {
@@ -143,11 +145,19 @@ namespace Omnipotent.Services.HostControl
                     TimeSpan.FromDays(7),
                     "Approve this action?",
                     "approve / deny");
-                var s = (reply as string ?? string.Empty).Trim().ToLowerInvariant();
-                return s.StartsWith("approve") || s == "yes" || s == "y" || s == "ok" || s == "confirm" || s == "allow";
+                return reply is string answer ? IsApproval(answer) : null;
             }
-            catch { return false; }
+            catch (OperationCanceledException) { return null; } // dismissed because the website answered first
+            catch (Exception ex)
+            {
+                await ServiceLogError(ex, "[HostControl] Discord approval prompt failed; the approval stays open on the website card.");
+                return null;
+            }
         }
+
+        /// <summary>Only a plain yes passes: "approve nothing until I am back" starts with the word and is no approval.</summary>
+        internal static bool IsApproval(string answer) =>
+            answer.Trim().TrimEnd('.', '!').ToLowerInvariant() is "approve" or "approved" or "yes" or "y" or "ok" or "confirm" or "allow";
 
         internal async Task CancelDiscordApprovalAsync(string approvalId)
         {
@@ -275,8 +285,8 @@ namespace Omnipotent.Services.HostControl
         }
 
         /// <summary>Receive loop: each text frame is one JSON input event ({t:"move|down|up|click|dblclick|
-        /// scroll|text|key|keydown|keyup|resolve", ...}). Locally-held buttons are released on disconnect so a
-        /// drag can never stay stuck.</summary>
+        /// scroll|text|key|keydown|keyup|resolve", ...}). Locally-held buttons and keys are released on
+        /// disconnect so nothing can stay stuck.</summary>
         private async Task HandleRemoteInputAsync(WebSocket socket, PendingHandoff? handoff)
         {
             if (!await ComputerUseEnabledAsync())
@@ -288,9 +298,14 @@ namespace Omnipotent.Services.HostControl
             var buffer = new byte[16 * 1024];
             var sb = new StringBuilder();
             var heldLocal = new HashSet<Omnipotent.Threading.MouseButton>();
+            var heldLocalKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            // A token session's control ends with its handoff (done / idle / timeout / Stop): drop the socket
+            // then, so a pending receive unwinds and no later event can drive the host.
+            if (handoff != null)
+                _ = handoff.Completion.Task.ContinueWith(_ => { try { socket.Abort(); } catch { } }, TaskScheduler.Default);
             try
             {
-                while (socket.State == WebSocketState.Open)
+                while (socket.State == WebSocketState.Open && (handoff == null || handoff.IsPending))
                 {
                     sb.Clear();
                     WebSocketReceiveResult res;
@@ -307,24 +322,31 @@ namespace Omnipotent.Services.HostControl
                     JsonElement ev;
                     try { ev = JsonDocument.Parse(msg).RootElement; } catch { continue; }
                     if (ev.ValueKind != JsonValueKind.Object) continue;
-                    await ApplyRemoteInputAsync(ev, handoff, heldLocal);
+                    await ApplyRemoteInputAsync(ev, handoff, heldLocal, heldLocalKeys);
                 }
             }
             catch { /* viewer disconnected or a malformed frame → unwind */ }
             finally
             {
-                if (heldLocal.Count > 0)
+                if (heldLocal.Count > 0 || heldLocalKeys.Count > 0)
                 {
                     var (cx, cy) = NativeInput.GetCursorPosition();
                     await inputLock.WaitAsync();
-                    try { foreach (var b in heldLocal) NativeInput.MouseButtonUp(cx, cy, b); } finally { inputLock.Release(); }
+                    try
+                    {
+                        foreach (var b in heldLocal) NativeInput.MouseButtonUp(cx, cy, b);
+                        foreach (var k in heldLocalKeys) NativeInput.KeyUp(k);
+                    }
+                    finally { inputLock.Release(); }
                 }
                 try { if (socket.State == WebSocketState.Open) await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, "bye", CancellationToken.None); } catch { }
             }
         }
 
-        private async Task ApplyRemoteInputAsync(JsonElement ev, PendingHandoff? handoff, HashSet<Omnipotent.Threading.MouseButton> heldLocal)
+        internal async Task ApplyRemoteInputAsync(JsonElement ev, PendingHandoff? handoff, HashSet<Omnipotent.Threading.MouseButton> heldLocal, HashSet<string> heldLocalKeys)
         {
+            // The handoff token authorizes input only while its handoff is pending.
+            if (handoff != null && !handoff.IsPending) return;
             var t = (Str(ev, "t") ?? string.Empty).ToLowerInvariant();
 
             // Any event from the operator counts as activity (drives the "idle after interacting" auto-resume).
@@ -354,6 +376,7 @@ namespace Omnipotent.Services.HostControl
             await inputLock.WaitAsync();
             try
             {
+                if (handoff != null && !handoff.IsPending) return; // resolved while queued for the lock
                 switch (t)
                 {
                     case "move": { var (px, py) = Pt(); NativeInput.MoveMouse(px, py); break; }
@@ -377,8 +400,8 @@ namespace Omnipotent.Services.HostControl
                         if (keys != null && keys.Length > 0) NativeInput.TryPressKeys(keys);
                         break;
                     }
-                    case "keydown": if (Str(ev, "key") is { } kd) NativeInput.KeyDown(kd); break;
-                    case "keyup": if (Str(ev, "key") is { } ku) NativeInput.KeyUp(ku); break;
+                    case "keydown": if (Str(ev, "key") is { } kd && NativeInput.KeyDown(kd)) heldLocalKeys.Add(kd); break;
+                    case "keyup": if (Str(ev, "key") is { } ku) { NativeInput.KeyUp(ku); heldLocalKeys.Remove(ku); } break;
                 }
             }
             finally { inputLock.Release(); }
@@ -685,6 +708,10 @@ namespace Omnipotent.Services.HostControl
             };
         }
 
+        /// <summary>The raw settled frame from the last CaptureSettledFrame: same pixel coordinates as the model
+        /// image but without the grid, axis labels and size caption, which OCR would misread or match.</summary>
+        private byte[]? RawSettledFrame() { lock (frameLock) return lastFrameJpeg; }
+
         private ScreenCapturer.ClipCaptureOptions ClipOpts() => new()
         {
             SampleFps = clipSampleFps,
@@ -777,7 +804,7 @@ namespace Omnipotent.Services.HostControl
             if (string.IsNullOrWhiteSpace(needle)) return ComputerToolResult.Fail("Provide visible 'text' to locate.");
             var observed = CaptureSettledFrame("active", click ? "find text" : "find text");
             if (!observed.Success || observed.ModelImageJpeg == null) return observed;
-            var matches = await ComputerVision.FindTextAsync(observed.ModelImageJpeg, needle, ct);
+            var matches = await ComputerVision.FindTextAsync(RawSettledFrame() ?? observed.ModelImageJpeg, needle, ct);
             int occurrence = Math.Max(0, IntOr(a, "occurrence", 0));
             if (matches.Count <= occurrence)
             {
@@ -822,19 +849,28 @@ namespace Omnipotent.Services.HostControl
             // click closes it, drag motion, a transition). Capture is read-only, so it runs concurrently with
             // act() without taking inputLock. When clips are off, keep the original fixed settle delay.
             var recorder = clipEnabled ? capturer.BeginClip("active", ClipOpts()) : null;
-            await inputLock.WaitAsync(ct);
             try
             {
-                act();
-                if (recorder == null) await Task.Delay(350, ct); // let the UI settle before we observe the result
-            }
-            finally { inputLock.Release(); }
-            recorder?.RequestFinish(); // gesture fired — now watch for the screen to settle (adaptive, bounded)
+                await inputLock.WaitAsync(ct);
+                try
+                {
+                    act();
+                    if (recorder == null) await Task.Delay(350, ct); // let the UI settle before we observe the result
+                }
+                finally { inputLock.Release(); }
+                recorder?.RequestFinish(); // gesture fired — now watch for the screen to settle (adaptive, bounded)
 
-            onProgress(new HostControlProgress { Note = label, Activity = new AgentActivityEvent { Kind = "action", Text = label } });
-            var result = await CaptureClipAsync("active", label, tx, ty, recorder, ct);
-            result.Text = $"Did: {label}. " + result.Text;
-            return result;
+                onProgress(new HostControlProgress { Note = label, Activity = new AgentActivityEvent { Kind = "action", Text = label } });
+                var result = await CaptureClipAsync("active", label, tx, ty, recorder, ct);
+                result.Text = $"Did: {label}. " + result.Text;
+                return result;
+            }
+            finally
+            {
+                // Stop the sampler on every path: a Stop while queued for the input lock, or a throwing act(),
+                // would otherwise leave it capturing at SampleFps for the life of the process.
+                recorder?.Cancel();
+            }
         }
 
         private async Task<ComputerToolResult> TypeAsync(JsonElement a, CancellationToken ct, Action<HostControlProgress> onProgress)
@@ -843,44 +879,106 @@ namespace Omnipotent.Services.HostControl
             if (guard != null) return guard;
 
             var raw = Str(a, "text") ?? string.Empty;
-            var (resolved, used) = await substituter.ResolveAsync(raw);
-
-            // Also resolve {account:<service>/<field>} refs from the global shared account registry.
-            // An ambiguous/unknown ref fails the tool loudly rather than typing a literal token into a
-            // login form. Account names join `used` so typo-simulation stays hard-off below.
+            var pieces = HostSecretPolicy.Split(raw, secrets.Exists);
+            // An unknown or ambiguous secret reference fails the tool loudly rather than typing a literal
+            // token into a login form.
             var registry = GetActiveServices()
                 .OfType<Omnipotent.Services.AccountRegistry.AccountRegistry>()
                 .FirstOrDefault(s => s.IsServiceActive());
-            if (registry != null)
+            var used = new List<string>();
+            for (int i = 0; i < pieces.Count; i++)
             {
-                var acct = registry.TryResolveForTyping(resolved, "KliveAgent");
-                if (acct.Error != null) return ComputerToolResult.Fail($"type failed: {acct.Error}");
-                if (acct.Used.Count > 0) { resolved = acct.Text; used.AddRange(acct.Used.Select(n => "account:" + n)); }
+                if (!pieces[i].IsSecret) continue;
+                var (text, names) = await substituter.ResolveAsync(pieces[i].Text);
+                if (names.Count == 0 && !HostSecretPolicy.IsAccountRef(text))
+                    return ComputerToolResult.Fail($"type failed: the saved secret {text} could not be decrypted. Nothing was typed.");
+                used.AddRange(names);
+                pieces[i] = new HostSecretPolicy.Piece(text, true); // may still hold {account:...}, resolved once its page is checked
             }
+            if (registry == null && (HostSecretPolicy.IsAccountRef(raw) || pieces.Any(p => HostSecretPolicy.IsAccountRef(p.Text))))
+                return ComputerToolResult.Fail("type failed: the account registry is not running, so {account:...} references cannot be resolved. Nothing was typed; try again once AccountRegistry is up.");
+            bool hasSecrets = pieces.Any(p => p.IsSecret);
 
             var redacted = substituter.Redact(raw);
 
             var prof = Human();
-            // Typo simulation is HARD-OFF for secret-bearing text (used.Count > 0) — a credential must be typed
-            // exactly, never with an injected backspace-correction that could lock an account.
-            bool allowTypos = humanizationTypos && used.Count == 0;
+            // Typo simulation is HARD-OFF for secret-bearing text — a credential must be typed exactly, never
+            // with an injected backspace-correction that could lock an account.
+            bool allowTypos = humanizationTypos && !hasSecrets;
             if (prof != null) await Task.Delay(prof.ReactionMs(), ct); // reaction before typing
+
+            bool guardSecrets = hasSecrets && await GetBoolOmniSetting(LoginSiteCheckSetting, defaultValue: true);
+            string secretPage = string.Empty;
+            async Task<string?> RefusalAsync(string text, TimeSpan patience)
+            {
+                var hosts = await FocusedWebPageHostsAsync(patience, ct);
+                if (hosts != null) secretPage = " on " + string.Join(" in ", hosts);
+                return HostSecretPolicy.Refusal(text, hosts, svc => registry?.Store.FindByService(svc) ?? Enumerable.Empty<Omnipotent.Services.AccountRegistry.RegisteredAccount>());
+            }
 
             await inputLock.WaitAsync(ct);
             try
             {
-                if (prof != null)
-                    await NativeInput.TypeUnicodeHumanAsync(resolved, prof, allowTypos, ct,
-                        onTick: () => onProgress(new HostControlProgress { Note = "typing…", Activity = new AgentActivityEvent { Kind = "action", Text = "typing" } }));
-                else { NativeInput.TypeUnicode(resolved); await Task.Delay(250, ct); }
+                if (guardSecrets && await RefusalAsync(string.Concat(pieces.Where(p => p.IsSecret).Select(p => p.Text)), TimeSpan.FromSeconds(2.5)) is { } refusal)
+                {
+                    await ServiceLog($"[HostControl] refused to type \"{Trim(redacted, 120)}\"{secretPage}.");
+                    return ComputerToolResult.Fail("Not typed: " + refusal);
+                }
+                var toType = new List<string>();
+                foreach (var piece in pieces)
+                {
+                    if (!piece.IsSecret || registry == null) { toType.Add(piece.Text); continue; }
+                    var acct = registry.TryResolveForTyping(piece.Text, "KliveAgent");
+                    if (acct.Error != null) return ComputerToolResult.Fail($"type failed: {acct.Error}");
+                    used.AddRange(acct.Used.Select(n => "account:" + n));
+                    toType.Add(acct.Text);
+                }
+
+                for (int i = 0; i < pieces.Count; i++)
+                {
+                    // Tab or Enter in the text before a secret can carry the focus off the page that was checked.
+                    if (guardSecrets && i > 0 && pieces[i].IsSecret)
+                    {
+                        await Task.Delay(150, ct);
+                        if (await RefusalAsync(pieces[i].Text, TimeSpan.FromSeconds(1)) is { } moved)
+                        {
+                            await ServiceLog($"[HostControl] stopped typing \"{Trim(redacted, 120)}\" at its secret{secretPage}.");
+                            return ComputerToolResult.Fail("Stopped before the secret, with only the text in front of it typed: " + moved);
+                        }
+                    }
+                    if (prof != null)
+                        await NativeInput.TypeUnicodeHumanAsync(toType[i], prof, allowTypos, ct,
+                            onTick: () => onProgress(new HostControlProgress { Note = "typing…", Activity = new AgentActivityEvent { Kind = "action", Text = "typing" } }));
+                    else NativeInput.TypeUnicode(toType[i]);
+                }
+                if (prof == null) await Task.Delay(250, ct);
             }
             finally { inputLock.Release(); }
 
-            if (used.Count > 0) await ServiceLog($"[HostControl] typed text using secrets: {string.Join(", ", used)}");
+            if (used.Count > 0) await ServiceLog($"[HostControl] typed text using secrets: {string.Join(", ", used)}{secretPage}");
             onProgress(new HostControlProgress { Note = $"type \"{Trim(redacted, 40)}\"", Activity = new AgentActivityEvent { Kind = "action", Text = $"type {Trim(redacted, 40)}" } });
             var result = await CaptureClipAsync("active", "type", null, null, null, ct);
             result.Text = $"Typed \"{redacted}\". " + result.Text;
             return result;
+        }
+
+        /// <summary>Off lets stored logins be typed anywhere. Named without "secret": OmniSettings hides a setting so named as a credential.</summary>
+        internal const string LoginSiteCheckSetting = "KliveAgent_LoginTypingSiteCheck";
+
+        private static readonly string[] BrowserProcs = { "chrome", "msedge", "firefox", "brave", "opera", "vivaldi" };
+
+        private static bool IsBrowser(uint processId)
+        {
+            var proc = SafeProcName(processId);
+            return BrowserProcs.Any(p => string.Equals(proc, p, StringComparison.OrdinalIgnoreCase));
+        }
+
+        /// <summary>Hosts of the web page (and any frames) the keyboard focus is inside; null when the focus is
+        /// anywhere else, or the page's address cannot be read.</summary>
+        private static async Task<List<string>?> FocusedWebPageHostsAsync(TimeSpan patience, CancellationToken ct)
+        {
+            if (NativeInput.GetForegroundWindowInfo() is not { } fg || !IsBrowser(fg.ProcessId)) return null;
+            return HostSecretPolicy.PageHosts(await FocusedPage.ReadUrlsAsync(patience, ct));
         }
 
         private async Task<ComputerToolResult> KeyAsync(JsonElement a, CancellationToken ct, Action<HostControlProgress> onProgress)
@@ -954,7 +1052,8 @@ namespace Omnipotent.Services.HostControl
                 if (!string.IsNullOrEmpty(untilText) && sw.ElapsedMilliseconds % 800 < 420)
                 {
                     var frame = CaptureSettledFrame("active", "wait OCR");
-                    if (frame.ModelImageJpeg != null && (await ComputerVision.FindTextAsync(frame.ModelImageJpeg, untilText, ct)).Count > 0)
+                    var ocrImage = frame.Success ? RawSettledFrame() ?? frame.ModelImageJpeg : null;
+                    if (ocrImage != null && (await ComputerVision.FindTextAsync(ocrImage, untilText, ct)).Count > 0)
                     {
                         resolved = $"text appeared: {Trim(untilText, 80)}";
                         break;
@@ -1011,9 +1110,8 @@ namespace Omnipotent.Services.HostControl
         /// <paramref name="landingUrl"/> if none is open. Shared by computer_open_browser and computer_navigate.</summary>
         private async Task EnsureBrowserFocusedAsync(string? landingUrl)
         {
-            string[] browserProcs = { "chrome", "msedge", "firefox", "brave", "opera", "vivaldi" };
             var open = NativeInput.EnumerateVisibleWindows()
-                .FirstOrDefault(w => browserProcs.Any(p => string.Equals(SafeProcName(w.ProcessId), p, StringComparison.OrdinalIgnoreCase)));
+                .FirstOrDefault(w => IsBrowser(w.ProcessId));
 
             if (open.Handle != IntPtr.Zero)
             {
@@ -1264,7 +1362,7 @@ namespace Omnipotent.Services.HostControl
             }
             finally
             {
-                handoffs.TryRemove(token, out _);
+                ResolveHandoff(handoff, outcome); // on every way out, so the token's open sockets close too
                 card.Status = (outcome == "done") ? "approved" : "denied";
                 onProgress(new HostControlProgress
                 {
