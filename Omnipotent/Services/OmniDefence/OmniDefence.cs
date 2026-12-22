@@ -1,5 +1,6 @@
 using DSharpPlus.Entities;
 using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
 using Omnipotent.Data_Handling;
 using Omnipotent.Profiles;
 using Omnipotent.Service_Manager;
@@ -56,8 +57,8 @@ namespace Omnipotent.Services.OmniDefence
         private volatile OmniDefenceSettings settings = new();
         private readonly CancellationTokenSource intelCts = new();
 
-        // ip-api's free tier allows 45 lookups/minute; stay under it so a burst of new IPs
-        // doesn't earn a ban (a 429 would otherwise read as a failure and cool down 6h).
+        // Paced so a burst of new IPs doesn't earn a ban from the free geo service (a 429 would
+        // otherwise read as a failure and cool down 6h).
         private readonly object geoRateLock = new();
         private readonly Queue<DateTime> geoRecentLookups = new();
         private const int GeoLookupsPerMinute = 40;
@@ -132,6 +133,8 @@ namespace Omnipotent.Services.OmniDefence
                 // Audit rows are batched, so a shutdown between flushes would drop the
                 // tail of the log. Commit what is queued on the way out.
                 ServiceQuitRequest += () => { try { store.ShutdownAsync().GetAwaiter().GetResult(); } catch { } };
+                // So would the scores and statuses changed since the last flush.
+                ServiceQuitRequest += () => { try { if (records.Loaded) records.PersistAllDirtyAsync().GetAwaiter().GetResult(); } catch { } };
 
                 await startup.Step("settings", LoadSettingsAsync);
                 OmniDefenceStore.ReadCost? ipCost = null;
@@ -249,13 +252,17 @@ namespace Omnipotent.Services.OmniDefence
                 "The steps after it, and every /omnidefence route, wait for it."));
         }
 
-        /// <summary>Score-based Watch/Block transitions get an IP event like every manual one.</summary>
-        private void OnAutoEscalated(IpRecord rec, string previous, string current)
+        /// <summary>
+        /// Score-based Watch/Block transitions get an IP event like every manual one, and are saved
+        /// with it: a deploy kills the process, and a block left to the 30 s flush was lost with it
+        /// while its event said the IP was blocked.
+        /// </summary>
+        internal void OnAutoEscalated(IpRecord rec, string previous, string current)
         {
             string? reason;
             double score;
             lock (rec) { reason = rec.LastBlockReason; score = rec.ThreatScore; }
-            _ = RecordIpEventAsync(new IpEventRow
+            var row = new IpEventRow
             {
                 UtcTimestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
                 Ip = rec.Ip,
@@ -263,8 +270,33 @@ namespace Omnipotent.Services.OmniDefence
                 Detail = current == nameof(IpThreatTracker.IpStatus.Blocked) && reason != null
                     ? reason
                     : $"Threat score {score:F0} (was {previous})"
-            });
+            };
+            _ = Task.Run(() => SaveEscalationAsync(rec, row, OmniDefenceGateSnapshot.ActsAtTheGate(current)));
             readSnapshots?.Invalidate(OmniDefenceReadSnapshotCache.KeyFor("ip", rec.Ip));
+        }
+
+        private async Task SaveEscalationAsync(IpRecord rec, IpEventRow row, bool gateChanged)
+        {
+            try { await tracker.PersistAsync(rec); }
+            catch (Exception ex)
+            {
+                tracker.MarkDirty(rec.Ip); // the 30 s flush retries it
+                await ServiceLogError(ex, "OmniDefence could not save an automatic status change at once; the periodic flush retries it.");
+            }
+            await RecordIpEventAsync(row);
+            if (gateChanged) await SaveGateSnapshotSoonAsync();
+        }
+
+        private int gateSaveQueued;
+
+        /// <summary>Writes the gate file a second from now, once for however many blocks arrive meanwhile: it is built from every record.</summary>
+        private async Task SaveGateSnapshotSoonAsync()
+        {
+            if (Interlocked.Exchange(ref gateSaveQueued, 1) == 1) return;
+            await Task.Delay(TimeSpan.FromSeconds(1));
+            // Cleared before the file is built, so a block that just misses it queues the next one.
+            Interlocked.Exchange(ref gateSaveQueued, 0);
+            SaveGateSnapshotSafely();
         }
 
         private async Task PeriodicFlushLoop()
@@ -276,6 +308,7 @@ namespace Omnipotent.Services.OmniDefence
                 try { await tracker.PersistAllDirtyAsync(); }
                 catch (Exception ex) { await ServiceLogError(ex, "OmniDefence periodic flush failed."); }
                 SaveGateSnapshotSafely();
+                await SendAlertDigestIfDueAsync(DateTime.UtcNow);
             }
         }
 
@@ -618,10 +651,9 @@ namespace Omnipotent.Services.OmniDefence
                 }
 
                 if (!TryTakeGeoLookupSlot()) return; // over the rate limit: the next request retries
-                string url = $"http://ip-api.com/json/{rec.Ip}?fields=status,country,countryCode,regionName,city,zip,isp,org,as,asname,lat,lon,timezone,mobile,proxy,hosting,query,message";
-                string json = await GeoIpClient.GetStringAsync(url);
-                var result = JsonConvert.DeserializeObject<GeoIpResponse>(json);
-                if (result?.Status == "success")
+                // HTTPS only: the reply decides region blocks and classification.
+                var result = ParseGeoIp(await GeoIpClient.GetStringAsync(GeoIpUrl(rec.Ip)));
+                if (result != null)
                 {
                     lock (rec)
                     {
@@ -639,6 +671,8 @@ namespace Omnipotent.Services.OmniDefence
                         rec.Timezone = result.Timezone;
                         rec.AsName = result.AsName;
                     }
+                    // A located IP without its network flags is asked about again, but not on every request.
+                    if (!result.Hosting.HasValue) geoLookupCooldown[rec.Ip] = DateTime.UtcNow;
                     await tracker.PersistAsync(rec);
                     fingerprints?.Reclassify(rec.Ip);
                     await RecordIpEventAsync(new IpEventRow
@@ -683,55 +717,69 @@ namespace Omnipotent.Services.OmniDefence
             return false;
         }
 
-        private sealed class GeoIpResponse
+        internal static string GeoIpUrl(string ip) => $"https://api.ipquery.io/{ip}?format=json";
+
+        /// <summary>One geo lookup's answer. The property names are those of the stored GeoIP event.</summary>
+        internal sealed class GeoIpResult
         {
-            [JsonProperty("status")]
-            public string? Status { get; set; }
+            public string? Country;
+            public string? CountryCode;
+            public string? RegionName;
+            public string? City;
+            public string? Zip;
+            public string? Isp;
+            public string? Org;
+            public string? Timezone;
+            /// <summary>Number and holder, "AS15169 Google LLC".</summary>
+            public string? Asn;
+            public string? AsName;
+            public double? Latitude;
+            public double? Longitude;
+            public bool? Hosting;
+            /// <summary>Any known exit: proxy, VPN or Tor.</summary>
+            public bool? Proxy;
+            public bool? Mobile;
+        }
 
-            [JsonProperty("country")]
-            public string? Country { get; set; }
+        /// <summary>Reads a geo reply; null when it does not say where the IP is (the service answers an unallocated IP with a blank country near 0,0).</summary>
+        internal static GeoIpResult? ParseGeoIp(string json)
+        {
+            var reply = JObject.Parse(json);
+            var location = reply["location"] as JObject;
+            var network = reply["isp"] as JObject;
+            var risk = reply["risk"] as JObject;
 
-            [JsonProperty("countryCode")]
-            public string? CountryCode { get; set; }
+            static string? Text(JObject? from, string key) =>
+                from?[key]?.ToString() is { } value && !string.IsNullOrWhiteSpace(value) ? value : null;
+            static double? Number(JObject? from, string key) =>
+                from?[key] is { Type: JTokenType.Float or JTokenType.Integer } value ? value.Value<double>() : null;
+            static bool? Flag(JObject? from, string key) =>
+                from?[key] is { Type: JTokenType.Boolean } value ? value.Value<bool>() : null;
 
-            [JsonProperty("regionName")]
-            public string? RegionName { get; set; }
+            string? country = Text(location, "country"), countryCode = Text(location, "country_code");
+            if (country == null && countryCode == null) return null;
 
-            [JsonProperty("city")]
-            public string? City { get; set; }
-
-            [JsonProperty("zip")]
-            public string? Zip { get; set; }
-
-            [JsonProperty("isp")]
-            public string? Isp { get; set; }
-
-            [JsonProperty("org")]
-            public string? Org { get; set; }
-
-            [JsonProperty("timezone")]
-            public string? Timezone { get; set; }
-
-            [JsonProperty("as")]
-            public string? Asn { get; set; }
-
-            [JsonProperty("lat")]
-            public double? Latitude { get; set; }
-
-            [JsonProperty("lon")]
-            public double? Longitude { get; set; }
-
-            [JsonProperty("asname")]
-            public string? AsName { get; set; }
-
-            [JsonProperty("hosting")]
-            public bool? Hosting { get; set; }
-
-            [JsonProperty("proxy")]
-            public bool? Proxy { get; set; }
-
-            [JsonProperty("mobile")]
-            public bool? Mobile { get; set; }
+            string? org = Text(network, "org");
+            string asn = $"{Text(network, "asn")} {org}".Trim();
+            bool?[] exits = { Flag(risk, "is_proxy"), Flag(risk, "is_vpn"), Flag(risk, "is_tor") };
+            return new GeoIpResult
+            {
+                Country = country,
+                CountryCode = countryCode,
+                RegionName = Text(location, "state"),
+                City = Text(location, "city"),
+                Zip = Text(location, "zipcode"),
+                Isp = Text(network, "isp"),
+                Org = org,
+                Timezone = Text(location, "timezone"),
+                Asn = asn.Length == 0 ? null : asn,
+                AsName = org,
+                Latitude = Number(location, "latitude"),
+                Longitude = Number(location, "longitude"),
+                Hosting = Flag(risk, "is_datacenter"),
+                Proxy = exits.Any(e => e == true) ? true : exits.Any(e => e.HasValue) ? false : null,
+                Mobile = Flag(risk, "is_mobile"),
+            };
         }
 
         private bool TryTakeGeoLookupSlot()
@@ -807,7 +855,7 @@ namespace Omnipotent.Services.OmniDefence
                         $"OmniDefence: New attacker detected ({rec.Ip})",
                         BuildAlertDescription(rec, row, outcome == RequestOutcome.HoneypotHit ? "Requested a honeypot route" : "First detection"),
                         DiscordColor.Yellow);
-                    await SendDiscordBuilderSafeAsync(builder);
+                    await SendAlertAsync(OmniDefenceAlertBudget.Kind.NewAttacker, rec.Ip, builder);
                 }
                 if (escalation.HasValue)
                 {
@@ -816,7 +864,7 @@ namespace Omnipotent.Services.OmniDefence
                         $"OmniDefence: Escalation L{escalation} ({rec.Ip})",
                         BuildAlertDescription(rec, row, $"Escalated to level {escalation}"),
                         color);
-                    await SendDiscordBuilderSafeAsync(builder);
+                    await SendAlertAsync(OmniDefenceAlertBudget.Kind.Escalation, rec.Ip, builder);
                 }
             }
             catch (Exception ex) { await ServiceLogError(ex, "OmniDefence MaybeAlertAsync failed."); }
@@ -845,15 +893,34 @@ namespace Omnipotent.Services.OmniDefence
                     $"**Threat score:** {rec.ThreatScore:F0}\n" +
                     $"**Unauth attempts:** {rec.UnauthAttempts}",
                     DiscordColor.DarkRed);
-                await SendDiscordBuilderSafeAsync(builder);
+                await SendAlertAsync(OmniDefenceAlertBudget.Kind.Block, rec.Ip, builder);
             }
             catch (Exception ex) { await ServiceLogError(ex, "OmniDefence SendBlockNotificationAsync failed."); }
+        }
+
+        // Alerts are deduplicated per IP, so a scan spread over thousands of addresses needs a cap
+        // of its own: past it, alerts are counted and sent as one digest.
+        private readonly OmniDefenceAlertBudget alertBudget = new();
+        internal Func<DiscordMessageBuilder, Task>? sendDiscordForTests;
+
+        private Task SendAlertAsync(OmniDefenceAlertBudget.Kind kind, string ip, DiscordMessageBuilder builder) =>
+            alertBudget.TryTake(kind, ip, DateTime.UtcNow) ? SendDiscordBuilderSafeAsync(builder) : Task.CompletedTask;
+
+        internal async Task SendAlertDigestIfDueAsync(DateTime nowUtc)
+        {
+            try
+            {
+                if (alertBudget.TakeDigest(nowUtc) is not { } digest) return;
+                await SendDiscordBuilderSafeAsync(KliveBotDiscord.MakeSimpleEmbed(digest.Title, digest.Body, DiscordColor.Orange));
+            }
+            catch (Exception ex) { await ServiceLogError(ex, "OmniDefence alert digest failed."); }
         }
 
         private async Task SendDiscordBuilderSafeAsync(DiscordMessageBuilder builder)
         {
             try
             {
+                if (sendDiscordForTests != null) { await sendDiscordForTests(builder); return; }
                 await ExecuteServiceMethod<KliveBotDiscord>("SendMessageToKlives", builder);
             }
             catch { }
@@ -932,9 +999,12 @@ namespace Omnipotent.Services.OmniDefence
             return latitude >= region.LatMin && latitude <= region.LatMax && longitude >= region.LonMin && longitude <= region.LonMax;
         }
 
+        /// <summary>How the block reason of an IP blocked by this region rule starts; tells it from manual and automatic blocks.</summary>
+        private static string RegionBlockPrefix(long regionId) => $"Region block #{regionId}: ";
+
         private static string BuildRegionBlockReason(BlockedRegionRow region)
         {
-            return $"Region block #{region.Id}: {(string.IsNullOrWhiteSpace(region.Reason) ? "Region block" : region.Reason)}";
+            return $"{RegionBlockPrefix(region.Id)}{(string.IsNullOrWhiteSpace(region.Reason) ? "Region block" : region.Reason)}";
         }
 
         private bool TryApplyBlockedRegion(IpRecord? rec, out string reason)
@@ -1004,34 +1074,44 @@ namespace Omnipotent.Services.OmniDefence
             return changed.Count;
         }
 
-        /// <summary>Releases the IPs a removed region rule blocked (not those another rule still covers); written as <see cref="ApplyBlockedRegionToKnownIps"/>.</summary>
+        /// <summary>
+        /// Releases the IPs a removed region rule blocked, and only those: an IP in the area that was
+        /// blocked by hand, by its score or by another rule stays blocked. One that another rule also
+        /// covers passes to that rule. Written as <see cref="ApplyBlockedRegionToKnownIps"/>.
+        /// </summary>
         public int UnblockIpsInRegion(BlockedRegionRow region, string? actorProfileId, string? actorProfileName)
         {
             long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
             var changed = new List<IpRecord>();
             var events = new List<IpEventRow>();
+            string prefix = RegionBlockPrefix(region.Id);
             foreach (var rec in tracker.All())
             {
                 if (rec == null || !rec.Latitude.HasValue || !rec.Longitude.HasValue) continue;
                 if (!IsLatLonInRegion(rec.Latitude.Value, rec.Longitude.Value, region)) continue;
 
-                bool reset = false;
+                bool stillCovered;
                 lock (rec)
                 {
-                    if (string.Equals(rec.Status, nameof(IpThreatTracker.IpStatus.Blocked), StringComparison.OrdinalIgnoreCase)
-                        && !IsLatLonInBlockedRegion(rec.Latitude.Value, rec.Longitude.Value, out _))
+                    if (!string.Equals(rec.Status, nameof(IpThreatTracker.IpStatus.Blocked), StringComparison.OrdinalIgnoreCase)) continue;
+                    if (rec.LastBlockReason?.StartsWith(prefix, StringComparison.Ordinal) != true) continue;
+                    stillCovered = IsLatLonInBlockedRegion(rec.Latitude.Value, rec.Longitude.Value, out var other);
+                    if (stillCovered)
+                    {
+                        rec.LastBlockReason = BuildRegionBlockReason(other!);
+                    }
+                    else
                     {
                         rec.Status = nameof(IpThreatTracker.IpStatus.Normal);
                         rec.LastBlockReason = null;
-                        reset = true;
                     }
                 }
-                if (!reset) continue;
                 changed.Add(rec);
+                if (stillCovered) continue;
                 events.Add(new IpEventRow { UtcTimestamp = now, Ip = rec.Ip, Kind = "RegionUnblock", ActorProfileId = actorProfileId, ActorProfileName = actorProfileName, Detail = $"Removed region block #{region.Id}" });
             }
             PersistRegionChangesInBackground(changed, events, "region release");
-            return changed.Count;
+            return events.Count;
         }
 
         private void PersistRegionChangesInBackground(List<IpRecord> records, List<IpEventRow> events, string what)
@@ -1066,26 +1146,15 @@ namespace Omnipotent.Services.OmniDefence
         //  Convenience helpers
         // ------------------------------------------------------------------
 
+        /// <summary>
+        /// The address of the socket peer. X-Forwarded-For is never read: KliveAPI takes connections
+        /// itself, with no proxy in front, so the header only ever holds what the caller chose to
+        /// write, and one on this machine could have any address scored and blocked in its place.
+        /// </summary>
         public static string ExtractClientIp(HttpListenerRequest req)
         {
             if (req == null) return "";
-            try
-            {
-                string? remote = req.RemoteEndPoint?.Address?.ToString();
-                // Honour X-Forwarded-For only when the request hits us locally
-                // (i.e. a known reverse proxy on this box). Anything else and we
-                // trust the socket peer.
-                if (remote == "127.0.0.1" || remote == "::1")
-                {
-                    string? xff = req.Headers["X-Forwarded-For"];
-                    if (!string.IsNullOrWhiteSpace(xff))
-                    {
-                        var first = xff.Split(',')[0].Trim();
-                        if (!string.IsNullOrEmpty(first)) return first;
-                    }
-                }
-                return remote ?? "";
-            }
+            try { return req.RemoteEndPoint?.Address?.ToString() ?? ""; }
             catch { return ""; }
         }
 
