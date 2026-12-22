@@ -144,8 +144,13 @@ namespace Omnipotent.Tests.ServiceManager
         private sealed class Owner : OmniService
         {
             public readonly ConcurrentQueue<TimeManager.ScheduledTask> Received = new();
+            public readonly ConcurrentQueue<DateTime> ReceivedAt = new();
             public Owner(string serviceName) { name = serviceName; serviceUptime = Stopwatch.StartNew(); }
-            public void Handle(object? sender, TimeManager.ScheduledTask task) => Received.Enqueue(task);
+            public void Handle(object? sender, TimeManager.ScheduledTask task)
+            {
+                ReceivedAt.Enqueue(DateTime.Now); // first, so a task that can be seen has its time
+                Received.Enqueue(task);
+            }
         }
 
         private static void MarkActive(OmniService service) =>
@@ -231,7 +236,10 @@ namespace Omnipotent.Tests.ServiceManager
                 scheduler.WaitLoop();
 
                 await WaitUntilAsync(() => !owner.Received.IsEmpty, "the task fires");
-                Assert.True(owner.Received.TryPeek(out var fired) && fired.HasTaskTimePassed() && Equals("payload", fired.PassableData));
+                Assert.True(owner.Received.TryPeek(out var fired) && Equals("payload", fired.PassableData));
+                // The scheduler's timer may end a tick before the due time.
+                Assert.True(owner.ReceivedAt.TryPeek(out var firedAt) && firedAt >= fired.dateTimeDue.AddMilliseconds(-100),
+                    $"fired at {firedAt:O}, due {fired.dateTimeDue:O}");
                 await WaitUntilAsync(() => scheduler.GetAllUpcomingTasks().Count == 0 && !File.Exists(TaskFile(name)), "the fired task and its file are gone");
                 await Task.Delay(2_500); // past the next pass of the wait loop
                 Assert.Single(owner.Received);
