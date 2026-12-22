@@ -33,7 +33,6 @@ namespace Omnipotent.Tests.MemeScraper
             {
                 var options = new ChromeOptions();
                 ScraperBrowser.ApplyOptions(options);
-                options.AddArgument("--no-sandbox");
                 var driver = new ChromeDriver(options);
                 return Task.FromResult(new ScraperBrowser(driver, () =>
                 {
