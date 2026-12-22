@@ -20,10 +20,17 @@ namespace Omnipotent.Services.KliveMultiTool
         internal KliveMultiTool Parent { get; private set; } = null!;
         internal List<KliveToolFunctionDescriptor> Functions { get; set; } = new();
 
-        /// <summary>Set by KliveMultiTool before each async job invocation. Tools should pass this to any long-running operations.</summary>
-        protected CancellationToken JobCancellationToken { get; private set; } = CancellationToken.None;
+        // One tool instance serves every job, so the token follows the invocation's async flow instead of the instance.
+        private readonly AsyncLocal<CancellationToken> jobCancellationToken = new();
 
-        internal void SetCancellationToken(CancellationToken token) => JobCancellationToken = token;
+        /// <summary>
+        /// The token of the job this code is running for (None outside an async job), set by KliveMultiTool before
+        /// each async job invocation. Tools should pass this to any long-running operations.
+        /// </summary>
+        protected CancellationToken JobCancellationToken => jobCancellationToken.Value;
+
+        /// <summary>Must be called from the async method that then invokes the tool: it applies to that flow only.</summary>
+        internal void SetCancellationToken(CancellationToken token) => jobCancellationToken.Value = token;
 
         internal void SetParent(KliveMultiTool parent)
         {
