@@ -59,7 +59,9 @@ public sealed class OpenRouterCreditChecker
                     : new(OpenRouterCreditStatus.Available, remaining,
                         $"The OpenRouter key reports ${remaining:0.####} remaining."));
             }
-            catch (OperationCanceledException) { throw; }
+            // Only the caller's own cancel propagates; HttpClient's timeout is also an OperationCanceledException
+            // and must fail open like any other unavailable preflight.
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch (Exception ex)
             {
                 log($"OpenRouterCreditChecker: preflight failed ({ex.Message}); allowing provider telemetry to decide.");

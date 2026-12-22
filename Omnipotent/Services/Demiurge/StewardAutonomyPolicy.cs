@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Text.RegularExpressions;
 using Newtonsoft.Json.Linq;
 
 namespace Omnipotent.Services.Demiurge
@@ -39,7 +40,7 @@ namespace Omnipotent.Services.Demiurge
             out string? askFirstDomain)
         {
             askFirstDomain = null;
-            if (!settings.AllowHostShell && HostShellTools.Contains(toolName))
+            if (!settings.AllowHostShell && (HostShellTools.Contains(toolName) || IsScriptHook(toolName, argsJson)))
                 return "AUTONOMY_POLICY: Klives has switched off host shell and script tools for this Steward. " +
                        "Do the work inside your own desktop (computer_terminal runs any shell there) or with the Steward file tools.";
             if (!settings.AllowOutboundEmail && toolName == "klivemail_send")
@@ -49,9 +50,22 @@ namespace Omnipotent.Services.Demiurge
                 return "AUTONOMY_POLICY: Klives has switched off creating new accounts for this Steward. Use an account already in " +
                        "the registry (account op:list), or ask him through request_user_approval.";
 
+            // A page script can navigate (location.href=…, window.open) to any site, however the target is
+            // spelled, so on a Steward with blocked sites the page-script escape hatches are refused outright.
+            if (settings.BlockedDomains.Count > 0 && IsPageScript(toolName, argsJson))
+                return $"AUTONOMY_POLICY: this Steward has a blocked-sites list ({string.Join(", ", settings.BlockedDomains)}), so " +
+                       $"page scripts through {toolName} are refused: a script could load one of those sites. Use the structured " +
+                       "browser operations (computer_navigate, computer_browser_action click/fill/…) instead.";
+
             string? url = UrlTools.Contains(toolName) ? UrlOf(argsJson)
                 : toolName == "computer_cdp" ? CdpNavigationUrlOf(argsJson)
                 : null;
+            // javascript:, data:, blob: … run a script in the page, and a URL whose host cannot be read
+            // cannot be checked against the list.
+            if (settings.BlockedDomains.Count > 0 && toolName == "computer_cdp" && !IsPlainWebUrl(url))
+                return $"AUTONOMY_POLICY: this Steward has a blocked-sites list ({string.Join(", ", settings.BlockedDomains)}), so " +
+                       "computer_cdp may only open a normal http:// or https:// address (or about:blank): any other kind of URL " +
+                       "could load one of those sites. Navigate to the page's own address with computer_navigate instead.";
             string? host = StewardSitePlaybookStore.NormalizeDomain(url);
             if (host == null) return null;
             string? blocked = Match(host, settings.BlockedDomains);
@@ -74,10 +88,11 @@ namespace Omnipotent.Services.Demiurge
         {
             var lines = new List<string>();
             if (settings.BlockedDomains.Count > 0)
-                lines.Add("Never use these sites (refused at dispatch): " + string.Join(", ", settings.BlockedDomains) + ".");
+                lines.Add("Never use these sites (refused at dispatch): " + string.Join(", ", settings.BlockedDomains) +
+                    ". Page scripts (computer_cdp evaluate, browser op=script) are refused while this list is set.");
             if (settings.AskFirstDomains.Count > 0)
                 lines.Add("Ask first (your first use opens an approval card for Klives; approval lasts 24h): " + string.Join(", ", settings.AskFirstDomains) + ".");
-            if (!settings.AllowHostShell) lines.Add("Host shell/script tools are OFF — work inside your own desktop instead.");
+            if (!settings.AllowHostShell) lines.Add("Host shell/script tools are OFF, script stimulus hooks included — work inside your own desktop instead.");
             if (!settings.AllowOutboundEmail) lines.Add("Outbound email is OFF — draft messages for Klives instead of sending them.");
             if (!settings.AllowAccountCreation) lines.Add("Creating new accounts is OFF — reuse registered accounts or ask Klives.");
             return string.Join("\n", lines);
@@ -100,6 +115,44 @@ namespace Omnipotent.Services.Demiurge
         private static string? Match(string host, IEnumerable<string> domains) =>
             domains.FirstOrDefault(d => string.Equals(host, d, StringComparison.OrdinalIgnoreCase)
                 || host.EndsWith("." + d, StringComparison.OrdinalIgnoreCase));
+
+        /// <summary>
+        /// A script stimulus hook compiles its C# body and runs it inside Omnipotent on every poll, so it is
+        /// host code exactly like execute_csharp.
+        /// </summary>
+        internal static bool IsScriptHook(string toolName, string? argsJson)
+        {
+            if (toolName != "create_stimulus_hook") return false;
+            if (string.IsNullOrWhiteSpace(argsJson)) return false;
+            try
+            {
+                return string.Equals(((string?)JObject.Parse(argsJson)["sourceKind"] ?? "").Trim(), "script",
+                    StringComparison.OrdinalIgnoreCase);
+            }
+            // Unparseable arguments cannot be told apart from a script hook; refuse rather than guess.
+            catch { return true; }
+        }
+
+        private static readonly IReadOnlySet<string> PageScriptCdpMethods = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "Runtime.evaluate", "Runtime.callFunctionOn", "Runtime.compileScript", "Runtime.runScript",
+            "Page.addScriptToEvaluateOnNewDocument", "Page.setDocumentContent", "Debugger.setScriptSource", "Debugger.evaluateOnCallFrame",
+        };
+
+        /// <summary>Tool calls that run JavaScript in the agent's live browser page.</summary>
+        private static bool IsPageScript(string toolName, string? argsJson)
+        {
+            if (toolName is not ("computer_cdp" or "computer_browser_action")) return false;
+            JObject args;
+            try { args = JObject.Parse(string.IsNullOrWhiteSpace(argsJson) ? "{}" : argsJson); }
+            catch { return true; }
+            if (toolName == "computer_browser_action")
+                return string.Equals(((string?)args["op"] ?? "").Trim(), "script", StringComparison.OrdinalIgnoreCase);
+            string action = ((string?)args["action"] ?? "").Trim();
+            if (string.Equals(action, "evaluate", StringComparison.OrdinalIgnoreCase)) return true;
+            return string.Equals(action, "send", StringComparison.OrdinalIgnoreCase)
+                && PageScriptCdpMethods.Contains(((string?)args["method"] ?? "").Trim());
+        }
 
         private static string? UrlOf(string? argsJson)
         {
@@ -125,9 +178,23 @@ namespace Omnipotent.Services.Demiurge
                     return null;
                 JToken? parameters = args["params"];
                 if (parameters?.Type == JTokenType.String) parameters = JToken.Parse((string?)parameters ?? "{}");
-                return (string?)parameters?["url"];
+                // Read it as Chromium does: tabs and newlines inside a URL and control characters or spaces
+                // around it are dropped, so "java\tscript:" is javascript:.
+                return Regex.Replace(Regex.Replace((string?)parameters?["url"] ?? "", @"[\t\r\n]", ""), @"^[\x00-\x20]+|[\x00-\x20]+$", "");
             }
             catch { return null; }
+        }
+
+        /// <summary>
+        /// True for a URL that opens the page it names: http(s) with a readable host, about:blank, or no
+        /// scheme at all (Chromium refuses that itself, or it is a bare host the domain check reads).
+        /// </summary>
+        private static bool IsPlainWebUrl(string? url)
+        {
+            if (string.IsNullOrEmpty(url) || url.Equals("about:blank", StringComparison.OrdinalIgnoreCase)) return true;
+            if (!Regex.IsMatch(url, @"^[a-z][a-z0-9+.\-]*:", RegexOptions.IgnoreCase)) return true;
+            return Regex.IsMatch(url, @"^https?://", RegexOptions.IgnoreCase)
+                && Uri.TryCreate(url, UriKind.Absolute, out var uri) && uri.Host.Length > 0;
         }
     }
 }

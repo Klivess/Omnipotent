@@ -12,7 +12,11 @@ namespace Omnipotent.Services.Demiurge
     /// load-bearing, since it becomes the permanent record. Text events in the log are forever;
     /// this store only holds the referenced binaries.
     ///
-    /// Layout: Demiurge/Artifacts/&lt;stewardID&gt;/&lt;artifactID&gt;.&lt;ext&gt; + &lt;stewardID&gt;.index.json
+    /// Layout: Demiurge/Artifacts/&lt;stewardID&gt;/&lt;artifactID&gt;.&lt;ext&gt; + &lt;stewardID&gt;.index.jsonl (records
+    /// whose raw bytes are still kept; one record per line, a later line for the same artifact wins) +
+    /// &lt;stewardID&gt;.degraded.jsonl (records retention has degraded to their description). A Save
+    /// appends one line instead of rewriting the whole index, and the live index only ever holds the
+    /// last 48h. A pre-2026-12 &lt;stewardID&gt;.index.json is migrated on first load and kept as .bak.
     /// </summary>
     public class StewardArtifactStore
     {
@@ -20,6 +24,15 @@ namespace Omnipotent.Services.Demiurge
         private readonly string root;
         private readonly Action<string> log;
         private readonly ConcurrentDictionary<string, object> locks = new(StringComparer.Ordinal);
+        // The live index per Steward, loaded once; each entry is only touched under that Steward's lock.
+        private readonly ConcurrentDictionary<string, LiveIndex> loaded = new(StringComparer.Ordinal);
+
+        private sealed class LiveIndex
+        {
+            public readonly List<ArtifactRecord> Records = new();
+            /// <summary>Lines in the file, superseded ones included; retention compacts when it drifts.</summary>
+            public int Lines;
+        }
 
         public static readonly TimeSpan RawRetention = TimeSpan.FromHours(48);
 
@@ -44,6 +57,8 @@ namespace Omnipotent.Services.Demiurge
             public string? SupersedesArtifactID { get; set; }
             public DateTime? ValidatedAt { get; set; }
             public string? ValidationSummary { get; set; }
+
+            internal ArtifactRecord Copy() => (ArtifactRecord)MemberwiseClone();
         }
 
         public StewardArtifactStore(Action<string> log, string? rootOverride = null)
@@ -57,10 +72,12 @@ namespace Omnipotent.Services.Demiurge
 
         private object LockFor(string stewardID) => locks.GetOrAdd(stewardID, _ => new object());
         private string StewardDir(string stewardID) => Path.Combine(root, stewardID);
-        private string IndexPath(string stewardID) => Path.Combine(root, stewardID + ".index.json");
+        private string IndexPath(string stewardID) => Path.Combine(root, stewardID + ".index.jsonl");
+        private string LegacyIndexPath(string stewardID) => Path.Combine(root, stewardID + ".index.json");
+        private string DegradedPath(string stewardID) => Path.Combine(root, stewardID + ".degraded.jsonl");
 
         // The index alone is enough of a dependency for GetBytes too: a blob only disappears via the
-        // retention sweep, which marks its record Degraded and saves the index in the same breath.
+        // retention sweep, which moves its record to the degraded file and saves the index in the same breath.
         private static string CacheKey(string stewardID) => "demiurge:artifacts:" + stewardID;
         private string BlobPath(ArtifactRecord a) => Path.Combine(StewardDir(a.StewardID), a.ArtifactID + ExtFor(a.ContentType));
 
@@ -103,8 +120,8 @@ namespace Omnipotent.Services.Demiurge
                     File.WriteAllBytes(tmp, bytes);
                     File.Move(tmp, blob, overwrite: false);
                     var index = LoadLocked(stewardID);
-                    index.Add(record);
-                    SaveLocked(stewardID, index);
+                    AppendLocked(stewardID, index, record);
+                    index.Records.Add(record);
                 }
                 catch
                 {
@@ -113,7 +130,7 @@ namespace Omnipotent.Services.Demiurge
                     throw;
                 }
             }
-            return record;
+            return record.Copy();
         }
 
         public ArtifactRecord? Validate(string stewardID, string artifactID, bool valid, string summary)
@@ -121,7 +138,9 @@ namespace Omnipotent.Services.Demiurge
             lock (LockFor(stewardID))
             {
                 var index = LoadLocked(stewardID);
-                var record = index.FirstOrDefault(a => a.ArtifactID == artifactID);
+                int at = index.Records.FindIndex(a => a.ArtifactID == artifactID);
+                // A degraded record has no bytes left to hash, but the caller's verdict still stands.
+                var record = at < 0 ? FindDegradedLocked(stewardID, artifactID) : index.Records[at].Copy();
                 if (record == null) return null;
                 if (!record.Degraded)
                 {
@@ -141,15 +160,23 @@ namespace Omnipotent.Services.Demiurge
                 record.State = valid ? ArtifactLifecycleState.Validated : ArtifactLifecycleState.Rejected;
                 record.ValidatedAt = DateTime.UtcNow;
                 record.ValidationSummary = summary?.Trim();
-                SaveLocked(stewardID, index);
-                return record;
+                if (at < 0)
+                {
+                    AppendDegradedLocked(stewardID, new[] { record });
+                    CacheDeps.Bump(CacheKey(stewardID)); // after the append — the write is now visible
+                    return record;
+                }
+                AppendLocked(stewardID, index, record);
+                index.Records[at] = record;
+                return record.Copy();
             }
         }
 
         public ArtifactRecord? GetRecord(string stewardID, string artifactID)
         {
             lock (LockFor(stewardID))
-                return LoadLocked(stewardID).FirstOrDefault(a => a.ArtifactID == artifactID);
+                return LoadLocked(stewardID).Records.FirstOrDefault(a => a.ArtifactID == artifactID)?.Copy()
+                    ?? FindDegradedLocked(stewardID, artifactID);
         }
 
         /// <summary>Raw bytes, or null if unknown / already degraded past 48h.</summary>
@@ -157,7 +184,7 @@ namespace Omnipotent.Services.Demiurge
         {
             ArtifactRecord? record;
             lock (LockFor(stewardID))
-                record = LoadLocked(stewardID).FirstOrDefault(a => a.ArtifactID == artifactID);
+                record = LoadLocked(stewardID).Records.FirstOrDefault(a => a.ArtifactID == artifactID);
             if (record == null || record.Degraded) return null;
             string path = BlobPath(record);
             return File.Exists(path) ? File.ReadAllBytes(path) : null;
@@ -165,54 +192,202 @@ namespace Omnipotent.Services.Demiurge
 
         public List<ArtifactRecord> List(string stewardID)
         {
-            lock (LockFor(stewardID)) return LoadLocked(stewardID);
+            lock (LockFor(stewardID))
+            {
+                var live = LoadLocked(stewardID).Records;
+                var liveIDs = live.Select(a => a.ArtifactID).ToHashSet(StringComparer.Ordinal);
+                return ReadDegradedLocked(stewardID).Where(a => !liveIDs.Contains(a.ArtifactID))
+                    .Concat(live.Select(a => a.Copy()))
+                    .OrderBy(a => a.CapturedAt)
+                    .ToList();
+            }
         }
 
         /// <summary>
-        /// Retention sweep: deletes raw binaries older than 48h, marking their records Degraded.
-        /// The capture-time description stays — the timeline's drill-down degrades gracefully
-        /// instead of 404ing (§11's accepted trade-off: no video ground truth past 48h).
+        /// Retention sweep: deletes raw binaries older than 48h and moves their records, marked Degraded,
+        /// to the degraded file. The capture-time description stays — the timeline's drill-down degrades
+        /// gracefully instead of 404ing (§11's accepted trade-off: no video ground truth past 48h). A blob
+        /// that cannot be deleted now (served, or held by AV) keeps its live record for the next sweep.
         /// </summary>
         public int RunRetentionSweep()
         {
             int degraded = 0;
             if (!Directory.Exists(root)) return 0;
-            foreach (var indexFile in Directory.EnumerateFiles(root, "*.index.json"))
+            var stewardIDs = new[] { ".index.jsonl", ".index.json" }
+                .SelectMany(suffix => Directory.EnumerateFiles(root, "*" + suffix)
+                    .Select(Path.GetFileName)
+                    .Where(f => f!.EndsWith(suffix, StringComparison.Ordinal))
+                    .Select(f => f![..^suffix.Length]))
+                .Distinct(StringComparer.Ordinal)
+                .ToList();
+            foreach (string stewardID in stewardIDs)
             {
-                string stewardID = Path.GetFileName(indexFile).Replace(".index.json", "");
                 lock (LockFor(stewardID))
                 {
-                    var index = LoadLocked(stewardID);
-                    bool changed = false;
-                    foreach (var a in index.Where(a => !a.Degraded && DateTime.UtcNow - a.CapturedAt > RawRetention))
+                    LiveIndex index;
+                    try { index = LoadLocked(stewardID); }
+                    catch (Exception ex)
                     {
-                        try { File.Delete(BlobPath(a)); } catch { }
-                        a.Degraded = true;
-                        a.State = ArtifactLifecycleState.Degraded;
-                        changed = true;
-                        degraded++;
+                        log($"Artifact retention: index for {stewardID} unreadable ({ex.Message}); skipped this sweep.");
+                        continue;
                     }
-                    if (changed) SaveLocked(stewardID, index);
+                    var expired = new List<ArtifactRecord>();
+                    foreach (var a in index.Records.Where(a => DateTime.UtcNow - a.CapturedAt > RawRetention))
+                    {
+                        try
+                        {
+                            string blob = BlobPath(a);
+                            if (File.Exists(blob)) File.Delete(blob);
+                        }
+                        catch (Exception ex)
+                        {
+                            log($"Artifact retention: could not delete {a.ArtifactID} for {stewardID} ({ex.Message}); retrying next sweep.");
+                            continue;
+                        }
+                        var gone = a.Copy();
+                        gone.Degraded = true;
+                        gone.State = ArtifactLifecycleState.Degraded;
+                        expired.Add(gone);
+                    }
+                    if (expired.Count == 0 && index.Lines <= index.Records.Count * 2 + 64) continue;
+
+                    try
+                    {
+                        // Degraded file first: if the index rewrite then fails, the record is in both and
+                        // the next sweep finishes the move; it is never in neither.
+                        if (expired.Count > 0) AppendDegradedLocked(stewardID, expired);
+                        var expiredIDs = expired.Select(a => a.ArtifactID).ToHashSet(StringComparer.Ordinal);
+                        var keep = index.Records.Where(a => !expiredIDs.Contains(a.ArtifactID)).ToList();
+                        WriteIndexLocked(stewardID, keep);
+                        index.Records.Clear();
+                        index.Records.AddRange(keep);
+                        index.Lines = keep.Count;
+                        degraded += expired.Count;
+                    }
+                    catch (Exception ex)
+                    {
+                        log($"Artifact retention: could not save the index for {stewardID} ({ex.Message}); retrying next sweep.");
+                    }
                 }
             }
             if (degraded > 0) log($"Artifact retention: degraded {degraded} raw binaries to descriptions.");
             return degraded;
         }
 
-        private List<ArtifactRecord> LoadLocked(string stewardID)
+        /// <summary>
+        /// The live index, read from disk once. Only a missing file is an empty index: a file that cannot
+        /// be read throws (after a short retry for a passing lock), so nothing is ever written over it.
+        /// A line that does not parse is skipped, and the file is copied aside first so compaction cannot
+        /// lose it.
+        /// </summary>
+        private LiveIndex LoadLocked(string stewardID)
         {
             CacheDeps.NoteRead(CacheKey(stewardID)); // before the read, per the never-stale contract
+            if (loaded.TryGetValue(stewardID, out var cached)) return cached;
+
+            var index = new LiveIndex();
             string path = IndexPath(stewardID);
-            if (!File.Exists(path)) return new();
-            try { return JsonConvert.DeserializeObject<List<ArtifactRecord>>(File.ReadAllText(path)) ?? new(); }
-            catch { return new(); }
+            string legacy = LegacyIndexPath(stewardID);
+            string? text = ReadWithRetry(path);
+            if (text != null)
+            {
+                var byID = new Dictionary<string, int>(StringComparer.Ordinal);
+                int bad = 0;
+                foreach (string line in text.Split('\n'))
+                {
+                    if (string.IsNullOrWhiteSpace(line)) continue;
+                    index.Lines++;
+                    ArtifactRecord? record;
+                    try { record = JsonConvert.DeserializeObject<ArtifactRecord>(line); }
+                    catch (JsonException) { bad++; continue; }
+                    if (record == null || string.IsNullOrEmpty(record.ArtifactID)) { bad++; continue; }
+                    if (byID.TryGetValue(record.ArtifactID, out int at)) index.Records[at] = record;
+                    else { byID[record.ArtifactID] = index.Records.Count; index.Records.Add(record); }
+                }
+                if (bad > 0)
+                {
+                    string aside = path + ".corrupt-" + DateTime.UtcNow.ToString("yyyyMMddHHmmss");
+                    File.Copy(path, aside, overwrite: true);
+                    log($"Artifact index for {stewardID}: {bad} line(s) did not parse; kept a copy as {Path.GetFileName(aside)}.");
+                }
+                // A torn final append would otherwise glue itself to the next record.
+                if (text.Length > 0 && !text.EndsWith('\n')) File.AppendAllText(path, "\n");
+            }
+            else if (ReadWithRetry(legacy) is string legacyText)
+            {
+                List<ArtifactRecord> all;
+                try { all = JsonConvert.DeserializeObject<List<ArtifactRecord>>(legacyText) ?? new(); }
+                catch (JsonException ex)
+                {
+                    // Never start over on top of it: the old index is set aside whole, so its records stay
+                    // recoverable, and the new file starts empty beside it.
+                    string aside = legacy + ".corrupt-" + DateTime.UtcNow.ToString("yyyyMMddHHmmss");
+                    File.Move(legacy, aside, overwrite: true);
+                    log($"Artifact index for {stewardID} does not parse ({ex.Message}); kept it as {Path.GetFileName(aside)}.");
+                    all = new();
+                }
+                var degradedRecords = all.Where(a => a.Degraded).ToList();
+                if (degradedRecords.Count > 0) AppendDegradedLocked(stewardID, degradedRecords);
+                index.Records.AddRange(all.Where(a => !a.Degraded));
+                index.Lines = index.Records.Count;
+                WriteIndexLocked(stewardID, index.Records);
+                if (File.Exists(legacy)) File.Move(legacy, legacy + ".bak", overwrite: true);
+            }
+            loaded[stewardID] = index;
+            return index;
         }
 
-        private void SaveLocked(string stewardID, List<ArtifactRecord> index)
+        /// <summary>File text, or null when the file does not exist. Throws when it exists but stays unreadable.</summary>
+        private static string? ReadWithRetry(string path)
+        {
+            for (int attempt = 1; ; attempt++)
+            {
+                if (!File.Exists(path)) return null;
+                try { return File.ReadAllText(path); }
+                catch (FileNotFoundException) { return null; }
+                catch (Exception) when (attempt < 3) { Thread.Sleep(100 * attempt); }
+            }
+        }
+
+        /// <summary>Records retention has degraded, oldest first; the last line for an artifact wins.</summary>
+        private List<ArtifactRecord> ReadDegradedLocked(string stewardID)
+        {
+            string? text = ReadWithRetry(DegradedPath(stewardID));
+            if (text == null) return new();
+            var byID = new Dictionary<string, ArtifactRecord>(StringComparer.Ordinal);
+            foreach (string line in text.Split('\n'))
+            {
+                if (string.IsNullOrWhiteSpace(line)) continue;
+                try
+                {
+                    var record = JsonConvert.DeserializeObject<ArtifactRecord>(line);
+                    if (record != null && !string.IsNullOrEmpty(record.ArtifactID)) byID[record.ArtifactID] = record;
+                }
+                catch (JsonException) { }
+            }
+            return byID.Values.ToList();
+        }
+
+        private ArtifactRecord? FindDegradedLocked(string stewardID, string artifactID) =>
+            ReadDegradedLocked(stewardID).FirstOrDefault(a => a.ArtifactID == artifactID);
+
+        private void AppendDegradedLocked(string stewardID, IEnumerable<ArtifactRecord> records) =>
+            // The leading newline keeps a torn earlier append from swallowing the first record; readers skip blanks.
+            File.AppendAllText(DegradedPath(stewardID),
+                "\n" + string.Concat(records.Select(a => JsonConvert.SerializeObject(a) + "\n")));
+
+        private void AppendLocked(string stewardID, LiveIndex index, ArtifactRecord record)
+        {
+            File.AppendAllText(IndexPath(stewardID), JsonConvert.SerializeObject(record) + "\n");
+            index.Lines++;
+            CacheDeps.Bump(CacheKey(stewardID)); // after the append — the write is now visible
+        }
+
+        private void WriteIndexLocked(string stewardID, List<ArtifactRecord> records)
         {
             string path = IndexPath(stewardID);
             string tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-            File.WriteAllText(tmp, JsonConvert.SerializeObject(index, Formatting.Indented));
+            File.WriteAllText(tmp, string.Concat(records.Select(a => JsonConvert.SerializeObject(a) + "\n")));
             File.Move(tmp, path, overwrite: true);
             CacheDeps.Bump(CacheKey(stewardID)); // after the move — the write is now visible
         }

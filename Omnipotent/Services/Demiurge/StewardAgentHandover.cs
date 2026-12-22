@@ -137,7 +137,7 @@ namespace Omnipotent.Services.Demiurge
 
             lock (LockFor(handover.StewardID))
             {
-                var all = LoadLocked(handover.StewardID);
+                var all = LoadLocked(handover.StewardID, forWrite: true);
                 all.Add(handover);
                 SaveLocked(handover.StewardID, all);
                 return Clone(handover);
@@ -173,7 +173,7 @@ namespace Omnipotent.Services.Demiurge
         {
             lock (LockFor(stewardID))
             {
-                var all = LoadLocked(stewardID);
+                var all = LoadLocked(stewardID, forWrite: true);
                 var item = all.FirstOrDefault(h =>
                     string.Equals(h.HandoverID, handoverID, StringComparison.OrdinalIgnoreCase));
                 if (item == null) return null;
@@ -266,18 +266,45 @@ namespace Omnipotent.Services.Demiurge
                 all.Remove(drop);
         }
 
-        private List<StewardAgentHandover> LoadLocked(string stewardID)
+        /// <summary>
+        /// Only a missing file is an empty list. A file that cannot be read (after a short retry for a
+        /// passing lock) throws, so a writer never saves a near-empty list over every open handover.
+        /// A file that reads but does not parse is set aside as .corrupt-* before a writer starts a
+        /// fresh list, so the earlier handovers stay recoverable; readers just see none.
+        /// </summary>
+        private List<StewardAgentHandover> LoadLocked(string stewardID, bool forWrite = false)
         {
             CacheDeps.NoteRead(CacheKey(stewardID));
             string path = GetPath(stewardID);
             if (!File.Exists(path)) return new();
+            string text;
+            for (int attempt = 1; ; attempt++)
+            {
+                try { text = File.ReadAllText(path); break; }
+                catch (FileNotFoundException) { return new(); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    if (attempt < 3) { Thread.Sleep(100 * attempt); continue; }
+                    log($"Demiurge: handover store for {stewardID} unreadable ({ex.Message}); left untouched.");
+                    if (forWrite) throw;
+                    return new();
+                }
+            }
             try
             {
-                return JsonConvert.DeserializeObject<List<StewardAgentHandover>>(File.ReadAllText(path)) ?? new();
+                return JsonConvert.DeserializeObject<List<StewardAgentHandover>>(text) ?? new();
             }
-            catch (Exception ex)
+            catch (JsonException ex)
             {
-                log($"Demiurge: handover store for {stewardID} unreadable ({ex.Message}); starting a fresh list.");
+                if (!forWrite)
+                {
+                    log($"Demiurge: handover store for {stewardID} does not parse ({ex.Message}).");
+                    return new();
+                }
+                string quarantine = path + ".corrupt-" + DateTime.UtcNow.ToString("yyyyMMddHHmmss");
+                File.Copy(path, quarantine, overwrite: true);
+                log($"Demiurge: handover store for {stewardID} does not parse ({ex.Message}); kept it as " +
+                    $"{Path.GetFileName(quarantine)} and started a fresh list.");
                 return new();
             }
         }

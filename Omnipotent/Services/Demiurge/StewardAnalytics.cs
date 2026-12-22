@@ -134,7 +134,7 @@ public sealed class StewardAnalyticsService
         }
     }
 
-    private StewardAnalyticsSnapshot GetSteward(
+    internal StewardAnalyticsSnapshot GetSteward(
         Steward steward,
         AnalyticsRange range,
         DateTime now,
@@ -144,14 +144,18 @@ public sealed class StewardAnalyticsService
         string stewardID = steward.StewardID;
         string cacheKey = SnapshotCacheKey(stewardID, range);
 
-        if (!forceRefresh && TryGetFresh(cacheKey, steward, now, out var cached))
+        // 'now' can be minutes old here (a wait for a build slot, a fleet report working through its
+        // Stewards). A snapshot finished since then is stamped after it and answers the question; asking
+        // only for "not after now" made every such caller scan the whole log again.
+        DateTime? builtSince = useWallClockCompletion ? now : null;
+        if (!forceRefresh && TryGetFresh(cacheKey, steward, now, out var cached, builtSince))
             return cached.Snapshot;
 
         // KliveAPI does not coalesce concurrent cache misses. Serialise a cold rebuild per
         // steward/range so the analytics page and dashboard cannot scan the same JSONL files twice.
         lock (CacheLock(cacheKey))
         {
-            if (!forceRefresh && TryGetFresh(cacheKey, steward, now, out cached))
+            if (!forceRefresh && TryGetFresh(cacheKey, steward, now, out cached, builtSince))
                 return cached.Snapshot;
 
             var ledger = budgets.GetLedger(stewardID);
@@ -217,8 +221,10 @@ public sealed class StewardAnalyticsService
 
     private StaleWhileRebuilding<PortfolioAnalyticsSnapshot>? portfolioReads;
     private StaleWhileRebuilding<StewardAnalyticsSnapshot>? stewardReads;
-    private StaleWhileRebuilding<PortfolioAnalyticsSnapshot> PortfolioReads => portfolioReads ??= new(log);
-    private StaleWhileRebuilding<StewardAnalyticsSnapshot> StewardReads => stewardReads ??= new(log);
+    // Page reads share the overview's bounded build slots: each distinct question used to start its
+    // own unbounded full-log scan.
+    private StaleWhileRebuilding<PortfolioAnalyticsSnapshot> PortfolioReads => portfolioReads ??= new(log, slots: backgroundBuildSlots);
+    private StaleWhileRebuilding<StewardAnalyticsSnapshot> StewardReads => stewardReads ??= new(log, slots: backgroundBuildSlots);
 
     /// <summary>
     /// The fleet report for the analytics page. Live (30 d to 13 Nov 2026): 17 requests, p50 77 s,
@@ -244,8 +250,12 @@ public sealed class StewardAnalyticsService
         // part of the question. It changes at UTC midnight for rolling windows and differs between
         // a direct Steward's all-time range and that Steward's slice inside a fleet-wide range.
         => stewardID + "|" + range.Key + "|"
-            + (range.Key is "1h" or "6h" or "24h" ? SnapshotTimeBucket(range.FromUtc) : range.FromUtc.ToUniversalTime().Ticks)
-            + "|" + range.Bucket + (range.Key == "custom" ? "|" + range.ToUtc.ToUniversalTime().Ticks : "");
+            + (range.Key is "1h" or "6h" or "24h" ? SnapshotTimeBucket(range.FromUtc)
+                : range.Key == "custom" ? CustomMinute(range.FromUtc) : range.FromUtc.ToUniversalTime().Ticks)
+            + "|" + range.Bucket + (range.Key == "custom" ? "|" + CustomMinute(range.ToUtc) : "");
+
+    // Custom bounds are free-form timestamps; to the minute, so seconds apart share one build.
+    private static long CustomMinute(DateTime utc) => utc.ToUniversalTime().Ticks / TimeSpan.TicksPerMinute;
 
     private object CacheLock(string cacheKey)
     {
@@ -260,7 +270,8 @@ public sealed class StewardAnalyticsService
         string cacheKey,
         Steward steward,
         DateTime now,
-        out CachedStewardSnapshot cached)
+        out CachedStewardSnapshot cached,
+        DateTime? builtSince = null)
     {
         DateTime generatedAt = cache.TryGetValue(cacheKey, out cached!)
             ? cached.Snapshot.GeneratedAt.ToUniversalTime()
@@ -268,8 +279,8 @@ public sealed class StewardAnalyticsService
         if (cached != null
             && Math.Abs(cached.TokenBudgetUsd - steward.TokenBudgetUsd) < 0.0000001
             && cached.Status == steward.Status
-            && generatedAt <= now
-            && SnapshotTimeBucket(generatedAt) == SnapshotTimeBucket(now))
+            && (builtSince.HasValue && generatedAt >= builtSince.Value
+                || generatedAt <= now && SnapshotTimeBucket(generatedAt) == SnapshotTimeBucket(now)))
             return true;
 
         cached = null!;
@@ -312,12 +323,15 @@ public sealed class StaleWhileRebuilding<T> where T : class
     private readonly Action<string> log;
     private readonly Func<DateTime> clock;
     private readonly int keep;
+    private readonly SemaphoreSlim? slots;
 
-    public StaleWhileRebuilding(Action<string> log, Func<DateTime>? clock = null, int keep = 64)
+    /// <param name="slots">Bounds how many builds run at once; a build waits for a slot before it starts.</param>
+    public StaleWhileRebuilding(Action<string> log, Func<DateTime>? clock = null, int keep = 64, SemaphoreSlim? slots = null)
     {
         this.log = log;
         this.clock = clock ?? (() => DateTime.UtcNow);
         this.keep = keep;
+        this.slots = slots;
     }
 
     /// <summary>Builds running now (tests, diagnostics).</summary>
@@ -344,10 +358,16 @@ public sealed class StaleWhileRebuilding<T> where T : class
             // Nothing ambient (request trace, response-cache scope) may follow the build past the response.
             using (ExecutionContext.SuppressFlow())
             {
-                return Task.Run(() =>
+                return Task.Run(async () =>
                 {
+                    bool holdsSlot = false;
                     try
                     {
+                        if (slots != null)
+                        {
+                            await slots.WaitAsync();
+                            holdsSlot = true;
+                        }
                         T value = build();
                         last[q] = (value, clock());
                         Trim();
@@ -360,6 +380,7 @@ public sealed class StaleWhileRebuilding<T> where T : class
                     }
                     finally
                     {
+                        if (holdsSlot) slots!.Release();
                         builds.TryRemove(q, out _);
                     }
                 });
