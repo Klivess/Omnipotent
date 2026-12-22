@@ -31,9 +31,29 @@ namespace Omnipotent.Services.KliveChat
         public const int MaxInboundMessageBytes = 64 * 1024;
         public const int ChatBurst = 8;
         public const int MaxBannedKeys = 500;
+        /// <summary>Hosts and moderators still get in when guests have filled the room, so they can clear it.</summary>
+        public const int PrivilegedOverflowSeats = 4;
+        /// <summary>Guest seats from one address (one IPv6 /64): one person with a link can't fill the room.</summary>
+        public const int MaxGuestSeatsPerAddress = 6;
         public static readonly TimeSpan ChatWindow = TimeSpan.FromSeconds(10);
+        // Every inbound frame (signalling, pings, media state, chat) is metered per seat. Joining a full room is a
+        // call's busiest moment: an offer (about 10 KB) and up to a few dozen ICE candidates for each of 11 peers.
+        // Several seats can aim at one peer, so relays also stop short of filling its queue: RelayQueueLimit.
+        public const int InboundFrameBurst = 450;
+        public const double InboundFramesPerSecond = 40;
+        public const int InboundByteBurst = 512 * 1024;
+        public const double InboundBytesPerSecond = 64 * 1024;
+        /// <summary>Media-state changes broadcast per seat per <see cref="MediaStateWindow"/>; more are coalesced into the next sweep.</summary>
+        public const int MediaStateBurst = 10;
+        public static readonly TimeSpan MediaStateWindow = TimeSpan.FromSeconds(5);
+        /// <summary>A sender over the inbound limit is told at most this often.</summary>
+        public static readonly TimeSpan LimitNoticeInterval = TimeSpan.FromSeconds(10);
+        /// <summary>Relayed signalling is dropped while its target has this many frames waiting. The rest of the queue is for the room's own messages.</summary>
+        public const int RelayQueueLimit = KliveChatConnection.OutboundCapacity / 2;
         /// <summary>A protocol-2 client pings every 10 seconds; silence for this long means the connection is dead.</summary>
         public static readonly TimeSpan HeartbeatTimeout = TimeSpan.FromSeconds(30);
+        /// <summary>Pages from before protocol 2 never ping; one silent for this long no longer holds a seat.</summary>
+        public static readonly TimeSpan LegacySilenceLimit = TimeSpan.FromMinutes(5);
         /// <summary>How long a dropped participant's seat is held for a reconnect before the room says they left.</summary>
         public static readonly TimeSpan ReconnectGrace = TimeSpan.FromSeconds(12);
 
@@ -47,6 +67,8 @@ namespace Omnipotent.Services.KliveChat
         private readonly IKliveChatHost host;
         private readonly KliveChatRoomRecord record;
         private readonly Dictionary<string, KliveChatParticipant> participants = new(StringComparer.Ordinal);
+        /// <summary>Allowances whose seats have gone, by who held them, until they have refilled. A new seat takes one of these first.</summary>
+        private readonly Dictionary<string, Queue<KliveChatAllowance>> spareAllowances = new(StringComparer.Ordinal);
         private readonly LinkedList<KliveChatChatMessage> chat = new();
         private bool closed;
 
@@ -66,6 +88,11 @@ namespace Omnipotent.Services.KliveChat
         public int ParticipantCount
         {
             get { lock (gate) return participants.Count; }
+        }
+
+        internal int SpareAllowanceCount
+        {
+            get { lock (gate) return spareAllowances.Values.Sum(q => q.Count); }
         }
 
         public bool IsClosed
@@ -192,18 +219,27 @@ namespace Omnipotent.Services.KliveChat
             }
             else
             {
-                bool privileged = join.HoldsModeratePermission || join.HoldsDeleteAnyPermission || IsCreatorLocked(join.UserId, join.Name);
+                bool privileged = join.HoldsModeratePermission || join.HoldsDeleteAnyPermission || (join.HoldsManagePermission && IsCreatorLocked(join.UserId, join.Name));
                 if (record.Locked && !privileged)
                 {
                     refusal = "Room locked";
                     return null;
                 }
-                if (participants.Count >= MaxParticipants)
+                if (participants.Count >= MaxParticipants + (privileged ? PrivilegedOverflowSeats : 0))
                 {
                     refusal = "Room full";
                     return null;
                 }
-                participant = new KliveChatParticipant(join, join.IsGuest ? UniqueNameLocked(join.Name, join.ParticipantId) : join.Name, now);
+                if (join.IsGuest && AddressKey(join.IpAddress) is string address
+                    && participants.Values.Count(p => p.IsGuest && AddressKey(p.IpAddress) == address) >= MaxGuestSeatsPerAddress)
+                {
+                    // The website ends the call on this reason; one it doesn't know would have it retry forever.
+                    refusal = "Room full";
+                    return null;
+                }
+                string allowanceKey = join.IsGuest ? AddressKey(join.IpAddress) ?? join.IdentityKey : join.IdentityKey;
+                participant = new KliveChatParticipant(join, join.IsGuest ? UniqueNameLocked(join.Name, join.ParticipantId) : join.Name, now,
+                    allowanceKey, TakeAllowanceLocked(allowanceKey, now));
                 participants[participant.Id] = participant;
             }
 
@@ -217,6 +253,18 @@ namespace Omnipotent.Services.KliveChat
             // Sent for a resume too: peers upsert, and anyone who already gave up on this seat reconnects to it.
             BroadcastLocked(new KliveChatMessage { Type = "user-joined", SenderId = participant.Id, Payload = SummaryLocked(participant) }, except: participant.Id);
             return participant;
+        }
+
+        /// <summary>
+        /// A guest's allowance belongs to their network and a profile's to the profile: a new seat takes over one
+        /// left behind there. People on one network at the same time still get one each, and can't collect more by rejoining.
+        /// </summary>
+        private KliveChatAllowance TakeAllowanceLocked(string key, DateTime now)
+        {
+            if (!spareAllowances.TryGetValue(key, out var spares)) return new KliveChatAllowance(now);
+            var allowance = spares.Dequeue();
+            if (spares.Count == 0) spareAllowances.Remove(key);
+            return allowance;
         }
 
         private static async Task RefuseAsync(WebSocket socket, string reason)
@@ -270,6 +318,8 @@ namespace Omnipotent.Services.KliveChat
         {
             if (tellTarget) SendLocked(participant, notice);
             participants.Remove(participant.Id);
+            if (!spareAllowances.TryGetValue(participant.AllowanceKey, out var spares)) spareAllowances[participant.AllowanceKey] = spares = new();
+            spares.Enqueue(participant.Allowance);
             BroadcastLocked(notice);
             var connection = participant.Connection;
             participant.Connection = null;
@@ -286,6 +336,7 @@ namespace Omnipotent.Services.KliveChat
         {
             List<KliveChatConnection>? silent = null;
             bool changed = false;
+            bool stateSent = false;
             lock (gate)
             {
                 DateTime now = host.UtcNow;
@@ -293,9 +344,16 @@ namespace Omnipotent.Services.KliveChat
                 {
                     if (participant.Connection != null)
                     {
-                        // Only protocol-2 clients ping; an older page would be dropped for being quiet.
-                        if (participant.Protocol >= ProtocolVersion && now - participant.LastSeenUtc > HeartbeatTimeout)
+                        // Only protocol-2 clients ping; an older page gets far longer before it counts as gone.
+                        TimeSpan limit = participant.Protocol >= ProtocolVersion ? HeartbeatTimeout : LegacySilenceLimit;
+                        if (now - participant.LastSeenUtc > limit)
                             (silent ??= new()).Add(participant.Connection);
+                        else if (participant.MediaStatePending && participant.Allowance.AllowMediaStateBroadcast(now))
+                        {
+                            participant.MediaStatePending = false;
+                            BroadcastLocked(ParticipantState(participant), except: participant.Id);
+                            stateSent = true;
+                        }
                     }
                     else if (participant.DisconnectedUtc is DateTime since && now - since > ReconnectGrace)
                     {
@@ -304,12 +362,16 @@ namespace Omnipotent.Services.KliveChat
                         changed = true;
                     }
                 }
+                foreach (var (key, spares) in spareAllowances.ToList())
+                {
+                    if (spares.All(a => a.IsFull(now))) spareAllowances.Remove(key);
+                }
             }
             if (silent != null)
             {
                 foreach (var connection in silent) connection.Abort();
             }
-            if (changed) host.RoomChanged(this, persist: true);
+            if (changed || stateSent) host.RoomChanged(this, persist: changed);
         }
 
         /// <summary>Closes the room for good (deleted, or expired); everyone in it is disconnected with <paramref name="reason"/>.</summary>
@@ -325,6 +387,7 @@ namespace Omnipotent.Services.KliveChat
                     participant.Connection = null;
                 }
                 participants.Clear();
+                spareAllowances.Clear();
             }
             await Task.WhenAll(connections.Select(c => c.CloseAsync(WebSocketCloseStatus.NormalClosure, reason, forRemoval: true)));
         }
@@ -393,7 +456,7 @@ namespace Omnipotent.Services.KliveChat
 
                     if (result.MessageType == WebSocketMessageType.Text)
                     {
-                        HandleInbound(participant, connection, Encoding.UTF8.GetString(message.GetBuffer(), 0, (int)message.Length));
+                        HandleInbound(participant, connection, Encoding.UTF8.GetString(message.GetBuffer(), 0, (int)message.Length), (int)message.Length);
                     }
                     message.SetLength(0);
                 }
@@ -404,8 +467,20 @@ namespace Omnipotent.Services.KliveChat
             catch (InvalidOperationException) { return false; }
         }
 
-        private void HandleInbound(KliveChatParticipant sender, KliveChatConnection connection, string json)
+        private void HandleInbound(KliveChatParticipant sender, KliveChatConnection connection, string json, int byteCount)
         {
+            lock (gate)
+            {
+                if (sender.Connection != connection) return;
+                DateTime now = host.UtcNow;
+                if (!sender.Allowance.AllowInbound(now, byteCount))
+                {
+                    // Dropped unparsed.
+                    if (sender.Allowance.AllowLimitNotice(now)) SendErrorLocked(sender, "Slow down: too many messages.", "rate-limited");
+                    return;
+                }
+            }
+
             JObject message;
             try
             {
@@ -476,6 +551,9 @@ namespace Omnipotent.Services.KliveChat
         {
             if (string.IsNullOrEmpty(targetId) || targetId == sender.Id) return;
             if (!participants.TryGetValue(targetId, out var target)) return;
+            // Dropped rather than queued for a peer that is behind: a full queue disconnects the peer, not the sender.
+            // The website retries a connection that doesn't come up.
+            if (target.Connection?.QueuedFrames >= RelayQueueLimit) return;
             SendLocked(target, new KliveChatMessage { Type = type, SenderId = sender.Id, TargetId = targetId, Payload = payload });
         }
 
@@ -486,10 +564,24 @@ namespace Omnipotent.Services.KliveChat
                 SendErrorLocked(participant, "Invalid media state update.", "invalid");
                 return false;
             }
-            participant.IsMuted = Flag(state, "isMuted", participant.IsMuted);
-            participant.HasVideo = Flag(state, "hasVideo", participant.HasVideo);
-            participant.IsScreenSharing = Flag(state, "isScreenSharing", participant.IsScreenSharing);
-            participant.HasScreenAudio = participant.IsScreenSharing && Flag(state, "hasScreenAudio", participant.HasScreenAudio);
+            bool muted = Flag(state, "isMuted", participant.IsMuted);
+            bool video = Flag(state, "hasVideo", participant.HasVideo);
+            bool sharing = Flag(state, "isScreenSharing", participant.IsScreenSharing);
+            bool screenAudio = sharing && Flag(state, "hasScreenAudio", participant.HasScreenAudio);
+            // Each broadcast fans out to every seat, so only a real change is sent, and a burst of changes is
+            // coalesced into the next sweep rather than sent one by one.
+            if (muted == participant.IsMuted && video == participant.HasVideo && sharing == participant.IsScreenSharing && screenAudio == participant.HasScreenAudio)
+                return false;
+            participant.IsMuted = muted;
+            participant.HasVideo = video;
+            participant.IsScreenSharing = sharing;
+            participant.HasScreenAudio = screenAudio;
+            if (!participant.Allowance.AllowMediaStateBroadcast(host.UtcNow))
+            {
+                participant.MediaStatePending = true;
+                return false;
+            }
+            participant.MediaStatePending = false;
             BroadcastLocked(ParticipantState(participant), except: participant.Id);
             return true;
         }
@@ -506,7 +598,7 @@ namespace Omnipotent.Services.KliveChat
             string? raw = payload is JValue { Type: JTokenType.String } plain ? plain.Value<string>() : Str(payload, "text");
             string? text = KliveChatText.CleanChat(raw);
             if (text == null) return;
-            if (!sender.AllowChat(host.UtcNow, ChatBurst, ChatWindow))
+            if (!sender.Allowance.AllowChat(host.UtcNow))
             {
                 SendErrorLocked(sender, "Slow down: too many messages.", "rate-limited");
                 return;
@@ -631,9 +723,23 @@ namespace Omnipotent.Services.KliveChat
         /// The room's creator moderates their own room: they could delete it (removing everyone), so removing one
         /// person is the smaller power. Everyone else needs klivechat.rooms.moderate.
         /// </summary>
-        private bool CanModerateLocked(KliveChatParticipant p) => p.HoldsModeratePermission || IsCreatorLocked(p.UserId, p.Name);
+        private bool CanModerateLocked(KliveChatParticipant p) => p.HoldsModeratePermission || IsHostLocked(p);
 
-        private bool CanManageLocked(KliveChatParticipant p) => p.HoldsDeleteAnyPermission || IsCreatorLocked(p.UserId, p.Name);
+        private bool CanManageLocked(KliveChatParticipant p) => p.HoldsDeleteAnyPermission || IsHostLocked(p);
+
+        /// <summary>The creator, while they may still manage rooms at all: a suspended or read-only creator is an ordinary member.</summary>
+        private bool IsHostLocked(KliveChatParticipant p) => p.HoldsManagePermission && IsCreatorLocked(p.UserId, p.Name);
+
+        /// <summary>The network a seat comes from: the address, or its /64 for IPv6 (one home or host holds a whole /64).</summary>
+        internal static string? AddressKey(string? ip)
+        {
+            if (string.IsNullOrWhiteSpace(ip) || !System.Net.IPAddress.TryParse(ip, out var address)) return null;
+            if (address.IsIPv4MappedToIPv6) address = address.MapToIPv4();
+            if (address.AddressFamily != System.Net.Sockets.AddressFamily.InterNetworkV6) return address.ToString();
+            byte[] bytes = address.GetAddressBytes();
+            Array.Clear(bytes, 8, 8);
+            return new System.Net.IPAddress(bytes) + "/64";
+        }
 
         /// <summary>Anonymous guests can always be moderated; profiles only by someone ranked above them.</summary>
         private static bool OutranksLocked(KliveChatParticipant actor, KliveChatParticipant target) => target.IsGuest || actor.Rank > target.Rank;
@@ -653,7 +759,9 @@ namespace Omnipotent.Services.KliveChat
                 if (!record.BannedKeys.Contains(key, StringComparer.Ordinal)) record.BannedKeys.Add(key);
             }
             Add(target.IdentityKey);
-            if (target.IsGuest && !string.IsNullOrEmpty(target.IpAddress)) Add("ip:" + target.IpAddress);
+            // For a profile too: otherwise they come straight back as a guest from a private window. Only guest
+            // joins are checked against addresses, so other signed-in people on that network are unaffected.
+            if (!string.IsNullOrEmpty(target.IpAddress)) Add("ip:" + target.IpAddress);
             while (record.BannedKeys.Count > MaxBannedKeys) record.BannedKeys.RemoveAt(0);
         }
 
@@ -685,7 +793,7 @@ namespace Omnipotent.Services.KliveChat
             IsScreenSharing = p.IsScreenSharing,
             HasScreenAudio = p.HasScreenAudio,
             CanModerate = CanModerateLocked(p),
-            IsHost = IsCreatorLocked(p.UserId, p.Name),
+            IsHost = IsHostLocked(p),
             Connected = p.Connection != null,
             JoinedUtc = p.JoinedUtc,
         };

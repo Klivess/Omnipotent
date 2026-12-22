@@ -123,6 +123,7 @@ public class KliveChatE2EHost
                 Name = klives ? "Klives" : KliveChatText.CleanDisplayName(query["name"]) ?? "Guest",
                 UserId = klives ? "klives" : null,
                 Rank = klives ? ProfileRank.Klives : ProfileRank.None,
+                HoldsManagePermission = klives,
                 HoldsModeratePermission = klives,
                 HoldsDeleteAnyPermission = klives,
                 IdentityKey = klives ? "profile:klives" : $"guest:{query["guestIdentity"] ?? Guid.NewGuid().ToString("N")}",

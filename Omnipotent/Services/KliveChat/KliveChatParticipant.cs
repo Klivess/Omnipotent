@@ -9,10 +9,10 @@ namespace Omnipotent.Services.KliveChat
     /// </summary>
     public sealed class KliveChatParticipant
     {
-        private readonly Queue<DateTime> recentChats = new();
-
-        public KliveChatParticipant(KliveChatJoinRequest join, string name, DateTime nowUtc)
+        internal KliveChatParticipant(KliveChatJoinRequest join, string name, DateTime nowUtc, string allowanceKey, KliveChatAllowance allowance)
         {
+            AllowanceKey = allowanceKey;
+            Allowance = allowance;
             Id = join.ParticipantId;
             Name = name;
             UserId = string.IsNullOrWhiteSpace(join.UserId) ? null : join.UserId;
@@ -34,6 +34,7 @@ namespace Omnipotent.Services.KliveChat
         public DateTime JoinedUtc { get; }
         public bool IsGuest => UserId == null;
 
+        public bool HoldsManagePermission { get; private set; }
         public bool HoldsModeratePermission { get; private set; }
         public bool HoldsDeleteAnyPermission { get; private set; }
         public string? IpAddress { get; private set; }
@@ -51,19 +52,18 @@ namespace Omnipotent.Services.KliveChat
         /// <summary>A reconnect re-reads permissions and protocol: they may have changed since the seat was taken.</summary>
         internal void Refresh(KliveChatJoinRequest join)
         {
+            HoldsManagePermission = join.HoldsManagePermission;
             HoldsModeratePermission = join.HoldsModeratePermission;
             HoldsDeleteAnyPermission = join.HoldsDeleteAnyPermission;
             IpAddress = join.IpAddress;
             Protocol = join.Protocol;
         }
 
-        /// <summary>Sliding-window rate limit for chat: at most <paramref name="burst"/> messages per <paramref name="window"/>.</summary>
-        internal bool AllowChat(DateTime nowUtc, int burst, TimeSpan window)
-        {
-            while (recentChats.Count > 0 && nowUtc - recentChats.Peek() > window) recentChats.Dequeue();
-            if (recentChats.Count >= burst) return false;
-            recentChats.Enqueue(nowUtc);
-            return true;
-        }
+        /// <summary>What this seat may still send, and whose it is when the seat goes.</summary>
+        internal KliveChatAllowance Allowance { get; }
+        internal string AllowanceKey { get; }
+
+        /// <summary>A media-state change not yet broadcast because of the limit; the room's sweep sends it.</summary>
+        internal bool MediaStatePending { get; set; }
     }
 }

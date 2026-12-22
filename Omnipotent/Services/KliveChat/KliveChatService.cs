@@ -24,6 +24,8 @@ namespace Omnipotent.Services.KliveChat
         private static readonly TimeSpan MaintenanceInterval = TimeSpan.FromSeconds(5);
         private static readonly TimeSpan LobbySilenceLimit = TimeSpan.FromSeconds(75);
         private static readonly TimeSpan IceSettingsTtl = TimeSpan.FromMinutes(1);
+        /// <summary>Rooms one profile may hold at once (holders of klivechat.rooms.delete-any are not limited).</summary>
+        public const int MaxRoomsPerCreator = 20;
 
         private static readonly JsonSerializerSettings WireSettings = new()
         {
@@ -36,6 +38,7 @@ namespace Omnipotent.Services.KliveChat
         private readonly ConcurrentDictionary<Guid, LobbySubscriber> lobbySubscribers = new();
         private readonly SemaphoreSlim lobbySignal = new(0);
         private readonly SemaphoreSlim iceSettingsLock = new(1, 1);
+        private readonly object createGate = new();
         private int lobbyDirty;
         private int saveRequested;
         private KliveChatRoomStore? store;
@@ -43,7 +46,7 @@ namespace Omnipotent.Services.KliveChat
         private CancellationTokenSource? loops;
         private IceSettings? iceSettings;
 
-        private sealed record IceSettings(DateTime ReadUtc, string? Urls, string? Secret, string? Username, string? Password);
+        private sealed record IceSettings(DateTime ReadUtc, string? Urls, string? Secret, string? Username, string? Password, bool FixedForGuests);
 
         private sealed class LobbySubscriber
         {
@@ -138,6 +141,7 @@ namespace Omnipotent.Services.KliveChat
                     rank = (int)req.user.Rank,
                     userId = req.user.UserID,
                     canCreate = AccessEvaluator.Can(req.user, KliveChatPerms.RoomsManage),
+                    canKeep = AccessEvaluator.Can(req.user, KliveChatPerms.RoomsKeep),
                     canModerate = AccessEvaluator.Can(req.user, KliveChatPerms.RoomsModerate),
                     canDeleteAnyRoom = AccessEvaluator.Can(req.user, KliveChatPerms.RoomsDeleteAny),
                 });
@@ -145,7 +149,12 @@ namespace Omnipotent.Services.KliveChat
 
             await Route("/klivechat/create", HttpMethod.Post, KliveChatPerms.RoomsManage, async req =>
             {
-                var result = CreateRoom(req.userParameters["name"], req.user?.Name, req.user?.UserID, ParseBool(req.userParameters["persistent"]) ?? false);
+                var (result, status) = CreateRoomFor(req.user, req.userParameters["name"], ParseBool(req.userParameters["persistent"]) ?? false);
+                if (!result.Success)
+                {
+                    await req.ReturnResponse(result.Message, "text/plain", null!, status);
+                    return;
+                }
                 await SaveRoomsAsync();
                 SignalLobby();
                 await ReturnJsonAsync(req, result.Room);
@@ -191,7 +200,13 @@ namespace Omnipotent.Services.KliveChat
                     await req.ReturnResponse("A room needs a name.", "text/plain", null!, HttpStatusCode.BadRequest);
                     return;
                 }
-                if (room.UpdateSettings(newName, ParseBool(req.userParameters["locked"]), ParseBool(req.userParameters["persistent"]), req.user?.Name ?? "Someone"))
+                bool? persistent = ParseBool(req.userParameters["persistent"]);
+                if (persistent == true && !AccessEvaluator.Can(req.user, KliveChatPerms.RoomsKeep))
+                {
+                    await req.ReturnResponse("You can't keep rooms.", "text/plain", null!, HttpStatusCode.Forbidden);
+                    return;
+                }
+                if (room.UpdateSettings(newName, ParseBool(req.userParameters["locked"]), persistent, req.user?.Name ?? "Someone"))
                 {
                     await SaveRoomsAsync();
                     SignalLobby();
@@ -209,7 +224,9 @@ namespace Omnipotent.Services.KliveChat
                 }
                 KMProfile? profile = user ?? await ResolveSocketUserAsync(query["authorization"]);
                 var join = BuildJoinRequest(roomId, query, profile, context);
-                join.IceServers = await GetIceServersAsync(join.ParticipantId);
+                // This route is public, so a suspended profile's session still gets here; it counts as a guest for TURN.
+                bool activeProfile = profile != null && profile.CanLogin && !profile.IsSuspended(DateTime.UtcNow);
+                join.IceServers = await GetIceServersAsync(join.ParticipantId, activeProfile);
                 await room.RunConnectionAsync(join, socket);
             });
 
@@ -270,6 +287,25 @@ namespace Omnipotent.Services.KliveChat
                 .ToList();
         }
 
+        /// <summary>A create asked for over HTTP: keeping a room needs its own permission, and one profile holds only so many.</summary>
+        internal (KliveChatRoomMutationResult Result, HttpStatusCode Status) CreateRoomFor(KMProfile? user, string? requestedName, bool persistent)
+        {
+            if (persistent && !AccessEvaluator.Can(user, KliveChatPerms.RoomsKeep))
+            {
+                return (new KliveChatRoomMutationResult { Success = false, Message = "You can't keep rooms; create it without Keep." }, HttpStatusCode.Forbidden);
+            }
+            // Counted and created together, so parallel creates can't slip past the limit.
+            lock (createGate)
+            {
+                if (user != null && !AccessEvaluator.Can(user, KliveChatPerms.RoomsDeleteAny)
+                    && ActiveRooms.Values.Count(room => !room.IsClosed && room.IsCreator(user.UserID, user.Name)) >= MaxRoomsPerCreator)
+                {
+                    return (new KliveChatRoomMutationResult { Success = false, Message = $"You already have {MaxRoomsPerCreator} rooms; delete one first." }, HttpStatusCode.Conflict);
+                }
+                return (CreateRoom(requestedName, user?.Name, user?.UserID, persistent), HttpStatusCode.OK);
+            }
+        }
+
         public KliveChatRoomMutationResult CreateRoom(string? requestedName, string? createdBy = null) =>
             CreateRoom(requestedName, createdBy, null, persistent: false);
 
@@ -322,9 +358,10 @@ namespace Omnipotent.Services.KliveChat
             return new KliveChatRoomMutationResult { Success = true, Message = $"Deleted room {roomId}.", Room = summary };
         }
 
-        /// <summary>Its creator, or anyone holding klivechat.rooms.delete-any, may rename, keep or delete a room.</summary>
+        /// <summary>Its creator (while they may still manage rooms), or anyone holding klivechat.rooms.delete-any, may rename, keep or delete a room.</summary>
         private static bool CanManage(KMProfile? profile, KliveChatRoom room) =>
-            profile != null && (AccessEvaluator.Can(profile, KliveChatPerms.RoomsDeleteAny) || room.IsCreator(profile.UserID, profile.Name));
+            profile != null && (AccessEvaluator.Can(profile, KliveChatPerms.RoomsDeleteAny)
+                || (AccessEvaluator.Can(profile, KliveChatPerms.RoomsManage) && room.IsCreator(profile.UserID, profile.Name)));
 
         private async Task SaveRoomsAsync()
         {
@@ -384,7 +421,8 @@ namespace Omnipotent.Services.KliveChat
         {
             string? secret = query["secret"];
             bool resumable = KliveChatText.IsValidSecret(secret);
-            string ip = context.Request.RemoteEndPoint?.Address?.ToString() ?? string.Empty;
+            // The same address OmniDefence judges (the forwarded client behind a local proxy, not the proxy).
+            string ip = OmniDefence.OmniDefence.ExtractClientIp(context.Request);
             string? guestIdentity = KliveChatText.CleanLine(query["guestIdentity"], 96);
             return new KliveChatJoinRequest
             {
@@ -395,6 +433,7 @@ namespace Omnipotent.Services.KliveChat
                     : KliveChatText.CleanDisplayName(query["name"]) ?? "Guest",
                 UserId = profile?.UserID,
                 Rank = profile?.Rank ?? ProfileRank.None,
+                HoldsManagePermission = profile != null && AccessEvaluator.Can(profile, KliveChatPerms.RoomsManage),
                 HoldsModeratePermission = profile != null && AccessEvaluator.Can(profile, KliveChatPerms.RoomsModerate),
                 HoldsDeleteAnyPermission = profile != null && AccessEvaluator.Can(profile, KliveChatPerms.RoomsDeleteAny),
                 IdentityKey = profile != null
@@ -405,7 +444,7 @@ namespace Omnipotent.Services.KliveChat
             };
         }
 
-        private async Task<List<KliveChatIceServer>> GetIceServersAsync(string participantId)
+        private async Task<List<KliveChatIceServer>> GetIceServersAsync(string participantId, bool activeProfile)
         {
             var settings = iceSettings;
             if (settings == null || DateTime.UtcNow - settings.ReadUtc > IceSettingsTtl)
@@ -425,7 +464,8 @@ namespace Omnipotent.Services.KliveChat
                     iceSettingsLock.Release();
                 }
             }
-            return KliveChatIce.Build(settings.Urls, settings.Secret, settings.Username, settings.Password, participantId, DateTime.UtcNow);
+            return KliveChatIce.Build(settings.Urls, settings.Secret, settings.Username, settings.Password, participantId, DateTime.UtcNow,
+                shareFixedCredentials: activeProfile || settings.FixedForGuests);
         }
 
         private async Task<IceSettings> ReadIceSettingsAsync()
@@ -437,14 +477,17 @@ namespace Omnipotent.Services.KliveChat
                     GetStringOmniSetting("KliveChat_TurnSecret", "", sensitive: true),
                     GetStringOmniSetting("KliveChat_TurnUsername", ""),
                     GetStringOmniSetting("KliveChat_TurnPassword", "", sensitive: true));
+                // Off by default: fixed provider credentials would reach anyone holding a room link.
+                var fixedForGuests = GetBoolOmniSetting("KliveChat_TurnFixedForGuests", false);
                 // A slow settings service must never hold a join up; STUN-only still works for most networks.
                 string[] values = await read.WaitAsync(TimeSpan.FromSeconds(3));
-                return new IceSettings(DateTime.UtcNow, values[0], values[1], values[2], values[3]);
+                bool shareWithGuests = await fixedForGuests.WaitAsync(TimeSpan.FromSeconds(3));
+                return new IceSettings(DateTime.UtcNow, values[0], values[1], values[2], values[3], shareWithGuests);
             }
             catch (Exception ex)
             {
                 try { _ = ServiceLogError(ex, "KliveChat: could not read the TURN settings; using STUN only"); } catch { }
-                return new IceSettings(DateTime.UtcNow, null, null, null, null);
+                return new IceSettings(DateTime.UtcNow, null, null, null, null, false);
             }
         }
 

@@ -41,6 +41,7 @@ public class KliveChatRoomTests
         Name = name,
         UserId = userId,
         Rank = rank,
+        HoldsManagePermission = true,
         HoldsModeratePermission = moderate,
         IdentityKey = $"profile:{userId}",
         IpAddress = "10.0.0.1",
@@ -381,7 +382,7 @@ public class KliveChatRoomTests
         var room = NewRoom();
         for (int i = 0; i < KliveChatRoom.MaxParticipants; i++)
         {
-            await JoinAsync(room, Guest($"Guest {i}", $"guest-{i:00}-secret-0123456789"));
+            await JoinAsync(room, Guest($"Guest {i}", $"guest-{i:00}-secret-0123456789", ip: $"198.51.100.{i}"));
         }
         var refused = await RefusedAsync(room, Guest("One too many", "late-secret-0123456789"));
         Assert.Equal("Room full", refused.ServerCloseReason);

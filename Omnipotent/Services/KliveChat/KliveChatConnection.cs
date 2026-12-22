@@ -42,6 +42,9 @@ namespace Omnipotent.Services.KliveChat
 
         public bool IsClosing => Volatile.Read(ref closing) == 1;
 
+        /// <summary>Frames waiting to be sent: how far behind the client is.</summary>
+        public int QueuedFrames => outbound.Reader.Count;
+
         public void Start()
         {
             if (Interlocked.Exchange(ref started, 1) == 0) writer = Task.Run(WriteLoopAsync);

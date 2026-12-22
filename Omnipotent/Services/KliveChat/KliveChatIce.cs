@@ -10,6 +10,8 @@ namespace Omnipotent.Services.KliveChat
     ///   KliveChat_TurnUrls      e.g. "turn:turn.example.com:3478?transport=udp, turns:turn.example.com:5349"
     ///   KliveChat_TurnSecret    coturn's static-auth-secret: short-lived per-participant credentials (preferred), or
     ///   KliveChat_TurnUsername / KliveChat_TurnPassword   fixed credentials from a hosted TURN provider.
+    /// Fixed credentials are the account's own login and can't be revoked per person, so they go to signed-in
+    /// profiles only, unless KliveChat_TurnFixedForGuests is set; anonymous guests get STUN (or secret-mode TURN).
     /// </summary>
     public static class KliveChatIce
     {
@@ -19,7 +21,7 @@ namespace Omnipotent.Services.KliveChat
         public static readonly TimeSpan CredentialLifetime = TimeSpan.FromHours(12);
 
         public static List<KliveChatIceServer> Build(string? turnUrls, string? turnSecret, string? turnUsername, string? turnPassword,
-            string participantId, DateTime nowUtc)
+            string participantId, DateTime nowUtc, bool shareFixedCredentials = false)
         {
             var servers = new List<KliveChatIceServer> { new() { Urls = DefaultStunUrls.ToList() } };
             List<string> urls = ParseTurnUrls(turnUrls);
@@ -35,7 +37,7 @@ namespace Omnipotent.Services.KliveChat
                 string credential = Convert.ToBase64String(hmac.ComputeHash(Encoding.UTF8.GetBytes(username)));
                 servers.Add(new KliveChatIceServer { Urls = urls, Username = username, Credential = credential });
             }
-            else if (!string.IsNullOrWhiteSpace(turnUsername) && !string.IsNullOrWhiteSpace(turnPassword))
+            else if (shareFixedCredentials && !string.IsNullOrWhiteSpace(turnUsername) && !string.IsNullOrWhiteSpace(turnPassword))
             {
                 servers.Add(new KliveChatIceServer { Urls = urls, Username = turnUsername.Trim(), Credential = turnPassword.Trim() });
             }
