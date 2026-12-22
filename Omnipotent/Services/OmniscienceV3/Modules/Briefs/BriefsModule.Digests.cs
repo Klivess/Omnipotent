@@ -16,9 +16,10 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Briefs
     public sealed record DigestSectionDto(string Kind, string Id, string Title, int Messages, int People, long LastMessageMs, IReadOnlyList<CitedPoint> Points,
         IReadOnlyList<DigestSectionDto> Children);
 
-    /// <summary>A fact Omniscience concluded in the digest's period (already filtered by MinorGuard and the sensitive-trait rule).</summary>
+    /// <summary>A fact Omniscience concluded in the digest's period (already filtered by MinorGuard and the sensitive-trait rule).
+    /// <c>objectPersonId</c>: the other person it names ("sibling of …"), when it names one.</summary>
     [Api.ApiContract]
-    public sealed record DigestFactDto(string AssertionId, string PersonId, string? PersonName, string Attribute, string? Value, long RecordedAtMs);
+    public sealed record DigestFactDto(string AssertionId, string PersonId, string? PersonName, string Attribute, string? Value, long RecordedAtMs, string? ObjectPersonId = null);
 
     /// <summary>
     /// A digest of one scope (<c>all</c>, <c>guild</c>, <c>conversation</c> or <c>person</c>) over [from, to).
@@ -76,14 +77,20 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Briefs
             return off.Person(scopeId) ? OffRefusal : null;
         }
 
-        /// <summary>A stored digest as this caller may see it: facts only with the right to read people, and none about someone who is protected or off now.</summary>
-        private DigestDto Served(DigestRow row, bool withFacts, AnalysisOffSet off, long nowMs)
+        /// <summary>Stored digests as this caller may see them: facts only with the right to read people, and none about someone who is protected or off now, or naming someone who is off.</summary>
+        private List<DigestDto> Served(IEnumerable<DigestRow> rows, bool withFacts, AnalysisOffSet off, long nowMs)
         {
-            var dto = ToDto(row);
-            if (dto.NewFacts.Count == 0) return dto;
-            if (!withFacts) return dto with { NewFacts = Array.Empty<DigestFactDto>() };
-            var bands = dto.NewFacts.Select(f => f.PersonId).Distinct(StringComparer.Ordinal).ToDictionary(p => p, p => Context.Policy.BandOf(p, nowMs), StringComparer.Ordinal);
-            return dto with { NewFacts = dto.NewFacts.Where(f => !off.Person(f.PersonId) && MinorGuard.AllowsAttribute(f.Attribute, bands[f.PersonId])).ToList() };
+            var digests = rows.Select(ToDto).ToList();
+            if (!withFacts) return digests.Select(d => d.NewFacts.Count == 0 ? d : d with { NewFacts = Array.Empty<DigestFactDto>() }).ToList();
+            var facts = digests.SelectMany(d => d.NewFacts).ToList();
+            var bands = facts.Select(f => f.PersonId).Distinct(StringComparer.Ordinal).ToDictionary(p => p, p => Context.Policy.BandOf(p, nowMs), StringComparer.Ordinal);
+            // A digest written before the other person was kept with a fact does not say whom it names: its assertion does.
+            var objects = off.Any ? FactObjects(facts.Where(f => f.ObjectPersonId == null).Select(f => f.AssertionId)) : new Dictionary<string, string?>();
+            bool NamesSomeoneOff(DigestFactDto f) => off.Any && (f.ObjectPersonId != null ? off.Person(f.ObjectPersonId) : !objects.TryGetValue(f.AssertionId, out var other) || off.Person(other));
+            return digests.Select(d => d.NewFacts.Count == 0 ? d : d with
+            {
+                NewFacts = d.NewFacts.Where(f => !off.Person(f.PersonId) && !NamesSomeoneOff(f) && MinorGuard.AllowsAttribute(f.Attribute, bands[f.PersonId])).ToList(),
+            }).ToList();
         }
 
         public bool Handles(string modelId) => modelId == DigestModel;
@@ -180,7 +187,7 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Briefs
             long now = Context.Clock.NowMs;
             var off = AnalysisOff.Load(Context.Stores);
             if (Hidden(row.ScopeKind, row.ScopeId, Context.Policy, off, now) is { } refusal) throw new TacticRefusedException(refusal);
-            return Served(row, withFacts, off, now);
+            return Served(new[] { row }, withFacts, off, now)[0];
         }
 
         /// <summary>Digests, newest first, keyset-paged; optionally of one scope. Those about a person who is protected or off now are
@@ -207,7 +214,7 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Briefs
             var page = rows.Take(limit).ToList();
             long now = Context.Clock.NowMs;
             var off = AnalysisOff.Load(Context.Stores);
-            return new DigestPageDto(page.Where(d => Hidden(d.ScopeKind, d.ScopeId, Context.Policy, off, now) == null).Select(d => Served(d, withFacts, off, now)).ToList(),
+            return new DigestPageDto(Served(page.Where(d => Hidden(d.ScopeKind, d.ScopeId, Context.Policy, off, now) == null), withFacts, off, now),
                 rows.Count > limit ? page[^1].CreatedAt.ToString(CultureInfo.InvariantCulture) + "|" + page[^1].Id : null);
         }
 
@@ -355,9 +362,8 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Briefs
                     _ => null,
                 };
             }
-            var facts = NewFacts(row);
             if (messages.Count == 0)
-                return (new DigestBody(scopeTitle, 0, 0, 0, true, new(), new(), new(), facts), total, 0);
+                return (new DigestBody(scopeTitle, 0, 0, 0, true, new(), new(), new(), NewFacts(row)), total, 0);
 
             var zones = new PersonZones(Context.Stores, Context.Policy);
             var byConversation = messages.GroupBy(m => m.Conversation).ToDictionary(g => g.Key, g => g.ToList(), StringComparer.Ordinal);
@@ -419,8 +425,9 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Briefs
                 sections.Add(new DigestSectionDto("guild", g.Key, names.GuildName(g.Key), all.Count, all.Select(m => m.Person ?? m.AuthorIdentity).Distinct(StringComparer.Ordinal).Count(), all.Max(m => m.AtMs),
                     points, children));
             }
+            // The facts are read last: someone forgotten while the model was writing is not in them.
             var body = new DigestBody(scopeTitle, map.ItemsShown, byConversation.Count, messages.Select(m => m.Person ?? m.AuthorIdentity).Distinct(StringComparer.Ordinal).Count(), false, overall, sections,
-                map.Notable.ToList(), facts);
+                map.Notable.ToList(), NewFacts(row));
             return (body, total, calls);
         }
 
@@ -428,23 +435,24 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Briefs
         private List<DigestFactDto> NewFacts(DigestRow row)
         {
             if (row.ScopeKind is "guild" or "conversation") return new List<DigestFactDto>(); // facts belong to people, not places
-            List<(string Id, string Person, string Attribute, string? Value, long At, string? Source, string? Modality)> rows;
+            List<(string Id, string Person, string Attribute, string? Value, long At, string? Source, string? Modality, string? Object)> rows;
             using (var c = Context.Stores.Intel.OpenRead())
                 rows = c.Query(null, """
-                    SELECT assertion_id, subject_id, attribute, value_text, recorded_at_ms, source_kind, modality FROM assertions
+                    SELECT assertion_id, subject_id, attribute, value_text, recorded_at_ms, source_kind, modality,
+                      CASE WHEN object_kind='person' THEN object_id END FROM assertions
                     WHERE recorded_at_ms >= $f AND recorded_at_ms < $t AND subject_kind='person' AND superseded_at_ms IS NULL AND retracted_at_ms IS NULL AND status <> 'rejected'
                       AND ($p IS NULL OR subject_id=$p) ORDER BY recorded_at_ms DESC LIMIT 200
-                    """, r => (r.GetString(0), r.GetString(1), r.GetString(2), r.GetStringOrNull(3), r.GetInt64(4), r.GetStringOrNull(5), r.GetStringOrNull(6)),
+                    """, r => (r.GetString(0), r.GetString(1), r.GetString(2), r.GetStringOrNull(3), r.GetInt64(4), r.GetStringOrNull(5), r.GetStringOrNull(6), r.GetStringOrNull(7)),
                     ("$f", row.From), ("$t", row.To), ("$p", row.ScopeKind == "person" ? row.ScopeId : null));
             if (rows.Count == 0) return new List<DigestFactDto>();
             long now = Context.Clock.NowMs;
             var off = AnalysisOff.Load(Context.Stores);
-            var kept = rows.Where(f => !off.Person(f.Person) && MinorGuard.AllowsAttribute(f.Attribute, Context.Policy.BandOf(f.Person, now)) && SensitiveTraits.AllowsAssertion(f.Attribute, f.Source, f.Modality)).Take(40).ToList();
+            var kept = rows.Where(f => !off.Person(f.Person) && !off.Person(f.Object) && MinorGuard.AllowsAttribute(f.Attribute, Context.Policy.BandOf(f.Person, now)) && SensitiveTraits.AllowsAssertion(f.Attribute, f.Source, f.Modality)).Take(40).ToList();
             Dictionary<string, string?> people;
             using (var corpus = Context.Stores.Corpus.OpenRead())
                 people = corpus.QueryIn(null, "SELECT person_id, display_name FROM persons WHERE person_id IN ({keys})", kept.Select(f => f.Person).Distinct(StringComparer.Ordinal).ToList(),
                     r => (r.GetString(0), r.GetStringOrNull(1))).ToDictionary(x => x.Item1, x => x.Item2, StringComparer.Ordinal);
-            return kept.Select(f => new DigestFactDto(f.Id, f.Person, people.GetValueOrDefault(f.Person), f.Attribute, f.Value, f.At)).ToList();
+            return kept.Select(f => new DigestFactDto(f.Id, f.Person, people.GetValueOrDefault(f.Person), f.Attribute, f.Value, f.At, f.Object)).ToList();
         }
 
         // ── scheduled digests (X52) ──────────────────────────────────────────────

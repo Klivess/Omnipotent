@@ -531,6 +531,7 @@ export interface DigestFactDto {
   attribute: string;
   value?: string | null;
   recordedAtMs: number;
+  objectPersonId?: string | null;
 }
 
 export interface DigestPageDto {

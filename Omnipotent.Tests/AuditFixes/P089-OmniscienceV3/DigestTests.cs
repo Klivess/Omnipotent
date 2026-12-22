@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Omnipotent.Services.OmniscienceV3.Kernel.Jobs;
 using Omnipotent.Services.OmniscienceV3.Kernel.Tactics;
 using Omnipotent.Services.OmniscienceV3.Modules.Briefs;
@@ -24,11 +25,11 @@ namespace Omnipotent.Tests.AuditFixes.P089OmniscienceV3
             return h.Briefs!.Digest(queued.DigestId)!;
         }
 
-        private static Task FactAsync(SignalsHarness h, string id, string person, string value) => h.Runtime.Stores.Intel.WriteAsync((c, tx) => c.Exec(tx, """
-            INSERT INTO assertions(assertion_id, natural_key, subject_kind, subject_id, attribute, attr_class, value_json, value_text, recorded_at_ms, status, modality, source_kind, probability,
+        private static Task FactAsync(SignalsHarness h, string id, string person, string value, string attribute = "city", string? other = null) => h.Runtime.Stores.Intel.WriteAsync((c, tx) => c.Exec(tx, """
+            INSERT INTO assertions(assertion_id, natural_key, subject_kind, subject_id, attribute, attr_class, value_json, value_text, object_kind, object_id, recorded_at_ms, status, modality, source_kind, probability,
                 module_id, module_version, source_seq)
-            VALUES($i,$i,'person',$p,'city','attribute','{}',$v,$n,'accepted','literal','self_disclosure',0.9,'test',1,1)
-            """, ("$i", id), ("$p", person), ("$v", value), ("$n", h.Clock.NowMs)));
+            VALUES($i,$i,'person',$p,$a,'attribute','{}',$v,CASE WHEN $o IS NULL THEN NULL ELSE 'person' END,$o,$n,'accepted','literal','self_disclosure',0.9,'test',1,1)
+            """, ("$i", id), ("$p", person), ("$v", value), ("$a", attribute), ("$o", other), ("$n", h.Clock.NowMs)));
 
         private static Task SwitchOffAsync(SignalsHarness h, string person) =>
             h.Runtime.Stores.Operator.WriteAsync((c, tx) => AnalysisOff.Set(c, tx, new[] { person }, h.Clock.NowMs));
@@ -221,6 +222,77 @@ namespace Omnipotent.Tests.AuditFixes.P089OmniscienceV3
             await h.Driver.RunUntilIdleAsync();
             h.Driver.AssertNoFailures();
             Assert.Contains("\"rewritten\":0", h.Driver.Ran.Last(r => r.Module == BriefsModule.ModuleId && r.Kind == BriefsModule.ForgetKind).Result);
+        }
+
+        /// <summary>Makes every stored digest look like one written before facts kept the other person they name and before sources were listed.</summary>
+        private static Task MakeOldAsync(SignalsHarness h) => h.Runtime.Stores.Intel.WriteAsync((c, tx) =>
+        {
+            foreach (var (id, body) in c.Query(tx, "SELECT digest_id, body_json FROM brief_digests", r => (r.GetString(0), r.GetString(1))))
+            {
+                var node = JsonNode.Parse(body)!;
+                foreach (var fact in node["newFacts"]!.AsArray()) Assert.True(fact!.AsObject().Remove("objectPersonId"));
+                c.Exec(tx, "UPDATE brief_digests SET body_json=$b, sources_known=0 WHERE digest_id=$d", ("$b", node.ToJsonString()), ("$d", id));
+            }
+            c.Exec(tx, "DELETE FROM brief_digest_sources");
+        });
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task AFactAboutSomeoneElseThatNamesTheForgottenPerson_IsHiddenAtOnce_AndLeavesTheDigest(bool old)
+        {
+            await using var h = await SignalsHarness.StartAsync(briefs: true);
+            await h.PostAsync(General, Ben, "a quiet day");
+            await FactAsync(h, "f-sibling", "p-ben", "Ana Smith", "sibling", "p-ana");
+            await FactAsync(h, "f-ben", "p-ben", "York");
+            h.Clock.Advance(TimeSpan.FromMinutes(1));
+            var all = await RunAsync(h);
+            Assert.Equal("p-ana", all.NewFacts.Single(f => f.AssertionId == "f-sibling").ObjectPersonId);
+            Assert.Equal(1, h.Intel("SELECT COUNT(*) FROM brief_digest_sources WHERE source_kind='person' AND source_ref='p-ana'"));
+            if (old) await MakeOldAsync(h);
+            Assert.Equal(2, h.Briefs!.Digest(all.DigestId)!.NewFacts.Count);
+
+            // Off: hidden when read, in the item, the list and a digest written now.
+            await SwitchOffAsync(h, "p-ana");
+            Assert.Equal("f-ben", Assert.Single(h.Briefs.Digest(all.DigestId)!.NewFacts).AssertionId);
+            Assert.Equal("f-ben", Assert.Single(Assert.Single(h.Briefs.Digests(null, null, null, 10).Items).NewFacts).AssertionId);
+            var later = await RunAsync(h, from: all.FromMs);
+            Assert.Equal("f-ben", Assert.Single(later.NewFacts).AssertionId);
+
+            // Forgotten: the forget has deleted the fact itself before it tells the modules.
+            await h.Runtime.Stores.Intel.WriteAsync((c, tx) => c.Exec(tx, "DELETE FROM assertions WHERE object_kind='person' AND object_id='p-ana'"));
+            Assert.Equal("f-ben", Assert.Single(h.Briefs.Digest(all.DigestId)!.NewFacts).AssertionId);
+            await ErasedAsync(h, "p-ana");
+            await h.Driver.RunUntilIdleAsync();
+            h.Driver.AssertNoFailures();
+            Assert.Equal(0, h.Intel("SELECT COUNT(*) FROM brief_digests WHERE body_json LIKE '%Ana Smith%' OR body_json LIKE '%p-ana%' OR body_json LIKE '%f-sibling%'"));
+            Assert.Equal(2, h.Intel("SELECT COUNT(*) FROM brief_digests WHERE body_json LIKE '%York%'"));
+            Assert.Equal(0, h.Intel("SELECT COUNT(*) FROM brief_digest_sources WHERE source_ref='p-ana'"));
+        }
+
+        [Fact]
+        public async Task AnOldDigestOpenedByAnotherForget_IsFoundByThePersonItsFactsName()
+        {
+            await using var h = await SignalsHarness.StartAsync(briefs: true);
+            await h.PostAsync(General, Ben, "a quiet day");
+            await FactAsync(h, "f-sibling", "p-ben", "Ana Smith", "sibling", "p-ana");
+            h.Clock.Advance(TimeSpan.FromMinutes(1));
+            var all = await RunAsync(h);
+            await MakeOldAsync(h);
+
+            // Someone else is forgotten first: the digest keeps the fact and is listed under Ana from then on.
+            await ErasedAsync(h, "p-cyd");
+            await h.Driver.RunUntilIdleAsync();
+            h.Driver.AssertNoFailures();
+            Assert.Equal("p-ana", Assert.Single(h.Briefs!.Digest(all.DigestId)!.NewFacts).ObjectPersonId);
+            Assert.Equal(1, h.Intel("SELECT COUNT(*) FROM brief_digests WHERE sources_known=1"));
+
+            await h.Runtime.Stores.Intel.WriteAsync((c, tx) => c.Exec(tx, "DELETE FROM assertions WHERE assertion_id='f-sibling'"));
+            await SwitchOffAsync(h, "p-ana");
+            await ErasedAsync(h, "p-ana");
+            await h.Driver.RunUntilIdleAsync();
+            h.Driver.AssertNoFailures();
+            Assert.Equal(0, h.Intel("SELECT COUNT(*) FROM brief_digests WHERE body_json LIKE '%Ana Smith%'"));
         }
     }
 }
