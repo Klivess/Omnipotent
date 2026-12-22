@@ -102,7 +102,7 @@ CREATE TABLE IF NOT EXISTS traces (
     client BLOB
 );
 CREATE INDEX IF NOT EXISTS ix_traces_ts ON traces(ts);
-CREATE INDEX IF NOT EXISTS ix_traces_route_ts ON traces(route, ts);
+CREATE INDEX IF NOT EXISTS ix_traces_route_nocase_ts ON traces(route COLLATE NOCASE, ts);
 CREATE INDEX IF NOT EXISTS ix_traces_total ON traces(total_us);
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 PRAGMA user_version = 1;");
@@ -113,6 +113,23 @@ PRAGMA user_version = 1;");
                 cmd.ExecuteNonQuery();
             }
             tx.Commit();
+        }
+
+        /// <summary>
+        /// Replaces the case-sensitive route index of a store made before traces were looked up without
+        /// regard to case. Queries are right without it, only slower, so it runs behind the history load.
+        /// </summary>
+        public void IndexTraceRoutes()
+        {
+            WriteLock.Wait();
+            try
+            {
+                using var conn = Open();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = "CREATE INDEX IF NOT EXISTS ix_traces_route_nocase_ts ON traces(route COLLATE NOCASE, ts); DROP INDEX IF EXISTS ix_traces_route_ts;";
+                cmd.ExecuteNonQuery();
+            }
+            finally { WriteLock.Release(); }
         }
 
         // ── buckets ──
@@ -330,7 +347,7 @@ VALUES ($id, $ts, $route, $method, $status, $total, $cache, $origin, $profile, $
             var where = new List<string> { "ts >= $from", "ts < $to" };
             cmd.Parameters.AddWithValue("$from", fromMs);
             cmd.Parameters.AddWithValue("$to", toMs);
-            if (!string.IsNullOrEmpty(route)) { where.Add("route = $route"); cmd.Parameters.AddWithValue("$route", route); }
+            if (!string.IsNullOrEmpty(route)) { where.Add("route = $route COLLATE NOCASE"); cmd.Parameters.AddWithValue("$route", route); }
             if (!string.IsNullOrEmpty(method)) { where.Add("method = $method"); cmd.Parameters.AddWithValue("$method", method); }
             if (minMicros.HasValue) { where.Add("total_us >= $min"); cmd.Parameters.AddWithValue("$min", minMicros.Value); }
             if (statusMin.HasValue) { where.Add("status >= $smin"); cmd.Parameters.AddWithValue("$smin", statusMin.Value); }

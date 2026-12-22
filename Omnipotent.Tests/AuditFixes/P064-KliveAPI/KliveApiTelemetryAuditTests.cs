@@ -145,6 +145,126 @@ public sealed class KliveApiTelemetryAuditTests : IDisposable
         Assert.Equal(1, m1.Get(m1.OpenStart, "GET /Recent")!.Count);
     }
 
+    private static JsonDocument RouteDetail(ApiTelemetry tel, string route)
+    {
+        var p = new NameValueCollection { ["range"] = "24h", ["route"] = route };
+        Assert.True(TelemetryQuery.TryParse(p, TelemetryQueryKind.Route, tel.NowMs(), out var q, out _));
+        return JsonDocument.Parse(tel.BuildQuery(q));
+    }
+
+    [Theory]
+    [InlineData(false)] // the casing first seen names the series
+    [InlineData(true)]  // the registered path does
+    public async Task RouteAndTraceQueries_FindTrafficWhateverCasingCameFirst(bool registered)
+    {
+        var db = new TelemetryDb(_dbPath);
+        var tel = NewEngine(db);
+        if (registered) tel.Options.RegisteredPath = path => path.Equals("/KliveAPI/x", StringComparison.OrdinalIgnoreCase) ? "/KliveAPI/x" : null;
+        tel.LoadHistory();
+        tel.Fold(TraceHelpers.Make("/KLIVEAPI/x", status: 401));
+        tel.Fold(TraceHelpers.Make("/KliveAPI/x"));
+
+        string name = registered ? "/KliveAPI/x" : "/KLIVEAPI/x";
+        foreach (string asked in new[] { "/KliveAPI/x", "/KLIVEAPI/x", "/kliveapi/x" })
+        {
+            using var detail = RouteDetail(tel, asked);
+            Assert.Equal(name, detail.RootElement.GetProperty("route").GetString());
+            Assert.Equal(2, detail.RootElement.GetProperty("kpi").GetProperty("count").GetInt64());
+            Assert.Equal(2, detail.RootElement.GetProperty("exemplars").GetArrayLength());
+        }
+
+        tel.FlushForTest();
+        long realNow = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(); // traces carry the real clock
+        using var views = new TelemetryTraceViews(db, () => realNow);
+        var query = new TelemetryTraceViews.ListQuery("24h", null, null, "/KliveAPI/x", "GET", null, null, "recent", 100);
+        await WaitUntil(() => views.TryGetList(query) != null);
+        using var list = JsonDocument.Parse(views.TryGetList(query)!.RawBody);
+        Assert.Equal(2, list.RootElement.GetProperty("traces").GetArrayLength());
+    }
+
+    [Fact]
+    public void RowsSavedUnderAnotherCasingJoinTheRegisteredRoute()
+    {
+        var db = new TelemetryDb(_dbPath);
+        db.Migrate();
+        long hour = TelemetryTiers.Align(_now, TelemetryTier.H1);
+        // The table reads the minutes, its sparklines the hours.
+        foreach (TelemetryTier tier in new[] { TelemetryTier.M1, TelemetryTier.H1 })
+        {
+            db.UpsertBuckets(new List<TelemetryDb.BucketRow>
+            {
+                new(TelemetryDb.KindRequests, tier, hour - 7_200_000, "GET /KLIVEAPI/x", new TelemetryBucket { Count = 50 }.Serialize()),
+                new(TelemetryDb.KindRequests, tier, hour - 3_600_000, "GET /KliveAPI/x", new TelemetryBucket { Count = 3 }.Serialize()),
+            });
+        }
+        var tel = NewEngine(db);
+        tel.LoadHistory();
+        // As on a first start: the history is loaded before the routes are registered.
+        tel.Options.RegisteredPath = path => path.Equals("/KliveAPI/x", StringComparison.OrdinalIgnoreCase) ? "/KliveAPI/x" : null;
+        tel.Fold(TraceHelpers.Make("/kliveapi/X"));
+
+        var m1 = tel.RequestStore(TelemetryTier.M1);
+        Assert.Equal(1, m1.Get(m1.OpenStart, "GET /KliveAPI/x")!.Count);
+        using var detail = RouteDetail(tel, "/KliveAPI/x");
+        Assert.Equal(54, detail.RootElement.GetProperty("kpi").GetProperty("count").GetInt64());
+
+        using var table = JsonDocument.Parse(tel.BuildQuery(new TelemetryQuery { Kind = TelemetryQueryKind.Routes, RangeKey = "24h" }));
+        var row = Assert.Single(table.RootElement.GetProperty("routes").EnumerateArray());
+        Assert.Equal("GET /KliveAPI/x", row.GetProperty("s").GetString());
+        Assert.Equal(54, row.GetProperty("count").GetInt64());
+        Assert.Equal(54, row.GetProperty("spark").GetProperty("count").EnumerateArray().Sum(v => v.GetDouble()));
+
+        var sample = new RumSample { Route = "/KLIVEAPI/x", Method = "GET" };
+        sample.PhaseMicros[(int)RumPhase.Total] = 40_000;
+        tel.RecordRum(sample);
+        tel.DrainForTest();
+        var rum = tel.RumStore(TelemetryTier.M1);
+        Assert.Equal(1, rum.Get(rum.OpenStart, "GET /KliveAPI/x")!.Count);
+    }
+
+    [Fact]
+    public async Task RegisteredPaths_ReachTheEngineAndTheOneCreatedAfterARestart()
+    {
+        var api = new Omnipotent.Services.KliveAPI.KliveAPI();
+        var options = new TelemetryOptions();
+        var first = new ApiTelemetry(options) { NowMs = () => _now };
+        await TelemetryRoutes.RegisterAsync(api, () => first, () => null, () => null, _ => null);
+        // A route registered later, by another service, is known too.
+        await api.CreateRoute("/KliveAPI/x", _ => Task.CompletedTask, HttpMethod.Get, Omnipotent.Profiles.Permissions.Perms.SignedIn);
+
+        var restarted = new ApiTelemetry(options) { NowMs = () => _now };
+        foreach (var tel in new[] { first, restarted })
+        {
+            tel.AdvanceClock(_now);
+            tel.Fold(TraceHelpers.Make("/KLIVEAPI/x"));
+            tel.Fold(TraceHelpers.Make("/kliveapi/TELEMETRY/health"));
+            var open = tel.RequestStore(TelemetryTier.M1).Open;
+            Assert.Contains("GET /KliveAPI/x", open.Keys);
+            Assert.Contains("GET /KliveAPI/telemetry/health", open.Keys);
+        }
+        Assert.Null(options.RegisteredPath!("/KliveAPI/nothing"));
+    }
+
+    [Fact]
+    public void TraceRouteIndex_IsReplacedInAnExistingStore()
+    {
+        var db = new TelemetryDb(_dbPath);
+        db.Migrate();
+        using var conn = db.Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "DROP INDEX ix_traces_route_nocase_ts; CREATE INDEX ix_traces_route_ts ON traces(route, ts);";
+        cmd.ExecuteNonQuery();
+
+        NewEngine(db).LoadHistory();
+
+        cmd.CommandText = "SELECT group_concat(name) FROM sqlite_master WHERE type = 'index' AND name LIKE 'ix_traces_route%';";
+        Assert.Equal("ix_traces_route_nocase_ts", cmd.ExecuteScalar());
+        cmd.CommandText = "EXPLAIN QUERY PLAN SELECT id FROM traces WHERE ts >= 1 AND ts < 9 AND route = '/x' COLLATE NOCASE ORDER BY ts DESC;";
+        using var plan = cmd.ExecuteReader();
+        Assert.True(plan.Read());
+        Assert.Contains("ix_traces_route_nocase_ts", plan.GetString(3));
+    }
+
     // ── I0912: RUM binned by the beacon timestamp ──
 
     [Fact]

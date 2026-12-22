@@ -39,6 +39,10 @@ namespace Omnipotent.Services.KliveAPI.Telemetry
         {
             var klives = SystemPerms.ApiTelemetryRead;
 
+            // Series are named by the registered path. The options carry the lookup on to the
+            // engines created after a restart.
+            if (engine() is { } running) running.Options.RegisteredPath = path => RegisteredPath(api.ControllerLookup, path);
+
             Func<UserRequest, Task> With(Func<UserRequest, ApiTelemetry, Task> handler) => async req =>
             {
                 ApiTelemetry? tel = engine();
@@ -65,6 +69,10 @@ namespace Omnipotent.Services.KliveAPI.Telemetry
             await api.CreateBufferedRoute("/KliveAPI/telemetry/rum", With((req, tel) => IngestRum(req, tel, routeMethod)), HttpMethod.Post,
                 Perms.SignedIn, 32 * 1024);
         }
+
+        /// <summary>The path as it was registered, for any casing of it; null when it is not in the table.</summary>
+        internal static string? RegisteredPath(ConcurrentDictionary<string, RouteInfo> routes, string path) =>
+            routes.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(path, out string? registered, out _) ? registered : null;
 
         // ─── aggregates ───
 

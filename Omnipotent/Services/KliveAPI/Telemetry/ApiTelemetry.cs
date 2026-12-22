@@ -22,6 +22,12 @@ namespace Omnipotent.Services.KliveAPI.Telemetry
         public int Retention1mDays = 14;
         public int Retention1hDays = 400;
         public int TraceRetentionDays = 7;
+        /// <summary>
+        /// The registered spelling of a path (any casing), or null when no such route is registered.
+        /// Kept here because these options outlive the engine, which is recreated on a restart.
+        /// Called from the engine thread.
+        /// </summary>
+        public volatile Func<string, string?>? RegisteredPath;
     }
 
     /// <summary>
@@ -71,7 +77,8 @@ namespace Omnipotent.Services.KliveAPI.Telemetry
         private readonly TierStore<TelemetryBucket>[] _req = new TierStore<TelemetryBucket>[4];
         private readonly TierStore<RumBucket>[] _rum = new TierStore<RumBucket>[4];
         private readonly TierStore<RuntimeBucket>[] _rt = new TierStore<RuntimeBucket>[4];
-        private readonly Dictionary<string, string> _knownRouteSeries = new(StringComparer.OrdinalIgnoreCase); // any casing → first-seen key
+        private readonly Dictionary<string, string> _knownRouteSeries = new(StringComparer.OrdinalIgnoreCase); // any casing → key in use
+        private readonly Dictionary<string, HashSet<string>> _storedCasings = new(StringComparer.OrdinalIgnoreCase); // any casing → every casing with buckets
         private readonly Dictionary<string, int> _sampledThisMinute = new(StringComparer.Ordinal);
         private readonly Dictionary<long, long> _keptTraceIds = new(); // id → kept-at ms (for RUM join)
         private readonly HashSet<(TelemetryTier Tier, long Start, string Series)> _lateRum = new();
@@ -299,20 +306,61 @@ namespace Omnipotent.Services.KliveAPI.Telemetry
 
         /// <summary>
         /// Routes are looked up without regard to case, so one route reached as /KliveAPI/x and
-        /// /kliveapi/x is one series, under the casing first seen. A 405 from the method check
-        /// never reached the route and counts as unmatched, so neither casing nor invented verbs
-        /// can fill <see cref="MaxRouteSeries"/>.
+        /// /kliveapi/x is one series, named by <see cref="CanonicalSeries"/>. A 405 from the method
+        /// check never reached the route and counts as unmatched, so neither casing nor invented
+        /// verbs can fill <see cref="MaxRouteSeries"/>.
         /// </summary>
         private string ResolveSeries(RequestTrace t)
         {
             if (t.SeriesOverride != null) return t.SeriesOverride;
             if (t.Denied) return DeniedSeries;
             if (!t.Matched || IsMethodMismatch(t)) return UnmatchedSeries;
-            string key = RouteSeriesKey(t.Method, t.Route);
-            if (_knownRouteSeries.TryGetValue(key, out string? canonical)) return canonical;
-            if (_knownRouteSeries.Count >= MaxRouteSeries) return OtherSeries;
-            _knownRouteSeries[key] = key;
-            return key;
+            string series = CanonicalSeries(RouteSeriesKey(t.Method, t.Route));
+            if (_knownRouteSeries.TryGetValue(series, out string? known))
+            {
+                if (known == series) return series;
+            }
+            else if (_knownRouteSeries.Count >= MaxRouteSeries) return OtherSeries;
+            _knownRouteSeries[series] = series;
+            NoteStoredCasing(series);
+            return series;
+        }
+
+        /// <summary>
+        /// The one name of a route series, whatever casing it is asked for in: the registered path,
+        /// or for a route that is not (or not yet) registered, the casing already in use.
+        /// </summary>
+        private string CanonicalSeries(string series)
+        {
+            int space = series.IndexOf(' ');
+            if (space <= 0 || IsLongLived(series)) return series;
+            string route = series[(space + 1)..];
+            string? registered = Options.RegisteredPath?.Invoke(route);
+            if (registered != null) return registered == route ? series : RouteSeriesKey(series[..space], registered);
+            return _knownRouteSeries.GetValueOrDefault(series) ?? series;
+        }
+
+        private void NoteStoredCasing(string series)
+        {
+            if (IsLongLived(series)) return;
+            if (!_storedCasings.TryGetValue(series, out HashSet<string>? casings))
+                _storedCasings[series] = casings = new HashSet<string>(StringComparer.Ordinal);
+            casings.Add(series);
+        }
+
+        /// <summary>
+        /// Joins series that differ only in casing (rows saved before the route was registered, or
+        /// under a caller's casing) under their canonical name.
+        /// </summary>
+        private Dictionary<string, T> ByCanonicalName<T>(Dictionary<string, T> stored, Action<T, T> mergeInto)
+        {
+            var result = new Dictionary<string, T>(stored.Count, StringComparer.Ordinal);
+            foreach (var (series, value) in stored)
+            {
+                string name = CanonicalSeries(series);
+                if (!result.TryAdd(name, value)) mergeInto(result[name], value);
+            }
+            return result;
         }
 
         private static bool IsMethodMismatch(RequestTrace t) =>
@@ -321,6 +369,7 @@ namespace Omnipotent.Services.KliveAPI.Telemetry
         /// <summary>Adds a series read back from history to the known set (recent tiers only).</summary>
         private void RememberRouteSeries(string series)
         {
+            series = CanonicalSeries(series);
             if (IsLongLived(series) || _knownRouteSeries.ContainsKey(series) || _knownRouteSeries.Count >= MaxRouteSeries) return;
             int space = series.IndexOf(' ');
             // Series saved before methods were bounded may carry an invented verb.
@@ -453,9 +502,8 @@ namespace Omnipotent.Services.KliveAPI.Telemetry
 
         private void FoldRum(RumSample s)
         {
-            string series = RouteSeriesKey(s.Method, s.Route);
-            if (_knownRouteSeries.TryGetValue(series, out string? canonical)) series = canonical;
-            else if (!series.EndsWith(" /batch", StringComparison.Ordinal)) series = UnmatchedSeries;
+            string series = CanonicalSeries(RouteSeriesKey(s.Method, s.Route));
+            if (!_knownRouteSeries.ContainsKey(series) && !series.EndsWith(" /batch", StringComparison.Ordinal)) series = UnmatchedSeries;
 
             // Beacons arrive batched (the website flushes every 15 s), so each sample is binned by
             // when the request was made, which can be a bucket that has already closed.
@@ -768,6 +816,7 @@ namespace Omnipotent.Services.KliveAPI.Telemetry
                         // daily rows, so a series nobody calls any more stops holding a place.
                         if (tier != TelemetryTier.D1 && !IsLongLived(series))
                             recentRoutes[series] = recentRoutes.GetValueOrDefault(series) + b.Count;
+                        NoteStoredCasing(series);
                         if (ts == openStart) _req[i].SeedOpen(ts, series, b);
                         else if (ts < openStart) _req[i].LoadClosed(ts, series, b);
                     }
@@ -799,6 +848,7 @@ namespace Omnipotent.Services.KliveAPI.Telemetry
             // Busiest first, so the casing most callers use is the one kept.
             foreach (var (series, _) in recentRoutes.OrderByDescending(kv => kv.Value)) RememberRouteSeries(series);
             _historyLoaded = true;
+            EnqueueDb(db => db.IndexTraceRoutes());
         }
 
         /// <summary>
