@@ -126,6 +126,9 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Explore
         public static readonly IReadOnlyList<string> Ddl = new[]
         {
             "CREATE TABLE IF NOT EXISTS mirror_state(key VARCHAR PRIMARY KEY, value BIGINT)",
+            // Cursors that are ids rather than numbers (a person, a message). Created where missing without a layout change:
+            // it holds only cursors, and a file without it simply has none yet.
+            "CREATE TABLE IF NOT EXISTS mirror_text_state(key VARCHAR PRIMARY KEY, value VARCHAR)",
             "CREATE TABLE IF NOT EXISTS person_map(person_id VARCHAR PRIMARY KEY, canonical_id VARCHAR)",
             "CREATE TABLE IF NOT EXISTS restricted_persons(person_id VARCHAR PRIMARY KEY)",
             "CREATE TABLE IF NOT EXISTS off_persons(person_id VARCHAR PRIMARY KEY)",

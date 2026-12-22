@@ -311,10 +311,5 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Explore
             if (b.Source!.ChangeColumn != null) target = target.AppendValue((long?)row.Change);
             target.EndRow();
         }
-
-        /// <summary>Person columns of the mirrored module datasets (an erased person's rows leave them too, N20).</summary>
-        private IEnumerable<(string Table, string Column)> SourcePersonColumns() =>
-            bound.Values.Where(b => b.Source != null).SelectMany(b => b.Dataset.Dimensions
-                .Where(d => DimensionCatalog.Get(d.DimensionId).EntityType == "person").Select(d => (b.Table, d.Column))).Distinct();
     }
 }

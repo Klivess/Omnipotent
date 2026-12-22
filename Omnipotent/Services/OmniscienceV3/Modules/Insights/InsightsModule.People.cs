@@ -501,17 +501,22 @@ INSERT INTO ins_state(name, value) VALUES('people_unplaced', 0);
             var off = Storage.AnalysisOff.Load(Context.Stores);
             if (off.Person(person)) throw new TacticRefusedException("Analysis is switched off for this person. It can be switched back on under Data controls.");
 
+            // Only the person's own row and the matches' rows are parsed: the table holds everyone compared last night (up to
+            // 20,000), and reading and parsing all of it on every profile view was most of the time this took.
+            const string RowSql = "SELECT person_id, messages, traits_json, places_json, computed_at_ms FROM ins_people";
+            static (string, (long Messages, Dictionary<string, double> Traits, List<string> Places, long At)) ReadRow(SqliteDataReader r) => (r.GetString(0), (r.GetInt64(1),
+                JsonSerializer.Deserialize<Dictionary<string, double>>(r.GetString(2), KernelJson.Options) ?? new(), JsonSerializer.Deserialize<List<string>>(r.GetString(3), KernelJson.Options) ?? new(),
+                r.GetInt64(4)));
             Dictionary<string, (long Messages, Dictionary<string, double> Traits, List<string> Places, long At)> rows;
+            HashSet<string> compared;
             int contentDims, toneDims, styleDims;
-            Dictionary<string, string> community;
             using (var intel = Context.Stores.Intel.OpenRead())
             {
-                rows = intel.Query(null, "SELECT person_id, messages, traits_json, places_json, computed_at_ms FROM ins_people", r => (r.GetString(0), (r.GetInt64(1),
-                        JsonSerializer.Deserialize<Dictionary<string, double>>(r.GetString(2), KernelJson.Options) ?? new(), JsonSerializer.Deserialize<List<string>>(r.GetString(3), KernelJson.Options) ?? new(),
-                        r.GetInt64(4)))).ToDictionary(x => x.Item1, x => x.Item2, StringComparer.Ordinal);
+                rows = intel.Query(null, RowSql + " WHERE person_id=$p", ReadRow, ("$p", person)).ToDictionary(x => x.Item1, x => x.Item2, StringComparer.Ordinal);
+                compared = rows.Count == 0 ? new HashSet<string>(StringComparer.Ordinal)
+                    : intel.Query(null, "SELECT person_id FROM ins_people", r => r.GetString(0)).ToHashSet(StringComparer.Ordinal);
                 var dims = intel.Query(null, "SELECT name, value FROM ins_state WHERE name LIKE 'people_%'", r => (r.GetString(0), (int)r.GetInt64(1))).ToDictionary(x => x.Item1, x => x.Item2);
                 (contentDims, toneDims, styleDims) = (dims.GetValueOrDefault("people_content_dims"), dims.GetValueOrDefault("people_tone_dims"), dims.GetValueOrDefault("people_style_dims"));
-                community = intel.Query(null, "SELECT person_id, community_id FROM ins_members", r => (r.GetString(0), r.GetString(1))).ToDictionary(x => x.Item1, x => x.Item2, StringComparer.Ordinal);
             }
             int minMessages = Context.Settings.Get("insights.people.min_messages", 50);
             if (!rows.TryGetValue(person, out var mine) || Context.Vectors == null)
@@ -522,8 +527,18 @@ INSERT INTO ins_state(name, value) VALUES('people_unplaced', 0);
             var me = Context.Vectors.Get(VectorSpaces.Person, PeopleModel, new[] { person }).GetValueOrDefault(person);
             if (me == null) return new SimilarPeopleDto(person, name, mine.Messages, mine.At, own, Array.Empty<SimilarPersonDto>(), "The comparison is being rebuilt.");
 
-            var hits = Context.Vectors.Search(VectorSpaces.Person, PeopleModel, me.Vector, limit + 25, new VectorFilter(Accept: id => id != person && rows.ContainsKey(id) && !off.Person(id)));
+            var hits = Context.Vectors.Search(VectorSpaces.Person, PeopleModel, me.Vector, limit + 25, new VectorFilter(Accept: id => id != person && compared.Contains(id) && !off.Person(id)));
             var kept = hits.Where(h => !Restricted(h.ItemId, now)).Take(limit).ToList();
+            var keptIds = kept.Select(h => h.ItemId).ToList();
+            Dictionary<string, string> community;
+            using (var intel = Context.Stores.Intel.OpenRead())
+            {
+                foreach (var (id, row) in intel.QueryIn(null, RowSql + " WHERE person_id IN ({keys})", keptIds, ReadRow)) rows[id] = row;
+                community = intel.QueryIn(null, "SELECT person_id, community_id FROM ins_members WHERE person_id IN ({keys})", keptIds, r => (r.GetString(0), r.GetString(1)))
+                    .ToDictionary(x => x.Item1, x => x.Item2, StringComparer.Ordinal);
+            }
+            // A match whose row went with tonight's rebuild between the two reads is left out rather than shown without its reasons.
+            kept = kept.Where(h => rows.ContainsKey(h.ItemId)).ToList();
             var theirs = Context.Vectors.Get(VectorSpaces.Person, PeopleModel, kept.Select(h => h.ItemId).ToList());
             var names = Names(kept.Select(h => h.ItemId));
             Dictionary<string, string?> places;

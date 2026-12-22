@@ -57,6 +57,8 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Explore
                 // The copy takes the larger part of the job's time and leaves the rest to the label changes, whose outbox is
                 // only kept for a while: a copy that is weeks behind must not be what loses them.
                 var copyBudget = Budget * 0.6;
+                // Changes up to here were already written by an earlier job whose step stopped inside a person's rewrite.
+                long applied = ReadState("changes.applied") ?? 0;
                 // Every pass of a job takes one step at least, whatever the time: a job that found its time already gone
                 // (a slow first read) would otherwise end without having moved, and so would the one after it.
                 for (int step = 0; cursor < maxSeq && (step == 0 || sw.Elapsed < copyBudget); step++)
@@ -67,22 +69,39 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Explore
                         changes = cr.Query(null, "SELECT seq, kind, entity_id FROM change_log WHERE seq > $s AND seq <= $m ORDER BY seq LIMIT $l",
                             r => (r.GetInt64(0), r.GetString(1), r.GetString(2)), ("$s", cursor), ("$m", maxSeq), ("$l", ChangeBatch));
                     if (changes.Count == 0) { cursor = maxSeq; break; }
-                    var messageIds = changes.Where(c => c.Kind is ChangeKinds.MessageInsert or ChangeKinds.MessageVersion or ChangeKinds.MessageDelete or ChangeKinds.AttachmentAdd)
+                    var fresh = changes.Where(c => c.Seq > applied).ToList();
+                    var messageIds = fresh.Where(c => c.Kind is ChangeKinds.MessageInsert or ChangeKinds.MessageVersion or ChangeKinds.MessageDelete or ChangeKinds.AttachmentAdd)
                         .Select(c => c.Kind == ChangeKinds.AttachmentAdd ? c.Entity.Split('#')[0] : c.Entity).Distinct().ToList();
                     messages += MirrorMessages(messageIds);
-                    var reacted = changes.Where(c => c.Kind is ChangeKinds.ReactionChange or ChangeKinds.MessageInsert).Select(c => c.Entity).Distinct().ToList();
+                    var reacted = fresh.Where(c => c.Kind is ChangeKinds.ReactionChange or ChangeKinds.MessageInsert).Select(c => c.Entity).Distinct().ToList();
                     events += MirrorReactions(reacted);
                     if (changes.Any(c => c.Kind is ChangeKinds.PersonMerge or ChangeKinds.PersonUnmerge or ChangeKinds.PersonErase or ChangeKinds.PersonCreate or ChangeKinds.IdentityUpsert))
                         mapDirty = true;
-                    if (changes.Any(c => c.Kind == ChangeKinds.PersonErase))
+                    if (fresh.Any(c => c.Kind == ChangeKinds.PersonErase))
                     {
                         EraseMissingPeople();
                         erased = true;
                     }
                     // Analysis switched off or back on for someone who is still there: their rows are written again, so the
-                    // labels and zone the mirror holds for them are the ones kept now (none while it is off).
-                    foreach (string person in changes.Where(c => c.Kind is ChangeKinds.PersonErase or ChangeKinds.PersonReanalyse).Select(c => c.Entity).Distinct(StringComparer.Ordinal))
-                        messages += RemirrorPerson(person);
+                    // labels and zone the mirror holds for them are the ones kept now (none while it is off). A prolific
+                    // person takes many chunks: the rewrite keeps its own place and stops when the budget is used, and the
+                    // step is then finished by the next job, which carries on with that person where this one stopped.
+                    // Each person goes by their latest change: the step may have grown since that job, and a newer change
+                    // starts an unfinished person again and brings back one who was already finished.
+                    bool rewritten = true;
+                    foreach (var (seq, person) in changes.Where(c => c.Kind is ChangeKinds.PersonErase or ChangeKinds.PersonReanalyse)
+                                 .GroupBy(c => c.Entity, StringComparer.Ordinal).Select(g => (Seq: g.Max(c => c.Seq), Person: g.Key)).OrderBy(x => x.Seq))
+                    {
+                        var (n, finished) = await RemirrorPersonAsync(job, seq, person, sw, copyBudget, cursor, maxSeq).ConfigureAwait(false);
+                        messages += n;
+                        if (!finished) { rewritten = false; break; }
+                    }
+                    if (!rewritten)
+                    {
+                        applied = Math.Max(applied, changes[^1].Seq);
+                        WriteState("changes.applied", applied);
+                        break;
+                    }
                     cursor = changes[^1].Seq;
                     WriteState("changes", cursor);
                     await job.ReportProgressAsync(new { cursor, maxSeq, messages }).ConfigureAwait(false);
@@ -95,9 +114,10 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Explore
                 // Label changes and zone changes write rows of the copy again, and neither pass has an end of its own: each
                 // works inside what is left of the job's time and carries on from its saved cursor in the next job. A
                 // person's zone change rewrites everything they wrote, so it waits until the copy itself has caught up (a
-                // row copied later carries the zone of that moment anyway).
+                // row copied later carries the zone of that moment anyway). Once caught up it takes one chunk at least even
+                // when the labels used the time, so a long label backlog does not hold every zone change back.
                 messages += MirrorLabelOutbox(sw);
-                if (caughtUp && sw.Elapsed < Budget) messages += MirrorZoneChanges(sw);
+                if (caughtUp) messages += await MirrorZoneChangesAsync(job, sw).ConfigureAwait(false);
                 relations += MirrorRelations(sw);
                 if (erased)
                 {
@@ -262,52 +282,119 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Explore
         private int MirrorLabelOutbox(Stopwatch sw)
         {
             long cursor = ReadState("labels") ?? 0;
-            int done = 0;
+            int done = RepairLabels(sw);
             for (int step = 0; step == 0 || sw.Elapsed < Budget; step++)
             {
-                List<(long Seq, string Id)> rows;
+                List<(long Seq, string Id, long At)> rows;
                 using (var c = Context.Stores.Intel.OpenRead())
                 {
                     if (c.Scalar<long>(null, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='classify_outbox'") == 0) return done;
-                    rows = c.Query(null, "SELECT seq, message_id FROM classify_outbox WHERE seq > $s ORDER BY seq LIMIT $l", r => (r.GetInt64(0), r.GetString(1)), ("$s", cursor), ("$l", ChangeBatch));
+                    // Fell behind the outbox's retention (the job was stopped or failing for a week): the label changes it
+                    // dropped are found again by when they were written, and those messages are written again from step one.
+                    // A mirror that has never read the outbox needs none of that: every message it copies carries its labels.
+                    if (cursor > 0 && FirstRetained(c, "classify_outbox") is var first && first > cursor + 1)
+                    {
+                        long from = ReadState("labels.at") ?? 0;
+                        long to = c.Scalar<long?>(null, "SELECT at_ms FROM classify_outbox WHERE seq=$s", ("$s", first)) ?? Context.Clock.NowMs;
+                        WriteState("labels.repair_from", from);
+                        WriteState("labels.repair_to", to);
+                        WriteText("labels.repair_after", null);
+                        Context.Log($"[OmniscienceV3] the Explore mirror fell behind the label outbox (read up to {cursor}, the outbox keeps {first} on): the messages labelled in between are being written again.");
+                        cursor = first - 1;
+                        WriteState("labels", cursor);
+                        done += RepairLabels(sw);
+                    }
+                    rows = c.Query(null, "SELECT seq, message_id, at_ms FROM classify_outbox WHERE seq > $s ORDER BY seq LIMIT $l", r => (r.GetInt64(0), r.GetString(1), r.GetInt64(2)),
+                        ("$s", cursor), ("$l", ChangeBatch));
                 }
                 if (rows.Count == 0) return done;
                 done += MirrorMessages(rows.Select(r => r.Id).Distinct().ToList());
                 cursor = rows[^1].Seq;
                 WriteState("labels", cursor);
+                WriteState("labels.at", rows[^1].At);
             }
             return done; // the budget is used: the next job carries on from the saved cursor
         }
 
-        /// <summary>People whose zone readings changed get their messages' subject-lens zone rewritten (re-mirrored). One
-        /// person at a time, oldest change first, for as long as the job's budget lasts: the cursor moves past a person only
-        /// when all of their messages are written again.</summary>
-        private int MirrorZoneChanges(Stopwatch sw)
+        /// <summary>The first sequence number an outbox still holds (the next one it will issue when it is empty). Above the
+        /// consumer's cursor + 1, rows it never read were pruned.</summary>
+        private static long FirstRetained(SqliteConnection c, string table) =>
+            c.Scalar<long?>(null, $"SELECT MIN(seq) FROM {table}")
+            ?? (c.Scalar<long?>(null, "SELECT seq FROM sqlite_sequence WHERE name=$t", ("$t", table)) ?? 0) + 1;
+
+        /// <summary>Writes again the messages labelled while the label outbox's rows were pruned unread (see
+        /// <see cref="MirrorLabelOutbox"/>), in message order from its own saved place, for as long as the budget lasts.</summary>
+        private int RepairLabels(Stopwatch sw)
+        {
+            if (ReadState("labels.repair_to") is not long to) return 0;
+            long from = ReadState("labels.repair_from") ?? 0;
+            string after = ReadText("labels.repair_after") ?? "";
+            int done = 0;
+            for (int step = 0; step == 0 || sw.Elapsed < Budget; step++)
+            {
+                List<string> ids;
+                using (var c = Context.Stores.Intel.OpenRead())
+                    ids = c.Query(null, "SELECT DISTINCT message_id FROM classify_message WHERE message_id > $a AND as_of_ms >= $f AND as_of_ms <= $t ORDER BY message_id LIMIT $l",
+                        r => r.GetString(0), ("$a", after), ("$f", from), ("$t", to), ("$l", ChangeBatch));
+                if (ids.Count == 0)
+                {
+                    ClearState("labels.repair_to");
+                    ClearState("labels.repair_from");
+                    WriteText("labels.repair_after", null);
+                    return done;
+                }
+                done += MirrorMessages(ids);
+                after = ids[^1];
+                WriteText("labels.repair_after", after);
+            }
+            return done;
+        }
+
+        /// <summary>People whose zone changed get their messages' subject-lens zone rewritten (re-mirrored). One person at a
+        /// time, oldest change first, a chunk at a time for as long as the job's budget lasts. The cursor is the change's
+        /// instant and the person (many people change in one zones run, at one instant), and the person being rewritten
+        /// keeps their own place, so the next job carries on where this one stopped instead of starting them again.</summary>
+        private async Task<int> MirrorZoneChangesAsync(JobContext job, Stopwatch sw)
         {
             long since = ReadState("zones") ?? 0;
+            // Null: everyone changed at `since` is done (a cursor saved before the person was kept means that too).
+            string? sincePerson = ReadText("zones.person");
             List<(string Person, long At)> changed;
             using (var c = Context.Stores.Intel.OpenRead())
             {
                 if (c.Scalar<long>(null, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='rollup_zones'") == 0) return 0;
-                changed = c.Query(null, "SELECT person_id, MAX(computed_at_ms) FROM rollup_zones WHERE computed_at_ms > $s GROUP BY person_id", r => (r.GetString(0), r.GetInt64(1)), ("$s", since));
+                changed = c.Query(null, "SELECT person_id, MAX(computed_at_ms) FROM rollup_zones WHERE computed_at_ms >= $s GROUP BY person_id", r => (r.GetString(0), r.GetInt64(1)), ("$s", since));
             }
-            changed = changed.OrderBy(c => c.At).ThenBy(c => c.Person, StringComparer.Ordinal).ToList();
+            changed = changed.Where(c => c.At > since || (sincePerson != null && c.At == since && string.CompareOrdinal(c.Person, sincePerson) > 0))
+                .OrderBy(c => c.At).ThenBy(c => c.Person, StringComparer.Ordinal).ToList();
+            string? partial = ReadText("zones.partial"), partialAfter = ReadText("zones.after");
+            long partialAt = ReadState("zones.partial_at") ?? -1;
             int done = 0;
-            for (int i = 0; i < changed.Count; i++)
+            bool worked = false;
+            foreach (var (person, at) in changed)
             {
-                if (sw.Elapsed >= Budget)
-                {
-                    // Everyone before this one is done. People whose change carries the same instant as this one's are done
-                    // again next time rather than skipped.
-                    if (i > 0) WriteState("zones", Math.Max(since, changed[i].At - 1));
-                    return done;
-                }
+                if (worked && sw.Elapsed >= Budget) return done;
                 List<string> ids;
                 using (var corpus = Context.Stores.Corpus.OpenRead())
-                    ids = RollupModule.IdentitiesOf(corpus, changed[i].Person).SelectMany(id => corpus.Query(null, "SELECT message_id FROM messages WHERE author_identity_id=$i", r => r.GetString(0), ("$i", id))).ToList();
-                foreach (var chunk in ids.Chunk(Batch)) done += MirrorMessages(chunk);
+                    ids = RollupModule.IdentitiesOf(corpus, person).SelectMany(id => corpus.Query(null, "SELECT message_id FROM messages WHERE author_identity_id=$i", r => r.GetString(0), ("$i", id)))
+                        .Distinct(StringComparer.Ordinal).OrderBy(id => id, StringComparer.Ordinal).ToList();
+                string? after = person == partial && at == partialAt ? partialAfter : null;
+                foreach (var chunk in ids.Where(id => after == null || string.CompareOrdinal(id, after) > 0).Chunk(ChangeBatch))
+                {
+                    // At least one chunk a job, whatever the time: a job that never moved would leave the next one where it was.
+                    if (worked && sw.Elapsed >= Budget) return done;
+                    done += MirrorMessages(chunk);
+                    worked = true;
+                    WriteText("zones.partial", person);
+                    WriteState("zones.partial_at", at);
+                    WriteText("zones.after", chunk[^1]);
+                    await job.ReportProgressAsync(new { zones = changed.Count, rewritten = done }).ConfigureAwait(false);
+                }
+                WriteState("zones", at);
+                WriteText("zones.person", person);
+                WriteText("zones.partial", null);
+                WriteText("zones.after", null);
             }
-            if (changed.Count > 0) WriteState("zones", changed[^1].At);
             return done;
         }
 
@@ -358,9 +445,20 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Explore
             tx.Commit();
         }
 
-        /// <summary>Writes again every row that is theirs or names them: what they wrote, the replies to it, and their direct chats.</summary>
-        private int RemirrorPerson(string person)
+        /// <summary>
+        /// Writes again every row that is theirs or names them: what they wrote, the replies to it, and their direct chats.
+        /// A chunk at a time with a progress report, keeping its place (the change's sequence number and the last message
+        /// written), and stopping once <paramref name="budget"/> is used after one chunk at least: someone with a hundred
+        /// thousand messages took hours, said nothing, and was stopped and started again from the beginning.
+        /// </summary>
+        /// <param name="seq">Their latest change in the step; the step's people are rewritten in this order.</param>
+        /// <returns>The rows written, and whether the person is finished.</returns>
+        private async Task<(int Done, bool Finished)> RemirrorPersonAsync(JobContext job, long seq, string person, Stopwatch sw, TimeSpan budget, long cursor, long maxSeq)
         {
+            long? pending = ReadState("remirror.seq");
+            // Earlier people of the same step were finished by the job that stopped inside this step.
+            if (pending is long p && seq < p) return (0, true);
+            string? after = pending == seq ? ReadText("remirror.after") : null;
             var ids = new HashSet<string>(StringComparer.Ordinal);
             using (var corpus = Context.Stores.Corpus.OpenRead())
                 foreach (string i in RollupModule.IdentitiesOf(corpus, Context.Policy.Canonical(person)))
@@ -373,8 +471,19 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Explore
                         """, r => r.GetString(0), ("$i", i)));
                 }
             int done = 0;
-            foreach (var chunk in ids.Chunk(Batch)) done += MirrorMessages(chunk);
-            return done;
+            bool worked = false;
+            foreach (var chunk in ids.Where(id => after == null || string.CompareOrdinal(id, after) > 0).OrderBy(id => id, StringComparer.Ordinal).Chunk(ChangeBatch))
+            {
+                if (worked && sw.Elapsed >= budget) return (done, false);
+                done += MirrorMessages(chunk);
+                worked = true;
+                WriteState("remirror.seq", seq);
+                WriteText("remirror.after", chunk[^1]);
+                await job.ReportProgressAsync(new { cursor, maxSeq, rewritten = done }).ConfigureAwait(false);
+            }
+            ClearState("remirror.seq");
+            WriteText("remirror.after", null);
+            return (done, true);
         }
 
         /// <summary>
@@ -430,6 +539,13 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Explore
             return rows.Count;
         }
 
+        private sealed record EventRow(long Id, long At, string Person, string? Guild, string? Channel, string Platform, string Source, string? Activity, string? Status, long? Duration);
+
+        private static EventRow ReadEvent(SqliteDataReader r) => new(r.GetInt64(0), r.GetInt64(1), r.GetString(2), r.GetStringOrNull(3), r.GetStringOrNull(4), r.GetString(5), r.GetString(6),
+            r.GetStringOrNull(8) is { } act ? ActivityName(act) : null, r.GetStringOrNull(9), r.IsDBNull(10) ? null : r.GetInt64(10));
+
+        private const string VoiceSelect = "SELECT v.rowid, v.joined_at_ms, i.person_id, v.guild_id, v.channel_id, i.platform, v.source_id, NULL, NULL, v.left_reason, v.left_at_ms - v.joined_at_ms FROM voice_sessions v JOIN identities i ON i.identity_id=v.identity_id";
+
         /// <summary>Presence, voice, member and typing events, by each table's own cursor (open voice sessions are refreshed).</summary>
         private int MirrorEventTables()
         {
@@ -437,18 +553,25 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Explore
             n += MirrorEventTable("presence", "SELECT p.event_id, p.at_ms, i.person_id, p.guild_id, NULL, i.platform, p.source_id, NULL, p.activities_json, p.status, NULL FROM presence_events p JOIN identities i ON i.identity_id=p.identity_id WHERE p.event_id > $c ORDER BY p.event_id LIMIT 5000");
             n += MirrorEventTable("member", "SELECT e.event_id, e.at_ms, i.person_id, e.guild_id, NULL, i.platform, e.source_id, NULL, NULL, e.kind, NULL FROM member_events e JOIN identities i ON i.identity_id=e.identity_id WHERE e.event_id > $c ORDER BY e.event_id LIMIT 5000");
             n += MirrorEventTable("typing", "SELECT t.rowid, t.at_ms, i.person_id, c.guild_id, t.conversation_id, i.platform, t.source_id, NULL, NULL, NULL, NULL FROM typing_events t JOIN identities i ON i.identity_id=t.identity_id LEFT JOIN conversations c ON c.conversation_id=t.conversation_id WHERE t.rowid > $c ORDER BY t.rowid LIMIT 5000");
-            n += MirrorEventTable("voice", "SELECT v.rowid, v.joined_at_ms, i.person_id, v.guild_id, v.channel_id, i.platform, v.source_id, NULL, NULL, v.left_reason, v.left_at_ms - v.joined_at_ms FROM voice_sessions v JOIN identities i ON i.identity_id=v.identity_id WHERE v.rowid > $c OR v.left_at_ms IS NULL ORDER BY v.rowid LIMIT 5000");
+            n += MirrorEventTable("voice", VoiceSelect + " WHERE v.rowid > $c ORDER BY v.rowid LIMIT 5000");
+            n += RefreshOpenVoice();
             return n;
         }
 
         private int MirrorEventTable(string kind, string sql)
         {
             long cursor = ReadState("events." + kind) ?? 0;
-            var rows = new List<(long Id, long At, string Person, string? Guild, string? Channel, string Platform, string Source, string? Activity, string? Status, long? Duration)>();
+            List<EventRow> rows;
             using (var corpus = Context.Stores.Corpus.OpenRead())
-                rows = corpus.Query(null, sql, r => (r.GetInt64(0), r.GetInt64(1), r.GetString(2), r.GetStringOrNull(3), r.GetStringOrNull(4), r.GetString(5), r.GetString(6),
-                    r.GetStringOrNull(8) is { } act ? ActivityName(act) : null, r.GetStringOrNull(9), r.IsDBNull(10) ? (long?)null : r.GetInt64(10)), ("$c", cursor));
+                rows = corpus.Query(null, sql, ReadEvent, ("$c", cursor));
             if (rows.Count == 0) return 0;
+            WriteEvents(kind, rows);
+            WriteState("events." + kind, Math.Max(cursor, rows.Max(r => r.Id)));
+            return rows.Count;
+        }
+
+        private void WriteEvents(string kind, IReadOnlyList<EventRow> rows)
+        {
             var ids = rows.Select(r => kind + ":" + r.Id.ToString(CultureInfo.InvariantCulture)).ToList();
             using var tx = Db.BeginTransaction();
             DeleteIn("events", "event_id", ids);
@@ -458,8 +581,36 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Explore
                         .AppendValue(r.Guild).AppendValue(r.Channel).AppendValue(r.Platform).AppendValue(r.Source).AppendValue((string?)null).AppendValue(r.Activity)
                         .AppendValue(r.Status).AppendValue(r.Duration).EndRow();
             tx.Commit();
-            WriteState("events." + kind, rows.Max(r => r.Id));
-            return rows.Count;
+        }
+
+        /// <summary>
+        /// A voice session is one row, updated in place when it ends (same rowid): the sessions the mirror holds as still
+        /// open are read again, and the ones that have ended or moved channel since are written again. Only those: a
+        /// session left open for good (a missed leave) is not rewritten on every pass, and the new-rows cursor never moves back.
+        /// </summary>
+        private int RefreshOpenVoice()
+        {
+            var open = new Dictionary<long, string?>();
+            using (var cmd = Db.CreateCommand())
+            {
+                cmd.CommandText = "SELECT event_id, channel FROM events WHERE kind='voice' AND duration_ms IS NULL";
+                using var r = cmd.ExecuteReader();
+                while (r.Read())
+                    if (long.TryParse(r.GetString(0).AsSpan("voice:".Length), NumberStyles.None, CultureInfo.InvariantCulture, out long id))
+                        open[id] = r.IsDBNull(1) ? null : r.GetString(1);
+            }
+            if (open.Count == 0) return 0;
+            var changed = new List<EventRow>();
+            using (var corpus = Context.Stores.Corpus.OpenRead())
+                foreach (var chunk in open.Keys.Chunk(500))
+                {
+                    var args = chunk.Select((id, i) => ("$r" + i.ToString(CultureInfo.InvariantCulture), (object?)id)).ToArray();
+                    changed.AddRange(corpus.Query(null, VoiceSelect + $" WHERE v.rowid IN ({string.Join(",", args.Select(a => a.Item1))})", ReadEvent, args)
+                        .Where(row => row.Duration != null || row.Channel != open[row.Id]));
+                }
+            if (changed.Count == 0) return 0;
+            WriteEvents("voice", changed);
+            return changed.Count;
         }
 
         /// <summary>The first activity's name (game or track) from a presence payload; structural JSON reading.</summary>
@@ -494,8 +645,15 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Explore
                 using (var c = Context.Stores.Intel.OpenRead())
                 {
                     if (c.Scalar<long>(null, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='rollup_changes'") == 0) return done;
-                    long min = c.Scalar<long?>(null, "SELECT MIN(seq) FROM rollup_changes") ?? 0;
-                    if (cursor > 0 && min > cursor + 1) cursor = 0; // fell behind the outbox's retention: rebuild every pair below
+                    // Fell behind the outbox's retention (rows it never read were pruned): which pair-days those rows named is
+                    // lost, so every pair-day is copied again from the cells, and the outbox is read on from where that copy began.
+                    if (FirstRetained(c, "rollup_changes") is var first && first > cursor + 1)
+                    {
+                        if (cursor > 0) Context.Log($"[OmniscienceV3] the Explore mirror fell behind the relations outbox (read up to {cursor}, the outbox keeps {first} on): every relation is being copied again.");
+                        done += RebuildRelations(out cursor);
+                        WriteState("rollup_changes", cursor);
+                        continue;
+                    }
                     changes = c.Query(null, "SELECT seq, subject_id, day FROM rollup_changes WHERE seq > $s AND subject_kind='person' ORDER BY seq LIMIT $l",
                         r => (r.GetInt64(0), r.GetString(1), r.GetString(2)), ("$s", cursor), ("$l", Batch));
                 }
@@ -511,19 +669,28 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Explore
                                 r => (r.GetString(0), r.GetString(1), r.GetString(2), r.GetInt32(3), r.GetInt32(4), r.GetInt32(5), r.GetInt32(6)), ("$p", p), ("$d", d)));
                 using (var tx = Db.BeginTransaction())
                 {
-                    foreach (var (p, d) in keys)
+                    // The step's keys go into a scratch table and leave the relations in two joins: the table has no index, and
+                    // one DELETE per key read all of it once per key (up to 5,000 times a step).
+                    Exec("CREATE TEMP TABLE IF NOT EXISTS relation_keys(person VARCHAR, day_text VARCHAR)");
+                    Exec("DELETE FROM relation_keys");
+                    foreach (var chunk in keys.Chunk(500))
                     {
                         using var cmd = Db.CreateCommand();
-                        cmd.CommandText = d == "*" ? "DELETE FROM relations WHERE person=$p" : "DELETE FROM relations WHERE person=$p AND day_text=$d";
-                        cmd.Parameters.Add(new DuckDBParameter("p", p));
-                        if (d != "*") cmd.Parameters.Add(new DuckDBParameter("d", d));
+                        var values = new List<string>(chunk.Length);
+                        for (int i = 0; i < chunk.Length; i++)
+                        {
+                            string n = i.ToString(CultureInfo.InvariantCulture);
+                            values.Add($"($p{n}, $d{n})");
+                            cmd.Parameters.Add(new DuckDBParameter("p" + n, chunk[i].Person));
+                            cmd.Parameters.Add(new DuckDBParameter("d" + n, chunk[i].Day));
+                        }
+                        cmd.CommandText = "INSERT INTO relation_keys VALUES " + string.Join(",", values);
                         cmd.ExecuteNonQuery();
                     }
+                    Exec("DELETE FROM relations WHERE person IN (SELECT person FROM relation_keys WHERE day_text = '*')");
+                    Exec("DELETE FROM relations WHERE EXISTS (SELECT 1 FROM relation_keys k WHERE k.person = relations.person AND k.day_text = relations.day_text)");
                     using (var appender = Db.CreateAppender("relations"))
-                        foreach (var r in rows)
-                            appender.CreateRow().AppendValue(r.Person + "|" + r.Partner + "|" + r.Day).AppendValue(Zones.DayStartUtcMs(RollupModule.ParseDay(r.Day), TimeZoneInfo.Utc))
-                                .AppendValue(r.Day).AppendValue(r.Person).AppendValue(r.Partner).AppendValue(r.Replies).AppendValue(r.Mentions).AppendValue(r.Dm)
-                                .AppendValue(r.Reactions).AppendValue(r.Replies + r.Mentions + r.Dm + r.Reactions).EndRow();
+                        foreach (var r in rows) AppendRelation(appender, r.Person, r.Partner, r.Day, r.Replies, r.Mentions, r.Dm, r.Reactions);
                     tx.Commit();
                 }
                 done += rows.Count;
@@ -531,6 +698,36 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Explore
                 WriteState("rollup_changes", cursor);
             }
             return done;
+        }
+
+        private static void AppendRelation(DuckDBAppender appender, string person, string partner, string day, int replies, int mentions, int dm, int reactions) =>
+            appender.CreateRow().AppendValue(person + "|" + partner + "|" + day).AppendValue(Zones.DayStartUtcMs(RollupModule.ParseDay(day), TimeZoneInfo.Utc))
+                .AppendValue(day).AppendValue(person).AppendValue(partner).AppendValue(replies).AppendValue(mentions).AppendValue(dm)
+                .AppendValue(reactions).AppendValue(replies + mentions + dm + reactions).EndRow();
+
+        /// <summary>Copies every pair-day again, streamed in one transaction. <paramref name="head"/> is the outbox's last
+        /// sequence number, read before the cells: a cell rebuilt while they are read is named after it, and read again.</summary>
+        private int RebuildRelations(out long head)
+        {
+            int n = 0;
+            using var c = Context.Stores.Intel.OpenRead();
+            head = Math.Max(c.Scalar<long?>(null, "SELECT MAX(seq) FROM rollup_changes") ?? 0,
+                c.Scalar<long?>(null, "SELECT seq FROM sqlite_sequence WHERE name='rollup_changes'") ?? 0);
+            using var tx = Db.BeginTransaction();
+            Exec("DELETE FROM relations");
+            using (var appender = Db.CreateAppender("relations"))
+            using (var cmd = c.CreateCommand())
+            {
+                cmd.CommandText = "SELECT person_id, partner_id, day, replies, mentions, dm_msgs, reactions FROM rollup_pair_day";
+                using var r = cmd.ExecuteReader();
+                while (r.Read())
+                {
+                    AppendRelation(appender, r.GetString(0), r.GetString(1), r.GetString(2), r.GetInt32(3), r.GetInt32(4), r.GetInt32(5), r.GetInt32(6));
+                    n++;
+                }
+            }
+            tx.Commit();
+            return n;
         }
 
         // ── engine datasets (every few minutes) ──────────────────────────────────

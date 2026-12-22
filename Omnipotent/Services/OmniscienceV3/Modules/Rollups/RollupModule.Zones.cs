@@ -194,10 +194,13 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Rollups
                 var changed = assigned.Where(a => !previous.TryGetValue(a.Month, out var old) || old != a.Zone).Select(a => a.Month).ToList();
                 await Context.Stores.Intel.WriteAsync((c, tx) =>
                 {
+                    // computed_at_ms moves only when the month's zone changes: the Explore mirror rewrites a person's messages
+                    // for every month stamped after its cursor, and a daily stamp on every month had it rewriting everyone, every day.
                     using var put = new PreparedStatement(c, tx, """
                         INSERT INTO rollup_zones(person_id, month, zone, offset_minutes, confidence, method, alternatives, computed_at_ms) VALUES($p,$m,$z,$o,$c,$me,$a,$t)
                         ON CONFLICT(person_id, month) DO UPDATE SET zone=excluded.zone, offset_minutes=excluded.offset_minutes, confidence=excluded.confidence,
-                            method=excluded.method, alternatives=excluded.alternatives, computed_at_ms=excluded.computed_at_ms
+                            method=excluded.method, alternatives=excluded.alternatives,
+                            computed_at_ms=CASE WHEN rollup_zones.zone IS excluded.zone THEN rollup_zones.computed_at_ms ELSE excluded.computed_at_ms END
                         """, "$p", "$m", "$z", "$o", "$c", "$me", "$a", "$t");
                     foreach (var a in assigned)
                         put.Run(person, a.Month, a.Zone, a.OffsetMinutes, a.Confidence, a.Method, JsonSerializer.Serialize(a.Alternatives), now);

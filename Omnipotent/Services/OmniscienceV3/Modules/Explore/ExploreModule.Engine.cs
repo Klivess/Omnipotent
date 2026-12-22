@@ -93,6 +93,16 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Explore
             {
                 e = bucketExpr ?? throw ApiException.BadRequest("This drill has no time bucket to narrow.");
                 if (f.Op is FilterOp.Contains) throw ApiException.BadRequest("A time bucket cannot be searched by text.");
+                // The drill's validation leaves bucket filters out (they are not a dimension of the dataset): their value count is checked here.
+                int n = f.Values.Count;
+                bool counted = f.Op switch
+                {
+                    FilterOp.IsNull or FilterOp.IsNotNull => n == 0,
+                    FilterOp.Between => n == 2,
+                    FilterOp.In or FilterOp.NotIn => n is >= 1 and <= 1000,
+                    _ => n == 1,
+                };
+                if (!counted) throw ApiException.BadRequest($"Filter on '{f.Dimension}' has the wrong number of values for {f.Op}.");
                 vals = f.Values.Select(v => (object?)BucketCodeOf(bucket, v)).ToList();
                 // Buckets are whole units: "between a and b" includes both ends.
                 if (f.Op == FilterOp.Between) { p.Where.Add($"{e} >= {p.Param(vals[0])} AND {e} <= {p.Param(vals[1])}"); return; }
@@ -302,16 +312,19 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Explore
             return ds.Dimensions.First(d => d.DimensionId == dim).Column;
         }
 
-        public async Task<ExploreResult> QueryAsync(ExploreQuery q, Func<string, bool> mayReadPermission, CancellationToken ct)
+        /// <summary>The dataset of a query, once the query is valid for it and the caller may read it.</summary>
+        private Bound BoundFor(ExploreQuery q, Func<string, bool> mayReadPermission)
         {
             var b = BoundOf(q.Dataset);
-            var ds = b.Dataset;
-            if (ExploreValidation.Validate(q, new[] { ds }) is { } problem) throw ApiException.BadRequest(problem);
-            if (!mayReadPermission(ds.RequiredPermission)) throw ApiException.Forbidden($"'{ds.Title}' needs the {ds.RequiredPermission} permission.");
-            string cacheKey = JsonSerializer.Serialize(q, KernelJson.Options) + "|" + Context.Settings.KlivesZone.Id;
-            lock (cache)
-                if (cache.TryGetValue(cacheKey, out var hit) && hit.Version == Version) return hit.Result;
+            if (ExploreValidation.Validate(q, new[] { b.Dataset }) is { } problem) throw ApiException.BadRequest(problem);
+            if (!mayReadPermission(b.Dataset.RequiredPermission)) throw ApiException.Forbidden($"'{b.Dataset.Title}' needs the {b.Dataset.RequiredPermission} permission.");
+            return b;
+        }
 
+        /// <summary>An aggregate query's SQL over every group, in result order and without a LIMIT, and the columns it returns.</summary>
+        private (SqlParts Parts, List<ExploreColumn> Columns, string Sql) AggregateSql(ExploreQuery q, Bound b)
+        {
+            var ds = b.Dataset;
             var p = new SqlParts { Bound = b };
             foreach (var f in q.Filters) AddFilter(p, f);
             if (q.AsOfMs is long asOf) AddAsOf(p, asOf);
@@ -343,16 +356,31 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Explore
                 select.Add(Measure(m));
                 columns.Add(new ExploreColumn(m.Id, m.Title, ExploreColumnKinds.Measure));
             }
-            int offset = 0;
-            if (q.Cursor is { } cur && (!cur.StartsWith("o:", StringComparison.Ordinal) || !int.TryParse(cur[2..], NumberStyles.Integer, CultureInfo.InvariantCulture, out offset) || offset < 0))
-                throw ApiException.BadRequest("Malformed cursor.");
-            int limit = Math.Min(q.Limit, MaxGroups);
             // Buckets in time order; otherwise the largest groups first, with the group values as a tiebreak so paging is stable.
             string order = bucketExpr != null ? string.Join(", ", Enumerable.Range(1, groupExprs.Count).Select(i => i.ToString(CultureInfo.InvariantCulture) + " ASC NULLS LAST"))
                 : groupExprs.Count > 0 ? $"{(groupExprs.Count + 1).ToString(CultureInfo.InvariantCulture)} DESC NULLS LAST, " + string.Join(", ", Enumerable.Range(1, groupExprs.Count).Select(i => i.ToString(CultureInfo.InvariantCulture) + " ASC NULLS LAST"))
                 : "1";
-            string sql = $"SELECT {string.Join(", ", select)} {p.From} {p.WhereSql}" + (groupExprs.Count > 0 ? $" GROUP BY {string.Join(", ", groupExprs)}" : "")
-                         + $" ORDER BY {order} LIMIT {(limit + 1).ToString(CultureInfo.InvariantCulture)} OFFSET {offset.ToString(CultureInfo.InvariantCulture)}";
+            string sql = $"SELECT {string.Join(", ", select)} {p.From} {p.WhereSql}" + (groupExprs.Count > 0 ? $" GROUP BY {string.Join(", ", groupExprs)}" : "") + $" ORDER BY {order}";
+            return (p, columns, sql);
+        }
+
+        public async Task<ExploreResult> QueryAsync(ExploreQuery q, Func<string, bool> mayReadPermission, CancellationToken ct)
+        {
+            var b = BoundFor(q, mayReadPermission);
+            var ds = b.Dataset;
+            string cacheKey = JsonSerializer.Serialize(q, KernelJson.Options) + "|" + Context.Settings.KlivesZone.Id;
+            // The version the answer is read at: a mirror write that lands while the query runs must not have this answer
+            // filed under its newer version.
+            long readVersion = Version;
+            lock (cache)
+                if (cache.TryGetValue(cacheKey, out var hit) && hit.Version == readVersion) return hit.Result;
+
+            var (p, columns, allGroups) = AggregateSql(q, b);
+            int offset = 0;
+            if (q.Cursor is { } cur && (!cur.StartsWith("o:", StringComparison.Ordinal) || !int.TryParse(cur[2..], NumberStyles.Integer, CultureInfo.InvariantCulture, out offset) || offset < 0))
+                throw ApiException.BadRequest("Malformed cursor.");
+            int limit = Math.Min(q.Limit, MaxGroups);
+            string sql = $"{allGroups} LIMIT {(limit + 1).ToString(CultureInfo.InvariantCulture)} OFFSET {offset.ToString(CultureInfo.InvariantCulture)}";
             // Coverage: which data the answer covers (plan "Explain shows … coverage"). It runs beside the aggregate, not after it.
             bool hasPlatform = ds.Dimensions.Any(d => d.DimensionId == "where.platform");
             string platformColumn = hasPlatform ? ds.Dimensions.First(d => d.DimensionId == "where.platform").Column : "";
@@ -378,7 +406,7 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Explore
             lock (cache)
             {
                 if (!cache.ContainsKey(cacheKey)) cacheOrder.AddLast(cacheKey);
-                cache[cacheKey] = (Version, result);
+                cache[cacheKey] = (readVersion, result);
                 while (cacheOrder.Count > 256) { cache.Remove(cacheOrder.First!.Value); cacheOrder.RemoveFirst(); }
             }
             return result;
@@ -418,13 +446,7 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Explore
                 {
                     var rows = new List<IReadOnlyList<JsonElement>>();
                     using var r = cmd.ExecuteReader();
-                    while (r.Read())
-                    {
-                        var row = new JsonElement[columns];
-                        for (int i = 0; i < columns; i++)
-                            row[i] = r.IsDBNull(i) ? JsonSerializer.SerializeToElement<object?>(null) : JsonSerializer.SerializeToElement(Normalise(r.GetValue(i)));
-                        rows.Add(row);
-                    }
+                    while (r.Read()) rows.Add(ReadRow(r, columns));
                     return rows;
                 }
                 finally
@@ -458,6 +480,14 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Explore
                 Context.LogError("[OmniscienceV3] Explore query failed: " + sql, ex);
                 throw ApiException.BadRequest("The query could not run on this dataset (the service log has the details).");
             }
+        }
+
+        private static JsonElement[] ReadRow(System.Data.Common.DbDataReader r, int columns)
+        {
+            var row = new JsonElement[columns];
+            for (int i = 0; i < columns; i++)
+                row[i] = r.IsDBNull(i) ? JsonSerializer.SerializeToElement<object?>(null) : JsonSerializer.SerializeToElement(Normalise(r.GetValue(i)));
+            return row;
         }
 
         private static object? Normalise(object v) => v switch
@@ -644,22 +674,48 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Explore
             if (request.Query != null)
             {
                 if (request.Format == ExportFormat.Parquet) throw ApiException.BadRequest("Aggregate results export as CSV or JSON; Parquet is for records (pass a drill token).");
-                var result = await QueryAsync(request.Query with { Limit = MaxGroups, Cursor = null }, mayReadPermission, ct).ConfigureAwait(false);
-                await using var w = new StreamWriter(path, false, new UTF8Encoding(false));
-                if (request.Format == ExportFormat.Csv)
-                {
-                    await w.WriteLineAsync(string.Join(",", result.Columns.Select(c => Csv(c.Title)))).ConfigureAwait(false);
-                    foreach (var r in result.Rows)
-                        await w.WriteLineAsync(string.Join(",", r.Select(v => Csv(v.ValueKind == JsonValueKind.String ? v.GetString() : v.ValueKind == JsonValueKind.Null ? "" : v.GetRawText())))).ConfigureAwait(false);
-                }
-                else
-                {
-                    foreach (var r in result.Rows)
-                        await w.WriteLineAsync(JsonSerializer.Serialize(result.Columns.Select((c, i) => (c.Id, r[i])).ToDictionary(x => x.Id, x => x.Item2))).ConfigureAwait(false);
-                }
-                return result.Rows.Count;
+                var q = request.Query with { Limit = MaxGroups, Cursor = null };
+                var (p, columns, sql) = AggregateSql(q, BoundFor(q, mayReadPermission));
+                return await Task.Run(() => WriteAggregate(q, p, columns, sql, request.Format, path, ct), ct).ConfigureAwait(false);
             }
             throw ApiException.BadRequest("Pass a drill token (records) or a query (aggregate).");
+        }
+
+        /// <summary>
+        /// Every group of an aggregate, read by one statement and written as it is read: one statement sees one state of the
+        /// mirror, so a copy that commits meanwhile can neither skip a group nor repeat one, as it could between two pages.
+        /// Not under the query timeout, like the records' export.
+        /// </summary>
+        private long WriteAggregate(ExploreQuery q, SqlParts p, List<ExploreColumn> columns, string sql, ExportFormat format, string path, CancellationToken ct)
+        {
+            using var conn = OpenReader();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = sql;
+            cmd.UseStreamingMode = true;
+            foreach (var x in p.Params) cmd.Parameters.Add(x);
+            using var w = new StreamWriter(path, false, new UTF8Encoding(false));
+            if (format == ExportFormat.Csv) w.WriteLine(string.Join(",", columns.Select(c => Csv(c.Title))));
+            long written = 0;
+            try
+            {
+                using var r = cmd.ExecuteReader();
+                while (r.Read())
+                {
+                    ct.ThrowIfCancellationRequested();
+                    var row = ReadRow(r, columns.Count);
+                    if (q.Bucket != TimeBucket.None) row[0] = BucketValue(q.Bucket, row[0].GetInt64());
+                    w.WriteLine(format == ExportFormat.Csv
+                        ? string.Join(",", row.Select(v => Csv(v.ValueKind == JsonValueKind.String ? v.GetString() : v.ValueKind == JsonValueKind.Null ? "" : v.GetRawText())))
+                        : JsonSerializer.Serialize(columns.Select((c, i) => (c.Id, Value: row[i])).ToDictionary(x => x.Id, x => x.Value)));
+                    written++;
+                }
+            }
+            catch (DuckDBException ex)
+            {
+                Context.LogError("[OmniscienceV3] Explore export failed: " + sql, ex);
+                throw ApiException.BadRequest("The query could not run on this dataset (the service log has the details).");
+            }
+            return written;
         }
 
         /// <summary>A CSV cell. Text that a spreadsheet would run as a formula is prefixed with an apostrophe (names and other

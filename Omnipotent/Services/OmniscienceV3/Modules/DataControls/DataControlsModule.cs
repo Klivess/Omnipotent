@@ -63,6 +63,13 @@ CREATE TABLE dc_retention(
   last_run_ms INTEGER NOT NULL
 );
 """),
+            new Migration(ModuleId, 2, "messages a forget run has removed", """
+CREATE TABLE dc_forget_messages(
+  run_id TEXT NOT NULL,
+  message_id TEXT NOT NULL,
+  PRIMARY KEY(run_id, message_id)
+) WITHOUT ROWID;
+"""),
         };
 
         internal ModuleContext Ctx => Context;
