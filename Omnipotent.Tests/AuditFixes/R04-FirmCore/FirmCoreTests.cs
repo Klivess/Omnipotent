@@ -56,8 +56,12 @@ namespace Omnipotent.Tests.AuditFixes.R04_FirmCore
         {
             Equity = 5_000m, PeakEquity = 5_000m,
             HeldQuantity = ledger.Positions.ToDictionary(p => RiskPortfolioState.PositionKey(p.InstrumentId, p.Venue, p.Environment), p => p.Quantity),
-            FreeInventory = new() { ["AAPL"] = Math.Max(0m, ledger.Positions.Sum(p => p.Quantity)) }
+            FreeInventory = new() { ["AAPL"] = Math.Max(0m, ledger.Positions.Sum(p => p.Quantity)) },
+            Accounts = accounts()
         };
+
+        /// <summary>The accounts the valuation read, if a test wants it to have read any.</summary>
+        private Func<Dictionary<string, RiskAccountState>> accounts = () => new(StringComparer.OrdinalIgnoreCase);
 
         private Task HoldAsync(decimal quantity) => ledger.AdoptExternalHoldingAsync(VenueId.Trading212, TradingEnvironment.Live,
             apple, ExposureKind.Inventory, quantity, 100m);
@@ -396,6 +400,92 @@ namespace Omnipotent.Tests.AuditFixes.R04_FirmCore
             Assert.Contains("O-STOP", refusal);
             Assert.Equal(0, kraken.Submissions);
             Assert.Contains(await OpenAlertsAsync(), a => a.Title == "Position without an exit");
+        }
+
+        [Fact]
+        public async Task OnceTheStopIsOff_AFailedReadIsTriedAgain_AndTheCloseIsSent()
+        {
+            var (kraken, position, _) = await HoldWithAnAttachedStopAsync();
+            var (working, holdings) = (kraken.Working, kraken.Holdings);
+            int failures = 0;
+            IReadOnlyList<T> Limited<T>(Func<IReadOnlyList<T>> read)
+                => !kraken.Cancelled.IsEmpty && ++failures is 1 or 3 or 4 ? throw new InvalidOperationException("EAPI:Rate limit exceeded") : read();
+            kraken.Working = () => Limited(working);   // fails, then answers
+            kraken.Holdings = () => Limited(holdings); // fails twice, then answers
+            var (result, refusal) = await ReduceAsync(position);
+            Assert.Null(refusal);
+            Assert.True(result!.Submitted, result.Decision.Summary);
+            Assert.Equal(5, failures);
+            Assert.Equal(5m, Assert.Single(kraken.Sent).Qty);
+            // It was accepted the first time; only the answer to the read was missing.
+            Assert.Single(kraken.Cancelled);
+            Assert.DoesNotContain(await OpenAlertsAsync(), a => a.Title == "Position without an exit");
+        }
+
+        [Fact]
+        public async Task APlanOverManyPositions_ReadsTheWorkingOrdersOnce()
+        {
+            var (kraken, _, _) = await HoldWithAnAttachedStopAsync();
+            await HoldAsync(5m);
+            foreach (var coin in new[] { "ETH", "SOL" })
+            {
+                instruments.Upsert(new VenueInstrumentDescriptor
+                {
+                    Venue = VenueId.Kraken, VenueSymbol = coin + "USD", DisplayName = coin + "/USD",
+                    AssetClass = AssetClass.Crypto, BaseAsset = coin, QuoteCurrency = "USD"
+                }, ExposureKind.Inventory);
+                await ledger.AdoptExternalHoldingAsync(VenueId.Kraken, TradingEnvironment.Live, instruments.Resolve(coin + "USD", VenueId.Kraken)!.Id,
+                    ExposureKind.Inventory, 1m, 10m);
+            }
+            int reads = 0;
+            var working = kraken.Working;
+            kraken.Working = () => { reads++; return working(); };
+            var positions = ledger.Positions.ToList();
+            Assert.Equal(4, positions.Count);
+            var closes = await service.ListRestingClosesAsync(positions);
+            Assert.Equal(1, reads);
+            for (int i = 0; i < positions.Count; i++)
+                Assert.Equal(positions[i].InstrumentId.Contains("BTC") ? new[] { "O-STOP" } : Array.Empty<string>(), closes[i].Resting.Select(r => r.Id));
+
+            // One failed read speaks for all of Kraken's, and for nobody else's.
+            kraken.Working = () => { reads++; throw new HttpRequestException("down"); };
+            closes = await service.ListRestingClosesAsync(positions);
+            Assert.Equal(2, reads);
+            for (int i = 0; i < positions.Count; i++) Assert.Equal(positions[i].Venue == VenueId.Kraken, closes[i].Unreadable != null);
+        }
+
+        [Fact]
+        public async Task AReductionAsksKrakenOnceForEachDecision()
+        {
+            var (kraken, position, _) = await HoldWithAnAttachedStopAsync();
+            int working = 0, account = 0, holdings = 0;
+            var (readWorking, readHoldings) = (kraken.Working, kraken.Holdings);
+            // The valuation has read the account; its balances say what the stop reserves.
+            accounts = () =>
+            {
+                var read = kraken.GetAccountAsync().Result;
+                return new(StringComparer.OrdinalIgnoreCase)
+                {
+                    [RiskPortfolioState.AccountKey(VenueId.Kraken, TradingEnvironment.Live)] = new RiskAccountState
+                    {
+                        Inventory = read.Inventory, Reserved = read.Reserved, FreeInventory = new() { ["BTC"] = 0m }, AvailableFunds = 0m
+                    }
+                };
+            };
+            kraken.Working = () => { working++; return readWorking(); };
+            kraken.Holdings = () => { holdings++; return readHoldings(); };
+            kraken.Account = a =>
+            {
+                account++;
+                a.Inventory["BTC"] = 5m;
+                a.Reserved["BTC"] = 5m;
+                return a;
+            };
+            var (result, refusal) = await ReduceAsync(position);
+            Assert.Null(refusal);
+            Assert.True(result!.Submitted, result.Decision.Summary);
+            // One to decide and one to see the stop gone; the valuation's account; what is left.
+            Assert.Equal((2, 1, 1), (working, account, holdings));
         }
 
         [Fact]

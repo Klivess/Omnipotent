@@ -263,6 +263,8 @@ namespace Omnipotent.Services.OmniTrader.Sessions
             // Once the row exists the venue call is not cancelled by the caller: an abandoned request has an
             // unknown outcome, and a strategy's 10 s budget running out is no reason to create one.
             var placed = await exchange.PlaceOrderAsync(deploymentId, req, CancellationToken.None);
+            // The firm gate may have sent only the part that closes, without its stop or target.
+            req = placed.Request;
             var result = new OrderIntent
             {
                 Id = row.Id, IntentId = req.IntentId, DeploymentId = deploymentId, Request = req,
@@ -277,7 +279,7 @@ namespace Omnipotent.Services.OmniTrader.Sessions
                 }
                 else Track(result, req, closes);
             }
-            try { await orderRepo.UpdateStatusAsync(row.Id, result.Status, result.ExchangeOrderId, result.Error, CancellationToken.None); }
+            try { await orderRepo.UpdateStatusAsync(row.Id, result.Status, result.ExchangeOrderId, result.Error, CancellationToken.None, req.Qty); }
             catch (Exception ex) { err($"[{deploymentId}] order {req.IntentId} ({result.ExchangeOrderId}) was sent but its row could not be updated; the session still follows it", ex); }
             return result;
         }

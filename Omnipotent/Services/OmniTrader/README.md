@@ -757,6 +757,8 @@ That reduction closes the smaller of what the book and the venue say is held. Th
 the stop or target legs Kraken opened for its entries, are treated as gone when the close is decided but are
 cancelled only just before it is sent: a close the risk engine refuses leaves them alone, and one that needs
 approval leaves them until it is approved. If the close then fails, an alert names the exits that are gone.
+Each decision asks the venue once for its working orders and once for its account, and once an exit is off, a
+failed read is tried again for up to 47 seconds before the close is given up.
 
 ---
 
@@ -1108,6 +1110,10 @@ documented interval has passed. The limits vary by an order of magnitude *within
 orders is one call per five seconds; placing a market order is fifty a minute), so endpoints are
 classified individually: throttling execution to the speed of a report would be a self-inflicted
 delay on every trade.
+
+Kraken counts private reads per key, and the live sessions trade on the same key. The adapter lets ten reads
+through at once, then one a second, and one every three seconds for a minute after Kraken has refused one for
+the rate; a refused read, order or cancel is sent again up to twice. Orders and cancels never wait for a turn.
 
 ### Channel health is four states, not two
 

@@ -298,6 +298,54 @@ namespace Omnipotent.Tests.AuditFixes.R04_FirmCore
             Assert.Equal(100m, order.Price);
         }
 
+        // ── what the firm asks Kraken ──────────────────────────────────────────────
+
+        private (KrakenVenueAdapter Adapter, List<string> Asked, List<TimeSpan> Waits) Paced(Func<string, string> answer)
+        {
+            var now = DateTime.UtcNow;
+            var asked = new List<string>();
+            var waits = new List<TimeSpan>();
+            var pacer = new KrakenCallPacer(() => now, (wait, _) => { waits.Add(wait); now += wait; return Task.CompletedTask; });
+            var http = new Answers(path => { asked.Add(path["/0/private/".Length..]); return answer(path); });
+            return (new KrakenVenueAdapter(new KrakenOrderRouter("k", Convert.ToBase64String(new byte[64]), new KrakenNonceStore(db), http), null!, pacer), asked, waits);
+        }
+
+        private const string TooMany = """{"error":["EAPI:Rate limit exceeded"]}""";
+
+        [Fact]
+        public async Task ABurstOfKrakenReadsIsSpacedOut_AndACancelDoesNotWait()
+        {
+            var (adapter, asked, waits) = Paced(_ => """{"error":[],"result":{}}""");
+            for (int i = 0; i < 10; i++) await adapter.GetWorkingOrdersAsync();
+            Assert.Empty(waits);
+            await adapter.GetPositionsAsync();
+            Assert.Equal(1, Assert.Single(waits).TotalSeconds, 3);
+            Assert.Equal("Balance", asked[^1]);
+            Assert.True(await adapter.CancelOrderAsync("O1"));
+            Assert.Single(waits);
+        }
+
+        [Fact]
+        public async Task ARateLimitRefusalIsWaitedOut()
+        {
+            int refusals = 2;
+            var (adapter, asked, waits) = Paced(path => refusals-- > 0 ? TooMany
+                : path.EndsWith("AddOrder") ? """{"error":[],"result":{"txid":["O1"]}}""" : """{"error":[],"result":{"open":{}}}""");
+            Assert.Empty(await adapter.GetWorkingOrdersAsync());
+            Assert.Equal(3, asked.Count);
+            Assert.All(waits, w => Assert.Equal(3, w.TotalSeconds, 3));
+
+            // Refused for the rate, an order was not placed, so the same one goes again.
+            refusals = 1;
+            var order = new OrderRequest { IntentId = "OT1", Side = OrderSide.Sell, Type = OrderType.Market, Symbol = "BTCUSDT", Qty = 1m };
+            Assert.Equal(SubmissionOutcome.Accepted, (await adapter.SubmitOrderAsync(order, "OT1")).Outcome);
+
+            // One that does not end is still an error, never an empty book or a placed order.
+            refusals = int.MaxValue;
+            await Assert.ThrowsAsync<InvalidOperationException>(() => adapter.GetWorkingOrdersAsync());
+            Assert.Equal(SubmissionOutcome.Rejected, (await adapter.SubmitOrderAsync(order, "OT1")).Outcome);
+        }
+
         // ── safe mode and kill switches ───────────────────────────────────────────
 
         private async Task<(LiveSession Session, HostProbe Strategy)> SessionAsync()
@@ -373,12 +421,58 @@ namespace Omnipotent.Tests.AuditFixes.R04_FirmCore
             });
             Assert.NotEqual(OrderStatus.Rejected, flip.Status);
             Assert.Contains("firm drawdown", flip.Error);
+            Assert.Equal((1m, (decimal?)null), (flip.Request.Qty, flip.Request.StopLossPrice));
             await session.ReconcileFillsAsync(CancellationToken.None);
             Assert.Null(session.GetPosition());
             Assert.True(session.IsArmed);
 
             // Flat now, so the same order opens only.
             Assert.Equal(OrderStatus.Rejected, (await strategy.Host.SubmitOrderAsync(Order(OrderSide.Sell))).Status);
+
+            // The stop was never sent, so nothing is looked for at the venue and there is nothing to report.
+            int sent = venue.Placed.Count;
+            await session.FlattenAsync();
+            Assert.Equal(sent, venue.Placed.Count);
+            Assert.Empty(await new AlertRepository(db).ListAsync(openOnly: true, limit: 10));
+            var row = Assert.Single(await new OrderRepository(db).ListByDeploymentAsync("dep-live"), o => o.IntentId == flip.IntentId);
+            Assert.Equal((1m, nameof(OrderStatus.Filled)), (row.Qty, row.Status));
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task TheDeskFollowsTheOrderThatWasSent_NotTheOneItAskedFor(bool replyLost)
+        {
+            await SessionAsync(); // its deployment row
+            controls.EnterSafeMode("firm drawdown", "risk-engine", automatic: true);
+            held = 1m;
+            var gated = new FirmGatedOrderRouter(venue, () => controls, _ => _ => held);
+            var errors = new List<string>();
+            var desk = new LiveOrderDesk("dep-live", gated, new OrderRepository(db), new FillRepository(db), _ => { }, (m, _) => errors.Add(m), venue);
+            Task BookAsync(LiveFill f) { held += f.Side == OrderSide.Buy ? f.Fill.Qty : -f.Fill.Qty; return Task.CompletedTask; }
+
+            venue.FillMarketsAt = 100m;
+            venue.LoseReply = _ => replyLost;
+            var flip = await desk.PlaceAsync(new OrderRequest
+            {
+                IntentId = Guid.NewGuid().ToString("N"), Side = OrderSide.Sell, Type = OrderType.Market, Symbol = "BTCUSDT", Qty = 2m, StopLossPrice = 120m
+            }, CancellationToken.None);
+            if (replyLost)
+            {
+                Assert.Null(flip.ExchangeOrderId);
+                venue.ByClientId[flip.IntentId] = "O-LOST";
+                venue.Orders["O-LOST"] = new ExchangeFill
+                {
+                    ExchangeOrderId = "O-LOST", Side = OrderSide.Sell, Symbol = "BTCUSDT", CumulativeQty = 1m, AvgPrice = 100m, CumulativeFee = 0m, Closed = true
+                };
+            }
+            errors.Clear();
+            await desk.ReconcileAsync(BookAsync, CancellationToken.None);
+            Assert.Equal(0m, held);
+            Assert.False(desk.HasWork);
+            await desk.FlattenAsync(() => new Dictionary<string, decimal> { ["BTCUSDT"] = held }, r => r, BookAsync, CancellationToken.None);
+            Assert.DoesNotContain(errors, e => e.Contains("close order"));
+            Assert.Equal(1m, Assert.Single(await new OrderRepository(db).ListByDeploymentAsync("dep-live")).Qty);
         }
 
         [Theory]

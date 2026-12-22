@@ -1103,7 +1103,8 @@ namespace Omnipotent.Services.OmniTrader.Api
             // ago: before a buy booked since, or a sale made at the broker.
             await Task.WhenAll(positions.Select(p => (p.Venue, p.Environment)).Distinct()
                 .Select(v => Firm.Orders.ReadVenueQuantitiesAsync(v.Venue, v.Environment)));
-            foreach (var position in positions)
+            var closes = await Firm.Orders.ListRestingClosesAsync(positions);
+            foreach (var (position, (exits, unknown, unreadable)) in positions.Zip(closes))
             {
                 var instrument = Firm.Instruments.Get(position.InstrumentId);
                 string markKey = $"{position.Venue}|{position.InstrumentId}";
@@ -1125,11 +1126,6 @@ namespace Omnipotent.Services.OmniTrader.Api
                 }
 
                 // What a close of unknown outcome may have sold already is not sold again.
-                var exits = new List<RestingClose>();
-                decimal unknown = 0m;
-                string? unreadable = null;
-                try { (exits, unknown) = await Firm.Orders.ListRestingClosesAsync(position.InstrumentId, position.Venue, position.Environment, position.Quantity); }
-                catch (Exception ex) { unreadable = $"{position.Venue} could not be asked which orders already close it: {ex.Message}"; }
                 bool sessionHoldsAll = quantity == 0m;
                 decimal free = Math.Max(0m, Math.Abs(position.Closable) - unknown);
                 bool unproven = !sessionHoldsAll && free == 0m;

@@ -107,12 +107,13 @@ namespace Omnipotent.Services.OmniTrader.OrderFlow
         /// venue. Returns the recorded decision either way, so a rejection is as auditable as a fill.
         /// </summary>
         public Task<OrderSubmissionResult> SubmitProposalAsync(TradeProposal proposal, string actor, CancellationToken ct = default)
-            => SubmitProposalAsync(proposal, null, Array.Empty<RestingClose>(), actor, ct);
+            => SubmitProposalAsync(proposal, null, Array.Empty<RestingClose>(), null, actor, ct);
 
         /// <param name="reducesHolding">For an emergency reduction, how much is held now.</param>
         /// <param name="exits">The resting closes it replaces. They are measured as gone, and stay until it is sent.</param>
+        /// <param name="working">For an emergency reduction, the venue's working orders <paramref name="exits"/> came from.</param>
         private async Task<OrderSubmissionResult> SubmitProposalAsync(TradeProposal proposal, decimal? reducesHolding,
-            IReadOnlyList<RestingClose> exits, string actor, CancellationToken ct)
+            IReadOnlyList<RestingClose> exits, IReadOnlyList<VenueOrderSnapshot>? working, string actor, CancellationToken ct)
         {
             var adapter = venues.Resolve(proposal.Venue, proposal.Environment);
             var instrument = instruments.Resolve(proposal.InstrumentId, proposal.Venue);
@@ -166,7 +167,7 @@ namespace Omnipotent.Services.OmniTrader.OrderFlow
             }
             finally { proposalLock.Release(); }
 
-            try { await SendAsync(order, adapter!, actor, ct); }
+            try { await SendAsync(order, adapter!, working, actor, ct); }
             finally { inFlight.TryRemove(order.Id, out _); }
             return new OrderSubmissionResult
             {
@@ -216,6 +217,7 @@ namespace Omnipotent.Services.OmniTrader.OrderFlow
         {
             FirmOrder? order;
             IVenueAdapter? adapter;
+            IReadOnlyList<VenueOrderSnapshot>? working = null;
             var gate = LockFor(orderId);
             await gate.WaitAsync(ct);
             try
@@ -236,7 +238,7 @@ namespace Omnipotent.Services.OmniTrader.OrderFlow
                 // outranks a clean rule sweep at proposal time. A reduction is decided again in full,
                 // because approving it takes the holding's exits off.
                 string? refusal = null;
-                if (order.ReducesHolding.HasValue) refusal = await ReductionRefusalAsync(order, adapter, ct);
+                if (order.ReducesHolding.HasValue) (refusal, working) = await ReductionRefusalAsync(order, adapter, ct);
                 else if (emergency.IsBlocked(order.Venue, order.AccountId, order.StrategyId, out var blockReason)
                     && !await StillReducesAsync(order, ct))
                     refusal = blockReason ?? "An emergency control is engaged for this scope.";
@@ -263,7 +265,7 @@ namespace Omnipotent.Services.OmniTrader.OrderFlow
                     $"{order.Side} {order.Quantity} {order.InstrumentId}", null, ct);
                 await alerts.ResolveByDedupeAsync($"approval:{order.Id}", ct);
 
-                await SendAsync(order, adapter, approvedBy, ct);
+                await SendAsync(order, adapter, working, approvedBy, ct);
             }
             finally { inFlight.TryRemove(order.Id, out _); }
             return order;
@@ -508,32 +510,68 @@ namespace Omnipotent.Services.OmniTrader.OrderFlow
         /// and the quantity closes of unknown outcome may have closed. Throws when the venue cannot say what
         /// rests there.
         /// </summary>
+        /// <param name="working">What <see cref="ReadWorkingOrdersAsync"/> said, when the caller has just asked.</param>
         public async Task<(List<RestingClose> Resting, decimal Unknown)> ListRestingClosesAsync(string instrumentId, VenueId venue,
-            TradingEnvironment environment, decimal held, string? except = null, CancellationToken ct = default)
+            TradingEnvironment environment, decimal held, string? except = null, IReadOnlyList<VenueOrderSnapshot>? working = null,
+            CancellationToken ct = default)
         {
             var closes = (await ListClosesAsync(instrumentId, venue, environment, held, ct)).Where(o => o.Id != except).ToList();
             var resting = closes.Where(o => o.State != FirmOrderState.Unknown)
                 .Select(o => new RestingClose(o.Id, o.ClientReference, o.Side, o.Type, o.RemainingQuantity, o.LimitPrice, o.StopPrice, false)).ToList();
             decimal unknown = closes.Where(o => o.State == FirmOrderState.Unknown).Sum(o => o.RemainingQuantity);
 
-            // Only a spot venue that takes attached stops opens them as orders of their own. On IG they are
-            // part of the deal.
-            if (venues.Resolve(venue, environment) is { Capabilities: { SupportsAttachedProtection: true, Exposure: ExposureKind.Inventory } } adapter)
-                foreach (var leg in await adapter.GetWorkingOrdersAsync(ct))
-                {
-                    if (leg.Side != (held > 0m ? OrderSide.Sell : OrderSide.Buy) || leg.Quantity <= leg.FilledQuantity || leg.OnMargin
-                        || string.IsNullOrWhiteSpace(leg.VenueOrderId) || string.IsNullOrWhiteSpace(leg.ParentVenueOrderId)) continue;
-                    // A live session's legs hang from orders that are not in the firm's table.
-                    var parent = await orderRepo.GetByVenueOrderIdAsync(leg.ParentVenueOrderId, ct);
-                    if (parent == null || !string.Equals(HeldKey(parent.InstrumentId, parent.Venue, parent.Environment),
-                            HeldKey(instrumentId, venue, environment), StringComparison.OrdinalIgnoreCase)
-                        || await orderRepo.GetByVenueOrderIdAsync(leg.VenueOrderId, ct) != null) continue;
-                    bool stop = parent.StopLossPrice.HasValue;
-                    resting.Add(new RestingClose(leg.VenueOrderId, leg.VenueOrderId, leg.Side, stop ? OrderType.StopLoss : OrderType.TakeProfit,
-                        leg.Quantity - leg.FilledQuantity, stop ? null : leg.Price ?? parent.TakeProfitPrice, stop ? leg.Price ?? parent.StopLossPrice : null, true));
-                }
+            foreach (var leg in working ?? await ReadWorkingOrdersAsync(venue, environment, ct))
+            {
+                if (leg.Side != (held > 0m ? OrderSide.Sell : OrderSide.Buy) || leg.Quantity <= leg.FilledQuantity || leg.OnMargin
+                    || string.IsNullOrWhiteSpace(leg.VenueOrderId) || string.IsNullOrWhiteSpace(leg.ParentVenueOrderId)) continue;
+                // A live session's legs hang from orders that are not in the firm's table.
+                var parent = await orderRepo.GetByVenueOrderIdAsync(leg.ParentVenueOrderId, ct);
+                if (parent == null || !string.Equals(HeldKey(parent.InstrumentId, parent.Venue, parent.Environment),
+                        HeldKey(instrumentId, venue, environment), StringComparison.OrdinalIgnoreCase)
+                    || await orderRepo.GetByVenueOrderIdAsync(leg.VenueOrderId, ct) != null) continue;
+                bool stop = parent.StopLossPrice.HasValue;
+                resting.Add(new RestingClose(leg.VenueOrderId, leg.VenueOrderId, leg.Side, stop ? OrderType.StopLoss : OrderType.TakeProfit,
+                    leg.Quantity - leg.FilledQuantity, stop ? null : leg.Price ?? parent.TakeProfitPrice, stop ? leg.Price ?? parent.StopLossPrice : null, true));
+            }
             return (resting, unknown);
         }
+
+        /// <summary>
+        /// The same for every position of a plan, in the same order, asking each venue once however many positions
+        /// it holds. Unreadable says why a position's could not be listed.
+        /// </summary>
+        public async Task<List<(List<RestingClose> Resting, decimal Unknown, string? Unreadable)>> ListRestingClosesAsync(
+            IReadOnlyList<FirmPosition> positions, CancellationToken ct = default)
+        {
+            var read = new Dictionary<(VenueId, TradingEnvironment), (IReadOnlyList<VenueOrderSnapshot> Working, string? Error)>();
+            var list = new List<(List<RestingClose>, decimal, string?)>();
+            foreach (var p in positions)
+            {
+                if (!read.TryGetValue((p.Venue, p.Environment), out var venue))
+                {
+                    try { venue = (await ReadWorkingOrdersAsync(p.Venue, p.Environment, ct), null); }
+                    catch (Exception ex) when (!ct.IsCancellationRequested) { venue = (Array.Empty<VenueOrderSnapshot>(), ex.Message); }
+                    read[(p.Venue, p.Environment)] = venue;
+                }
+                string? error = venue.Error;
+                if (error == null)
+                    try
+                    {
+                        var (resting, unknown) = await ListRestingClosesAsync(p.InstrumentId, p.Venue, p.Environment, p.Quantity, null, venue.Working, ct);
+                        list.Add((resting, unknown, null));
+                        continue;
+                    }
+                    catch (Exception ex) when (!ct.IsCancellationRequested) { error = ex.Message; }
+                list.Add((new List<RestingClose>(), 0m, $"{p.Venue} could not be asked which orders already close it: {error}"));
+            }
+            return list;
+        }
+
+        /// <summary>The working orders of a venue that opens an entry's attached stop or target as an order of its
+        /// own: only a spot venue that takes them, on IG they are part of the deal. Others are not asked.</summary>
+        private async Task<IReadOnlyList<VenueOrderSnapshot>> ReadWorkingOrdersAsync(VenueId venue, TradingEnvironment environment, CancellationToken ct)
+            => venues.Resolve(venue, environment) is { Capabilities: { SupportsAttachedProtection: true, Exposure: ExposureKind.Inventory } } adapter
+                ? await adapter.GetWorkingOrdersAsync(ct) : Array.Empty<VenueOrderSnapshot>();
 
         /// <summary>Read what a venue holds now into the book's positions. When it cannot be read the last
         /// known quantities stay, and the answer is false.</summary>
@@ -570,9 +608,12 @@ namespace Omnipotent.Services.OmniTrader.OrderFlow
                 instruments.GetFreshness(instrument?.Id ?? proposal.InstrumentId), portfolio, ct);
         }
 
-        /// <summary>How often, and how far apart, a venue is asked whether a cancelled order is gone.</summary>
+        /// <summary>How often a venue is asked again whether a cancelled order is gone and what it left, and the
+        /// first wait between two times. The waits double up to 16 of it, 47 seconds in all: Kraken refuses reads
+        /// until its counter has drained, and by then the position has no exit.</summary>
         internal int CancelChecks { get; set; } = 6;
         internal TimeSpan CancelCheckInterval { get; set; } = TimeSpan.FromSeconds(1);
+        private Task WaitToAskAgainAsync(int asked, CancellationToken ct) => Task.Delay(CancelCheckInterval * Math.Min(1 << (asked - 1), 16), ct);
 
         /// <summary>
         /// Close a holding now, for the emergency reduction. The orders already closing it speak for the quantity,
@@ -587,12 +628,17 @@ namespace Omnipotent.Services.OmniTrader.OrderFlow
             if (held == 0m) return (null, NothingLeftReason);
             List<RestingClose> exits;
             decimal unknown;
-            try { (exits, unknown) = await ListRestingClosesAsync(position.InstrumentId, position.Venue, position.Environment, held, null, ct); }
+            IReadOnlyList<VenueOrderSnapshot> working;
+            try
+            {
+                working = await ReadWorkingOrdersAsync(position.Venue, position.Environment, ct);
+                (exits, unknown) = await ListRestingClosesAsync(position.InstrumentId, position.Venue, position.Environment, held, null, working, ct);
+            }
             catch (Exception ex) when (!ct.IsCancellationRequested) { return (null, UnreadableClosesReason(position.Venue, ex)); }
 
             decimal left = ToStep(position.InstrumentId, position.Venue, Math.Min(quantity, Math.Abs(held) - unknown));
             if (left <= 0m) return (null, unknown > 0m ? UnknownCloseReason : NothingLeftReason);
-            var result = await SubmitProposalAsync(close(left), Math.Abs(held), exits, actor, ct);
+            var result = await SubmitProposalAsync(close(left), Math.Abs(held), exits, working, actor, ct);
             return result.Order is { State: FirmOrderState.Cancelled, SubmittedUtc: null } unsent ? (null, unsent.Error) : (result, null);
         }
 
@@ -615,17 +661,22 @@ namespace Omnipotent.Services.OmniTrader.OrderFlow
         private decimal Closable(FirmOrder order) => ledger.GetPosition(order.AccountId, order.InstrumentId)?.Closable ?? 0m;
 
         /// <summary>Why a held reduction may not go out now that it is approved, or null. Asked before its
-        /// exits are touched.</summary>
-        private async Task<string?> ReductionRefusalAsync(FirmOrder order, IVenueAdapter adapter, CancellationToken ct)
+        /// exits are touched, and answered with the venue's working orders it was decided on.</summary>
+        private async Task<(string? Refusal, IReadOnlyList<VenueOrderSnapshot>? Working)> ReductionRefusalAsync(FirmOrder order, IVenueAdapter adapter, CancellationToken ct)
         {
             await ReadVenueQuantitiesAsync(order.Venue, order.Environment, ct);
             decimal held = Closable(order);
             List<RestingClose> exits;
             decimal unknown;
-            try { (exits, unknown) = await ListRestingClosesAsync(order.InstrumentId, order.Venue, order.Environment, held, order.Id, ct); }
-            catch (Exception ex) when (!ct.IsCancellationRequested) { return UnreadableClosesReason(order.Venue, ex); }
+            IReadOnlyList<VenueOrderSnapshot> working;
+            try
+            {
+                working = await ReadWorkingOrdersAsync(order.Venue, order.Environment, ct);
+                (exits, unknown) = await ListRestingClosesAsync(order.InstrumentId, order.Venue, order.Environment, held, order.Id, working, ct);
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested) { return (UnreadableClosesReason(order.Venue, ex), null); }
             decimal left = ToStep(order.InstrumentId, order.Venue, Math.Min(LeftToClose(order, held), Math.Abs(held) - unknown));
-            if (left <= 0m) return unknown > 0m ? UnknownCloseReason : NothingLeftReason;
+            if (left <= 0m) return (unknown > 0m ? UnknownCloseReason : NothingLeftReason, null);
 
             var proposal = new TradeProposal
             {
@@ -638,7 +689,7 @@ namespace Omnipotent.Services.OmniTrader.OrderFlow
             var portfolio = await BuildPortfolioAsync(proposal, exits, order.Id, null, ct);
             var decision = await DecideAsync(proposal, instrument, adapter,
                 instruments.GetFreshness(instrument?.Id ?? order.InstrumentId), portfolio, ct);
-            return decision.Verdict == RiskVerdict.Rejected ? decision.Summary : null;
+            return (decision.Verdict == RiskVerdict.Rejected ? decision.Summary : null, working);
         }
 
         /// <summary>
@@ -647,7 +698,8 @@ namespace Omnipotent.Services.OmniTrader.OrderFlow
         /// held. Nothing is sent until the venue shows each of them gone, and what they filled meanwhile comes
         /// off the order. When it does not go through after that, the holding has no exit, which is said and alerted.
         /// </summary>
-        private async Task SendAsync(FirmOrder order, IVenueAdapter adapter, string actor, CancellationToken ct)
+        /// <param name="working">The venue's working orders the reduction has just been decided on.</param>
+        private async Task SendAsync(FirmOrder order, IVenueAdapter adapter, IReadOnlyList<VenueOrderSnapshot>? working, string actor, CancellationToken ct)
         {
             if (!order.ReducesHolding.HasValue) { await SubmitApprovedAsync(order, adapter, actor, ct); return; }
 
@@ -660,7 +712,7 @@ namespace Omnipotent.Services.OmniTrader.OrderFlow
                 try
                 {
                     exits = (await ListRestingClosesAsync(order.InstrumentId, order.Venue, order.Environment,
-                        order.Side == OrderSide.Sell ? 1m : -1m, order.Id, ct)).Resting;
+                        order.Side == OrderSide.Sell ? 1m : -1m, order.Id, working, ct)).Resting;
                 }
                 catch (Exception ex) when (!ct.IsCancellationRequested) { stop = UnreadableClosesReason(order.Venue, ex); }
                 foreach (var exit in exits)
@@ -676,7 +728,7 @@ namespace Omnipotent.Services.OmniTrader.OrderFlow
                 }
 
                 // The platform does not see a venue leg's fills, so only the venue can say what it left.
-                if (stop == null && gone.Count > 0 && !await ReadVenueQuantitiesAsync(order.Venue, order.Environment, ct) && gone.Any(e => e.VenueLeg))
+                if (stop == null && gone.Count > 0 && !await ReadWhatIsLeftAsync(order, gone.Any(e => e.VenueLeg), ct))
                     stop = $"{order.Venue} could not be asked what is left after its attached exit was cancelled. Nothing was sent.";
                 if (stop == null)
                 {
@@ -733,28 +785,45 @@ namespace Omnipotent.Services.OmniTrader.OrderFlow
             finally { gate.Release(); }
         }
 
+        /// <summary>Read what the cancelled exits left. When only the venue can say, it is asked again until it
+        /// does; false when it never did.</summary>
+        private async Task<bool> ReadWhatIsLeftAsync(FirmOrder order, bool onlyVenueKnows, CancellationToken ct)
+        {
+            for (int i = 0; i <= CancelChecks; i++)
+            {
+                if (i > 0) await WaitToAskAgainAsync(i, ct);
+                if (await ReadVenueQuantitiesAsync(order.Venue, order.Environment, ct) || !onlyVenueKnows) return true;
+            }
+            return false;
+        }
+
         /// <summary>Cancel a resting close and wait for the venue to show it gone. False when it does not.</summary>
         private async Task<bool> TakeBackAsync(RestingClose exit, IVenueAdapter adapter, string actor, CancellationToken ct)
         {
             if (exit.VenueLeg)
             {
+                bool accepted = false, listed = true;
                 for (int i = 0; i <= CancelChecks; i++)
                 {
-                    if (i > 0) await Task.Delay(CancelCheckInterval, ct);
-                    bool accepted = await adapter.CancelOrderAsync(exit.Id, ct);
+                    if (i > 0) await WaitToAskAgainAsync(i, ct);
+                    if (!accepted || listed) accepted = await adapter.CancelOrderAsync(exit.Id, ct);
                     if (i == 0)
                         await audit.AppendAsync(actor, "order.cancel_requested", exit.Id, $"{exit} → {(accepted ? "accepted" : "refused")}", null, ct);
-                    try { if ((await adapter.GetWorkingOrdersAsync(ct)).All(o => o.VenueOrderId != exit.Id)) return true; }
-                    catch (Exception ex) when (!ct.IsCancellationRequested) { log?.Invoke($"could not see whether {exit.Id} is cancelled: {ex.Message}"); }
+                    try
+                    {
+                        listed = (await adapter.GetWorkingOrdersAsync(ct)).Any(o => o.VenueOrderId == exit.Id);
+                        if (!listed) return true;
+                    }
+                    catch (Exception ex) when (!ct.IsCancellationRequested) { listed = false; log?.Invoke($"could not see whether {exit.Id} is cancelled: {ex.Message}"); }
                 }
                 return false;
             }
 
             await CancelAsync(exit.Id, actor, ct);
             var now = await orderRepo.GetAsync(exit.Id, ct);
-            for (int i = 0; i < CancelChecks && now is { IsTerminal: false }; i++)
+            for (int i = 1; i <= CancelChecks && now is { IsTerminal: false }; i++)
             {
-                await Task.Delay(CancelCheckInterval, ct);
+                await WaitToAskAgainAsync(i, ct);
                 // Again: the order may have been on its way when it was first cancelled.
                 if (now.IsLive && !string.IsNullOrWhiteSpace(now.VenueOrderId)) await CancelAsync(exit.Id, actor, ct);
                 now = await ReconcileOrderAsync(await orderRepo.GetAsync(exit.Id, ct) ?? now, adapter, ct);
@@ -1024,28 +1093,33 @@ namespace Omnipotent.Services.OmniTrader.OrderFlow
             return AddWorkingOrders(portfolio, pending, proposal, held);
         }
 
-        /// <summary>Give back the inventory that <paramref name="exits"/> hold reserved at the venue. Read from the
-        /// account again, because free inventory no longer says how much of it others reserve.</summary>
+        /// <summary>Give back the inventory that <paramref name="exits"/> hold reserved at the venue. Free inventory
+        /// no longer says how much of it others reserve, so the balances behind it are used, and the account is
+        /// asked only when the portfolio came without them.</summary>
         private async Task<RiskPortfolioState> WithoutExitsAsync(RiskPortfolioState portfolio, TradeProposal proposal,
             IReadOnlyList<RestingClose> exits, CancellationToken ct)
         {
             if (exits.Count == 0 || proposal.Side != OrderSide.Sell || instruments.Resolve(proposal.InstrumentId, proposal.Venue) is not { } instrument
                 || venues.Resolve(proposal.Venue, proposal.Environment) is not { Capabilities.Exposure: ExposureKind.Inventory } adapter) return portfolio;
-            VenueAccountSnapshot account;
-            // Left as they are, the figures refuse the close and nothing is cancelled.
-            try { account = await adapter.GetAccountAsync(ct); }
-            catch (Exception) when (!ct.IsCancellationRequested) { return portfolio; }
+            string accountKey = RiskPortfolioState.AccountKey(proposal.Venue, proposal.Environment);
+            portfolio.Accounts.TryGetValue(accountKey, out var state);
+            var (balances, reservations) = (state?.Inventory, state?.Reserved);
+            if (balances == null || reservations == null)
+            {
+                // Left as they are, the figures refuse the close and nothing is cancelled.
+                try { var account = await adapter.GetAccountAsync(ct); (balances, reservations) = (account.Inventory, account.Reserved); }
+                catch (Exception) when (!ct.IsCancellationRequested) { return portfolio; }
+            }
 
             string? key = new[] { instrument.MappingFor(proposal.Venue)?.VenueSymbol, instrument.BaseAsset }
-                .FirstOrDefault(k => !string.IsNullOrEmpty(k) && account.Inventory.ContainsKey(k));
+                .FirstOrDefault(k => !string.IsNullOrEmpty(k) && balances.ContainsKey(k));
             if (key == null) return portfolio;
-            decimal reserved = Math.Max(0m, account.Reserved.GetValueOrDefault(key) - exits.Sum(e => e.Quantity));
-            decimal free = Math.Max(0m, account.Inventory[key] - reserved);
+            decimal reserved = Math.Max(0m, reservations.GetValueOrDefault(key) - exits.Sum(e => e.Quantity));
+            decimal free = Math.Max(0m, balances[key] - reserved);
             Dictionary<string, decimal> With(Dictionary<string, decimal> inventory)
                 => new(inventory, StringComparer.OrdinalIgnoreCase) { [key] = free };
 
-            string accountKey = RiskPortfolioState.AccountKey(proposal.Venue, proposal.Environment);
-            if (!portfolio.Accounts.TryGetValue(accountKey, out var state)) return portfolio with { FreeInventory = With(portfolio.FreeInventory) };
+            if (state == null) return portfolio with { FreeInventory = With(portfolio.FreeInventory) };
             return portfolio with
             {
                 Accounts = new Dictionary<string, RiskAccountState>(portfolio.Accounts, StringComparer.OrdinalIgnoreCase)

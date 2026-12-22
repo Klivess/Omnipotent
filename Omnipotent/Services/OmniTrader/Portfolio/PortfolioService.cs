@@ -647,6 +647,8 @@ namespace Omnipotent.Services.OmniTrader.Portfolio
                 accounts[RiskPortfolioState.AccountKey(adapter.Venue, adapter.Environment)] = new RiskAccountState
                 {
                     FreeInventory = free,
+                    Inventory = account.Inventory,
+                    Reserved = account.Reserved,
                     AvailableFunds = account.AvailableFunds,
                     Currency = account.BaseCurrency
                 };
