@@ -7,6 +7,7 @@ using Omnipotent.Services.Omniscience.Ingest;
 using Omnipotent.Services.Omniscience.Ingest.KliveBot;
 using Omnipotent.Services.Omniscience.Scheduling;
 using Omnipotent.Tests.AuditFixes.P084Omniscience;
+using System.Collections.Concurrent;
 using OmniscienceService = Omnipotent.Services.Omniscience.Omniscience;
 
 namespace Omnipotent.Tests.AuditFixes.R11Omniscience;
@@ -97,6 +98,141 @@ public sealed class OmniscienceTests : OmniscienceFixture
 
         stop.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => following);
+    }
+
+    // ── I0691: the loop that runs the catch-up ──
+
+    /// <summary>Discord as the bot sees it: channels holding messages 1 to their newest, and what goes wrong on the way.</summary>
+    private sealed class Discord
+    {
+        public readonly ConcurrentDictionary<string, ulong> Newest = new();
+        public readonly ConcurrentQueue<string> Asked = new();
+        public volatile bool ServersLoaded = true;
+        public Func<string, Exception?> Fail = _ => null; // given "room>after" or "room<before"
+
+        public KliveBotIngester.RoomSource<(string Room, ulong Id)> Source(Func<List<string>>? directMessages = null) => new(
+            () => (directMessages?.Invoke() ?? new()).Select(Room).ToList(),
+            () => (ServersLoaded ? Newest.Keys.Where(k => !k.Contains("dm")).Order().Select(Room).ToList() : new(), true),
+            m => m.Id);
+
+        private KliveBotIngester.Room<(string Room, ulong Id)> Room(string room) => new(room, "discord:" + room,
+            after => Page($"{room}>{after}", Enumerable.Range(1, 100).Select(i => after + (ulong)i).Where(id => id <= Newest[room]).Reverse(), room),
+            before => Page($"{room}<{before}", Enumerable.Range(1, 100).Select(i => (long)(before ?? Newest[room] + 1) - i).Where(id => id > 0).Select(id => (ulong)id), room),
+            m =>
+            {
+                var read = Read(m.Id);
+                read.PlatformMessageId = m.Room + "-" + m.Id;
+                read.ChannelId = m.Room;
+                return read;
+            });
+
+        private Task<IReadOnlyList<(string, ulong)>> Page(string request, IEnumerable<ulong> ids, string room)
+        {
+            Asked.Enqueue(request);
+            return Fail(request) is { } error
+                ? Task.FromException<IReadOnlyList<(string, ulong)>>(error)
+                : Task.FromResult<IReadOnlyList<(string, ulong)>>(ids.Select(id => (room, id)).ToList());
+        }
+    }
+
+    private static KliveBotIngester.BackfillPace Pace(int settleMs = 0, int retryMs = 600_000) =>
+        new(TimeSpan.FromMilliseconds(settleMs), TimeSpan.Zero, TimeSpan.FromMilliseconds(retryMs), TimeSpan.FromMilliseconds(retryMs * 4L));
+
+    private static async Task Until(Func<bool> done)
+    {
+        for (int i = 0; i < 1000 && !done(); i++) await Task.Delay(10);
+        Assert.True(done());
+    }
+
+    private string? Latest(string room) => Scalar($"SELECT latest_message_id FROM ingest_cursors WHERE conversation_id='discord:{room}'") as string;
+
+    [Fact]
+    public async Task ASlowRequest_IsThatChannelsFailure_AndLaterSessionsAreStillCaughtUp()
+    {
+        Cursor("1", "10", fully: true, 0, "discord:a"); Cursor("1", "10", fully: true, 0, "discord:b");
+        var discord = new Discord { Newest = { ["a"] = 12, ["b"] = 12, ["c"] = 5 } };
+        bool slow = true;
+        discord.Fail = r => slow && (r.StartsWith("a>") || r.StartsWith("c<")) ? new TaskCanceledException("HttpClient.Timeout") : null;
+        var feed = Feed();
+        using var stop = new CancellationTokenSource();
+        // The list of direct messages comes from the database, which can fail too.
+        Task run = feed.BackfillAsync(discord.Source(() => slow ? throw new InvalidOperationException("database is locked") : new()), Pace(), stop.Token);
+        await Until(() => discord.Asked.Contains("c<") && Latest("b") == "12");
+        Assert.Equal("10", Latest("a"));
+
+        slow = false;
+        discord.Newest["b"] = 15; // sent during the next disconnect
+        feed.SessionBegan();
+        await Until(() => Latest("a") == "12" && Latest("b") == "15" && Latest("c") == "5");
+        discord.Newest["b"] = 17;
+        feed.SessionBegan();
+        await Until(() => Latest("b") == "17");
+
+        Assert.False(run.IsCompleted);
+        stop.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run);
+    }
+
+    [Fact]
+    public async Task AFailedChannel_IsReadAgainWithoutANewSession_AndTheOthersAreNot()
+    {
+        Cursor("1", "10", fully: true, 0, "discord:a"); Cursor("1", "10", fully: true, 0, "discord:b");
+        var discord = new Discord { Newest = { ["a"] = 12, ["b"] = 12 } };
+        int failures = 2;
+        discord.Fail = r => r.StartsWith("a>") && failures-- > 0 ? new HttpRequestException("502") : null;
+        using var stop = new CancellationTokenSource();
+        Task run = Feed().BackfillAsync(discord.Source(), Pace(retryMs: 20), stop.Token);
+        await Until(() => Latest("a") == "12");
+        await Task.Delay(300); // complete: nothing runs until the next session
+        Assert.Equal(new[] { "a>10", "b>10", "a>10", "a>10" }, discord.Asked);
+        stop.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run);
+    }
+
+    [Fact]
+    public async Task ASessionBegunDuringTheWalk_IsCaughtUpOnceItsServersHaveArrived()
+    {
+        Cursor("1", "10", fully: true, 0, "discord:a");
+        var discord = new Discord { Newest = { ["a"] = 10, ["b"] = 450 } };
+        var feed = Feed();
+        discord.Fail = r =>
+        {
+            if (r != "b<351") return null;
+            // The bot reconnects while b is walked: its server list is empty until a moment after the session has begun.
+            discord.ServersLoaded = false;
+            discord.Newest["a"] = 13;
+            feed.SessionBegan();
+            _ = Task.Delay(300).ContinueWith(_ => discord.ServersLoaded = true);
+            return null;
+        };
+        using var stop = new CancellationTokenSource();
+        Task run = feed.BackfillAsync(discord.Source(), Pace(settleMs: 1000), stop.Token);
+        await Until(() => Latest("a") == "13" && Number("SELECT COUNT(*) FROM messages WHERE conversation_id='discord:b'") == 450);
+        var asked = discord.Asked.ToList();
+        Assert.True(asked.IndexOf("a>10") < asked.IndexOf("b<351"));
+        Assert.True(asked.LastIndexOf("a>10") < asked.IndexOf("b<251")); // before the walk went on
+        stop.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run);
+    }
+
+    [Fact]
+    public async Task WhereAFirstCatchUpStarts_IsKeptWhenItFails()
+    {
+        Person("a"); Conversation("discord:dm");
+        Message("50", "discord:dm", "a", 50_000);
+        var discord = new Discord { Newest = { ["dm"] = 60 } };
+        discord.Fail = _ => new HttpRequestException("502");
+        var feed = Feed();
+        feed.SessionBegan();
+        using var stop = new CancellationTokenSource();
+        Task run = feed.BackfillAsync(discord.Source(() => new() { "dm" }), Pace(), stop.Token);
+        await Until(() => discord.Asked.Contains("dm>50"));
+        Message("70", "discord:dm", "a", 70_000); // received live before the next session
+        discord.Fail = _ => null;
+        feed.SessionBegan();
+        await Until(() => Latest("dm") == "60");
+        stop.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run);
     }
 
     [Fact]
