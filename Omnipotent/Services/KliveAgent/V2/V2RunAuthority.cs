@@ -62,6 +62,17 @@ internal sealed class V2RunAuthority
     /// <summary>What the run may do, and a task it schedules may do later.</summary>
     public ActionKinds Allowed { get { lock (gate) return allowed; } }
 
+    /// <summary>Whether Klives is waiting on this run, so that he can be asked. Otherwise what it was not given is skipped.</summary>
+    public bool KlivesWaits { get { lock (gate) return klivesIsHere && !background; } }
+
+    /// <summary>The engine's own tool for one route call, named to a script whose Route call is refused.</summary>
+    public string RouteTool { get; init; } = V2Tools.CallRoute;
+
+    /// <summary>For a script this run starts that outlives it: it may do what the run may, nobody waits on it, and what
+    /// it skips is reported when it ends.</summary>
+    public V2RunAuthority ForSpawnedScript(string description) =>
+        new(null, description, null, background: true, isKlives, hold) { allowed = Allowed, RouteTool = RouteTool };
+
     /// <summary>What the policy goes by: the same, and inside a call he said yes to, what that yes allows.</summary>
     public ActionKinds AllowedNow => Allowed | granted.Value;
 
@@ -195,9 +206,7 @@ internal sealed class V2RunAuthority
             reason = outcome.HeldReason;
         }
 
-        bool waits;
-        lock (gate) waits = klivesIsHere && !background;
-        if (waits)
+        if (KlivesWaits)
         {
             hold(new HeldAction(tool, args ?? "{}", reason));
             return outcome;
@@ -223,8 +232,24 @@ internal sealed class V2RunAuthority
             + "do the rest of the request without it, and say in your summary what you left out. Klives is told about it when the run ends.";
     }
 
-    /// <summary>The run's one notice to Klives of what it left out, or null when that is nothing. A run he is waiting on
-    /// asked him instead.</summary>
+    /// <summary>The harness's answer to ask_klives about an action, when nobody is there to answer it: the run carries on
+    /// without that action, or takes it when it already may. Null when he is waiting, or only he can do the thing.</summary>
+    public string? AnswerForKlives(string reason, string question)
+    {
+        if (KlivesWaits) return null;
+        var (kind, why) = reason switch
+        {
+            "delete" => (ActionKinds.Delete, "it deletes data, and the request didn't ask for that"),
+            "spend" => (ActionKinds.Money, "it spends or moves money, and the request didn't ask for that"),
+            "message_unnamed" => (ActionKinds.Message, "it sends a message, and the request didn't ask to message anyone"),
+            _ => (ActionKinds.None, ""),
+        };
+        if (kind == ActionKinds.None) return null;
+        return Allowed.HasFlag(kind) ? "Not asked: nobody is waiting on this run, and its request already allows that. Decide and act." : Skip("It wanted to ask: " + question, why);
+    }
+
+    /// <summary>The run's one notice to Klives of what it left out, or null when that is nothing: a run he is waiting on
+    /// asks him instead of skipping.</summary>
     public string? TakeSkippedNotice()
     {
         List<string> lines;
@@ -233,7 +258,7 @@ internal sealed class V2RunAuthority
             lines = skipped.ToList();
             skipped.Clear();
         }
-        if (lines.Count == 0 || !background) return null;
+        if (lines.Count == 0) return null;
         string task = about.ReplaceLineEndings(" ").Trim();
         return $"KliveAgent carried on without {(lines.Count == 1 ? "an action" : $"{lines.Count} actions")} its request had no permission for (nothing is waiting on you). It was working on: "
             + (task.Length <= 200 ? task : task[..200] + "…") + "\n" + string.Join("\n", lines.Take(MaxShownSkips).Select(l => "- " + (l.Length <= 180 ? l : l[..180] + "…")))

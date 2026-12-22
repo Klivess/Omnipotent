@@ -70,9 +70,11 @@ internal static class ActionPolicy
     private static readonly Regex ScriptSpends = new(
         @"\b(PlaceOrder|SubmitOrder|Buy|Sell|Purchase|Checkout|Withdraw|Transfer|Deposit)\w*\s*\(",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
-    // Messaging Klives himself is no message to someone he didn't name.
+    // Messaging Klives himself is no message to someone he didn't name, and HttpClient's SendAsync is a web request: it
+    // counts on something named after Discord or mail, or given a channel or member.
     private static readonly Regex ScriptMessages = new(
-        @"\b(SendMessage(?!ToKlives\b)\w*|CreateReplyAsync|SendDirectMessage\w*|SendEmail\w*|PostMessage\w*|CreateMessageAsync|SendAsync)\s*\(",
+        @"\b(SendMessage(?!ToKlives\b)\w*|CreateReplyAsync|SendDirectMessage\w*|SendEmail\w*|PostMessage\w*|CreateMessageAsync)\s*\("
+        + @"|(?i:discord|channel|smtp|mail|member|webhook)(?:[^;\r\n]|\r?\n(?=\s*\.))*\.SendAsync\s*\(|\.SendAsync\s*\(\s*\w*(?i:channel|member)\w*\s*[,)]",
         RegexOptions.Compiled);
 
     // What names Omnipotent's checkout: its source and project files (relative or absolute), the projects beside it,
@@ -101,7 +103,7 @@ internal static class ActionPolicy
     private static readonly Regex ChangesFolder = new(@"\b(cd|chdir|sl|pushd|Set-Location|Push-Location)\b|\bgit\s+(clone|init)\b", Words);
 
     private static readonly Regex StartsShell = new(@"Run(PowerShell|Bash|Shell|Command)|Process\.Start|ProcessStartInfo|\b(powershell|pwsh|bash|cmd)(\.exe)?\b", Words);
-    private static readonly Regex StringLiteral = new(@"""""""(?<t>[\s\S]*?)""""""|""(?<t>[^""\n]*)""|'(?<t>[^'\n]*)'|`(?<t>[^`]*)`", Words);
+    internal static readonly Regex StringLiteral = new(@"""""""(?<t>[\s\S]*?)""""""|""(?<t>[^""\n]*)""|'(?<t>[^'\n]*)'|`(?<t>[^`]*)`", Words);
 
     /// <summary>The commands a script hands a shell: its string literals, when it starts one (each on a line, and
     /// joined, since a program and its arguments are often two of them).</summary>
@@ -168,7 +170,7 @@ internal static class ActionPolicy
         ForText(code, ShellTextOf(code ?? string.Empty), allowed, new[] { ScriptDeletes, ShellDeletes }, ScriptSpends, new[] { ScriptMessages, ShellMessages });
 
     private static readonly Regex ShellDeletes = new(
-        @"\b(Remove-Item|rm\s+-|rmdir\b|rd\s+/s|del\s+/|erase\s+|Clear-RecycleBin|Format-Volume|diskpart|cipher\s+/w|Clear-Content)\b",
+        @"\b(Remove-Item|(?<![\w-])rm\s+-|rmdir\b|rd\s+/s|del\s+/|erase\s+|Clear-RecycleBin|Format-Volume|diskpart|cipher\s+/w|Clear-Content)\b",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
     private static readonly Regex ShellMessages = new(@"\bSend-MailMessage\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
@@ -187,7 +189,8 @@ internal static class ActionPolicy
         if (OpensListenerEverywhere(text)) return PolicyDecision.RefuseFor("it opens a listener on every network interface");
         if (ChangesOwnControls.IsMatch(text) && Regex.IsMatch(text, @"Set\w*Setting|Update\w*Setting|=\s*", RegexOptions.IgnoreCase))
             return PolicyDecision.RefuseFor("it changes KliveAgent's own engine, policy or permissions");
-        if (deletes.Any(r => r.IsMatch(text)) && !allowed.HasFlag(ActionKinds.Delete)) return PolicyDecision.HoldFor("it deletes data, and the request didn't ask for that");
+        if (!allowed.HasFlag(ActionKinds.Delete) && deletes.Any(r => r.Matches(text).Any(m => !ScratchFiles.Only(text, m.Index, isShell: spends == null))))
+            return PolicyDecision.HoldFor("it deletes data, and the request didn't ask for that");
         if (spends?.IsMatch(text) == true && !allowed.HasFlag(ActionKinds.Money)) return PolicyDecision.HoldFor("it spends or moves money, and the request didn't ask for that");
         if (messages.Any(r => r.IsMatch(text)) && !allowed.HasFlag(ActionKinds.Message)) return PolicyDecision.HoldFor("it sends a message, and the request didn't ask to message anyone");
         return PolicyDecision.Allowed;

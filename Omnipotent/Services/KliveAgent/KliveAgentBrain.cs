@@ -2263,7 +2263,7 @@ namespace Omnipotent.Services.KliveAgent
                 // it, and so do the tasks this run schedules. A run he started is only remarked on. One nobody is
                 // waiting on skips what it was not given (a task saved before tasks stored that runs as it did then).
                 var permission = new V2.V2RunAuthority(conversation, userMessage, senderName, background,
-                    agentService.V2Engine.IsKlives, _ => { }, runControl?.FiredTask);
+                    agentService.V2Engine.IsKlives, _ => { }, runControl?.FiredTask) { RouteTool = ServiceTools.OmniToolCatalog.UniversalApiTool };
                 sharedGlobals.Authority = authority = permission;
                 bool skipsUnasked = background && !(runControl?.FiredTask is { } fired && V2.TaskGrants.Predates(fired));
                 var outsideReads = new KliveAgentOutsideReads();

@@ -298,7 +298,9 @@ later one; three Alpha Lab runs were cut by a restart and never answered; a run 
   (`AgentScheduledTask.AllowedActions`), and that is what the task has when it fires; its text is never
   read for permission and never stops it being scheduled. Tasks saved before this keep what their words
   allowed. An unattended run that tries something it was not given has that one call refused, carries on,
-  and Klives gets one notice at the end (`ReportSkippedAsync`). Nothing waits for him.
+  and Klives gets one notice at the end (`ReportSkippedAsync`). Nothing waits for him: `ask_klives` about such an
+  action, and `Route` inside a script, are answered the same way. Tidying named files in the temp folder is no delete
+  (`ScratchFiles`).
 - **The ledger.** `task_ledger` (plan, done marks, facts) is the run's own working memory
   (`AgentRunLedger`). It is restated to the model after every compaction, carried into a continuation,
   kept on the run record and shown on the website with the run. A task run that reaches step 8

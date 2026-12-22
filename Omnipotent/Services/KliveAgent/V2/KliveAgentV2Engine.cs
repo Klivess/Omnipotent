@@ -221,6 +221,7 @@ internal sealed class KliveAgentV2Engine
                     if (HearKlives(steer.SenderName, steer.Message) is { } yes) llm.AppendUserMessageToToolSession(sessionId, yes);
                     onSteeringApplied?.Invoke(steer);
                 },
+                AnswerForKlives = authority.AnswerForKlives,
                 OnAsked = reason => runtime.RecordHeld(conversation.ConversationId, new HeldAction(null, "", reason)),
                 Report = Report,
             }, cancellationToken);

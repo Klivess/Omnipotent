@@ -127,7 +127,7 @@ public sealed class ActionPolicyAuditTests
 
     [Theory]
     [InlineData("Log(await RunPowerShell(\"Remove-Item -Recurse C:\\\\temp\\\\x\"));")]
-    [InlineData("await RunBash(\"rm -rf /tmp/x\");")]
+    [InlineData("await RunBash(\"rm -rf /home/x\");")]
     [InlineData("var cmd = \"rd /s /q C:\\\\x\"; await RunPowerShell(cmd);")]
     public void AScriptsShellDeletes_AreHeldLikeTheShellTools(string code)
     {

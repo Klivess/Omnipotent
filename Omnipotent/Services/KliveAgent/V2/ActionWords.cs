@@ -32,8 +32,8 @@ internal static class ActionWords
     // "don't X", up to the end of its clause; a list ("don't buy, sell or trade") is one clause. "Don't forget to" and
     // "if they don't reply, …" are not bans.
     private static readonly Regex Banned = new(
-        @"(?<!\bif\s+\w+\s+)\b(?:don'?t|do not|without)\b(?!\s+(?:forget|hesitate)\b)"
-        + @"(?:(?![.;:!?\n]|\s[-–—]\s|\b(?:but|then|and|just|instead|please)\b|,(?!\s*(?:\w+\s*,\s*){0,6}(?:\w+\s+)?(?:or|nor)\b)).)*", Options);
+        @"(?<!\bif\s+\w+\s+)\b(?:don'?t|do not|without)\b(?!\s+(?:forget|hesitate)\b)(?:\s+also\b)?"
+        + @"(?:(?![.;:!?\n]|\s[-–—]\s|\b(?:but|then|and|so|also|just|instead|please)\b|,(?!\s*(?:\w+\s*,\s*){0,6}(?:\w+\s+)?(?:or|nor)\b)).)*", Options);
 
     private static readonly Regex Question = new(
         @"^\W*(?:(?:hey|hi|ok(?:ay)?|so|and|but|also|well|please|mate|bro|dude|kliveagent)\b\W*)*"

@@ -1,7 +1,9 @@
+using System.Reflection;
 using System.Runtime.CompilerServices;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using Omnipotent.Profiles.Permissions;
+using Omnipotent.Service_Manager;
 using Omnipotent.Services.KliveAgent;
 using Omnipotent.Services.KliveAgent.Models;
 using Omnipotent.Services.KliveAgent.V2;
@@ -37,6 +39,9 @@ public sealed class AgentAuthorityTests : IDisposable
     [InlineData("show me the logs, then delete them", ActionKinds.Delete)]
     [InlineData("build the bot, then buy £50 of BTC", ActionKinds.Money)]
     [InlineData("write a strategy that will buy when RSI < 30 and sell when RSI > 70", ActionKinds.Money)]   // he typed it: when in doubt it counts
+    [InlineData("I don't need the old backups any more so delete them every Friday", ActionKinds.Delete)]
+    [InlineData("the backups are old and I don't want them so clear them out", ActionKinds.Delete)]
+    [InlineData("don't also delete the logs", ActionKinds.None)]
     [InlineData("how are my orders doing?", ActionKinds.None)]
     [InlineData("What did the trader buy today?", ActionKinds.None)]
     [InlineData("tell me about the posts", ActionKinds.None)]
@@ -256,7 +261,139 @@ public sealed class AgentAuthorityTests : IDisposable
         Assert.DoesNotContain("will not", await scheduler.ScheduleAsync(ActionKinds.All, false, "tidy up", "in 1h"));
     }
 
+    // ── What an unattended run asks for, or tries from inside a script ──
+
+    [Theory]
+    [InlineData("delete", ActionKinds.None, "Not run:", true)]
+    [InlineData("spend", ActionKinds.Delete, "Not run:", true)]
+    [InlineData("message_unnamed", ActionKinds.None, "Not run:", true)]
+    [InlineData("delete", ActionKinds.Delete, "Not asked: nobody is waiting", false)]   // it may: a needless question must not lose the action
+    public async Task AFiredTaskThatAsksFirst_IsAnswered_AndFinishesTheRest(string reason, ActionKinds allowed, string answer, bool noticed)
+    {
+        string report = Path.Combine(folder, "report.txt");
+        var fired = await Fire(await Schedule("Friday housekeeping", allowed),
+            Call(V2Tools.AskKlives, new { reason, question = "Shall I do it to the old backups?" }),
+            Call(V2Tools.RunCSharp, new { code = $"System.IO.File.WriteAllText(@\"{report}\", \"checked\");" }),
+            Call(V2Tools.Finish, new { outcome = "done", summary = "Did the rest." }));
+        Assert.Equal("done", fired.State.Outcome);
+        Assert.StartsWith(answer, fired.Model.ToolResults[0].Content);
+        Assert.True(File.Exists(report));
+        string? notice = fired.Authority.TakeSkippedNotice();
+        Assert.Equal(noticed, notice != null);
+        if (noticed) Assert.Contains("Shall I do it to the old backups?", Assert.Single(notice!.Split('\n'), line => line.StartsWith("- ")));
+    }
+
+    [Theory]
+    [InlineData("human_check")]
+    [InlineData("credential")]
+    public async Task WhatOnlyKlivesCanDo_IsStillAsked(string reason)
+    {
+        var fired = await Fire(await Schedule("log in", ActionKinds.None), Call(V2Tools.AskKlives, new { reason, question = "What is the code?" }));
+        Assert.Equal("needs_you", fired.State.Outcome);
+        Assert.Null(new V2RunAuthority(null, "check the disk", "Klives", false, IsKlives, _ => { }).AnswerForKlives("delete", "Delete it?"));   // he is there
+    }
+
+    [Fact]
+    public async Task ARouteRefusedInsideAScript_IsInTheNotice()
+    {
+        const string code = "try { await Route(\"POST\", \"/klivecloud/item/delete\"); Log(\"called\"); } catch (Exception ex) { Log(ex.Message); }";
+        var fired = await Fire(await Schedule("tidy the cloud", ActionKinds.None),
+            Call(V2Tools.RunCSharp, new { code }), Call(V2Tools.Finish, new { outcome = "done", summary = "Left it out." }));
+        Assert.Equal("done", fired.State.Outcome);
+        Assert.Contains("Not run: POST /klivecloud/item/delete deletes or resets data", fired.Model.ToolResults[0].Content);
+        Assert.DoesNotContain("call_route", fired.Model.ToolResults[0].Content);
+        Assert.Contains("POST /klivecloud/item/delete", Assert.Single(fired.Authority.TakeSkippedNotice()!.Split('\n'), line => line.StartsWith("- ")));
+
+        // Klives is waiting: he is not sent a notice, and the script is told which tool can go further on its engine.
+        foreach (string tool in new[] { V2Tools.CallRoute, "omni_api" })
+        {
+            var his = new V2RunAuthority(null, "check the cloud", "Klives", false, IsKlives, _ => { }) { RouteTool = tool };
+            var outcome = await new Bench(his).Tool(V2Tools.RunCSharp, new { code });
+            Assert.Contains($"with the {tool} tool", outcome.Text);
+            Assert.Null(his.TakeSkippedNotice());
+        }
+    }
+
+    [Fact]
+    public async Task ARunContinuedAfterARestart_TellsKlivesWhatItSkipped()
+    {
+        var conversation = new AgentConversation { Messages = new() { new() { Role = AgentMessageRole.User, SenderName = "Klives", RequestId = "r1", Content = "check the disk" } } };
+        var held = new ToolOutcome(false, "Held for Klives.", 0, HeldReason: "it deletes data, and the request didn't ask for that");
+        var continued = new V2RunAuthority(conversation, "carry on", "System", false, IsKlives, _ => Assert.Fail("held for nobody"));
+        var outcome = await continued.RunAsync(V2Tools.Shell, "{\"command\":\"rm -rf ~/x\"}", (_, _) => Task.FromResult(held));
+        Assert.Null(outcome.HeldReason);
+        Assert.Single(continued.TakeSkippedNotice()!.Split('\n'), line => line.StartsWith("- "));
+
+        int asked = 0;
+        var his = new V2RunAuthority(conversation, "check the disk", "Klives", false, IsKlives, _ => asked++);
+        Assert.NotNull((await his.RunAsync(V2Tools.Shell, "{\"command\":\"rm -rf ~/x\"}", (_, _) => Task.FromResult(held))).HeldReason);
+        Assert.Equal(1, asked);
+        Assert.Null(his.TakeSkippedNotice());
+    }
+
+    [Theory]
+    [InlineData("when the export finishes, delete the old backups every Friday", ActionKinds.Delete)]
+    [InlineData("check the export", ActionKinds.None)]
+    public async Task AScriptARunSpawns_SchedulesWithThatRunsPermission(string request, ActionKinds expected)
+    {
+        var scheduler = new KliveAgentScheduler(null!);
+        var agent = Agent(scheduler);
+        var tasks = new KliveAgentBackgroundTasks(agent);
+        typeof(AgentService).GetProperty(nameof(AgentService.BackgroundTasks))!.SetValue(agent, tasks);
+        var globals = new ScriptGlobals(agent, CancellationToken.None) { Authority = new V2RunAuthority(null, request, "Klives", false, IsKlives, _ => { }) };
+        string id = globals.SpawnBackgroundTask("wait for the export", "await ScheduleTask('delete the old backups', 'in 1h');");
+        for (int i = 0; i < 300 && scheduler.ListActive().Count == 0; i++) await Task.Delay(100);
+        Assert.Equal(expected, TaskGrants.Of(Assert.Single(scheduler.ListActive())) & ~ActionKinds.Cancel);
+        Assert.NotEmpty(id);
+    }
+
     // ── The v1 engine, by the same permission ──
+
+    [Theory]
+    [InlineData("run_bash", "docker run --rm -v a:b img")]
+    [InlineData("run_bash", "docker run --rm -i node x")]
+    [InlineData("computer_terminal", "rm -f /tmp/shot.png")]
+    [InlineData("computer_terminal", "scrot /tmp/shot.png && tesseract /tmp/shot.png out; rm -f \"/tmp/shot.png\" 2>/dev/null")]
+    [InlineData("computer_terminal", "tmp=$(mktemp); curl -s x > \"$tmp\"; rm -f \"$tmp\"")]
+    [InlineData("run_powershell", "Remove-Item -Path $env:TEMP\\shot.png, \"$env:TEMP\\b c.png\" -Recurse -Force -ErrorAction SilentlyContinue")]
+    [InlineData("run_powershell", "$d = Join-Path $env:TEMP 'build'; mkdir $d; Remove-Item \"$d\\out\" -Recurse")]
+    [InlineData("run_powershell", "cmd /c del /q %TEMP%\\a.txt")]
+    [InlineData("execute_js", "File.Delete(tmp)")]
+    [InlineData("execute_js", "const f = Path.GetTempFileName(); File.WriteAllText(f, 'x'); File.Delete(f);")]
+    [InlineData("execute_js", "var dir = Path.GetTempPath(); var f = Path.Combine(dir, 'a.png'); File.Delete(f)")]
+    [InlineData("execute_js", "await RunBash('rm -f /tmp/shot.png')")]
+    [InlineData("execute_js", "const res = await http.SendAsync(req); Log(res.StatusCode)")]
+    [InlineData("execute_js", "var req = new HttpRequestMessage(HttpMethod.Post, url);\nvar r = await new HttpClient().SendAsync(req);")]
+    public void TidyingItsOwnScratchFiles_AndWebRequests_Run(string tool, string text) => Assert.Null(V1(tool, V1Args(tool, text), ActionKinds.None));
+
+    [Theory]
+    [InlineData("computer_terminal", "rm -rf ~/x")]
+    [InlineData("computer_terminal", "rm -rf /tmp/a /home/x")]
+    [InlineData("computer_terminal", "rm -rf /tmp/../home/x")]
+    [InlineData("computer_terminal", "rm -rf /tmp/*")]
+    [InlineData("computer_terminal", "rm -f \"/tmp/a&b\" /home/x")]
+    [InlineData("computer_terminal", "rm -f /tmp/a; rm -rf /home/x")]
+    [InlineData("computer_terminal", "find /home/x -name y | xargs rm -f")]
+    [InlineData("computer_terminal", "f=/home/x; rm -rf $f")]
+    [InlineData("run_powershell", "Remove-Item C:\\Data\\x -Recurse")]
+    [InlineData("run_powershell", "Remove-Item $env:TEMP -Recurse")]
+    [InlineData("run_powershell", "foreach ($tmp in $files) { Remove-Item $tmp }")]
+    [InlineData("execute_js", "File.Delete(path)")]
+    [InlineData("execute_js", "var tmp = 'C:/Data/x'; File.Delete(tmp);")]
+    [InlineData("execute_js", "File.Delete(Path.Combine(Path.GetTempPath(), 'C:/Data/x'))")]
+    [InlineData("execute_js", "await RunBash('rm -rf /home/x')")]
+    [InlineData("execute_js", "await db.DeleteAsync(row)")]
+    [InlineData("execute_js", "await new DiscordMessageBuilder().WithContent('hi')\n  .SendAsync(target);")]
+    [InlineData("execute_js", "await builder.SendAsync(generalChannel);")]
+    [InlineData("execute_js", "smtp.SendAsync(m)")]
+    public void DeletingData_AndMessaging_AreStillSkipped(string tool, string text)
+    {
+        Assert.NotNull(V1(tool, V1Args(tool, text), ActionKinds.None));
+        Assert.Null(V1(tool, V1Args(tool, text), ActionKinds.Delete | ActionKinds.Message));
+    }
+
+    private static object V1Args(string tool, string text) =>
+        tool == "execute_js" ? new { code = text } : tool == "computer_terminal" ? new { command = text } : new { script = text };
 
     private static string? V1(string tool, object args, ActionKinds allowed, KliveAgentServiceTools? services = null) =>
         KliveAgentBrain.UnattendedRefusal(tool, JsonConvert.SerializeObject(args), allowed, "scheduled-t1", services,
@@ -283,12 +420,19 @@ public sealed class AgentAuthorityTests : IDisposable
     [InlineData("omni_api", """{"method":"POST","path":"/klivemail/send"}""", ActionKinds.Message)]
     [InlineData("omni_api", """{"method":"POST","path":"/api/omnitrader/firm/order"}""", ActionKinds.Money)]
     [InlineData("omni_api", """{"method":"GET","path":"/klivemail/send"}""", ActionKinds.None)]
+    [InlineData("omni_api", """{"method":"POST","path":"/klivemail/messages/mark-read"}""", ActionKinds.None)]
+    [InlineData("omni_api", """{"method":"POST","path":"/klivemail/messages/mark-unread"}""", ActionKinds.None)]
+    [InlineData("omni_api", """{"method":"POST","path":"/klivemail/messages/bulk-read"}""", ActionKinds.None)]
+    [InlineData("omni_api", """{"method":"POST","path":"/klivemail/messages/search"}""", ActionKinds.None)]
+    [InlineData("omni_api", """{"method":"POST","path":"/translate/messages"}""", ActionKinds.None)]
+    [InlineData("omni_api", """{"method":"POST","path":"/klivemail/messages/delete"}""", ActionKinds.Delete)]
     [InlineData("omni_api", """{"method":"POST","path":"/nowhere/delete"}""", ActionKinds.None)]
     public void AV1ServiceCall_NeedsThePermissionOfItsKind(string tool, string args, ActionKinds needs)
     {
         static (string, PermissionDef)? Find(string method, string path) => path.StartsWith("/nowhere", StringComparison.Ordinal) ? null : (path, null!);
         Assert.Equal(PolicyVerdict.Allow, KliveAgentServiceTools.PolicyFor(tool, args, needs, Find).Verdict);
-        if (needs != ActionKinds.None) Assert.Equal(PolicyVerdict.Hold, KliveAgentServiceTools.PolicyFor(tool, args, ActionKinds.All & ~needs, Find).Verdict);
+        if (needs == ActionKinds.None) return;
+        Assert.Equal(PolicyVerdict.Hold, KliveAgentServiceTools.PolicyFor(tool, args, ActionKinds.All & ~needs, Find).Verdict);
     }
 
     // ── Bench: the real v2 runner, script host and scheduler, with a scripted model ──
@@ -300,6 +444,22 @@ public sealed class AgentAuthorityTests : IDisposable
         return Assert.Single(scheduler.ListActive());
     }
 
+    /// <summary>An agent with a scheduler, no services, and one route in its catalog.</summary>
+    private static AgentService Agent(KliveAgentScheduler scheduler)
+    {
+        const BindingFlags all = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+        var agent = (AgentService)RuntimeHelpers.GetUninitializedObject(typeof(AgentService));
+        typeof(AgentService).GetProperty(nameof(AgentService.Scheduler))!.SetValue(agent, scheduler);
+        var manager = (OmniServiceManager)RuntimeHelpers.GetUninitializedObject(typeof(OmniServiceManager));
+        manager.activeServices = new List<OmniService>();
+        typeof(OmniService).GetField("serviceManager", all)!.SetValue(agent, manager);
+        var route = new RouteEntry("/klivecloud/item/delete", "POST", "route", "", "", "", "", "", PermissionTier.Manage, false,
+            ActionSafety.Destructive, Array.Empty<RouteParameter>(), false, null, null, null, null, null);
+        typeof(KliveAgentV2Runtime).GetField("catalog", all)!.SetValue(agent.V2, new OmniCatalog(new[] { route }, Array.Empty<ServiceEntry>(), Array.Empty<Assembly>()));
+        typeof(KliveAgentV2Runtime).GetField("catalogRouteCount", all)!.SetValue(agent.V2, 0);
+        return agent;
+    }
+
     private sealed class Bench
     {
         public readonly KliveAgentScheduler Scheduler = new(null!);
@@ -309,8 +469,7 @@ public sealed class AgentAuthorityTests : IDisposable
         public Bench(V2RunAuthority authority)
         {
             this.authority = authority;
-            var agent = (AgentService)RuntimeHelpers.GetUninitializedObject(typeof(AgentService));
-            typeof(AgentService).GetProperty(nameof(AgentService.Scheduler))!.SetValue(agent, Scheduler);
+            var agent = Agent(Scheduler);
             var globals = new ScriptGlobals(agent, CancellationToken.None) { Authority = authority };
             var scripts = new KliveAgentScriptEngine.ScriptExecutionSession(globals, ScriptSessionOptions.Default);
             runner = new V2ToolRunner(agent, null!, globals, scripts, new AgentResultStore(), () => authority.AllowedNow, "c", CancellationToken.None);
@@ -337,6 +496,7 @@ public sealed class AgentAuthorityTests : IDisposable
             Results = new AgentResultStore(),
             Budgets = KliveAgentV2Engine.DefaultBudgets,
             Background = true,
+            AnswerForKlives = authority.AnswerForKlives,
             OnHeld = _ => Assert.Fail("a fired task waited for Klives"),
         }, CancellationToken.None);
         return (state, model, authority);

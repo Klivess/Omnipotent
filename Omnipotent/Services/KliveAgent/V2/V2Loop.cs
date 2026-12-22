@@ -82,6 +82,8 @@ internal sealed class V2LoopContext
     public Action<AgentSteeringMessage>? OnSteeringApplied { get; init; }
     public Action<string>? OnSteeringText { get; init; }
     public Action<string>? OnHeld { get; init; }
+    /// <summary>The answer to ask_klives (its reason, the question) when nobody is waiting on the run, which then goes on; null to ask him.</summary>
+    public Func<string, string, string?>? AnswerForKlives { get; init; }
     /// <summary>ask_klives ended the run with a question; the argument is its reason.</summary>
     public Action<string>? OnAsked { get; init; }
     public Action<V2RunState, string, string?, AgentActivityEvent?, byte[]?>? Report { get; init; }
@@ -226,14 +228,16 @@ internal static class V2Loop
                         case V2Tools.AskKlives:
                         {
                             var a = Args(args);
-                            string reason = (string?)a["reason"] ?? "";
+                            string reason = ((string?)a["reason"] ?? "").Trim().ToLowerInvariant();
                             string question = ((string?)a["question"] ?? "").Trim();
-                            if (ActionPolicy.MayAsk(reason) && question.Length > 0)
+                            if (ActionPolicy.MayAsk(reason) && question.Length > 0 && ctx.AnswerForKlives?.Invoke(reason, question) is { } answer)
+                                ctx.Model.AppendToolResult(callId, name, answer);
+                            else if (ActionPolicy.MayAsk(reason) && question.Length > 0)
                             {
                                 ctx.Model.AppendToolResult(callId, name, "Asked. The run waits for his answer.");
                                 state.Outcome = "needs_you";
                                 state.Reply = state.WithProgress(question);
-                                ctx.OnAsked?.Invoke(reason.Trim().ToLowerInvariant());
+                                ctx.OnAsked?.Invoke(reason);
                                 ended = true;
                             }
                             else ctx.Model.AppendToolResult(callId, name,

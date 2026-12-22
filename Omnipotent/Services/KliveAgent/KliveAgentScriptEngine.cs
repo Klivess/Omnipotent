@@ -94,7 +94,9 @@ namespace Omnipotent.Services.KliveAgent
                         ?? throw new InvalidOperationException($"No route {verb} {path}. Closest: {string.Join(", ", catalog.NearRoutes(path))}.");
             var decision = V2.ActionPolicy.ForRoute(route, Authority?.AllowedNow ?? V2.ActionKinds.None);
             if (decision.Verdict != V2.PolicyVerdict.Allow)
-                throw new InvalidOperationException($"{route.Id} was not called: {decision.Reason}. Use the call_route tool, which can ask Klives when he is waiting on the run.");
+                throw new InvalidOperationException(decision.Verdict == V2.PolicyVerdict.Refuse || Authority == null ? $"{route.Id} was not called: {decision.Reason}."
+                    : Authority.KlivesWaits ? $"{route.Id} was not called: {decision.Reason}. If the request needs it, make this call with the {Authority.RouteTool} tool instead."
+                    : Authority.Skip("Route " + route.Id, decision.Reason!));
             return await runtime.Routes.CallAsync(verb, path.StartsWith('/') ? path : "/" + path,
                 query == null ? null : query as Newtonsoft.Json.Linq.JObject ?? Newtonsoft.Json.Linq.JObject.FromObject(query),
                 body == null ? null : body as Newtonsoft.Json.Linq.JToken ?? Newtonsoft.Json.Linq.JToken.FromObject(body),
@@ -1431,7 +1433,7 @@ namespace Omnipotent.Services.KliveAgent
         /// <summary>Spawn a long-running background task with its own script.</summary>
         public string SpawnBackgroundTask(string description, string code)
         {
-            return agentService.BackgroundTasks.SpawnTask(description, code);
+            return agentService.BackgroundTasks.SpawnTask(description, code, Authority);
         }
 
         // ── Utilities ──
