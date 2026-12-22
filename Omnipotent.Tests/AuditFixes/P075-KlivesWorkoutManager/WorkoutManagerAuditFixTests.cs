@@ -70,13 +70,30 @@ namespace Omnipotent.Tests.AuditFixes.KlivesWorkoutManager
 
             var bests = new Dictionary<string, BestLift>();
             await ledger.PreviousBestAsync("bench", 100, bests, () => Task.FromResult(90.0));
-            await ledger.CompleteAsync(Id, bests);
+            Assert.True(await ledger.CompleteAsync(Id, bests));
 
             ledger = Reloaded();
             Assert.Empty(ledger.PendingWorkouts());
             Assert.False(ledger.IsPending(Id));
             Assert.Equal(WorkoutClaim.AlreadyAccepted, ledger.TryClaim(Id));
             Assert.Equal(100, await ledger.PreviousBestAsync("bench", 95, new(), () => throw new Exception("scanned")));
+        }
+
+        [Fact]
+        public async Task AWorkoutIsCompletedByOneOfTheRunsAnnouncingIt()
+        {
+            var ledger = Ledger();
+            ledger.TryClaim(Id);
+            await ledger.AcceptAsync(Id);
+
+            var completed = await Task.WhenAll(Enumerable.Range(0, 64).Select(_ => Task.Run(() => ledger.CompleteAsync(Id, new Dictionary<string, BestLift>()))));
+            Assert.Single(completed, true);
+
+            int saved = saves.Count;
+            var late = new Dictionary<string, BestLift> { ["bench"] = new BestLift { OneRepMaxKg = 500, ScannedUtc = now } };
+            Assert.False(await ledger.CompleteAsync(Id.ToUpperInvariant(), late));
+            Assert.Equal(saved, saves.Count);
+            Assert.Equal(90, await ledger.PreviousBestAsync("bench", 80, new(), () => Task.FromResult(90.0)));
         }
 
         [Fact]

@@ -41,16 +41,19 @@ namespace Omnipotent.Services.KlivesWorkoutManager
         {
             name = "Klives Workout Manager";
             threadAnteriority = ThreadAnteriority.Low;
+            // Not in ServiceMain: a service restart runs that again on this same instance.
+            OnNewPersonalRecord += KlivesWorkoutManager_OnNewPersonalRecord;
         }
 
         protected override async void ServiceMain()
         {
-            ledger = await LoadLedger();
+            // This run's own token: a service restart replaces the field while the previous run may still be in a Hevy call.
+            CancellationToken stopping = cancellationToken.Token;
+            // One ledger per instance, so that run and this one cannot both complete the same workout.
+            ledger ??= await LoadLedger();
 
             string hevyApiKey = await GetOmniSetting("HevyAPIKey", OmniSettingType.String, true, true);
             await hevAPI.AuthoriseHevy(hevyApiKey);
-
-            OnNewPersonalRecord += KlivesWorkoutManager_OnNewPersonalRecord;
 
             if (string.IsNullOrWhiteSpace(await GetStringOmniSetting(WebhookSecretSetting, "", sensitive: true)))
                 ServiceLog($"The workout webhook accepts deliveries from anyone, at a limited rate. Set {WebhookSecretSetting} and the same Authorization header in Hevy's webhook settings to accept only Hevy's.");
@@ -59,7 +62,7 @@ namespace Omnipotent.Services.KlivesWorkoutManager
                 accepted.Writer.TryWrite((workoutId, null));
 
             await CreateRoutes();
-            await AnnounceAcceptedWorkouts();
+            await AnnounceAcceptedWorkouts(stopping);
         }
 
         private async Task<WorkoutLedger> LoadLedger()
@@ -237,24 +240,26 @@ namespace Omnipotent.Services.KlivesWorkoutManager
             }
         }
 
-        private async Task AnnounceAcceptedWorkouts()
+        private async Task AnnounceAcceptedWorkouts(CancellationToken stopping)
         {
             try
             {
-                await foreach (var (workoutId, workout) in accepted.Reader.ReadAllAsync(cancellationToken.Token))
+                await foreach (var (workoutId, workout) in accepted.Reader.ReadAllAsync(stopping))
                 {
-                    try { await AnnounceWorkout(workoutId, workout); }
-                    catch (Exception e) when (e is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+                    try { await AnnounceWorkout(workoutId, workout, stopping); }
+                    catch (Exception e) when (e is not OperationCanceledException || !stopping.IsCancellationRequested)
                     {
                         _ = ServiceLogError(e, "Failed to process workout notification.");
                     }
+                    if (stopping.IsCancellationRequested) return; // what is still queued belongs to the next run
                 }
             }
             catch (OperationCanceledException) { } // stopping: the workout stays pending and is announced after the next start
         }
 
-        private async Task AnnounceWorkout(string workoutId, HevySharp.Schemas.HevyWorkout? workout)
+        private async Task AnnounceWorkout(string workoutId, HevySharp.Schemas.HevyWorkout? workout, CancellationToken stopping)
         {
+            stopping.ThrowIfCancellationRequested();
             if (!ledger.IsPending(workoutId)) return; // queued again by a restart of this service, already announced
 
             var newBests = new Dictionary<string, BestLift>(StringComparer.OrdinalIgnoreCase);
@@ -270,7 +275,7 @@ namespace Omnipotent.Services.KlivesWorkoutManager
                     summary = await BuildSummary(workoutId, workout, newBests, records);
                     break;
                 }
-                catch (Exception e) when (!cancellationToken.IsCancellationRequested)
+                catch (Exception e) when (!stopping.IsCancellationRequested)
                 {
                     if (attempt == RetryDelays.Length)
                     {
@@ -278,12 +283,13 @@ namespace Omnipotent.Services.KlivesWorkoutManager
                         throw;
                     }
                     _ = ServiceLogError(e, $"Failed to read workout details; trying again in {RetryDelays[attempt].TotalMinutes} min.");
-                    await Task.Delay(RetryDelays[attempt], cancellationToken.Token);
+                    await Task.Delay(RetryDelays[attempt], stopping);
                 }
             }
 
             // Recorded before anything is sent: a failure from here on may lose a message but never posts one twice.
-            await ledger.CompleteAsync(workoutId, newBests);
+            stopping.ThrowIfCancellationRequested();
+            if (!await ledger.CompleteAsync(workoutId, newBests)) return; // announced by another run
 
             foreach (var record in records)
             {

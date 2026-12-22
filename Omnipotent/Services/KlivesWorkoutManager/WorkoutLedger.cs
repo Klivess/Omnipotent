@@ -86,15 +86,20 @@ namespace Omnipotent.Services.KlivesWorkoutManager
             await SaveAsync();
         }
 
-        public async Task CompleteAsync(string workoutId, IReadOnlyDictionary<string, BestLift> newBests)
+        /// <summary>
+        /// Marks a pending workout announced. True for one caller only, who may then post it; false, changing
+        /// nothing, if it was not pending.
+        /// </summary>
+        public async Task<bool> CompleteAsync(string workoutId, IReadOnlyDictionary<string, BestLift> newBests)
         {
             lock (sync)
             {
-                pending.RemoveAll(id => id.Equals(workoutId, StringComparison.OrdinalIgnoreCase));
+                if (pending.RemoveAll(id => id.Equals(workoutId, StringComparison.OrdinalIgnoreCase)) == 0) return false;
                 seen.Add(workoutId);
                 foreach (var (templateId, best) in newBests) bests[templateId] = best;
             }
             await SaveAsync();
+            return true;
         }
 
         /// <summary>
