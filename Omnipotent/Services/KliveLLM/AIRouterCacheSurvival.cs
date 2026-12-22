@@ -243,7 +243,8 @@
                 long reusable = priorDispatch.TryGetValue(prefixKey, out PriorDispatch prior)
                     ? Math.Min(prior.PromptTokens, promptTokens)
                     : 0;
-                RememberDispatch(prefixKey, promptTokens, nowUtc);
+                // A one-shot's key is never sent again, so remembering it only crowds out a conversation.
+                if (!outsideCohort) RememberDispatch(prefixKey, promptTokens, nowUtc);
                 bool hit = reusable > 0 && cachedTokens >= HitFraction * reusable;
 
                 if (slotOccupancy > TimeSpan.Zero)
@@ -409,8 +410,8 @@
         /// Keep this dispatch's prompt size as the next one's reusable-prefix denominator. Bounded: a
         /// prefix key carries a cache epoch, so every compaction and brief rotation mints a new one and
         /// the map would otherwise grow for the life of the process. Entries past the point where our
-        /// own client abandons the session can never be a denominator again, so they go first, and a
-        /// clear-out is the fallback if a burst of fresh keys outruns that.
+        /// own client abandons the session can never be a denominator again, so they go first, and the
+        /// least recently sent one makes room if a burst of fresh keys outruns that.
         /// </summary>
         private void RememberDispatch(string prefixKey, long promptTokens, DateTime nowUtc)
         {
@@ -422,7 +423,8 @@
                 foreach (var kv in priorDispatch)
                     if (kv.Value.AtUtc <= cutoff) (stale ??= new List<string>()).Add(kv.Key);
                 if (stale != null) foreach (string key in stale) priorDispatch.Remove(key);
-                if (priorDispatch.Count >= MaxTrackedPrefixes) priorDispatch.Clear();
+                if (priorDispatch.Count >= MaxTrackedPrefixes)
+                    priorDispatch.Remove(priorDispatch.MinBy(kv => kv.Value.AtUtc).Key);
             }
             priorDispatch[prefixKey] = new PriorDispatch(promptTokens, nowUtc);
         }

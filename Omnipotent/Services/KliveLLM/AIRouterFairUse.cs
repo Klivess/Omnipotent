@@ -40,6 +40,10 @@
         // stale computation.
         private static readonly TimeSpan MaxSingleWait = TimeSpan.FromSeconds(5);
 
+        /// <summary>How long an admitted request may stay silent and still be read as working: the HTTP
+        /// client's own limit on waiting for a first response.</summary>
+        internal static readonly TimeSpan InFlightPatience = TimeSpan.FromMinutes(5);
+
         /// <summary>
         /// How long a freed slot is held for the conversation that just released it.
         ///
@@ -75,7 +79,6 @@
 
         private readonly object sync = new();
         private readonly LinkedList<WindowEntry> window = new();
-        private TaskCompletionSource<bool> stateChanged = NewStateSignal();
         private long windowTokens;
         private DateTime penaltyUntilUtc = DateTime.MinValue;
 
@@ -86,6 +89,7 @@
         private long parkedAdmissions;
         private long wouldHavePark;
         private int inFlight;
+        private readonly HashSet<AIRouterFairUseLease> inFlightLeases = new();
 
         private readonly List<Waiter> waiters = new();
         private readonly Dictionary<string, GraceState> graces = new(StringComparer.Ordinal);
@@ -213,7 +217,7 @@
             lock (sync)
             {
                 liveReserves[ownerId] = nowUtc() + ttl;
-                PulseStateChanged();
+                DispatchLocked();
             }
         }
 
@@ -223,7 +227,7 @@
             if (string.IsNullOrWhiteSpace(ownerId)) return;
             lock (sync)
             {
-                if (liveReserves.Remove(ownerId)) PulseStateChanged();
+                if (liveReserves.Remove(ownerId)) DispatchLocked();
             }
         }
 
@@ -242,13 +246,17 @@
         private int BackgroundParallelLocked(DateTime now) => maxParallel - ReservedSlotsLocked(now);
 
         /// <summary>
-        /// Is there work for this conversation family currently queued or in flight?
+        /// Is there work for this conversation family currently queued, or admitted within the last
+        /// <see cref="InFlightPatience"/>?
         ///
         /// Exists so a stall detector can tell "waiting for one of three slots" apart from "wedged".
         /// The park ceiling deliberately exceeds KliveLLM.BriefSessionIdleLimit — dispatching onto an
         /// evicted prefix is the one thing the efficiency target forbids — so a parked request can
         /// outlast a watchdog's patience while being exactly as healthy as intended. Without this
         /// signal the scheduler would manufacture false stalls out of its own correct behaviour.
+        ///
+        /// An admitted request counts too, because a cold prefill is silent, but only for as long as the
+        /// HTTP client waits for a first response: past that a silent request IS the wedge being looked for.
         /// </summary>
         internal bool HasQueuedWork(string sessionIdPrefix)
         {
@@ -257,6 +265,11 @@
             {
                 foreach (Waiter waiter in waiters)
                     if (waiter.Info.PrefixKey.StartsWith(sessionIdPrefix, StringComparison.Ordinal))
+                        return true;
+                DateTime oldest = nowUtc() - InFlightPatience;
+                foreach (AIRouterFairUseLease lease in inFlightLeases)
+                    if (lease.GrantedAtUtc > oldest
+                        && lease.Info.PrefixKey.StartsWith(sessionIdPrefix, StringComparison.Ordinal))
                         return true;
                 return false;
             }
@@ -354,55 +367,61 @@
             // A request bigger than the entire per-minute token ceiling could never be admitted; clamp
             // it so an oversized estimate waits for an empty window rather than deadlocking forever.
             long reserved = Math.Clamp(estimatedTokens, 1, tokenCeiling);
-            DateTime queuedAt = nowUtc();
-            var waiter = new Waiter(info, reserved, queuedAt);
+            cancellationToken.ThrowIfCancellationRequested();
+            var waiter = new Waiter(info, reserved, nowUtc());
 
             lock (sync)
             {
                 waiters.Add(waiter);
-                // Everyone re-evaluates: a newly arrived request may outrank a waiter that is mid-sleep.
-                PulseStateChanged();
+                // A newly arrived request may outrank everyone already waiting.
+                DispatchLocked();
             }
 
+            bool taken = false;
             try
             {
                 while (true)
                 {
-                    cancellationToken.ThrowIfCancellationRequested();
-
-                    AIRouterFairUseLease? lease;
                     TimeSpan wait;
-                    Task recheck;
                     lock (sync)
                     {
-                        DateTime now = nowUtc();
-                        Prune(now);
-                        ExpireGraces(now);
-                        // The waiting set is what tells residency which conversations are mid-wake, so
-                        // it never expires or evicts one whose next turn is already queued. The cohort
-                        // is sized on the slots background work can actually use.
-                        residency.Maintain(now, survival.EffectiveLifetime(), survival.WarmServiceTime(),
-                            survival.NonResidentSlotShare(), BackgroundParallelLocked(now), WaitingPrefixKeys());
-                        recheck = stateChanged.Task;
-                        lease = TryAdmitLocked(waiter, now, out wait);
+                        if (waiter.Lease is { } lease)
+                        {
+                            taken = true;
+                            return lease;
+                        }
+                        wait = TimeUntilAdmissible(nowUtc(), reserved);
                     }
 
-                    if (lease != null) return lease;
-
-                    // A zero wait means the windows allow it but a slot or the cohort does not; poll on
-                    // the signal rather than computing a deadline that another caller's release invalidates.
+                    // A zero wait means the windows allow it but a slot or the cohort does not; the
+                    // release that changes that grants the lease, and the timer is only the backstop for
+                    // what time alone changes (a window rolling over, a residency or grace lapsing).
                     if (wait <= TimeSpan.Zero || wait > MaxSingleWait) wait = MaxSingleWait;
-                    await await Task.WhenAny(delay(wait, cancellationToken), recheck.WaitAsync(cancellationToken));
+                    await await Task.WhenAny(delay(wait, cancellationToken), waiter.Granted.WaitAsync(cancellationToken));
+                    cancellationToken.ThrowIfCancellationRequested();
+
+                    lock (sync)
+                    {
+                        if (waiter.Lease == null) DispatchLocked();
+                    }
                 }
             }
             finally
             {
-                // A cancelled or faulted caller must never leave its claim behind. The slot itself was
-                // never taken while waiting, so there is nothing else to unwind.
-                lock (sync)
+                if (!taken)
                 {
-                    waiters.Remove(waiter);
-                    PulseStateChanged();
+                    // A cancelled or faulted caller must never leave its claim behind, nor a slot that was
+                    // granted in the moment it gave up.
+                    lock (sync)
+                    {
+                        waiters.Remove(waiter);
+                        if (waiter.Lease is { } unused)
+                        {
+                            unused.ReportActualTokens(0);
+                            unused.Dispose();
+                        }
+                        else DispatchLocked();
+                    }
                 }
             }
         }
@@ -412,10 +431,25 @@
             foreach (Waiter waiter in waiters) yield return waiter.Info.PrefixKey;
         }
 
-        private AIRouterFairUseLease? TryAdmitLocked(Waiter self, DateTime now, out TimeSpan wait)
+        /// <summary>
+        /// Admit, best first, every waiter that can go right now. Run once per state change (arrival,
+        /// release, reconciliation, a waiter's timer), so a long queue costs one pass over it and wakes
+        /// only the callers that were actually admitted.
+        /// </summary>
+        private void DispatchLocked()
         {
-            wait = TimeUntilAdmissible(now, self.Reserved);
-            if (wait > TimeSpan.Zero) return null;
+            if (waiters.Count == 0) return;
+
+            DateTime now = nowUtc();
+            Prune(now);
+            ExpireGraces(now);
+            TimeSpan lifetime = survival.EffectiveLifetime();
+            TimeSpan warmService = survival.WarmServiceTime();
+            // The waiting set is what tells residency which conversations are mid-wake, so it never
+            // expires or evicts one whose next turn is already queued. The cohort is sized on the slots
+            // background work can actually use.
+            residency.Maintain(now, lifetime, warmService, survival.NonResidentSlotShare(),
+                BackgroundParallelLocked(now), WaitingPrefixKeys());
 
             // Never schedule on a guess. Until the survival curve rests on real evidence the ordering
             // degrades to arrival order, which is what the gate did before any of this existed.
@@ -423,32 +457,36 @@
             bool enforcing = mode == AIRouterSchedulerMode.Enforce && informed;
             bool observing = mode == AIRouterSchedulerMode.Observe && informed;
 
-            TimeSpan lifetime = survival.EffectiveLifetime();
-            TimeSpan warmService = survival.WarmServiceTime();
-            bool pastDeadline = now >= residency.Deadline(self.Info, self.EnqueuedAt, lifetime);
-
-            if (!HasCapacityForLocked(self, now, pastDeadline)) { wait = TimeSpan.Zero; return null; }
-
-            if (enforcing || observing)
+            while (inFlight < maxParallel)
             {
-                bool may = residency.MayDispatch(self.Info, now, pastDeadline, coldInFlight, oneShotInFlight,
-                    warmService, out string reason);
-                if (!may)
+                Waiter? best = null;
+                bool bestPastDeadline = false, bestWouldPark = false;
+                foreach (Waiter waiter in waiters)
                 {
-                    if (enforcing)
+                    if (best != null && Compare(waiter, best, now, lifetime, enforcing) >= 0) continue;
+                    if (TimeUntilAdmissible(now, waiter.Reserved) > TimeSpan.Zero) continue;
+                    bool pastDeadline = now >= residency.Deadline(waiter.Info, waiter.EnqueuedAt, lifetime);
+                    if (!HasCapacityForLocked(waiter, now, pastDeadline)) continue;
+
+                    string reason = "";
+                    bool wouldPark = (enforcing || observing) && !residency.MayDispatch(waiter.Info, now,
+                        pastDeadline, coldInFlight, oneShotInFlight, warmService, out reason);
+                    if (wouldPark && enforcing)
                     {
                         residency.NotePark(reason);
-                        wait = TimeSpan.Zero;
-                        return null;
+                        continue;
                     }
-                    // Observe: record the decision that WOULD have been taken, then dispatch anyway.
-                    wouldHavePark++;
+                    best = waiter;
+                    bestPastDeadline = pastDeadline;
+                    bestWouldPark = wouldPark;
                 }
+                if (best == null) return;
+
+                // Observe: record the decision that WOULD have been taken, then dispatch anyway.
+                if (bestWouldPark) wouldHavePark++;
+                waiters.Remove(best);
+                best.Grant(AdmitLocked(best, now, bestPastDeadline));
             }
-
-            if (!IsBestCandidateLocked(self, now, lifetime, warmService, enforcing)) { wait = TimeSpan.Zero; return null; }
-
-            return AdmitLocked(self, now, pastDeadline);
         }
 
         private AIRouterFairUseLease AdmitLocked(Waiter self, DateTime now, bool pastDeadline)
@@ -462,8 +500,8 @@
             TimeSpan? gap = residency.GapSinceLastDispatch(self.Info.PrefixKey, now);
             residency.OnDispatch(self.Info, now, pastDeadline);
             // A speech call has no prefill, so it must not hold the one cold-prefill permit.
-            if (!wasResident && self.Info.Class != AIRouterWorkClass.Audio) coldInFlight++;
-            if (AIRouterResidencyScheduler.IsSlackOnly(self.Info.Class)) oneShotInFlight++;
+            if (!wasResident && !self.Info.IsPrefixless) coldInFlight++;
+            if (AIRouterResidencyScheduler.IsSlackOnly(self.Info.Class) && !self.Info.IsPrefixless) oneShotInFlight++;
             if (AIRouterResidencyScheduler.IsLive(self.Info.Class)) liveInFlight++;
 
             ConsumeGraceLocked(self.Info.PrefixKey);
@@ -473,34 +511,9 @@
             if (queueDurationMs > maxWaitedMs) maxWaitedMs = queueDurationMs;
             if (queueDurationMs > 5_000) parkedAdmissions++;
 
-            // A slot changed hands: waiters that deferred to this one must re-evaluate now rather than
-            // sleeping out their poll interval.
-            PulseStateChanged();
-
-            return new AIRouterFairUseLease(this, node, queueDurationMs, self.Info, gap, wasResident, now);
-        }
-
-        /// <summary>
-        /// Would admitting this waiter now jump ahead of a better one that could also go? Deferral only
-        /// ever happens to a candidate that is itself fully admissible this instant, so there is no
-        /// arrangement in which every waiter defers and nothing runs.
-        /// </summary>
-        private bool IsBestCandidateLocked(Waiter self, DateTime now, TimeSpan lifetime,
-            TimeSpan warmService, bool enforcing)
-        {
-            foreach (Waiter other in waiters)
-            {
-                if (ReferenceEquals(other, self)) continue;
-                if (Compare(other, self, lifetime, enforcing) >= 0) continue;
-                if (TimeUntilAdmissible(now, other.Reserved) > TimeSpan.Zero) continue;
-
-                bool otherPast = now >= residency.Deadline(other.Info, other.EnqueuedAt, lifetime);
-                if (!HasCapacityForLocked(other, now, otherPast)) continue;
-                if (enforcing && !residency.MayDispatch(other.Info, now, otherPast, coldInFlight,
-                        oneShotInFlight, warmService, out _)) continue;
-                return false;
-            }
-            return true;
+            var lease = new AIRouterFairUseLease(this, node, queueDurationMs, self.Info, gap, wasResident, now);
+            inFlightLeases.Add(lease);
+            return lease;
         }
 
         /// <summary>
@@ -511,7 +524,7 @@
         /// Ageing and de-prioritisation are the same mechanism, which is why there is no separate
         /// anti-starvation rule to keep in sync.
         /// </summary>
-        private int Compare(Waiter a, Waiter b, TimeSpan lifetime, bool enforcing)
+        private int Compare(Waiter a, Waiter b, DateTime now, TimeSpan lifetime, bool enforcing)
         {
             // A human waiting goes first in EVERY mode. Fifo and Observe switch off the cache-aware
             // machinery, not this rule, which has nothing to do with caching: with arrival order alone,
@@ -522,8 +535,7 @@
 
             if (!enforcing) return a.EnqueuedAt.CompareTo(b.EnqueuedAt);
 
-            int band = AIRouterResidencyScheduler.Band(a.Info.Class)
-                .CompareTo(AIRouterResidencyScheduler.Band(b.Info.Class));
+            int band = Band(a, now).CompareTo(Band(b, now));
             if (band != 0) return band;
 
             int deadline = residency.Deadline(a.Info, a.EnqueuedAt, lifetime)
@@ -531,6 +543,15 @@
             if (deadline != 0) return deadline;
 
             return a.EnqueuedAt.CompareTo(b.EnqueuedAt);
+        }
+
+        /// <summary>The waiter's priority band. Work that carries its own wait limit joins the agent turns
+        /// once it is overdue, so a saturated fleet can slow it down but never starve it.</summary>
+        private static int Band(Waiter waiter, DateTime now)
+        {
+            int band = AIRouterResidencyScheduler.Band(waiter.Info.Class);
+            return waiter.Info.ParkCeiling is { } ceiling && now >= waiter.EnqueuedAt + ceiling
+                ? Math.Min(band, AIRouterResidencyScheduler.Band(AIRouterWorkClass.Agent)) : band;
         }
 
         private bool HasCapacityForLocked(Waiter self, DateTime now, bool pastDeadline)
@@ -567,18 +588,24 @@
             if (graces.Count == 0) return;
             List<string>? drop = null;
             foreach (var kv in graces)
-                if (kv.Value.UntilUtc <= now) (drop ??= new List<string>()).Add(kv.Key);
+                // A consumed entry belongs to a turn in flight and carries the chain's count and start;
+                // dropping it here would restart both caps on every turn.
+                if (kv.Value.UntilUtc <= now && !kv.Value.Consumed) (drop ??= new List<string>()).Add(kv.Key);
             if (drop != null) foreach (string key in drop) graces.Remove(key);
         }
 
         private void ConsumeGraceLocked(string prefixKey)
         {
             if (graces.TryGetValue(prefixKey, out GraceState state))
-                graces[prefixKey] = state with { UntilUtc = DateTime.MinValue };
+                graces[prefixKey] = state with { UntilUtc = DateTime.MinValue, Consumed = true };
         }
 
         private void OfferGraceLocked(AIRouterFairUseLease lease, DateTime now)
         {
+            // The turn that consumed this chain's last grace is over: either it is granted another below,
+            // or the chain ends here.
+            graces.Remove(lease.Info.PrefixKey, out GraceState existing);
+
             // A reservation is part of the cache-aware policy, not the rate limiter: it idles a free
             // slot that the longest-waiting caller could have taken. So it belongs to Enforce only.
             // Observe must not grant one either — its whole contract is that it computes the policy's
@@ -600,18 +627,13 @@
                     active++;
             if (active >= BackgroundParallelLocked(now) - 1) return;
 
-            graces.TryGetValue(lease.Info.PrefixKey, out GraceState existing);
             DateTime startedAt = existing.StartedAt == default ? now : existing.StartedAt;
             // A retry is not progress: it must not spend the allowance that keeps a genuine tool loop
             // holding its slot, or a flapping provider would quietly exhaust it.
             int turns = lease.Info.Intent == AIRouterSlotIntent.Turn ? existing.Turns + 1 : existing.Turns;
 
-            if (turns > MaxGraceTurns || now - startedAt > MaxGraceWall)
-            {
-                graces.Remove(lease.Info.PrefixKey);
-                return;
-            }
-            graces[lease.Info.PrefixKey] = new GraceState(now + GraceWindow, startedAt, turns);
+            if (turns > MaxGraceTurns || now - startedAt > MaxGraceWall) return;
+            graces[lease.Info.PrefixKey] = new GraceState(now + GraceWindow, startedAt, turns, Consumed: false);
         }
 
         /// <summary>
@@ -627,7 +649,6 @@
             {
                 if (until > penaltyUntilUtc) penaltyUntilUtc = until;
                 totalPenalties++;
-                PulseStateChanged();
             }
         }
 
@@ -684,12 +705,13 @@
                 DateTime now = nowUtc();
                 inFlight--;
                 if (inFlight < 0) inFlight = 0;
-                if (!lease.WasResident && lease.Info.Class != AIRouterWorkClass.Audio && coldInFlight > 0) coldInFlight--;
-                if (AIRouterResidencyScheduler.IsSlackOnly(lease.Info.Class) && oneShotInFlight > 0) oneShotInFlight--;
+                inFlightLeases.Remove(lease);
+                if (!lease.WasResident && !lease.Info.IsPrefixless && coldInFlight > 0) coldInFlight--;
+                if (AIRouterResidencyScheduler.IsSlackOnly(lease.Info.Class) && !lease.Info.IsPrefixless && oneShotInFlight > 0) oneShotInFlight--;
                 if (AIRouterResidencyScheduler.IsLive(lease.Info.Class) && liveInFlight > 0) liveInFlight--;
                 residency.OnRelease(lease.Info.PrefixKey, now);
                 OfferGraceLocked(lease, now);
-                PulseStateChanged();
+                DispatchLocked();
             }
         }
 
@@ -707,7 +729,7 @@
                 node.Value = node.Value with { Tokens = actualTokens };
                 windowTokens += delta;
                 if (windowTokens < 0) windowTokens = 0;
-                if (delta < 0) PulseStateChanged();
+                if (delta < 0) DispatchLocked();
             }
         }
 
@@ -721,20 +743,9 @@
 
         internal DateTime UtcNow() => nowUtc();
 
-        private static TaskCompletionSource<bool> NewStateSignal()
-            => new(TaskCreationOptions.RunContinuationsAsynchronously);
-
-        /// <summary>Complete the current generation and replace it while holding <see cref="sync"/>.</summary>
-        private void PulseStateChanged()
-        {
-            var previous = stateChanged;
-            stateChanged = NewStateSignal();
-            previous.TrySetResult(true);
-        }
-
         internal readonly record struct WindowEntry(DateTime At, long Tokens);
 
-        private readonly record struct GraceState(DateTime UntilUtc, DateTime StartedAt, int Turns);
+        private readonly record struct GraceState(DateTime UntilUtc, DateTime StartedAt, int Turns, bool Consumed);
 
         private sealed class Waiter
         {
@@ -748,6 +759,17 @@
             internal AIRouterWorkTicket Info { get; }
             internal long Reserved { get; }
             internal DateTime EnqueuedAt { get; }
+
+            private readonly TaskCompletionSource granted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            /// <summary>Set, under the limiter's lock, by whichever pass admitted this request.</summary>
+            internal AIRouterFairUseLease? Lease { get; private set; }
+            internal Task Granted => granted.Task;
+
+            internal void Grant(AIRouterFairUseLease lease)
+            {
+                Lease = lease;
+                granted.TrySetResult();
+            }
         }
     }
 
@@ -787,6 +809,8 @@
         internal TimeSpan? GapSinceLastDispatch { get; }
 
         internal bool WasResident { get; }
+
+        internal DateTime GrantedAtUtc => grantedAtUtc;
 
         /// <summary>Book the provider's own token count against the window in place of our estimate.</summary>
         public void ReportActualTokens(long totalTokens) => limiter.Reconcile(node, totalTokens);

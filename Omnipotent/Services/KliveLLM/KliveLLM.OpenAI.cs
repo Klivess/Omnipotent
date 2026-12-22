@@ -35,21 +35,20 @@ public partial class KliveLLM
     /// <summary>
     /// One GPT-Live voice session in the ledger, as KliveAgent's voice lane: billed by the minute, so the
     /// cost is reported directly rather than priced from tokens. When OpenAI's final usage never
-    /// arrived (the connection dropped first), the wall-clock duration stands in as an estimate.
+    /// arrived (the connection dropped first), the wall-clock duration stands in as an estimate. It is
+    /// booked as the cost all the same, marked estimated: the totals re-read at a start sum booked costs
+    /// only, and a voice row has no tokens to price it from.
     /// </summary>
     internal void RecordLiveSession(string sessionId, string model, DateTimeOffset started, DateTimeOffset ended,
         OpenAILiveUsage? usage, bool usageFinal, double activePerMinute, double standbyPerMinute, string outcome, string? error)
     {
-        var ledger = Ledger;
-        if (ledger == null) return;
         long startedMs = started.ToUnixTimeMilliseconds();
         long endedMs = Math.Max(startedMs, ended.ToUnixTimeMilliseconds());
         var basis = usage ?? new OpenAILiveUsage((endedMs - startedMs) / 1000.0, null, null, null);
         double cost = Math.Round(basis.CostUsd(activePerMinute, standbyPerMinute), 6);
         var caller = LlmConsumerCatalog.Callers.KliveAgentVoice;
-        ledger.Enqueue(new Telemetry.LlmCallRecord
+        Book(new Telemetry.LlmCallRecord
         {
-            Id = ledger.NewId(),
             StartedMs = startedMs,
             EndedMs = endedMs,
             Service = caller.Service,
@@ -66,8 +65,9 @@ public partial class KliveLLM
             Outcome = outcome,
             Attempts = 1,
             Billing = "per_token",
-            CostUsd = usageFinal ? cost : null,
+            CostUsd = cost,
             EstimatedCostUsd = cost,
+            Flags = usageFinal ? Telemetry.LlmCallFlags.None : Telemetry.LlmCallFlags.Estimated,
             ProviderMs = (long)(basis.Seconds * 1000),
             TotalMs = endedMs - startedMs,
             Error = Telemetry.LlmCallTrace.Clip(error, 600),

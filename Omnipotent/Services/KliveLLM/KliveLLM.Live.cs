@@ -36,21 +36,22 @@ public partial class KliveLLM
         }
     }
 
-    /// <summary>Speech calls go to the ledger as KliveAgent's speech lane: no tokens, but time, size and outcome.</summary>
+    /// <summary>Speech calls go to the ledger under whoever made them (KliveAgent's have their own speech
+    /// lane): no tokens, but time, size and outcome.</summary>
     private void RecordAudioCall(AIRouterAudioCall call)
     {
-        var ledger = Ledger;
-        if (ledger == null) return;
         long ended = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        ledger.Enqueue(new Telemetry.LlmCallRecord
+        long providerMs = Math.Max(0, call.DurationMs - call.QueueMs);
+        Book(new Telemetry.LlmCallRecord
         {
-            Id = ledger.NewId(),
             StartedMs = ended - call.DurationMs,
             EndedMs = ended,
-            Service = LlmConsumerCatalog.Callers.KliveAgentSpeech.Service,
-            Lane = LlmConsumerCatalog.Callers.KliveAgentSpeech.Lane,
+            Service = call.Caller.Service,
+            Lane = call.Caller.Lane,
+            Subject = Telemetry.LlmCallTrace.Clip(call.Caller.Subject, 120),
+            Operation = Telemetry.LlmCallTrace.Clip(call.Caller.Operation, 120),
             Kind = call.Kind,
-            WorkClass = AIRouterWorkClass.Audio.ToString(),
+            WorkClass = call.WorkClass.ToString(),
             Router = LlmRouterIds.AIRouter,
             RouterName = "AIRouter",
             ModelRequested = call.Model,
@@ -59,11 +60,12 @@ public partial class KliveLLM
             HttpStatus = call.Status,
             Attempts = 1,
             Billing = "flat",
-            ProviderMs = call.DurationMs,
+            QueueMs = call.QueueMs,
+            ProviderMs = providerMs,
             TotalMs = call.DurationMs,
             RequestBytes = call.BytesIn,
             Error = Telemetry.LlmCallTrace.Clip(call.Error, 600),
-            AttemptLog = new List<Telemetry.LlmAttempt> { new(LlmRouterIds.AIRouter, call.Outcome, call.Status, 0, call.DurationMs) },
+            AttemptLog = new List<Telemetry.LlmAttempt> { new(LlmRouterIds.AIRouter, call.Outcome, call.Status, call.QueueMs, providerMs) },
         });
     }
 

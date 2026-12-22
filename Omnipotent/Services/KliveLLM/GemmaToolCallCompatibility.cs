@@ -91,19 +91,27 @@ internal static class GemmaToolCallCompatibility
     /// Preserves a provider's real structured calls unchanged. Text parsing is a compatibility
     /// fallback only when the provider returned no <c>tool_calls</c> array.
     /// </summary>
+    /// <param name="finishReason">Why the generation ended. Left out, it is read from the response the
+    /// current call's trace holds; null when nothing says.</param>
     internal static Result Normalize(
         string? content,
         List<HFWrapper.HFToolCall>? nativeToolCalls,
-        IReadOnlyList<HFWrapper.HFTool> offeredTools)
+        IReadOnlyList<HFWrapper.HFTool> offeredTools,
+        string? finishReason = null)
     {
         string text = content ?? string.Empty;
         if (nativeToolCalls is { Count: > 0 })
             return new Result(false, true, text, nativeToolCalls, null, false);
 
-        return ParseTextCalls(text, offeredTools);
+        finishReason ??= KliveLLM.CurrentTrace?.LastResponse?.choices?.FirstOrDefault()?.finish_reason;
+        return ParseTextCalls(text, offeredTools, WasCutOff(finishReason));
     }
 
-    private static Result ParseTextCalls(string text, IReadOnlyList<HFWrapper.HFTool> offeredTools)
+    /// <summary>The generation ended somewhere other than where the model meant to stop.</summary>
+    private static bool WasCutOff(string? finishReason) =>
+        finishReason?.Trim().ToLowerInvariant() is "length" or "max_tokens" or "content_filter" or "error";
+
+    private static Result ParseTextCalls(string text, IReadOnlyList<HFWrapper.HFTool> offeredTools, bool cutOff)
     {
         MarkerMatch? first = FindNextMarker(text, 0);
         if (first == null)
@@ -140,9 +148,11 @@ internal static class GemmaToolCallCompatibility
             {
                 // The provider swallows the stop sequence it matched (see StopSequences), so the final
                 // envelope of a correctly stopped generation legitimately has no closing sentinel. Only
-                // end-of-text may stand in for one, and only when a closing '}' is still present: a
-                // generation truncated mid-arguments has none, so a half-authored call — half a code
-                // block, half a file path — remains fail-closed rather than being executed.
+                // end-of-text may stand in for one, and only when a closing '}' is still present and the
+                // generation was not cut off: the last '}' of a call that ran into max_tokens can close a
+                // block inside the code it was writing, and half a code block must never be executed.
+                if (cutOff)
+                    return Failure(text, $"the tool call at character {marker.Index} was cut off before it was finished (output limit reached). Send it again, shorter or in parts.");
                 if (FindNextMarker(text, bodyStart) != null || text.IndexOf('}', bodyStart) < 0)
                     return Failure(text, $"Gemma tool-call marker at character {marker.Index} has no closing sentinel.");
                 endIndex = text.Length;
@@ -518,9 +528,13 @@ internal static class GemmaToolCallCompatibility
     private sealed class GemmaArgumentParser
     {
         private const string GemmaQuote = "<|\"|>";
+        // As deep as the strict JSON reader goes. Deeper nesting is refused rather than recursed into: a
+        // stack overflow cannot be caught and would end the process.
+        private const int MaxDepth = 64;
 
         private readonly string text;
         private int position;
+        private int depth;
 
         private GemmaArgumentParser(string text) => this.text = text;
 
@@ -648,10 +662,15 @@ internal static class GemmaToolCallCompatibility
                 return new JValue(ParseGemmaString());
             if (Peek('"') || Peek('\''))
                 return new JValue(ParseQuotedString());
-            if (Peek('{'))
-                return ParseObjectBody(schema ?? new JObject(), enclosed: true);
-            if (Peek('['))
-                return ParseArray(schema);
+            if (Peek('{') || Peek('['))
+            {
+                if (++depth > MaxDepth) throw Error($"arguments are nested more than {MaxDepth} levels deep");
+                JToken nested = Peek('{')
+                    ? ParseObjectBody(schema ?? new JObject(), enclosed: true)
+                    : ParseArray(schema);
+                depth--;
+                return nested;
+            }
 
             string raw = ReadBareValue(schema, siblingProperties,
                 captureRemainderForSoleString, commaAlwaysSeparates).Trim();
