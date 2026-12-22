@@ -41,8 +41,8 @@ namespace Omnipotent.Services.SeleniumManager
                 options.AddArguments("--disable-logging");
                 options.AddArguments("--silent");
                 options.AddArguments("--log-level=3");
-                //hopefully reduce CPU load
-                options.AddArguments("--no-sandbox");
+                // Never add --no-sandbox: these sessions load third-party pages and Omnipotent runs as
+                // Administrator, so the renderer sandbox is what keeps a page out of the host.
 
                 if (OmniPaths.CheckIfOnServer())
                 {
