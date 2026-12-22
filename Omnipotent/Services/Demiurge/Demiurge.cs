@@ -481,20 +481,7 @@ namespace Omnipotent.Services.Demiurge
             WakeCycle.DescribeApprovals = pid => Settings.Get(pid).ApprovalDedupe ? Gates.DescribeForWake(pid) : "";
             // The live roster with slot arithmetic. Staffing is a decision the Commander makes every
             // wake, so it is seeded from the store rather than inferred from digest prose.
-            WakeCycle.DescribeTaskForce = pid =>
-            {
-                var p = Store.GetSteward(pid);
-                if (p == null) return "";
-                string roster = SubAgents.DescribeTaskForce(pid, p.SubAgentCap);
-                // Unclaimed handovers ride the roster block rather than a section of their own. They
-                // only ever appear at the moment the roster changed, so folding them in here costs the
-                // provider's prefix cache nothing that retiring the agent had not already cost — a
-                // separate section higher in the seed would invalidate everything behind it instead.
-                string handovers = "";
-                try { handovers = Handovers.DescribeForPrompt(pid); }
-                catch (Exception ex) { _ = ServiceLogError(ex, $"Demiurge: handover block failed for {pid}"); }
-                return string.IsNullOrWhiteSpace(handovers) ? roster : roster + "\n" + handovers;
-            };
+            WakeCycle.DescribeTaskForce = DescribeTaskForceForSeed;
             // 48h raw-media retention sweep (§7) + idle/orphan container reap, hourly.
             retentionTimer = new System.Threading.Timer(async _ =>
             {
@@ -525,7 +512,7 @@ namespace Omnipotent.Services.Demiurge
             Bus.FleetAdmissionBlock = () => Budget.FleetAdmissionBlock?.Invoke();
             Adapters = new StimulusAdapterManager(Bus, Hooks, msg => ServiceLog(msg))
             {
-                HostShellAllowed = pid => Settings.Get(pid).AllowHostShell,
+                HostShellAllowed = pid => Settings.HostShellAllowed(pid),
             };
 
             // Inter-agent messages ride the same bus (§5.2, uniform protocol): a Commander↔agent
@@ -814,6 +801,9 @@ namespace Omnipotent.Services.Demiurge
                 // finish somewhere else in the fleet.
                 try { ResumeDeferredWakes(WakeAdmission.Promote()); }
                 catch (Exception ex) { _ = ServiceLogError(ex, "Demiurge: deferred-wake sweep failed"); }
+                // Nothing else re-arms a script hook that a locked settings file kept from starting.
+                try { Adapters?.RecheckScriptHooks(); }
+                catch (Exception ex) { _ = ServiceLogError(ex, "Demiurge: script-hook recheck failed"); }
             }
             catch (Exception ex) { _ = ServiceLogError(ex, "Demiurge: keepalive tick failed"); }
             finally
@@ -1001,9 +991,47 @@ namespace Omnipotent.Services.Demiurge
             try { return SubAgents.ListActive(stewardID); }
             catch (Exception ex)
             {
-                _ = ServiceLogError(ex, $"Demiurge: roster of {stewardID} unreadable; {purpose}");
+                NoteRosterUnreadable(stewardID, purpose, ex);
                 return null;
             }
+        }
+
+        private readonly ConcurrentDictionary<string, DateTime> rosterFailureLogs = new(StringComparer.Ordinal);
+
+        /// <summary>Logs an unreadable roster, at most once per consequence every 15 minutes: some callers
+        /// run on every keepalive tick or tool call.</summary>
+        internal void NoteRosterUnreadable(string stewardID, string consequence, Exception ex)
+        {
+            string key = stewardID + "|" + consequence;
+            DateTime now = DateTime.UtcNow;
+            if (rosterFailureLogs.TryGetValue(key, out DateTime last) && now - last < TimeSpan.FromMinutes(15)) return;
+            rosterFailureLogs[key] = now;
+            _ = ServiceLogError(ex, $"Demiurge: roster of {stewardID} unreadable; {consequence}");
+        }
+
+        /// <summary>The task-force block of the Commander's brief.</summary>
+        internal string DescribeTaskForceForSeed(string stewardID)
+        {
+            var p = Store.GetSteward(stewardID);
+            if (p == null) return "";
+            string roster;
+            try { roster = SubAgents.DescribeTaskForce(stewardID, p.SubAgentCap); }
+            catch (Exception ex)
+            {
+                NoteRosterUnreadable(stewardID, "the Commander's brief says so", ex);
+                roster = "ROSTER UNREADABLE: the file that lists your agents cannot be read right now. This does not mean "
+                    + "you have no workers: they and their assignments may still exist. Until it can be read, spawning, "
+                    + "retiring, tasking and messaging agents fail; do not retry them in a loop and do not plan to replace "
+                    + "workers. Carry on with work you can do yourself; the event log and shared files show what workers delivered.";
+            }
+            // Unclaimed handovers ride the roster block rather than a section of their own. They
+            // only ever appear at the moment the roster changed, so folding them in here costs the
+            // provider's prefix cache nothing that retiring the agent had not already cost — a
+            // separate section higher in the seed would invalidate everything behind it instead.
+            string handovers = "";
+            try { handovers = Handovers?.DescribeForPrompt(stewardID) ?? ""; }
+            catch (Exception ex) { _ = ServiceLogError(ex, $"Demiurge: handover block failed for {stewardID}"); }
+            return string.IsNullOrWhiteSpace(handovers) ? roster : roster + "\n" + handovers;
         }
 
         /// <summary>Workers a resume starts past the fleet budget. Bounded, because a resumed Steward with a
@@ -1032,7 +1060,9 @@ namespace Omnipotent.Services.Demiurge
             var runtime = RuntimeState.Get(steward.StewardID);
             var agentResumes = runtime.Checkpoint.AgentResumeActions;
             List<StewardDirective>? pendingDirectives = null;
-            foreach (var agent in SubAgents.ListActive(steward.StewardID))
+            var roster = TryListActiveAgents(steward.StewardID, "its workers get no heartbeat; its Commander still does");
+            if (roster == null) return;
+            foreach (var agent in roster)
             {
                 try
                 {
@@ -1148,27 +1178,29 @@ namespace Omnipotent.Services.Demiurge
                 try { Store.RemoveSteward(stewardID); } catch { }
                 throw;
             }
-            var settings = Settings.EnsureCreated(p.StewardID);
+            Settings.EnsureCreated(p.StewardID);
             if (settingsPatch != null)
             {
                 try
                 {
                     bool desktopAllocationChanged = false;
-                    foreach (var kv in settingsPatch)
+                    Settings.Update(p.StewardID, settings =>
                     {
-                        if (kv.Key.Equals("stewardID", StringComparison.OrdinalIgnoreCase)) continue;
-                        if (kv.Key.Equals(StewardDesktopAllocation.SettingKey, StringComparison.OrdinalIgnoreCase))
+                        foreach (var kv in settingsPatch)
                         {
-                            if (StewardDesktopAllocation.TryParse(kv.Value?.ToString(), out var allocation))
+                            if (kv.Key.Equals("stewardID", StringComparison.OrdinalIgnoreCase)) continue;
+                            if (kv.Key.Equals(StewardDesktopAllocation.SettingKey, StringComparison.OrdinalIgnoreCase))
                             {
-                                p.DesktopAllocation = allocation;
-                                desktopAllocationChanged = true;
+                                if (StewardDesktopAllocation.TryParse(kv.Value?.ToString(), out var allocation))
+                                {
+                                    p.DesktopAllocation = allocation;
+                                    desktopAllocationChanged = true;
+                                }
+                                continue;
                             }
-                            continue;
+                            settings.TrySet(kv.Key, kv.Value ?? JValue.CreateNull());
                         }
-                        settings.TrySet(kv.Key, kv.Value ?? JValue.CreateNull());
-                    }
-                    Settings.Save(settings);
+                    });
                     if (desktopAllocationChanged) Store.SaveSteward(p);
                 }
                 catch (Exception ex) { _ = ServiceLogError(ex, "Demiurge: applying create-time settings failed (using defaults)"); }
@@ -1603,6 +1635,9 @@ namespace Omnipotent.Services.Demiurge
             Timed(trace, stewardID, "save-status", () => Store.SaveSteward(steward));
             if (DiscordManager != null)
                 _ = DiscordManager.SyncStewardChannelAsync(steward);
+            // Recorded before the slow steps, so the event of a resume that lands during them comes after it.
+            try { Timed(trace, stewardID, "record-event", () => RecordHalt(steward, fromStatus, automaticReason, StillHalted)); }
+            catch (Exception ex) { _ = ServiceLogError(ex, $"Demiurge: the halt of {stewardID} could not be recorded; it is halted all the same"); }
             if (StillHalted())
                 Timed(trace, stewardID, "set-pausing", () => RuntimeState.SetDisposition(steward.StewardID, StewardExecutionDisposition.Pausing));
             // Stop the in-flight wake + sub-agents so a halt bites immediately, mirroring /demiurge/pause.
@@ -1617,8 +1652,14 @@ namespace Omnipotent.Services.Demiurge
             // behind would let a stopped Steward keep a live Steward out of the warm budget.
             if (StillHalted())
                 Timed(trace, stewardID, "release-admission", () => WakeAdmission.Forget(steward.StewardID));
+            return true;
+        }
+
+        /// <summary>Writes the halt to the timeline. The wakes it stops record their own endings.</summary>
+        private void RecordHalt(Steward steward, StewardStatus fromStatus, string? automaticReason, Func<bool> stillHalted)
+        {
             bool automatic = !string.IsNullOrWhiteSpace(automaticReason);
-            Timed(trace, stewardID, "record-event", () => EventLog.Append(new StewardEvent
+            EventLog.Append(new StewardEvent
             {
                 StewardID = steward.StewardID,
                 Type = StewardEventTypes.Status,
@@ -1627,12 +1668,19 @@ namespace Omnipotent.Services.Demiurge
                     fromStatus, StewardStatus.Paused, automatic ? "automatic-halt" : "fleet-halt"),
                 Text = automatic
                     ? $"Steward halted automatically: {automaticReason}"
-                      + (cancelled ? " In-flight wake halted." : "")
-                    : cancelled
-                        ? "Steward halted by Klives (fleet halt-all) — in-flight wake halted."
-                        : "Steward halted by Klives (fleet halt-all).",
-            }));
-            return true;
+                    : "Steward halted by Klives (fleet halt-all).",
+            });
+            if (stillHalted()) return;
+            // Resumed while this was being written: its event may already be in the log, before the halt's.
+            // The last transition must be the state the Steward is in, or analytics counts it as paused.
+            EventLog.Append(new StewardEvent
+            {
+                StewardID = steward.StewardID,
+                Type = StewardEventTypes.Status,
+                Author = "system",
+                PayloadJson = StewardLifecycleEvents.Payload(StewardStatus.Paused, steward.Status, "halt-superseded"),
+                Text = $"The halt was undone while it was being recorded; the Steward is {steward.Status}.",
+            });
         }
 
         /// <summary>Re-raises the approval blocker (and Waiting) for a Steward that still has open gates.</summary>
@@ -2396,10 +2444,13 @@ namespace Omnipotent.Services.Demiurge
             if (toolName.StartsWith("computer_", StringComparison.Ordinal)
                 || toolName == "ensure_desktop_ready")
             {
-                var actor = SubAgents.ListActive(steward.StewardID)
+                // A worker's runner has already checked its tool against its own tier, so a roster that
+                // cannot be read takes nothing away here.
+                var roster = TryListActiveAgents(steward.StewardID, "computer tools go on without the tier check");
+                var actor = roster?
                     .FirstOrDefault(a => string.Equals(a.AgentID, actingAgentID, StringComparison.OrdinalIgnoreCase));
                 StewardAgentTier tier = actor?.Tier ??
-                    (string.Equals(actingAgentID, "commander", StringComparison.OrdinalIgnoreCase)
+                    (roster == null || string.Equals(actingAgentID, "commander", StringComparison.OrdinalIgnoreCase)
                         ? StewardAgentTier.TextImageVideo
                         : StewardAgentTier.Text);
                 if (!TierRouter.IsToolAllowed(tier, toolName, stewardSettings.VisionEnabled))
@@ -3809,11 +3860,13 @@ namespace Omnipotent.Services.Demiurge
                 // Keep the budget line in the digest fresh even if the model didn't restate it. Merged
                 // in place: this runs beside the next wake, which owns the digest's coordination fields.
                 string budgetState = Budget.DescribeState(steward.StewardID);
-                string orgChart = SubAgents.DescribeOrgChart(steward.StewardID);
+                string? orgChart = null; // unreadable roster: keep the last one
+                try { orgChart = SubAgents.DescribeOrgChart(steward.StewardID); }
+                catch (Exception ex) { NoteRosterUnreadable(steward.StewardID, "its digest keeps the last org chart", ex); }
                 Digests.Update(steward.StewardID, digest =>
                 {
                     digest.BudgetState = budgetState;
-                    digest.OrgChart = orgChart;
+                    if (orgChart != null) digest.OrgChart = orgChart;
                 });
             }
             catch (Exception ex) { _ = ServiceLogError(ex, "Demiurge: post-wake digest rebuild failed (non-fatal)"); }

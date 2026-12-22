@@ -112,6 +112,14 @@ namespace Omnipotent.Services.Demiurge
             }
         }
 
+        /// <summary>Whether Klives lets this Steward run host code; null when its settings file is only
+        /// locked or refused just now, which says nothing about the switch.</summary>
+        public bool? HostShellAllowed(string stewardID)
+        {
+            try { return Get(stewardID, forUpdate: true).AllowHostShell; }
+            catch (IOException) { return null; }
+        }
+
         private StewardSettings Get(string stewardID, bool forUpdate)
         {
             CacheDeps.NoteRead(CacheKey(stewardID));
@@ -229,12 +237,16 @@ namespace Omnipotent.Services.Demiurge
             }
         }
 
-        /// <summary>Seeds a Steward's settings from the system defaults at creation (idempotent).</summary>
+        /// <summary>Seeds a Steward's settings from the system defaults at creation (idempotent). While those
+        /// cannot be read nothing is saved: the Steward has no file yet, so it inherits them on every read.</summary>
         public StewardSettings EnsureCreated(string stewardID)
         {
-            var s = Get(stewardID); // inherits system defaults when no file exists yet
-            Save(s);
-            return s;
+            try { return Update(stewardID, _ => { }); } // inherits system defaults when no file exists yet
+            catch (IOException ex)
+            {
+                log($"StewardSettingsStore: settings for Steward {stewardID} were not saved ({ex.Message}).");
+                return Get(stewardID);
+            }
         }
     }
 }

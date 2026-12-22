@@ -1,11 +1,16 @@
 using System.Collections;
 using System.Collections.Concurrent;
+using System.Net;
 using System.Reflection;
+using System.Text;
 using Newtonsoft.Json;
 using Omnipotent.Data_Handling;
 using Omnipotent.Services.Demiurge;
 using Omnipotent.Services.Demiurge.Stimulus;
+using Omnipotent.Services.KliveLLM;
+using Omnipotent.Service_Manager;
 using DemiurgeService = Omnipotent.Services.Demiurge.Demiurge;
+using LlmService = Omnipotent.Services.KliveLLM.KliveLLM;
 
 namespace Omnipotent.Tests.AuditFixes.R05_DemiurgeCore
 {
@@ -171,6 +176,11 @@ namespace Omnipotent.Tests.AuditFixes.R05_DemiurgeCore
                     steward.HaltedFromStatus = null;
                     steward.Status = StewardStatus.Active;
                     svc.RuntimeState.SetDisposition(steward.StewardID, StewardExecutionDisposition.Running);
+                    svc.EventLog.Append(new StewardEvent
+                    {
+                        StewardID = steward.StewardID, Type = StewardEventTypes.Status, Author = "klives", Text = "Steward resumed by Klives.",
+                        PayloadJson = StewardLifecycleEvents.Payload(StewardStatus.Paused, StewardStatus.Active, "resume"),
+                    });
                 });
 
             Assert.True(svc.HaltSteward(steward.StewardID));
@@ -178,9 +188,95 @@ namespace Omnipotent.Tests.AuditFixes.R05_DemiurgeCore
             Assert.True(cts.IsCancellationRequested);
             Assert.Equal(resumed ? StewardExecutionDisposition.Running : StewardExecutionDisposition.Paused,
                 svc.RuntimeState.Get(steward.StewardID).Disposition);
+            Assert.Equal(resumed ? StewardStatus.Active : StewardStatus.Paused, LastTransition(svc, steward));
+        }
+
+        [Fact]
+        public void AResumeWhileTheHaltIsBeingRecorded_StaysTheLastTransition()
+        {
+            var svc = NewService();
+            var (steward, _) = NewSteward(svc); // already Active again when the halt's event has been written
+            typeof(DemiurgeService).GetMethod("RecordHalt", Private)!.Invoke(svc,
+                new object?[] { steward, StewardStatus.Active, null, (Func<bool>)(() => false) });
+            Assert.Equal(StewardStatus.Active, LastTransition(svc, steward));
+        }
+
+        private static StewardStatus LastTransition(DemiurgeService svc, Steward steward)
+        {
+            StewardStatus? last = null;
+            foreach (var e in svc.EventLog.ReadTail(steward.StewardID, 50))
+                if (StewardLifecycleEvents.TryReadToStatus(e, out var status)) last = status;
+            return last!.Value;
         }
 
         // ── I0119 ──
+
+        private sealed class ModelHandler : HttpMessageHandler
+        {
+            public Func<string, string> Answer = _ => "";
+            protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            {
+                string body = request.Content == null ? "" : await request.Content.ReadAsStringAsync(cancellationToken);
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(Answer(body), Encoding.UTF8, "application/json") };
+            }
+        }
+
+        /// <summary>Gives the service a KliveLLM whose one flat-fee router is answered by the handler.</summary>
+        private static void WireModel(DemiurgeService svc, ModelHandler handler)
+        {
+            var doc = new LlmRoutingDocument();
+            doc.Routers.Add(new LlmRouterDefinition { Id = "flat", Name = "flat", BaseUrl = "https://flat.test/v1", DefaultModel = "flat-model", Billing = LlmBilling.Flat });
+            doc.Services["Demiurge"] = new LlmRoutePolicy { Router = "flat" };
+            var llm = new LlmService(new HttpClient(handler))
+            {
+                Routing = LlmRoutingStore.InMemory(doc), ActiveProviderOverride = LlmService.LLMProvider.CustomOpenAI,
+                RouterConfigurationOverride = router => new LlmService.RemoteLLMProviderConfiguration(
+                    LlmService.LLMProvider.CustomOpenAI, router.Name, "https://flat.test/v1/chat/completions", "key", "flat-model"),
+            };
+            typeof(OmniService).GetField("ServiceActive", Private)!.SetValue(llm, true);
+            var manager = (OmniServiceManager)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(OmniServiceManager));
+            manager.activeServices = new List<OmniService> { llm };
+            svc.ReplaceDataManager(manager);
+        }
+
+        [Fact]
+        public void TheCommanderWorksOn_WhenItsRosterIsUnreadable_AndIsTold()
+        {
+            var svc = NewService();
+            var (steward, _) = NewSteward(svc);
+            void Set(string name, object value) => typeof(DemiurgeService).GetProperty(name)!.SetValue(svc, value);
+            Set(nameof(DemiurgeService.Budget), new StewardBudgetLedger(svc.Store, svc.EventLog,
+                new OpenRouterCostFetcher(() => Task.FromResult<string?>(null), _ => { }), _ => { }));
+            Set(nameof(DemiurgeService.GrandPlans), new StewardGrandPlanStore(_ => { }));
+            Set(nameof(DemiurgeService.WakeCycle), new StewardWakeCycle(svc.EventLog, svc.Digests, new StewardRetrievalIndex(svc.EventLog))
+                { DescribeTaskForce = svc.DescribeTaskForceForSeed });
+            svc.Settings.Update(steward.StewardID, s => s.LiveActivityStreaming = false);
+            string? asked = null;
+            WireModel(svc, new ModelHandler
+            {
+                Answer = body =>
+                {
+                    // One turn is enough: the wake stops at its next boundary.
+                    if (Interlocked.CompareExchange(ref asked, body, null) == null) steward.Status = StewardStatus.Paused;
+                    return "{\"id\":\"gen\",\"model\":\"flat-model\",\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"ok\"}}],"
+                        + "\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1,\"total_tokens\":11}}";
+                },
+            });
+            BreakRoster(steward);
+            string path = Path.Combine(OmniPaths.GetPath(OmniPaths.GlobalPaths.DemiurgeDirectory), "Agents", steward.StewardID + ".agents.json");
+            string bad = File.ReadAllText(path);
+
+            string wakeID = svc.CommanderRunner.Wake(steward, "carry on")!;
+            Assert.NotNull(wakeID);
+            StewardEvent? ended = null;
+            Assert.True(SpinWait.SpinUntil(() => (ended = svc.EventLog.ReadTail(steward.StewardID, 50).LastOrDefault(e => e.WakeID == wakeID
+                && e.Type is StewardEventTypes.WakeCompleted or StewardEventTypes.WakeFailed or StewardEventTypes.WakeDeferred)) != null, TimeSpan.FromSeconds(60)));
+
+            Assert.True(asked != null, $"the wake never reached its model: {ended!.Type} {ended.Text}");
+            Assert.NotEqual(StewardEventTypes.WakeFailed, ended!.Type);
+            Assert.Contains("ROSTER UNREADABLE", asked);
+            Assert.Equal(bad, File.ReadAllText(path));
+        }
 
         [Fact]
         public void Broadcast_ReachesTheOtherStewards_WhenOneRosterIsUnreadable()
@@ -210,6 +306,21 @@ namespace Omnipotent.Tests.AuditFixes.R05_DemiurgeCore
             Assert.Null(svc.TryListActiveAgents(steward.StewardID, "test"));
             svc.DeliverPendingDirectives(steward.StewardID); // goes on, and the message stays pending
             Assert.True(Assert.Single(svc.Directives.List(steward.StewardID, includeResolved: false)).IsOpen);
+        }
+
+        [Fact]
+        public async Task ComputerTools_StillDispatch_WhenTheRosterIsUnreadable()
+        {
+            var svc = NewService();
+            var (steward, worker) = NewSteward(svc);
+            typeof(DemiurgeService).GetProperty(nameof(DemiurgeService.TierRouter))!.SetValue(svc, new StewardTierRouter(svc.Settings));
+            BreakRoster(steward);
+            foreach (string agent in new[] { "commander", worker.AgentID })
+            {
+                // Past the tier check it only finds that this test host has no desktops.
+                var result = await svc.CommanderToolDispatch(steward, agent, "w", "computer_screenshot", "{}", CancellationToken.None);
+                Assert.Contains("containers are unavailable on this host", result.ResultText);
+            }
         }
 
         // ── I0151 ──
@@ -263,6 +374,23 @@ namespace Omnipotent.Tests.AuditFixes.R05_DemiurgeCore
             held.Dispose();
             await change;
             Assert.Equal((7, false, true), (store.Get(pid).CouncilMaxPerDay, store.Get(pid).AutoPromoteRules, store.Get(pid).AllowHostShell));
+        }
+
+        [Fact]
+        public void ANewSteward_NeverSavesStandInSettings()
+        {
+            var store = new StewardSettingsStore(_ => { });
+            string path = Path.Combine(OmniPaths.GetPath(OmniPaths.GlobalPaths.DemiurgeDirectory), "Settings", "_system-defaults.json");
+            bool existed = File.Exists(path);
+            if (!existed) store.UpdateSystemDefaults(_ => { });
+            string pid = "r05-" + Guid.NewGuid().ToString("N");
+            try
+            {
+                using (new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None)) store.EnsureCreated(pid);
+                Assert.Equal(store.GetSystemDefaults().AllowHostShell, store.Get(pid).AllowHostShell);
+                Assert.False(File.Exists(Path.Combine(Path.GetDirectoryName(path)!, pid + ".settings.json")));
+            }
+            finally { if (!existed) { File.Delete(path); File.Delete(path + ".bak"); } }
         }
 
         [Fact]

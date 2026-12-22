@@ -91,8 +91,13 @@ namespace Omnipotent.Services.Demiurge.Stimulus
         /// <summary>Overrides the pause between batches of one hook (tests only).</summary>
         internal TimeSpan? BatchGapOverride { get; set; }
         /// <summary>Whether Klives lets this Steward run host code. Script hooks run C# in this process, so
-        /// they stop while it is off and start again when it is back on. Unset means allowed.</summary>
-        public Func<string, bool>? HostShellAllowed { get; set; }
+        /// they stop while it is off and start again when it is back on. Null means the setting cannot be read
+        /// just now: a running script goes on, and <see cref="RecheckScriptHooks"/> settles it later. Unset
+        /// means allowed.</summary>
+        public Func<string, bool?>? HostShellAllowed { get; set; }
+        // Stewards with a script hook whose last answer was not "allowed", with that answer.
+        private readonly ConcurrentDictionary<string, HeldAnswer> heldScripts = new(StringComparer.Ordinal);
+        private readonly record struct HeldAnswer(bool? Allowed);
 
         /// <summary>Clock the event batching runs on (replaced in tests only).</summary>
         internal Func<DateTime> UtcNow { get; set; } = () => DateTime.UtcNow;
@@ -140,12 +145,18 @@ namespace Omnipotent.Services.Demiurge.Stimulus
                         armInfo.TryRemove(id, out _);
                     }
 
+                // One answer per Steward for this pass, so its script hooks are all judged alike.
+                heldScripts.Clear();
+                foreach (var stewardID in wanted.Values.Where(h => h.SourceKind == "script").Select(h => h.StewardID).Distinct())
+                    if ((HostShellAllowed == null ? true : HostShellAllowed(stewardID)) is var allowed && allowed != true)
+                        heldScripts[stewardID] = new HeldAnswer(allowed);
+
                 // Arm newly-seen hooks, and retry the ones that could not arm last time: their
                 // source (KliveMail, Discord, the desktop subsystem) may have come up since. A running
                 // script whose Steward lost the host shell goes through Arm too, which stops it.
                 foreach (var hook in wanted.Values)
                     if (!live.ContainsKey(hook.HookID)
-                        || (hook.SourceKind == "script" && !ScriptAllowed(hook))
+                        || (hook.SourceKind == "script" && heldScripts.TryGetValue(hook.StewardID, out var held) && held.Allowed == false)
                         || (armInfo.TryGetValue(hook.HookID, out var info) && info.State == HookArmState.Error))
                         Arm(hook);
 
@@ -161,6 +172,20 @@ namespace Omnipotent.Services.Demiurge.Stimulus
                 // Attach/detach the shared push-source subscriptions to match demand.
                 EnsureSharedSubscriptions(wanted.Values);
             }
+        }
+
+        /// <summary>Asks again about the script hooks the host-shell answer holds, and re-arms when it has
+        /// changed: a settings file that was only locked, or repaired by hand, raises no event of its own.
+        /// Costs nothing while no hook is held.</summary>
+        public void RecheckScriptHooks()
+        {
+            if (cts.IsCancellationRequested) return;
+            foreach (var (stewardID, held) in heldScripts)
+                if (HostShellAllowed?.Invoke(stewardID) != held.Allowed)
+                {
+                    ArmAll();
+                    return;
+                }
         }
 
         private void Arm(StimulusHookRecord hook)
@@ -449,13 +474,12 @@ namespace Omnipotent.Services.Demiurge.Stimulus
         }
 
         // ── Commander-authored C# script adapter (§5.2) ──
-        private bool ScriptAllowed(StimulusHookRecord hook) => HostShellAllowed?.Invoke(hook.StewardID) ?? true;
-
         private IDisposable ArmScript(StimulusHookRecord hook)
         {
-            if (!ScriptAllowed(hook))
-                return SetArm(hook, HookArmState.Error,
-                    "Host code is switched off for this Steward (AllowHostShell), so this script hook does not run. It starts by itself when the switch is back on.");
+            if (heldScripts.TryGetValue(hook.StewardID, out var held))
+                return SetArm(hook, HookArmState.Error, held.Allowed == false
+                    ? "Host code is off for this Steward (AllowHostShell is off, or its settings file is damaged), so this script hook does not run. It starts by itself when that changes."
+                    : "This Steward's settings could not be read, so it is not known whether it may run host code. The script hook starts by itself once they can be read.");
             var spec = ParseSpec(hook.SourceSpecJson);
             string script = spec["script"]?.Value<string>() ?? "";
             int poll = spec["pollSeconds"]?.Value<int?>() ?? 30;

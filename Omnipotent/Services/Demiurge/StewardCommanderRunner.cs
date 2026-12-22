@@ -521,7 +521,9 @@ namespace Omnipotent.Services.Demiurge
                     maxOutputTokens = contextPolicy.MaxOutputTokens;
                     sliceTokenBudget = contextPolicy.WorkSliceTokenBudget;
                 }
-                parent.SubAgents.EnsureCommander(stewardID);
+                // An unreadable roster must not end the wake: nothing below needs the Commander's own record.
+                try { parent.SubAgents.EnsureCommander(stewardID); }
+                catch (Exception ex) { parent.NoteRosterUnreadable(stewardID, "its Commander works on without it", ex); }
 
                 // The Commander is video-tier: core tools plus the full computer-use surface. The
                 // canonical set is what validation, auditing and dispatch speak; the folded set is

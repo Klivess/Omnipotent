@@ -127,5 +127,58 @@ namespace Omnipotent.Tests.AuditFixes.R05_DemiurgeCore
             }
             finally { mgr.Dispose(); if (hook != null) hooks.Delete(sid, hook.HookID); }
         }
+
+        [Fact]
+        public void ALockedSettingsFile_LeavesARunningScriptHookAlone_AndAWaitingOneStartsByItself()
+        {
+            var (mgr, hooks, _, sid, delivered, _) = NewManager();
+            var settings = new StewardSettingsStore(_ => { });
+            settings.Update(sid, _ => { });
+            string path = Path.Combine(OmniPaths.GetPath(OmniPaths.GlobalPaths.DemiurgeDirectory), "Settings", sid + ".settings.json");
+            File.Delete(path + ".bak"); // as in a settings file saved before backups were written
+            mgr.HostShellAllowed = id => id == sid ? settings.HostShellAllowed(id) : true;
+            var made = new List<StimulusHookRecord>();
+            StimulusHookRecord Script()
+            {
+                var hook = hooks.Create(new StimulusHookRecord { StewardID = sid, SourceKind = "script", RecognitionCriterion = "",
+                    SourceSpecJson = "{\"script\":\"await Emit(System.Guid.NewGuid().ToString());\",\"pollSeconds\":2}" });
+                made.Add(hook);
+                return hook;
+            }
+            int Count() { lock (delivered) return delivered.Count; }
+            try
+            {
+                var running = Script();
+                mgr.ArmAll();
+                Assert.True(SpinWait.SpinUntil(() => Count() > 0, TimeSpan.FromSeconds(60)));
+
+                StimulusHookRecord waiting;
+                using (new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None))
+                {
+                    waiting = Script();
+                    mgr.ArmAll();
+                    Assert.Equal(HookArmState.Armed, mgr.GetArmInfo(running.HookID)!.State);
+                    Assert.Equal(HookArmState.Error, mgr.GetArmInfo(waiting.HookID)!.State);
+                    Assert.Contains("could not be read", mgr.GetArmInfo(waiting.HookID)!.Detail);
+                    int before = Count();
+                    Assert.True(SpinWait.SpinUntil(() => Count() > before + 1, TimeSpan.FromSeconds(30)));
+                    mgr.RecheckScriptHooks();
+                    Assert.Equal(HookArmState.Error, mgr.GetArmInfo(waiting.HookID)!.State);
+                }
+                mgr.RecheckScriptHooks(); // the keepalive's call
+                Assert.Equal(HookArmState.Armed, mgr.GetArmInfo(waiting.HookID)!.State);
+                Assert.Equal(HookArmState.Armed, mgr.GetArmInfo(running.HookID)!.State);
+
+                // A real "off" that was unreadable at first still stops them, and "on" brings them back.
+                settings.Update(sid, s => s.AllowHostShell = false);
+                using (new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None)) mgr.ArmAll();
+                mgr.RecheckScriptHooks();
+                Assert.All(made, h => Assert.Equal(HookArmState.Error, mgr.GetArmInfo(h.HookID)!.State));
+                settings.Update(sid, s => s.AllowHostShell = true);
+                mgr.RecheckScriptHooks();
+                Assert.All(made, h => Assert.Equal(HookArmState.Armed, mgr.GetArmInfo(h.HookID)!.State));
+            }
+            finally { mgr.Dispose(); foreach (var h in made) hooks.Delete(sid, h.HookID); }
+        }
     }
 }
