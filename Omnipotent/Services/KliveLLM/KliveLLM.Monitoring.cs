@@ -29,6 +29,9 @@ public partial class KliveLLM
     private async Task StartKliveLlmConsoleAsync()
     {
         string dir = OmniPaths.GetPath(OmniPaths.GlobalPaths.KliveLLMDirectory);
+        // Ahead of the routing document, so there is never a budget with nothing to answer it.
+        try { Standby = new LlmLedgerStandby(Path.Combine(dir, "Telemetry"), message => { try { _ = ServiceLog(message); } catch { } }); }
+        catch (Exception ex) { try { await ServiceLogError(ex, "KliveLLM: calls made before the ledger is up cannot be kept."); } catch { } }
         try
         {
             var routing = LlmRoutingStore.Load(dir, message => { try { _ = ServiceLog(message); } catch { } });
@@ -41,6 +44,14 @@ public partial class KliveLLM
             try { await ServiceLogError(ex, "KliveLLM: routing could not be loaded; every call follows RemoteLLMProvider."); } catch { }
         }
 
+        await StartLedgerAsync(dir);
+        await StartPageAndMonitorAsync();
+    }
+
+    /// <summary>Opens the ledger. Tried again every minute by the monitor loop while it cannot be opened (a
+    /// locked file, most often); until then <see cref="Standby"/> counts and keeps the calls.</summary>
+    private async Task StartLedgerAsync(string dir)
+    {
         try
         {
             string telemetryDir = Path.Combine(dir, "Telemetry");
@@ -62,15 +73,20 @@ public partial class KliveLLM
                 try { monitorStop?.Cancel(); } catch { }
                 try { ledger.DisposeAsync().AsTask().Wait(TimeSpan.FromSeconds(15)); } catch { }
             };
+            LedgerError = null;
             Queries = new LlmQueryEngine(ledger.Db, () => Prices, BillingOf, RouterNameOf);
             await ServiceLog($"KliveLLM ledger started ({ledger.Db.FileBytes / 1_048_576.0:0.0} MB, routing revision {Routing.Revision}).");
         }
         catch (Exception ex)
         {
+            bool known = LedgerError == ex.Message;
             LedgerError = ex.Message;
-            try { await ServiceLogError(ex, "KliveLLM: the call ledger could not start; calls still run, unrecorded."); } catch { }
+            if (!known) try { await ServiceLogError(ex, "KliveLLM: the call ledger could not start; calls are kept in a file and counted until it does, and it is tried again every minute."); } catch { }
         }
+    }
 
+    private async Task StartPageAndMonitorAsync()
+    {
         try { await KliveLLMRoutes.RegisterAsync(this); }
         catch (Exception ex) { try { await ServiceLogError(ex, "KliveLLM: page routes could not be registered."); } catch { } }
 
@@ -126,6 +142,12 @@ public partial class KliveLLM
             try { await Task.Delay(TimeSpan.FromSeconds(10), ct); } catch { return; }
             tick++;
             try { SampleGauges(); } catch { }
+            if (tick % 6 == 1)
+            {
+                if (Ledger == null) await StartLedgerAsync(OmniPaths.GetPath(OmniPaths.GlobalPaths.KliveLLMDirectory));
+                try { SyncStandby(); }
+                catch (Exception ex) { try { _ = ServiceLog($"KliveLLM: calls made without the ledger could not be handed to it yet: {ex.Message}"); } catch { } }
+            }
             if (tick % 6 == 0)
             {
                 try { await ProbeRoutersAsync(ct); }
@@ -137,6 +159,16 @@ public partial class KliveLLM
                 _ = Task.Run(() => RefreshCataloguePricesAsync(ct));
             }
         }
+    }
+
+    /// <summary>Hands the ledger what was called without it, and saves the totals behind every budget.</summary>
+    internal void SyncStandby()
+    {
+        if (Ledger is not { } ledger || Standby is not { } standby) return;
+        // Totals saved with a hand-over half done would count its calls twice after a restart.
+        if (!standby.HandOver(ledger)) return;
+        var doc = Routing.Peek;
+        standby.SaveTotals(doc.Services.Concat(doc.Lanes).Where(p => p.Value.Budget is { IsEmpty: false }).Select(p => p.Key), ledger.Usage);
     }
 
     /// <summary>What each router is doing right now, written as minute maxima into router health.</summary>

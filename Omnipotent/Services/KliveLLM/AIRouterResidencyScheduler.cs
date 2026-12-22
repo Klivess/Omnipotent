@@ -57,6 +57,17 @@
         AIRouterWorkClass Class,
         AIRouterSlotIntent Intent)
     {
+        /// <summary>The request has no prompt prefix (a speech call): it can neither reuse a cache nor evict
+        /// one, so it is never tracked, never granted a residency and never counted as a cold prefill.</summary>
+        internal bool NoPrefix { get; init; }
+
+        /// <summary>How long this request may wait before it is overdue, when that is shorter than
+        /// <see cref="AIRouterResidencyScheduler.HardParkCeiling"/>. Overdue background work is ordered
+        /// with the agent turns instead of behind them.</summary>
+        internal TimeSpan? ParkCeiling { get; init; }
+
+        internal bool IsPrefixless => NoPrefix || Class == AIRouterWorkClass.Audio;
+
         internal static AIRouterWorkTicket Anonymous(string reason)
             => new($"anon:{reason}:{Guid.NewGuid():N}", AIRouterWorkClass.OneShot, AIRouterSlotIntent.Turn);
     }
@@ -314,7 +325,7 @@
         internal DateTime Deadline(in AIRouterWorkTicket info, DateTime enqueuedAt, TimeSpan effectiveLifetime)
             => residents.TryGetValue(info.PrefixKey, out Resident? r)
                 ? r.LastDispatchAt + effectiveLifetime
-                : enqueuedAt + HardParkCeiling;
+                : enqueuedAt + (info.ParkCeiling ?? HardParkCeiling);
 
         /// <summary>Coarse priority band. Interactive always first; one-shots always last because they
         /// cannot hit a cache and their prefill evicts prefixes that could.</summary>
@@ -350,6 +361,9 @@
             // measured non-resident share, so the cohort shrinks to accommodate it rather than being
             // destabilised by it.
             if (IsLive(info.Class)) return true;
+
+            // Nothing to prefill and nothing to evict: parking it would protect nobody's cache.
+            if (info.IsPrefixless) return true;
 
             // The invariant itself: a resident is always dispatched, which is what keeps its
             // consecutive turns inside the measured lifetime.
@@ -409,7 +423,7 @@
         {
             // Speech calls have no prompt prefix: nothing to track, nothing to keep warm, and nothing
             // they could evict. Keeping them out of the tables keeps the cohort arithmetic honest.
-            if (info.Class == AIRouterWorkClass.Audio) return false;
+            if (info.IsPrefixless) return false;
 
             bool wasResident = residents.TryGetValue(info.PrefixKey, out Resident? r);
             if (!wasResident && !lastDispatch.ContainsKey(info.PrefixKey)) { /* first ever: a true cold start */ }

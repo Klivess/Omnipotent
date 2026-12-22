@@ -24,7 +24,7 @@ namespace Omnipotent.Services.KliveLLM
 
     /// <summary>One speech call as the KliveLLM ledger records it.</summary>
     public sealed record AIRouterAudioCall(string Kind, string Model, long DurationMs, long BytesIn, long BytesOut,
-        string Outcome, int? Status, string? Error);
+        string Outcome, int? Status, string? Error, LlmCaller Caller, AIRouterWorkClass WorkClass, long QueueMs);
 
     /// <summary>An audio request AIRouter refused or failed. 429s have already penalised the shared queue.</summary>
     public sealed class AIRouterAudioException : Exception
@@ -52,9 +52,11 @@ namespace Omnipotent.Services.KliveLLM
     /// Qwen3.8 one if the catalogue lookup ever failed.
     ///
     /// Slots: AIRouter's 3-parallel limit is per key. Until it is measured whether audio counts toward
-    /// it, every request is admitted through the shared limiter as <see cref="AIRouterWorkClass.Audio"/>
-    /// (first in line, never parked, never granted a residency). <c>gateAudio</c> turns that off once
-    /// it is known to be unnecessary.
+    /// it, every request is admitted through the shared limiter, never parked and never granted a residency.
+    /// Only a live conversation's speech goes as <see cref="AIRouterWorkClass.Audio"/> (first in line, and
+    /// allowed the slot kept for Klives); any other caller's goes as its own lane's class, so bulk
+    /// transcription waits behind the agents. <c>gateAudio</c> turns the queue off once it is known to be
+    /// unnecessary.
     /// </summary>
     public sealed class AIRouterAudioClient
     {
@@ -70,6 +72,11 @@ namespace Omnipotent.Services.KliveLLM
 
         private static readonly TimeSpan VoiceListTtl = TimeSpan.FromHours(6);
         private static readonly TimeSpan DefaultCoolOff = TimeSpan.FromSeconds(10);
+
+        /// <summary>How long a background piece yields to the fleet before it takes its turn among the agents.
+        /// Well inside the five minutes Omniscience gives a piece, after which it counts the speech service as
+        /// not answering.</summary>
+        private static readonly TimeSpan BackgroundPatience = TimeSpan.FromSeconds(90);
 
         private readonly HttpClient http;
         private readonly string baseUrl;
@@ -137,29 +144,52 @@ namespace Omnipotent.Services.KliveLLM
         /// Transcribes one utterance. <paramref name="language"/> skips Whisper's detection pass (faster,
         /// and it cannot mistake a two-word English command for Welsh); null or empty auto-detects.
         /// <paramref name="prompt"/> biases spelling toward names Whisper would otherwise mangle.
+        /// <paramref name="caller"/> and <paramref name="workClass"/> say whose call this is and what it may
+        /// queue ahead of; left out, both follow from the calling file (<see cref="LlmConsumerCatalog"/>).
         /// </summary>
         public async Task<AIRouterTranscript> TranscribeAsync(byte[] audio, string fileName, string mimeType,
-            string? language = null, string? prompt = null, CancellationToken cancellationToken = default)
+            string? language = null, string? prompt = null, CancellationToken cancellationToken = default,
+            LlmCaller? caller = null, AIRouterWorkClass? workClass = null,
+            [System.Runtime.CompilerServices.CallerFilePath] string callerFile = "")
         {
             if (audio == null || audio.Length == 0) throw new ArgumentException("No audio.", nameof(audio));
+            var call = new SpeechCall(caller, workClass, callerFile);
             var timer = System.Diagnostics.Stopwatch.StartNew();
             try
             {
-                var transcript = await TranscribeCoreAsync(audio, fileName, mimeType, language, prompt, cancellationToken);
-                Report("stt", TranscriptionModel, timer, audio.Length, Encoding.UTF8.GetByteCount(transcript.Text ?? ""), null, cancellationToken);
+                var transcript = await TranscribeCoreAsync(call, audio, fileName, mimeType, language, prompt, cancellationToken);
+                Report(call, "stt", TranscriptionModel, timer, audio.Length, Encoding.UTF8.GetByteCount(transcript.Text ?? ""), null, cancellationToken);
                 return transcript;
             }
             catch (Exception ex)
             {
-                Report("stt", TranscriptionModel, timer, audio.Length, 0, ex, cancellationToken);
+                Report(call, "stt", TranscriptionModel, timer, audio.Length, 0, ex, cancellationToken);
                 throw;
             }
+        }
+
+        /// <summary>One speech call: whose it is, what it queues as, and how long it has queued (a call that
+        /// has to drop an optional field queues twice).</summary>
+        private sealed class SpeechCall
+        {
+            internal SpeechCall(LlmCaller? caller, AIRouterWorkClass? workClass, string callerFile)
+            {
+                var who = LlmConsumerCatalog.Resolve(caller, callerFile);
+                bool talk = who.Service == LlmConsumerCatalog.Callers.KliveAgentSpeech.Service;
+                Caller = caller == null && talk ? LlmConsumerCatalog.Callers.KliveAgentSpeech : who;
+                WorkClass = workClass
+                    ?? (talk ? AIRouterWorkClass.Audio : LlmConsumerCatalog.DefaultWorkClass(who) ?? AIRouterWorkClass.Background);
+            }
+
+            internal LlmCaller Caller { get; }
+            internal AIRouterWorkClass WorkClass { get; }
+            internal long QueueMs { get; set; }
         }
 
         /// <summary>Called after every speech call with what it cost and how it ended.</summary>
         public Action<AIRouterAudioCall>? Recorder { get; set; }
 
-        private void Report(string kind, string model, System.Diagnostics.Stopwatch timer, long bytesIn, long bytesOut, Exception? error, CancellationToken cancellationToken)
+        private void Report(SpeechCall call, string kind, string model, System.Diagnostics.Stopwatch timer, long bytesIn, long bytesOut, Exception? error, CancellationToken cancellationToken)
         {
             var recorder = Recorder;
             if (recorder == null) return;
@@ -173,11 +203,11 @@ namespace Omnipotent.Services.KliveLLM
                 : error is HttpRequestException or IOException ? "network"
                 : "error";
             int? status = error == null ? 200 : (error as AIRouterAudioException)?.Status is { } code ? (int)code : null;
-            try { recorder(new AIRouterAudioCall(kind, model, timer.ElapsedMilliseconds, bytesIn, bytesOut, outcome, status, error?.Message)); }
+            try { recorder(new AIRouterAudioCall(kind, model, timer.ElapsedMilliseconds, bytesIn, bytesOut, outcome, status, error?.Message, call.Caller, call.WorkClass, call.QueueMs)); }
             catch { /* recording must never break a speech call */ }
         }
 
-        private async Task<AIRouterTranscript> TranscribeCoreAsync(byte[] audio, string fileName, string mimeType,
+        private async Task<AIRouterTranscript> TranscribeCoreAsync(SpeechCall call, byte[] audio, string fileName, string mimeType,
             string? language, string? prompt, CancellationToken cancellationToken)
         {
 
@@ -185,14 +215,14 @@ namespace Omnipotent.Services.KliveLLM
             bool sendPrompt = !string.IsNullOrWhiteSpace(prompt) && Volatile.Read(ref promptField) >= 0;
             string? clippedPrompt = sendPrompt ? ClipPrompt(prompt!) : null;
 
-            var (status, body) = await SendTranscriptionAsync(audio, fileName, mimeType, language, clippedPrompt,
+            var (status, body) = await SendTranscriptionAsync(call, audio, fileName, mimeType, language, clippedPrompt,
                 wantDetail ? "verbose_json" : "json", cancellationToken);
 
             if (IsParameterRejection(status) && (wantDetail || clippedPrompt != null))
             {
                 // Something optional was refused. Learn which by retrying with neither; if that works,
                 // both stay off — the minimal request is the one this router is known to accept.
-                var (retryStatus, retryBody) = await SendTranscriptionAsync(audio, fileName, mimeType, language,
+                var (retryStatus, retryBody) = await SendTranscriptionAsync(call, audio, fileName, mimeType, language,
                     null, "json", cancellationToken);
                 if (retryStatus == HttpStatusCode.OK)
                 {
@@ -213,10 +243,10 @@ namespace Omnipotent.Services.KliveLLM
             return ParseTranscript(body, wantDetail);
         }
 
-        private async Task<(HttpStatusCode status, string body)> SendTranscriptionAsync(byte[] audio, string fileName,
+        private async Task<(HttpStatusCode status, string body)> SendTranscriptionAsync(SpeechCall call, byte[] audio, string fileName,
             string mimeType, string? language, string? prompt, string responseFormat, CancellationToken cancellationToken)
         {
-            using var lease = await AcquireAsync("audio:stt", cancellationToken);
+            using var lease = await AcquireAsync(call, "audio:stt", cancellationToken);
             using var form = new MultipartFormDataContent();
             var file = new ByteArrayContent(audio);
             file.Headers.ContentType = new MediaTypeHeaderValue(string.IsNullOrWhiteSpace(mimeType) ? "audio/wav" : mimeType);
@@ -266,27 +296,31 @@ namespace Omnipotent.Services.KliveLLM
         /// <summary>
         /// Synthesises one segment and returns the encoded audio. <paramref name="format"/> is a
         /// preference: if the router refuses it, mp3 (which every OpenAI-compatible server produces) is
-        /// used instead and remembered. Check <c>result.Format</c> for what actually came back.
+        /// used instead and remembered. Check <c>result.Format</c> for what actually came back. Caller and
+        /// work class are as for <see cref="TranscribeAsync"/>.
         /// </summary>
         public async Task<(byte[] Audio, string Format)> SynthesizeAsync(string text, string? voice = null,
-            double speed = 1.0, string format = "wav", CancellationToken cancellationToken = default)
+            double speed = 1.0, string format = "wav", CancellationToken cancellationToken = default,
+            LlmCaller? caller = null, AIRouterWorkClass? workClass = null,
+            [System.Runtime.CompilerServices.CallerFilePath] string callerFile = "")
         {
+            var call = new SpeechCall(caller, workClass, callerFile);
             var timer = System.Diagnostics.Stopwatch.StartNew();
             long inBytes = Encoding.UTF8.GetByteCount(text ?? "");
             try
             {
-                var result = await SynthesizeCoreAsync(text, voice, speed, format, cancellationToken);
-                Report("tts", SpeechModel, timer, inBytes, result.Audio.Length, null, cancellationToken);
+                var result = await SynthesizeCoreAsync(call, text, voice, speed, format, cancellationToken);
+                Report(call, "tts", SpeechModel, timer, inBytes, result.Audio.Length, null, cancellationToken);
                 return result;
             }
             catch (Exception ex) when (ex is not ArgumentException)
             {
-                Report("tts", SpeechModel, timer, inBytes, 0, ex, cancellationToken);
+                Report(call, "tts", SpeechModel, timer, inBytes, 0, ex, cancellationToken);
                 throw;
             }
         }
 
-        private async Task<(byte[] Audio, string Format)> SynthesizeCoreAsync(string text, string? voice,
+        private async Task<(byte[] Audio, string Format)> SynthesizeCoreAsync(SpeechCall call, string text, string? voice,
             double speed, string format, CancellationToken cancellationToken)
         {
             string input = (text ?? string.Empty).Trim();
@@ -296,12 +330,12 @@ namespace Omnipotent.Services.KliveLLM
             string chosenFormat = FormatState(format) < 0 ? "mp3" : format;
             bool sendSpeed = Math.Abs(speed - 1.0) > 0.001 && Volatile.Read(ref speedField) >= 0;
 
-            var (status, bytes, error) = await SendSpeechAsync(input, chosenVoice, chosenFormat,
+            var (status, bytes, error) = await SendSpeechAsync(call, input, chosenVoice, chosenFormat,
                 sendSpeed ? speed : null, cancellationToken);
 
             if (IsParameterRejection(status) && (sendSpeed || !string.Equals(chosenFormat, "mp3", StringComparison.OrdinalIgnoreCase)))
             {
-                var (retryStatus, retryBytes, retryError) = await SendSpeechAsync(input, chosenVoice, "mp3", null, cancellationToken);
+                var (retryStatus, retryBytes, retryError) = await SendSpeechAsync(call, input, chosenVoice, "mp3", null, cancellationToken);
                 if (retryStatus == HttpStatusCode.OK)
                 {
                     if (sendSpeed) Interlocked.Exchange(ref speedField, -1);
@@ -322,7 +356,7 @@ namespace Omnipotent.Services.KliveLLM
             return (bytes, chosenFormat);
         }
 
-        private async Task<(HttpStatusCode status, byte[] audio, string? error)> SendSpeechAsync(string input, string voice,
+        private async Task<(HttpStatusCode status, byte[] audio, string? error)> SendSpeechAsync(SpeechCall call, string input, string voice,
             string format, double? speed, CancellationToken cancellationToken)
         {
             var payload = new JObject
@@ -334,7 +368,7 @@ namespace Omnipotent.Services.KliveLLM
             };
             if (speed.HasValue) payload["speed"] = Math.Round(Math.Clamp(speed.Value, 0.5, 2.0), 2);
 
-            using var lease = await AcquireAsync("audio:tts", cancellationToken);
+            using var lease = await AcquireAsync(call, "audio:tts", cancellationToken);
             using var request = new HttpRequestMessage(HttpMethod.Post, baseUrl + "/audio/speech")
             {
                 Content = new StringContent(payload.ToString(Formatting.None), Encoding.UTF8, "application/json"),
@@ -420,13 +454,19 @@ namespace Omnipotent.Services.KliveLLM
 
         // ── Shared plumbing ──
 
-        private async Task<AIRouterFairUseLease?> AcquireAsync(string kind, CancellationToken cancellationToken)
+        private async Task<AIRouterFairUseLease?> AcquireAsync(SpeechCall call, string kind, CancellationToken cancellationToken)
         {
             if (limiter == null || !await gateAudio()) return null;
             // Every audio call shares one prefix key per kind. It never reaches the residency table
-            // (Audio is never granted one), so the key is only an identity for diagnostics.
-            var ticket = new AIRouterWorkTicket(kind, AIRouterWorkClass.Audio, AIRouterSlotIntent.Turn);
-            return await limiter.AcquireAsync(1, ticket, cancellationToken);
+            // (NoPrefix), so the key is only an identity for diagnostics.
+            var ticket = new AIRouterWorkTicket(kind, call.WorkClass, AIRouterSlotIntent.Turn)
+            {
+                NoPrefix = true,
+                ParkCeiling = AIRouterResidencyScheduler.IsSlackOnly(call.WorkClass) ? BackgroundPatience : null,
+            };
+            var lease = await limiter.AcquireAsync(1, ticket, cancellationToken);
+            call.QueueMs += lease.QueueDurationMs;
+            return lease;
         }
 
         private async Task AuthorizeAsync(HttpRequestMessage request, CancellationToken cancellationToken)

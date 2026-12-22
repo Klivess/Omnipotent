@@ -15,6 +15,8 @@ public partial class KliveLLM
     internal LlmPriceBook Prices { get; set; } = LlmPriceBook.InMemory();
     /// <summary>The ledger; null until the service has started it (and in most tests).</summary>
     internal LlmTelemetry? Ledger { get; set; }
+    /// <summary>Counts and keeps calls while <see cref="Ledger"/> is null.</summary>
+    internal LlmLedgerStandby? Standby { get; set; }
     internal LlmQueryEngine? Queries { get; set; }
     internal LlmCircuitBreaker Circuits { get; } = new();
     internal LlmGates Gates { get; } = new();
@@ -26,17 +28,17 @@ public partial class KliveLLM
 
     // ── routers ──
 
-    private Dictionary<string, LlmRouterDefinition>? routerCache;
-    private long routerCacheRevision = -1;
+    /// <summary>The merged routers and the document revision they came from, replaced together.</summary>
+    private sealed record RouterSet(long Revision, Dictionary<string, LlmRouterDefinition> Routers);
+    private volatile RouterSet? routerCache;
 
     internal IReadOnlyDictionary<string, LlmRouterDefinition> Routers()
     {
         var doc = Routing.Peek;
         var cached = routerCache;
-        if (cached != null && Interlocked.Read(ref routerCacheRevision) == doc.Revision) return cached;
+        if (cached != null && cached.Revision == doc.Revision) return cached.Routers;
         var merged = LlmRouterRegistry.Merge(doc.Routers);
-        routerCache = merged;
-        Interlocked.Exchange(ref routerCacheRevision, doc.Revision);
+        routerCache = new RouterSet(doc.Revision, merged);
         return merged;
     }
 
@@ -57,7 +59,11 @@ public partial class KliveLLM
     /// Synchronous so per-turn budget checks can ask it.</summary>
     internal LlmRouteDecision ResolveRouteNow(LlmCaller caller, bool forceFreeModel = false)
         => LlmRouteResolver.Resolve(Routing.Peek, Routers(), DefaultRouterIdNow(), caller, forceFreeModel, DateTime.UtcNow,
-            key => Ledger?.Usage(key));
+            UsageNow);
+
+    /// <summary>What a service or lane has spent. While the ledger is down (starting, or its database cannot be
+    /// opened) the standby answers, so a budget still stops at its limit and never reads as unspent.</summary>
+    internal LlmUsageSnapshot? UsageNow(string key) => Ledger is { } ledger ? ledger.Usage(key) : Standby?.Usage(key);
 
     /// <summary>As <see cref="ResolveRouteNow"/>, after an authoritative read of RemoteLLMProvider.</summary>
     internal async Task<LlmRouteDecision> ResolveRouteAsync(LlmCaller caller, bool forceFreeModel = false)
@@ -121,14 +127,16 @@ public partial class KliveLLM
                     // when the default route costs nothing per token, and stops with a reason when it would bill.
                     var substitute = RouterById(Routing.Peek.Default.Router ?? DefaultRouterIdNow());
                     string freeModel = await GetStringOmniSetting("FreeOpenRouterModelID", DefaultFreeOpenRouterModel, false, true);
-                    if (substitute != null && !substitute.BillsPerToken && !substitute.IsLocal)
+                    // Null again when the default route is the free router itself: there is nothing to substitute.
+                    if (substitute is { Enabled: true, BillsPerToken: false, IsLocal: false }
+                        && await BuildRouterConfigurationAsync(substitute, decision) is { } substituteConfig)
                     {
                         decision.Chain.Add($"The free model is switched off (FreeOpenRouterModelID = '{freeModel}'): {substitute.Name} costs nothing per token, so it is used.");
-                        plan.Routes.Add(new LlmPlannedRoute(substitute, await BuildRouterConfigurationAsync(substitute, decision), null, false, fallback));
+                        plan.Routes.Add(new LlmPlannedRoute(substitute, substituteConfig, null, false, fallback));
                         continue;
                     }
                     firstError ??= new InvalidOperationException(
-                        $"The free model is switched off (FreeOpenRouterModelID = '{freeModel}') and the active provider bills per token, "
+                        $"The free model is switched off (FreeOpenRouterModelID = '{freeModel}') and no other route that costs nothing per token is available, "
                         + "so free-model work is not run. Set FreeOpenRouterModelID to an OpenRouter free model (e.g. openrouter/free) to resume it.");
                     continue;
                 }
@@ -165,7 +173,8 @@ public partial class KliveLLM
     /// have, so their requests are byte-for-byte what they were; added routers read their key from
     /// KliveLLM_RouterKey_{id}. Returns null only for the free route when the free model is switched off.
     /// </summary>
-    /// <summary>Test seam: builds router configurations without the settings service (null = not configured).</summary>
+    /// <summary>Test seam: builds router configurations without the settings service (null = not configured, or
+    /// switched off for the free route).</summary>
     internal Func<LlmRouterDefinition, RemoteLLMProviderConfiguration?>? RouterConfigurationOverride { get; set; }
 
     internal async Task<RemoteLLMProviderConfiguration?> BuildRouterConfigurationAsync(LlmRouterDefinition router, LlmRouteDecision? decision = null)
@@ -173,7 +182,9 @@ public partial class KliveLLM
         RemoteLLMProviderConfiguration? config;
         if (RouterConfigurationOverride is { } overrideFor)
         {
-            config = overrideFor(router) ?? throw new InvalidOperationException($"{router.Name} is not configured.");
+            config = overrideFor(router);
+            if (config == null && string.Equals(router.Id, LlmRouterIds.OpenRouterFree, StringComparison.OrdinalIgnoreCase)) return null;
+            if (config == null) throw new InvalidOperationException($"{router.Name} is not configured.");
             config.RouterId = router.Id;
             config.Billing = router.Billing;
             config.ThinkingCeiling = decision?.Thinking;
@@ -376,10 +387,15 @@ public partial class KliveLLM
 
     private void RecordCall(LlmCallTrace trace, LlmCallRecord record)
     {
-        var ledger = Ledger;
-        if (ledger == null) return;
-        if (record.Id == 0) record.Id = ledger.NewId();
-        ledger.End(trace, record);
+        if (Ledger is { } ledger && record.Id != 0) ledger.End(trace, record);
+        else Book(record);
+    }
+
+    /// <summary>Puts a finished call in the ledger, or in the standby's file until there is one.</summary>
+    internal void Book(LlmCallRecord record)
+    {
+        if (Ledger is { } ledger) ledger.Enqueue(record);
+        else Standby?.Record(record, Prices);
     }
 
     /// <summary>Copies what the ledger knows about a call onto the response its caller gets.</summary>

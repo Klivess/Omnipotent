@@ -94,7 +94,8 @@ namespace Omnipotent.Services.KliveLLM.Telemetry
         ContentKept = 128,
         /// <summary>Imported from the Projects usage journal, not seen live.</summary>
         Imported = 256,
-        /// <summary>Token counts are estimates (the local model reports none).</summary>
+        /// <summary>Token counts (the local model reports none) or cost (a voice session whose final usage never
+        /// arrived) are estimates.</summary>
         Estimated = 512,
     }
 

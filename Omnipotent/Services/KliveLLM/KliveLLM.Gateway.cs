@@ -249,7 +249,14 @@ public partial class KliveLLM
         string sid = request.SessionKey;
         bool fresh = !request.KeepSession
                      || !(request.Rewind ? RewindGatewaySession(sid, request.SystemPrompt) : CanContinueGatewaySession(sid));
-        if (fresh) StartToolSession(sid, request.SystemPrompt, caller: who);
+        if (fresh)
+            lock (sessions)
+            {
+                // A stateless call never shares a session: callers use fixed keys, and a second call that started
+                // the session again under the first would have its turns sent as the first one's.
+                if (!request.KeepSession && sessions.ContainsKey(sid)) sid = $"{sid}#{Guid.NewGuid():N}";
+                StartToolSession(sid, request.SystemPrompt, caller: who);
+            }
 
         var sw = System.Diagnostics.Stopwatch.StartNew();
         string provider = "", model = request.Model ?? "";
@@ -322,7 +329,7 @@ public partial class KliveLLM
         }
         catch (Exception ex)
         {
-            var kind = ClassifyGatewayError(ex.Message);
+            var kind = ClassifyGatewayError(ex);
             if (kind == LlmErrorKind.ContextOverflow && provider.Length > 0) ContextRegistry.RecordOverflow(provider, model, ex.Message);
             return new LlmResult(false, null, null, kind, ex.Message, null, model, provider, 0, 0, 0, 0, sw.ElapsedMilliseconds);
         }
@@ -510,14 +517,33 @@ public partial class KliveLLM
         new(false, r.Response, structured, kind, message, r.FinishReason, r.Model, r.Provider,
             r.PromptTokens, r.CachedPromptTokens, r.CompletionTokens, r.RequestBytes, latencyMs);
 
-    internal static LlmErrorKind ClassifyGatewayError(string? message)
+    internal static LlmErrorKind ClassifyGatewayError(string? message) => ClassifyGatewayError(message, StatusIn(message));
+
+    internal static LlmErrorKind ClassifyGatewayError(Exception ex) =>
+        ClassifyGatewayError(ex.Message, (ex as HttpRequestException)?.StatusCode is { } status ? (int)status : StatusIn(ex.Message),
+            (ex as RemoteLLMException)?.Kind);
+
+    private static LlmErrorKind ClassifyGatewayError(string? message, int? status, RemoteLLMFailureKind? remote = null)
     {
-        if (string.IsNullOrWhiteSpace(message)) return LlmErrorKind.Other;
+        message ??= "";
         if (ModelContextRegistry.LooksLikeContextOverflow(message)) return LlmErrorKind.ContextOverflow;
-        if (message.Contains("413", StringComparison.Ordinal) || message.Contains("Request Entity Too Large", StringComparison.OrdinalIgnoreCase)) return LlmErrorKind.RequestTooLarge;
-        if (message.Contains("429", StringComparison.Ordinal) || message.Contains("rate limit", StringComparison.OrdinalIgnoreCase)) return LlmErrorKind.RateLimited;
-        if (message.Contains("401", StringComparison.Ordinal) || message.Contains("403", StringComparison.Ordinal) || message.Contains("unauthor", StringComparison.OrdinalIgnoreCase)) return LlmErrorKind.Unauthorized;
+        if (status == 413 || message.Contains("Request Entity Too Large", StringComparison.OrdinalIgnoreCase)) return LlmErrorKind.RequestTooLarge;
+        if (status == 429 || remote == RemoteLLMFailureKind.RateLimited || message.Contains("rate limit", StringComparison.OrdinalIgnoreCase)) return LlmErrorKind.RateLimited;
+        // A model this account may not use is a 403 too, but says nothing about the credentials.
+        if (remote == RemoteLLMFailureKind.ModelUnavailable) return LlmErrorKind.Other;
+        if (status is 401 or 403 || (status == null && message.Contains("unauthor", StringComparison.OrdinalIgnoreCase))) return LlmErrorKind.Unauthorized;
         return LlmErrorKind.Other;
+    }
+
+    /// <summary>The HTTP status an error text states ("... failed with status 401 (...)", "HTTP 413 ...", "429 ...").
+    /// The first one: KliveLLM's own sentence comes before the provider's body, whose timestamps, ids and token counts
+    /// hold any digits at all.</summary>
+    private static int? StatusIn(string? message)
+    {
+        if (string.IsNullOrWhiteSpace(message)) return null;
+        var match = System.Text.RegularExpressions.Regex.Match(message, @"(?:^\s*|\b(?:status(?:\s+code)?|HTTP)[\s:=]*\(?)([45]\d\d)\b",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+        return match.Success ? int.Parse(match.Groups[1].Value, CultureInfo.InvariantCulture) : null;
     }
 
     private static bool LooksLikeRefusal(string? text) =>

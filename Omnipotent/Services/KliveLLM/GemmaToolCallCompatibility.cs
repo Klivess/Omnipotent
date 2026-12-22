@@ -91,19 +91,36 @@ internal static class GemmaToolCallCompatibility
     /// Preserves a provider's real structured calls unchanged. Text parsing is a compatibility
     /// fallback only when the provider returned no <c>tool_calls</c> array.
     /// </summary>
+    /// <param name="finishReason">Why the generation ended. Left out, it is read from the response the
+    /// current call's trace holds, where a response without one is a stream that ended early; null when
+    /// there is no response to ask.</param>
     internal static Result Normalize(
         string? content,
         List<HFWrapper.HFToolCall>? nativeToolCalls,
-        IReadOnlyList<HFWrapper.HFTool> offeredTools)
+        IReadOnlyList<HFWrapper.HFTool> offeredTools,
+        string? finishReason = null)
     {
         string text = content ?? string.Empty;
         if (nativeToolCalls is { Count: > 0 })
             return new Result(false, true, text, nativeToolCalls, null, false);
 
-        return ParseTextCalls(text, offeredTools);
+        if (finishReason == null && KliveLLM.CurrentTrace?.LastResponse?.choices?.FirstOrDefault() is { } choice)
+            finishReason = choice.finish_reason ?? string.Empty;
+        return ParseTextCalls(text, offeredTools, CutOffCause(finishReason));
     }
 
-    private static Result ParseTextCalls(string text, IReadOnlyList<HFWrapper.HFTool> offeredTools)
+    /// <summary>Null when the model ended its turn itself (or nothing is known about how it ended); else what
+    /// to tell it. An allow-list: a connection dropped mid-stream leaves no reason at all.</summary>
+    private static string? CutOffCause(string? finishReason) => finishReason?.Trim().ToLowerInvariant() switch
+    {
+        null or "stop" or "eos" or "eos_token" or "stop_sequence" or "end_turn"
+            or "tool_calls" or "tool_use" or "function_call" => null,
+        "length" or "max_tokens" => "the output limit was reached. Send it again, shorter or in parts.",
+        "" => "the reply ended early, without a finish reason. Send it again.",
+        var other => $"the reply ended with '{other}'. Send it again.",
+    };
+
+    private static Result ParseTextCalls(string text, IReadOnlyList<HFWrapper.HFTool> offeredTools, string? cutOffCause)
     {
         MarkerMatch? first = FindNextMarker(text, 0);
         if (first == null)
@@ -140,9 +157,12 @@ internal static class GemmaToolCallCompatibility
             {
                 // The provider swallows the stop sequence it matched (see StopSequences), so the final
                 // envelope of a correctly stopped generation legitimately has no closing sentinel. Only
-                // end-of-text may stand in for one, and only when a closing '}' is still present: a
-                // generation truncated mid-arguments has none, so a half-authored call — half a code
-                // block, half a file path — remains fail-closed rather than being executed.
+                // end-of-text may stand in for one, and only when a closing '}' is still present and the
+                // model ended the turn itself: the last '}' of a call that ran into max_tokens or lost its
+                // connection can close a block inside the code it was writing, and half a code block must
+                // never be executed.
+                if (cutOffCause != null)
+                    return Failure(text, $"the tool call at character {marker.Index} was cut off before it was finished: {cutOffCause}");
                 if (FindNextMarker(text, bodyStart) != null || text.IndexOf('}', bodyStart) < 0)
                     return Failure(text, $"Gemma tool-call marker at character {marker.Index} has no closing sentinel.");
                 endIndex = text.Length;
@@ -518,9 +538,13 @@ internal static class GemmaToolCallCompatibility
     private sealed class GemmaArgumentParser
     {
         private const string GemmaQuote = "<|\"|>";
+        // As deep as the strict JSON reader goes. Deeper nesting is refused rather than recursed into: a
+        // stack overflow cannot be caught and would end the process.
+        private const int MaxDepth = 64;
 
         private readonly string text;
         private int position;
+        private int depth;
 
         private GemmaArgumentParser(string text) => this.text = text;
 
@@ -648,10 +672,15 @@ internal static class GemmaToolCallCompatibility
                 return new JValue(ParseGemmaString());
             if (Peek('"') || Peek('\''))
                 return new JValue(ParseQuotedString());
-            if (Peek('{'))
-                return ParseObjectBody(schema ?? new JObject(), enclosed: true);
-            if (Peek('['))
-                return ParseArray(schema);
+            if (Peek('{') || Peek('['))
+            {
+                if (++depth > MaxDepth) throw Error($"arguments are nested more than {MaxDepth} levels deep");
+                JToken nested = Peek('{')
+                    ? ParseObjectBody(schema ?? new JObject(), enclosed: true)
+                    : ParseArray(schema);
+                depth--;
+                return nested;
+            }
 
             string raw = ReadBareValue(schema, siblingProperties,
                 captureRemainderForSoleString, commaAlwaysSeparates).Trim();
