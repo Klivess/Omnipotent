@@ -1,4 +1,5 @@
 using Newtonsoft.Json;
+using Omnipotent.Services.KliveAgent;
 using Omnipotent.Services.KliveAgent.Models;
 using Omnipotent.Services.KliveAgent.V2;
 
@@ -76,6 +77,24 @@ public sealed class RunAuthorityTests
         var other = await run.Call(V2Tools.CallRoute, """{"method":"POST","path":"/klivechat/send"}""");
         Assert.Null(other.HeldReason);
         Assert.False(other.Success);
+    }
+
+    [Theory]
+    [InlineData("once the backup is finished delete the old one", true)]
+    [InlineData("if the disk is over 90% full clear the temp files", true)]
+    [InlineData("Klives wants you to delete the export", true)]
+    [InlineData("check how full the disk is", false)]
+    [InlineData("Don't rename, delete or move anything, just check the disk", false)]
+    public async Task AFiredTask_MayDoWhatItsInstructionSays(string instruction, bool may)
+    {
+        var now = new DateTime(2026, 12, 22, 9, 0, 0, DateTimeKind.Utc);
+        var task = new AgentScheduledTask { Instruction = instruction, CreatedAt = now.AddDays(-1), DueAtUtc = now.AddHours(-5), RepeatEvery = TimeSpan.FromDays(1) };
+        var run = new Run(KliveAgentScheduler.ComposeFireMessage(task, now), "Scheduler", background: true);
+        var outcome = await run.Call(V2Tools.CallRoute, Delete);
+        Assert.Equal(may, outcome.Success);
+        Assert.Null(outcome.HeldReason);
+        Assert.False(ActionPolicy.AsksToSpend(run.Authority.Goal));
+        Assert.False(ActionPolicy.AsksToMessage(run.Authority.Goal));
     }
 
     [Fact]

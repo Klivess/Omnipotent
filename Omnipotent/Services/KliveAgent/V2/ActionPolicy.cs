@@ -20,7 +20,8 @@ internal sealed record PolicyDecision(PolicyVerdict Verdict, string? Reason)
 /// blocked things he had asked for.
 ///
 /// Asking means an instruction: a clause that starts with the verb ("delete the old logs", "can you sell it"),
-/// not the word anywhere ("how are my orders doing?" asks for nothing). Whose words the goal holds, and what a
+/// not the word anywhere ("how are my orders doing?" asks for nothing), nor one in a question or a ban
+/// (<see cref="InstructionReader"/>). Whose words the goal holds, and what a
 /// "yes" to a held action allows, is <see cref="V2RunAuthority"/>'s part.
 ///
 /// Hard lines that no goal unlocks: writing under the source tree or the server build (he said: no editing
@@ -30,20 +31,6 @@ internal sealed record PolicyDecision(PolicyVerdict Verdict, string? Reason)
 internal static class ActionPolicy
 {
     private const RegexOptions Words = RegexOptions.IgnoreCase | RegexOptions.Compiled;
-
-    // Text he pasted or quoted is not him asking: fenced blocks, ">" lines and quoted passages.
-    private static readonly Regex Quoted = new(@"```[\s\S]*?(?:```|\z)|^[ \t]*>.*$|""[^""\n]*""|“[^”\n]*”", Words | RegexOptions.Multiline);
-    private static readonly Regex ClauseBreak = new(@"[.!?;:]+(?=\s|$)|[\n\r,&]+|\s[-–—]\s|\b(?:and|then|but|also|so|after that|because)\b", Words);
-    private static readonly Regex LeadIn = new(
-        // politeness and phrasing
-        @"^(?:(?:please|pls|plz|kindly|now|just|also|then|so|first|next|finally|actually|immediately|quickly|permanently|completely|fully|ok(?:ay)?|yes|yeah|yep|sure|alright|right|hey|hi|dude|bro|mate|man|kliveagent"
-        + @"|go ahead|go|you can|you may|you should|you must|you need to|you have to|feel free to|why don'?t you|see if you can|if you can|(?:can|could|would|will) (?:you|u)"
-        + @"|i(?:'d| would)? (?:want|need|like) (?:you )?to|i said(?: to)?|i told you to|let'?s|help me(?: to)?|try to|try and|make sure (?:to|you)|remember to|be sure to|(?:it'?s )?time to|need to)\b"
-        // when
-        + @"|(?:every|each) (?:other )?(?:\d+ )?\w+(?: at \S+)?|at (?:\d{1,2}(?::\d\d)?\s*(?:am|pm)?|noon|midnight)\b|in (?:\d+|an?|half an|a few|a couple of) \w+"
-        + @"|(?:tomorrow|today|tonight)(?: (?:morning|afternoon|evening|night))?(?: at \S+)?|on (?:mon|tues|wednes|thurs|fri|satur|sun)days?\b|once (?:a|per) \w+|(?:daily|hourly|weekly|nightly)\b"
-        // with what
-        + @"|(?:use|using|open|go to|log ?in(?:to)?|run|via)\b.{1,80}?\bto\b)[\s,]*", Words);
 
     // After a verb that is also a noun, words that make it the noun ("order history", "sell pressure", "post count").
     private const string NotANoun = @"(?!\s+(?:history|counts?|status(?:es)?|lists?|logs?|values?|rates?|volumes?|sizes?|ids?|numbers?|stats|statistics|flow|details?|limits?|types?|signals?|orders|pressure|side|walls?"
@@ -68,27 +55,9 @@ internal static class ActionPolicy
         + @"|(?:announce|notify|inform|react|broadcast|forward|publish|share)\b|write to (?!(?:the |a |an |my )?(?:files?|disk|logs?|folder|database|db|json|csv|klivecloud)\b)|reach out to\b"
         + @"|write\b.{0,60}\b(?:e-?mail|message|dm|reply)\b.{0,40}\bto\b|(?:start|keep) (?:sending|messaging|posting)\b|(?:get|have)\b(?!.*\bbeen\b)(?!\s+(?:you|they|we|i|it)\b).{1,60}\b(?:sent|posted)\b)", Words);
 
-    /// <summary>Whether a clause of the goal tells KliveAgent to do the thing, rather than mentioning it.</summary>
-    private static bool AsksFor(Regex verb, string? goal)
-    {
-        if (string.IsNullOrWhiteSpace(goal)) return false;
-        foreach (string part in ClauseBreak.Split(Quoted.Replace(goal, " x ")))
-        {
-            string clause = part.Trim(' ', '\t', '*', '(', ')', '[', ']', '\'', '-', '•');
-            while (clause.Length > 0)
-            {
-                if (verb.IsMatch(clause)) return true;
-                var lead = LeadIn.Match(clause);
-                if (!lead.Success || lead.Length == 0) break;
-                clause = clause[lead.Length..].TrimStart();
-            }
-        }
-        return false;
-    }
-
-    internal static bool AsksToDelete(string? goal) => AsksFor(DeleteVerb, goal);
-    internal static bool AsksToSpend(string? goal) => AsksFor(SpendVerb, goal);
-    internal static bool AsksToMessage(string? goal) => AsksFor(MessageVerb, goal);
+    internal static bool AsksToDelete(string? goal) => InstructionReader.AsksFor(DeleteVerb, goal);
+    internal static bool AsksToSpend(string? goal) => InstructionReader.AsksFor(SpendVerb, goal);
+    internal static bool AsksToMessage(string? goal) => InstructionReader.AsksFor(MessageVerb, goal);
 
     /// <summary>For a route call, from the route's safety class and the goal's words.</summary>
     public static PolicyDecision ForRoute(RouteEntry route, string goal)
@@ -140,12 +109,18 @@ internal static class ActionPolicy
         @"\b(SendMessage(?!ToKlives\b)\w*|CreateReplyAsync|SendDirectMessage\w*|SendEmail\w*|PostMessage\w*|CreateMessageAsync|SendAsync)\s*\(",
         RegexOptions.Compiled);
 
-    // What names Omnipotent's checkout: its source and project files (relative or absolute), the server build
-    // (except its data folder), git's own folder and hook settings (the next elevated deploy runs those), the
-    // deploy script, and the checkout as the running server finds it.
+    // What names Omnipotent's checkout: its source and project files (relative or absolute), the projects beside it,
+    // the build settings at its root, the server build (except its data folder), git's own folder and hook settings
+    // (the next elevated deploy runs those), the deploy script, and the checkout as the running server finds it.
+    // A name too common to refuse everywhere counts only as a relative path; CheckoutRoot has the absolute one.
+    private const string Relative = @"(?<![\\/\w.:-])(?:\.[\\/]+)?";
     private static readonly Regex SourcePath = new(
-        @"\bOmnipotent[\\/]+(Services|Klives Management|Service Manager|Properties|Omnipotent\.csproj)\b|\bOmnipotent\.(csproj|sln)\b|\bserverBuild\b(?![\\/]+SavedData\b)"
-        + @"|\.git[\\/]|\bcore\.(hooksPath|fsmonitor|sshCommand|editor|pager)\b|\bSyncAndStartOmnipotent\b|\bDirectory\.Build\.(props|targets)\b|\bOmnipotentProcessMonitor[\\/]|\bCodebaseDirectory\b", Words);
+        @"\bOmnipotent[\\/]+(?:Data_Handling|Klives Management|Logging|Properties|Resources|Service Manager|Services|Threading)\b|\bOmnipotent\.(?:csproj|sln)\b|\bserverBuild\b(?![\\/]+SavedData\b)"
+        + @"|\bOmnipotent[\\/]+(?![^\s""']*\bSavedData\b)[^\s""'`;|<>]*\.(?:cs|csproj|props|targets|resx|manifest|ruleset|pubxml|rsp|user|luau|ico)\b"
+        + @"|" + Relative + @"Omnipotent[\\/]+(?=[""'\s;|&)]|$)|\b(?:cd|chdir|sl|pushd|Set-Location|Push-Location)\s+[""']?(?:\.[\\/]+)?Omnipotent(?:ProcessMonitor|\.Tests)?\b"
+        + @"|\bOmnipotentProcessMonitor[\\/]|\bOmnipotent\.Tests[\\/]|" + Relative + @"KliveLink(?:\.\w+)?[\\/]"
+        + @"|\bNuGet\.Config\b|\bDirectory\.(?:Build|Packages)\.(?:props|targets|rsp)\b|" + Relative + @"(?:global\.json|app\.manifest|\.editorconfig|\.globalconfig|\.gitattributes|\.gitmodules)\b"
+        + @"|\.git[\\/]|\bcore\.(?:hooksPath|fsmonitor|sshCommand|editor|pager)\b|\bSyncAndStartOmnipotent\b|\bCodebaseDirectory\b", Words | RegexOptions.Multiline);
     private const string GitWrites = @"\bgit(?:\s+-[cC]\s+(?:""[^""]*""|'[^']*'|\S+)|\s+--[\w-]+(?:=\S+)?)*\s+(?:commit|push|checkout|reset|apply|pull|merge|am|stash(?!\s+(?:list|show))|clean|restore|switch|rebase|cherry-pick|update-index|update-ref|config(?!\s+(?:--global\s+|--local\s+)?(?:--get\S*|--list|-l|get|list)\b))\b";
     private static readonly Regex WriteOperation = new(
         @"\b(WriteAll\w*|AppendAll\w*|File\.(Create|Move|Copy|Replace|Delete|Open(?!Read|Text)|SetAttributes)\w*|Directory\.(Move|Delete|CreateDirectory)|StreamWriter|FileStream|ZipFile\.Extract\w*|ExtractToDirectory"
