@@ -52,8 +52,17 @@ namespace Omnipotent.Services.KliveAgent
             }
         }
 
+        /// <summary>The run whose tool or script is saving, so that everything it saves is marked once it holds outside
+        /// text, a script's call to this store included.</summary>
+        internal static readonly AsyncLocal<ScriptGlobals> SavingFor = new();
+
         public async Task<AgentMemoryEntry> SaveMemoryAsync(string content, string[] tags = null, string source = "agent", int importance = 1, string memoryType = "general", string title = null)
         {
+            if (SavingFor.Value is { ReadOutside: true } && !string.IsNullOrWhiteSpace(content))
+            {
+                (content, tags) = V2.V2Knowledge.Unreviewed(content, tags, title);
+                (memoryType, title) = (V2.V2Knowledge.UnreviewedTag, null);
+            }
             if (!cacheLoaded) await LoadCacheAsync();
             int clampedImportance = Math.Clamp(importance, 1, 5);
             var newTags = tags?.ToList() ?? new List<string>();
@@ -319,8 +328,8 @@ namespace Omnipotent.Services.KliveAgent
             int maxShortcuts = 4,
             int maxTokens = KliveAgentContextBudget.MemoryBudget)
         {
-            var shortcuts = await GetShortcutsAsync(conversationContext, maxShortcuts);
             // What a run that read outside content noted is not put in front of the model unasked; recall still finds it, labelled.
+            var shortcuts = (await GetShortcutsAsync(conversationContext)).Where(m => !V2.V2Knowledge.IsUnreviewed(m)).Take(maxShortcuts);
             var relevant = (await RecallMemoriesAsync(conversationContext, int.MaxValue))
                 .Where(m => !V2.V2Knowledge.IsUnreviewed(m)).Take(maxMemories);
             var regularMemories = relevant.Where(m => m.MemoryType != "shortcut").ToList();

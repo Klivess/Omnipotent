@@ -84,6 +84,13 @@ namespace Omnipotent.Services.KliveAgent
         /// run was given that.</summary>
         internal bool SkipsUnasked { get; set; }
 
+        /// <summary>Set by v1's brain once text other people may have written has reached the run (it read some, files came
+        /// with it, or the request isn't Klives's own): what it saves from then on is marked unreviewed, as v2 does.</summary>
+        internal bool ReadOutside { get; set; }
+
+        internal const string SavedUnreviewed = "Saved as unreviewed: this run read outside content or wasn't Klives's own request, so it isn't put in later "
+            + "prompts unless Klives adds it to memory himself. recall_memories still finds it.";
+
         /// <summary>
         /// Calls an Omnipotent route as Klives: <c>var r = await Route("GET", "/api/omnitrader/deployments");</c>
         /// then <c>r.Json</c>, <c>r.Text</c>, <c>r.Status</c>. Only registered routes; deleting data, moving money and
@@ -96,6 +103,7 @@ namespace Omnipotent.Services.KliveAgent
             string verb = (method ?? "GET").Trim().ToUpperInvariant();
             var route = catalog.Route(verb, path)
                         ?? throw new InvalidOperationException($"No route {verb} {path}. Closest: {string.Join(", ", catalog.NearRoutes(path))}.");
+            if (ReadOutside && KliveAgentOutsideContent.IsMemoryAddRoute(verb, path)) throw new InvalidOperationException(KliveAgentOutsideContent.SaveItYourself);
             var decision = V2.ActionPolicy.ForRoute(route, Authority?.AllowedNow ?? V2.ActionKinds.None);
             if (decision.Verdict != V2.PolicyVerdict.Allow)
                 throw new InvalidOperationException(decision.Verdict == V2.PolicyVerdict.Refuse || Authority == null ? $"{route.Id} was not called: {decision.Reason}."
@@ -1259,9 +1267,18 @@ namespace Omnipotent.Services.KliveAgent
         /// <summary>Save a persistent memory entry so you can recall it in future conversations. Returns the memory id.</summary>
         public async Task<string> SaveMemory(string content, string[]? tags = null, int importance = 1)
         {
-            var entry = await agentService.Memory.SaveMemoryAsync(content, tags ?? Array.Empty<string>(), "agent", importance, "general");
+            var (id, unreviewed) = await SaveNoteAsync(content, tags, importance);
+            if (unreviewed) Log(SavedUnreviewed);
+            return id;
+        }
+
+        /// <summary>Saves a memory or a shortcut, and says whether it was marked unreviewed.</summary>
+        internal async Task<(string Id, bool Unreviewed)> SaveNoteAsync(string content, string[]? tags, int importance, bool shortcut = false, string? title = null)
+        {
+            KliveAgentMemory.SavingFor.Value = this;
+            var entry = await agentService.Memory.SaveMemoryAsync(content, tags ?? Array.Empty<string>(), "agent", importance, shortcut ? "shortcut" : "general", title);
             agentService.Stats?.RecordMemoryActivity(saves: 1, recalls: 0);
-            return entry?.Id ?? string.Empty;
+            return (entry?.Id ?? string.Empty, entry != null && V2.V2Knowledge.IsUnreviewed(entry));
         }
 
         /// <summary>
@@ -1274,9 +1291,9 @@ namespace Omnipotent.Services.KliveAgent
         /// </summary>
         public async Task<string> SaveShortcut(string title, string content, string[]? tags = null)
         {
-            var entry = await agentService.Memory.SaveMemoryAsync(content, tags ?? Array.Empty<string>(), "agent", 5, "shortcut", title);
-            agentService.Stats?.RecordMemoryActivity(saves: 1, recalls: 0);
-            return entry?.Id ?? string.Empty;
+            var (id, unreviewed) = await SaveNoteAsync(content, tags, 5, shortcut: true, title);
+            if (unreviewed) Log(SavedUnreviewed);
+            return id;
         }
 
         /// <summary>List all saved shortcuts.</summary>
@@ -1438,7 +1455,7 @@ namespace Omnipotent.Services.KliveAgent
         /// <summary>Spawn a long-running background task with its own script.</summary>
         public string SpawnBackgroundTask(string description, string code)
         {
-            return agentService.BackgroundTasks.SpawnTask(description, code, Authority);
+            return agentService.BackgroundTasks.SpawnTask(description, code, Authority, ReadOutside);
         }
 
         // ── Utilities ──

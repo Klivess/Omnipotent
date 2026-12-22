@@ -7,11 +7,18 @@ using Omnipotent.Services.ServiceTools;
 namespace Omnipotent.Services.KliveAgent.V2;
 
 /// <summary>What waits for Klives's yes: the exact call the policy held, or (no tool) a question the agent asked
-/// him, whose reason is one of <see cref="ActionPolicy.AskReasons"/>.</summary>
+/// him, whose reason is one of <see cref="ActionPolicy.AskReasons"/> and whose args name the action where known.</summary>
 internal sealed record HeldAction(string? Tool, string Args, string Reason)
 {
-    /// <summary>The same held action as a question about its kind, for v1, whose tools have other names than v2's.</summary>
-    public HeldAction AsQuestion() => Tool == null ? this : new(null, "", V2RunAuthority.CategoryOf(Reason) ?? Reason);
+    /// <summary>The held action as the engine hearing his answer can use it: the exact call where that engine has the tool
+    /// (the two have different ones), else a question about its kind that names the call.</summary>
+    public HeldAction For(bool v2)
+    {
+        bool v2sTool = V2Tools.Definitions.Any(t => t.function.name == Tool);
+        return Tool == null || v2sTool == v2 && (v2 || Args.Length <= V2RunAuthority.MaxShownArgs) ? this : AsQuestion();
+    }
+
+    private HeldAction AsQuestion() => new(null, $"{Tool} {(Args.Length <= 500 ? Args : Args[..500] + "… (cut here)")}", V2RunAuthority.CategoryOf(Reason) ?? Reason);
 }
 
 /// <summary>
@@ -43,6 +50,7 @@ internal sealed class V2RunAuthority
     private bool pointedAtApproval;
     private string? approvedQuestion, approvedKind;
     private ActionKinds approvedKindAllows;
+    private HeldAction? heldNow;
 
     public V2RunAuthority(AgentConversation? conversation, string message, string? sender, bool background,
         Func<string?, bool> isKlives, Action<HeldAction> hold, AgentScheduledTask? task = null, bool researchOnly = false)
@@ -125,6 +133,7 @@ internal sealed class V2RunAuthority
         {
             if (!his) return null;
             klivesIsHere = true;
+            heldNow = null;   // his message answered it or dropped it
             var (approves, rest) = held == null ? (false, message) : ReadYes(message);
             // "yes, delete it" approves the held delete; read as a request it would allow every other one too.
             var asks = ActionWords.Typed(rest);
@@ -134,15 +143,16 @@ internal sealed class V2RunAuthority
             {
                 if (!KindsOf.ContainsKey(held.Reason)) return null;   // a code or a human check: his answer is the thing itself
                 approvedQuestion = held.Reason;
-                return "[Klives said yes to your question. Do that action now, as one call; it is approved for that action only.]";
+                return $"[Klives said yes to your question{(held.Args.Length > 0 ? ", which was about: " + held.Args : "")}. Do that action now, as one call; it is approved for that action only.]";
             }
             approvedCall = held;
+            pointedAtApproval = false;
             return $"[Klives approved this one call, once: {held.Tool} {(held.Args.Length <= MaxShownArgs ? held.Args : held.Args[..500] + "… (cut here)")}\n"
                 + (held.Args.Length <= MaxShownArgs ? "Make exactly that call now." : $"Call {held.Tool} with {{\"approved\":true}} and no other argument to run it exactly as he approved it.") + "]";
         }
     }
 
-    private const int MaxShownArgs = 6_000;
+    internal const int MaxShownArgs = 6_000;
 
     // ── Calls ──
 
@@ -225,25 +235,60 @@ internal sealed class V2RunAuthority
     /// <summary>
     /// v1's check of a call Klives's request didn't ask for, in a conversation that keeps v2's holds: null when his
     /// yes covers it, else what to tell the model. Without him there to ask, the action is left out as usual.
+    /// His yes to a held call covers that exact call, once. It is spent only when <paramref name="starts"/> (the
+    /// call runs now), and then <see cref="InApprovedCall"/> holds for what the caller does next.
     /// </summary>
-    public string? HoldForKlives(string tool, string? args, string action, string reason)
+    public string? HoldForKlives(string tool, string? args, string action, string reason, bool starts = true)
     {
         string? category = CategoryOf(reason);
         lock (gate)
         {
-            if (approvedKind != null && approvedKind == KindOf(tool, args)) return null;
+            if (approvedCall is { } approved && approved.Tool == tool && Same(approved.Args, args))
+            {
+                if (!starts) return null;
+                approvedCall = null;
+                granted.Value = ActionKinds.All;
+                return null;
+            }
+            if (approvedKind != null && approvedKind == KindOf(tool, args))
+            {
+                if (starts) granted.Value = approvedKindAllows;
+                return null;
+            }
             if (approvedQuestion != null && approvedQuestion == category)
             {
+                if (!starts) return null;
                 approvedQuestion = null;
                 approvedKind = KindOf(tool, args);
+                granted.Value = approvedKindAllows = KindsOf[category!];
                 return null;
+            }
+            // Anything else would only ask him again while the call he approved waits.
+            if (approvedCall is { } waiting && !pointedAtApproval && (waiting.Tool == tool || CategoryOf(waiting.Reason) == category))
+            {
+                pointedAtApproval = true;
+                return $"Not run: this isn't the exact call Klives approved. Make that one, unchanged: {waiting.Tool} {waiting.Args}";
             }
         }
         if (!KlivesWaits) return Skip(action, reason);
-        hold(new HeldAction(null, "", category ?? reason));
+        lock (gate)
+        {
+            // His yes goes to one call, so it must be the one the answer asks him about.
+            if (heldNow is { } first && !(first.Tool == tool && Same(first.Args, args)))
+                return $"Not run: {reason}. Another action already waits for Klives's yes: {first.Tool} {(first.Args.Length <= 500 ? first.Args : first.Args[..500] + "…")}. "
+                    + "Ask him about that one, and say that this one is left to do after it.";
+            heldNow = new HeldAction(tool, args ?? "{}", reason);
+            hold(heldNow);
+        }
         return $"Not run: {reason}. Do the rest of the request, then end your answer by telling Klives exactly what this would do and asking whether to go ahead. "
             + "Don't try it another way. When he says yes, make this same call.";
     }
+
+    /// <summary>Whether the call being made is one Klives said yes to, so nothing asks him about it again.</summary>
+    public bool InApprovedCall => granted.Value != ActionKinds.None;
+
+    /// <summary>v1: a new call starts, and nothing is approved for it yet.</summary>
+    public void BeginCall() => granted.Value = ActionKinds.None;
 
     // ── What an unattended run left out ──
 

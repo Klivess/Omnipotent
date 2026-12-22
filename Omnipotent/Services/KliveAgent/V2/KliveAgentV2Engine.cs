@@ -108,7 +108,7 @@ internal sealed class KliveAgentV2Engine
             held => runtime.RecordHeld(conversation.ConversationId, held), runControl?.FiredTask, toolProfile == KliveAgentToolProfile.Research);
         string? approval = HearKlives(senderName, userMessage, first: true);
         string? HearKlives(string? sender, string text, bool first = false) =>
-            IsKlives(sender) ? authority.Hear(sender, text, runtime.TakeHeld(conversation.ConversationId), first) : null;
+            IsKlives(sender) ? authority.Hear(sender, text, runtime.TakeHeld(conversation.ConversationId)?.For(v2: true), first) : null;
 
         ScriptGlobals globals;
         KliveAgentScriptEngine.ScriptExecutionSession? scripts = null;

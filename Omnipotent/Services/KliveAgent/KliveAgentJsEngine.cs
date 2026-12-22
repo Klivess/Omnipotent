@@ -188,6 +188,7 @@ public sealed class KliveAgentJsSession
         var result = new AgentScriptResult { Code = code, ColdStart = !ran };
         var total = Stopwatch.StartNew();
         var stop = globals.CancellationToken;
+        KliveAgentMemory.SavingFor.Value = globals;   // for this script only: set in an async method, it ends with it
 
         AgentScriptResult Finish(string? failureKind, string? error = null)
         {

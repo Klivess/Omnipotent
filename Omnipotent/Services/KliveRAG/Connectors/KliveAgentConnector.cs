@@ -111,6 +111,8 @@ namespace Omnipotent.Services.KliveRAG.Connectors
                 }
                 if (read == ReadResult.Missing) continue;
                 if (mem == null || string.IsNullOrWhiteSpace(mem.Content)) continue;
+                // Knowledge search feeds prompts unasked; what a run noted from outside content stays out of them.
+                if (KliveAgent.V2.V2Knowledge.IsUnreviewed(mem)) continue;
                 presentDocIds.Add($"agentmem:{mem.Id}");
 
                 if (mtime > watermark)

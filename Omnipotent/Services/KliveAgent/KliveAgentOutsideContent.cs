@@ -183,6 +183,49 @@ internal static class KliveAgentOutsideContent
     /// <summary>Whether a script's text reads the web or KliveMail.</summary>
     internal static bool ScriptMayReadOutside(string? code) => ScriptReadsOutside.IsMatch(code ?? string.Empty);
 
+    private static readonly Regex FetchesFromTheWeb = new(
+        @"\b(iwr|irm|curl|wget|Invoke-WebRequest|Invoke-RestMethod|Start-BitsTransfer|DownloadString|DownloadFile|WebClient)\b",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex ScriptSearchesKnowledge = new(@"\b(SearchKnowledge|ReadKnowledgeDoc)\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    /// <summary>
+    /// Whether a call can bring in text other people wrote, so that what the run saves afterwards is unreviewed. Wider
+    /// than <see cref="IsOutsideSource"/>, whose results are fenced: also a command that fetches from the web, the
+    /// knowledge search (it covers messages and cached pages), and a service or route that reads such text, judged as v2 does.
+    /// </summary>
+    internal static bool BringsOutsideText(string tool, string? argsJson)
+    {
+        if (tool == "start_background_tool") return InnerTool(argsJson) is { } inner && BringsOutsideText(inner.Name, inner.Args);
+        if (IsOutsideSource(tool, argsJson) || tool is "search_knowledge" or "read_knowledge_doc" or "request_human") return true;
+        if (tool.StartsWith("computer_", StringComparison.Ordinal)) return IsScreenReadingTool(tool);
+        if (tool is "run_powershell" or "run_bash") return FetchesFromTheWeb.IsMatch(ReadString(argsJson, "script") ?? ReadString(argsJson, "command") ?? "");
+        if (tool is "execute_js" or "wait_for") return ScriptBringsOutsideText(ReadString(argsJson, tool == "wait_for" ? "check" : "code"));
+        if (!KliveAgentServiceTools.IsParallelSafe(tool, argsJson)) return false;   // not a service call, or one that changes something
+        string Arg(string name) => ReadString(argsJson, name) ?? "";
+        if (tool == OmniToolCatalog.UniversalApiTool)
+            return V2.V2ToolRunner.ReadsOutside(V2.V2Tools.CallRoute, new JObject { ["path"] = Arg("path") });
+        if (tool == OmniToolCatalog.UniversalServiceTool)
+            return string.Equals(Arg("op"), "call", StringComparison.OrdinalIgnoreCase)
+                   && V2.V2ToolRunner.ReadsOutside(V2.V2Tools.ServiceOp, new JObject { ["service"] = Arg("service"), ["op"] = Arg("method") });
+        return V2.V2ToolRunner.ReadsOutside(V2.V2Tools.ServiceOp, new JObject { ["service"] = tool, ["op"] = Arg("op") });
+    }
+
+    /// <summary>The same for a script's text.</summary>
+    internal static bool ScriptBringsOutsideText(string? code) =>
+        ScriptMayReadOutside(code) || FetchesFromTheWeb.IsMatch(code ?? "") || ScriptSearchesKnowledge.IsMatch(code ?? "");
+
+    /// <summary>Whether a result shows outside text that was read earlier: a fenced page collected from a background job,
+    /// or a memory that was itself saved unreviewed.</summary>
+    internal static bool ShowsOutsideText(string? result) =>
+        result != null && (result.Contains("<<<outside-", StringComparison.Ordinal) || result.Contains(V2.V2Knowledge.UnreviewedLabel, StringComparison.Ordinal));
+
+    /// <summary>The route that saves a memory as Klives's own, which a run that read outside content doesn't use.</summary>
+    internal static bool IsMemoryAddRoute(string? method, string? path) =>
+        !string.Equals(method?.Trim(), "GET", StringComparison.OrdinalIgnoreCase)
+        && KliveAgentServiceTools.RoutePathOf(path).Equals("/kliveagent/memories/add", StringComparison.OrdinalIgnoreCase);
+
+    internal const string SaveItYourself = "Not called: this route saves a memory as Klives's own. Save yours with save_memory (SaveMemory in a script).";
+
     private static string NewMarker() => Convert.ToHexString(RandomNumberGenerator.GetBytes(4)).ToLowerInvariant();
 
     private static string Wrap(string id, string? text, int maxTokens) =>

@@ -61,6 +61,78 @@ public class KliveAgentRunTests
     }
 
     [Fact]
+    public async Task WithTalkAttached_AYesAllowsTheCallHeHeardAbout_AndNoOther()
+    {
+        using var bench = await AgentBench.StartAsync("v2");
+        var (_, conversation, file, delete) = Spoken(bench);
+        string other = bench.File("backups.txt");
+        System.IO.File.WriteAllText(other, "x");
+        (string, object) deleteOther = ("run_powershell", new { script = $"Remove-Item -LiteralPath '{other}'" });
+
+        // A second action is not held over the first: his yes goes to the one he is asked about.
+        bench.Model.Say("", delete).Say("", deleteOther).Say("It would delete keep.txt. Shall I?");
+        await bench.Agent.RunDurableAsync("how full is the disk?", conversation, "Klives", background: false).WaitAsync(Limit);
+        Assert.Contains("already waits for Klives's yes", bench.Model.Results.Last().Result);
+
+        bench.Model.Say("", deleteOther).Say("", delete).Say("", delete, deleteOther).Say("Deleted keep.txt.");
+        await bench.Agent.RunDurableAsync("yes", conversation, "Klives", background: false).WaitAsync(Limit);
+        Assert.Contains("Klives approved this one call, once: run_powershell", bench.Model.Prompt);
+        var results = bench.Model.Results.TakeLast(4).Select(r => Bare(r.Result)).ToList();
+        Assert.StartsWith("Not run: this isn't the exact call Klives approved. Make that one, unchanged: run_powershell", results[0]);
+        Assert.Contains("keep.txt", results[0]);
+        Assert.StartsWith("exit 0", results[1]);
+        Assert.StartsWith("Not run:", results[2]);   // once
+        Assert.StartsWith("Not run:", results[3]);
+        Assert.False(File.Exists(file));
+        Assert.True(File.Exists(other));
+    }
+
+    private static V2RunAuthority Heard(string message, HeldAction? held, Action<HeldAction> hold)
+    {
+        var run = new V2RunAuthority(null, message, "Klives", background: false, name => name == "Klives", hold);
+        run.Hear("Klives", message, held, first: true);
+        return run;
+    }
+
+    [Fact]
+    public void AYes_IsSpentWhenTheCallStarts_NotWhenItIsOnlyChecked()
+    {
+        const string reason = "it deletes data, and the request didn't ask for that";
+        const string script = """{"code":"await Route('POST', '/klivecloud/item/delete')"}""";
+        HeldAction? held = null;
+        Assert.StartsWith("Not run:", Heard("look", null, h => held = h).HoldForKlives("execute_js", script, "x", reason));
+        Assert.Equal(new HeldAction("execute_js", script, reason), held);
+
+        var run = Heard("yes", held!.For(v2: false), _ => { });
+        Assert.Null(run.HoldForKlives("execute_js", script, "x", reason, starts: false));
+        Assert.False(run.InApprovedCall);
+        Assert.Null(run.HoldForKlives("execute_js", script.Replace("}", ""","timeoutSeconds":60}"""), "x", reason));
+        Assert.Equal(ActionKinds.All, run.AllowedNow);   // the script's own route call is part of what he approved
+        run.BeginCall();
+        Assert.Equal(ActionKinds.None, run.AllowedNow);
+        Assert.NotNull(run.HoldForKlives("execute_js", script, "x", reason));
+    }
+
+    [Fact]
+    public void AHeldCall_BecomesAQuestion_OnlyWhereItCannotBeMadeExactly()
+    {
+        const string reason = "it deletes data, and the request didn't ask for that";
+        var shell = new HeldAction("run_powershell", """{"script":"Remove-Item a.log"}""", reason);
+        var route = new HeldAction(V2Tools.CallRoute, """{"method":"POST","path":"/x/delete"}""", reason);
+        var tooLong = new HeldAction("execute_js", "{\"code\":\"" + new string('a', 7000) + "\"}", reason);
+        Assert.Same(shell, shell.For(v2: false));
+        Assert.Same(route, route.For(v2: true));
+        foreach (var question in new[] { shell.For(v2: true), route.For(v2: false), tooLong.For(v2: false) })
+        {
+            Assert.Null(question.Tool);
+            Assert.Equal("delete", question.Reason);
+        }
+        Assert.Contains("a.log", new V2RunAuthority(null, "yes", "Klives", false, _ => true, _ => { }).Hear("Klives", "yes", shell.For(v2: true)));
+        var asked = new HeldAction(null, "", "delete");
+        Assert.Same(asked, asked.For(v2: false));
+    }
+
+    [Fact]
     public async Task WithTalkAttached_AV1Conversation_WorksAsItDid()
     {
         using var bench = await AgentBench.StartAsync("v1");

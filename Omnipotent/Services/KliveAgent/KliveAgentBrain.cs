@@ -977,6 +977,9 @@ namespace Omnipotent.Services.KliveAgent
                 var bridge = globals.AgentService?.ServiceTools;
                 if (bridge == null)
                     return $"'{toolName}' is unavailable: the agent is still starting up. Try again in a moment.";
+                if (globals.ReadOutside && toolName == ServiceTools.OmniToolCatalog.UniversalApiTool
+                    && KliveAgentOutsideContent.IsMemoryAddRoute(KliveAgentOutsideContent.ReadString(argsJson, "method"), KliveAgentOutsideContent.ReadString(argsJson, "path")))
+                    return KliveAgentOutsideContent.SaveItYourself;
                 // Route and service results can carry a decrypted value (/accounts/secret's "value", a settings
                 // getter); the formatter only redacts fields named like credentials.
                 var bridged = MaskForModel(globals, await bridge.DispatchAsync(toolName, argsJson, globals.CancellationToken,
@@ -1179,15 +1182,15 @@ namespace Omnipotent.Services.KliveAgent
                 {
                     var content = Str("content");
                     if (string.IsNullOrWhiteSpace(content)) return "Error: 'content' is required.";
-                    var id = await globals.SaveMemory(content, Strs("tags"), IntOr("importance", 1));
-                    return $"Saved memory {id} at {Data_Handling.TemporalFormat.NowStamp()}.";
+                    var (id, unreviewed) = await globals.SaveNoteAsync(content, Strs("tags"), IntOr("importance", 1));
+                    return $"Saved memory {id} at {Data_Handling.TemporalFormat.NowStamp()}." + (unreviewed ? " " + ScriptGlobals.SavedUnreviewed : "");
                 }
                 case "save_shortcut":
                 {
                     var title = Str("title"); var content = Str("content");
                     if (string.IsNullOrWhiteSpace(title) || string.IsNullOrWhiteSpace(content)) return "Error: 'title' and 'content' are both required.";
-                    var id = await globals.SaveShortcut(title, content, Strs("tags"));
-                    return $"Saved shortcut {id} at {Data_Handling.TemporalFormat.NowStamp()}.";
+                    var (id, unreviewed) = await globals.SaveNoteAsync(content, Strs("tags"), 5, shortcut: true, title);
+                    return $"Saved shortcut {id} at {Data_Handling.TemporalFormat.NowStamp()}." + (unreviewed ? " " + ScriptGlobals.SavedUnreviewed : "");
                 }
                 case "get_shortcuts":
                     return await globals.GetShortcuts();
@@ -1768,7 +1771,7 @@ namespace Omnipotent.Services.KliveAgent
             var agent = globals.AgentService;
             var cancel = CancellationTokenSource.CreateLinkedTokenSource(globals.CancellationToken);
             if (!KliveAgentToolSpeed.IsWaitingTool(tool)) cancel.CancelAfter(BackgroundJobCeiling);
-            var jobGlobals = new ScriptGlobals(agent, cancel.Token) { ConversationId = globals.ConversationId, RunLedger = globals.RunLedger, Authority = globals.Authority, SkipsUnasked = globals.SkipsUnasked };
+            var jobGlobals = new ScriptGlobals(agent, cancel.Token) { ConversationId = globals.ConversationId, RunLedger = globals.RunLedger, Authority = globals.Authority, SkipsUnasked = globals.SkipsUnasked, ReadOutside = globals.ReadOutside };
             var timer = System.Diagnostics.Stopwatch.StartNew();
             var work = Task.Run(() => RunNativeToolAsync(jobGlobals, tool, innerArgs));
             var job = globals.ToolJobs.Add(tool, innerArgs, work, DateTime.UtcNow, moved: false, cancel);
@@ -1943,7 +1946,7 @@ namespace Omnipotent.Services.KliveAgent
         /// is orchestrated here on the native-tool path.
         /// </summary>
         private async Task<(bool ok, string text)> RunWaitForAsync(string? argsJson, KliveAgentComputerTarget computerTarget,
-            CancellationToken ct, Action<string> heartbeat)
+            CancellationToken ct, Action<string> heartbeat, bool readOutside)
         {
             System.Text.Json.JsonElement a;
             try
@@ -1992,7 +1995,7 @@ namespace Omnipotent.Services.KliveAgent
 
             // Probe via a DEDICATED throwaway script session so it can't pollute the agent's main session.
             KliveAgentJsSession? probe =
-                string.IsNullOrWhiteSpace(check) ? null : jsEngine.CreateSession(new ScriptGlobals(agentService, ct));
+                string.IsNullOrWhiteSpace(check) ? null : jsEngine.CreateSession(new ScriptGlobals(agentService, ct) { ReadOutside = readOutside });
             using var http = string.IsNullOrWhiteSpace(url) ? null : new System.Net.Http.HttpClient { Timeout = TimeSpan.FromSeconds(25) };
 
             async Task<string> Observe()
@@ -2268,6 +2271,10 @@ namespace Omnipotent.Services.KliveAgent
                 // after a compaction, and a continuation after a restart starts from them.
                 var ledger = runControl?.Ledger ?? new AgentRunLedger();
                 sharedGlobals.RunLedger = ledger;
+                // What came with the request: files, someone else's words, or the notes of the run it continues. A continued
+                // spoken session still shows the model what the turn before it read.
+                sharedGlobals.ReadOutside = messageAttachments is { Count: > 0 } || !agentService.V2Engine.IsKlives(senderName) || !ledger.IsEmpty
+                    || continueTalk && sharedGlobals.ReadOutside;
                 int ledgerVersionSent = ledger.Version;
                 bool ledgerDue = false;
                 bool ledgerNudged = false;
@@ -2286,22 +2293,25 @@ namespace Omnipotent.Services.KliveAgent
                 bool keepsV2Holds = !background && await agentService.PrefersV2EngineAsync(conversation.ConversationId);
                 string? HearKlives(string? sender, string text, bool first = false) =>
                     permission.Hear(sender, text, keepsV2Holds && agentService.V2Engine.IsKlives(sender)
-                        ? agentService.V2.TakeHeld(conversation.ConversationId)?.AsQuestion() : null, first);
+                        ? agentService.V2.TakeHeld(conversation.ConversationId)?.For(v2: false) : null, first);
                 string? approvedNote = keepsV2Holds ? HearKlives(senderName, userMessage, first: true) : null;
                 var outsideReads = new KliveAgentOutsideReads();
                 bool scriptsReadOutside = false;
                 // Before a call runs: null when this run may make it, else the refusal the model is given. A call
                 // Klives may want to look at afterwards goes into the run's activity and the service log, and runs.
-                string? AdmitCall(string tool, string? args, int step)
+                // With starts false the call is only checked: a yes of his to it stays unspent.
+                string? AdmitCall(string tool, string? args, int step, bool starts = true)
                 {
+                    permission.BeginCall();
                     if (KliveAgentToolProfiles.Refusal(toolProfile, tool, args) is { } refusal) return refusal;
                     if (skipsUnasked && UnattendedRefusal(tool, args, permission.Allowed, conversation.ConversationId, agentService.ServiceTools,
                             agentService.Scheduler?.ListActive()) is { } unasked)
                         return permission.Skip(KliveAgentOutsideContent.Preview(tool, args), unasked);
                     if (keepsV2Holds && UnattendedRefusal(tool, args, permission.Allowed, conversation.ConversationId, agentService.ServiceTools,
                             agentService.Scheduler?.ListActive()) is { } unaskedNow
-                        && permission.HoldForKlives(tool, args, KliveAgentOutsideContent.Preview(tool, args), unaskedNow) is { } held)
+                        && permission.HoldForKlives(tool, args, KliveAgentOutsideContent.Preview(tool, args), unaskedNow, starts) is { } held)
                         return held;
+                    if (starts && KliveAgentOutsideContent.BringsOutsideText(tool, args)) sharedGlobals.ReadOutside = true;
                     foreach (string? note in new[] { PolicyNote(tool, args, permission.Allowed), outsideReads.Describe(tool, args) })
                     {
                         if (note == null) continue;
@@ -2626,6 +2636,7 @@ namespace Omnipotent.Services.KliveAgent
                         guidance.AppendLine(
                             $"[{Data_Handling.TemporalFormat.StampMinute(steering.CreatedAt)}] {steering.SenderName}: {steering.Message}");
                         approved = HearKlives(steering.SenderName, steering.Message) ?? approved;
+                        if (!agentService.V2Engine.IsKlives(steering.SenderName)) sharedGlobals.ReadOutside = true;
                         try { onSteeringApplied?.Invoke(steering); } catch { }
                         ReportProgress("steering", "_...applying new guidance_", new AgentActivityEvent
                         {
@@ -2779,15 +2790,14 @@ namespace Omnipotent.Services.KliveAgent
                     {
                         var speed = agentService.ToolSpeed;
 
-                        if (AdmitCall(name, content, iteration + 1) is { } notAdmitted) return (false, notAdmitted);
-                        if (KliveAgentOutsideContent.IsOutsideSource(name, content))
-                            outsideReads.NoteRead(KliveAgentOutsideContent.SourceLabel(name, content));
-
                         // A tool the record says hangs, when a much faster tool does the same job: say so
                         // instead of running it, once. The model may know better, so a second call runs.
-                        if (settings.ToolSpeedGate && speed?.GateAdvice(name, content) is { } advice
-                            && speedGated.TryAdd(name + " " + KliveAgentToolSpeed.OperationKey(name, content), 0))
-                            return (false, advice);
+                        string? advice = settings.ToolSpeedGate && speed?.GateAdvice(name, content) is { } slow
+                            && speedGated.TryAdd(name + " " + KliveAgentToolSpeed.OperationKey(name, content), 0) ? slow : null;
+                        if (AdmitCall(name, content, iteration + 1, starts: advice == null) is { } notAdmitted) return (false, notAdmitted);
+                        if (advice != null) return (false, advice);
+                        if (KliveAgentOutsideContent.IsOutsideSource(name, content))
+                            outsideReads.NoteRead(KliveAgentOutsideContent.SourceLabel(name, content));
 
                         var toolTimer = System.Diagnostics.Stopwatch.StartNew();
                         var startedUtc = DateTime.UtcNow;
@@ -2795,9 +2805,11 @@ namespace Omnipotent.Services.KliveAgent
                         bool moved = false, stopped = false;
                         // An irreversible operation waits for Klives' approval inside the call, so its time
                         // is his, not the tool's: it gets the whole deadline and stays out of the record.
-                        bool awaitsApproval = !skipsUnasked && KliveAgentServiceTools.MayAwaitApproval(name, content);
-                        // Past AdmitCall, a run nobody is waiting on was given this kind of action: it doesn't stop to ask.
-                        using var given = skipsUnasked ? KliveAgentServiceTools.PreApprove() : null;
+                        // Past AdmitCall, a run nobody is waiting on was given this kind of action, and a held call has
+                        // his yes in the conversation: neither stops to ask.
+                        bool allowedAlready = skipsUnasked || permission.InApprovedCall;
+                        bool awaitsApproval = !allowedAlready && KliveAgentServiceTools.MayAwaitApproval(name, content);
+                        using var given = allowedAlready ? KliveAgentServiceTools.PreApprove() : null;
                         using (performance.Measure("nativeTool"))
                         {
                             if (settings.AdaptiveToolPatience && speed != null)
@@ -2834,6 +2846,7 @@ namespace Omnipotent.Services.KliveAgent
                             }
                         }
 
+                        if (KliveAgentOutsideContent.ShowsOutsideText(outcome.output)) sharedGlobals.ReadOutside = true;
                         long elapsedMs = toolTimer.ElapsedMilliseconds;
                         if (!moved && !stopped)
                         {
@@ -3428,10 +3441,9 @@ namespace Omnipotent.Services.KliveAgent
                             {
                                 (bool wok, string wtext) waitResult;
                                 string? check = KliveAgentOutsideContent.ReadString(segment.Content, "check");
-                                string? waitRefused = AdmitCall("wait_for", segment.Content, iteration + 1);
-                                if (waitRefused == null && !string.IsNullOrWhiteSpace(check)
-                                    && ScriptRefusal(check) is { } checkRefused)
-                                    waitRefused = $"Not run: {checkRefused}.";
+                                string? waitRefused = !string.IsNullOrWhiteSpace(check) && ScriptRefusal(check) is { } checkRefused
+                                    ? $"Not run: {checkRefused}."
+                                    : AdmitCall("wait_for", segment.Content, iteration + 1);
                                 bool waitReadsOutside = KliveAgentOutsideContent.IsOutsideSource("wait_for", segment.Content)
                                     || KliveAgentOutsideContent.ScriptMayReadOutside(check);
                                 if (waitRefused != null)
@@ -3441,7 +3453,7 @@ namespace Omnipotent.Services.KliveAgent
                                     if (waitReadsOutside) outsideReads.NoteRead(KliveAgentOutsideContent.SourceLabel("wait_for", segment.Content));
                                     using (performance.Measure("waitTool"))
                                         waitResult = await RunWaitForAsync(segment.Content, computerTarget, cancellationToken, note =>
-                                            ReportProgress("waiting", note, new AgentActivityEvent { Iteration = iteration + 1, Kind = "wait", Text = note }));
+                                            ReportProgress("waiting", note, new AgentActivityEvent { Iteration = iteration + 1, Kind = "wait", Text = note }), sharedGlobals.ReadOutside);
                                 }
                                 var (wok, wtext) = waitResult;
                                 if (!wok) errorCountThisIter++;
@@ -3513,6 +3525,7 @@ namespace Omnipotent.Services.KliveAgent
                         var result = scriptHeld != null
                             ? new AgentScriptResult { Code = segment.Content ?? string.Empty, Output = string.Empty, Success = false, FailureKind = "held", ErrorMessage = scriptHeld }
                             : await WithToolPulse(scriptSession.ExecuteAsync(segment.Content ?? string.Empty, runBudget), "running a script");
+                        if (KliveAgentOutsideContent.ShowsOutsideText(result.Output)) sharedGlobals.ReadOutside = true;
                         performance.Add("script", result.ExecutionTimeMs);
                         if (scriptHeld == null)
                             agentService.ToolSpeed?.Record("execute_js", null, result.ExecutionTimeMs,
