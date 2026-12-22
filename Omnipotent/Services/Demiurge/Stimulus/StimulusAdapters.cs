@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Text.RegularExpressions;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using Omnipotent.Data_Handling;
@@ -89,6 +90,10 @@ namespace Omnipotent.Services.Demiurge.Stimulus
         internal const int MaxBatchPayloadChars = 1900;
         /// <summary>Overrides the pause between batches of one hook (tests only).</summary>
         internal TimeSpan? BatchGapOverride { get; set; }
+        /// <summary>Whether Klives lets this Steward run host code. Script hooks run C# in this process, so
+        /// they stop while it is off and start again when it is back on. Unset means allowed.</summary>
+        public Func<string, bool>? HostShellAllowed { get; set; }
+
         /// <summary>Clock the event batching runs on (replaced in tests only).</summary>
         internal Func<DateTime> UtcNow { get; set; } = () => DateTime.UtcNow;
 
@@ -136,9 +141,11 @@ namespace Omnipotent.Services.Demiurge.Stimulus
                     }
 
                 // Arm newly-seen hooks, and retry the ones that could not arm last time: their
-                // source (KliveMail, Discord, the desktop subsystem) may have come up since.
+                // source (KliveMail, Discord, the desktop subsystem) may have come up since. A running
+                // script whose Steward lost the host shell goes through Arm too, which stops it.
                 foreach (var hook in wanted.Values)
                     if (!live.ContainsKey(hook.HookID)
+                        || (hook.SourceKind == "script" && !ScriptAllowed(hook))
                         || (armInfo.TryGetValue(hook.HookID, out var info) && info.State == HookArmState.Error))
                         Arm(hook);
 
@@ -192,8 +199,11 @@ namespace Omnipotent.Services.Demiurge.Stimulus
         /// <summary>Records arm status and returns a no-op resource (used by sources with no standing handle).</summary>
         private NoopToken SetArm(StimulusHookRecord hook, HookArmState state, string detail)
         {
-            armInfo[hook.HookID] = new HookArmInfo(state, detail);
-            if (state == HookArmState.Error) log($"Hook {hook.HookID} ({hook.SourceKind}) inert: {detail}");
+            var info = new HookArmInfo(state, detail);
+            // ArmAll retries inert hooks every time it runs: say so once, not on every retry.
+            bool known = armInfo.TryGetValue(hook.HookID, out var before) && before == info;
+            armInfo[hook.HookID] = info;
+            if (state == HookArmState.Error && !known) log($"Hook {hook.HookID} ({hook.SourceKind}) inert: {detail}");
             return new NoopToken();
         }
 
@@ -439,8 +449,13 @@ namespace Omnipotent.Services.Demiurge.Stimulus
         }
 
         // ── Commander-authored C# script adapter (§5.2) ──
+        private bool ScriptAllowed(StimulusHookRecord hook) => HostShellAllowed?.Invoke(hook.StewardID) ?? true;
+
         private IDisposable ArmScript(StimulusHookRecord hook)
         {
+            if (!ScriptAllowed(hook))
+                return SetArm(hook, HookArmState.Error,
+                    "Host code is switched off for this Steward (AllowHostShell), so this script hook does not run. It starts by itself when the switch is back on.");
             var spec = ParseSpec(hook.SourceSpecJson);
             string script = spec["script"]?.Value<string>() ?? "";
             int poll = spec["pollSeconds"]?.Value<int?>() ?? 30;
@@ -531,10 +546,11 @@ namespace Omnipotent.Services.Demiurge.Stimulus
                     // The durable stimulus exists only to wake the owner. Verification codes and
                     // reset links stay in KliveMail and are fetched through the live native tools;
                     // putting a body/subject into the event journal would leak short-lived secrets
-                    // into CSV exports, digests and RAG.
+                    // into CSV exports, digests and RAG. Triage gets a masked excerpt beside it, which
+                    // is kept nowhere: To and a forgeable From alone say nothing about the content.
                     // Anyone can mail a watched address, so a flood is limited per hook: the first
                     // mail goes straight through and later ones are summarised together.
-                    await PushCoalescer(hook.HookID, PushCoalescerKind.Mail).AddAsync($"To: {mail.To}\nFrom: {mail.From}");
+                    await PushCoalescer(hook.HookID, PushCoalescerKind.Mail).AddAsync($"To: {mail.To}\nFrom: {mail.From}", MailExcerpt(mail));
                 }
                 catch (Exception ex) { log($"Email hook {hook.HookID} ingest failed: {ex.Message}"); }
             }
@@ -566,19 +582,50 @@ namespace Omnipotent.Services.Demiurge.Stimulus
             pushCoalescers.GetOrAdd(hookID, id => kind == PushCoalescerKind.Mail
                 ? new HookEventCoalescer(TimeSpan.Zero, minGap: BatchGapOverride ?? TimeSpan.FromSeconds(30), maxPerHour: 20,
                     maxItems: 20, maxBacklog: 200, fits: batch => MailPayload(batch).Length <= MaxBatchPayloadChars,
-                    flush: batch => FlushPushAsync(id, batch, MailPayload),
+                    flush: batch => FlushPushAsync(id, batch, MailPayload, MailTriageContext(batch)),
                     log: m => log($"Email hook {id}: {m}"), parentToken: cts.Token, utcNow: () => UtcNow())
                 : new HookEventCoalescer(TimeSpan.Zero, minGap: BatchGapOverride ?? TimeSpan.FromSeconds(10), maxPerHour: 60,
                     maxItems: 25, maxBacklog: 200, fits: batch => DiscordPayload(batch).Length <= MaxBatchPayloadChars,
                     flush: batch => FlushPushAsync(id, batch, DiscordPayload),
                     log: m => log($"Discord hook {id}: {m}"), parentToken: cts.Token, utcNow: () => UtcNow()));
 
-        private Task FlushPushAsync(string hookID, CoalescedBatch batch, Func<CoalescedBatch, string> payload)
+        private Task FlushPushAsync(string hookID, CoalescedBatch batch, Func<CoalescedBatch, string> payload, string? triageContext = null)
         {
             // Read the hook from the current snapshot: it may have been deleted or disabled meanwhile.
             var hook = pushHooks.FirstOrDefault(p => p.Hook.HookID == hookID)?.Hook;
             // No supersession key: each batch holds different messages, so a later one must not replace it.
-            return hook == null ? Task.CompletedTask : bus.IngestAsync(hook, payload(batch));
+            return hook == null ? Task.CompletedTask : bus.IngestAsync(hook, payload(batch), triageContext: triageContext);
+        }
+
+        // A link's path and query can sign someone in, so only its host is shown. An amount keeps its
+        // number, because a criterion may ask about it; other numbers may be one-time codes.
+        private static readonly Regex LinkPath = new(@"(?<host>\bhttps?://[^\s/?#<>""']+)[/?#][^\s<>""']*",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
+        private static readonly Regex CodeLike = new(@"(?<![\p{Sc}\w.,-])(?:\d{2,4}(?:[ -]\d{2,4})+|(?=[\w-]*\d)\w[\w-]{3,})(?!\w)",
+            RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
+        /// <summary>One mail as triage sees it: one line, with anything that could be a code or a sign-in link masked.</summary>
+        internal static string MailExcerpt(InboundMailStimulus mail)
+        {
+            static string Masked(string? text, int max)
+            {
+                text = Regex.Replace(Truncate(text ?? "", 4000), @"\s+", " ").Trim();
+                text = LinkPath.Replace(text, "${host}/[link]");
+                return Truncate(CodeLike.Replace(text, "[code]"), max);
+            }
+            return $"Subject: {Masked(mail.Subject, 200)} | From: {Truncate(mail.From ?? "", 100)} | Body: {Masked(mail.BodyPreview, StimulusAgent.MaxEmailContextLength)}";
+        }
+
+        /// <summary>The batch's mails share the room evenly, so one late in a burst is judged on its content too.</summary>
+        internal static string? MailTriageContext(CoalescedBatch batch)
+        {
+            if (batch.Contexts.Count == 0) return null;
+            const int room = StimulusAgent.MaxEmailContextLength - 200, least = 90;
+            var shown = batch.Contexts.Take(room / least).ToList();
+            int unshown = batch.Total - shown.Count;
+            // First, so the cap can never cut it off.
+            string note = unshown > 0 ? $"({unshown} more mails are not shown here; confirm if the criterion could apply to them)\n" : "";
+            return note + string.Join("\n", shown.Select(c => Truncate(c, room / shown.Count - 2)));
         }
 
         internal static string MailPayload(CoalescedBatch batch)
@@ -688,7 +735,11 @@ namespace Omnipotent.Services.Demiurge.Stimulus
     /// because the backlog was full, when the oldest and newest listed events arrived, and when
     /// the batch was put together.</summary>
     internal sealed record CoalescedBatch(IReadOnlyList<string> Items, int Total, int Omitted,
-        DateTime OldestUtc, DateTime NewestUtc, DateTime TakenUtc);
+        DateTime OldestUtc, DateTime NewestUtc, DateTime TakenUtc)
+    {
+        /// <summary>What triage may see about the listed events but no record may keep, one entry per event.</summary>
+        public IReadOnlyList<string> Contexts { get; init; } = Array.Empty<string>();
+    }
 
     /// <summary>
     /// Turns a burst of raw events for one hook into a few summarised ingests. Pending events go
@@ -714,6 +765,9 @@ namespace Omnipotent.Services.Demiurge.Stimulus
         private readonly List<string> pending = new();
         // How often each pending event occurred, and when it first and last did.
         private readonly Dictionary<string, (int Count, DateTime FirstUtc, DateTime LastUtc)> arrivals = new(StringComparer.Ordinal);
+        // Repeats of a pending event are listed once, but each brings its own context.
+        private readonly Dictionary<string, List<string>> contexts = new(StringComparer.Ordinal);
+        private const int MaxContextsPerItem = 20;
         private readonly Queue<DateTime> recentFlushes = new();
         private int pendingOmitted;
         private DateTime firstPendingUtc, lastFlushUtc = DateTime.MinValue;
@@ -735,7 +789,7 @@ namespace Omnipotent.Services.Demiurge.Stimulus
             cts = CancellationTokenSource.CreateLinkedTokenSource(parentToken);
         }
 
-        public Task AddAsync(string item)
+        public Task AddAsync(string item, string? context = null)
         {
             TimeSpan wait;
             lock (gate)
@@ -746,6 +800,11 @@ namespace Omnipotent.Services.Demiurge.Stimulus
                 if (arrivals.TryGetValue(item, out var seen)) arrivals[item] = (seen.Count + 1, seen.FirstUtc, now);
                 else if (pending.Count < maxBacklog) { pending.Add(item); arrivals[item] = (1, now, now); }
                 else pendingOmitted++;
+                if (context != null && arrivals.ContainsKey(item))
+                {
+                    if (!contexts.TryGetValue(item, out var kept)) contexts[item] = kept = new();
+                    if (kept.Count < MaxContextsPerItem) kept.Add(context);
+                }
                 if (pumping) return Task.CompletedTask;
                 pumping = true;
                 wait = WaitLocked(now);
@@ -794,9 +853,14 @@ namespace Omnipotent.Services.Demiurge.Stimulus
                 batch = larger;
             }
             pending.RemoveRange(0, items.Count);
-            foreach (var item in items) arrivals.Remove(item);
+            var batchContexts = new List<string>();
+            foreach (var item in items)
+            {
+                arrivals.Remove(item);
+                if (contexts.Remove(item, out var kept)) batchContexts.AddRange(kept);
+            }
             pendingOmitted = 0;
-            return batch;
+            return batch with { Contexts = batchContexts };
         }
 
         private async Task PumpAsync(bool inline)
@@ -849,6 +913,7 @@ namespace Omnipotent.Services.Demiurge.Stimulus
                 disposed = true;
                 pending.Clear();
                 arrivals.Clear();
+                contexts.Clear();
             }
             try { cts.Cancel(); } catch { }
             try { cts.Dispose(); } catch { }

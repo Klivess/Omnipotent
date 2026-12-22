@@ -42,9 +42,11 @@ namespace Omnipotent.Services.Demiurge.Stimulus
         /// <summary>
         /// Ingests a raw event produced by an adapter for a specific hook. Triages it; on confirm,
         /// durably enqueues it for the hook's destination agent.
+        /// <paramref name="triageContext"/> is shown to triage only: it is never on the envelope, so it
+        /// reaches neither the journal, the event log nor the agent.
         /// </summary>
         public async Task IngestAsync(StimulusHookRecord hook, string payload, List<string>? artifactIDs = null,
-            string? supersessionKey = null, TimeSpan? ttl = null)
+            string? supersessionKey = null, TimeSpan? ttl = null, string? triageContext = null)
         {
             if (!hook.Enabled) return;
             var steward = stewardStore.GetSteward(hook.StewardID);
@@ -72,7 +74,7 @@ namespace Omnipotent.Services.Demiurge.Stimulus
                 ExpiresAt = ttl.HasValue ? DateTime.UtcNow + ttl.Value : null,
             };
 
-            var triage = await triageAgent.EvaluateAsync(env, EffectiveRecognitionCriterion(hook));
+            var triage = await triageAgent.EvaluateAsync(env, EffectiveRecognitionCriterion(hook), triageContext);
             if (!triage.Confirmed)
             {
                 log($"Stimulus rejected ({hook.SourceKind}/{hook.HookID}): {triage.Verdict}");

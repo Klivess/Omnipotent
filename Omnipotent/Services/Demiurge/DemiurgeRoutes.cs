@@ -33,7 +33,6 @@ namespace Omnipotent.Services.Demiurge
         private const int WebhookDeliveryIdCap = 5000;
         // Keyed by canonical StewardID, so bounded by the number of Stewards.
         private readonly ConcurrentDictionary<string, object> lifecycleLocks = new(StringComparer.Ordinal);
-        private readonly ConcurrentDictionary<string, object> settingsLocks = new(StringComparer.Ordinal);
 
         private readonly object containerRefreshGate = new();
         private Task? containerRefresh;
@@ -1581,9 +1580,8 @@ namespace Omnipotent.Services.Demiurge
                     StewardSettings settings;
                     // Read, patch and save as one step per Steward: two patches sent together each read
                     // the same base and the later save dropped the other's change.
-                    lock (settingsLocks.GetOrAdd(steward!.StewardID, _ => new object()))
+                    settings = parent.Settings.Update(steward!.StewardID, saved =>
                     {
-                        settings = parent.Settings.Get(steward.StewardID);
                         foreach (var kv in patch.Properties())
                         {
                             if (kv.Name.Equals("stewardID", StringComparison.OrdinalIgnoreCase)) continue; // routing field, not a setting
@@ -1601,11 +1599,13 @@ namespace Omnipotent.Services.Demiurge
                                 else unknown.Add(kv.Name);
                                 continue;
                             }
-                            (settings.TrySet(kv.Name, kv.Value) ? applied : unknown).Add(kv.Name);
+                            (saved.TrySet(kv.Name, kv.Value) ? applied : unknown).Add(kv.Name);
                         }
-                        parent.Settings.Save(settings);
-                        if (stewardChanged) parent.Store.SaveSteward(steward);
-                    }
+                    });
+                    if (stewardChanged) parent.Store.SaveSteward(steward);
+                    // The host-shell switch also stops and starts this Steward's script hooks.
+                    try { parent.Adapters?.ArmAll(); }
+                    catch (Exception ex) { _ = parent.ServiceLogError(ex, "Demiurge: re-arming hooks after a settings change failed"); }
                     parent.EventLog.Append(new StewardEvent
                     {
                         StewardID = steward.StewardID,
@@ -1719,15 +1719,16 @@ namespace Omnipotent.Services.Demiurge
                 try
                 {
                     var patch = JObject.Parse(req.userMessageContent ?? "{}");
-                    var defaults = parent.Settings.GetSystemDefaults();
                     var applied = new List<string>();
                     var unknown = new List<string>();
-                    foreach (var kv in patch.Properties())
+                    var defaults = parent.Settings.UpdateSystemDefaults(saved =>
                     {
-                        if (kv.Name.Equals("stewardID", StringComparison.OrdinalIgnoreCase)) continue;
-                        (defaults.TrySet(kv.Name, kv.Value) ? applied : unknown).Add(kv.Name);
-                    }
-                    parent.Settings.SaveSystemDefaults(defaults);
+                        foreach (var kv in patch.Properties())
+                        {
+                            if (kv.Name.Equals("stewardID", StringComparison.OrdinalIgnoreCase)) continue;
+                            (saved.TrySet(kv.Name, kv.Value) ? applied : unknown).Add(kv.Name);
+                        }
+                    });
                     await req.ReturnResponse(Json(new { applied, unknown, settings = defaults }));
                 }
                 catch (Exception ex) { await Err(req, ex); }

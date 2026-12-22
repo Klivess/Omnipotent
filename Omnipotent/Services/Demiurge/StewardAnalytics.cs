@@ -77,6 +77,13 @@ public sealed class StewardAnalyticsService
         return snapshot;
     }
 
+    // The roster only labels the figures; one that cannot be read must not cost the whole page.
+    private List<StewardAgentRecord> RosterOrEmpty(string stewardID)
+    {
+        try { return agents.ListActive(stewardID); }
+        catch { return new(); }
+    }
+
     /// <summary>
     /// Returns only an already-built snapshot and schedules a cold/stale rebuild off the request
     /// thread. The Demiurge overview is an operational surface first: a multi-gigabyte JSONL history
@@ -168,7 +175,7 @@ public sealed class StewardAnalyticsService
                 // Read from creation through the range end once; BuildSteward still limits every
                 // ordinary activity/spend metric to the requested window.
                 events.EnumerateForAnalytics(stewardID, range.FromUtc, range.ToUtc),
-                agents.ListActive(stewardID),
+                RosterOrEmpty(stewardID),
                 councils.ListForAnalytics(stewardID),
                 range,
                 now,

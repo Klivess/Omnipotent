@@ -62,7 +62,9 @@ namespace Omnipotent.Tests.Demiurge
                 lock (delivered) delivered.Add(env);
                 return Task.FromResult<string?>("wake-test-" + env.EnvelopeID);
             };
-            var mgr = new StimulusAdapterManager(bus, hooks, _ => { });
+            // These tests are about which mails match, so the 30 s between two deliveries of one hook
+            // (tested in P008's StimulusAdapterAuditTests) is off.
+            var mgr = new StimulusAdapterManager(bus, hooks, _ => { }) { BatchGapOverride = TimeSpan.Zero };
             Func<InboundMailStimulus, Task>? handler = null;
             mgr.MailSource = h =>
             {

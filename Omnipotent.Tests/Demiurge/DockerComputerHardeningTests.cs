@@ -202,6 +202,9 @@ public class DockerComputerHardeningTests
         int guard = source.IndexOf("StewardHostInfrastructurePolicy.FindViolation(toolName, argsJson", dispatch, StringComparison.Ordinal);
         int firstRoute = source.IndexOf("toolName.StartsWith(\"computer_\"", dispatch, StringComparison.Ordinal);
         Assert.True(dispatch > 0 && guard > dispatch && guard < firstRoute);
+        // With the Steward's folder, so a script file it runs is read and judged by its content.
+        Assert.StartsWith("StewardWorkspaceLocator.HostRoot(steward.StewardID));",
+            source[(guard + "StewardHostInfrastructurePolicy.FindViolation(toolName, argsJson".Length)..].TrimStart(',', ' ', '\r', '\n'));
     }
 
     // ── Incus removal ──
