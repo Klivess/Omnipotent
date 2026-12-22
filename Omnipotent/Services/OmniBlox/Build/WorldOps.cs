@@ -122,13 +122,13 @@ namespace Omnipotent.Services.OmniBlox.Build
             }
         }
 
-        /// <summary>The usual keep-out set: every planned path, every carved terrain path, and a clearing round each spawn.</summary>
+        /// <summary>The usual keep-out set: every planned path, every carved terrain path, river and ramp, and a clearing round each spawn.</summary>
         public static Keepout DefaultKeepout(SceneDocument scene, float spawnClearing = 14)
         {
             var k = new Keepout();
             foreach (var p in scene.Layout.Paths.Where(p => p.Points.Count >= 2)) k.Lines.Add((p.Points, p.Width / 2));
             foreach (var op in scene.Land?.Ops ?? new List<TerrainOp>())
-                if (op.Kind is "path" or "river" && op.Points is { Count: >= 2 } pts) k.Lines.Add((pts, op.Width / 2));
+                if (op.Kind is "path" or "river" or "ramp" && op.Points is { Count: >= 2 } pts) k.Lines.Add((pts, op.Width / 2));
             foreach (var s in scene.Objects.Where(o => o.Kind == SceneKinds.Spawn)) k.Circles.Add((s.Position[0], s.Position[2], spawnClearing));
             return k;
         }
@@ -146,12 +146,17 @@ namespace Omnipotent.Services.OmniBlox.Build
                 : area;
             if (polygon.Count < 3) throw new ArgumentException("an area needs 2 corners or at least 3 points");
             float minX = polygon.Min(p => p[0]), maxX = polygon.Max(p => p[0]), minZ = polygon.Min(p => p[1]), maxZ = polygon.Max(p => p[1]);
+            // Nothing may stand outside the play area, so only the part of the area inside it is searched.
+            minX = MathF.Max(minX, scene.Bounds.MinX + objectRadius); maxX = MathF.Min(maxX, scene.Bounds.MaxX - objectRadius);
+            minZ = MathF.Max(minZ, scene.Bounds.MinZ + objectRadius); maxZ = MathF.Min(maxZ, scene.Bounds.MaxZ - objectRadius);
+            if (minX > maxX || minZ > maxZ) return new List<Spot>();
             float r = Math.Max(1.5f, spacing);
             var rng = new Random(seed);
             float cellSize = r / MathF.Sqrt(2);
-            int gw = Math.Max(1, (int)MathF.Ceiling((maxX - minX) / cellSize)), gh = Math.Max(1, (int)MathF.Ceiling((maxZ - minZ) / cellSize));
-            var grid = new int[gw * gh];
-            Array.Fill(grid, -1);
+            // Only the cells that hold a sample, so memory follows the count asked for and not the size of the area.
+            var grid = new Dictionary<(int, int), int>();
+            var standing = new WorldGen.SpatialIndex(32);
+            foreach (var f in occupied) standing.Add(f.X, f.Z, f.Radius);
             var samples = new List<(float X, float Z)>();
             var active = new List<int>();
 
@@ -166,17 +171,14 @@ namespace Omnipotent.Services.OmniBlox.Build
                     if (!allowWater && terrain.InWater(x, z)) return false;
                     if (terrain.SlopeAt(x, z) > maxSlope) return false;
                 }
-                foreach (var f in occupied)
-                    if ((f.X - x) * (f.X - x) + (f.Z - z) * (f.Z - z) < (f.Radius + objectRadius) * (f.Radius + objectRadius)) return false;
+                if (standing.Overlaps(x, z, objectRadius)) return false;
                 int gx = (int)((x - minX) / cellSize), gz = (int)((z - minZ) / cellSize);
                 for (int dz = -2; dz <= 2; dz++)
                 {
                     for (int dx = -2; dx <= 2; dx++)
                     {
-                        int nx = gx + dx, nz = gz + dz;
-                        if (nx < 0 || nz < 0 || nx >= gw || nz >= gh) continue;
-                        int s = grid[nz * gw + nx];
-                        if (s >= 0 && (samples[s].X - x) * (samples[s].X - x) + (samples[s].Z - z) * (samples[s].Z - z) < r * r) return false;
+                        if (!grid.TryGetValue((gx + dx, gz + dz), out int s)) continue;
+                        if ((samples[s].X - x) * (samples[s].X - x) + (samples[s].Z - z) * (samples[s].Z - z) < r * r) return false;
                     }
                 }
                 return true;
@@ -186,7 +188,7 @@ namespace Omnipotent.Services.OmniBlox.Build
             {
                 samples.Add((x, z));
                 int idx = samples.Count - 1;
-                grid[(int)((z - minZ) / cellSize) * gw + (int)((x - minX) / cellSize)] = idx;
+                grid[((int)((x - minX) / cellSize), (int)((z - minZ) / cellSize))] = idx;
                 active.Add(idx);
             }
 
@@ -233,7 +235,9 @@ namespace Omnipotent.Services.OmniBlox.Build
             var spots = new List<Spot>();
             if (points.Count < 2) return spots;
             float step = Math.Max(1, spacing);
-            float carried = startAt;
+            // A line that ends where it starts (a fence round a plot) already has a spot on that corner.
+            bool closed = startAt == 0 && points.Count > 2 && MathF.Abs(points[0][0] - points[^1][0]) < 0.01f && MathF.Abs(points[0][1] - points[^1][1]) < 0.01f;
+            float next = startAt; // how far into this segment the next spot is
             for (int i = 0; i + 1 < points.Count; i++)
             {
                 float ax = points[i][0], az = points[i][1], bx = points[i + 1][0], bz = points[i + 1][1];
@@ -242,8 +246,10 @@ namespace Omnipotent.Services.OmniBlox.Build
                 float ux = dx / len, uz = dz / len;
                 // Roblox yaw: 0 faces -Z; facing direction (ux, uz) is yaw = atan2(-ux, -uz).
                 float alongYaw = MathF.Atan2(-ux, -uz) * 180 / MathF.PI;
-                for (float t = carried; t <= len; t += step)
+                float t = next;
+                for (; t <= len; t += step)
                 {
+                    if (closed && i + 2 == points.Count && len - t < 0.01f) break;
                     float x = ax + ux * t, z = az + uz * t;
                     foreach (int side in bothSides ? new[] { -1, 1 } : new[] { 1 })
                     {
@@ -254,8 +260,7 @@ namespace Omnipotent.Services.OmniBlox.Build
                         spots.Add(new Spot(px, GroundAt(scene, terrain, px, pz), pz, yaw));
                     }
                 }
-                carried = step - ((len - carried) % step);
-                if (carried >= step) carried = 0;
+                next = t - len;
             }
             return spots;
         }

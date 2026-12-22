@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Numerics;
 using Omnipotent.Services.OmniBlox.Rbx;
 using SkiaSharp;
@@ -444,7 +443,52 @@ namespace Omnipotent.Services.OmniBlox.Build
 
         // ─────────────────────────────── sign text ───────────────────────────────
 
-        private static readonly ConcurrentDictionary<(string Text, int W, int H), SpriteImage> signTextures = new();
+        /// <summary>
+        /// Sign pictures by text and size, the longest unused dropped once they pass a size in bytes (up to 1 MB each, and
+        /// agents reword signs all day). A render goes on using the ones it already drew with.
+        /// </summary>
+        internal sealed class TextureCache
+        {
+            private readonly long maxBytes;
+            private readonly object gate = new();
+            private readonly Dictionary<(string Text, int W, int H), LinkedListNode<((string Text, int W, int H) Key, SpriteImage Image)>> byKey = new();
+            private readonly LinkedList<((string Text, int W, int H) Key, SpriteImage Image)> recent = new();
+            private long bytes;
+
+            public TextureCache(long maxBytes) => this.maxBytes = maxBytes;
+
+            public long Bytes { get { lock (gate) return bytes; } }
+
+            public SpriteImage Get(string text, int w, int h, Func<string, int, int, SpriteImage> draw)
+            {
+                var key = (text, w, h);
+                lock (gate)
+                {
+                    if (byKey.TryGetValue(key, out var node))
+                    {
+                        recent.Remove(node);
+                        recent.AddFirst(node);
+                        return node.Value.Image;
+                    }
+                }
+                var image = draw(text, w, h);
+                lock (gate)
+                {
+                    if (byKey.TryGetValue(key, out var drawnMeanwhile)) return drawnMeanwhile.Value.Image;
+                    byKey[key] = recent.AddFirst((key, image));
+                    bytes += image.Pixels.LongLength;
+                    while (bytes > maxBytes && recent.Last is { } oldest)
+                    {
+                        recent.RemoveLast();
+                        byKey.Remove(oldest.Value.Key);
+                        bytes -= oldest.Value.Image.Pixels.LongLength;
+                    }
+                }
+                return image;
+            }
+        }
+
+        private static readonly TextureCache signTextures = new(48L * 1024 * 1024);
 
         /// <summary>The text of a sign as textured quads just off its front face (and its back for a two-sided sign), reading the right way round.</summary>
         private static IEnumerable<Mesh> SignFaces(WorldPart part, SceneObject sign)
@@ -452,8 +496,7 @@ namespace Omnipotent.Services.OmniBlox.Build
             var size = part.Size;
             if (size.X < 0.2f || size.Y < 0.2f) yield break;
             int w = 512, h = Math.Clamp((int)(512 * size.Y / size.X), 48, 512);
-            var texture = signTextures.GetOrAdd((sign.Text!, w, h), key => TextTexture(key.Text, key.W, key.H));
-            if (signTextures.Count > 400) signTextures.Clear();
+            var texture = signTextures.Get(sign.Text!, w, h, TextTexture);
             var c = V(part.CFrame.Position);
             var right = V(part.CFrame.RightVector) * (size.X / 2 * 0.96f);
             var up = V(part.CFrame.UpVector) * (size.Y / 2 * 0.92f);

@@ -14,7 +14,7 @@ namespace Omnipotent.Services.OmniBlox.Build
         public static byte[] Render(IReadOnlyList<WorldPart> parts, SceneDocument scene, string view, int width = 960, int height = 600, bool labels = false, bool caption = true,
             TerrainMap? terrain = null, Func<long, SpriteImage?>? sprites = null, bool marketing = false)
         {
-            if (terrain == null && scene.Land != null) terrain = TerrainBuilder.Build(scene.Land);
+            if (terrain == null && scene.Land != null) terrain = TerrainBuilder.BuildCached(scene.Land);
             var world = new RenderWorld { Parts = parts, Scene = scene, Terrain = terrain, Sprite = sprites ?? (_ => null) };
             return WorldRenderer.Render(world, new RenderRequest { View = view, Width = width, Height = height, Labels = labels, Caption = caption && !marketing, Marketing = marketing });
         }

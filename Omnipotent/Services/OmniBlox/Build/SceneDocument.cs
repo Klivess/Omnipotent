@@ -1,3 +1,4 @@
+using System.Runtime.Serialization;
 using Newtonsoft.Json;
 using Omnipotent.Services.OmniBlox.Rbx;
 
@@ -32,6 +33,28 @@ namespace Omnipotent.Services.OmniBlox.Build
         public string Style { get; set; } = "";
         /// <summary>Models the builder chose for a role everywhere on this map (role → asset ids): what dress_area and role placement use first.</summary>
         public Dictionary<string, List<long>> Palette { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>
+        /// The JSON reader fills dictionaries of its own, which tell "Plots/Plot1" from "plots/plot1" though the compiler
+        /// does not. A file saved with both spellings gets one folder with what both of them set, the later one winning.
+        /// </summary>
+        [OnDeserialized]
+        private void IgnoreCaseAgain(StreamingContext context)
+        {
+            var folders = new Dictionary<string, FolderSpec>(StringComparer.OrdinalIgnoreCase);
+            foreach (var (path, spec) in Folders)
+            {
+                if (spec == null) continue;
+                if (!folders.TryGetValue(path, out var known)) { folders[path] = spec; continue; }
+                known.Class = spec.Class;
+                known.Tags = known.Tags.Union(spec.Tags).ToList();
+                foreach (var (key, value) in spec.Config) known.Config[key] = value;
+            }
+            Folders = folders;
+            var palette = new Dictionary<string, List<long>>(StringComparer.OrdinalIgnoreCase);
+            foreach (var (role, ids) in Palette) palette[role] = ids;
+            Palette = palette;
+        }
 
         public SceneObject? Find(string id) => Objects.FirstOrDefault(o => o.Id == id);
 

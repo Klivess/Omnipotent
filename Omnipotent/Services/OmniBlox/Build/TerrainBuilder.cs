@@ -1,4 +1,5 @@
 using System.Text;
+using Newtonsoft.Json;
 
 namespace Omnipotent.Services.OmniBlox.Build
 {
@@ -339,6 +340,34 @@ namespace Omnipotent.Services.OmniBlox.Build
             return (k + SmoothStep(0.72f, 1f, frac)) * step;
         }
 
+        private const int MaxBaked = 8;
+        private static readonly object bakedLock = new();
+        private static readonly List<(string Key, Lazy<TerrainMap> Map)> baked = new();
+
+        /// <summary>
+        /// The recipe's terrain, baked once and shared (a map is never changed after it is built): a game is compiled after
+        /// every edit while its terrain seldom changes. The last few recipes are kept.
+        /// </summary>
+        public static TerrainMap BuildCached(TerrainRecipe recipe)
+        {
+            string key = JsonConvert.SerializeObject(recipe);
+            Lazy<TerrainMap> map;
+            lock (bakedLock)
+            {
+                int at = baked.FindIndex(b => b.Key == key);
+                map = at >= 0 ? baked[at].Map : new Lazy<TerrainMap>(() => Build(recipe));
+                if (at >= 0) baked.RemoveAt(at);
+                baked.Insert(0, (key, map));
+                if (baked.Count > MaxBaked) baked.RemoveAt(MaxBaked);
+            }
+            try { return map.Value; }
+            catch
+            {
+                lock (bakedLock) baked.RemoveAll(b => ReferenceEquals(b.Map, map));
+                throw;
+            }
+        }
+
         public static TerrainMap Build(TerrainRecipe recipe)
         {
             float cell = Math.Clamp(recipe.Cell, 2, 16);
@@ -501,7 +530,19 @@ namespace Omnipotent.Services.OmniBlox.Build
             int stepSeed = (int)(cx * 13 + cz * 7 + op.Radius * 3) ^ kind.Aggregate(17, (h, ch) => unchecked(h * 31 + ch));
             float rough = Math.Clamp(kind is "mesa" or "island" && op.Rough == 0 ? 0.22f : op.Rough, 0, 0.5f);
 
-            // Where the step reaches: a polygon, or a circle whose outline wanders by Rough.
+            // How far from its line a step along one changes the ground.
+            float half = Math.Max(kind switch { "ridge" => 4, "canyon" or "trench" => 3, _ => 2 }, op.Width / 2);
+            float? lineReach = points.Count < 2 ? null : kind switch
+            {
+                "ridge" => half,
+                "canyon" or "trench" => half + (3 + falloff * 14),
+                "ramp" => half + Math.Max(6, Math.Abs((op.EndHeight ?? op.Height) - op.Height) * 1.2f),
+                "path" or "river" => half * 1.6f,
+                "paint" when points.Count == 2 && op.Center == null => half,
+                _ => null,
+            };
+
+            // Where the step reaches: a polygon, a circle whose outline wanders by Rough, or the ground beside a line.
             float minX = ox, maxX = ox + width * cell, minZ = oz, maxZ = oz + depth * cell;
             if (polygon)
             {
@@ -513,15 +554,20 @@ namespace Omnipotent.Services.OmniBlox.Build
                 float reach = Math.Max(1, op.Radius) * (1 + rough) + 2;
                 (minX, maxX, minZ, maxZ) = (cx - reach, cx + reach, cz - reach, cz + reach);
             }
+            else if (lineReach is float beside)
+            {
+                (minX, maxX, minZ, maxZ) = (points.Min(p => p[0]) - beside, points.Max(p => p[0]) + beside, points.Min(p => p[1]) - beside, points.Max(p => p[1]) + beside);
+            }
             int c0 = Math.Clamp((int)MathF.Floor((minX - ox) / cell) - 1, 0, width - 1), c1 = Math.Clamp((int)MathF.Ceiling((maxX - ox) / cell) + 1, 0, width - 1);
             int r0 = Math.Clamp((int)MathF.Floor((minZ - oz) / cell) - 1, 0, depth - 1), r1 = Math.Clamp((int)MathF.Ceiling((maxZ - oz) / cell) + 1, 0, depth - 1);
 
+            var ring = polygon ? points.Append(points[0]).ToList() : points;
             float Weight(float x, float z, float soft)
             {
                 if (polygon)
                 {
                     if (!InPolygon(x, z, points)) return 0;
-                    float edge = DistanceToPolyline(x, z, points.Append(points[0]).ToList(), out _);
+                    float edge = DistanceToPolyline(x, z, ring, out _);
                     return SmoothStep(0, Math.Max(2, soft * 24), edge);
                 }
                 float r = Math.Max(1, op.Radius);
@@ -651,7 +697,6 @@ namespace Omnipotent.Services.OmniBlox.Build
                                 // A range of hills along a line, its crest wandering in height.
                                 if (points.Count < 2) break;
                                 float d = DistanceToPolyline(x, z, points, out float along);
-                                float half = Math.Max(4, op.Width / 2);
                                 if (d >= half) break;
                                 float w = 1 - SmoothStep(0, half, d);
                                 float crest = 0.7f + 0.3f * (Fbm(along / 40f, 0.5f, stepSeed, 3) * 0.5f + 0.5f);
@@ -665,10 +710,8 @@ namespace Omnipotent.Services.OmniBlox.Build
                                 // A cut along a line with steep walls; its floor follows the ground Height studs below it.
                                 if (points.Count < 2) break;
                                 float d = DistanceToPolyline(x, z, points, out _);
-                                float half = Math.Max(3, op.Width / 2);
-                                float wall = 3 + falloff * 14;
-                                if (d >= half + wall) break;
-                                float w = 1 - SmoothStep(half, half + wall, d);
+                                if (d >= lineReach) break;
+                                float w = 1 - SmoothStep(half, lineReach!.Value, d);
                                 heights[i] -= Math.Abs(op.Height == 0 ? 16 : op.Height) * w;
                                 if (op.Material != null && d <= half) painted[i] = op.Material;
                                 break;
@@ -679,8 +722,7 @@ namespace Omnipotent.Services.OmniBlox.Build
                                 // with sloped shoulders, so a raised place is reached by a walkable road.
                                 if (points.Count < 2) break;
                                 float d = DistanceToPolyline(x, z, points, out float along);
-                                float half = Math.Max(2, op.Width / 2);
-                                float shoulder = half + Math.Max(6, Math.Abs((op.EndHeight ?? op.Height) - op.Height) * 1.2f);
+                                float shoulder = lineReach!.Value;
                                 if (d > shoulder) break;
                                 float t = rampLength > 0 ? Math.Clamp(along / rampLength, 0, 1) : 0;
                                 float target = Lerp(op.Height, op.EndHeight ?? op.Height, SmoothStep(0, 1, t));
@@ -694,7 +736,6 @@ namespace Omnipotent.Services.OmniBlox.Build
                             {
                                 if (points.Count < 2) break;
                                 float d = DistanceToPolyline(x, z, points, out float along);
-                                float half = Math.Max(2, op.Width / 2);
                                 if (d > half * 1.6f) break;
                                 float w = 1 - SmoothStep(half * (1 - falloff * 0.5f), half * 1.6f, d);
                                 if (kind == "river")
@@ -713,7 +754,7 @@ namespace Omnipotent.Services.OmniBlox.Build
                         case "paint":
                             {
                                 bool inside = points.Count >= 3 ? InPolygon(x, z, points)
-                                    : points.Count == 2 ? DistanceToPolyline(x, z, points, out _) <= Math.Max(2, op.Width / 2)
+                                    : points.Count == 2 ? DistanceToPolyline(x, z, points, out _) <= half
                                     : rough > 0 ? Weight(x, z, 0) > 0.5f
                                     : (x - cx) * (x - cx) + (z - cz) * (z - cz) <= op.Radius * op.Radius;
                                 if (!inside) break;
