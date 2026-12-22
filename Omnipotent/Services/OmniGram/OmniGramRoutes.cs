@@ -298,7 +298,7 @@ namespace Omnipotent.Services.OmniGram
                 Ffmpeg = new { Available = service.MediaTools?.Available, Status = service.MediaTools?.Status },
                 Migration = s.Engine.MigrationSummary,
                 V1PasswordFilesPresent = s.Engine.V1PasswordFilesPresent,
-                UnsupportedMetrics = s.Engine.UnsupportedMetrics,
+                UnsupportedMetrics = s.Engine.UnsupportedMetrics.ToDictionary(kv => kv.Key, kv => kv.Value.ToList()),
                 SyncErrors = service.Sync?.LastErrors.Select(kv => new { Job = kv.Key, Error = kv.Value }).ToList(),
             };
         }
@@ -330,6 +330,22 @@ namespace Omnipotent.Services.OmniGram
         };
 
         private OmniGramAccount RequireAccount(OmniGramState s, string accountId) => s.Account(accountId) ?? throw NotFound("No such account.");
+
+        /// <summary>
+        /// A file in a known account's content library. The account must exist and the result must sit directly in
+        /// that account's library folder, so a rooted or '..' account id or file name cannot reach other files.
+        /// </summary>
+        private string LibraryFilePath(string accountId, string fileName)
+        {
+            if (accountId is "." or ".." || accountId.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0) throw NotFound("No such account.");
+            Store.Read(s => RequireAccount(s, accountId));
+            string name = Path.GetFileName(fileName);
+            if (name.Length == 0 || name is "." or "..") throw Bad("Invalid file name.");
+            string dir = Path.GetFullPath(service.ContentSources!.LibraryDirectoryFor(accountId)).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string path = Path.GetFullPath(Path.Combine(dir, name));
+            if (!string.Equals(Path.GetDirectoryName(path), dir, StringComparison.OrdinalIgnoreCase)) throw Bad("Invalid file name.");
+            return path;
+        }
 
         // ─────────────────────────────── Overview ───────────────────────────────
 
@@ -498,6 +514,9 @@ namespace Omnipotent.Services.OmniGram
             {
                 var p = s.FindPost(postId) ?? throw NotFound("No such post.");
                 var account = s.Account(p.AccountId);
+                // The reply is serialised after the lock is released, while the publisher and sync keep changing
+                // these objects, so they go out as copies.
+                var metrics = OmniGramStore.Clone(p.Metrics);
                 return new
                 {
                     Post = OmniGramViews.Summary(p, account),
@@ -518,12 +537,12 @@ namespace Omnipotent.Services.OmniGram
                         m.PrepareNotes,
                         m.PrepareError,
                     }).ToList(),
-                    p.AttemptLog,
-                    MetricsHistory = p.Metrics.History,
-                    Metrics = p.Metrics,
-                    p.CaptionInfo,
-                    p.Content,
-                    p.Reel,
+                    AttemptLog = OmniGramStore.Clone(p.AttemptLog),
+                    MetricsHistory = metrics.History,
+                    Metrics = metrics,
+                    CaptionInfo = OmniGramStore.Clone(p.CaptionInfo),
+                    Content = OmniGramStore.Clone(p.Content),
+                    Reel = OmniGramStore.Clone(p.Reel),
                     Publish = new
                     {
                         p.Publish.Stage,
@@ -780,7 +799,9 @@ namespace Omnipotent.Services.OmniGram
         {
             static string E(string? s) => WebUtility.HtmlEncode(s ?? "");
             string accent = r.Ok ? "#4ec98a" : "#ff7b7b";
-            string payload = JsonConvert.SerializeObject(new { source = "omnigram", type = "oauth", ok = r.Ok, flowId = r.FlowId, accountId = r.AccountId, message = r.Message });
+            // EscapeHtml writes < > & ' as \uXXXX, so text from the query (error_description) cannot close the script block.
+            string payload = JsonConvert.SerializeObject(new { source = "omnigram", type = "oauth", ok = r.Ok, flowId = r.FlowId, accountId = r.AccountId, message = r.Message },
+                new JsonSerializerSettings { StringEscapeHandling = StringEscapeHandling.EscapeHtml });
             return $@"<!doctype html><html lang=""en""><head><meta charset=""utf-8""><meta name=""viewport"" content=""width=device-width,initial-scale=1"">
 <title>OmniGram · {E(r.Title)}</title>
 <style>body{{margin:0;min-height:100vh;display:grid;place-items:center;background:#0b0d0a;color:#e9f1e5;font:15px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}}
@@ -1027,7 +1048,7 @@ h1{{margin:0 0 8px;font-size:20px;color:{accent}}}p{{margin:0;color:#b3c2ad}}sma
                 }
                 else if (OptString(o, "libraryFile") is string fileName)
                 {
-                    string path = Path.Combine(service.ContentSources!.LibraryDirectoryFor(accountId), Path.GetFileName(fileName));
+                    string path = LibraryFilePath(accountId, fileName);
                     if (!File.Exists(path)) throw Bad($"The library file {fileName} does not exist.");
                     result.Add(new ResolvedMedia { Path = path, IsVideo = OmniGramMediaTools.IsVideo(path), LibraryKey = OmniGramContentSources.LibraryKey(Path.GetFileName(path)) });
                 }
@@ -1077,14 +1098,29 @@ h1{{margin:0 0 8px;font-size:20px;color:{accent}}}p{{margin:0;color:#b3c2ad}}sma
                 AlsoPostStory = OptBool(body, "alsoPostStory") ?? false,
             };
 
-            var created = new List<object>();
-            foreach (string accountId in accountIds)
+            string? direction = captionMode == CaptionMode.AI ? OptString(body, "direction") : null;
+            string? firstComment = OptString(body, "firstComment")?.Trim() is { Length: > 0 } fc ? fc : null;
+            string? altText = OptString(body, "altText")?.Trim() is { Length: > 0 } alt ? alt : null;
+            bool labelAsAi = OptBool(body, "labelAsAiGenerated") ?? false;
+
+            // Every account and its media are checked before anything is saved, and all the posts are added in one
+            // mutation, so a bad account never leaves the others' posts behind to be published twice on a resubmit.
+            var prepared = new List<(string AccountId, List<ResolvedMedia> Media, List<PostMedia> PostMedia)>();
+            foreach (string accountId in accountIds.Distinct(StringComparer.Ordinal))
             {
+                Store.Read(s => RequireAccount(s, accountId));
                 var media = ResolveComposeMedia(mediaItems, accountId);
                 ValidateMediaForFormat(format, media);
-                string postId = Store.Mutate(s =>
+                prepared.Add((accountId, media, media.Select(m => new PostMedia { Path = m.Path, MimeType = OmniGramMediaTools.MimeFor(m.Path), Bytes = new FileInfo(m.Path).Length }).ToList()));
+            }
+            var created = Store.Mutate(s =>
+            {
+                var accounts = prepared.Select(x => RequireAccount(s, x.AccountId)).ToList();
+                var result = new List<object>();
+                for (int i = 0; i < prepared.Count; i++)
                 {
-                    var a = RequireAccount(s, accountId);
+                    var (accountId, media, postMedia) = prepared[i];
+                    var a = accounts[i];
                     var post = new OmniGramPost
                     {
                         AccountId = accountId,
@@ -1096,19 +1132,19 @@ h1{{margin:0 0 8px;font-size:20px;color:{accent}}}p{{margin:0;color:#b3c2ad}}sma
                         ScheduledUtc = scheduled ?? now,
                         ManualOverride = scheduled == null,
                         Approved = true,
-                        Media = media.Select(m => new PostMedia { Path = m.Path, MimeType = OmniGramMediaTools.MimeFor(m.Path), Bytes = new FileInfo(m.Path).Length }).ToList(),
+                        Media = postMedia,
                         Caption = captionMode == CaptionMode.Manual ? caption ?? "" : null,
                         CaptionPending = captionMode == CaptionMode.AI && format != PostFormat.Story,
-                        CaptionInfo = new CaptionInfo { Mode = format == PostFormat.Story ? CaptionMode.None : captionMode, Direction = captionMode == CaptionMode.AI ? OptString(body, "direction") : null, Edited = captionMode == CaptionMode.Manual },
+                        CaptionInfo = new CaptionInfo { Mode = format == PostFormat.Story ? CaptionMode.None : captionMode, Direction = direction, Edited = captionMode == CaptionMode.Manual },
                         // Typed hashtags first, then (optionally) the account's own fixed + rotating ones.
                         Hashtags = IgCaption.NormalizeHashtags((hashtags ?? new List<string>())
                             .Concat(useAccountExtras ? OmniGramPlanner.ComposeHashtags(a.Strategy, Array.Empty<string>()) : Enumerable.Empty<string>()), IgCaption.MaxHashtags),
                         HashtagPlacement = placement ?? a.Strategy.HashtagPlacement,
-                        FirstComment = OptString(body, "firstComment")?.Trim() is { Length: > 0 } fc ? fc : null,
-                        AltText = OptString(body, "altText")?.Trim() is { Length: > 0 } alt ? alt : null,
+                        FirstComment = firstComment,
+                        AltText = altText,
                         Footer = useAccountExtras && !string.IsNullOrWhiteSpace(a.Strategy.CaptionFooter) ? a.Strategy.CaptionFooter : null,
                         Reel = OmniGramStore.Clone(reel),
-                        LabelAsAiGenerated = OptBool(body, "labelAsAiGenerated") ?? false,
+                        LabelAsAiGenerated = labelAsAi,
                         Content = media.Count == 1 && media[0].LibraryKey != null ? new ContentRef { Kind = ContentSourceKind.Library, Key = media[0].LibraryKey!, Origin = "library" } : null,
                     };
                     if (format == PostFormat.Story) post.Caption = "";
@@ -1119,10 +1155,10 @@ h1{{margin:0 0 8px;font-size:20px;color:{accent}}}p{{margin:0;color:#b3c2ad}}sma
                     s.AddEvent(EventLevel.Info, "post.created",
                         $"@{a.Username}: {(scheduled == null ? "publishing" : "scheduled")} a {OmniGramPublisher.FormatNoun(format)}{(scheduled == null ? " now" : $" for {scheduled:ddd d MMM HH:mm} UTC")}.",
                         accountId, post.PostId, now);
-                    return post.PostId;
-                });
-                created.Add(new { AccountId = accountId, PostId = postId });
-            }
+                    result.Add(new { AccountId = accountId, PostId = post.PostId });
+                }
+                return result;
+            });
             service.Engine?.WakePlanner();
             service.Engine?.WakePublisher();
             await Respond(req, new { created });
@@ -1137,6 +1173,17 @@ h1{{margin:0 0 8px;font-size:20px;color:{accent}}}p{{margin:0;color:#b3c2ad}}sma
             var hashtags = OptStringList(body, "hashtags");
             var placement = OptEnum<HashtagPlacement>(body, "hashtagPlacement");
             DateTime? scheduled = OptDate(body, "scheduledUtc");
+            // Everything is read and checked before the post is touched: the store has no rollback, so a 400 after
+            // a partial edit would leave the edit live.
+            if (caption != null && caption.Length > IgCaption.MaxCaptionLength) throw Bad($"The caption is too long ({IgCaption.MaxCaptionLength:N0} characters max).");
+            if (scheduled != null && scheduled < now.AddMinutes(-5)) throw Bad("The scheduled time is in the past.");
+            bool setFirstComment = body["firstComment"] != null, setAltText = body["altText"] != null, setCover = body["coverFrameSeconds"] != null;
+            string? firstComment = OptString(body, "firstComment")?.Trim() is { Length: > 0 } fc ? fc : null;
+            string? altText = OptString(body, "altText")?.Trim() is { Length: > 0 } alt ? alt : null;
+            bool? shareToFeed = OptBool(body, "shareToFeed");
+            var trial = OptEnum<TrialReelMode>(body, "trial");
+            double? coverFrame = OptDouble(body, "coverFrameSeconds");
+            bool? alsoPostStory = OptBool(body, "alsoPostStory");
             var dto = Store.Mutate(s =>
             {
                 var post = s.FindPost(postId) ?? throw NotFound("No such post.");
@@ -1144,7 +1191,6 @@ h1{{margin:0 0 8px;font-size:20px;color:{accent}}}p{{margin:0;color:#b3c2ad}}sma
                     throw Conflict("Only a post that has not been published yet can be edited.");
                 if (caption != null)
                 {
-                    if (caption.Length > IgCaption.MaxCaptionLength) throw Bad($"The caption is too long ({IgCaption.MaxCaptionLength:N0} characters max).");
                     post.Caption = caption.Trim();
                     post.CaptionPending = false;
                     post.CaptionInfo.Edited = true;
@@ -1153,19 +1199,18 @@ h1{{margin:0 0 8px;font-size:20px;color:{accent}}}p{{margin:0;color:#b3c2ad}}sma
                 }
                 if (hashtags != null) post.Hashtags = IgCaption.NormalizeHashtags(hashtags, IgCaption.MaxHashtags);
                 if (placement != null) post.HashtagPlacement = placement.Value;
-                if (body["firstComment"] != null) post.FirstComment = OptString(body, "firstComment")?.Trim() is { Length: > 0 } fc ? fc : null;
-                if (body["altText"] != null) post.AltText = OptString(body, "altText")?.Trim() is { Length: > 0 } alt ? alt : null;
+                if (setFirstComment) post.FirstComment = firstComment;
+                if (setAltText) post.AltText = altText;
                 if (scheduled != null)
                 {
-                    if (scheduled < now.AddMinutes(-5)) throw Bad("The scheduled time is in the past.");
                     post.ScheduledUtc = scheduled.Value;
                     post.ManualOverride = true;
                     post.NextAttemptUtc = null;
                 }
-                if (OptBool(body, "shareToFeed") is bool feed) post.Reel.ShareToFeed = feed;
-                if (OptEnum<TrialReelMode>(body, "trial") is TrialReelMode trial) post.Reel.Trial = trial;
-                if (body["coverFrameSeconds"] != null) post.Reel.CoverFrameSeconds = OptDouble(body, "coverFrameSeconds");
-                if (OptBool(body, "alsoPostStory") is bool story) post.Reel.AlsoPostStory = story;
+                if (shareToFeed is bool feed) post.Reel.ShareToFeed = feed;
+                if (trial is TrialReelMode t) post.Reel.Trial = t;
+                if (setCover) post.Reel.CoverFrameSeconds = coverFrame;
+                if (alsoPostStory is bool story) post.Reel.AlsoPostStory = story;
                 if (post.Status == PostStatus.Planned && !post.CaptionPending && post.Media.All(m => m.PreparedPath != null && m.PreparedFor == post.Format))
                     post.Status = s.Account(post.AccountId)?.RequireApproval == true && !post.Approved ? PostStatus.AwaitingApproval : PostStatus.Ready;
                 s.Touch(post, now);
@@ -1229,6 +1274,26 @@ h1{{margin:0 0 8px;font-size:20px;color:{accent}}}p{{margin:0;color:#b3c2ad}}sma
                 var post = s.FindPost(postId) ?? throw NotFound("No such post.");
                 if (post.Status is not (PostStatus.Failed or PostStatus.Skipped or PostStatus.Ready or PostStatus.Planned))
                     throw Conflict("Only a failed, skipped or waiting post can be retried.");
+                if (post.Content != null && s.Account(post.AccountId) is { } account)
+                {
+                    string key = post.Content.Key;
+                    // A missed-slot skip frees the content key, so the planner may since have given the same content to
+                    // another post: refuse rather than publish it twice. A companion story shares its reel's content by design.
+                    if (post.Status == PostStatus.Skipped && !OmniGramPlanner.IsCompanionStory(post))
+                    {
+                        bool crossAccount = !account.Strategy.MemeScraper.AllowReuseAcrossAccounts;
+                        var clash = s.Accounts.Values
+                            .Where(a => a.AccountId == account.AccountId || crossAccount)
+                            .SelectMany(a => s.PostsOf(a.AccountId))
+                            .FirstOrDefault(p => p.PostId != post.PostId && p.Content?.Key == key && !OmniGramPlanner.IsCompanionStory(p)
+                                && (p.IsPending || p.Status == PostStatus.Published));
+                        if (clash != null)
+                            throw Conflict(clash.Status == PostStatus.Published
+                                ? "This post's content has already been published by another post, so retrying would post it twice."
+                                : "Another pending post already uses this post's content; cancel one of them first.");
+                    }
+                    if (account.UsedContentKeys.Add(key)) s.MarkAccount(account.AccountId);
+                }
                 post.Status = PostStatus.Planned;
                 post.Attempts = 0;
                 post.Deferrals = 0;
@@ -1419,8 +1484,7 @@ h1{{margin:0 0 8px;font-size:20px;color:{accent}}}p{{margin:0;color:#b3c2ad}}sma
         {
             var body = Body(req);
             string accountId = Required(body, "accountId");
-            string fileName = Path.GetFileName(Required(body, "fileName"));
-            string path = Path.Combine(service.ContentSources!.LibraryDirectoryFor(accountId), fileName);
+            string path = LibraryFilePath(accountId, Required(body, "fileName"));
             if (!File.Exists(path)) throw NotFound("No such library file.");
             bool inUse = Store.Read(s => s.PostsOf(accountId).Any(p => p.IsPending && p.Media.Any(m => string.Equals(m.Path, path, StringComparison.OrdinalIgnoreCase))));
             if (inUse) throw Conflict("A pending post uses this file; cancel or swap that post first.");
@@ -1447,9 +1511,33 @@ h1{{margin:0 0 8px;font-size:20px;color:{accent}}}p{{margin:0;color:#b3c2ad}}sma
             var strategy = snap.Account.Strategy;
             if (body["strategy"] is JObject strategyJson)
             {
-                try { strategy = strategyJson.ToObject<OmniGramStrategy>(JsonSerializer.Create(Json)) ?? strategy; }
+                OmniGramStrategy draft;
+                try { draft = strategyJson.ToObject<OmniGramStrategy>(JsonSerializer.Create(Json)) ?? throw Bad("The strategy is empty."); }
+                catch (RouteException) { throw; }
                 catch (Exception ex) { throw Bad("The strategy could not be read: " + ex.Message); }
-                OmniGramStrategyRules.Normalize(strategy);
+                OmniGramStrategyRules.Normalize(draft);
+                if (req.Can(OmniGramPerms.AccountsManage))
+                {
+                    // Whoever may save a strategy may preview any strategy they could save.
+                    var errors = OmniGramStrategyRules.Validate(draft, false);
+                    if (errors.Count > 0) throw Bad(string.Join(" ", errors));
+                    strategy = draft;
+                }
+                else
+                {
+                    // Without 'Manage accounts' only the caption voice and tags can be tried out: the content source
+                    // (and so which server folder is read) and the model stay as saved.
+                    string? model = strategy.Ai.Model;
+                    strategy.Ai = draft.Ai;
+                    strategy.Ai.Model = model;
+                    strategy.FixedHashtags = draft.FixedHashtags;
+                    strategy.RotatingHashtags = draft.RotatingHashtags;
+                    strategy.RotatingHashtagsPerPost = draft.RotatingHashtagsPerPost;
+                    strategy.MaxHashtags = draft.MaxHashtags;
+                    strategy.HashtagPlacement = draft.HashtagPlacement;
+                    strategy.CreditTemplate = draft.CreditTemplate;
+                    strategy.CaptionFooter = draft.CaptionFooter;
+                }
             }
 
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(120));
