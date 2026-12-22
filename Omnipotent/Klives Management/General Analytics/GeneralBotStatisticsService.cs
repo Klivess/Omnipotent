@@ -232,7 +232,7 @@ namespace Omnipotent.Klives_Management.General_Analytics
                     // --- Scheduled tasks ---
                     try
                     {
-                        var tasks = GetTimeManagerService().tasks;
+                        var tasks = GetTimeManagerService().GetAllUpcomingTasks();
                         stats.TotalScheduledTasks = tasks.Count;
                         var nextTask = tasks.Where(t => !t.HasTaskTimePassed()).OrderBy(t => t.dateTimeDue).FirstOrDefault();
                         if (nextTask != null)
