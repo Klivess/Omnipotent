@@ -27,6 +27,10 @@ namespace Omnipotent.Services.OmniTumblr.Engine
 
         private readonly string ffmpeg;
         private readonly string ffprobe;
+        private const int ToolMissing = -2;
+
+        /// <summary>The last <see cref="ProbeAsync"/> found no ffprobe on this machine, so no clip's length can be read.</summary>
+        public bool ProbeToolMissing { get; private set; }
 
         public OmniTumblrMediaTools(string? ffmpegDirectory)
         {
@@ -57,6 +61,7 @@ namespace Omnipotent.Services.OmniTumblr.Engine
             var (exit, stdout, _) = await RunTextAsync(ffprobe,
                 new[] { "-v", "error", "-print_format", "json", "-show_streams", "-show_format", path },
                 TimeSpan.FromSeconds(30), ct);
+            ProbeToolMissing = exit == ToolMissing;
             if (exit != 0 || string.IsNullOrWhiteSpace(stdout)) return null;
             try
             {
@@ -175,9 +180,13 @@ namespace Omnipotent.Services.OmniTumblr.Engine
             {
                 if (!process.Start()) return (-1, "", "could not start");
             }
+            catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode == 2)
+            {
+                return (ToolMissing, "", ex.Message); // file not found: ffmpeg not installed
+            }
             catch (Exception ex)
             {
-                return (-1, "", ex.Message); // ffmpeg not installed
+                return (-1, "", ex.Message);
             }
             var stdoutTask = process.StandardOutput.ReadToEndAsync();
             var stderrTask = process.StandardError.ReadToEndAsync();

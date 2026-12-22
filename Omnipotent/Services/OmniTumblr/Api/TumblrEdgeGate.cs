@@ -83,11 +83,15 @@ namespace Omnipotent.Services.OmniTumblr.Api
                 if (blockedSince != null) nextProbe = clock();
         }
 
+        /// <summary>The gate's clock: what a caller passes to <see cref="Observe"/> as the time its call started.</summary>
+        public DateTime Now => clock();
+
         /// <summary>A response from Tumblr: an HTML 403 from its edge, or anything else (the API answered).</summary>
-        public void Observe(int status, bool edgeRefusal, string detail)
+        /// <param name="startedUtc">When the call went out (<see cref="Now"/> then), so an answer to one from before the block is not taken for its end.</param>
+        public void Observe(int status, bool edgeRefusal, string detail, DateTime? startedUtc = null)
         {
             if (edgeRefusal) RecordRefused(detail);
-            else if (status > 0) RecordAnswered();
+            else if (status > 0) RecordAnswered(startedUtc);
         }
 
         public void RecordRefused(string detail)
@@ -113,12 +117,14 @@ namespace Omnipotent.Services.OmniTumblr.Api
             if (started != null) Raise(started);
         }
 
-        public void RecordAnswered()
+        public void RecordAnswered(DateTime? startedUtc = null)
         {
             TumblrEdgeGateStatus? cleared = null;
             lock (sync)
             {
                 if (blockedSince == null) return;
+                // A long upload let in before the block began says nothing about whether the edge lets calls in now.
+                if (startedUtc < blockedSince) return;
                 DateTime now = clock();
                 lastCleared = now;
                 lastBlockLength = now - blockedSince.Value;

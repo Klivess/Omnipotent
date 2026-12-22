@@ -29,6 +29,10 @@ namespace Omnipotent.Services.OmniTumblr.Engine
         /// <summary>New fingerprints (two ffmpeg runs each) one pick or one repeat sweep may compute.</summary>
         private const int MaxFingerprintsPerPass = 12;
         private const int MaxRepeatSwapsPerPass = 3;
+        /// <summary>How long one caption's tags may take to check, and how many calls fit in that at the usual spacing.</summary>
+        internal TimeSpan TagVettingLimit { get; set; } = TimeSpan.FromSeconds(75);
+        private static readonly int MaxTagLookups = (int)(TimeSpan.FromSeconds(75) / OmniTumblr.DefaultCallSpacing);
+        internal const string MayBeOnTumblr = "Its last upload may have reached Tumblr, so its content stays until the publisher has checked. Cancel it instead if you don't want it.";
         private static readonly TimeSpan[] CaptionBackoff =
         {
             TimeSpan.FromMinutes(3), TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(30), TimeSpan.FromHours(1), TimeSpan.FromHours(2),
@@ -43,6 +47,7 @@ namespace Omnipotent.Services.OmniTumblr.Engine
         private readonly OmniTumblrTagResearch? tagResearch;
         /// <summary>"postId|contentKey" of pending posts already checked for repeats.</summary>
         private readonly ConcurrentDictionary<string, byte> repeatChecked = new(StringComparer.Ordinal);
+        private DateTime? lengthsWarnedUtc;
 
         public OmniTumblrPlanner(OmniTumblrStore store, OmniTumblrContentSources content, OmniTumblrCaptioner captioner,
             OmniTumblrMediaTools media, Func<DateTime> clock, OmniTumblrFingerprints? fingerprints = null, OmniTumblrTagResearch? tagResearch = null)
@@ -71,7 +76,8 @@ namespace Omnipotent.Services.OmniTumblr.Engine
         /// <summary>
         /// The caption model's tags a post should carry. With tag research on, each is looked up on Tumblr: the
         /// ones other people's posts get notes under come first and the ones nobody else uses are left out.
-        /// Research never holds a post up: when it fails or runs long, the model's own first choices are used.
+        /// Research never holds a post up: when it fails or runs long, the tags not looked up by then follow the
+        /// checked ones in the model's order.
         /// </summary>
         public async Task<TagVetting> ChooseAiTagsAsync(OmniTumblrStrategy strategy, IReadOnlyList<string> aiTags, CancellationToken ct)
         {
@@ -79,10 +85,10 @@ namespace Omnipotent.Services.OmniTumblr.Engine
             var asGiven = new TagVetting { Kept = aiTags.Take(keep).ToList() };
             if (aiTags.Count == 0 || TagCandidates(strategy) == 0) return asGiven;
             using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            limit.CancelAfter(TimeSpan.FromSeconds(75));
+            limit.CancelAfter(TagVettingLimit);
             try
             {
-                return await tagResearch!.VetAsync(aiTags, keep, limit.Token);
+                return await tagResearch!.VetAsync(aiTags, keep, limit.Token, MaxTagLookups);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -90,7 +96,10 @@ namespace Omnipotent.Services.OmniTumblr.Engine
             }
             catch (Exception)
             {
-                return asGiven;
+                // Finished lookups are remembered, so judging again without asking Tumblr keeps what was learned.
+                try { return await tagResearch!.VetAsync(aiTags, keep, ct, maxLookups: 0); }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+                catch (Exception) { return asGiven; }
             }
         }
 
@@ -146,6 +155,7 @@ namespace Omnipotent.Services.OmniTumblr.Engine
             }
 
             var (candidates, stillChecking) = await FindFreshCandidatesAsync(blogId, snapshot.Strategy, snapshot.Excluded, snapshot.Free.Count, now, ct);
+            WarnIfLengthsUnreadable(snapshot.Strategy, now);
 
             store.Mutate(s =>
             {
@@ -198,6 +208,19 @@ namespace Omnipotent.Services.OmniTumblr.Engine
                 }
             });
             return outcome;
+        }
+
+        /// <summary>Says (twice a day at most) that the length limit is not working as set, because lengths can't be read.</summary>
+        private void WarnIfLengthsUnreadable(OmniTumblrStrategy strategy, DateTime now)
+        {
+            if (strategy.Source != ContentSourceKind.MemeScraper || strategy.MemeScraper.MaxDurationSeconds <= 0) return;
+            bool missing = content.ProbeToolMissing();
+            if (!missing && content.FailedProbesInARow < 5) return;
+            if (lengthsWarnedUtc is DateTime warned && now - warned < TimeSpan.FromHours(12)) return;
+            lengthsWarnedUtc = now;
+            store.Mutate(s => s.AddEvent(EventLevel.Warning, "content.duration", missing
+                ? "ffprobe is not installed, so no video's length can be read: videos are planned whatever their length until it is."
+                : $"The last {content.FailedProbesInARow} videos looked at could not be read with ffprobe; ones of unknown length are passed over, so slots may stay empty.", utc: now));
         }
 
         private static OmniTumblrPost CreateAutopilotPost(OmniTumblrBlog blog, ContentCandidate candidate, DateTime slotUtc, DateTime now)
@@ -314,15 +337,20 @@ namespace Omnipotent.Services.OmniTumblr.Engine
         /// <summary>
         /// Candidates not used before (by key) that, with fingerprints on, also don't show the same clip as
         /// anything <paramref name="blogId"/> must not repeat, nor as each other. <c>Unchecked</c> means some
-        /// were passed over only because this call's fingerprint budget ran out, so try again next tick.
+        /// were passed over only because this call's fingerprint or ffprobe budget ran out, so try again next tick.
         /// </summary>
         private async Task<(List<ContentCandidate> Picked, bool Unchecked)> FindFreshCandidatesAsync(string blogId, OmniTumblrStrategy strategy,
             IReadOnlySet<string> excluded, int needed, DateTime now, CancellationToken ct)
         {
             var fingerprints = this.fingerprints;
-            if (fingerprints == null) return (await content.FindCandidatesAsync(strategy, blogId, excluded, needed, now, ct), false);
+            bool outOfProbes = false;
+            if (fingerprints == null)
+            {
+                var byKey = await content.FindCandidatesAsync(strategy, blogId, excluded, needed, now, ct, outOfProbes: () => outOfProbes = true);
+                return (byKey, outOfProbes);
+            }
             var budget = new FingerprintBudget();
-            var taken = await TakenMediaAsync(blogId, null, budget, ct);
+            var taken = await TakenMediaAsync(ReusesAcrossBlogs(blogId) ? blogId : null, budget, ct);
             if (budget.RanOut) return (new List<ContentCandidate>(), true); // not every post is fingerprinted yet
             var accepted = new List<MediaFingerprint>();
             var picked = await content.FindCandidatesAsync(strategy, blogId, excluded, needed, now, ct, async (candidate, token) =>
@@ -333,31 +361,31 @@ namespace Omnipotent.Services.OmniTumblr.Engine
                 if (accepted.Any(a => OmniTumblrFingerprintMath.IsSameMedia(a, fingerprint)) || FindOriginal(fingerprint, taken) != null) return false;
                 accepted.Add(fingerprint);
                 return true;
-            });
-            return (picked, budget.RanOut);
+            }, () => outOfProbes = true);
+            return (picked, budget.RanOut || outOfProbes);
         }
 
+        private bool ReusesAcrossBlogs(string blogId) => store.Read(s => s.Blog(blogId)?.Strategy.MemeScraper.AllowReuseAcrossBlogs == true);
+
         /// <summary>
-        /// The posts whose clip <paramref name="blogId"/> must not post again (published, removed or still to
-        /// come): its own, and every other blog's unless it allows reuse across blogs. Posts whose media can't
-        /// be read are left out; ones not fingerprinted yet are, within the budget.
+        /// The posts whose clip must not be posted again (published, removed or still to come): one blog's own,
+        /// for a blog that allows reuse across blogs, or with <paramref name="onlyBlogId"/> null every blog's.
+        /// Posts whose media can't be read are left out; ones not fingerprinted yet are, within the budget.
         /// </summary>
-        private async Task<List<TakenMedia>> TakenMediaAsync(string blogId, string? exceptPostId, FingerprintBudget budget, CancellationToken ct)
+        private async Task<List<TakenMedia>> TakenMediaAsync(string? onlyBlogId, FingerprintBudget budget, CancellationToken ct)
         {
-            var holders = store.Read(s =>
+            // Remembered fingerprints come out in the same read: thousands of posts must not take the store's lock one by one.
+            var holders = store.Read(s => s.Blogs.Values.Where(b => onlyBlogId == null || b.BlogId == onlyBlogId)
+                .SelectMany(b => s.PostsOf(b.BlogId)
+                    .Where(p => !p.IsReblog && (p.IsPending || p.Status is PostStatus.Published or PostStatus.Removed))
+                    .Select(p => (p.PostId, BlogName: b.Name, p.Status, p.ScheduledUtc, Origin: p.Content?.Origin,
+                        Key: OmniTumblrFingerprints.KeyOf(p), Path: p.Media.FirstOrDefault()?.Path)))
+                .Select(h => (Post: h, Known: s.Fingerprints.TryGetValue(h.Key, out var f) ? f : null))
+                .ToList());
+            var taken = new List<TakenMedia>(holders.Count);
+            foreach (var (h, known) in holders)
             {
-                bool reuse = s.Blog(blogId)?.Strategy.MemeScraper.AllowReuseAcrossBlogs == true;
-                return s.Blogs.Values.Where(b => b.BlogId == blogId || !reuse)
-                    .SelectMany(b => s.PostsOf(b.BlogId)
-                        .Where(p => p.PostId != exceptPostId && !p.IsReblog && (p.IsPending || p.Status is PostStatus.Published or PostStatus.Removed))
-                        .Select(p => (p.PostId, BlogName: b.Name, p.Status, p.ScheduledUtc, Origin: p.Content?.Origin,
-                            Key: OmniTumblrFingerprints.KeyOf(p), Path: p.Media.FirstOrDefault()?.Path)))
-                    .ToList();
-            });
-            var taken = new List<TakenMedia>();
-            foreach (var h in holders)
-            {
-                var fingerprint = await budget.GetAsync(fingerprints!, h.Key, h.Path, ct);
+                var fingerprint = known ?? await budget.GetAsync(fingerprints!, h.Key, h.Path, ct);
                 if (fingerprint != null) taken.Add(new TakenMedia(h.PostId, h.BlogName, h.Status, h.ScheduledUtc, h.Origin, fingerprint));
             }
             return taken;
@@ -379,6 +407,7 @@ namespace Omnipotent.Services.OmniTumblr.Engine
             if (fingerprints == null) return 0;
             var queue = store.Read(s => s.AllPosts()
                 .Where(p => p.Origin == PostOrigin.Autopilot && !p.IsReblog && !p.ManualOverride && p.Status is PostStatus.Planned or PostStatus.Ready or PostStatus.AwaitingApproval)
+                .Where(p => !p.NeedsReconcile) // it may already be on Tumblr: the publisher settles that first
                 .OrderBy(p => p.ScheduledUtc).ThenBy(p => p.PostId, StringComparer.Ordinal)
                 .Select(p => (p.PostId, p.BlogId, p.ScheduledUtc, Key: OmniTumblrFingerprints.KeyOf(p), Path: p.Media.FirstOrDefault()?.Path))
                 .ToList());
@@ -386,6 +415,8 @@ namespace Omnipotent.Services.OmniTumblr.Engine
             foreach (string stale in repeatChecked.Keys.Where(k => !current.Contains(k)).ToList()) repeatChecked.TryRemove(stale, out _);
 
             var budget = new FingerprintBudget();
+            // One list serves the whole sweep, plus one for each blog that only minds its own posts.
+            var takenBy = new Dictionary<string, List<TakenMedia>>(StringComparer.Ordinal);
             int handled = 0;
             foreach (var post in queue)
             {
@@ -399,17 +430,20 @@ namespace Omnipotent.Services.OmniTumblr.Engine
                     repeatChecked[mark] = 0; // unreadable: nothing to compare
                     continue;
                 }
-                var taken = await TakenMediaAsync(post.BlogId, post.PostId, budget, ct);
+                string scope = ReusesAcrossBlogs(post.BlogId) ? post.BlogId : "";
+                if (!takenBy.TryGetValue(scope, out var taken))
+                    taken = takenBy[scope] = await TakenMediaAsync(scope.Length == 0 ? null : scope, budget, ct);
                 if (budget.RanOut) break; // some posts aren't fingerprinted yet: next tick
-                var original = FindOriginal(fingerprint, taken.Where(t => t.Out || t.ScheduledUtc < post.ScheduledUtc
-                    || (t.ScheduledUtc == post.ScheduledUtc && string.CompareOrdinal(t.PostId, post.PostId) < 0)));
+                var original = FindOriginal(fingerprint, taken.Where(t => t.PostId != post.PostId && (t.Out || t.ScheduledUtc < post.ScheduledUtc
+                    || (t.ScheduledUtc == post.ScheduledUtc && string.CompareOrdinal(t.PostId, post.PostId) < 0))));
                 if (original == null)
                 {
                     repeatChecked[mark] = 0;
                     continue;
                 }
-                if (await ReplaceRepeatAsync(post.PostId, original, ct)) handled++;
-                else break; // candidates are still being checked: next tick
+                if (!await ReplaceRepeatAsync(post.PostId, original, ct)) break; // candidates are still being checked: next tick
+                handled++;
+                takenBy.Clear(); // that post holds other content now
             }
             return handled;
         }
@@ -431,7 +465,7 @@ namespace Omnipotent.Services.OmniTumblr.Engine
                     s.AddEvent(EventLevel.Warning, "post.repeat", $"@{blog.Name}: a planned video was the same clip {where} (another Instagram account's repost); swapped it for different content.", blog.BlogId, postId, now);
                     return;
                 }
-                if (!(post.Status is PostStatus.Planned or PostStatus.Ready or PostStatus.AwaitingApproval)) return;
+                if (post.NeedsReconcile || !(post.Status is PostStatus.Planned or PostStatus.Ready or PostStatus.AwaitingApproval)) return;
                 post.Status = PostStatus.Cancelled;
                 post.LastError = $"The same clip {where}, and no different content was available.";
                 post.NextAttemptUtc = null;
@@ -561,6 +595,7 @@ namespace Omnipotent.Services.OmniTumblr.Engine
         private async Task<(bool Ok, string Message, bool Unchecked)> SwapContentCoreAsync(string postId, CancellationToken ct)
         {
             DateTime now = clock();
+            if (store.Read(s => s.FindPost(postId)?.NeedsReconcile == true)) return (false, MayBeOnTumblr, false);
             var snap = store.Read(s =>
             {
                 var post = s.FindPost(postId);
@@ -583,11 +618,13 @@ namespace Omnipotent.Services.OmniTumblr.Engine
                 var blog = post == null ? null : s.Blog(post.BlogId);
                 if (post == null || blog == null || !(post.Status is PostStatus.Planned or PostStatus.Ready or PostStatus.AwaitingApproval))
                     return (false, "The post changed while new content was being found.", false);
+                // Swapping would forget the slug the publisher finds that upload by, and post the slot twice.
+                if (post.NeedsReconcile) return (false, MayBeOnTumblr, false);
                 var excludedNow = ExcludedKeys(s, blog, blog.Strategy);
                 var candidate = candidates.FirstOrDefault(c => !excludedNow.Contains(c.Key));
                 if (candidate == null)
                     return stillChecking
-                        ? (false, "Still checking the next videos in line for repeats of what the blogs already posted; try again in a minute.", true)
+                        ? (false, "Still checking the next videos in line (their length, and whether the blogs already posted them); try again in a minute.", true)
                         : (false, DescribeShortage(blog.Strategy), false);
 
                 var fresh = CreateAutopilotPost(blog, candidate, post.SlotUtc ?? post.ScheduledUtc, now);
@@ -646,7 +683,8 @@ namespace Omnipotent.Services.OmniTumblr.Engine
 
         /// <summary>
         /// Brings one post to Ready: media info + thumbnail, then the caption per its mode. Returns true when
-        /// the post changed. With <paramref name="forceRegenerate"/> the caption is rewritten even if set.
+        /// the post changed. With <paramref name="forceRegenerate"/> the caption is rewritten even if set; if that
+        /// fails the caption it had stays, and the failure is thrown.
         /// </summary>
         public async Task<bool> PreparePostAsync(string postId, bool forceRegenerate, string? extraInstruction, CancellationToken ct)
         {
@@ -663,7 +701,7 @@ namespace Omnipotent.Services.OmniTumblr.Engine
                     .Select(p => p.Caption!)
                     .Take(8)
                     .ToList();
-                return new { Post = OmniTumblrStore.Clone(post), Blog = OmniTumblrStore.Clone(blog), Recent = recent };
+                return new { Post = OmniTumblrStore.Clone(post), Blog = OmniTumblrStore.Clone(blog), Recent = recent, LiveCaptionInfo = post.CaptionInfo };
             });
             if (snap == null) return false;
             var post = snap.Post;
@@ -776,7 +814,8 @@ namespace Omnipotent.Services.OmniTumblr.Engine
                 }
             }
 
-            return store.Mutate(s =>
+            bool keptOldCaption = false;
+            bool applied = store.Mutate(s =>
             {
                 var live = s.FindPost(postId);
                 if (live == null || !(live.Status is PostStatus.Planned or PostStatus.Ready or PostStatus.AwaitingApproval or PostStatus.Draft)) return false;
@@ -791,7 +830,17 @@ namespace Omnipotent.Services.OmniTumblr.Engine
                     changed = true;
                 }
 
-                if (wantCaption && (forceRegenerate || !live.CaptionInfo.Edited))
+                // Written for a clip or a caption style the post no longer has (it was swapped, or the strategy changed,
+                // meanwhile): drop it and leave the post as it is for the next pass. Both replace CaptionInfo.
+                bool stale = !ReferenceEquals(live.CaptionInfo, snap.LiveCaptionInfo) || live.CaptionInfo.Mode != mode
+                    || live.Content?.Key != post.Content?.Key || live.Media.FirstOrDefault()?.Path != post.Media.FirstOrDefault()?.Path;
+                if (stale)
+                {
+                    if (changed) s.Touch(live, now);
+                    return changed;
+                }
+
+                if (wantCaption && (forceRegenerate || (live.CaptionPending && !live.CaptionInfo.Edited)))
                 {
                     if (mode == CaptionMode.Rotate) caption = OmniTumblrCaptioner.NextFromPool(liveBlog);
                     if (caption != null)
@@ -799,6 +848,7 @@ namespace Omnipotent.Services.OmniTumblr.Engine
                         live.Caption = caption;
                         live.CaptionPending = false;
                         live.CaptionInfo.Error = null;
+                        live.CaptionInfo.Failures = 0;
                         live.CaptionInfo.RetryAfterUtc = null;
                         live.CaptionInfo.GeneratedUtc = now;
                         live.CaptionInfo.Edited = false;
@@ -819,6 +869,13 @@ namespace Omnipotent.Services.OmniTumblr.Engine
                                     liveBlog.BlogId, postId, now);
                         }
                         if (mode == CaptionMode.Rotate) s.MarkBlog(liveBlog.BlogId);
+                        changed = true;
+                    }
+                    else if (error != null && !live.CaptionPending)
+                    {
+                        // A rewrite someone asked for failed: the caption the post already has is better than the fallback.
+                        live.CaptionInfo.Error = error;
+                        keptOldCaption = true;
                         changed = true;
                     }
                     else if (error != null)
@@ -854,6 +911,8 @@ namespace Omnipotent.Services.OmniTumblr.Engine
                 if (changed) s.Touch(live, now);
                 return changed;
             });
+            if (keptOldCaption) throw new CaptionGenerationException($"The caption was not rewritten, and the post keeps the one it had. {error}");
+            return applied;
         }
     }
 }

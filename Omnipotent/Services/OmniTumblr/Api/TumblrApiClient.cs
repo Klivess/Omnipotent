@@ -573,12 +573,13 @@ namespace Omnipotent.Services.OmniTumblr.Api
             bool mutating = req.Method != HttpMethod.Get;
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeoutCts.CancelAfter(timeout);
+            DateTime? startedUtc = EdgeGate?.Now;
             try
             {
                 using var response = await Http.SendAsync(req, HttpCompletionOption.ResponseContentRead, timeoutCts.Token);
                 string body = await response.Content.ReadAsStringAsync(timeoutCts.Token);
                 int status = (int)response.StatusCode;
-                EdgeGate?.Observe(status, IsEdgeRefusal(status, body), $"{label} at {DateTime.UtcNow:HH:mm:ss} UTC (x-rid {Header(response.Headers, "X-Rid") ?? "-"})");
+                EdgeGate?.Observe(status, IsEdgeRefusal(status, body), $"{label} at {DateTime.UtcNow:HH:mm:ss} UTC (x-rid {Header(response.Headers, "X-Rid") ?? "-"})", startedUtc);
                 // Redirects are not followed (auth headers must never leave api.tumblr.com); report them.
                 return (status, body, response.Headers);
             }
