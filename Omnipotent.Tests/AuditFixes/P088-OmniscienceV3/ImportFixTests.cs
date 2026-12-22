@@ -79,6 +79,52 @@ namespace Omnipotent.Tests.AuditFixes.P088
             Assert.Equal((5L, 1L), (Count("messages"), Count("conversations")));
         }
 
+        private static string Rows(int from, int count) => string.Concat(Enumerable.Range(from, count).Select(i =>
+            $"{new DateTime(2026, 1, 1).AddMinutes(i):yyyy-MM-dd HH:mm},{(i % 3 == 0 ? "Ada" : "Bo")},message {i}\n"));
+
+        [Theory]
+        [InlineData(0)] // the export begins with what was imported before
+        [InlineData(7_980)] // it ends with it: the history before it was added
+        public async Task ATableHundredsOfTimesLonger_StillContinuesTheChatAtItsStartOrEnd(int already)
+        {
+            const string header = "time,from,message\n";
+            await service.CommitAsync(Put("short.csv", header + Rows(already, 20)), null, new ImportOptions());
+            var longer = await service.CommitAsync(Put("everything.csv", header + Rows(0, 8_000)), null, new ImportOptions());
+            Assert.Equal((7_980, 0), (longer.Inserted, longer.NewConversations));
+            Assert.Equal((8_000L, 1L), (Count("messages"), Count("conversations")));
+        }
+
+        [Theory]
+        [InlineData(16, 8, 4)] // the fewest rows looked for, when there are very many chats
+        [InlineData(512, 64, 64)]
+        public void TheSampleOfATable_HasBothEndsAndTheMiddle_WithinItsLimit(int max, int head, int tail)
+        {
+            using var input = ImportInput.Open(Put("sample.csv", "time,from,message\n" + Rows(0, 5_000)));
+            var rows = TableImport.Sample(input, new ImportOptions(), max, CancellationToken.None).Select(r => int.Parse(r.Text!["message ".Length..])).ToList();
+            Assert.InRange(rows.Count, head + tail + 2, max);
+            Assert.Equal(Enumerable.Range(0, head), rows.Take(head));
+            Assert.Equal(Enumerable.Range(5_000 - tail, tail), rows.TakeLast(tail));
+            Assert.Contains(rows, r => r is > 1_500 and < 3_500);
+        }
+
+        [Fact]
+        public void ATableShorterThanTheSample_IsSampledWhole()
+        {
+            using var input = ImportInput.Open(Put("small.csv", "time,from,message\n" + Rows(0, 100)));
+            var rows = TableImport.Sample(input, new ImportOptions(), 512, CancellationToken.None);
+            Assert.Equal(100, rows.Select(r => r.Text).Distinct().Count());
+        }
+
+        [Fact]
+        public void RowsThatRepeat_KeepTheIdsTheyAlwaysHad()
+        {
+            using var input = ImportInput.Open(Put("twice.csv", "time,from,message\n2026-11-01T09:00:00Z,Ada,ha\n2026-11-01T09:00:00Z,Ada,ha\n2026-11-01T09:00:00Z,Ada,\n2026-11-01T09:00:00Z,Ada,ha\n"));
+            string key = TableImport.DefaultKey(input, new ImportOptions());
+            string Id(string text, int occurrence) => ImportIds.Message(key, "Ada", "2026-11-01T09:00:00Z", text, occurrence);
+            Assert.Equal(new[] { Id("ha", 0), Id("ha", 1), Id("", 0), Id("ha", 2) },
+                new TableImport().Read(input, new ImportOptions(), new ImportDiagnostics()).Select(m => m.PlatformMessageId));
+        }
+
         [Fact]
         public async Task ADifferentChat_IsKeptApart_EvenWhenItsRowNumbersAreTheSame()
         {

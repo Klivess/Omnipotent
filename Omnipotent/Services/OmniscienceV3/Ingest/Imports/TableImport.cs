@@ -1,4 +1,7 @@
+using System.Buffers.Binary;
 using System.Globalization;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Omnipotent.Services.OmniscienceV3.Temporal;
@@ -39,6 +42,8 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest.Imports
         };
 
         private const int DetectBytes = 1 << 18;
+        /// <summary>The most consecutive rows <see cref="Sample"/> takes from each end of a table.</summary>
+        private const int MaxRun = 64;
 
         public string Id => "table";
         public string Title => "Table (CSV, TSV or JSON list)";
@@ -82,6 +87,13 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest.Imports
         private static string MessageId(string conversationKey, string? rowId, string sender, string stamp, string? text, int occurrence) =>
             rowId != null ? conversationKey + "/" + rowId : ImportIds.Message(conversationKey, sender, stamp, text, occurrence);
 
+        private static UInt128 RowHash(string row)
+        {
+            Span<byte> hash = stackalloc byte[SHA256.HashSizeInBytes];
+            SHA256.HashData(MemoryMarshal.AsBytes(row.AsSpan()), hash);
+            return BinaryPrimitives.ReadUInt128LittleEndian(hash);
+        }
+
         private static string DefaultConversation(ImportInput input, ImportOptions options) => options.ConversationTitle ?? Path.GetFileNameWithoutExtension(input.Name);
 
         /// <summary>The key a table without a conversation column gets when nothing of it was imported before.</summary>
@@ -90,12 +102,17 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest.Imports
         public static string PlatformOf(ImportOptions options) => string.IsNullOrWhiteSpace(options.Platform) ? "import" : options.Platform.Trim().ToLowerInvariant();
 
         /// <summary>
-        /// Up to <paramref name="max"/> rows spread evenly over the table, to look for among the chats already imported.
+        /// Up to <paramref name="max"/> rows to look for among the chats already imported: a run from the start, a run from the
+        /// end, and rows spread evenly between. A longer export of a chat usually begins or ends with what was imported before,
+        /// and once it has grown many times over, evenly spaced rows alone all but miss that part.
         /// Empty when the table names its conversations itself, or cannot be read as it stands (<see cref="Read"/> says why).
         /// </summary>
         public static IReadOnlyList<SampleRow> Sample(ImportInput input, ImportOptions options, int max, CancellationToken ct)
         {
+            int headRows = Math.Min(MaxRun, max / 2), tailRows = Math.Min(MaxRun, max / 4), spreadRows = max - headRows - tailRows;
             var sample = new List<SampleRow>();
+            var spread = new List<SampleRow>();
+            var tail = new Queue<(IReadOnlyDictionary<string, string?> Row, string Sender, string Stamp, long Near)>();
             if (input.Entries.Count != 1) return sample;
             Dictionary<string, string>? columns = null;
             long seen = 0, every = 1;
@@ -106,13 +123,28 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest.Imports
                 if (columns.ContainsKey("conversation") || !columns.ContainsKey("timestamp") || !columns.ContainsKey("sender")) return Array.Empty<SampleRow>();
                 string? stamp = NullIfBlank(Get(row, columns, "timestamp")), sender = NullIfBlank(Get(row, columns, "sender"));
                 if (stamp == null || sender == null || Time(stamp, TimeZoneInfo.Utc, new ImportDiagnostics()).Ms is not { } near) continue;
+                if (sample.Count < headRows)
+                {
+                    sample.Add(Row(row, sender, stamp, near));
+                    continue;
+                }
+                tail.Enqueue((row, sender, stamp, near));
+                if (tail.Count > tailRows) tail.Dequeue();
                 if (seen++ % every != 0) continue;
-                sample.Add(new SampleRow(sender, UserIdOf(sender, Get(row, columns, "sender_id")), stamp, Get(row, columns, "text"), NullIfBlank(Get(row, columns, "id")), near));
-                if (sample.Count < max) continue;
-                sample = sample.Where((_, i) => i % 2 == 0).ToList();
-                every *= 2;
+                if (spread.Count == spreadRows)
+                {
+                    spread = spread.Where((_, i) => i % 2 == 0).ToList();
+                    every *= 2;
+                    if ((seen - 1) % every != 0) continue;
+                }
+                spread.Add(Row(row, sender, stamp, near));
             }
+            sample.AddRange(spread);
+            sample.AddRange(tail.Select(t => Row(t.Row, t.Sender, t.Stamp, t.Near)));
             return sample;
+
+            SampleRow Row(IReadOnlyDictionary<string, string?> row, string sender, string stamp, long near) =>
+                new(sender, UserIdOf(sender, Get(row, columns!, "sender_id")), stamp, Get(row, columns!, "text"), NullIfBlank(Get(row, columns!, "id")), near);
         }
 
         public IEnumerable<IngestMessage> Read(ImportInput input, ImportOptions options, ImportDiagnostics diagnostics) => Read(input, options, diagnostics, null);
@@ -130,7 +162,7 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest.Imports
             string? owner = options.OwnerName?.Trim();
 
             Dictionary<string, string>? columns = null;
-            var occurrences = new Dictionary<string, int>(StringComparer.Ordinal);
+            var occurrences = new Dictionary<UInt128, int>(); // by hash: the rows' own text would hold the whole file in memory
             long order = 0;
             foreach (var row in Rows(input, entry))
             {
@@ -159,7 +191,7 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest.Imports
                 int occurrence = 0;
                 if (rowId == null)
                 {
-                    string idKey = $"{conversationKey}\u0001{sender}\u0001{stamp}\u0001{text}";
+                    UInt128 idKey = RowHash($"{conversationKey}\u0001{sender}\u0001{stamp}\u0001{text}");
                     occurrence = occurrences.GetValueOrDefault(idKey);
                     occurrences[idKey] = occurrence + 1;
                 }

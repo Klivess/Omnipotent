@@ -12,6 +12,7 @@ using Omnipotent.Services.OmniscienceV3.Llm;
 using Omnipotent.Services.OmniscienceV3.Ml.Vision;
 using Omnipotent.Services.OmniscienceV3.ReadModels;
 using Omnipotent.Services.OmniscienceV3.Storage;
+using Omnipotent.Services.OmniscienceV3.Storage.Legacy;
 using Omnipotent.Services.OmniscienceV3.Storage.Sqlite;
 using Omnipotent.Services.OmniscienceV3.Temporal;
 using SkiaSharp;
@@ -27,6 +28,8 @@ namespace Omnipotent.Tests.AuditFixes.P088
         private static readonly byte[] BrokenPng = { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3 };
         private V3Runtime rt = null!;
         private MediaVisualModule visual = null!;
+        private readonly Reader reader = new();
+        private Speech? speech;
 
         private sealed class Embedder : IImageTextEmbedder
         {
@@ -38,8 +41,14 @@ namespace Omnipotent.Tests.AuditFixes.P088
         private sealed class Reader : IOcrEngine
         {
             public string Model => "fake";
-            public string Version => "fake/1";
+            public string Version { get; set; } = "fake/1";
             public Task<MediaTextResult> ReadAsync(IReadOnlyList<SKBitmap> frames, CancellationToken ct) => Task.FromResult(new MediaTextResult("SALE", 0.9, "eng"));
+        }
+
+        private sealed class Speech : ITranscriber
+        {
+            public string Model { get; set; } = "speech-1";
+            public Task<SpeechResult> TranscribeAsync(AudioSegment segment, string? language, CancellationToken ct) => throw new NotSupportedException();
         }
 
         private sealed class Vision : ILlmClient
@@ -57,7 +66,7 @@ namespace Omnipotent.Tests.AuditFixes.P088
             {
                 Paths = new StorePaths(Path.Combine(root, "v3")), Clock = clock, LlmClient = new Vision(), Log = _ => { }, LogError = (_, _) => { },
                 Kernel = new KernelOptions { StartWorkers = false, StartLoop = false },
-                Modules = new IIntelModule[] { new MediaModule(), new MediaTextModule(null, new Reader()), new MediaCaptionModule(), visual }, LockWait = TimeSpan.FromSeconds(5),
+                Modules = new IIntelModule[] { new MediaModule(), new MediaTextModule(() => Task.FromResult<ITranscriber?>(speech), reader), new MediaCaptionModule(), visual }, LockWait = TimeSpan.FromSeconds(5),
             });
         }
 
@@ -77,7 +86,7 @@ namespace Omnipotent.Tests.AuditFixes.P088
             return data.ToArray();
         }
 
-        private async Task<string> AttachAsync(string messageId, string author, byte[] bytes)
+        private async Task<string> AttachAsync(string messageId, string author, byte[] bytes, string kind = MediaKinds.Image)
         {
             var stored = await new MediaStore(rt.Stores.Paths).PutAsync(new MemoryStream(bytes), null, 1 << 24);
             await rt.Stores.Corpus.WriteAsync((c, tx) =>
@@ -86,7 +95,7 @@ namespace Omnipotent.Tests.AuditFixes.P088
                 w.Message(new IngestMessage
                 {
                     PlatformMessageId = messageId, Conversation = new IngestConversation("testnet", "room", ConversationKinds.GroupDm), Author = new IngestIdentity("testnet", author),
-                    SentAtMs = clock.NowMs - 60_000, OrderKey = clock.NowMs - 60_000, Attachments = new[] { new IngestAttachment("picture.png", "image/png", "image") { Stored = stored } },
+                    SentAtMs = clock.NowMs - 60_000, OrderKey = clock.NowMs - 60_000, Attachments = new[] { new IngestAttachment("file", kind == MediaKinds.Image ? "image/png" : "audio/ogg", kind) { Stored = stored } },
                 });
                 return w.Complete();
             });
@@ -183,6 +192,41 @@ namespace Omnipotent.Tests.AuditFixes.P088
             await AttachAsync("m3", "u-bo", BrokenPng);
             await RunAsync(MediaTextModule.ModuleId, MediaTextModule.SweepKind, null);
             Assert.Equal(new[] { good }, Queued(MediaTextModule.ModuleId));
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)] // somebody Klives tracks: a new version is worth another walk of their backlog, at its priority
+        public async Task TheTextSweep_OffersAnUnreadableFileAgain_WhenTheEngineThatWouldReadItIsAnotherVersion(bool tracked)
+        {
+            speech = new Speech();
+            string image = await AttachAsync("m1", "u-ada", BrokenPng), voice = await AttachAsync("m2", "u-ada", new byte[] { 1, 2, 3 }, MediaKinds.Voice);
+            if (tracked)
+                await rt.Stores.Operator.WriteAsync((c, tx) => c.Exec(tx, "INSERT INTO person_settings(person_id, tier, updated_at_ms) VALUES($p,'tracked',$t)", ("$p", PersonOf("u-ada")), ("$t", clock.NowMs)));
+            Assert.Contains("unreadable", await RunAsync(MediaTextModule.ModuleId, MediaTextModule.ExtractKind, image));
+            string sha;
+            using (var c = rt.Stores.Corpus.OpenRead()) sha = c.Scalar<string>(null, "SELECT cas_sha256 FROM attachments WHERE attachment_id=$a", ("$a", voice))!;
+            await rt.Stores.Intel.WriteAsync((c, tx) => c.Exec(tx, """
+                INSERT INTO media_text(sha256, task, model, model_version, text, state, error, computed_at_ms) VALUES($s,'transcript','speech-1','speech-1','','unreadable','made up',1)
+                """, ("$s", sha)));
+
+            async Task<List<string>> SweptAsync()
+            {
+                await rt.Stores.Intel.WriteAsync((c, tx) => c.Exec(tx, "DELETE FROM jobs"));
+                await RunAsync(MediaTextModule.ModuleId, MediaTextModule.SweepKind, null);
+                return Queued(MediaTextModule.ModuleId);
+            }
+            Assert.Empty(await SweptAsync());
+            reader.Version = "fake/2";
+            Assert.Equal(new[] { image }, await SweptAsync());
+            if (tracked)
+                using (var c = rt.Stores.Intel.OpenRead()) Assert.Equal(MediaTextModule.TrackedPriority, c.Scalar<int>(null, "SELECT priority FROM jobs WHERE subject_id=$s", ("$s", image)));
+            speech.Model = "speech-2";
+            Assert.Equal(new[] { image, voice }, await SweptAsync());
+
+            // Given up by the new version too: settled again.
+            Assert.Contains("unreadable", await RunAsync(MediaTextModule.ModuleId, MediaTextModule.ExtractKind, image));
+            Assert.Equal(new[] { voice }, await SweptAsync());
         }
 
         [Fact]
