@@ -73,17 +73,17 @@ namespace Omnipotent.Services.KliveRAG
             });
         }
 
-        /// <summary>Embeds the next batch of pending chunks. Returns count embedded (0 = caught up).</summary>
+        /// <summary>Embeds the next batch of pending chunks. Returns how many were read (0 = caught up).</summary>
         public async Task<int> EmbedNextBatchAsync(CancellationToken ct)
         {
-            var rows = new List<(string ChunkId, string Text)>();
+            var rows = new List<PendingChunk>();
             using (var conn = db.Open())
             {
                 using var cmd = conn.CreateCommand();
-                cmd.CommandText = "SELECT chunk_id, text FROM rag_chunks WHERE embedded_at IS NULL LIMIT $n";
+                cmd.CommandText = "SELECT chunk_id, text, content_hash FROM rag_chunks WHERE embedded_at IS NULL LIMIT $n";
                 cmd.Parameters.AddWithValue("$n", BatchSize);
                 using var r = cmd.ExecuteReader();
-                while (r.Read()) rows.Add((r.GetString(0), r.GetString(1)));
+                while (r.Read()) rows.Add(new PendingChunk(r.GetString(0), r.GetString(1), r.GetString(2)));
             }
             if (rows.Count == 0) return 0;
 
@@ -92,45 +92,59 @@ namespace Omnipotent.Services.KliveRAG
             {
                 await embedder.EnsureReadyAsync(ct);
                 var vecs = await embedder.EmbedBatchAsync(rows.Select(r => r.Text).ToList(), ct);
-
-                await db.WriteLock.WaitAsync(ct);
-                try
-                {
-                    using var conn = db.Open();
-                    using var tx = conn.BeginTransaction();
-
-                    using var embCmd = conn.CreateCommand();
-                    embCmd.Transaction = tx;
-                    embCmd.CommandText = "INSERT OR REPLACE INTO rag_chunk_embeddings(chunk_id, embedding, model) VALUES($c,$e,$m)";
-                    var pc = embCmd.Parameters.Add("$c", SqliteType.Text);
-                    var pe = embCmd.Parameters.Add("$e", SqliteType.Blob);
-                    var pm = embCmd.Parameters.Add("$m", SqliteType.Text);
-
-                    using var markCmd = conn.CreateCommand();
-                    markCmd.Transaction = tx;
-                    markCmd.CommandText = "UPDATE rag_chunks SET embedded_at=$t WHERE chunk_id=$c";
-                    var mt = markCmd.Parameters.Add("$t", SqliteType.Integer);
-                    var mc = markCmd.Parameters.Add("$c", SqliteType.Text);
-                    long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-
-                    for (int i = 0; i < rows.Count; i++)
-                    {
-                        pc.Value = rows[i].ChunkId;
-                        pe.Value = ReplicaEmbedder.PackEmbedding(vecs[i]);
-                        pm.Value = CurrentModel;
-                        embCmd.ExecuteNonQuery();
-
-                        mt.Value = now;
-                        mc.Value = rows[i].ChunkId;
-                        markCmd.ExecuteNonQuery();
-                    }
-                    tx.Commit();
-                }
-                finally { db.WriteLock.Release(); }
+                await StoreBatchAsync(rows, vecs, ct);
             }
             finally { embedGate.Release(); }
 
             return rows.Count;
+        }
+
+        internal readonly record struct PendingChunk(string ChunkId, string Text, string ContentHash);
+
+        /// <summary>Saves the vectors of a batch. The batch was read and embedded without the write lock, and a
+        /// changed chunk keeps its id, so a chunk rewritten or deleted since then is skipped: the new text is
+        /// still pending and gets its own vector in a later batch. Returns how many were stored.</summary>
+        internal async Task<int> StoreBatchAsync(IReadOnlyList<PendingChunk> rows, IReadOnlyList<float[]> vecs, CancellationToken ct)
+        {
+            await db.WriteLock.WaitAsync(ct);
+            try
+            {
+                using var conn = db.Open();
+                using var tx = conn.BeginTransaction();
+
+                using var markCmd = conn.CreateCommand();
+                markCmd.Transaction = tx;
+                markCmd.CommandText = "UPDATE rag_chunks SET embedded_at=$t WHERE chunk_id=$c AND content_hash=$h AND embedded_at IS NULL";
+                var mt = markCmd.Parameters.Add("$t", SqliteType.Integer);
+                var mc = markCmd.Parameters.Add("$c", SqliteType.Text);
+                var mh = markCmd.Parameters.Add("$h", SqliteType.Text);
+
+                using var embCmd = conn.CreateCommand();
+                embCmd.Transaction = tx;
+                embCmd.CommandText = "INSERT OR REPLACE INTO rag_chunk_embeddings(chunk_id, embedding, model) VALUES($c,$e,$m)";
+                var pc = embCmd.Parameters.Add("$c", SqliteType.Text);
+                var pe = embCmd.Parameters.Add("$e", SqliteType.Blob);
+                var pm = embCmd.Parameters.Add("$m", SqliteType.Text);
+                long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+
+                int stored = 0;
+                for (int i = 0; i < rows.Count; i++)
+                {
+                    mt.Value = now;
+                    mc.Value = rows[i].ChunkId;
+                    mh.Value = rows[i].ContentHash;
+                    if (markCmd.ExecuteNonQuery() == 0) continue;
+
+                    pc.Value = rows[i].ChunkId;
+                    pe.Value = ReplicaEmbedder.PackEmbedding(vecs[i]);
+                    pm.Value = CurrentModel;
+                    embCmd.ExecuteNonQuery();
+                    stored++;
+                }
+                tx.Commit();
+                return stored;
+            }
+            finally { db.WriteLock.Release(); }
         }
 
         /// <summary>Count of chunks still awaiting an embedding (for /stats).</summary>

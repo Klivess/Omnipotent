@@ -52,19 +52,29 @@ namespace Omnipotent.Services.KliveRAG.Web
             var cached = ReadCache(urlHash);
             if (cached != null && cached.Value.ExpiresAt > now)
             {
-                if (cached.Value.DocId != null)
+                if (cached.Value.DocId == null)
+                {
+                    result.Error = $"Recently failed to fetch (cached): HTTP {cached.Value.Status}.";
+                    result.FromCache = true;
+                    return result;
+                }
+                // The document can be gone before its cache row (expiry sweep, deletion): then fetch it again.
+                if (writer_GetDocText(cached.Value.DocId) is string cachedText)
                 {
                     result.DocId = cached.Value.DocId;
                     result.FromCache = true;
-                    result.Text = writer_GetDocText(cached.Value.DocId);
+                    result.Text = cachedText;
                     return result;
                 }
-                result.Error = $"Recently failed to fetch (cached): HTTP {cached.Value.Status}.";
-                result.FromCache = true;
-                return result;
             }
 
             var fetch = await fetcher.FetchAsync(url, ct);
+            if (fetch.Refused)
+            {
+                // Not cached: nothing was fetched, and the reason should read the same every time.
+                result.Error = fetch.Error;
+                return result;
+            }
             if (!fetch.Ok)
             {
                 await WriteCacheAsync(urlHash, norm, fetch.Status, now + (long)FailTtl.TotalMilliseconds, null, ct);
