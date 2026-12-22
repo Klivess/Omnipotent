@@ -179,6 +179,8 @@ namespace Omnipotent.Tests.AuditFixes.P090OmniscienceV3
         private sealed class FlakySink : INoticeSink
         {
             public bool Down { get; set; }
+            /// <summary>Takes the notice, then fails, as the real sink does when publishing it or its summary fails.</summary>
+            public bool FailsAfterTaking { get; set; }
             public List<Notice> Told { get; } = new();
 
             public Task<bool> NoticeAsync(Notice notice, CancellationToken ct)
@@ -186,6 +188,7 @@ namespace Omnipotent.Tests.AuditFixes.P090OmniscienceV3
                 if (Down) throw new IOException("the store is busy");
                 if (Told.Any(t => t.NoticeId == notice.NoticeId)) return Task.FromResult(false);
                 Told.Add(notice);
+                if (FailsAfterTaking) throw new IOException("the store is busy");
                 return Task.FromResult(true);
             }
         }
@@ -260,6 +263,69 @@ namespace Omnipotent.Tests.AuditFixes.P090OmniscienceV3
                 Assert.Equal(1, told.Count(t => t == ("new_person", "p-cyd", null)));
                 Assert.Equal(1, told.Count(t => t == ("data_health", null, "source_down")));
                 Assert.All(monitors.Events(null, null).Items, e => Assert.True(e.Notified));
+            }
+            finally
+            {
+                await rt.DisposeAsync();
+                try { Directory.Delete(root, true); }
+                catch (IOException) { /* lingering handle on Windows; unique temp dir */ }
+            }
+        }
+
+        [Fact]
+        public async Task AHealthProblemTheSinkTookBeforeFailing_IsNotToldAgain_UntilItComesBack()
+        {
+            string root = Path.Combine(Path.GetTempPath(), "omniv3_p090_health_" + Guid.NewGuid().ToString("N"));
+            var clock = new FixedClock(Instant.FromUtc(new DateTime(2025, 6, 2, 12, 0, 0, DateTimeKind.Utc)));
+            var sink = new FlakySink { FailsAfterTaking = true };
+            var monitors = new MonitorsModule(sink);
+            var rt = await V3Runtime.StartAsync(new V3RuntimeOptions
+            {
+                Paths = new StorePaths(root), Clock = clock, LlmClient = new FakeLlm(), Log = _ => { }, LogError = (_, _) => { },
+                Kernel = new KernelOptions { StartWorkers = false, StartLoop = false },
+                Modules = new IIntelModule[] { monitors },
+                Encoder = new HashingTextEncoder(128),
+            });
+            try
+            {
+                Task SourceAsync(string status) => rt.Stores.Corpus.WriteAsync((c, tx) => c.Exec(tx, """
+                    INSERT INTO sources(source_id, platform, kind, label, status, rank, created_at_ms, updated_at_ms) VALUES('test','discord','synthetic','Test',$s,0,1,1)
+                    ON CONFLICT(source_id) DO UPDATE SET status=excluded.status
+                    """, ("$s", status)));
+                var driver = new JobDriver(rt, clock);
+                async Task PassAsync()
+                {
+                    clock.Advance(TimeSpan.FromMinutes(61));
+                    await driver.RunUntilIdleAsync();
+                }
+                int Told() => sink.Told.Count(n => JsonSerializer.SerializeToElement(n.Data).GetProperty("issueId").GetString() == "source_down|test");
+                int Open() => monitors.Health().Open.Count(i => i.IssueId == "source_down|test");
+
+                await driver.RunUntilIdleAsync(); // the first plan only sets when the checks are due
+
+                // The notice is recorded, the pass fails before the problem is opened.
+                await SourceAsync("error");
+                await PassAsync();
+                Assert.Contains(driver.Ran, r => r.Kind == MonitorsModule.HealthKind && r.State == "failed");
+                Assert.Equal((1, 0), (Told(), Open()));
+
+                // Tried again: opened, and not told a second time.
+                sink.FailsAfterTaking = false;
+                await PassAsync();
+                await PassAsync();
+                Assert.Equal((1, 1), (Told(), Open()));
+
+                // Resolved, then down again: that is a new problem, and is told, once, through the same failure.
+                await SourceAsync("active");
+                await PassAsync();
+                Assert.Equal((1, 0), (Told(), Open()));
+                await SourceAsync("error");
+                sink.FailsAfterTaking = true;
+                await PassAsync();
+                Assert.Equal((2, 0), (Told(), Open()));
+                sink.FailsAfterTaking = false;
+                await PassAsync();
+                Assert.Equal((2, 1), (Told(), Open()));
             }
             finally
             {

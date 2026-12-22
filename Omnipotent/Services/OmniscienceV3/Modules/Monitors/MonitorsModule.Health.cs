@@ -185,7 +185,10 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Monitors
             foreach (var issue in issues.Where(i => !IsOpen(i)))
             {
                 // Told, then opened: an open problem is not told again, so one opened first and then not told never would be.
-                if (await FireAsync($"x51|{issue.Id}|{now.ToString(CultureInfo.InvariantCulture)}", "data_health", null, null, null, null, now,
+                // The id is this opening's, whichever pass tells it: it changes only once the problem was opened and resolved, so
+                // a pass that failed after the notice was taken does not tell it again.
+                long lastResolved = open.TryGetValue(issue.Id, out var before) ? before.Resolved ?? 0 : 0;
+                if (await FireAsync($"x51|{issue.Id}|{lastResolved.ToString(CultureInfo.InvariantCulture)}", "data_health", null, null, null, null, now,
                         new { issueId = issue.Id, issue = issue.Kind, subject = issue.Subject, detail = issue.Detail }, issue.Severity, false, ct).ConfigureAwait(false))
                     notified++;
                 await Context.Stores.Intel.WriteAsync((c, tx) => c.Exec(tx, """
