@@ -14,8 +14,10 @@ namespace Omnipotent.Services.KlivesWorkoutManager
             if (reps == 1) return weightKg;
             //Brzycki formula
             //return (weightKg / (1.0278 - (0.0278 * reps)));
-            return (weightKg * (36.0 / (37.0 - reps)));
-
+            if (reps <= 10) return (weightKg * (36.0 / (37.0 - reps)));
+            //Brzycki divides by zero at 37 reps and overstates long before that. Epley gives the same value at 10 reps
+            //and stays finite; reps past 20 say nothing more about a one rep max, so they add nothing.
+            return (weightKg * (1.0 + Math.Min(reps, 20) / 30.0));
         }
 
         public class StrengthLevelRequest
