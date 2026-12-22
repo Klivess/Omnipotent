@@ -84,6 +84,15 @@ public partial class KliveLLM
             });
     }
 
+    private static bool RoutesToLocal(LlmRoutingDocument doc)
+        => doc.Services.Values.Concat(doc.Lanes.Values).Append(doc.Default)
+            .Any(p => string.Equals(p.Router, LlmRouterIds.Local, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>Whether anything still uses the local model: the global provider, or a lane, service or
+    /// default routed to it while the global provider is remote.</summary>
+    internal bool LocalModelWanted()
+        => (LLMProvider)cachedActiveProvider == LLMProvider.Local || RoutesToLocal(Routing.Peek);
+
     private void OnRoutingChanged(LlmRoutingDocument doc, LlmRoutingHistoryEntry entry)
     {
         routerCache = null;
@@ -92,9 +101,7 @@ public partial class KliveLLM
         // A changed route deserves a fresh try of every router it names.
         Circuits.Reset();
         // A lane routed to the local model needs it loaded.
-        bool wantsLocal = string.Equals(doc.Default.Router, LlmRouterIds.Local, StringComparison.OrdinalIgnoreCase)
-            || doc.Services.Values.Concat(doc.Lanes.Values).Any(p => string.Equals(p.Router, LlmRouterIds.Local, StringComparison.OrdinalIgnoreCase));
-        if (wantsLocal && !localModelReady)
+        if (RoutesToLocal(doc) && !localModelReady)
             _ = Task.Run(async () =>
             {
                 try { await SetupLocalLLM(); }

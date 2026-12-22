@@ -649,6 +649,10 @@ namespace Omnipotent.Services.KliveLLM
             [JsonProperty("openrouter_metadata")]
             public OpenRouterMetadata openrouter_metadata { get; set; }
 
+            // OpenRouter reports an upstream that died mid-reply here, inside the HTTP 200 stream.
+            [JsonProperty("error")]
+            public Newtonsoft.Json.Linq.JToken error { get; set; }
+
             public class StreamChoice
             {
                 [JsonProperty("index")]
