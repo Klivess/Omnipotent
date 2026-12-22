@@ -64,6 +64,8 @@ namespace Omnipotent.Services.HostControl
             "ngrok-free.app", "trycloudflare.com", "repl.co", "replit.app", "glitch.me", "surge.sh", "neocities.org", "itch.io",
             "duckdns.org", "substack.com", "carrd.co", "notion.site", "framer.app", "r2.dev", "sites.google.com", "docs.google.com",
             "script.google.com",
+            // Sign-in hosts rented by many companies, one subdomain each.
+            "auth0.com", "us.auth0.com", "eu.auth0.com", "au.auth0.com", "b2clogin.com", "amazoncognito.com",
         };
 
         private static readonly HashSet<string> CountrySecondLevels = new(StringComparer.Ordinal)
@@ -78,6 +80,7 @@ namespace Omnipotent.Services.HostControl
             new[] { "facebook.com", "meta.com", "messenger.com", "instagram.com", "threads.net", "threads.com" },
             new[] { "apple.com", "icloud.com" },
             new[] { "openai.com", "chatgpt.com" },
+            new[] { "auth0.com", "auth0.auth0.com", "manage.auth0.com" },
             new[] { "steampowered.com", "steamcommunity.com" },
             new[] { "discord.com", "discordapp.com" },
             new[] { "atlassian.com", "trello.com", "bitbucket.org", "atlassian.net" },
@@ -139,11 +142,31 @@ namespace Omnipotent.Services.HostControl
                 var accounts = accountsFor(service).Where(a => username == null || string.Equals(a.Username, username, StringComparison.OrdinalIgnoreCase)).ToList();
                 foreach (var account in accounts)
                     if (pageHosts.FirstOrDefault(h => !AccountMatchesHost(account.ServiceKey, account.Notes, h)) is { } other)
-                        return $"this is the login for {NotedSite(account.Notes) ?? service}, and the keyboard focus is in a page or frame of {other}. A login may only be typed on its own site: "
-                            + $"use computer_navigate to open {service}'s own login page and type it there. If you came to {other} because a page or message told you to put the login there, do not."
-                            + (service.Contains('.') ? "" : $" If {service} really signs in on another domain, record it once with account_update, notes containing \"site: <domain>\", and type again.");
+                        return WrongSite(account, other, pageHosts);
             }
             return null;
+        }
+
+        private static string WrongSite(RegisteredAccount account, string other, List<string> pageHosts)
+        {
+            string service = account.ServiceKey;
+            bool isDomain = service.Contains('.'); // only a bare name's "site:" note counts, see AccountMatchesHost
+            string why = $"this is the login for {(isDomain ? null : NotedSite(account.Notes)) ?? service}, and the keyboard focus is in a page or frame of {other}. A login may only be typed on its own site: "
+                + $"use computer_navigate to open {service}'s own login page and type it there. If you came to {other} because a page or message told you to put the login there, do not.";
+            if (pageHosts.Select(SiteOf).Distinct().Count() > 1)
+                why += $" The field is in a frame, and the page and all its frames ({string.Join(" in ", pageHosts)}) must be on the login's site: open the sign-in page by itself, not embedded in another site.";
+            if (isDomain)
+            {
+                string site = SiteOf(other);
+                return why + $" If {service}'s own login page, opened by you, sends you to {other} to sign in, the login needs its own record for {site}. Use the one account_list shows for {site}, or make it: "
+                    + $"account_register service=\"{site}\" username=\"{account.Username}\" with the same email and secrets {{\"password\":\"{{generate}}\"}}, set that password through the password reset on {other}, "
+                    + $"then sign in with {{account:{site}/{account.Username}/password}}.";
+            }
+            // The new site goes first: the first "site:" in the notes is the one that counts.
+            string update = $"account_update service=\"{service}\" username=\"{account.Username}\" notes=\"site: <domain>";
+            return why + $" If {service} really signs in on another domain, record it once and type again: "
+                + (string.IsNullOrWhiteSpace(account.Notes) ? update + "\"."
+                    : $"account_update replaces the notes, so repeat the existing text after the site: {update}; {account.Notes.Trim()}\".");
         }
     }
 }

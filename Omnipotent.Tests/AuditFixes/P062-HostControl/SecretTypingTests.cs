@@ -46,6 +46,45 @@ namespace Omnipotent.Tests.AuditFixes.P062_HostControl
         }
 
         [Fact]
+        public void DomainService_SigningInOnAnotherCompanysDomain_GetsAWayForward()
+        {
+            var account = new RegisteredAccount { ServiceKey = "minecraft.net", Username = "klives", Notes = "site: live.com" };
+            string? RefusalOn(string service, params string[] urls) =>
+                HostSecretPolicy.Refusal($"{{account:{service}/password}}", HostSecretPolicy.PageHosts(urls),
+                    svc => new[] { account, new() { ServiceKey = "live.com", Username = "klives" } }.Where(a => a.ServiceKey == svc));
+
+            var refusal = RefusalOn("minecraft.net", "https://login.live.com/oauth20_authorize.srf");
+            Assert.Contains("this is the login for minecraft.net", refusal); // the note is not honoured, so it is not named
+            Assert.Contains("account_register service=\"live.com\" username=\"klives\"", refusal);
+            Assert.Contains("password reset", refusal);
+            Assert.Contains("{account:live.com/klives/password}", refusal);
+            Assert.DoesNotContain("account_update", refusal);
+            Assert.Null(RefusalOn("live.com", "https://login.live.com/oauth20_authorize.srf")); // following it works
+
+            Assert.Contains("open the sign-in page by itself", RefusalOn("minecraft.net", "https://login.live.com/", "https://www.minecraft.net/"));
+            Assert.DoesNotContain("open the sign-in page by itself", refusal);
+        }
+
+        [Fact]
+        public void BareService_RefusalKeepsTheExistingNotes()
+        {
+            const string text = "{account:forum/password}", url = "https://forum.example.net/login";
+            var refusal = Refusal(text, url);
+            Assert.Contains("replaces the notes", refusal);
+            const string start = "account_update service=\"forum\" username=\"klives\" notes=\"";
+            Assert.Contains(start + "site: <domain>; made for the bot; site: https://board.example.org/login\"", refusal);
+
+            // Doing what it says lets the login through, although the old notes name another site.
+            string notes = refusal![(refusal.IndexOf(start) + start.Length)..].TrimEnd('.', '"').Replace("<domain>", "example.net");
+            Assert.Null(HostSecretPolicy.Refusal(text, HostSecretPolicy.PageHosts(new[] { url }),
+                _ => new[] { new RegisteredAccount { ServiceKey = "forum", Username = "klives", Notes = notes } }));
+
+            var noNotes = Refusal("{account:paypal/password}", "https://paypal.example.net/");
+            Assert.Contains("username=\"klives\" notes=\"site: <domain>\"", noNotes);
+            Assert.DoesNotContain("replaces the notes", noNotes);
+        }
+
+        [Fact]
         public void FocusOutsideAWebPage_RefusesEverySecret()
         {
             Assert.NotNull(Refusal("{account:github.com/password}"));
@@ -75,6 +114,8 @@ namespace Omnipotent.Tests.AuditFixes.P062_HostControl
         [InlineData("api.github.com", "github.com")]
         [InlineData("a.b.github.io", "b.github.io")]
         [InlineData("192.168.1.20", "192.168.1.20")]
+        [InlineData("shop.eu.auth0.com", "shop.eu.auth0.com")]
+        [InlineData("login.shop.b2clogin.com", "shop.b2clogin.com")]
         public void SiteOf_IsWhatOneOwnerControls(string host, string site) => Assert.Equal(site, HostSecretPolicy.SiteOf(host));
 
         [Fact]
