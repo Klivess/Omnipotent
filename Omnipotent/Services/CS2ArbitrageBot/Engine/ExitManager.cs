@@ -84,6 +84,11 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
         /// <summary>The inventory (Steam's, or CSFloat's view of it) could not be read (rate limit, server error): look again this much later.</summary>
         public static readonly TimeSpan SteamInventoryRetry = TimeSpan.FromHours(1);
 
+        /// <summary>CSFloat or Steam failed or never answered while selling: look again this much later, without counting an attempt.</summary>
+        public static readonly TimeSpan OutageRetry = TimeSpan.FromHours(6);
+        /// <summary>An outage that has held a sale up this long is reported once; the bot keeps retrying.</summary>
+        public static readonly TimeSpan OutageAlertAfter = TimeSpan.FromDays(3);
+
         private readonly IExitHost host;
         private readonly Func<DateTime> utcNow;
         private (string? ListingId, DateTime AtUtc, RelistFacts? Facts) lastInspection;
@@ -96,7 +101,7 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
 
         /// <summary>
         /// Decides and executes the exit for a position whose trade protection has lifted. Returns what happened
-        /// ("steam", "relist", "deferred", "paused", "waiting for steam login", "steam unavailable", "not tradable",
+        /// ("steam", "relist", "deferred" (missing data or an outage), "paused", "waiting for steam login", "steam unavailable", "not tradable",
         /// "unsellable" or "failed"). Only "unsellable" and "failed" count towards the position's failed-sale limit.
         /// </summary>
         public async Task<string> RunSaleAsync(PurchasedListing p, CancellationToken ct)
@@ -151,6 +156,12 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
             }
 
             var best = plan.Best;
+            if (best == null && (host.GbpPerUsd <= 0 || signals.Book == null || relistPossible && (!signals.HasCSFloatDemand || signals.Competitors == null)))
+            {
+                // Nothing could be priced because the prices couldn't be read: that says nothing about the position.
+                p.LastSaleAttemptUtc = now;
+                return await WaitOutOutageAsync(p, now, "no exit could be priced: " + (signals.Missing.Count > 0 ? string.Join("; ", signals.Missing) : plan.Rationale));
+            }
             if (best == null)
             {
                 // Logged, not alerted: if it keeps happening the position stops being sold automatically and the
@@ -172,7 +183,8 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
 
             // Counted before listing, like the Steam sale: a listing CSFloat keeps refusing used to be retried every
             // five minutes for ever, never reaching the attempt limit (so never reported, and never tried on Steam).
-            // Given back below when what stopped it was not the position (not tradable yet, an unreadable inventory, rate limit, the API key).
+            // Given back below when what stopped it was not the position (not tradable yet, an unreadable inventory, rate limit,
+            // the API key, CSFloat failing or not answering).
             DateTime lastAttempt = p.LastSaleAttemptUtc;
             p.SaleAttempts++;
             p.LastSaleAttemptUtc = now;
@@ -188,17 +200,18 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
                 host.Log($"Relisting {p.ItemMarketHashName} on CSFloat postponed: {ex.Message}");
                 return "deferred";
             }
-            catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+            catch (Exception ex) when (ex is not UnitNotInInventoryException && !IsRefusal(ex) && (ex is not OperationCanceledException || !ct.IsCancellationRequested))
             {
-                // CSFloat refused it, or its answer never came and the listing may exist (a second listing of the unit is
-                // refused, so the attempts run out and the position is reported). Either way it counts.
-                // So does an inventory without the unit, where nothing was offered. A 5xx is not a refusal: it may have listed.
-                p.LastSaleFailure = ex switch
-                {
-                    UnitNotInInventoryException => ex.Message,
-                    HttpRequestException { StatusCode: < System.Net.HttpStatusCode.InternalServerError } => "CSFloat refused the relist: " + ex.Message,
-                    _ => "relist outcome unknown (check CSFloat for a listing of it): " + ex.Message,
-                };
+                // CSFloat failed, or its answer never came: that says nothing about the position. The listing may exist; then
+                // the next try is refused (a unit can only be listed once) and that refusal counts.
+                p.SaleAttempts--;
+                return await WaitOutOutageAsync(p, now, "relist outcome unknown (check CSFloat for a listing of it): " + ex.Message);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                // CSFloat refused it, or the inventory has no such unit and nothing was offered: either way it counts.
+                p.LastSaleFailure = ex is UnitNotInInventoryException ? ex.Message : "CSFloat refused the relist: " + ex.Message;
+                EndOutage(p);
                 await host.SaveAsync(p);
                 host.Log($"Relisting {p.ItemMarketHashName} on CSFloat failed ({p.SaleAttempts} of the allowed attempts): {ex.Message}");
                 return "failed";
@@ -219,6 +232,7 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
             }
             p.WaitingForSteamLoginSinceUtc = default;
             p.LastSaleFailure = "";
+            EndOutage(p);
             p.RecordExitDecision(ExitDecision.From(plan, "sale", "relist", depthBid, anchor));
             StartRelistEpisode(p, listingId, best.Price, demand!, anchor);
             await host.SaveAsync(p);
@@ -441,12 +455,14 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
             {
                 p.WaitingForSteamLoginSinceUtc = default;
                 p.LastSaleFailure = "";
+                EndOutage(p);
                 await host.SaveAsync(p);
                 return "steam";
             }
             if (!result.CountsAsFailedAttempt)
             {
                 p.SaleAttempts--;
+                if (result.Outcome == SteamSellOutcome.MarketUnavailable) return await WaitOutOutageAsync(p, now, "Steam listing outcome unknown: " + result.Detail);
                 p.LastSaleAttemptUtc = previousAttempt;
                 if (result.Outcome == SteamSellOutcome.LoginUnavailable) return await WaitForSteamLoginAsync(p, now, result.Detail);
                 p.SaleDeferredUntilUtc = now + (result.Outcome == SteamSellOutcome.NotMarketableYet ? NotTradableRetry : SteamInventoryRetry);
@@ -455,9 +471,44 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
                 return result.Outcome == SteamSellOutcome.NotMarketableYet ? "not tradable" : "steam unavailable";
             }
             p.LastSaleFailure = result.Detail;
+            EndOutage(p);
             await host.SaveAsync(p);
             host.Log($"Selling {p.ItemMarketHashName} on Steam failed ({p.SaleAttempts} of the allowed attempts): {result.Detail}.");
             return "failed";
+        }
+
+        /// <summary>
+        /// Whether CSFloat answered that it won't list this unit. A server error is not that, and neither is a 403 that is not
+        /// about the key (Cloudflare in front of CSFloat).
+        /// </summary>
+        private static bool IsRefusal(Exception ex) =>
+            ex is HttpRequestException { StatusCode: { } status } && (int)status is >= 400 and < 500
+            && status is not (System.Net.HttpStatusCode.Forbidden or System.Net.HttpStatusCode.RequestTimeout);
+
+        /// <summary>
+        /// Postpones a sale CSFloat or Steam failed on, without counting it: a day of server errors used up every attempt, and
+        /// the position was never sold again. Klives is told once when it goes on for days.
+        /// </summary>
+        private async Task<string> WaitOutOutageAsync(PurchasedListing p, DateTime now, string failure)
+        {
+            if (p.SaleOutageSinceUtc == default) p.SaleOutageSinceUtc = now;
+            p.SaleDeferredUntilUtc = now + OutageRetry;
+            p.LastSaleFailure = failure;
+            bool tell = now - p.SaleOutageSinceUtc >= OutageAlertAfter && p.SaleOutageAlertedUtc == default;
+            if (tell) p.SaleOutageAlertedUtc = now;
+            await host.SaveAsync(p);
+            host.Log($"Sale of {p.ItemMarketHashName} postponed (not counted): {failure}");
+            if (tell)
+                await host.AlertAsync("sale-outage:" + p.CSFloatListingID, "CS2 Arbitrage — a sale is held up by an outage",
+                    $"**{p.ItemMarketHashName}** could not be sold since {p.SaleOutageSinceUtc:dd/MM HH:mm} UTC ({failure}). " +
+                    $"The bot still tries every {OutageRetry.TotalHours:0} hours; nothing waits for you, and you won't be told about this again.");
+            return "deferred";
+        }
+
+        private static void EndOutage(PurchasedListing p)
+        {
+            p.SaleOutageSinceUtc = default;
+            p.SaleOutageAlertedUtc = default;
         }
 
         private async Task<string> PostponeAsync(PurchasedListing p, DateTime nextReviewUtc, string outcome)

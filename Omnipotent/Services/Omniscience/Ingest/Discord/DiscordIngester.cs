@@ -256,7 +256,7 @@ namespace Omnipotent.Services.Omniscience.Ingest.Discord
                     retryDelay = TimeSpan.FromTicks(Math.Min(retryDelay.Ticks * 2, MaxStartRetryDelay.Ticks));
                 }
 
-                var gw = new DiscordGateway(token);
+                var gw = CreateGateway(token);
                 var rs = new RunningSource { Source = src, Rest = rest, Gateway = gw, Token = ct };
                 running[src.SourceId] = rs;
                 // Removed while validating: RemoveSourceAsync may have looked for this entry before it existed.
@@ -268,6 +268,12 @@ namespace Omnipotent.Services.Omniscience.Ingest.Discord
                     _ = OnDispatchAsync(src.SourceId, eventName, payload);
                 };
                 gw.OnError += ex => { _ = service.ServiceLogError(ex, $"Gateway error on source {src.Label}"); };
+                gw.OnFatalClose += (code, reason) =>
+                {
+                    rs.Ended = true;
+                    // Off the socket's own callback: stopping the gateway waits for it.
+                    _ = Task.Run(() => EndSourceAsync(rs, sourceCts, code, reason));
+                };
 
                 try { await gw.StartAsync(ct); }
                 catch (Exception ex) when (!ct.IsCancellationRequested) { await UpdateSourceStatus(src.SourceId, "failed", ex.Message); return; }
@@ -278,7 +284,9 @@ namespace Omnipotent.Services.Omniscience.Ingest.Discord
                     return;
                 }
 
-                await UpdateSourceStatus(src.SourceId, "active", null);
+                // Discord may have refused the token by now: that status stands.
+                await UpdateSourceStatus(src.SourceId, "active", null, unless: () => rs.Ended);
+                if (rs.Ended) return;
 
                 // Kick off backfill in background: it first catches up on what was missed while down.
                 StartBackfill(rs, "Discord backfill");
@@ -286,6 +294,26 @@ namespace Omnipotent.Services.Omniscience.Ingest.Discord
             catch (Exception) when (ct.IsCancellationRequested) { }
             catch (Exception ex) { _ = service.ServiceLogError(ex, $"Discord source {src.Label} could not start"); }
         }
+
+        /// <summary>Discord closed the source's connection for good (see <see cref="DiscordGateway.OnFatalClose"/>): stop it and say so on the source.</summary>
+        private async Task EndSourceAsync(RunningSource rs, CancellationTokenSource sourceCts, int code, string reason)
+        {
+            string sourceId = rs.Source.SourceId;
+            try
+            {
+                if (sourceLifetimes.TryRemove(new KeyValuePair<string, CancellationTokenSource>(sourceId, sourceCts))) CancelAndDispose(sourceCts);
+                ForgetRunning(sourceId, rs);
+                string closed = $"Discord closed the connection ({code}{(reason.Length > 0 ? " " + reason : "")})";
+                string message = code == 4004 ? closed + ": it no longer accepts this token. Add the source again with a new one." : closed + " and will not take it again.";
+                await UpdateSourceStatus(sourceId, code == 4004 ? "unauth" : "failed", message);
+                _ = service.ServiceLogError($"Discord source {rs.Source.Label} stopped. {message}");
+                await rs.Gateway.StopAsync();
+            }
+            catch (Exception ex) { _ = service.ServiceLogError(ex, $"Stopping Discord source {rs.Source.Label} failed"); }
+        }
+
+        /// <summary>Replaced in tests with one that connects to a local server.</summary>
+        internal Func<string, DiscordGateway> CreateGateway { get; set; } = token => new DiscordGateway(token);
 
         private void ForgetRunning(string sourceId, RunningSource rs) =>
             running.TryRemove(new KeyValuePair<string, RunningSource>(sourceId, rs));
@@ -399,11 +427,12 @@ namespace Omnipotent.Services.Omniscience.Ingest.Discord
             catch { return false; }
         }
 
-        private async Task UpdateSourceStatus(string sourceId, string status, string? msg)
+        private async Task UpdateSourceStatus(string sourceId, string status, string? msg, Func<bool>? unless = null)
         {
             await db.WriteLock.WaitAsync();
             try
             {
+                if (unless?.Invoke() == true) return;
                 using var conn = db.Open();
                 using var cmd = conn.CreateCommand();
                 cmd.CommandText = "UPDATE harvest_sources SET status=$s, last_status_message=$m WHERE source_id=$id";
@@ -440,6 +469,8 @@ namespace Omnipotent.Services.Omniscience.Ingest.Discord
             public Task? Backfill { get; set; }
             public DiscordHistoryBackfiller? Backfiller { get; set; }
             public int ReadyCount;
+            /// <summary>Discord closed it for good.</summary>
+            public volatile bool Ended;
             public ConcurrentDictionary<string, int> PrivateChannelTypes { get; } = new();
         }
     }

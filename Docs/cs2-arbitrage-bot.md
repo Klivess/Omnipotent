@@ -242,7 +242,12 @@ The KM page (`/schemery/cs2arbitragebot`, rebuilt Nov 2026 as its own console, `
   - Confirming Steam market listings in the mobile app.
   - Sending the trade when a relisted item sells on CSFloat.
   - Converting the Steam wallet back via the plan.
-- **Pre-rewrite positions** whose sale date passed more than 30 days ago, and positions that failed to sell 5 times, are not auto-sold; Discord asks for a manual look.
+- **Pre-rewrite positions** whose sale date passed more than 30 days ago, and positions that failed to sell 5 times, are not auto-sold; Discord asks for a manual look. Only a refusal or a missing unit counts as a failure: a CSFloat or Steam outage (server error, no answer) is retried every 6 hours without counting, and Discord says so once after 3 days.
+- **Going back to a build from before December 2026** (up to `61031d9`). Newer builds keep the Steam login sealed in `SteamAuthState.json` and delete `SteamRefreshToken.txt`; an older build cannot read the sealed login and starts logged out.
+  - Before the first start of a newer build, copy both files from `SavedData/CS2ArbitrageBot/` somewhere safe.
+  - To go back, stop the server, put both copies back, then start the older build.
+  - Without the copies, or if Steam has replaced the token since, the older build needs one new Steam login approval.
+  - The copies are login tokens in plain text: delete them once going back is ruled out.
 - **A refused Steam login is not retried every 10 minutes.** When Steam answers AccessDenied for the saved refresh token, background checks skip that token for 6 hours (a new token, or Klives asking from the page, is tried at once), and "not logged in" is logged once per problem. Live it had been 164 errors in 13.7 h, 61% of the platform's errors.
 - **Items Steam has no book for are backed off** (15 minutes, doubling to 12 hours) instead of fetched on every sweep; they do not count as Steam failures. Pre-purchase re-checks always ask Steam.
 

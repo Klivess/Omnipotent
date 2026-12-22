@@ -304,8 +304,21 @@ namespace Omnipotent.Services.OmniBlox.Pipeline.Tools
                         + (ok == null ? "\nNot passed yet: the independent review did not run. Run compliance_check again (a pass needs it)." : ""));
                 });
 
-        /// <summary>One-shot LLM review of the store page: "FAIL: …" or a short OK note, and whether the review ran at all.</summary>
+        /// <summary>Output caps for the review, thinking included: a small one is used up mid-thought or mid-JSON, and an unreadable review is not a pass.</summary>
+        private static readonly int[] ReviewTokenCaps = { 4000, 12000 };
+
+        /// <summary>
+        /// The LLM review of the store page: "FAIL: …" or a short OK note, and whether the review ran at all. A reply
+        /// that is cut off or unreadable is asked for once more with more room.
+        /// </summary>
         private static async Task<(bool Ran, string Text)> ReviewAsync(StudioContext ctx, GameDossier game, CancellationToken ct)
+        {
+            var (ran, text, retry) = await ReviewOnceAsync(ctx, game, ReviewTokenCaps[0], ct);
+            if (retry) (ran, text, _) = await ReviewOnceAsync(ctx, game, ReviewTokenCaps[1], ct);
+            return (ran, text);
+        }
+
+        private static async Task<(bool Ran, string Text, bool Retry)> ReviewOnceAsync(StudioContext ctx, GameDossier game, int maxTokens, CancellationToken ct)
         {
             string session = "omniblox-compliance-" + game.GameId + "-" + Guid.NewGuid().ToString("N")[..6];
             ctx.Llm.StartSession(session, AgentPrompts.ComplianceReviewer);
@@ -318,15 +331,17 @@ namespace Omnipotent.Services.OmniBlox.Pipeline.Tools
                 sb.AppendLine("Products: " + string.Join("; ", game.Products.Select(p => $"{p.Name} ({p.Kind}, {p.PriceRobux} Robux): {p.Description}")));
                 sb.AppendLine($"The game: {game.Brief?.Pitch} Core loop: {game.Brief?.CoreLoop}");
                 ctx.Llm.AppendUser(session, sb.ToString());
-                var turn = await ctx.Llm.QueryAsync(session, Array.Empty<ToolDefinition>(), new LlmCallOptions { MaxTokens = 600, Thinking = "low", WorkClass = AIRouterWorkClass.OneShot }, ct);
+                var turn = await ctx.Llm.QueryAsync(session, Array.Empty<ToolDefinition>(), new LlmCallOptions { MaxTokens = maxTokens, Thinking = "low", WorkClass = AIRouterWorkClass.OneShot }, ct);
                 ctx.AddUsage(game.GameId, new CycleReport { Turns = 1, PromptTokens = turn.PromptTokens, CachedTokens = turn.CachedTokens, CompletionTokens = turn.CompletionTokens });
-                if (!turn.Success) return (false, "(review unavailable)");
+                if (!turn.Success) return (false, "(review unavailable)", turn.Truncated);
                 int start = turn.Text.IndexOf('{'), end = turn.Text.LastIndexOf('}');
-                if (start < 0 || end <= start) return (false, "(review unreadable)");
-                var j = JObject.Parse(turn.Text[start..(end + 1)]);
+                if (start < 0 || end <= start) return (false, "(review unreadable)", true);
+                JObject j;
+                try { j = JObject.Parse(turn.Text[start..(end + 1)]); }
+                catch (Newtonsoft.Json.JsonException) { return (false, "(review unreadable)", true); }
                 var problems = Args.List(j, "problems");
                 bool ok = Args.Bool(j, "ok", true) || problems.Count == 0;
-                return (true, ok ? "OK" + (Args.List(j, "suggestions") is { Count: > 0 } s ? " — suggestions: " + string.Join("; ", s) : "") : "FAIL: " + string.Join("; ", problems));
+                return (true, ok ? "OK" + (Args.List(j, "suggestions") is { Count: > 0 } s ? " — suggestions: " + string.Join("; ", s) : "") : "FAIL: " + string.Join("; ", problems), false);
             }
             finally
             {

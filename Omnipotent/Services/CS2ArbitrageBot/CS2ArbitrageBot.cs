@@ -1270,7 +1270,9 @@ namespace Omnipotent.Services.CS2ArbitrageBot
             catch (Exception ex)
             {
                 await ServiceLogError(ex, $"Error in SellSkinOnSteam for {data.ItemMarketHashName}");
-                return new SteamSellResult(SteamSellOutcome.Refused, "listing threw: " + ex.Message);
+                // No answer, or one that can't be read, is an outage and not a refusal. If it did list, the unit is gone from the inventory next time.
+                bool outage = ex is HttpRequestException or TaskCanceledException or JsonException;
+                return new SteamSellResult(outage ? SteamSellOutcome.MarketUnavailable : SteamSellOutcome.Refused, "listing threw: " + ex.Message);
             }
         }
 

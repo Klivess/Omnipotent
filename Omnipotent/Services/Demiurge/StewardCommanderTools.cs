@@ -1862,6 +1862,11 @@ namespace Omnipotent.Services.Demiurge
                         };
                     }
                     catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+                    // A sending limit says nothing about the relay, so it does not mark KliveMail as unhealthy.
+                    catch (Omnipotent.Services.KliveMail.KliveMailSender.OutboundLimitException ex)
+                    {
+                        return FailedResult($"klivemail_send held back: {ex.Message}");
+                    }
                     catch (Exception ex)
                     {
                         RecordKliveMailHealth(false, ex.GetType().Name, ex.Message);

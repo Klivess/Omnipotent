@@ -262,6 +262,40 @@ namespace Omnipotent.Services.KliveMail.Persistence
             return new List<MessageSummary>(list);
         }
 
+        /// <summary>How many of a mailbox's newest messages <see cref="WroteToMailboxAsync"/> looks through: each one is a read of its row.</summary>
+        internal const int CorrespondentScan = 500;
+
+        /// <summary>
+        /// Which of the addresses have written to this mailbox (lower-cased), leaving out mail whose sender check failed.
+        /// Only that mailbox's own rows are read, never the whole store by sender.
+        /// </summary>
+        public async Task<HashSet<string>> WroteToMailboxAsync(string mailbox, IReadOnlyCollection<string> addresses, CancellationToken ct = default)
+        {
+            var found = new HashSet<string>(StringComparer.Ordinal);
+            var wanted = addresses.Select(a => a.Trim().ToLowerInvariant()).Where(a => a.Length > 0).Distinct().ToList();
+            string box = NormalizeAddress(mailbox);
+            if (wanted.Count == 0 || box.Length == 0) return found;
+            await using var conn = await OpenTracedAsync(ct);
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = $@"SELECT DISTINCT lower(r.from_address) FROM (
+                    SELECT m.id, m.from_address FROM messages m INDEXED BY idx_messages_box
+                    WHERE m.to_address = $mailbox AND m.is_deleted = 0
+                    ORDER BY m.received_utc DESC LIMIT {CorrespondentScan}) r
+                LEFT JOIN message_digest d ON d.message_id = r.id
+                WHERE lower(r.from_address) IN ({string.Join(",", wanted.Select((_, i) => "$a" + i))})
+                    AND coalesce(d.sender_check, '') <> '{KliveMailSenderTrust.Fail}'";
+            cmd.Parameters.AddWithValue("$mailbox", box);
+            for (int i = 0; i < wanted.Count; i++) cmd.Parameters.AddWithValue("$a" + i, wanted[i]);
+            using (RequestTrace.AmbientSpan("mail-query"))
+            {
+                await using var reader = await cmd.ExecuteReaderAsync(ct);
+                while (await reader.ReadAsync(ct)) found.Add(reader.GetString(0));
+            }
+            // The mailbox's own sent copies are filed under its own address: that is not someone writing in.
+            found.Remove(box);
+            return found;
+        }
+
         internal const string ThreadSql = @"SELECT " + SummaryColumns + @"
                 FROM messages m INDEXED BY idx_messages_conv
                 LEFT JOIN message_digest d ON d.message_id = m.id

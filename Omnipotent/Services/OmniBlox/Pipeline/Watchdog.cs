@@ -16,8 +16,12 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
     /// 2. Deep dive (5): the next cycle is a diagnosis: read the failing check's own source, question every
     ///    assumption, prove the cause before changing anything. A repeated failure inside the Game Kit's own
     ///    checks triggers a control run of the kit on its own to tell a kit bug from a game bug.
-    /// 3. Ask the owner (8): the game pauses with an owner task explaining what keeps failing and what was
-    ///    tried. Resuming (or steering) clears the ladder.
+    /// 3. Ask the owner (8 in a row with nothing good in between): the game pauses with an owner task explaining
+    ///    what keeps failing and what was tried. Resuming (or steering) clears the ladder.
+    ///
+    /// A test or launch step that fails the same way 8 times with working builder cycles in between never pauses
+    /// the game: it stays at the deep dive, the owner is told once, and the retries slow down (6 h, then up to 24 h)
+    /// until the failure changes, the owner gives a direction or the Game Kit changes.
     ///
     /// Failures that change every time count at half weight and stop at the deep dive: the agents are getting
     /// somewhere new each time, so the owner is told about a long run of them but the game carries on.
@@ -28,6 +32,9 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
         public const int DeepDiveAt = 5;
         public const int AskOwnerAt = 8;
         public const int HistoryKept = 12;
+        /// <summary>The wait after the eighth identical failure in a bounce; it doubles with each further one.</summary>
+        public static readonly TimeSpan SlowRetry = TimeSpan.FromHours(6);
+        public static readonly TimeSpan SlowestRetry = TimeSpan.FromHours(24);
 
         public static string LevelName(int level) => level switch { <= 0 => "moving", 1 => "rethink", 2 => "deep dive", _ => "waiting for the owner" };
 
@@ -85,6 +92,8 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
             string? newDirective = null;
             bool askOwner = false;
             int tellOwner = 0;
+            int tellRepeats = 0;
+            TimeSpan slowed = TimeSpan.Zero;
             string summary = "";
             ctx.Update(gameId, g =>
             {
@@ -96,7 +105,12 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
                 bool moved = t.LastMark != mark;
                 t.LastMark = mark;
                 t.Stage = g.Stage;
+                // Only these counts, shared by every kind of attempt, can pause the game: anything that goes well in between clears them.
+                p.RepeatsInARow = signature == null ? 0 : signature == p.RepeatSignature ? p.RepeatsInARow + 1 : 1;
+                p.RepeatSignature = signature;
+                p.StalledInARow = p.LastMark != mark ? 0 : p.StalledInARow + 1;
                 p.LastMark = mark;
+                bool pause = Math.Max(p.RepeatsInARow, p.StalledInARow) >= AskOwnerAt;
                 bool newFailure = signature != null && signature != t.Signature;
                 if (signature == null)
                 {
@@ -125,10 +139,11 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
                 p.StalledCycles = p.Tracks.Values.Max(x => x.Stalled);
                 p.SameFailureCount = worst.Same;
                 p.LastFailureSignature = worst.Signature;
-                int wanted = Warrants(worst);
+                int wanted = pause ? 3 : Warrants(worst);
                 if (wentWell)
                 {
                     p.LastProgressUtc = ctx.Clock();
+                    t.ToldSignature = null;
                     // What was just fixed lets go of the game; only what another kind of attempt still fails on holds it.
                     if (wanted < p.Level)
                     {
@@ -140,7 +155,7 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
                 if (wanted > p.Level)
                 {
                     p.Level = wanted;
-                    summary = Summary(worst);
+                    summary = Summary(pause ? t : worst);
                     newDirective = DirectiveFor(wanted, worst);
                     if (newDirective != null) p.Directive = newDirective;
                     Note(p, $"{ctx.Clock():MM-dd HH:mm} level {wanted} after {what}: {Clip(summary, 300)}");
@@ -151,7 +166,26 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
                     // Same rung, but the directive may quote a failure that is gone: quote the one that is left.
                     p.Directive = DirectiveFor(p.Level, worst) ?? p.Directive;
                 }
-                if (signature != null && t.FailedInARow == AskOwnerAt * 2 && p.Level < 3)
+                p.SlowedUntilUtc = null;
+                p.SlowedKit = null;
+                if (Repeats(t) >= AskOwnerAt && p.Level < 3)
+                {
+                    if (signature != null)
+                    {
+                        slowed = TimeSpan.FromHours(Math.Min(SlowestRetry.TotalHours, SlowRetry.TotalHours * Math.Pow(2, Math.Min(8, Repeats(t) - AskOwnerAt))));
+                        p.SlowedUntilUtc = g.NextAttemptUtc = ctx.Clock() + slowed;
+                        p.SlowedKit = Build.GameKit.Fingerprint;
+                    }
+                    if (t.ToldSignature != (signature ?? NoProgress))
+                    {
+                        t.ToldSignature = signature ?? NoProgress;
+                        tellRepeats = Repeats(t);
+                        summary = Summary(t);
+                        if (worst == t) p.Directive = DirectiveFor(p.Level, t) ?? p.Directive;
+                        Note(p, $"{ctx.Clock():MM-dd HH:mm} {tellRepeats} times the same after {what}; the owner was told, the game carries on more slowly");
+                    }
+                }
+                else if (signature != null && t.FailedInARow == AskOwnerAt * 2 && p.Level < 3)
                 {
                     tellOwner = t.FailedInARow;
                     summary = Summary(t);
@@ -164,12 +198,36 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
                 ctx.Event(EventLevel.Warning, "watchdog", $"\"{game.DisplayTitle}\" is stalling ({what}); the watchdog {(level == 1 ? "asked for a new approach" : "started a deep dive")}.", gameId);
             if (askOwner)
                 AskOwner(ctx, gameId, summary);
+            if (tellRepeats > 0)
+            {
+                string next = slowed > TimeSpan.Zero ? $"The studio keeps working on it, more slowly (next try in {slowed.TotalHours:0} h)" : "The studio keeps working on it";
+                ctx.Event(EventLevel.Warning, "watchdog.failing", $"\"{game.DisplayTitle}\" keeps ending the same way ({what}, {tellRepeats} times). {next}. Latest: {Clip(summary, 300)}", gameId);
+                _ = ctx.Alert($"OmniBlox: \"{game.DisplayTitle}\" keeps ending the same way ({what}, {tellRepeats} times). {next}; nothing waits for you. Latest: {Clip(summary, 200)}");
+            }
             if (tellOwner > 0)
             {
                 ctx.Event(EventLevel.Warning, "watchdog.failing", $"\"{game.DisplayTitle}\" has failed {tellOwner} times in a row ({what}), in changing ways; the studio keeps working on it. Latest: {Clip(summary, 300)}", gameId);
                 _ = ctx.Alert($"OmniBlox: \"{game.DisplayTitle}\" has failed {tellOwner} times in a row ({what}), in changing ways. The studio keeps working on it; nothing waits for you. Latest: {Clip(summary, 200)}");
             }
             return level;
+        }
+
+        /// <summary>Moving a game to another stage clears its wait; a bounce the watchdog slowed down keeps it.</summary>
+        public static void KeepSlowed(StudioContext ctx, string gameId) => ctx.Update(gameId, g =>
+        {
+            if (!g.Paused && g.Progress.SlowedUntilUtc > ctx.Clock()) g.NextAttemptUtc = g.Progress.SlowedUntilUtc;
+        });
+
+        /// <summary>
+        /// A slowed game whose failures were seen on another Game Kit starts over at once: the kit may have been the
+        /// cause. Returns whether anything changed.
+        /// </summary>
+        public static bool KitChanged(GameDossier g, DateTime now)
+        {
+            if (g.Paused || g.Progress.SlowedKit is not { } kit || kit == Build.GameKit.Fingerprint) return false;
+            if (g.NextAttemptUtc == g.Progress.SlowedUntilUtc) g.NextAttemptUtc = null;
+            Reset(g, now, "the Game Kit changed");
+            return true;
         }
 
         /// <summary>
@@ -186,7 +244,18 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
             p.LastFailureSignature = null;
             p.Directive = null;
             p.Tracks.Clear();
+            ClearShared(p);
         }
+
+        private static void ClearShared(ProgressState p)
+        {
+            p.RepeatsInARow = 0;
+            p.StalledInARow = 0;
+            p.SlowedUntilUtc = null;
+            p.SlowedKit = null;
+        }
+
+        private const string NoProgress = "no progress";
 
         /// <summary>The same failure in a row, or nothing changing: what the ladder was built for.</summary>
         private static int Repeats(FailureTrack t) => Math.Max(t.Same, t.Stalled);
@@ -196,10 +265,9 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
 
         private static int Attempts(FailureTrack t) => Changing(t) ? t.FailedInARow : Repeats(t);
 
-        /// <summary>The rung one kind of attempt warrants. Only repeats reach the owner; changing failures stop at the deep dive.</summary>
+        /// <summary>The rung one kind of attempt warrants. Never the owner's: that takes the counts every kind shares.</summary>
         private static int Warrants(FailureTrack t)
         {
-            if (Repeats(t) >= AskOwnerAt) return 3;
             int pressure = Math.Max(Repeats(t), t.FailedInARow / 2);
             return pressure >= DeepDiveAt ? 2 : pressure >= RethinkAt ? 1 : 0;
         }
@@ -254,6 +322,7 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
             g.Progress.SameFailureCount = 0;
             g.Progress.Directive = null;
             g.Progress.Tracks.Clear();
+            ClearShared(g.Progress);
             Note(g.Progress, $"{now:MM-dd HH:mm} reset: {reason}");
         }
 

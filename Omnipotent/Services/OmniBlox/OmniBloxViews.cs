@@ -271,7 +271,8 @@ namespace Omnipotent.Services.OmniBlox
                     {
                         $"after {Pipeline.Watchdog.RethinkAt} cycles without progress: rethink (a fresh approach, more reasoning)",
                         $"after {Pipeline.Watchdog.DeepDiveAt}: deep dive (diagnose from first principles, the kit's source and the engine's own errors)",
-                        $"after {Pipeline.Watchdog.AskOwnerAt}: pause the game and ask the owner — it is never abandoned automatically",
+                        $"after {Pipeline.Watchdog.AskOwnerAt} with nothing good in between: pause the game and ask the owner — it is never abandoned automatically",
+                        $"after {Pipeline.Watchdog.AskOwnerAt} with working cycles in between: tell the owner once and keep going, {Pipeline.Watchdog.SlowRetry.TotalHours:0} to {Pipeline.Watchdog.SlowestRetry.TotalHours:0} hours apart",
                     },
                 },
             };

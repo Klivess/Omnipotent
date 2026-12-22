@@ -334,11 +334,13 @@ namespace Omnipotent.Services.KliveMail
                 if (!File.Exists(path))
                     throw new FileNotFoundException($"Attachment '{path}' does not exist on the host.");
 
-            string? refused = outbound.TryReserve(owner ?? "host", to.Count + cc.Count, DateTime.UtcNow,
-                await GetIntOmniSetting("KliveMailMaxRecipientsPerOwnerPerHour", 30),
-                await GetIntOmniSetting("KliveMailMaxRecipientsPerOwnerPerDay", 100),
-                await GetIntOmniSetting("KliveMailMaxRecipientsPerDay", 300), out var reservation);
-            if (refused != null) throw new InvalidOperationException(refused);
+            // These stop a runaway loop before the relay suspends the shared account; ordinary work stays well under them.
+            int replies = await CountRepliesAsync(sender, to.Concat(cc).ToList(), ct);
+            string? refused = outbound.TryReserve(owner ?? "host", to.Count + cc.Count - replies, DateTime.UtcNow,
+                await GetIntOmniSetting("KliveMailMaxRecipientsPerOwnerPerHour", 60),
+                await GetIntOmniSetting("KliveMailMaxRecipientsPerOwnerPerDay", 300),
+                await GetIntOmniSetting("KliveMailMaxRecipientsPerDay", 1000), out var reservation, replies);
+            if (refused != null) throw new KliveMailSender.OutboundLimitException(refused);
 
             // A later relay is used only if it may claim the same addresses.
             var relays = others
@@ -356,6 +358,19 @@ namespace Omnipotent.Services.KliveMail
             await ServiceLog($"KliveMail sent mail from {sender} to [{string.Join(", ", to)}] via {relay.Host}: {subject}");
             await FileSentCopyAsync(sender, to, cc, subject, body, isHtml, files.Count > 0, ct);
             return outcome;
+        }
+
+        /// <summary>How many of the recipients have written to the sending mailbox. An unanswered lookup counts none, so the send is charged in full.</summary>
+        private async Task<int> CountRepliesAsync(string sender, IReadOnlyCollection<string> recipients, CancellationToken ct)
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromSeconds(10));
+            try { return (await Repo.WroteToMailboxAsync(sender, recipients, timeout.Token)).Count; }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                await ServiceLogError(ex, "KliveMail: could not look up whether a send answers someone; it counts as new mail.", false);
+                return 0;
+            }
         }
 
         private readonly KliveMailSender.OutboundBudget outbound = new();

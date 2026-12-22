@@ -25,6 +25,22 @@ namespace Omnipotent.Services.Omniscience.Ingest.Discord
         private int? lastSequence;
         private string? sessionId;
 
+        /// <summary>A connection that stays this long after READY is healthy: the next drop identifies again at once.</summary>
+        private static readonly TimeSpan HealthyAfter = TimeSpan.FromMinutes(1);
+        private static readonly TimeSpan LongestIdentifyWait = TimeSpan.FromMinutes(5);
+        // Sent since the last healthy connection. Discord closing each one must not become a loop as fast as the network allows.
+        private int identifies;
+        private DateTime nextIdentifyUtc;
+        private DateTime? readyUtc;
+
+        /// <summary>Wait after the first IDENTIFY that did not hold; doubles with each further one.</summary>
+        internal TimeSpan FirstIdentifyWait { get; init; } = TimeSpan.FromSeconds(5);
+
+        /// <summary>
+        /// Discord closed the connection with a code that says trying again is pointless (4004: it no longer accepts the
+        /// token). The gateway has stopped reconnecting.
+        /// </summary>
+        public event Action<int, string>? OnFatalClose;
         public event Action<string, JObject>? OnDispatch;
         public event Action<Exception>? OnError;
 
@@ -39,7 +55,7 @@ namespace Omnipotent.Services.Omniscience.Ingest.Discord
         public async Task StartAsync(CancellationToken ct)
         {
             cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            socket = new WebsocketClient(gatewayUrl)
+            var client = socket = new WebsocketClient(gatewayUrl)
             {
                 ReconnectTimeout = TimeSpan.FromMinutes(2),
                 ErrorReconnectTimeout = TimeSpan.FromSeconds(5),
@@ -56,6 +72,16 @@ namespace Omnipotent.Services.Omniscience.Ingest.Discord
                 {
                     lastSequence = null;
                     sessionId = null;
+                    // Its heartbeats, and an IDENTIFY still waiting, belong to the connection that just ended.
+                    try { heartbeatCts?.Cancel(); } catch (ObjectDisposedException) { }
+                    int code = (int)(d.CloseStatus ?? 0);
+                    if (IsFatal(code))
+                    {
+                        // Setting CancelReconnection does nothing on a close from the server; the client only looks at this.
+                        client.IsReconnectionEnabled = false;
+                        OnFatalClose?.Invoke(code, d.CloseStatusDescription ?? "");
+                        return;
+                    }
                     if (d.Exception != null) OnError?.Invoke(d.Exception);
                 }
                 catch { }
@@ -78,6 +104,9 @@ namespace Omnipotent.Services.Omniscience.Ingest.Discord
 
         public ValueTask DisposeAsync() => new(StopAsync());
 
+        /// <summary>Close codes Discord documents as "do not reconnect": 4004 authentication failed, 4010-4014 a refused shard, version or intents.</summary>
+        private static bool IsFatal(int closeCode) => closeCode is 4004 or >= 4010 and <= 4014;
+
         private void OnSocketMessage(ResponseMessage msg)
         {
             if (msg.Text == null) return;
@@ -92,14 +121,17 @@ namespace Omnipotent.Services.Omniscience.Ingest.Discord
             {
                 case 10: // HELLO
                     heartbeatIntervalMs = root["d"]?.Value<int?>("heartbeat_interval") ?? 41250;
-                    StartHeartbeat();
-                    SendIdentify();
+                    IdentifyWhenDue(StartHeartbeat());
                     break;
                 case 11: // HEARTBEAT_ACK
                     break;
                 case 0: // DISPATCH
                     string t = root.Value<string>("t") ?? "";
-                    if (t == "READY") sessionId = root["d"]?.Value<string>("session_id");
+                    if (t == "READY")
+                    {
+                        sessionId = root["d"]?.Value<string>("session_id");
+                        readyUtc = DateTime.UtcNow;
+                    }
                     var d = root["d"] as JObject;
                     if (d != null) OnDispatch?.Invoke(t, d);
                     break;
@@ -111,9 +143,44 @@ namespace Omnipotent.Services.Omniscience.Ingest.Discord
             }
         }
 
-        private void StartHeartbeat()
+        /// <summary>Identifies on a connection that has just said HELLO: at once after a healthy one, later each time after ones that did not hold.</summary>
+        private void IdentifyWhenDue(CancellationToken connection)
         {
-            if (cts == null) return;
+            var now = DateTime.UtcNow;
+            if (readyUtc is { } ready && now - ready >= HealthyAfter)
+            {
+                identifies = 0;
+                nextIdentifyUtc = default;
+            }
+            readyUtc = null;
+            TimeSpan wait = nextIdentifyUtc - now;
+            if (wait <= TimeSpan.Zero)
+            {
+                Identify();
+                return;
+            }
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await Task.Delay(wait, connection);
+                    Identify();
+                }
+                catch (OperationCanceledException) { }
+                catch (Exception ex) { try { OnError?.Invoke(ex); } catch { } }
+            });
+
+            void Identify()
+            {
+                double next = FirstIdentifyWait.TotalSeconds * Math.Pow(2, Math.Min(identifies++, 10));
+                nextIdentifyUtc = DateTime.UtcNow + TimeSpan.FromSeconds(Math.Min(next, LongestIdentifyWait.TotalSeconds));
+                SendIdentify();
+            }
+        }
+
+        private CancellationToken StartHeartbeat()
+        {
+            if (cts == null) return new CancellationToken(canceled: true);
             var connectionCts = CancellationTokenSource.CreateLinkedTokenSource(cts.Token);
             var previous = Interlocked.Exchange(ref heartbeatCts, connectionCts);
             if (previous != null)
@@ -137,6 +204,7 @@ namespace Omnipotent.Services.Omniscience.Ingest.Discord
                     try { await Task.Delay(heartbeatIntervalMs, token); } catch { return; }
                 }
             });
+            return token;
         }
 
         private void SendIdentify()
