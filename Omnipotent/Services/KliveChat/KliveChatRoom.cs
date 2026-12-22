@@ -38,7 +38,7 @@ namespace Omnipotent.Services.KliveChat
         public static readonly TimeSpan ChatWindow = TimeSpan.FromSeconds(10);
         // Every inbound frame (signalling, pings, media state, chat) is metered per seat. Joining a full room is a
         // call's busiest moment: an offer (about 10 KB) and up to a few dozen ICE candidates for each of 11 peers.
-        // The burst stays under a connection's outbound queue, so one sender can't fill a peer's queue with it.
+        // Several seats can aim at one peer, so relays also stop short of filling its queue: RelayQueueLimit.
         public const int InboundFrameBurst = 450;
         public const double InboundFramesPerSecond = 40;
         public const int InboundByteBurst = 512 * 1024;
@@ -46,6 +46,10 @@ namespace Omnipotent.Services.KliveChat
         /// <summary>Media-state changes broadcast per seat per <see cref="MediaStateWindow"/>; more are coalesced into the next sweep.</summary>
         public const int MediaStateBurst = 10;
         public static readonly TimeSpan MediaStateWindow = TimeSpan.FromSeconds(5);
+        /// <summary>A sender over the inbound limit is told at most this often.</summary>
+        public static readonly TimeSpan LimitNoticeInterval = TimeSpan.FromSeconds(10);
+        /// <summary>Relayed signalling is dropped while its target has this many frames waiting. The rest of the queue is for the room's own messages.</summary>
+        public const int RelayQueueLimit = KliveChatConnection.OutboundCapacity / 2;
         /// <summary>A protocol-2 client pings every 10 seconds; silence for this long means the connection is dead.</summary>
         public static readonly TimeSpan HeartbeatTimeout = TimeSpan.FromSeconds(30);
         /// <summary>Pages from before protocol 2 never ping; one silent for this long no longer holds a seat.</summary>
@@ -63,6 +67,8 @@ namespace Omnipotent.Services.KliveChat
         private readonly IKliveChatHost host;
         private readonly KliveChatRoomRecord record;
         private readonly Dictionary<string, KliveChatParticipant> participants = new(StringComparer.Ordinal);
+        /// <summary>Allowances whose seats have gone, by who held them, until they have refilled. A new seat takes one of these first.</summary>
+        private readonly Dictionary<string, Queue<KliveChatAllowance>> spareAllowances = new(StringComparer.Ordinal);
         private readonly LinkedList<KliveChatChatMessage> chat = new();
         private bool closed;
 
@@ -82,6 +88,11 @@ namespace Omnipotent.Services.KliveChat
         public int ParticipantCount
         {
             get { lock (gate) return participants.Count; }
+        }
+
+        internal int SpareAllowanceCount
+        {
+            get { lock (gate) return spareAllowances.Values.Sum(q => q.Count); }
         }
 
         public bool IsClosed
@@ -226,7 +237,9 @@ namespace Omnipotent.Services.KliveChat
                     refusal = "Room full";
                     return null;
                 }
-                participant = new KliveChatParticipant(join, join.IsGuest ? UniqueNameLocked(join.Name, join.ParticipantId) : join.Name, now);
+                string allowanceKey = join.IsGuest ? AddressKey(join.IpAddress) ?? join.IdentityKey : join.IdentityKey;
+                participant = new KliveChatParticipant(join, join.IsGuest ? UniqueNameLocked(join.Name, join.ParticipantId) : join.Name, now,
+                    allowanceKey, TakeAllowanceLocked(allowanceKey, now));
                 participants[participant.Id] = participant;
             }
 
@@ -240,6 +253,18 @@ namespace Omnipotent.Services.KliveChat
             // Sent for a resume too: peers upsert, and anyone who already gave up on this seat reconnects to it.
             BroadcastLocked(new KliveChatMessage { Type = "user-joined", SenderId = participant.Id, Payload = SummaryLocked(participant) }, except: participant.Id);
             return participant;
+        }
+
+        /// <summary>
+        /// A guest's allowance belongs to their network and a profile's to the profile: a new seat takes over one
+        /// left behind there. People on one network at the same time still get one each, and can't collect more by rejoining.
+        /// </summary>
+        private KliveChatAllowance TakeAllowanceLocked(string key, DateTime now)
+        {
+            if (!spareAllowances.TryGetValue(key, out var spares)) return new KliveChatAllowance(now);
+            var allowance = spares.Dequeue();
+            if (spares.Count == 0) spareAllowances.Remove(key);
+            return allowance;
         }
 
         private static async Task RefuseAsync(WebSocket socket, string reason)
@@ -293,6 +318,8 @@ namespace Omnipotent.Services.KliveChat
         {
             if (tellTarget) SendLocked(participant, notice);
             participants.Remove(participant.Id);
+            if (!spareAllowances.TryGetValue(participant.AllowanceKey, out var spares)) spareAllowances[participant.AllowanceKey] = spares = new();
+            spares.Enqueue(participant.Allowance);
             BroadcastLocked(notice);
             var connection = participant.Connection;
             participant.Connection = null;
@@ -321,7 +348,7 @@ namespace Omnipotent.Services.KliveChat
                         TimeSpan limit = participant.Protocol >= ProtocolVersion ? HeartbeatTimeout : LegacySilenceLimit;
                         if (now - participant.LastSeenUtc > limit)
                             (silent ??= new()).Add(participant.Connection);
-                        else if (participant.MediaStatePending && participant.AllowMediaStateBroadcast(now, MediaStateBurst, MediaStateWindow))
+                        else if (participant.MediaStatePending && participant.Allowance.AllowMediaStateBroadcast(now))
                         {
                             participant.MediaStatePending = false;
                             BroadcastLocked(ParticipantState(participant), except: participant.Id);
@@ -334,6 +361,10 @@ namespace Omnipotent.Services.KliveChat
                         host.Log($"{participant.Name} dropped out of room {record.Id}.");
                         changed = true;
                     }
+                }
+                foreach (var (key, spares) in spareAllowances.ToList())
+                {
+                    if (spares.All(a => a.IsFull(now))) spareAllowances.Remove(key);
                 }
             }
             if (silent != null)
@@ -356,6 +387,7 @@ namespace Omnipotent.Services.KliveChat
                     participant.Connection = null;
                 }
                 participants.Clear();
+                spareAllowances.Clear();
             }
             await Task.WhenAll(connections.Select(c => c.CloseAsync(WebSocketCloseStatus.NormalClosure, reason, forRemoval: true)));
         }
@@ -440,17 +472,13 @@ namespace Omnipotent.Services.KliveChat
             lock (gate)
             {
                 if (sender.Connection != connection) return;
-                if (!sender.AllowInbound(host.UtcNow, byteCount, InboundFrameBurst, InboundFramesPerSecond, InboundByteBurst, InboundBytesPerSecond))
+                DateTime now = host.UtcNow;
+                if (!sender.Allowance.AllowInbound(now, byteCount))
                 {
-                    // Dropped unparsed. The sender hears about it once per spell, so the notice can't be amplified either.
-                    if (!sender.InboundLimitNotified)
-                    {
-                        sender.InboundLimitNotified = true;
-                        SendErrorLocked(sender, "Slow down: too many messages.", "rate-limited");
-                    }
+                    // Dropped unparsed.
+                    if (sender.Allowance.AllowLimitNotice(now)) SendErrorLocked(sender, "Slow down: too many messages.", "rate-limited");
                     return;
                 }
-                sender.InboundLimitNotified = false;
             }
 
             JObject message;
@@ -523,6 +551,9 @@ namespace Omnipotent.Services.KliveChat
         {
             if (string.IsNullOrEmpty(targetId) || targetId == sender.Id) return;
             if (!participants.TryGetValue(targetId, out var target)) return;
+            // Dropped rather than queued for a peer that is behind: a full queue disconnects the peer, not the sender.
+            // The website retries a connection that doesn't come up.
+            if (target.Connection?.QueuedFrames >= RelayQueueLimit) return;
             SendLocked(target, new KliveChatMessage { Type = type, SenderId = sender.Id, TargetId = targetId, Payload = payload });
         }
 
@@ -545,7 +576,7 @@ namespace Omnipotent.Services.KliveChat
             participant.HasVideo = video;
             participant.IsScreenSharing = sharing;
             participant.HasScreenAudio = screenAudio;
-            if (!participant.AllowMediaStateBroadcast(host.UtcNow, MediaStateBurst, MediaStateWindow))
+            if (!participant.Allowance.AllowMediaStateBroadcast(host.UtcNow))
             {
                 participant.MediaStatePending = true;
                 return false;
@@ -567,7 +598,7 @@ namespace Omnipotent.Services.KliveChat
             string? raw = payload is JValue { Type: JTokenType.String } plain ? plain.Value<string>() : Str(payload, "text");
             string? text = KliveChatText.CleanChat(raw);
             if (text == null) return;
-            if (!sender.AllowChat(host.UtcNow, ChatBurst, ChatWindow))
+            if (!sender.Allowance.AllowChat(host.UtcNow))
             {
                 SendErrorLocked(sender, "Slow down: too many messages.", "rate-limited");
                 return;

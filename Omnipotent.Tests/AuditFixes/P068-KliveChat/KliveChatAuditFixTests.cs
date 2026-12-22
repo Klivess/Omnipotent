@@ -173,6 +173,124 @@ public class KliveChatAuditFixTests
         await target.Socket.ExpectAsync("chat-message");
     }
 
+    [Fact]
+    public async Task SeveralSeatsFloodingOneSlowPeer_CannotDisconnectIt()
+    {
+        var room = NewRoom();
+        var slow = new SlowWebSocket();
+        var run = room.RunConnectionAsync(Creator(), slow);
+        string slowId = (string)(await slow.Browser.ExpectAsync("room-info"))["payload"]!["clientId"]!;
+        slow.Stall();
+
+        // Two seats from one address at a time, leaving and coming back: well over the slow peer's whole queue.
+        for (int round = 0; round < 3; round++)
+        {
+            var seats = new[] { await JoinAsync(room, Guest($"A{round}", "203.0.113.7")), await JoinAsync(room, Guest($"B{round}", "203.0.113.7")) };
+            foreach (var seat in seats)
+            {
+                for (int i = 0; i < KliveChatRoom.InboundFrameBurst; i++) seat.Socket.ClientSend(new { type = "ice-candidate", targetId = slowId, payload = new { n = i } });
+                seat.Socket.ClientClose();
+            }
+            foreach (var seat in seats) await seat.Run.WaitAsync(TimeSpan.FromSeconds(5));
+            host.Advance(TimeSpan.FromSeconds(5));
+        }
+        Assert.False(run.IsCompleted);
+        Assert.DoesNotContain(host.Logs, l => l.Contains("too far behind"));
+
+        // What the room itself had to say still arrives: all six came and went.
+        slow.Resume();
+        for (int i = 0; i < 6; i++) await slow.Browser.ExpectAsync("user-left");
+        Assert.Equal(6, slow.Browser.All("user-joined").Count);
+        Assert.InRange(slow.Browser.All("ice-candidate").Count, 1, KliveChatRoom.RelayQueueLimit);
+        Assert.Equal(1, room.ParticipantCount);
+    }
+
+    [Fact]
+    public async Task LeavingAndRejoining_DoesNotRestoreAFullAllowance()
+    {
+        var room = NewRoom();
+        var target = await JoinAsync(room, Creator());
+        var first = await JoinAsync(room, Guest("Flooder", "203.0.113.7"));
+        for (int i = 0; i < KliveChatRoom.InboundFrameBurst; i++) first.Socket.ClientSend(new { type = "ping" });
+        first.Socket.ClientClose();
+        await first.Run.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // A new seat, name and browser identity from the same address: one second's refill, not a new burst.
+        host.Advance(TimeSpan.FromSeconds(1));
+        var second = await JoinAsync(room, Guest("Somebody new", "203.0.113.7"));
+        for (int i = 0; i < 100; i++) second.Socket.ClientSend(new { type = "ice-candidate", targetId = target.Id, payload = new { n = i } });
+
+        // Someone else on that network at the same time has an allowance of their own.
+        var neighbour = await JoinAsync(room, Guest("Neighbour", "203.0.113.7"));
+        for (int i = 0; i < 100; i++) neighbour.Socket.ClientSend(new { type = "answer", targetId = target.Id, payload = new { n = i } });
+        second.Socket.ClientClose();
+        neighbour.Socket.ClientClose();
+        await Task.WhenAll(second.Run, neighbour.Run).WaitAsync(TimeSpan.FromSeconds(5));
+        for (int i = 0; i < 3; i++) await target.Socket.ExpectAsync("user-left");
+        Assert.Equal((int)KliveChatRoom.InboundFramesPerSecond, target.Socket.All("ice-candidate").Count);
+        Assert.Equal(100, target.Socket.All("answer").Count);
+
+        // Remembered only until it has refilled.
+        room.Sweep();
+        Assert.Equal(2, room.SpareAllowanceCount);
+        host.Advance(TimeSpan.FromSeconds(15));
+        room.Sweep();
+        Assert.Equal(0, room.SpareAllowanceCount);
+    }
+
+    [Fact]
+    public async Task ChatAndMediaStateLimits_AlsoSurviveARejoin()
+    {
+        var room = NewRoom();
+        var target = await JoinAsync(room, Creator());
+        var first = await JoinAsync(room, Guest("Noisy", "203.0.113.7"));
+        for (int i = 0; i < KliveChatRoom.ChatBurst; i++) first.Socket.ClientSend(new { type = "chat-message", payload = new { text = $"spam {i}" } });
+        for (int i = 0; i < KliveChatRoom.MediaStateBurst; i++) first.Socket.ClientSend(new { type = "media-state", payload = new { isMuted = i % 2 == 0 } });
+        first.Socket.ClientClose();
+        await target.Socket.ExpectAsync("user-left");
+
+        var second = await JoinAsync(room, Guest("Somebody new", "203.0.113.7"));
+        second.Socket.ClientSend(new { type = "media-state", payload = new { isMuted = true } });
+        second.Socket.ClientSend(new { type = "chat-message", payload = new { text = "more spam" } });
+        Assert.Equal("rate-limited", (string)(await second.Socket.ExpectAsync("room-error"))["payload"]!["code"]!);
+        second.Socket.ClientClose();
+        await target.Socket.ExpectAsync("user-left");
+        Assert.Equal(KliveChatRoom.ChatBurst, target.Socket.All("chat-message").Count);
+        Assert.Equal(KliveChatRoom.MediaStateBurst, target.Socket.All("participant-state").Count);
+    }
+
+    [Fact]
+    public async Task ASustainedFlood_IsToldOncePerInterval_NotAfterEveryAcceptedFrame()
+    {
+        var room = NewRoom();
+        var flooder = new SlowWebSocket();
+        _ = room.RunConnectionAsync(Guest("Flooder", "198.51.100.1"), flooder);
+        await flooder.Browser.ExpectAsync("room-info");
+
+        int sent = 0;
+        async Task SendAsync(int frames)
+        {
+            for (int i = 0; i < frames; i++) flooder.Browser.ClientSend(new { type = "ping" });
+            await flooder.HandledAsync(sent += frames);
+        }
+
+        await SendAsync(KliveChatRoom.InboundFrameBurst + 1);
+        for (int step = 0; step < 200; step++)
+        {
+            host.Advance(TimeSpan.FromMilliseconds(25));
+            await SendAsync(3);
+        }
+        // Frames were getting through all along, so this was a limit being ridden, not a silenced sender.
+        for (int i = 0; i < KliveChatRoom.InboundFrameBurst + 190; i++) await flooder.Browser.ExpectAsync("pong");
+        Assert.Single(flooder.Browser.All("room-error"));
+
+        host.Advance(KliveChatRoom.LimitNoticeInterval);
+        await SendAsync(KliveChatRoom.InboundFrameBurst + 1);
+        await flooder.Browser.ExpectAsync("room-error");
+        await flooder.Browser.ExpectAsync("room-error");
+        Assert.Equal(2, flooder.Browser.All("room-error").Count);
+    }
+
     // I0658
 
     [Fact]
