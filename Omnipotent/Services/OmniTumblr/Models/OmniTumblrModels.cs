@@ -314,6 +314,8 @@ namespace Omnipotent.Services.OmniTumblr.Models
     public sealed class FolderContentSettings
     {
         public string Path { get; set; } = "";
+        /// <summary>The path <c>OmniTumblrStrategyRules.Normalize</c> took out because blogs may not post from it (not saved).</summary>
+        internal string? RefusedPath { get; set; }
         public bool IncludeSubfolders { get; set; }
         public bool Images { get; set; } = true;
         public bool Videos { get; set; } = true;
@@ -448,6 +450,10 @@ namespace Omnipotent.Services.OmniTumblr.Models
         /// <summary>The last attempt may have created the post (timeout, crash mid-upload): look for it on
         /// Tumblr by slug before uploading again.</summary>
         public bool NeedsReconcile { get; set; }
+        /// <summary>When the first upload that may have created the post was started: a match on Tumblr is never older.</summary>
+        public DateTime? FirstSentUtc { get; set; }
+        /// <summary>When the last upload whose outcome is unknown ended.</summary>
+        public DateTime? UncertainSinceUtc { get; set; }
         public string? TumblrPostId { get; set; }
         /// <summary>Video posts: the id Tumblr answered the create with is a placeholder while it transcodes;
         /// the post goes live under a new id. Until that id is found (by slug), this is true.</summary>
@@ -470,6 +476,23 @@ namespace Omnipotent.Services.OmniTumblr.Models
         /// <summary>Not yet published and still going to be: occupies its slot.</summary>
         [JsonIgnore]
         public bool IsPending => Status is PostStatus.Draft or PostStatus.Planned or PostStatus.Ready or PostStatus.AwaitingApproval or PostStatus.Publishing;
+
+        /// <summary>
+        /// A copy that later changes to this post do not reach, taken under the store lock so the save can
+        /// serialise it outside. Attempts and metric points are shared: they are never changed once added.
+        /// </summary>
+        internal OmniTumblrPost Copy()
+        {
+            var copy = (OmniTumblrPost)MemberwiseClone();
+            copy.Media = Media?.Select(m => m?.Copy()!).ToList()!;
+            copy.Tags = Tags?.ToList()!;
+            copy.CaptionInfo = CaptionInfo?.Copy()!;
+            copy.Content = Content?.Copy();
+            copy.Reblog = Reblog?.Copy();
+            copy.AttemptLog = AttemptLog?.ToList()!;
+            copy.Metrics = Metrics?.Copy()!;
+            return copy;
+        }
     }
 
     public sealed class PostMedia
@@ -487,6 +510,8 @@ namespace Omnipotent.Services.OmniTumblr.Models
         public DateTime? ThumbnailAttemptUtc { get; set; }
 
         [JsonIgnore] public bool IsVideo => MimeType.StartsWith("video/", StringComparison.OrdinalIgnoreCase);
+
+        internal PostMedia Copy() => (PostMedia)MemberwiseClone();
     }
 
     /// <summary>The post a reblog reblogs, and why it was picked.</summary>
@@ -513,6 +538,13 @@ namespace Omnipotent.Services.OmniTumblr.Models
         public bool SeenByModel { get; set; }
         /// <summary>Why the screening model let it through.</summary>
         public string? Reason { get; set; }
+
+        internal ReblogRef Copy()
+        {
+            var copy = (ReblogRef)MemberwiseClone();
+            copy.ParentTags = ParentTags?.ToList()!;
+            return copy;
+        }
     }
 
     /// <summary>Where a post's content came from.</summary>
@@ -528,6 +560,8 @@ namespace Omnipotent.Services.OmniTumblr.Models
         public long? Views { get; set; }
         public long? Likes { get; set; }
         public DateTime? CreatedUtc { get; set; }
+
+        internal ContentRef Copy() => (ContentRef)MemberwiseClone();
     }
 
     /// <summary>
@@ -579,6 +613,14 @@ namespace Omnipotent.Services.OmniTumblr.Models
         public List<string> DroppedTags { get; set; } = new();
         /// <summary>The suggested tags were checked against Tumblr's listings.</summary>
         public bool TagsResearched { get; set; }
+
+        internal CaptionInfo Copy()
+        {
+            var copy = (CaptionInfo)MemberwiseClone();
+            copy.SuggestedTags = SuggestedTags?.ToList()!;
+            copy.DroppedTags = DroppedTags?.ToList()!;
+            return copy;
+        }
     }
 
     public sealed class PublishAttempt
@@ -602,6 +644,13 @@ namespace Omnipotent.Services.OmniTumblr.Models
         public long? NotesAt24h { get; set; }
         public long? NotesAt7d { get; set; }
         public List<MetricPoint> History { get; set; } = new();
+
+        internal PostMetrics Copy()
+        {
+            var copy = (PostMetrics)MemberwiseClone();
+            copy.History = History?.ToList()!;
+            return copy;
+        }
     }
 
     public sealed class MetricPoint
@@ -619,6 +668,8 @@ namespace Omnipotent.Services.OmniTumblr.Models
         public DateTime Utc { get; set; }
         public long? Followers { get; set; }
         public long? Posts { get; set; }
+
+        internal BlogSnapshot Copy() => (BlogSnapshot)MemberwiseClone();
     }
 
     /// <summary>A post on the blog as Tumblr reports it (ours or made by hand), for blog-wide analytics.</summary>
@@ -636,6 +687,8 @@ namespace Omnipotent.Services.OmniTumblr.Models
         public string? OmniPostId { get; set; }
         /// <summary>A reblog of someone else's post: its notes are the original's, not this blog's.</summary>
         public bool IsReblog { get; set; }
+
+        internal IndexedPost Copy() => (IndexedPost)MemberwiseClone();
     }
 
     public sealed class ActivityItem
@@ -655,6 +708,19 @@ namespace Omnipotent.Services.OmniTumblr.Models
         public SortedDictionary<string, Dictionary<string, int>> Daily { get; set; } = new(StringComparer.Ordinal);
         public DateTime? NewestSeenUtc { get; set; }
         public List<string> SeenIds { get; set; } = new();
+
+        internal BlogActivity Copy()
+        {
+            var copy = (BlogActivity)MemberwiseClone();
+            copy.Recent = Recent?.ToList()!;
+            copy.SeenIds = SeenIds?.ToList()!;
+            if (Daily != null)
+            {
+                copy.Daily = new(StringComparer.Ordinal);
+                foreach (var (day, counts) in Daily) copy.Daily[day] = counts == null ? null! : new Dictionary<string, int>(counts, counts.Comparer);
+            }
+            return copy;
+        }
     }
 
     /// <summary>Everything OmniTumblr tracks about a blog besides its config and posts.</summary>
@@ -663,6 +729,14 @@ namespace Omnipotent.Services.OmniTumblr.Models
         public List<BlogSnapshot> Snapshots { get; set; } = new();
         public List<IndexedPost> Index { get; set; } = new();
         public BlogActivity Activity { get; set; } = new();
+
+        /// <summary>As <see cref="OmniTumblrPost.Copy"/>. An index entry's tags and the activity items are shared: they are replaced, never changed.</summary>
+        internal BlogInsights Copy() => new()
+        {
+            Snapshots = Snapshots?.Select(x => x?.Copy()!).ToList()!,
+            Index = Index?.Select(x => x?.Copy()!).ToList()!,
+            Activity = Activity?.Copy()!,
+        };
     }
 
     public sealed class OmniTumblrEvent

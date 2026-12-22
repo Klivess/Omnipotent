@@ -94,6 +94,7 @@ namespace Omnipotent.Services.OmniTumblr
                 {
                     PublishingEnabled = () => PublishingEnabled,
                     FleetSpacing = () => FleetSpacing,
+                    Log = message => _ = ServiceLog(message, false),
                 };
                 Sync = new OmniTumblrAnalyticsSync(store, TumblrApi, Auth, ApiBudget, clock, message => _ = ServiceLog(message, false), EdgeGate, TagResearch);
                 Curator = new OmniTumblrCurator(store, TumblrApi, Auth, languageModel, MediaTools, clock, ApiBudget, EdgeGate, message => _ = ServiceLog(message, false))
@@ -105,7 +106,7 @@ namespace Omnipotent.Services.OmniTumblr
                 var engine = Engine;
                 Publisher.OnContentFailure = async postId =>
                 {
-                    await planner.RefillSlotAsync(postId, CancellationToken.None);
+                    await planner.RefillSlotAsync(postId, engine.Stopping);
                     engine.WakePlanner();
                 };
 
@@ -116,6 +117,9 @@ namespace Omnipotent.Services.OmniTumblr
                     legacyCallback, DateTime.UtcNow, message => _ = ServiceLog(message));
                 if (migration != null) await ServiceLog("[OmniTumblr] " + migration);
 
+                // Folders already in use when OmniTumblr_ContentRoots is first created stay allowed.
+                foldersInUse = store.Read(s => s.Blogs.Values.Where(b => b.Strategy.Source == ContentSourceKind.Folder && !string.IsNullOrWhiteSpace(b.Strategy.Folder?.Path))
+                    .Select(b => b.Strategy.Folder.Path).Distinct(StringComparer.OrdinalIgnoreCase).ToList());
                 await RefreshSettingsAsync();
                 Publisher.RecoverInterrupted();
                 ServiceQuitRequest += OnQuit;
@@ -154,7 +158,9 @@ namespace Omnipotent.Services.OmniTumblr
             int callSpacing = await GetIntOmniSetting("OmniTumblr_CallSpacingSeconds", (int)DefaultCallSpacing.TotalSeconds);
             if (TumblrApi != null) TumblrApi.CallSpacing = TimeSpan.FromSeconds(Math.Clamp(callSpacing, 0, 300));
 
-            string proxy = (await GetStringOmniSetting("OmniTumblr_Proxy", "") ?? "").Trim();
+            OmniTumblrStrategyRules.FolderRoots = await GetStringListOmniSetting("OmniTumblr_ContentRoots", foldersInUse);
+
+            string proxy = (await GetStringOmniSetting("OmniTumblr_Proxy", "", sensitive: true) ?? "").Trim(); // may hold user:pass@
             if (TumblrApi != null && proxy != TumblrApi.Proxy)
             {
                 if (TumblrApi.TrySetProxy(proxy, out string? error))
@@ -172,6 +178,7 @@ namespace Omnipotent.Services.OmniTumblr
         }
 
         private string? rejectedProxy;
+        private List<string> foldersInUse = new();
 
         /// <summary>Tumblr's edge started refusing this server, or answered again: one event and log line per change.</summary>
         private void OnEdgeChanged(TumblrEdgeGateStatus status)

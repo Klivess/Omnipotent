@@ -165,7 +165,7 @@ namespace Omnipotent.Services.OmniGram
                 else { rejectedVersion = version; await ServiceLog($"[OmniGram] Ignoring OmniGram_GraphApiVersion \"{version}\" (expected something like {InstagramGraphClient.DefaultVersion})."); }
             }
 
-            string proxy = (await GetStringOmniSetting("OmniGram_Proxy", "") ?? "").Trim();
+            string proxy = (await GetStringOmniSetting("OmniGram_Proxy", "", sensitive: true) ?? "").Trim(); // may hold user:pass@
             if (InstagramApi != null && proxy != InstagramApi.Proxy)
             {
                 if (InstagramApi.TrySetProxy(proxy, out string? error))

@@ -179,6 +179,8 @@ namespace Omnipotent.Tests.OmniTumblr
 
             Assert.Equal(PostStatus.Failed, h.Post(postId).Status);
             Assert.Contains("ig:broken", h.Blog(blogId).RejectedContentKeys);
+            // The refill runs beside the publish pass, so that other due posts do not wait for it.
+            Assert.True(SpinWait.SpinUntil(() => { lock (h.RefilledFor) return h.RefilledFor.Count > 0; }, TimeSpan.FromSeconds(10)));
             Assert.Equal(new[] { postId }, h.RefilledFor);
         }
 

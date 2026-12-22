@@ -50,7 +50,7 @@ Every action is written to the event log (`events.jsonl`), which feeds the activ
 |---|---|
 | MemeScraper reels | Filters by niche, Instagram account, maximum age, minimum views and maximum length. Picks by Best (views, likes, freshness), Newest, Oldest or Random. Each reel is used once per blog; "reuse across blogs" is opt-in |
 | Upload library | Files uploaded on the blog's Strategy tab |
-| Server folder | A folder on the server (videos and/or images, optionally recursive) |
+| Server folder | A folder on the server (videos and/or images, optionally recursive). It must be one of the folders in the OmniSetting `OmniTumblr_ContentRoots`, or inside one |
 | Manual only | Nothing is planned; compose posts yourself |
 
 The blog page shows the **content runway**: how many unused items match the filters, and how many weeks that lasts at the current schedule. A warning appears when it runs low.
@@ -135,6 +135,11 @@ Tag research and reblogging have only run against fakes. After the first deploy:
 
 Each post gets a unique slug before upload. If an attempt fails ambiguously (a timeout or a 5xx after the upload may have landed), the next attempt first looks for that slug on the blog and adopts the existing post instead of posting twice.
 
+- If the blog cannot be read, the post waits and is looked up again. It is never sent on a failed lookup.
+- A video can be on Tumblr and unlisted while it is processed, so a missing one is looked up for 30 minutes before it is sent again.
+- If the slug is not reported, a post with the same caption and tags, published after the attempt started, is taken. One that belongs to another OmniTumblr post never is.
+- Drafts and private posts are not in the blog's listing. After an ambiguous failure they are marked Failed with a Discord notice instead of being sent again. **Retry** sends them again.
+
 | Tumblr response | What happens |
 |---|---|
 | 401, revoked token | Connection marked *Needs reauth*. Its posts wait. A Discord alert is sent. Not counted as a failure |
@@ -198,7 +203,9 @@ The second has a v2 name on purpose: OmniSettings writes a default on first read
 
 `OmniTumblr_CallSpacingSeconds` (default 15, 0–300; 0 turns pacing off) is the least time between the starts of two Tumblr calls. It takes effect within a minute.
 
-`OmniTumblr_Proxy` (default empty, which means direct) sends every Tumblr call through a proxy: `http://host:port`, `https://…` or `socks5://host:port`, optionally with `user:pass@`. It takes effect within a minute. A value that cannot be parsed is ignored and logged once.
+`OmniTumblr_Proxy` (default empty, which means direct) sends every Tumblr call through a proxy: `http://host:port`, `https://…` or `socks5://host:port`, optionally with `user:pass@`. It is stored encrypted and shown masked, since it may hold a password. It takes effect within a minute. A value that cannot be parsed is ignored and logged once.
+
+`OmniTumblr_ContentRoots` (a list) names the server folders blogs may post from, subfolders included. A strategy with a folder outside them is refused, because a blog's folder is shown to everyone who can see the blog and is posted publicly. When the setting is first created it holds the folders blogs already use. It takes effect within a minute.
 
 ## Data
 

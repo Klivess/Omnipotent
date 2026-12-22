@@ -11,8 +11,8 @@ namespace Omnipotent.Services.OmniTumblr.Engine
     /// concurrently. Failures are handled by kind: limits and transcoding postpone without spending an
     /// attempt, a revoked token parks the connection for reauthorization, bad media fails the post and
     /// refills its slot, and anything ambiguous (timeout, 5xx) is reconciled by slug before retrying —
-    /// the post may already exist. While Tumblr's edge refuses this server (<see cref="TumblrEdgeGate"/>),
-    /// posts wait without spending attempts and go out when it answers again — autopilot posts one at a time,
+    /// the post may already exist, so it is only sent again once the blog was read and does not have it.
+    /// While Tumblr's edge refuses this server (<see cref="TumblrEdgeGate"/>), posts wait without spending attempts and go out when it answers again — autopilot posts one at a time,
     /// <see cref="FleetSpacing"/> apart across all blogs, so the blogs never post in the same minute.
     /// </summary>
     internal sealed class OmniTumblrPublisher
@@ -48,6 +48,13 @@ namespace Omnipotent.Services.OmniTumblr.Engine
         /// <summary>Called after an autopilot post failed because of its content, to refill its slot.</summary>
         public Func<string, Task>? OnContentFailure { get; set; }
         public TimeSpan ReconcileDelay { get; set; } = TimeSpan.FromSeconds(8);
+        /// <summary>
+        /// A video whose upload got no clear answer may be on Tumblr but unlisted while it is processed, so its
+        /// absence from the blog proves nothing until this long after the attempt.
+        /// </summary>
+        public static readonly TimeSpan VideoListedWithin = TimeSpan.FromMinutes(30);
+        /// <summary>The service log: for details the website must not show, such as file paths.</summary>
+        public Action<string> Log { get; set; } = _ => { };
 
         public OmniTumblrPublisher(OmniTumblrStore store, ITumblrApi api, OmniTumblrAuth auth, Func<DateTime> clock, Func<string, Task> alert,
             TumblrEdgeGate? edgeGate = null)
@@ -97,17 +104,23 @@ namespace Omnipotent.Services.OmniTumblr.Engine
         }
 
         /// <summary>When the next post is due (for the engine's sleep), or null if none is pending.</summary>
-        public DateTime? NextDueUtc() => store.Read(s =>
+        public DateTime? NextDueUtc()
         {
-            DateTime? next = null;
-            foreach (var p in s.AllPosts())
+            bool publishingEnabled = PublishingEnabled();
+            return store.Read(s =>
             {
-                if (p.Status != PostStatus.Ready || p.CaptionPending) continue;
-                DateTime at = p.NextAttemptUtc.HasValue && p.NextAttemptUtc > p.ScheduledUtc ? p.NextAttemptUtc.Value : p.ScheduledUtc;
-                if (next == null || at < next) next = at;
-            }
-            return next;
-        });
+                DateTime? next = null;
+                foreach (var p in s.AllPosts())
+                {
+                    if (p.Status != PostStatus.Ready || p.CaptionPending) continue;
+                    // Held until someone changes something: the engine's regular poll finds it then.
+                    if (s.Blog(p.BlogId) is OmniTumblrBlog blog && StandingGate(s, p, blog, publishingEnabled) != null) continue;
+                    DateTime at = p.NextAttemptUtc.HasValue && p.NextAttemptUtc > p.ScheduledUtc ? p.NextAttemptUtc.Value : p.ScheduledUtc;
+                    if (next == null || at < next) next = at;
+                }
+                return next;
+            });
+        }
 
         /// <summary>Posts left in Publishing by a crash: whether they were created is unknown, so reconcile first.</summary>
         public int RecoverInterrupted()
@@ -120,6 +133,7 @@ namespace Omnipotent.Services.OmniTumblr.Engine
                 {
                     post.Status = PostStatus.Ready;
                     post.NeedsReconcile = true;
+                    post.UncertainSinceUtc = now;
                     post.BlockedReason = "Recovering from an interrupted upload.";
                     s.Touch(post, now);
                     recovered++;
@@ -135,14 +149,16 @@ namespace Omnipotent.Services.OmniTumblr.Engine
         private Claimed? ClaimNext(HashSet<string> tried)
         {
             var contentFailures = new List<string>();
-            var claimed = ClaimNextLocked(tried, contentFailures);
+            var missingMedia = new List<string>();
+            var claimed = ClaimNextLocked(tried, contentFailures, missingMedia);
+            foreach (string missing in missingMedia) Log("OmniTumblr: a post's media file is missing: " + missing);
             // Refill slots outside the lock (the planner takes it again).
             foreach (string failedPostId in contentFailures)
                 _ = Task.Run(() => NotifyContentFailureAsync(failedPostId));
             return claimed;
         }
 
-        private Claimed? ClaimNextLocked(HashSet<string> tried, List<string> contentFailures)
+        private Claimed? ClaimNextLocked(HashSet<string> tried, List<string> contentFailures, List<string> missingMedia)
         {
             DateTime now = clock();
             bool publishingEnabled = PublishingEnabled();
@@ -183,7 +199,8 @@ namespace Omnipotent.Services.OmniTumblr.Engine
                         if (missing != null)
                         {
                             post.Status = PostStatus.Failed;
-                            post.LastError = "The media file is missing: " + missing.Path;
+                            post.LastError = "The media file is missing: " + Path.GetFileName(missing.Path); // shown to viewers: never the path
+                            missingMedia.Add(missing.Path);
                             post.LastErrorCode = "media.missing";
                             if (post.Content != null) blog.RejectedContentKeys.Add(post.Content.Key);
                             s.MarkBlog(blog.BlogId);
@@ -211,6 +228,8 @@ namespace Omnipotent.Services.OmniTumblr.Engine
                     post.Status = PostStatus.Publishing;
                     post.BlockedReason = null;
                     post.Attempts++;
+                    if (!post.NeedsReconcile) post.FirstSentUtc = now;
+                    else post.FirstSentUtc ??= post.AttemptLog.FirstOrDefault()?.Utc ?? now;
                     post.Slug ??= TumblrNpf.MakeSlug(post.IsReblog && string.IsNullOrWhiteSpace(post.Caption) ? "reblog" : post.Caption, post.PostId);
                     s.Touch(post, now);
                     return new Claimed
@@ -238,15 +257,23 @@ namespace Omnipotent.Services.OmniTumblr.Engine
             return lateBy > grace && lateBy > TimeSpan.FromMinutes(10);
         }
 
+        /// <summary>What holds the post until someone changes something, so there is no time to come back at; null when nothing does.</summary>
+        private static string? StandingGate(OmniTumblrState s, OmniTumblrPost post, OmniTumblrBlog blog, bool publishingEnabled)
+        {
+            if (!publishingEnabled) return "Publishing is switched off (OmniSetting OmniTumblrV2_PublishingEnabled).";
+            if (!s.App.IsConfigured) return "The Tumblr app credentials are not set.";
+            if (blog.Paused) return "The blog is paused.";
+            if (!post.Approved && blog.RequireApproval && post.Origin == PostOrigin.Autopilot && !post.IsReblog) return "Waiting for approval.";
+            var conn = s.Connection(blog.ConnectionId);
+            if (conn == null) return "The blog has no Tumblr connection; reconnect its account.";
+            if (conn.Health == ConnectionHealth.NeedsReauth) return $"Reconnect @{conn.UserName}: {conn.HealthDetail ?? "authorization expired or was revoked."}";
+            return null;
+        }
+
         private (string? Blocked, DateTime? RetryAt, bool EdgeWait) CheckGates(OmniTumblrState s, OmniTumblrPost post, OmniTumblrBlog blog, DateTime now, bool publishingEnabled)
         {
-            if (!publishingEnabled) return ("Publishing is switched off (OmniSetting OmniTumblrV2_PublishingEnabled).", null, false);
-            if (!s.App.IsConfigured) return ("The Tumblr app credentials are not set.", null, false);
-            if (blog.Paused) return ("The blog is paused.", null, false);
-            if (!post.Approved && blog.RequireApproval && post.Origin == PostOrigin.Autopilot && !post.IsReblog) return ("Waiting for approval.", null, false);
-            var conn = s.Connection(blog.ConnectionId);
-            if (conn == null) return ("The blog has no Tumblr connection; reconnect its account.", null, false);
-            if (conn.Health == ConnectionHealth.NeedsReauth) return ($"Reconnect @{conn.UserName}: {conn.HealthDetail ?? "authorization expired or was revoked."}", null, false);
+            if (StandingGate(s, post, blog, publishingEnabled) is string standing) return (standing, null, false);
+            var conn = s.Connection(blog.ConnectionId)!;
 
             if (post.Origin == PostOrigin.Autopilot && !post.ManualOverride)
             {
@@ -349,7 +376,8 @@ namespace Omnipotent.Services.OmniTumblr.Engine
             }
             catch (ConnectionUnavailableException ex)
             {
-                Release(c, ex.Message, null);
+                // Not always marked as needing reauthorization (unreadable tokens are not), so never retried at once.
+                Release(c, ex.Message, clock().AddMinutes(1));
                 return false;
             }
             catch (TumblrApiException ex) when (ex.Kind == TumblrErrorKind.Unauthorized)
@@ -371,11 +399,29 @@ namespace Omnipotent.Services.OmniTumblr.Engine
 
             if (c.Reconcile)
             {
-                var existing = await TryFindPublishedAsync(creds, c, ct);
+                if (c.Post.TumblrState != TumblrPostState.Published)
+                {
+                    await ApplyFailureAsync(c, new TumblrApiException(TumblrErrorKind.Unknown, 0, null, "The last upload was cut off before Tumblr answered.") { Ambiguous = true }, sw.ElapsedMilliseconds);
+                    return false;
+                }
+                TumblrPostSummary? existing;
+                Exception? lookupError;
+                try { (existing, lookupError) = await LookUpPublishedAsync(creds, c, ct); }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    Release(c, null, null);
+                    throw;
+                }
                 if (existing != null)
                 {
                     ApplySuccess(c, existing.Id, existing.PostUrl, sw.ElapsedMilliseconds, reconciled: true);
                     return true;
+                }
+                if (WaitBeforeResending(c, lookupError) is var (reason, retryAt))
+                {
+                    if (lookupError is TumblrApiException { Kind: TumblrErrorKind.Unauthorized }) auth.MarkNeedsReauth(c.ConnectionId, lookupError.Message);
+                    Release(c, reason, retryAt);
+                    return false;
                 }
             }
 
@@ -419,12 +465,13 @@ namespace Omnipotent.Services.OmniTumblr.Engine
             }
             catch (TumblrApiException ex)
             {
-                if (ex.Ambiguous || ex.Kind is TumblrErrorKind.ServerError or TumblrErrorKind.ServiceUnavailable or TumblrErrorKind.Unknown)
+                if (c.Post.TumblrState == TumblrPostState.Published // drafts and private posts are not in the listing
+                    && (ex.Ambiguous || ex.Kind is TumblrErrorKind.ServerError or TumblrErrorKind.ServiceUnavailable or TumblrErrorKind.Unknown))
                 {
                     try
                     {
                         await Task.Delay(ReconcileDelay, ct);
-                        var existing = await TryFindPublishedAsync(creds, c, ct);
+                        var (existing, _) = await LookUpPublishedAsync(creds, c, ct);
                         if (existing != null)
                         {
                             ApplySuccess(c, existing.Id, existing.PostUrl, sw.ElapsedMilliseconds, reconciled: true);
@@ -444,27 +491,53 @@ namespace Omnipotent.Services.OmniTumblr.Engine
             }
         }
 
-        /// <summary>Looks for the post on the blog by its unique slug (or, failing that, by time + caption + tags).</summary>
-        private async Task<TumblrPostSummary?> TryFindPublishedAsync(TumblrCredentials creds, Claimed c, CancellationToken ct)
+        /// <summary>
+        /// Looks for the post on the blog by its unique slug (or, failing that, by time + caption + tags). An
+        /// error means the blog could not be read, which says nothing about whether the post is there.
+        /// </summary>
+        private async Task<(TumblrPostSummary? Post, Exception? Error)> LookUpPublishedAsync(TumblrCredentials creds, Claimed c, CancellationToken ct)
         {
-            if (c.Post.TumblrState != TumblrPostState.Published) return null; // drafts/private posts are not in the public listing
             TumblrPostsPage page;
             try { page = await api.GetPostsAsync(creds, c.BlogIdentifier, 0, 20, ct); }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-            catch { return null; }
-            string? slug = c.Post.Slug;
-            if (!string.IsNullOrEmpty(slug))
-            {
-                var bySlug = page.Posts.FirstOrDefault(p => p.Slug != null && p.Slug.StartsWith(slug, StringComparison.OrdinalIgnoreCase));
-                if (bySlug != null) return bySlug;
-            }
-            DateTime since = (c.Post.AttemptLog.FirstOrDefault()?.Utc ?? c.ClaimedUtc).AddMinutes(-3);
+            catch (Exception ex) { return (null, ex); }
+            if (page.Posts.FirstOrDefault(p => HasSlug(p, c.Post.Slug)) is TumblrPostSummary bySlug) return (bySlug, null);
+
+            DateTime since = (c.Post.FirstSentUtc ?? c.ClaimedUtc).AddMinutes(-1); // Tumblr's clock and ours may differ a little
             var wantTags = new HashSet<string>(TumblrNpf.NormalizeTags(c.Post.Tags), StringComparer.OrdinalIgnoreCase);
             string captionHead = (c.Post.Caption ?? "").Trim();
             if (captionHead.Length > 30) captionHead = captionHead[..30];
-            return page.Posts.FirstOrDefault(p => p.PublishedUtc >= since
+            var alike = page.Posts.Where(p => p.PublishedUtc >= since
                 && wantTags.SetEquals(p.Tags)
-                && (captionHead.Length == 0 || (p.Summary ?? "").Contains(captionHead, StringComparison.OrdinalIgnoreCase)));
+                && (captionHead.Length == 0 || (p.Summary ?? "").Contains(captionHead, StringComparison.OrdinalIgnoreCase))).ToList();
+            if (alike.Count == 0) return (null, null);
+            // With a fixed caption and fixed tags every post looks alike: one that belongs to another of our
+            // records (by id, or by slug while that record still has a video's placeholder id) is not this one.
+            return (store.Read(s => alike.FirstOrDefault(p => !s.PostsOf(c.BlogId)
+                .Any(other => other.PostId != c.PostId && (other.TumblrPostId == p.Id || HasSlug(p, other.Slug))))), null);
+        }
+
+        private static bool HasSlug(TumblrPostSummary listed, string? slug) =>
+            !string.IsNullOrEmpty(slug) && listed.Slug != null && listed.Slug.StartsWith(slug, StringComparison.OrdinalIgnoreCase);
+
+        /// <summary>
+        /// After a lookup that did not find a post Tumblr may already have: why and until when to hold it back,
+        /// or null when its absence is proof enough to send it again.
+        /// </summary>
+        private (string Reason, DateTime RetryAt)? WaitBeforeResending(Claimed c, Exception? lookupError)
+        {
+            DateTime now = clock();
+            if (lookupError != null)
+            {
+                var refused = lookupError as TumblrApiException;
+                DateTime retryAt = refused?.Kind == TumblrErrorKind.EdgeBlocked ? edgeGate.RetryAtUtc ?? now.AddMinutes(5) : refused?.RetryAfterUtc ?? now.AddMinutes(5);
+                return ($"Tumblr may already have this post, and the blog could not be read to check ({lookupError.Message}); checking again before sending it.", retryAt);
+            }
+            if (!c.Post.Media.Any(m => m.IsVideo)) return null;
+            DateTime listedBy = (c.Post.UncertainSinceUtc ?? now) + VideoListedWithin;
+            if (listedBy <= now) return null;
+            DateTime next = now.AddMinutes(10);
+            return ($"Tumblr may already have this video and still be processing it; it is sent again if it is not on the blog by {listedBy:HH:mm} UTC.", next < listedBy ? next : listedBy);
         }
 
         private void ApplySuccess(Claimed c, string tumblrId, string? url, long durationMs, bool reconciled, bool provisional = false)
@@ -481,6 +554,7 @@ namespace Omnipotent.Services.OmniTumblr.Engine
                 post.PublishedUtc = now;
                 post.TumblrUrl = url ?? TumblrApiClient.BuildPostUrl(blog?.Name ?? c.BlogName, tumblrId);
                 post.NeedsReconcile = false;
+                post.UncertainSinceUtc = null;
                 post.LastError = null;
                 post.LastErrorCode = null;
                 post.BlockedReason = null;
@@ -531,6 +605,9 @@ namespace Omnipotent.Services.OmniTumblr.Engine
             string? alertMessage = null;
             string? alertKey = null;
             bool contentFailure = false;
+            // Errors, events and alerts are shown to viewers; a missing or locked file is named in full only in the service log.
+            string message = c.Post.Media.Where(x => x.Path.Length > 0).Aggregate(ex.Message, (text, x) => text.Replace(x.Path, Path.GetFileName(x.Path), StringComparison.OrdinalIgnoreCase));
+            if (message != ex.Message) Log("OmniTumblr: " + ex.Message);
 
             store.Mutate(s =>
             {
@@ -540,8 +617,8 @@ namespace Omnipotent.Services.OmniTumblr.Engine
                 var conn = blog == null ? null : s.Connection(blog.ConnectionId);
                 string blogName = blog?.Name ?? c.BlogName;
                 string? previousCode = post.LastErrorCode;
-                AddAttempt(post, new PublishAttempt { Utc = now, Ok = false, Code = ex.Code, Message = ex.Message, DurationMs = durationMs });
-                post.LastError = ex.Message;
+                AddAttempt(post, new PublishAttempt { Utc = now, Ok = false, Code = ex.Code, Message = message, DurationMs = durationMs });
+                post.LastError = message;
                 post.LastErrorCode = ex.Code;
                 bool countsAsFailure = true;
 
@@ -565,7 +642,7 @@ namespace Omnipotent.Services.OmniTumblr.Engine
                         if (conn != null && conn.Health != ConnectionHealth.NeedsReauth)
                         {
                             conn.Health = ConnectionHealth.NeedsReauth;
-                            conn.HealthDetail = ex.Message;
+                            conn.HealthDetail = message;
                             conn.HealthChangedUtc = now;
                             s.MarkConnections();
                             s.AddEvent(EventLevel.Error, "connection.reauth", $"Tumblr rejected @{conn.UserName}'s authorization; reconnect it to resume posting.", blog?.BlogId, post.PostId, now);
@@ -640,7 +717,7 @@ namespace Omnipotent.Services.OmniTumblr.Engine
                             s.MarkBlog(blog.BlogId);
                         }
                         contentFailure = post.Origin == PostOrigin.Autopilot;
-                        s.AddEvent(EventLevel.Error, "publish.failed", $"@{blogName}: Tumblr rejected the post ({ex.Code}): {ex.Message}", blog?.BlogId, post.PostId, now);
+                        s.AddEvent(EventLevel.Error, "publish.failed", $"@{blogName}: Tumblr rejected the post ({ex.Code}): {message}", blog?.BlogId, post.PostId, now);
                         break;
 
                     case TumblrErrorKind.NotFound:
@@ -658,34 +735,50 @@ namespace Omnipotent.Services.OmniTumblr.Engine
                         post.Status = PostStatus.Failed;
                         post.NeedsReconcile = false;
                         alertKey = "forbidden:" + c.BlogId;
-                        alertMessage = $"OmniTumblr: Tumblr refused a post to @{blogName} ({ex.Code}): {ex.Message}";
-                        s.AddEvent(EventLevel.Error, "publish.failed", $"@{blogName}: Tumblr refused the post ({ex.Code}): {ex.Message}", blog?.BlogId, post.PostId, now);
+                        alertMessage = $"OmniTumblr: Tumblr refused a post to @{blogName} ({ex.Code}): {message}";
+                        s.AddEvent(EventLevel.Error, "publish.failed", $"@{blogName}: Tumblr refused the post ({ex.Code}): {message}", blog?.BlogId, post.PostId, now);
                         break;
 
                     default:
-                        post.NeedsReconcile = post.NeedsReconcile || ex.Ambiguous || ex.Kind is TumblrErrorKind.ServerError or TumblrErrorKind.ServiceUnavailable or TumblrErrorKind.Unknown or TumblrErrorKind.VideoTranscoding;
-                        if (post.Attempts >= MaxAttempts)
+                        if (ex.Ambiguous || ex.Kind is TumblrErrorKind.ServerError or TumblrErrorKind.ServiceUnavailable or TumblrErrorKind.Unknown or TumblrErrorKind.VideoTranscoding)
+                        {
+                            post.NeedsReconcile = true;
+                            post.UncertainSinceUtc = now;
+                        }
+                        if (post.NeedsReconcile && post.TumblrState != TumblrPostState.Published)
+                        {
+                            // Not in the blog's listing, so there is no way to tell whether Tumblr has it: sending it
+                            // again could add a copy each time. Retrying it by hand sends it again.
+                            string kind = post.TumblrState.ToString().ToLowerInvariant();
+                            post.Status = PostStatus.Failed;
+                            post.NeedsReconcile = false;
+                            post.LastError = $"Tumblr may already have this {kind} post, and {kind} posts cannot be looked up: check the blog, and retry it only if it is not there. {message}";
+                            s.AddEvent(EventLevel.Error, "publish.failed", $"@{blogName}: {post.LastError}", blog?.BlogId, post.PostId, now);
+                            alertKey = "unconfirmed:" + c.BlogId;
+                            alertMessage = $"OmniTumblr: a {kind} post to @{blogName} got no clear answer. It may already be there, so it was not sent again; check the blog and retry it if it is missing.";
+                        }
+                        else if (post.Attempts >= MaxAttempts)
                         {
                             post.Status = PostStatus.Failed;
-                            s.AddEvent(EventLevel.Error, "publish.failed", $"@{blogName}: gave up after {post.Attempts} attempts. Last error ({ex.Code}): {ex.Message}", blog?.BlogId, post.PostId, now);
+                            s.AddEvent(EventLevel.Error, "publish.failed", $"@{blogName}: gave up after {post.Attempts} attempts. Last error ({ex.Code}): {message}", blog?.BlogId, post.PostId, now);
                             alertKey = "failed:" + c.BlogId;
-                            alertMessage = $"OmniTumblr: a post to @{blogName} failed after {post.Attempts} attempts — {ex.Message}";
+                            alertMessage = $"OmniTumblr: a post to @{blogName} failed after {post.Attempts} attempts — {message}";
                         }
                         else
                         {
                             post.Status = PostStatus.Ready;
                             var wait = Backoff[Math.Min(post.Attempts - 1, Backoff.Length - 1)];
                             post.NextAttemptUtc = now + wait;
-                            post.BlockedReason = $"Retrying in {wait.TotalMinutes:0} min after: {ex.Message}";
+                            post.BlockedReason = $"Retrying in {wait.TotalMinutes:0} min after: {message}";
                             if (post.Attempts == 1)
-                                s.AddEvent(EventLevel.Warning, "publish.retry", $"@{blogName}: publish failed ({ex.Code}); retrying in {wait.TotalMinutes:0} min. {ex.Message}", blog?.BlogId, post.PostId, now);
+                                s.AddEvent(EventLevel.Warning, "publish.retry", $"@{blogName}: publish failed ({ex.Code}); retrying in {wait.TotalMinutes:0} min. {message}", blog?.BlogId, post.PostId, now);
                         }
                         break;
                 }
 
                 if (blog != null)
                 {
-                    blog.Health.LastError = ex.Message;
+                    blog.Health.LastError = message;
                     blog.Health.LastErrorUtc = now;
                     if (countsAsFailure) blog.Health.ConsecutiveFailures++;
                     s.MarkBlog(blog.BlogId);
@@ -694,7 +787,8 @@ namespace Omnipotent.Services.OmniTumblr.Engine
             });
 
             if (alertMessage != null && alertKey != null) await AlertOnceAsync(alertKey, alertMessage);
-            if (contentFailure) await NotifyContentFailureAsync(c.PostId);
+            // Not awaited: finding a replacement can fingerprint several clips, and other posts are due meanwhile.
+            if (contentFailure) _ = Task.Run(() => NotifyContentFailureAsync(c.PostId));
         }
 
         // ─────────────────────────────── Provisional ids ───────────────────────────────
@@ -772,11 +866,19 @@ namespace Omnipotent.Services.OmniTumblr.Engine
         public DateTime? NextConfirmUtc() => store.Read(s =>
         {
             DateTime? next = null;
+            // While Tumblr's edge refuses, nothing is checked; the engine is woken when it answers again.
+            DateTime? notBefore = null;
+            if (edgeGate.IsBlocked)
+            {
+                notBefore = clock() + ConfirmEvery;
+                if (edgeGate.RetryAtUtc is DateTime retryAt && retryAt > notBefore) notBefore = retryAt;
+            }
             foreach (var p in s.AllPosts())
             {
                 if (p.Status != PostStatus.Published || !p.TumblrIdProvisional || p.PublishedUtc is not DateTime published) continue;
                 DateTime at = published + ConfirmFirstAfter;
                 if (lastConfirmCheckUtc.TryGetValue(p.PostId, out var last) && last + ConfirmEvery > at) at = last + ConfirmEvery;
+                if (notBefore > at) at = notBefore.Value;
                 if (next == null || at < next) next = at;
             }
             return next;
@@ -841,6 +943,7 @@ namespace Omnipotent.Services.OmniTumblr.Engine
                 post.Attempts = Math.Max(0, post.Attempts - 1);
                 post.BlockedReason = reason;
                 if (retryAt.HasValue) post.NextAttemptUtc = retryAt;
+                if (post.NeedsReconcile) post.UncertainSinceUtc ??= now;
                 s.Touch(post, now);
             });
         }
@@ -854,6 +957,7 @@ namespace Omnipotent.Services.OmniTumblr.Engine
                 if (post == null || post.Status != PostStatus.Publishing) return;
                 post.Status = PostStatus.Ready;
                 post.NeedsReconcile = true;
+                post.UncertainSinceUtc = now;
                 post.BlockedReason = reason;
                 s.Touch(post, now);
             });

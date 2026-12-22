@@ -6,6 +6,28 @@ namespace Omnipotent.Services.OmniTumblr.Engine
     /// <summary>Validation, normalization and presets for blog strategies.</summary>
     public static class OmniTumblrStrategyRules
     {
+        /// <summary>
+        /// The server folders a blog may post from, subfolders included (OmniSetting OmniTumblr_ContentRoots).
+        /// What is in a blog's folder is shown to everyone who can see the blog and is posted publicly, so whoever
+        /// edits a strategy must not be able to point it anywhere on the server. Empty allows none.
+        /// </summary>
+        public static IReadOnlyList<string> FolderRoots { get; set; } = Array.Empty<string>();
+
+        /// <summary>The folder is one of <see cref="FolderRoots"/> or inside one, once ".." and the like are resolved.</summary>
+        public static bool IsAllowedFolder(string? path)
+        {
+            if (FullPath(path) is not string full) return false;
+            return FolderRoots.Select(FullPath).Any(root => root != null && (full.Equals(root, StringComparison.OrdinalIgnoreCase)
+                || full.StartsWith(Path.EndsInDirectorySeparator(root) ? root : root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)));
+        }
+
+        private static string? FullPath(string? path)
+        {
+            string text = (path ?? "").Trim().Trim('"');
+            try { return Path.IsPathFullyQualified(text) ? Path.TrimEndingDirectorySeparator(Path.GetFullPath(text)) : null; }
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or IOException) { return null; }
+        }
+
         public static readonly string[] PresetNames = { "weekly-memes", "daily-memes", "manual" };
 
         public static OmniTumblrStrategy Preset(string? name)
@@ -51,6 +73,12 @@ namespace Omnipotent.Services.OmniTumblr.Engine
             s.MemeScraper.MaxDurationSeconds = Math.Clamp(s.MemeScraper.MaxDurationSeconds, 0, 3600);
             s.Folder ??= new FolderContentSettings();
             s.Folder.Path = (s.Folder.Path ?? "").Trim().Trim('"');
+            if (s.Folder.Path.Length > 0 && !IsAllowedFolder(s.Folder.Path))
+            {
+                // Taken out here, not only refused by Validate: a caption preview uses the strategy without validating it.
+                s.Folder.RefusedPath = s.Folder.Path;
+                s.Folder.Path = "";
+            }
 
             s.FixedCaption = (s.FixedCaption ?? "").Trim();
             s.CaptionPool = CleanList(s.CaptionPool, 500, distinct: false);
@@ -94,7 +122,10 @@ namespace Omnipotent.Services.OmniTumblr.Engine
             }
             if (s.Source == ContentSourceKind.Folder)
             {
-                if (string.IsNullOrWhiteSpace(s.Folder.Path)) errors.Add("Choose the folder to post from.");
+                // Never says whether a folder outside the allowed ones exists.
+                if (s.Folder.RefusedPath != null || (!string.IsNullOrWhiteSpace(s.Folder.Path) && !IsAllowedFolder(s.Folder.Path)))
+                    errors.Add($"The folder \"{s.Folder.RefusedPath ?? s.Folder.Path}\" is not in a folder blogs may post from. Add it, or a folder above it, to the OmniSetting OmniTumblr_ContentRoots.");
+                else if (string.IsNullOrWhiteSpace(s.Folder.Path)) errors.Add("Choose the folder to post from.");
                 else if (!Directory.Exists(s.Folder.Path)) errors.Add($"The folder \"{s.Folder.Path}\" does not exist on the server.");
                 if (!s.Folder.Images && !s.Folder.Videos) errors.Add("Allow images, videos or both from the folder.");
             }

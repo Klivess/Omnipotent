@@ -178,7 +178,9 @@ namespace Omnipotent.Services.OmniTumblr.Engine
         private readonly TumblrEdgeGate? edgeGate;
         private readonly Func<DateTime> clock;
         private readonly Action<string> log;
-        private readonly ConcurrentDictionary<string, Task<TagResearch?>> inFlight = new(StringComparer.Ordinal);
+        /// <summary>Longest a shared lookup may take: up to two calls, each waiting its turn behind the client's pacing.</summary>
+        internal static readonly TimeSpan LookUpTimeout = TimeSpan.FromMinutes(3);
+        private readonly ConcurrentDictionary<string, Lazy<Task<TagResearch?>>> inFlight = new(StringComparer.Ordinal);
 
         public OmniTumblrTagResearch(OmniTumblrStore store, ITumblrApi api, OmniTumblrAuth auth, Func<DateTime> clock,
             OmniTumblrApiBudget? budget = null, TumblrEdgeGate? edgeGate = null, Action<string>? log = null)
@@ -225,10 +227,17 @@ namespace Omnipotent.Services.OmniTumblr.Engine
             if (known != null && !force && IsFresh(known, now)) return known;
             if (!CanLookUp) return known?.Verdict == TagVerdict.Unknown ? null : known;
 
-            // Two posts being prepared at once often want the same tag: one lookup serves both.
-            var task = inFlight.GetOrAdd(key, k => LookUpAsync(k, known, ct));
-            try { return await task; }
-            finally { inFlight.TryRemove(new KeyValuePair<string, Task<TagResearch?>>(key, task)); }
+            // Two posts being prepared at once often want the same tag: one lookup serves both. It runs on its own
+            // time limit, so a caller that gives up only stops waiting; the answer still arrives and is remembered.
+            var lookup = inFlight.GetOrAdd(key, k => new Lazy<Task<TagResearch?>>(() => SharedLookUpAsync(k, known)));
+            return await lookup.Value.WaitAsync(ct);
+        }
+
+        private async Task<TagResearch?> SharedLookUpAsync(string key, TagResearch? known)
+        {
+            using var limit = new CancellationTokenSource(LookUpTimeout);
+            try { return await LookUpAsync(key, known, limit.Token); }
+            finally { inFlight.TryRemove(key, out _); }
         }
 
         private async Task<TagResearch?> LookUpAsync(string key, TagResearch? known, CancellationToken ct)
@@ -249,15 +258,11 @@ namespace Omnipotent.Services.OmniTumblr.Engine
                 var own = store.Read(s => s.Blogs.Values.Select(b => b.Name).ToHashSet(StringComparer.OrdinalIgnoreCase));
                 result = OmniTumblrTagMath.Evaluate(key, newest, older, own, now);
             }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                throw;
-            }
             catch (Exception ex)
             {
                 // Keep a good earlier answer; otherwise remember the failure so the tag is not retried at once.
                 if (known != null && known.Verdict != TagVerdict.Unknown) return known;
-                result = new TagResearch { Tag = key, CheckedUtc = now, Verdict = TagVerdict.Unknown, Error = Clip(ex.Message, 200), Failures = (known?.Failures ?? 0) + 1 };
+                result = new TagResearch { Tag = key, CheckedUtc = now, Verdict = TagVerdict.Unknown, Error = ct.IsCancellationRequested ? "Tumblr took too long to answer." : Clip(ex.Message, 200), Failures = (known?.Failures ?? 0) + 1 };
                 if (result.Failures == 1) log($"OmniTumblr tag research: #{key} could not be checked: {result.Error}");
             }
             store.Mutate(s =>

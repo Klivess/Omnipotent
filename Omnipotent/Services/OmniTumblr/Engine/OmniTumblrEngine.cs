@@ -50,6 +50,8 @@ namespace Omnipotent.Services.OmniTumblr.Engine
         public EngineLoopStatus PlanStatus { get; } = new() { Name = "plan" };
         public EngineLoopStatus SyncStatus { get; } = new() { Name = "sync" };
         public bool Running => cts != null && !cts.IsCancellationRequested;
+        /// <summary>Cancelled when the engine stops: for work started by a loop that runs beside it.</summary>
+        public CancellationToken Stopping => cts?.Token ?? new CancellationToken(canceled: true);
 
         public OmniTumblrEngine(OmniTumblrStore store, OmniTumblrPlanner planner, OmniTumblrPublisher publisher,
             OmniTumblrAnalyticsSync sync, Func<DateTime> clock, Action<Exception, string> logError, OmniTumblrCurator? curator = null)
