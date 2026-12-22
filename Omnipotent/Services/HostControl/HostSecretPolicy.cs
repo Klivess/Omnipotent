@@ -59,13 +59,23 @@ namespace Omnipotent.Services.HostControl
         private static readonly HashSet<string> SharedSuffixes = new(StringComparer.Ordinal)
         {
             "github.io", "gitlab.io", "pages.dev", "workers.dev", "web.app", "firebaseapp.com", "herokuapp.com", "vercel.app",
-            "netlify.app", "onrender.com", "fly.dev", "azurewebsites.net", "cloudfront.net", "amazonaws.com", "blogspot.com",
-            "wordpress.com", "tumblr.com", "myshopify.com", "wixsite.com", "weebly.com", "webflow.io", "ngrok.io", "ngrok.app",
-            "ngrok-free.app", "trycloudflare.com", "repl.co", "replit.app", "glitch.me", "surge.sh", "neocities.org", "itch.io",
+            "netlify.app", "onrender.com", "fly.dev", "cloudfront.net", "blogspot.com",
+            "wordpress.com", "tumblr.com", "myshopify.com", "wixsite.com", "weebly.com", "webflow.io",
+            "trycloudflare.com", "replit.app", "glitch.me", "surge.sh", "neocities.org", "itch.io",
             "duckdns.org", "substack.com", "carrd.co", "notion.site", "framer.app", "r2.dev", "sites.google.com", "docs.google.com",
             "script.google.com",
-            // Sign-in hosts rented by many companies, one subdomain each.
-            "auth0.com", "us.auth0.com", "eu.auth0.com", "au.auth0.com", "b2clogin.com", "amazoncognito.com",
+            "b2clogin.com", "ciamlogin.com", "onelogin.com", // sign-in hosts rented by many companies
+        };
+
+        /// <summary>
+        /// Shared suffixes with a region or cluster between the customer and the suffix (shop.jp.auth0.com,
+        /// shop.auth.us-east-1.amazoncognito.com). One label more would be the region, which strangers share,
+        /// so every full host under these is its own site.
+        /// </summary>
+        private static readonly string[] SharedRegionalSuffixes =
+        {
+            "auth0.com", "okta.com", "oktapreview.com", "okta-emea.com", "amazoncognito.com",
+            "amazonaws.com", "azurewebsites.net", "cloudapp.azure.com", "ngrok.io", "ngrok.app", "ngrok-free.app", "repl.co",
         };
 
         private static readonly HashSet<string> CountrySecondLevels = new(StringComparer.Ordinal)
@@ -81,6 +91,8 @@ namespace Omnipotent.Services.HostControl
             new[] { "apple.com", "icloud.com" },
             new[] { "openai.com", "chatgpt.com" },
             new[] { "auth0.com", "auth0.auth0.com", "manage.auth0.com" },
+            new[] { "okta.com", "login.okta.com" },
+            new[] { "onelogin.com", "app.onelogin.com" },
             new[] { "steampowered.com", "steamcommunity.com" },
             new[] { "discord.com", "discordapp.com" },
             new[] { "atlassian.com", "trello.com", "bitbucket.org", "atlassian.net" },
@@ -96,6 +108,8 @@ namespace Omnipotent.Services.HostControl
             var labels = h.Split('.');
             if (labels[0] == "www" && labels.Length > 2) labels = labels[1..];
             if (labels.Length <= 2) return string.Join('.', labels);
+            string name = string.Join('.', labels);
+            if (SharedRegionalSuffixes.Any(s => name.EndsWith("." + s, StringComparison.Ordinal))) return name;
             int keep = labels[^1].Length == 2 && CountrySecondLevels.Contains(labels[^2]) ? 3 : 2;
             for (int take = 2; take <= labels.Length; take++)
                 if (SharedSuffixes.Contains(string.Join('.', labels[^take..]))) keep = take + 1;
@@ -164,7 +178,7 @@ namespace Omnipotent.Services.HostControl
             }
             // The new site goes first: the first "site:" in the notes is the one that counts.
             string update = $"account_update service=\"{service}\" username=\"{account.Username}\" notes=\"site: <domain>";
-            return why + $" If {service} really signs in on another domain, record it once and type again: "
+            return why + $" If {service} really signs in on another domain (for this page that is {SiteOf(other)}), record it once and type again: "
                 + (string.IsNullOrWhiteSpace(account.Notes) ? update + "\"."
                     : $"account_update replaces the notes, so repeat the existing text after the site: {update}; {account.Notes.Trim()}\".");
         }

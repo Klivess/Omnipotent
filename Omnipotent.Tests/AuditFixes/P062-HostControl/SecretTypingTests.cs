@@ -115,8 +115,35 @@ namespace Omnipotent.Tests.AuditFixes.P062_HostControl
         [InlineData("a.b.github.io", "b.github.io")]
         [InlineData("192.168.1.20", "192.168.1.20")]
         [InlineData("shop.eu.auth0.com", "shop.eu.auth0.com")]
+        [InlineData("shop.jp.auth0.com", "shop.jp.auth0.com")]
+        [InlineData("shop.auth0.com", "shop.auth0.com")]
+        [InlineData("shop.auth.us-east-1.amazoncognito.com", "shop.auth.us-east-1.amazoncognito.com")]
+        [InlineData("acme.okta.com", "acme.okta.com")]
+        [InlineData("www.okta.com", "okta.com")]
+        [InlineData("shop.s3.eu-west-2.amazonaws.com", "shop.s3.eu-west-2.amazonaws.com")]
         [InlineData("login.shop.b2clogin.com", "shop.b2clogin.com")]
         public void SiteOf_IsWhatOneOwnerControls(string host, string site) => Assert.Equal(site, HostSecretPolicy.SiteOf(host));
+
+        [Theory]
+        [InlineData("shop.auth.us-east-1.amazoncognito.com", "evil.auth.us-east-1.amazoncognito.com")]
+        [InlineData("shop.jp.auth0.com", "evil.jp.auth0.com")]
+        [InlineData("acme.okta.com", "evil.okta.com")]
+        [InlineData("okta.com", "evil.okta.com")]
+        [InlineData("microsoft.com", "evil.eastus.cloudapp.azure.com")]
+        public void ALoginForOneTenant_IsRefusedOnAnother(string own, string other)
+        {
+            string? RefusalOn(string service, string host) =>
+                HostSecretPolicy.Refusal($"{{account:{service}/password}}", HostSecretPolicy.PageHosts(new[] { $"https://{host}/login" }),
+                    svc => new[] { new RegisteredAccount { ServiceKey = svc, Username = "klives" } });
+
+            Assert.Null(RefusalOn(own, own));
+            // The record it proposes is for that tenant alone, not for a name all tenants share.
+            Assert.Contains($"account_register service=\"{other}\"", RefusalOn(own, other));
+            Assert.NotNull(RefusalOn(other, own));
+        }
+
+        [Fact]
+        public void OktasOwnLogin_GoesIntoItsLoginHost() => Assert.True(HostSecretPolicy.AccountMatchesHost("okta.com", null, "login.okta.com"));
 
         [Fact]
         public void TheSwitch_IsNotHiddenAsACredential() =>
