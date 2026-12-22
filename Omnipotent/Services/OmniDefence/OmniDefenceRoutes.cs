@@ -1,10 +1,13 @@
+using Microsoft.Data.Sqlite;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using Omnipotent.Profiles;
 using Omnipotent.Services.KliveAPI;
 using Omnipotent.Services.KliveAPI.Caching;
+using Omnipotent.Services.OmniDefence.Fingerprint;
 using System.Collections.Specialized;
 using System.Net;
+using System.Net.NetworkInformation;
 using System.Text;
 using Omnipotent.Profiles.Permissions;
 
@@ -103,6 +106,7 @@ namespace Omnipotent.Services.OmniDefence
                     await req.ReturnResponse("{\"pending\":true}", "application/json", null, HttpStatusCode.ServiceUnavailable);
                     return;
                 }
+                if (!req.Can(OmniDefencePerms.TrafficRead)) json = OverviewWithoutOwners(json);
                 await req.ReturnResponse(json, "application/json");
             }, HttpMethod.Get, OmniDefencePerms.OverviewView);
 
@@ -127,7 +131,7 @@ namespace Omnipotent.Services.OmniDefence
                 var (sql, parameters) = BuildRequestsQuery(req.userParameters);
                 string key = RequestsKey(sql, parameters);
                 ReadSnapshotReply reply = parent.ReadSnapshots.GetOrQueue(key, false,
-                    async ct => JsonConvert.SerializeObject(await parent.Store.QueryBoundedAsync(sql, parameters, ct)));
+                    async ct => JsonConvert.SerializeObject(RedactQueries(await parent.Store.QueryBoundedAsync(sql, parameters, ct))));
                 await SendReadSnapshot(req, reply);
             }, HttpMethod.Get, OmniDefencePerms.TrafficRead);
 
@@ -155,6 +159,7 @@ namespace Omnipotent.Services.OmniDefence
                 }
                 var resp = new Dictionary<string, object?>(row)
                 {
+                    ["query"] = OmniDefenceStore.RedactSensitiveQuery(row.GetValueOrDefault("query") as string),
                     ["headers"] = headers
                 };
                 await req.ReturnResponse(JsonConvert.SerializeObject(resp), "application/json");
@@ -189,13 +194,22 @@ namespace Omnipotent.Services.OmniDefence
                 await req.ReturnResponse(JsonConvert.SerializeObject(rows), "application/json");
             }, HttpMethod.Get, OmniDefencePerms.TrafficRead);
 
-            // Tactical map data
+            // Tactical map data. The whole records only with traffic.read, as /omnidefence/ips; the
+            // overview permission alone gets the map without who uses each address (see OverviewOnly).
             await parent.CreateAPIRoute("/omnidefence/ip-map", async req =>
             {
+                CacheDeps.MarkUncacheable("live OmniDefence IP records");
                 var rows = parent.Tracker.All()
                     .OrderByDescending(r => r.LastSeen)
                     .ToList();
-                await req.ReturnResponse(JsonConvert.SerializeObject(rows), "application/json");
+                if (req.Can(OmniDefencePerms.TrafficRead))
+                {
+                    await req.ReturnResponse(JsonConvert.SerializeObject(rows), "application/json");
+                    return;
+                }
+                var limited = JArray.FromObject(rows);
+                foreach (var row in limited.OfType<JObject>()) OverviewOnly(row);
+                await req.ReturnResponse(limited.ToString(Formatting.None), "application/json");
             }, HttpMethod.Get, OmniDefencePerms.OverviewView);
 
             // IP detail
@@ -215,7 +229,7 @@ namespace Omnipotent.Services.OmniDefence
                     return JsonConvert.SerializeObject(new
                     {
                         record = parent.Tracker.Get(ip) ?? detail.Record,
-                        recentRequests = detail.RecentRequests,
+                        recentRequests = RedactQueries(detail.RecentRequests),
                         events = detail.Events,
                         auth = detail.Auth
                     });
@@ -227,8 +241,8 @@ namespace Omnipotent.Services.OmniDefence
             await parent.CreateAPIRoute("/omnidefence/ip/block", async req =>
             {
                 var body = ParseJsonBody(req);
-                string ip = (body["ip"] as string ?? "").Trim();
-                string reason = body["reason"] as string ?? "Manual block";
+                string ip = (body.GetValueOrDefault("ip") as string ?? "").Trim();
+                string reason = body.GetValueOrDefault("reason") as string ?? "Manual block";
                 if (string.IsNullOrEmpty(ip)) { await req.ReturnResponse("Missing ip", "text/plain", null, HttpStatusCode.BadRequest); return; }
                 if (parent.IsLinkedToKlives(ip)) { await req.ReturnResponse("Refusing to block a Klives-linked IP", "text/plain", null, HttpStatusCode.Conflict); return; }
                 var rec = parent.Tracker.GetOrCreate(ip);
@@ -264,8 +278,8 @@ namespace Omnipotent.Services.OmniDefence
             await parent.CreateAPIRoute("/omnidefence/ip/status", async req =>
             {
                 var body = ParseJsonBody(req);
-                string ip = (body["ip"] as string ?? "").Trim();
-                string status = body["status"] as string ?? "";
+                string ip = (body.GetValueOrDefault("ip") as string ?? "").Trim();
+                string status = body.GetValueOrDefault("status") as string ?? "";
                 if (string.IsNullOrEmpty(ip)) { await req.ReturnResponse("Missing ip", "text/plain", null, HttpStatusCode.BadRequest); return; }
                 if (!Enum.TryParse<IpThreatTracker.IpStatus>(status, true, out var parsed))
                 {
@@ -282,6 +296,7 @@ namespace Omnipotent.Services.OmniDefence
                 {
                     rec.Status = parsed.ToString();
                     if (parsed != IpThreatTracker.IpStatus.Blocked) rec.LastBlockReason = null;
+                    SettleScoreForManualStatus(rec, parsed, parent.Tracker);
                 }
                 await parent.Tracker.PersistAsync(rec);
                 await parent.RecordIpEventAsync(new IpEventRow
@@ -300,8 +315,8 @@ namespace Omnipotent.Services.OmniDefence
             await parent.CreateAPIRoute("/omnidefence/ip/note", async req =>
             {
                 var body = ParseJsonBody(req);
-                string ip = (body["ip"] as string ?? "").Trim();
-                string? note = body["note"] as string ?? body["notes"] as string;
+                string ip = (body.GetValueOrDefault("ip") as string ?? "").Trim();
+                string? note = body.GetValueOrDefault("note") as string ?? body.GetValueOrDefault("notes") as string;
                 if (string.IsNullOrEmpty(ip)) { await req.ReturnResponse("Missing ip", "text/plain", null, HttpStatusCode.BadRequest); return; }
                 parent.Tracker.SetNotes(ip, note);
                 var rec = parent.Tracker.GetOrCreate(ip);
@@ -314,8 +329,15 @@ namespace Omnipotent.Services.OmniDefence
             await parent.CreateAPIRoute("/omnidefence/ip/scan", async req =>
             {
                 var body = ParseJsonBody(req);
-                string ip = (body["ip"] as string ?? "").Trim();
-                if (string.IsNullOrEmpty(ip)) { await req.ReturnResponse("Missing ip", "text/plain", null, HttpStatusCode.BadRequest); return; }
+                string raw = (body.GetValueOrDefault("ip") as string ?? "").Trim();
+                if (string.IsNullOrEmpty(raw)) { await req.ReturnResponse("Missing ip", "text/plain", null, HttpStatusCode.BadRequest); return; }
+                // Only a public address, written out in full: a hostname, loopback or LAN address would
+                // map ports on the server itself or the home network, which the internet cannot see.
+                if (!TryParseScanTarget(raw, LocalAddresses(), out string ip))
+                {
+                    await req.ReturnResponse("Only a public IP address outside this server's own network can be scanned", "text/plain", null, HttpStatusCode.BadRequest);
+                    return;
+                }
                 if (!parent.TryAcquireScanSlot(ip))
                 {
                     await req.ReturnResponse("Rate limited (1 scan per IP per hour)", "text/plain", null, (HttpStatusCode)429);
@@ -439,8 +461,8 @@ namespace Omnipotent.Services.OmniDefence
             await parent.CreateAPIRoute("/omnidefence/honeypot-routes/add", async req =>
             {
                 var body = ParseJsonBody(req);
-                string route = (body["route"] as string ?? "").Trim();
-                string? note = body["note"] as string;
+                string route = (body.GetValueOrDefault("route") as string ?? "").Trim();
+                string? note = body.GetValueOrDefault("note") as string;
                 if (string.IsNullOrEmpty(route)) { await req.ReturnResponse("Missing route", "text/plain", null, HttpStatusCode.BadRequest); return; }
                 if (!route.StartsWith('/')) route = "/" + route;
                 await parent.RegisterHoneypotRouteAsync(route, note);
@@ -450,48 +472,48 @@ namespace Omnipotent.Services.OmniDefence
             await parent.CreateAPIRoute("/omnidefence/honeypot-routes/remove", async req =>
             {
                 var body = ParseJsonBody(req);
-                string route = (body["route"] as string ?? "").Trim();
+                string route = (body.GetValueOrDefault("route") as string ?? "").Trim();
                 if (string.IsNullOrEmpty(route)) { await req.ReturnResponse("Missing route", "text/plain", null, HttpStatusCode.BadRequest); return; }
                 await parent.RemoveHoneypotRouteAsync(route);
                 await req.ReturnResponse("{\"ok\":true}", "application/json");
             }, HttpMethod.Post, OmniDefencePerms.HoneypotsManage);
 
-            // Profiles overview
+            // Profiles overview: the last `days` (default 30, at most 90) from the utc_ts index. Over the
+            // whole log the grouping walked every profiled row ever logged on an unbounded read slot.
             await parent.CreateAPIRoute("/omnidefence/profiles", async req =>
             {
-                var rows = await parent.Store.QueryAsync(
-                    @"SELECT profile_id, profile_name,
-                             COUNT(*) AS total_requests,
-                             MAX(utc_ts) AS last_seen,
-                             COUNT(DISTINCT ip) AS distinct_ips
-                      FROM requests
-                      WHERE profile_id IS NOT NULL
-                      GROUP BY profile_id, profile_name
-                      ORDER BY total_requests DESC",
-                    new());
-                await req.ReturnResponse(JsonConvert.SerializeObject(rows), "application/json");
+                int days = int.TryParse(req.userParameters.Get("days"), out int d) ? Math.Clamp(d, 1, MaxProfilesDays) : 30;
+                long since = DateTimeOffset.UtcNow.ToUnixTimeSeconds() - days * 86_400L;
+                await ReplyBoundedAsync(req, async ct => JsonConvert.SerializeObject(await parent.Store.QueryBoundedAsync(
+                    ProfilesSql, new() { ["$since"] = since }, ct)));
             }, HttpMethod.Get, OmniDefencePerms.AuthRead);
 
-            // Profile detail
+            // Profile detail. The newest rows come from ix_requests_profile_ts (added by the store's upkeep);
+            // with only the profile_id index every row of the profile was fetched and sorted.
             await parent.CreateAPIRoute("/omnidefence/profile", async req =>
             {
                 string? id = req.userParameters.Get("id");
-                if (string.IsNullOrWhiteSpace(id)) { await req.ReturnResponse("Missing id", "text/plain", null, HttpStatusCode.BadRequest); return; }
-                var recent = await parent.Store.QueryAsync(
-                    "SELECT * FROM requests WHERE profile_id=$id ORDER BY utc_ts DESC LIMIT 200",
-                    new() { ["$id"] = id });
-                var actions = await parent.Store.QueryAsync(
-                    "SELECT * FROM profile_actions WHERE profile_id=$id ORDER BY utc_ts DESC LIMIT 200",
-                    new() { ["$id"] = id });
-                var auth = await parent.Store.QueryAsync(
-                    "SELECT * FROM auth_events WHERE profile_id=$id ORDER BY utc_ts DESC LIMIT 200",
-                    new() { ["$id"] = id });
-                await req.ReturnResponse(JsonConvert.SerializeObject(new { recentRequests = recent, actions, authEvents = auth }), "application/json");
+                if (string.IsNullOrWhiteSpace(id) || id.Length > 256) { await req.ReturnResponse("Missing id", "text/plain", null, HttpStatusCode.BadRequest); return; }
+                await ReplyBoundedAsync(req, async ct =>
+                {
+                    var parameters = new Dictionary<string, object?> { ["$id"] = id };
+                    var recent = await parent.Store.QueryBoundedAsync(
+                        "SELECT * FROM requests WHERE profile_id=$id ORDER BY utc_ts DESC LIMIT 200", parameters, ct);
+                    var actions = await parent.Store.QueryBoundedAsync(
+                        "SELECT * FROM profile_actions WHERE profile_id=$id ORDER BY utc_ts DESC LIMIT 200", parameters, ct);
+                    var auth = await parent.Store.QueryBoundedAsync(
+                        "SELECT * FROM auth_events WHERE profile_id=$id ORDER BY utc_ts DESC LIMIT 200", parameters, ct);
+                    return JsonConvert.SerializeObject(new { recentRequests = RedactQueries(recent), actions, authEvents = auth });
+                });
             }, HttpMethod.Get, OmniDefencePerms.AuthRead);
 
             // Settings (thresholds)
             await parent.CreateAPIRoute("/omnidefence/settings", async req =>
             {
+                // In-memory settings. The API-key check in the fingerprint view notes an OmniSettings
+                // read, so the response cache kept this reply, and nothing invalidated it on save:
+                // the page showed the old thresholds after a successful update.
+                CacheDeps.MarkUncacheable("live OmniDefence settings");
                 var st = parent.Settings;
                 await req.ReturnResponse(JsonConvert.SerializeObject(new
                 {
@@ -499,6 +521,8 @@ namespace Omnipotent.Services.OmniDefence
                     autoBlockScore = st.AutoBlockScore,
                     escalation2 = st.Escalation2,
                     escalation3 = st.Escalation3,
+                    requestRetentionDays = st.RequestRetentionDays,
+                    requestBodyRetentionDays = st.RequestBodyRetentionDays,
                     fingerprint = await FingerprintSettingsView(parent, st)
                 }), "application/json");
             }, HttpMethod.Get, OmniDefencePerms.SettingsManage);
@@ -511,6 +535,8 @@ namespace Omnipotent.Services.OmniDefence
                 if (body.TryGetValue("autoBlockScore", out var b) && b != null) next.AutoBlockScore = Convert.ToInt32(b);
                 if (body.TryGetValue("escalation2", out var e2) && e2 != null) next.Escalation2 = Convert.ToInt32(e2);
                 if (body.TryGetValue("escalation3", out var e3) && e3 != null) next.Escalation3 = Convert.ToInt32(e3);
+                if (body.TryGetValue("requestRetentionDays", out var rd) && rd != null) next.RequestRetentionDays = OmniDefenceSettings.RetentionDays(Convert.ToInt32(rd));
+                if (body.TryGetValue("requestBodyRetentionDays", out var bd) && bd != null) next.RequestBodyRetentionDays = OmniDefenceSettings.RetentionDays(Convert.ToInt32(bd));
                 ApplyFingerprintSettings(next, body);
                 await parent.SaveSettingsAsync(next);
                 await req.ReturnResponse("{\"ok\":true}", "application/json");
@@ -526,15 +552,15 @@ namespace Omnipotent.Services.OmniDefence
                     await req.ReturnResponse("Invalid table", "text/plain", null, HttpStatusCode.BadRequest);
                     return;
                 }
-                var rows = await parent.Store.QueryAsync($"SELECT * FROM {table} ORDER BY rowid DESC LIMIT 50000", new());
-                if (format == "csv")
-                {
-                    await req.ReturnResponse(ToCsv(rows), "text/csv");
-                }
-                else
-                {
-                    await req.ReturnResponse(JsonConvert.SerializeObject(rows), "application/json");
-                }
+                // Streamed row by row from a bounded read slot. Read whole, 50,000 request rows with
+                // their bodies and headers came to hundreds of MB, held twice (rows, then one string).
+                // Request bodies and headers only with includeBodies=1.
+                bool includeBodies = req.userParameters.Get("includeBodies") is "1" or "true";
+                string sql = table == "requests" && !includeBodies
+                    ? $"SELECT {ExportRequestColumns} FROM requests ORDER BY rowid DESC LIMIT {ExportRowLimit}"
+                    : $"SELECT * FROM {table} ORDER BY rowid DESC LIMIT {ExportRowLimit}";
+                await SendExportAsync(parent.Store, req, sql, format, ExportDeadline,
+                    (ex, message) => parent.ServiceLogError(ex, message));
             }, HttpMethod.Get, OmniDefencePerms.DataExport);
 
             await RegisterFingerprintRoutesAsync(parent);
@@ -667,6 +693,9 @@ namespace Omnipotent.Services.OmniDefence
                     buildSteps = stepMs,
                     auditQueue = store.PendingAuditRows,
                     auditRowsDropped = store.DroppedAuditRows,
+                    auditFlushFailures = store.AuditFlushFailures,
+                    lastAuditFlushError = store.LastAuditFlushError,
+                    lastUpkeepError = store.LastUpkeepError,
                     readPoolTimeouts = store.ReadPoolTimeouts,
                     fingerprintBacklog = fingerprintBacklog()
                 }
@@ -685,7 +714,12 @@ namespace Omnipotent.Services.OmniDefence
                 filtered = filtered.Where(r =>
                     Contains(r.Ip, query) ||
                     Contains(r.Country, query) ||
+                    Contains(r.City, query) ||
+                    Contains(r.Region, query) ||
                     Contains(r.Asn, query) ||
+                    Contains(r.AsName, query) ||
+                    Contains(r.Isp, query) ||
+                    Contains(r.Org, query) ||
                     Contains(r.Notes, query) ||
                     Contains(r.AssociatedProfileId, query) ||
                     Contains(r.AssociatedProfileName, query));
@@ -706,7 +740,7 @@ namespace Omnipotent.Services.OmniDefence
             var input = new NameValueCollection { ["limit"] = "250" };
             var (sql, parameters) = BuildRequestsQuery(input);
             parent.ReadSnapshots.GetOrQueue(RequestsKey(sql, parameters), false,
-                async ct => JsonConvert.SerializeObject(await parent.Store.QueryBoundedAsync(sql, parameters, ct)),
+                async ct => JsonConvert.SerializeObject(RedactQueries(await parent.Store.QueryBoundedAsync(sql, parameters, ct))),
                 pinned: true);
         }
 
@@ -858,8 +892,8 @@ namespace Omnipotent.Services.OmniDefence
         private static async Task ResetIpToNormalAsync(OmniDefence parent, KliveAPI.KliveAPI.UserRequest req, string eventKind)
         {
             var body = ParseJsonBody(req);
-            string ip = (body["ip"] as string ?? "").Trim();
-            string? detail = body["reason"] as string ?? body["detail"] as string;
+            string ip = (body.GetValueOrDefault("ip") as string ?? "").Trim();
+            string? detail = body.GetValueOrDefault("reason") as string ?? body.GetValueOrDefault("detail") as string;
             if (string.IsNullOrEmpty(ip))
             {
                 await req.ReturnResponse("Missing ip", "text/plain", null, HttpStatusCode.BadRequest);
@@ -871,6 +905,7 @@ namespace Omnipotent.Services.OmniDefence
             {
                 rec.Status = nameof(IpThreatTracker.IpStatus.Normal);
                 rec.LastBlockReason = null;
+                SettleScoreForManualStatus(rec, IpThreatTracker.IpStatus.Normal, parent.Tracker);
             }
             await parent.Tracker.PersistAsync(rec);
             await parent.RecordIpEventAsync(new IpEventRow
@@ -886,27 +921,347 @@ namespace Omnipotent.Services.OmniDefence
             await req.ReturnResponse("{\"ok\":true}", "application/json");
         }
 
-        private static string ToCsv(List<Dictionary<string, object?>> rows)
-        {
-            if (rows.Count == 0) return "";
-            var sb = new StringBuilder();
-            var headers = rows[0].Keys.ToList();
-            sb.AppendLine(string.Join(",", headers.Select(EscapeCsv)));
-            foreach (var row in rows)
-            {
-                sb.AppendLine(string.Join(",", headers.Select(h => EscapeCsv(row.TryGetValue(h, out var v) ? v?.ToString() ?? "" : ""))));
-            }
-            return sb.ToString();
-        }
-
-        private static string EscapeCsv(string? s)
+        /// <summary>
+        /// One CSV cell. A cell that opens with = + - @ or a tab or carriage return is prefixed with a
+        /// quote so a spreadsheet shows it as text: user agents, queries and routes come from anyone.
+        /// </summary>
+        internal static string EscapeCsv(string? s)
         {
             s ??= "";
-            if (s.Contains(',') || s.Contains('"') || s.Contains('\n'))
+            if (s.Length > 0 && s[0] is '=' or '+' or '-' or '@' or '\t' or '\r') s = "'" + s;
+            return QuoteCsv(s);
+        }
+
+        private static string QuoteCsv(string s)
+        {
+            if (s.Contains(',') || s.Contains('"') || s.Contains('\n') || s.Contains('\r'))
             {
                 return "\"" + s.Replace("\"", "\"\"") + "\"";
             }
             return s;
         }
+
+        /// <summary>A stored value as a CSV cell: text is escaped (and neutralised), numbers are written as they are.</summary>
+        internal static string CsvCell(object? value) => value switch
+        {
+            null or DBNull => "",
+            string text => EscapeCsv(text),
+            byte[] bytes => Convert.ToBase64String(bytes),
+            _ => QuoteCsv(Convert.ToString(value, System.Globalization.CultureInfo.InvariantCulture) ?? "")
+        };
+
+        private const int ExportRowLimit = 50_000;
+        private static readonly TimeSpan ExportDeadline = TimeSpan.FromMinutes(5);
+
+        /// <summary>Widest window /omnidefence/profiles groups over: well short of the whole retained log.</summary>
+        private const int MaxProfilesDays = 90;
+
+        /// <summary>
+        /// Streams one export. Once the body has started, a failure (the deadline, a database error)
+        /// drops the connection: ending the body normally would hand over a short file that looks whole.
+        /// </summary>
+        internal static async Task SendExportAsync(OmniDefenceStore store, KliveAPI.KliveAPI.UserRequest req, string sql,
+            string format, TimeSpan timeLimit, Func<Exception, string, Task> logError)
+        {
+            using var deadline = new CancellationTokenSource(timeLimit);
+            bool started = false;
+            try
+            {
+                await store.StreamBoundedAsync(sql, new(), (reader, ct) =>
+                {
+                    Stream output = req.PrepareStreamResponse(format == "csv" ? "text/csv" : "application/json", -1);
+                    started = true;
+                    return format == "csv" ? WriteCsvAsync(reader, output, ct) : WriteJsonAsync(reader, output, ct);
+                }, deadline.Token);
+            }
+            catch (Exception ex) when (!started && (ex is TimeoutException || ex is OperationCanceledException))
+            {
+                await req.ReturnResponse("OmniDefence is busy; try the export again shortly.", "text/plain", null, HttpStatusCode.ServiceUnavailable);
+            }
+            catch (Exception ex) when (started)
+            {
+                try { req.context.Response.Abort(); } catch { }
+                if (ex is HttpListenerException or IOException or ObjectDisposedException)
+                {
+                    if (req.Trace != null) req.Trace.ClientDisconnected = true; // the caller hung up
+                    return;
+                }
+                await logError(ex, "OmniDefence export stopped partway; the download was cut off");
+            }
+        }
+
+        /// <summary>The request log's columns without body_text and headers_json (up to 96 KB a row).</summary>
+        private const string ExportRequestColumns = "id, utc_ts, ip, method, route, query, status_code, duration_ms, profile_id, profile_name, profile_rank, perm_required, perm_key, matched_route, body_hash, body_length, body_truncated, user_agent, deny_reason, request_origin, client_page";
+
+        /// <summary>A stored value as it goes out: query strings have credential values blanked (rows older than that redaction).</summary>
+        private static object? ExportValue(SqliteDataReader reader, int column, int queryColumn)
+        {
+            object value = reader.GetValue(column);
+            if (value is DBNull) return null;
+            if (column == queryColumn && value is string query) return OmniDefenceStore.RedactSensitiveQuery(query);
+            return value;
+        }
+
+        private static int ColumnIndex(SqliteDataReader reader, string name)
+        {
+            for (int i = 0; i < reader.FieldCount; i++)
+                if (string.Equals(reader.GetName(i), name, StringComparison.OrdinalIgnoreCase)) return i;
+            return -1;
+        }
+
+        /// <summary>The rows as CSV, one line at a time; nothing at all when there are none (as before).
+        /// The output is closed only once every row is written, never on a failure (see <see cref="SendExportAsync"/>).</summary>
+        internal static async Task WriteCsvAsync(SqliteDataReader reader, Stream output, CancellationToken ct)
+        {
+            var writer = new StreamWriter(output, new UTF8Encoding(false), 64 * 1024);
+            int queryColumn = ColumnIndex(reader, "query");
+            var line = new StringBuilder();
+            bool header = false;
+            while (await reader.ReadAsync(ct))
+            {
+                if (!header)
+                {
+                    for (int i = 0; i < reader.FieldCount; i++)
+                    {
+                        if (i > 0) line.Append(',');
+                        line.Append(EscapeCsv(reader.GetName(i)));
+                    }
+                    await writer.WriteLineAsync(line, ct);
+                    header = true;
+                }
+                line.Clear();
+                for (int i = 0; i < reader.FieldCount; i++)
+                {
+                    if (i > 0) line.Append(',');
+                    line.Append(CsvCell(ExportValue(reader, i, queryColumn)));
+                }
+                await writer.WriteLineAsync(line, ct);
+            }
+            await writer.DisposeAsync();
+        }
+
+        /// <summary>The rows as a JSON array of objects keyed by column name, written as they are read.
+        /// As the CSV, closed only once whole: on a failure the open array is left open.</summary>
+        internal static async Task WriteJsonAsync(SqliteDataReader reader, Stream output, CancellationToken ct)
+        {
+            var writer = new StreamWriter(output, new UTF8Encoding(false), 64 * 1024);
+            using var json = new JsonTextWriter(writer) { AutoCompleteOnClose = false, CloseOutput = false };
+            int queryColumn = ColumnIndex(reader, "query");
+            await json.WriteStartArrayAsync(ct);
+            while (await reader.ReadAsync(ct))
+            {
+                await json.WriteStartObjectAsync(ct);
+                for (int i = 0; i < reader.FieldCount; i++)
+                {
+                    await json.WritePropertyNameAsync(reader.GetName(i), ct);
+                    await json.WriteValueAsync(ExportValue(reader, i, queryColumn), ct);
+                }
+                await json.WriteEndObjectAsync(ct);
+            }
+            await json.WriteEndArrayAsync(ct);
+            await json.FlushAsync(ct);
+            await writer.DisposeAsync();
+        }
+
+        /// <summary>The query column of each row with credential values blanked: rows logged before
+        /// the store redacted them on the way in, until its upkeep pass has reached them.</summary>
+        internal static List<Dictionary<string, object?>> RedactQueries(List<Dictionary<string, object?>> rows)
+        {
+            foreach (var row in rows)
+            {
+                if (row.TryGetValue("query", out var value) && value is string query)
+                    row["query"] = OmniDefenceStore.RedactSensitiveQuery(query);
+            }
+            return rows;
+        }
+
+        /// <summary>
+        /// An IP record as the overview permission alone may see it: the map, without who uses the
+        /// address (linked profile, and the class and tag that say the same), Klives's notes and block
+        /// reasons, reverse DNS, or coordinates finer than about 10 km. The whole record is
+        /// traffic.read, as on /omnidefence/ips.
+        /// </summary>
+        internal static void OverviewOnly(JObject row)
+        {
+            foreach (string name in new[] { nameof(IpRecord.AssociatedProfileId), nameof(IpRecord.AssociatedProfileName),
+                nameof(IpRecord.AssociatedProfileRank), nameof(IpRecord.AssociatedProfileLastSeenUtc), nameof(IpRecord.Notes),
+                nameof(IpRecord.LastBlockReason), nameof(IpRecord.ReverseDns) })
+            {
+                if (row.ContainsKey(name)) row[name] = JValue.CreateNull();
+            }
+            foreach (string name in new[] { nameof(IpRecord.Latitude), nameof(IpRecord.Longitude) })
+            {
+                if (row[name] is JValue { Type: JTokenType.Float or JTokenType.Integer } value)
+                    row[name] = Math.Round(value.Value<double>(), 1);
+            }
+            NeutralClassification(row, nameof(IpRecord.Classification), nameof(IpRecord.ClassConfidence), nameof(IpRecord.ClassTags));
+        }
+
+        /// <summary>
+        /// A verdict without what it says about profiles. "Owner" means linked to a Klives-rank profile and
+        /// the "Authenticated" tag means a profile has used the address. An owner reads as the class any
+        /// person's browser gets (Human only with real input, as the classifier has it), and confidence is
+        /// kept to one decimal and at most 0.9 for every address, because an owner's is always exactly 1.
+        /// </summary>
+        internal static (string? Classification, double? Confidence, string? Tags) NeutralClassification(
+            string? classification, double? confidence, string? tags)
+        {
+            var kept = tags?.Split(',', StringSplitOptions.RemoveEmptyEntries).Where(t => t != "Authenticated").ToList();
+            if (string.Equals(classification, nameof(IpClass.Owner), StringComparison.OrdinalIgnoreCase))
+                classification = kept?.Contains("RealInput") == true ? nameof(IpClass.Human) : nameof(IpClass.LikelyHuman);
+            double? rounded = confidence.HasValue ? Math.Min(0.9, Math.Round(confidence.Value, 1)) : null;
+            return (classification, rounded, kept == null ? null : string.Join(",", kept));
+        }
+
+        private static void NeutralClassification(JObject row, string classField, string confidenceField, string tagsField)
+        {
+            var (cls, confidence, tags) = NeutralClassification(row.Value<string?>(classField),
+                row.Value<double?>(confidenceField), row.Value<string?>(tagsField));
+            row[classField] = cls;
+            row[confidenceField] = confidence;
+            row[tagsField] = tags;
+        }
+
+        /// <summary>The overview for a caller without traffic.read: the same, except that the addresses in its
+        /// review lists carry no owner class, "Authenticated" tag or block reason (see <see cref="OverviewOnly"/>).</summary>
+        internal static string OverviewWithoutOwners(string json)
+        {
+            using var reader = new JsonTextReader(new StringReader(json)) { DateParseHandling = DateParseHandling.None };
+            JObject overview = JObject.Load(reader);
+            foreach (string list in new[] { "hostileAnswered", "benignPenalised" })
+            {
+                foreach (var item in (overview["review"]?[list] as JArray ?? new JArray()).OfType<JObject>())
+                {
+                    NeutralClassification(item, "classification", "confidence", "tags");
+                    item["reason"] = JValue.CreateNull();
+                }
+            }
+            return overview.ToString(Formatting.None);
+        }
+
+        /// <summary>
+        /// A scan target: a full IPv4 or IPv6 address, written back in its one canonical form (the
+        /// scan rate limit is keyed on it), that is publicly routable. Hostnames, loopback, private,
+        /// shared, link-local, multicast and reserved addresses are refused, and so are this machine's
+        /// own addresses and its IPv6 neighbours (<paramref name="local"/>, see <see cref="IsOwnNetwork"/>).
+        /// </summary>
+        internal static bool TryParseScanTarget(string raw, IEnumerable<(IPAddress Address, int PrefixLength)> local, out string ip)
+        {
+            ip = "";
+            string text = raw.Trim();
+            if (!IsWholeAddress(text) || !IPAddress.TryParse(text, out var address)) return false;
+            if (address.IsIPv4MappedToIPv6) address = address.MapToIPv4();
+            if (!IsPublicAddress(address) || IsOwnNetwork(address, local)) return false;
+            if (address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6) address.ScopeId = 0;
+            ip = address.ToString();
+            return true;
+        }
+
+        /// <summary>Every unicast address on this machine's interfaces, with its on-link prefix length.</summary>
+        private static List<(IPAddress Address, int PrefixLength)> LocalAddresses() =>
+            NetworkInterface.GetAllNetworkInterfaces()
+                .SelectMany(nic => nic.GetIPProperties().UnicastAddresses)
+                .Select(unicast => (unicast.Address, unicast.PrefixLength))
+                .ToList();
+
+        /// <summary>
+        /// Whether an address is one of <paramref name="local"/> or, for IPv6, on the same link as one.
+        /// Devices on the home LAN hold public IPv6 addresses from the server's own prefix, and a scan
+        /// from here reaches them without passing the router's inbound filter. A longer prefix than /64
+        /// (a DHCPv6 address is reported as /128) still counts as the /64 it was given from.
+        /// </summary>
+        internal static bool IsOwnNetwork(IPAddress target, IEnumerable<(IPAddress Address, int PrefixLength)> local)
+        {
+            byte[] wanted = target.GetAddressBytes();
+            foreach (var (address, prefixLength) in local)
+            {
+                byte[] own = address.GetAddressBytes(); // the bytes leave out the scope id
+                if (own.Length != wanted.Length) continue;
+                if (own.AsSpan().SequenceEqual(wanted)) return true;
+                if (own.Length != 16) continue;
+                int bits = prefixLength is > 0 and < 64 ? prefixLength : 64;
+                int whole = bits / 8, rest = bits % 8;
+                if (own.AsSpan(0, whole).SequenceEqual(wanted.AsSpan(0, whole))
+                    && (rest == 0 || (own[whole] ^ wanted[whole]) >> (8 - rest) == 0)) return true;
+            }
+            return false;
+        }
+
+        internal static bool IsPublicAddress(IPAddress address)
+        {
+            byte[] b = address.GetAddressBytes();
+            if (address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork) return IsPublicV4(b);
+            if (address.AddressFamily != System.Net.Sockets.AddressFamily.InterNetworkV6) return false;
+            if (IPAddress.IsLoopback(address) || address.Equals(IPAddress.IPv6Any) || address.IsIPv6LinkLocal
+                || address.IsIPv6SiteLocal || address.IsIPv6Multicast) return false;
+            if ((b[0] & 0xFE) == 0xFC) return false; // fc00::/7, unique local
+            if (b.Take(12).All(x => x == 0)) return false; // ::/96, IPv4-compatible and unspecified
+            // 6to4 (2002::/16) and NAT64 (64:ff9b::/96) carry an IPv4 address; it must be public too.
+            if (b[0] == 0x20 && b[1] == 0x02) return IsPublicV4(b.Skip(2).Take(4).ToArray());
+            if (b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xFF && b[3] == 0x9B && b.Skip(4).Take(8).All(x => x == 0))
+                return IsPublicV4(b.Skip(12).ToArray());
+            return true;
+        }
+
+        private static bool IsPublicV4(byte[] b) => !(
+            b[0] == 0 || b[0] == 10 || b[0] == 127 || b[0] >= 224
+            || (b[0] == 100 && b[1] >= 64 && b[1] <= 127)   // shared (CGNAT)
+            || (b[0] == 169 && b[1] == 254)
+            || (b[0] == 172 && b[1] >= 16 && b[1] <= 31)
+            || (b[0] == 192 && b[1] == 168)
+            || (b[0] == 192 && b[1] == 0 && b[2] == 0)
+            || (b[0] == 198 && (b[1] == 18 || b[1] == 19)));
+
+        /// <summary>
+        /// A status set by hand also settles the score, or the next request undid it: scoring re-blocks
+        /// any IP at or above the auto-block score (a success takes off only 0.1), so a released IP was
+        /// blocked again on its very next request. Normal starts the score again from nothing; Watch and
+        /// Tarpit keep it at most at the auto-watch score, so only new hostile requests can escalate them.
+        /// Caller holds lock(rec).
+        /// </summary>
+        internal static void SettleScoreForManualStatus(IpRecord rec, IpThreatTracker.IpStatus status, IpThreatTracker tracker)
+        {
+            switch (status)
+            {
+                case IpThreatTracker.IpStatus.Normal:
+                    rec.ThreatScore = 0;
+                    break;
+                case IpThreatTracker.IpStatus.Watch:
+                case IpThreatTracker.IpStatus.Tarpit:
+                    rec.ThreatScore = Math.Min(rec.ThreatScore, Math.Max(0, tracker.AutoWatchScore));
+                    break;
+            }
+        }
+
+        private static readonly TimeSpan BoundedReplyDeadline = TimeSpan.FromSeconds(12);
+
+        /// <summary>Answers from a bounded read; a busy read pool or a read past the deadline is a 503 to retry, not a held slot.</summary>
+        private static async Task ReplyBoundedAsync(KliveAPI.KliveAPI.UserRequest req, Func<CancellationToken, Task<string>> build)
+        {
+            using var deadline = new CancellationTokenSource(BoundedReplyDeadline);
+            string json;
+            try
+            {
+                json = await build(deadline.Token);
+            }
+            catch (Exception ex) when (ex is TimeoutException || (ex is OperationCanceledException && deadline.IsCancellationRequested))
+            {
+                var headers = new NameValueCollection { ["Retry-After"] = "5", ["Cache-Control"] = "no-store" };
+                await req.ReturnResponse("{\"error\":\"OmniDefence is busy; try again shortly.\"}", "application/json", headers, HttpStatusCode.ServiceUnavailable);
+                return;
+            }
+            await req.ReturnResponse(json, "application/json");
+        }
+
+        /// <summary>Requests per profile since $since, from the utc_ts index.</summary>
+        internal const string ProfilesSql = @"SELECT profile_id, profile_name,
+                     COUNT(*) AS total_requests,
+                     MAX(utc_ts) AS last_seen,
+                     COUNT(DISTINCT ip) AS distinct_ips
+              FROM requests INDEXED BY ix_requests_ts
+              WHERE utc_ts >= $since AND profile_id IS NOT NULL
+              GROUP BY profile_id, profile_name
+              ORDER BY total_requests DESC
+              LIMIT 500";
     }
 }

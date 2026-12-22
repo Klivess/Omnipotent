@@ -35,9 +35,12 @@ namespace Omnipotent.Services.OmniDefence
         /// Every IP record as columns, most recently seen first. With <paramref name="since"/>, only the
         /// records seen or reclassified at or after it (<c>full: false</c>), for a page that already
         /// holds the rest. Coordinates are rounded to about 100 m and scores to one decimal: the map
-        /// cannot show finer, and the digits were a large share of the payload.
+        /// cannot show finer, and the digits were a large share of the payload. Without
+        /// <paramref name="whole"/> (a caller with the overview permission but not traffic.read) the rows
+        /// leave out the linked profile, notes and block reason, the class and tags do not say whose an
+        /// address is (see <see cref="NeutralClassification"/>), and coordinates are rounded to ~10 km.
         /// </summary>
-        internal static object CompactIpMap(IEnumerable<IpRecord> records, long? since, long nowUtc)
+        internal static object CompactIpMap(IEnumerable<IpRecord> records, long? since, long nowUtc, bool whole = true)
         {
             var picked = new List<IpRecord>();
             foreach (var r in records)
@@ -49,15 +52,19 @@ namespace Omnipotent.Services.OmniDefence
             picked.Sort((a, b) => b.LastSeen.CompareTo(a.LastSeen));
 
             static double? Round(double? value, int digits) => value.HasValue ? Math.Round(value.Value, digits) : null;
+            int geoDigits = whole ? 3 : 1;
             var rows = new List<object?[]>(picked.Count);
             foreach (var r in picked)
             {
+                var (classification, confidence, tags) = whole
+                    ? (r.Classification, Round(r.ClassConfidence, 2), r.ClassTags)
+                    : NeutralClassification(r.Classification, r.ClassConfidence, r.ClassTags);
                 rows.Add(new object?[]
                 {
                     r.Ip, r.FirstSeen, r.LastSeen, r.TotalRequests, r.UnauthAttempts, r.DenyCount, Math.Round(r.ThreatScore, 1), r.Status,
-                    r.Country, r.City, r.Region, r.AsName, r.Isp, r.Org, r.Asn, Round(r.Latitude, 3), Round(r.Longitude, 3),
-                    r.AssociatedProfileName, r.AssociatedProfileRank, r.Classification, Round(r.ClassConfidence, 2), r.ClassTags, r.ClassUpdatedUtc, r.Notes,
-                    r.IsHosting, r.IsProxy, r.IsMobile, r.LastBlockReason,
+                    r.Country, r.City, r.Region, r.AsName, r.Isp, r.Org, r.Asn, Round(r.Latitude, geoDigits), Round(r.Longitude, geoDigits),
+                    whole ? r.AssociatedProfileName : null, whole ? r.AssociatedProfileRank : null, classification, confidence, tags, r.ClassUpdatedUtc, whole ? r.Notes : null,
+                    r.IsHosting, r.IsProxy, r.IsMobile, whole ? r.LastBlockReason : null,
                 });
             }
             return new { asOf = nowUtc, full = !since.HasValue, since, count = rows.Count, fields = CompactIpFields, rows };
@@ -119,7 +126,8 @@ namespace Omnipotent.Services.OmniDefence
                 // The records change with every request: never from the shared response cache.
                 CacheDeps.MarkUncacheable("live OmniDefence IP records");
                 long? since = long.TryParse(req.userParameters.Get("since"), out long s) && s > 0 ? s : null;
-                object body = CompactIpMap(parent.Tracker.All(), since, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+                object body = CompactIpMap(parent.Tracker.All(), since, DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
+                    whole: req.Can(OmniDefencePerms.TrafficRead));
                 await req.ReturnResponse(JsonConvert.SerializeObject(body), "application/json");
             }, OmniDefencePerms.OverviewView);
 

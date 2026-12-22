@@ -1,3 +1,4 @@
+using System.Net;
 using System.Net.Sockets;
 
 namespace Omnipotent.Services.OmniDefence
@@ -30,6 +31,13 @@ namespace Omnipotent.Services.OmniDefence
             ports ??= DefaultPorts;
             var result = new ScanResult { Ip = ip, StartedUtc = DateTime.UtcNow, ProbedPorts = ports.ToList() };
             var start = DateTime.UtcNow;
+            // An address only: a name would be resolved here, to wherever DNS points it.
+            if (!IPAddress.TryParse(ip, out IPAddress? address))
+            {
+                result.Error = "Not an IP address";
+                result.ProbedPorts = new();
+                return result;
+            }
 
             var tasks = ports.Select(async port =>
             {
@@ -38,7 +46,7 @@ namespace Omnipotent.Services.OmniDefence
                 cts.CancelAfter(perPortTimeoutMs);
                 try
                 {
-                    await client.ConnectAsync(ip, port, cts.Token);
+                    await client.ConnectAsync(address, port, cts.Token);
                     return port;
                 }
                 catch
