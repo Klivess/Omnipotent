@@ -49,6 +49,23 @@ namespace Omnipotent.Tests.AuditFixes.P081OmniTumblr
             Assert.Equal("ig:short", Assert.Single(h.Posts(blogId)).Content!.Key);
         }
 
+        [Theory]
+        [InlineData(45, 300.0)] // over length, more than one budgeted call may probe
+        [InlineData(8, null)]   // unreadable, more than one budgeted call puts up with
+        public async Task ASearchThatCannotBeToldItStoppedShort_GoesOnToAClipThatFits(int unusable, double? length)
+        {
+            using var h = new Harness(Start);
+            string blogId = AutopilotBlog(h, s => s.MemeScraper.MaxDurationSeconds = 60);
+            for (int i = 0; i < unusable; i++) h.AddReel("bad" + i, views: 100000 - i);
+            h.AddReel("short", views: 5);
+            Lengths(h, name => name == "short" ? 20 : length);
+
+            // As the caption test asks: one clip, no outOfProbes.
+            var found = await h.Content.FindCandidatesAsync(h.Blog(blogId).Strategy, blogId, new HashSet<string>(), 1, Start, CancellationToken.None);
+
+            Assert.Equal("ig:short", Assert.Single(found).Key);
+        }
+
         [Fact]
         public async Task AClipWhoseLengthCannotBeRead_IsPassedOver_AndTriedAgainLater()
         {

@@ -178,6 +178,8 @@ namespace Omnipotent.Services.OmniTumblr.Engine
         /// <paramref name="accept"/>, if given, has the last word on each candidate (the planner's repeat check).
         /// Under a duration limit a clip whose length can't be read is passed over; <paramref name="outOfProbes"/> is
         /// called when the search stopped short of one it had no probes left for, so calling again gets further.
+        /// A caller that does not pass it could not tell that from "nothing left", so its search has no probe budget
+        /// and goes on until enough clips fit, the list ends or <paramref name="ct"/> fires.
         /// Only without ffprobe on the machine, when no length can ever be read, does the limit go unenforced.
         /// A search cut off by <paramref name="ct"/> throws: a short list would read as "nothing left".
         /// </summary>
@@ -189,6 +191,7 @@ namespace Omnipotent.Services.OmniTumblr.Engine
             var picked = new List<ContentCandidate>();
             int maxDuration = strategy.Source == ContentSourceKind.MemeScraper ? strategy.MemeScraper.MaxDurationSeconds : 0;
             int probed = 0, failed = 0;
+            bool budgeted = outOfProbes != null;
             foreach (var candidate in ordered)
             {
                 if (picked.Count >= needed) break;
@@ -198,7 +201,7 @@ namespace Omnipotent.Services.OmniTumblr.Engine
                 {
                     bool looked = durations.TryGetValue(candidate.Key, out var known) && (known.Seconds != null || nowUtc < known.RetryUtc);
                     double? duration = known.Seconds;
-                    if (!looked && probed < MaxProbesPerCall && failed < MaxFailedProbesPerCall)
+                    if (!looked && (!budgeted || (probed < MaxProbesPerCall && failed < MaxFailedProbesPerCall)))
                     {
                         probed++;
                         duration = (await Probe(candidate.FilePath, ct))?.DurationSeconds;
