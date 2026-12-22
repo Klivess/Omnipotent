@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using Omnipotent.Services.KliveLLM;
@@ -64,6 +65,9 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Deduction
         public const string Version = "deduction.detective@1";
         public const string JudgeVersion = "deduction.hypothesis@1";
 
+        /// <summary>What each open hypothesis was already judged on, per engine (a restart judges once more).</summary>
+        private static readonly ConditionalWeakTable<KnowledgeKit, JudgedEvidence> judgedEvidence = new();
+
         private readonly KnowledgeKit kit;
         private readonly int moduleVersion;
 
@@ -119,10 +123,17 @@ Answer only with JSON matching the schema.
                 map[fid] = f;
                 lines.Add(FactLine(fid, f));
             }
-            var pack = ContextPacker.Pack(new[]
+            // What is already being watched, so it is not proposed again in other words: hypothesis ids hash the wording, and
+            // each rewording used to become one more open hypothesis, judged on every watch.
+            var watched = OpenHypotheses(canonical);
+            var sections = new List<PackSection>
             {
                 new PackSection("facts", 10, lines, PackStrategy.KeepNewest, "FACTS (verified; oldest first; quotes are the person's words or others' words about them)"),
-            }, ContextPacker.Budget(info, 8_000) - Llm.Estimator.Estimate(System) - 2_000, Llm.Estimator, ContextPacker.ByteBudget(info));
+            };
+            if (watched.Count > 0)
+                sections.Add(new PackSection("watched", 5, watched.Select(w => "- " + EvidenceRenderer.Sanitize(w.Statement)).ToList(), PackStrategy.KeepNewest,
+                    "OPEN HYPOTHESES (already being watched; do not propose these again, in any wording)"));
+            var pack = ContextPacker.Pack(sections, ContextPacker.Budget(info, 8_000) - Llm.Estimator.Estimate(System) - 2_000, Llm.Estimator, ContextPacker.ByteBudget(info));
             string prefix = "PERSON: " + EvidenceRenderer.Sanitize(kit.Corpus.DisplayName(canonical) ?? canonical) + "\n\n" + pack.Text;
 
             StructuredAnswer<DetectiveAnswer> answer;
@@ -166,11 +177,16 @@ Answer only with JSON matching the schema.
             await kit.Assertions.ReconcileAsync(KnowledgeSchema.DeductionModule, Producers.Detective, "person", ids, drafts, ct: ct).ConfigureAwait(false);
 
             int hypotheses = 0;
+            var watchedValues = watched.Where(w => w.Attribute is not (null or "inference") && !string.IsNullOrWhiteSpace(w.Value))
+                .Select(w => (w.Attribute!, NaturalKeys.Normalize(w.Value!))).ToHashSet();
             foreach (var h in answer.Value.Hypotheses)
             {
                 var sources = h.DerivedFrom.Select(id => map.GetValueOrDefault(id.Trim().ToUpperInvariant())).OfType<AssertionView>().ToList();
                 string attribute = Attributes.TryGet(h.Attribute, out var hd) ? hd.Id : "inference";
                 if (sources.Count == 0 || string.IsNullOrWhiteSpace(h.Statement) || h.ConfirmQueries.Count == 0) { dropped++; continue; }
+                // The same attribute and value as one already watched is the same hypothesis, however it is worded.
+                if (attribute != "inference" && !string.IsNullOrWhiteSpace(h.Value) && !watchedValues.Add((attribute, NaturalKeys.Normalize(h.Value))))
+                    { dropped++; continue; }
                 await UpsertHypothesisAsync(canonical, h, attribute, sources, asOf, sourceSeq, ct).ConfigureAwait(false);
                 hypotheses++;
             }
@@ -235,6 +251,8 @@ Answer only with JSON matching the schema.
                         r.GetInt64(5), r.GetInt64(6), r.GetInt64(7), r.GetDouble(8)), ("$p", canonical));
             if (open.Count == 0 || kit.Context.Llm == null) return 0;
             var identities = kit.Corpus.IdentitiesOf(kit.Corpus.PersonIdsOf(canonical)).Select(i => i.IdentityId).ToList();
+            long checkedUpTo = SearchableUpTo(sourceSeq);
+            var judgedBefore = judgedEvidence.GetValue(kit, _ => new JudgedEvidence());
             int resolved = 0;
             foreach (var h in open)
             {
@@ -243,9 +261,17 @@ Answer only with JSON matching the schema.
                 var (confirm, _) = await kit.Retriever.SearchAsync(h.ConfirmQueries, scope, ct).ConfigureAwait(false);
                 var (refute, _) = await kit.Retriever.SearchAsync(h.RefuteQueries, scope, ct).ConfigureAwait(false);
                 var hits = confirm.Concat(refute).Select(x => x.MessageId).Distinct(StringComparer.Ordinal).Take(16).ToList();
-                await kit.Context.Stores.Intel.WriteAsync((c, tx) => c.Exec(tx, "UPDATE kn_hypotheses SET last_checked_seq=$s WHERE hypothesis_id=$i", ("$s", sourceSeq), ("$i", h.Id)), ct).ConfigureAwait(false);
-                if (hits.Count == 0) continue;
-                var messages = CorpusReader.Ordered(kit.Corpus.Messages(hits)).ToList();
+                // Judge only when something among the hits is new since the last judgement: the same messages were already
+                // judged unsettling, and asking again on every consolidation spent a model call per open hypothesis for nothing.
+                // Full text finds messages before the drain reaches them, and they count as changed until it does (for good
+                // while classification is switched off): those are told by what was judged, not by the sequence.
+                var messages = hits.Count > 0 && ChangedSince(hits, h.LastCheckedSeq) ? CorpusReader.Ordered(kit.Corpus.Messages(hits)).ToList() : new List<CorpusMessage>();
+                var versions = messages.Select(m => m.MessageId + "#" + m.Version.ToString(CultureInfo.InvariantCulture)).ToList();
+                if (judgedBefore.Covers(h.Id, versions))
+                {
+                    await MarkCheckedAsync(h.Id, checkedUpTo, ct).ConfigureAwait(false);
+                    continue;
+                }
                 var lines = messages.Select((m, i) => EvidenceRenderer.Stamp("e:" + (i + 1).ToString(CultureInfo.InvariantCulture), m.SentAtMs, m.Quality, kit.Zones.ZoneAt(canonical, m.SentAtMs))
                     + " " + EvidenceRenderer.Content(m.Content, _ => null, 1_500)).ToList();
                 string prefix = "HYPOTHESIS: " + EvidenceRenderer.Sanitize(h.Statement) + "\n\nNEW EVIDENCE (the person's own messages since the hypothesis was made)\n"
@@ -257,6 +283,9 @@ Answer only with JSON matching the schema.
                     judged = await StructuredLlm.AskAsync<HypothesisJudgement>(s, "Does this evidence confirm or refute the hypothesis, or leave it unsettled? Cite the e:N that decide it.",
                         JudgeSchema, 600, new ModelSamplingParameters(Temperature: 0.0, Seed: 1), j => j.Outcome is "confirmed" or "refuted" or "no_change" ? null : "outcome must be confirmed, refuted or no_change", ct).ConfigureAwait(false);
                 }
+                if (judged.Value == null) continue; // not judged (provider failure, refusal): asked again next time
+                judgedBefore.Add(h.Id, versions);
+                await MarkCheckedAsync(h.Id, checkedUpTo, ct).ConfigureAwait(false);
                 if (judged.Value is not { Outcome: "confirmed" or "refuted" } verdict) continue;
                 var cited = verdict.Cites.Select(x => EvidenceSlice.NormalizeRef(x.Replace("e:", "m:", StringComparison.OrdinalIgnoreCase)))
                     .Select(r => int.TryParse(r.Replace("m:", ""), NumberStyles.Integer, CultureInfo.InvariantCulture, out int k) && k >= 1 && k <= messages.Count ? messages[k - 1] : null)
@@ -272,6 +301,68 @@ Answer only with JSON matching the schema.
                 resolved++;
             }
             return resolved;
+        }
+
+        /// <summary>The message versions each hypothesis was judged on. Bounded: what falls out is judged once more.</summary>
+        private sealed class JudgedEvidence
+        {
+            private const int MaxHypotheses = 10_000;
+            private const int MaxVersions = 512;
+            private readonly Dictionary<string, HashSet<string>> byHypothesis = new(StringComparer.Ordinal);
+
+            /// <summary>True when every one of the versions was judged for the hypothesis (none at all counts as judged).</summary>
+            public bool Covers(string hypothesisId, IReadOnlyList<string> versions)
+            {
+                if (versions.Count == 0) return true;
+                lock (byHypothesis) return byHypothesis.TryGetValue(hypothesisId, out var known) && versions.All(known.Contains);
+            }
+
+            public void Add(string hypothesisId, IReadOnlyList<string> versions)
+            {
+                lock (byHypothesis)
+                {
+                    if (!byHypothesis.TryGetValue(hypothesisId, out var known))
+                    {
+                        if (byHypothesis.Count >= MaxHypotheses) byHypothesis.Remove(byHypothesis.Keys.First());
+                        byHypothesis[hypothesisId] = known = new HashSet<string>(StringComparer.Ordinal);
+                    }
+                    else if (known.Count >= MaxVersions) known.Clear();
+                    known.UnionWith(versions);
+                }
+            }
+        }
+
+        private Task MarkCheckedAsync(string hypothesisId, long seq, CancellationToken ct) =>
+            kit.Context.Stores.Intel.WriteAsync((c, tx) => c.Exec(tx, "UPDATE kn_hypotheses SET last_checked_seq=MAX(last_checked_seq,$s) WHERE hypothesis_id=$i",
+                ("$s", seq), ("$i", hypothesisId)), ct);
+
+        /// <summary>
+        /// How far the corpus is searchable as a whole: messages are found by meaning only once the classification drain has
+        /// embedded them, so a check covers no message past the drain's cursor (one embedded later is still new to it).
+        /// </summary>
+        private long SearchableUpTo(long seq)
+        {
+            if (kit.Encoder == null) return seq;
+            using var c = kit.Context.Stores.Intel.OpenRead();
+            if (c.Scalar<long?>(null, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='classify_cursors'") == null) return seq;
+            return Math.Min(seq, c.Scalar<long?>(null, "SELECT seq FROM classify_cursors WHERE name='drain'") ?? 0);
+        }
+
+        /// <summary>True when any of the messages was written or edited after corpus change <paramref name="seq"/>.</summary>
+        private bool ChangedSince(IReadOnlyList<string> messageIds, long seq)
+        {
+            var names = messageIds.Select((_, i) => "$m" + i.ToString(CultureInfo.InvariantCulture)).ToArray();
+            var args = messageIds.Select((id, i) => (names[i], (object?)id)).Append(("$s", seq)).ToArray();
+            using var c = kit.Context.Stores.Corpus.OpenRead();
+            return c.Scalar<long?>(null, $"SELECT 1 FROM change_log WHERE entity_id IN ({string.Join(",", names)}) AND seq > $s LIMIT 1", args) != null;
+        }
+
+        /// <summary>The person's open hypotheses, so the detective is shown what is already being watched.</summary>
+        private List<(string Statement, string? Attribute, string? Value)> OpenHypotheses(string person)
+        {
+            using var c = kit.Context.Stores.Intel.OpenRead();
+            return c.Query(null, "SELECT statement, attribute, value_text FROM kn_hypotheses WHERE person_id=$p AND status='open' ORDER BY created_at_ms LIMIT 200",
+                r => (r.GetString(0), r.GetStringOrNull(1), r.GetStringOrNull(2)), ("$p", person));
         }
     }
 }

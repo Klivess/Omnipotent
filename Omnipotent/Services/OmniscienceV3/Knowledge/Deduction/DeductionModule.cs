@@ -230,8 +230,9 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Deduction
                         string canonical = kit.Corpus.Canonical(d.Id);
                         jobs.Add(Job(ConsolidateKind, "person", canonical, 160));
                         if (tracked.Contains(canonical)) jobs.Add(Job(ExtractKind, "person", canonical, ExtractPriority + 5));
-                        // The merged-away id (unmerged again, or the survivor) is consolidated too, so nothing stays orphaned (F264).
-                        if (d.Id != canonical) jobs.Add(Job(ConsolidateKind, "person", d.Id, 160));
+                        // Nothing stays orphaned (F264): the survivor's consolidation reads the facts of every id merged into it, and
+                        // a merge or unmerge dirties both ids, so each side that stands on its own is consolidated as itself. A job
+                        // for a merged-away id only consolidated the survivor a second time (its handler canonicalises the id).
                         route = true;
                         break;
                     }
@@ -334,6 +335,9 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Deduction
                 {
                     consolidated = s.Slices;
                     await ConsolidateAndProjectAsync(person, job.Job.JobId, kit.Corpus.MaxSeq(), job.Cancellation, values: values).ConfigureAwait(false);
+                    // The person is among the subjects a slice touches: without this the closing call never matched and
+                    // consolidated (and rebuilt aliases, entities, profile and hypotheses) once more after every job.
+                    queued.Add(person);
                     foreach (var other in s.TouchedSubjects.Where(o => o != person && queued.Add(o)))
                         await Context.Jobs.EnqueueAsync(Job(ConsolidateKind, "person", other, 120), job.Cancellation).ConfigureAwait(false);
                 }
@@ -692,9 +696,14 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Deduction
                 foreach (var (key, label) in labels)
                 {
                     if (label.Verdict is not (GoldVerdicts.Confirm or GoldVerdicts.Reject)) continue;
-                    // The probability Omniscience held when Klives decided (as-known-at the decision): calibration measures what was shown.
+                    // The fact as Omniscience held it when Klives decided (as-known-at the decision), by the raw score that produced
+                    // it: the curve is applied to raw scores, so it is fitted on them. The stored probability is already calibrated
+                    // once a curve exists, and fitting on it drifted each refit away from the raw-to-outcome map. A probability never
+                    // calibrated is its own raw score; a calibrated one without its raw score is left out.
                     var row = c.Query(null, """
-                        SELECT d.category, a.probability FROM assertions a JOIN kn_assertion_dims d ON d.assertion_id=a.assertion_id
+                        SELECT d.category, COALESCE(CASE WHEN json_valid(a.derivation_json) THEN json_extract(a.derivation_json, '$.raw') END,
+                                                    CASE WHEN a.calibrated = 0 THEN a.probability END)
+                        FROM assertions a JOIN kn_assertion_dims d ON d.assertion_id=a.assertion_id
                         WHERE a.natural_key=$k AND a.recorded_at_ms <= $t AND a.status <> 'confirmed' AND a.status <> 'rejected'
                         ORDER BY a.recorded_at_ms DESC LIMIT 1
                         """, r => (Category: r.GetString(0), P: r.GetDoubleOrNull(1)), ("$k", GoldLabelStore.Recanonicalize(key, kit.Corpus.Canonical)), ("$t", label.DecidedAtMs)).FirstOrDefault();

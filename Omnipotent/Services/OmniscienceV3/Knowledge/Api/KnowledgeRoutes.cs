@@ -330,7 +330,7 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Api
             {
                 var q = ApiQuery.Of(req);
                 string? person = q.Str("person", 256) is { } p ? Kit.Corpus.Canonical(p) : null;
-                var (items, next) = PlansPage(person, q.Str("status", 16), q.Str("kind", 16), q.Bool("klivesOnly") ?? false, q.Str("cursor", 128), q.Int("limit", 100, 1, 500));
+                var (items, next) = PlansPage(Rt, Module<PlansModule>(), person, q.Str("status", 16), q.Str("kind", 16), q.Bool("klivesOnly") ?? false, q.Str("cursor", 128), q.Int("limit", 100, 1, 500));
                 return ApiResponses.OkAsync(req, new PlanPageDto(items, next));
             }, ct).ConfigureAwait(false);
 
@@ -524,9 +524,24 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Api
         /// expression ix_kn_plans_time is built on). Plans without a date used to be listed first, in no order at all.</summary>
         internal const string PlanOrder = "COALESCE(scheduled_earliest_ms, said_at_ms, 0)";
 
-        private (IReadOnlyList<PlanItemDto>, string?) PlansPage(string? person, string? status, string? kind, bool klivesOnly, string? cursor, int limit)
+        /// <summary>
+        /// A stored plan is listed while a live fact stands behind it, which is what the projection builds plans from. A row
+        /// outlives its fact: a merge leaves the rows of the merged-away id as they were, a promise listed under its promiser is
+        /// not reached by the projection of the person the fact is about, and a withdrawn plan is stored as cancelled, which only
+        /// a plan somebody called off is. Matched on the natural key: a fact changes its id before the next projection.
+        /// </summary>
+        private const string PlanStands = """
+            EXISTS (SELECT 1 FROM assertions a WHERE a.natural_key=kn_plans.natural_key AND a.superseded_at_ms IS NULL AND a.retracted_at_ms IS NULL
+                      AND a.status IN ('accepted','confirmed','contested','proposed')
+                      AND COALESCE(json_extract(a.value_json, '$.polarity'), 'affirmed') <> 'negated'
+                      AND (kn_plans.status <> 'cancelled'
+                           OR EXISTS (SELECT 1 FROM json_each(a.value_json, '$.detail.planUpdates') u WHERE json_extract(u.value, '$.change')='cancelled')))
+            """;
+
+        internal static (IReadOnlyList<PlanItemDto> Items, string? NextCursor) PlansPage(V3Runtime rt, PlansModule plans, string? person, string? status, string? kind, bool klivesOnly,
+            string? cursor, int limit)
         {
-            var where = new List<string> { "status <> 'cancelled' OR $s = 'cancelled'" };
+            var where = new List<string> { "status <> 'cancelled' OR $s = 'cancelled'", PlanStands };
             var args = new List<(string, object?)> { ("$s", status) };
             if (person != null) { where.Add("(owner_person_id=$p OR counterparty_person_id=$p)"); args.Add(("$p", person)); }
             if (status != null) { where.Add("status=$s"); }
@@ -541,16 +556,46 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Api
                 args.Add(("$ci", cursor[(bar + 1)..]));
             }
             args.Add(("$l", limit + 1));
-            var plans = Module<PlansModule>();
-            List<(string Id, string Owner, long? Earliest)> rows;
-            using (var c = Rt.Stores.Intel.OpenRead())
-                rows = c.Query(null, $"SELECT plan_id, owner_person_id, {PlanOrder} FROM kn_plans WHERE {string.Join(" AND ", where.Select(w => "(" + w + ")"))} ORDER BY {PlanOrder}, plan_id LIMIT $l",
-                    r => (r.GetString(0), r.GetString(1), r.GetInt64OrNull(2)), args.ToArray());
-            long now = Rt.Clock.NowMs;
-            var built = rows.Select(r => r.Owner).Distinct().SelectMany(o => plans.Build(o, now)).ToDictionary(p => p.PlanId, StringComparer.Ordinal);
-            var items = rows.Take(limit).Where(r => built.ContainsKey(r.Id)).Select(r => plans.ToDto(built[r.Id], now)).ToList();
-            string? next = rows.Count > limit ? (rows[limit - 1].Earliest ?? 0).ToString(CultureInfo.InvariantCulture) + "|" + rows[limit - 1].Id : null;
+            // Rows are rendered from kn_plans, which the projection keeps whole: rebuilding every owner's plans from their facts
+            // on the request (a 5,000-fact query and a read per plan, for each of up to 500 owners) made the page take minutes.
+            List<(PlanRecord Plan, long? Earliest)> rows;
+            Dictionary<string, int> evidenceCounts;
+            using (var c = rt.Stores.Intel.OpenRead())
+            {
+                rows = c.Query(null, $"""
+                    SELECT plan_id, kind, subtype, owner_person_id, counterparty_person_id, involves_klives, klives_promised, title, scheduled_earliest_ms, scheduled_latest_ms,
+                           local_zone, all_day, firmness, status, recurrence, month, day, year, assertion_id, natural_key, evidence_json, conversation_id, guild_id, platform,
+                           said_at_ms, {PlanOrder}
+                    FROM kn_plans WHERE {string.Join(" AND ", where.Select(w => "(" + w + ")"))} ORDER BY {PlanOrder}, plan_id LIMIT $l
+                    """, r => (PlanRow(r), r.GetInt64OrNull(25)), args.ToArray());
+                var assertions = rows.Take(limit).Select(r => r.Plan.AssertionId).Where(a => a.Length > 0).Distinct(StringComparer.Ordinal).ToList();
+                evidenceCounts = c.QueryIn(null, "SELECT assertion_id, COUNT(*) FROM assertion_evidence WHERE assertion_id IN ({keys}) GROUP BY assertion_id", assertions,
+                    r => (r.GetString(0), r.GetInt32(1))).ToDictionary(x => x.Item1, x => x.Item2, StringComparer.Ordinal);
+            }
+            long now = rt.Clock.NowMs;
+            var items = rows.Take(limit).Select(r => plans.ToDto(r.Plan, now) with
+            {
+                EvidenceCount = evidenceCounts.TryGetValue(r.Plan.AssertionId, out int n) ? n : r.Plan.Evidence.Count,
+            }).ToList();
+            string? next = rows.Count > limit ? (rows[limit - 1].Earliest ?? 0).ToString(CultureInfo.InvariantCulture) + "|" + rows[limit - 1].Plan.PlanId : null;
             return (items, next);
+        }
+
+        /// <summary>A stored plan as the projection wrote it. Cancelled and done are final, so they are read from the stored
+        /// status; everything time-dependent is recomputed from the schedule when it is shown.</summary>
+        private static PlanRecord PlanRow(Microsoft.Data.Sqlite.SqliteDataReader r)
+        {
+            long? earliest = r.GetInt64OrNull(8), latest = r.GetInt64OrNull(9);
+            Temporal.TimeInterval? scheduled = earliest == null && latest == null ? null : new Temporal.TimeInterval(earliest ?? long.MinValue, latest ?? long.MaxValue);
+            string status = r.GetString(13);
+            List<EvidenceRef> evidence;
+            try { evidence = JsonSerializer.Deserialize<List<EvidenceRef>>(r.GetString(20), KernelJson.Options) ?? new(); }
+            catch (JsonException) { evidence = new(); }
+            int? Int(int i) => r.IsDBNull(i) ? null : r.GetInt32(i);
+            return new PlanRecord(r.GetString(0), r.GetString(1), r.GetStringOrNull(2), r.GetString(3), r.GetStringOrNull(4), r.GetInt32(5) == 1, r.GetInt32(6) == 1, r.GetString(7),
+                scheduled, r.GetStringOrNull(10), r.GetInt32(11) == 1, r.GetString(12), Cancelled: status == PlanStatuses.Cancelled,
+                Done: status is PlanStatuses.Kept or PlanStatuses.Past, Rescheduled: false, r.GetStringOrNull(14), Int(15), Int(16), Int(17), r.GetStringOrNull(18) ?? "",
+                r.GetString(19), evidence, r.GetStringOrNull(21), r.GetStringOrNull(22), r.GetStringOrNull(23), r.GetInt64OrNull(24));
         }
 
         private IReadOnlyList<StandingQuestionDto> Standing()

@@ -101,23 +101,28 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Deduction
                 {
                     answer = await StructuredLlm.AskAsync<ValueGroupsAnswer>(s, Request, Schema, MaxOutput, Sampling, Validate, ct).ConfigureAwait(false);
                 }
+            if (answer.Value == null)
+            {
+                // No answer (provider failure, refusal, cut off): each value stands as itself for this consolidation only.
+                // Storing that would read as a decision and the values would never be asked about again, splitting one
+                // value into several for good.
+                foreach (var v in distinct) map.TryAdd(v.Norm, (v.Norm, v.Text));
+                return map;
+            }
             string version = asker != null ? ContextVersion : Version;
             var decided = new List<(string Value, string CanonNorm, string CanonText)>();
-            if (answer.Value != null)
+            foreach (var g in answer.Value.Groups)
             {
-                foreach (var g in answer.Value.Groups)
+                string canonText = string.IsNullOrWhiteSpace(g.Canonical) ? g.Members.FirstOrDefault() ?? "" : g.Canonical.Trim();
+                string canonNorm = NaturalKeys.Normalize(canonText);
+                if (canonNorm.Length == 0) continue;
+                // A canonical that is an already-known value maps onto that value's own canonical form.
+                var knownMatch = distinct.FirstOrDefault(v => v.Norm == canonNorm);
+                if (knownMatch != default && map.TryGetValue(knownMatch.Norm, out var existing)) (canonNorm, canonText) = existing;
+                foreach (var member in g.Members)
                 {
-                    string canonText = string.IsNullOrWhiteSpace(g.Canonical) ? g.Members.FirstOrDefault() ?? "" : g.Canonical.Trim();
-                    string canonNorm = NaturalKeys.Normalize(canonText);
-                    if (canonNorm.Length == 0) continue;
-                    // A canonical that is an already-known value maps onto that value's own canonical form.
-                    var knownMatch = distinct.FirstOrDefault(v => v.Norm == canonNorm);
-                    if (knownMatch != default && map.TryGetValue(knownMatch.Norm, out var existing)) (canonNorm, canonText) = existing;
-                    foreach (var member in g.Members)
-                    {
-                        string norm = NaturalKeys.Normalize(member);
-                        if (unknown.Any(u => u.Norm == norm)) decided.Add((norm, canonNorm, canonText));
-                    }
+                    string norm = NaturalKeys.Normalize(member);
+                    if (unknown.Any(u => u.Norm == norm)) decided.Add((norm, canonNorm, canonText));
                 }
             }
             foreach (var u in unknown.Where(u => !decided.Any(d => d.Value == u.Norm))) decided.Add((u.Norm, u.Norm, u.Text));
