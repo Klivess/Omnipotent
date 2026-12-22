@@ -10,6 +10,13 @@ namespace Omnipotent.Services.OmniscienceV3.Storage.Legacy
     {
         public const string LegacyActor = "klives (v2)";
 
+        /// <summary>operator.db <c>dismissals.kind</c> of a chat migrated from v2 and deleted in v3 (key: the chat id), so the
+        /// shadow tail does not bring it back.</summary>
+        public const string DeletedChatKind = "deleted_v2_chat";
+
+        /// <summary>The id prefix of chats migrated from v2.</summary>
+        public const string ChatIdPrefix = "v2-chat:";
+
         /// <summary>Canonical JSON (sorted keys) for natural keys: equal content always gives equal text.</summary>
         internal static string NaturalKey(IReadOnlyDictionary<string, object?> parts) =>
             JsonSerializer.Serialize(new SortedDictionary<string, object?>(parts.ToDictionary(kv => kv.Key, kv => kv.Value), StringComparer.Ordinal), KernelJson.Options);
@@ -153,29 +160,33 @@ namespace Omnipotent.Services.OmniscienceV3.Storage.Legacy
                         """, ("$n", name), ("$s", state), ("$u", q.Uses), ("$c", Ms(q.Created, now)), ("$up", Ms(q.Updated, now))));
                 }
 
-                // Replica chats and their turns.
+                // Replica chats and their turns. A chat is imported once: from then on it is v3's (Klives renames, archives,
+                // continues or deletes it there), so v2's copy never overwrites it, and a chat deleted in v3 stays deleted.
+                var deletedChats = c.Query(tx, "SELECT key FROM dismissals WHERE kind=$k", r => r.GetString(0), ("$k", DeletedChatKind)).ToHashSet(StringComparer.Ordinal);
+                var storedLines = c.Query(tx, "SELECT chat_id, seq FROM replica_chat_messages WHERE chat_id >= 'v2-chat:' AND chat_id < 'v2-chat;'",
+                    r => (Chat: r.GetString(0), Seq: r.GetInt32(1))).ToHashSet();
                 var chatIds = new HashSet<long>();
                 foreach (var (_, chat) in chats)
                 {
-                    if (chat.Id <= 0 || chat.Person == null) continue;
+                    if (chat.Id <= 0 || chat.Person == null || deletedChats.Contains($"v2-chat:{chat.Id}")) continue;
                     chatIds.Add(chat.Id);
                     string context = JsonSerializer.Serialize(new { contextKind = chat.Context, summary = chat.Summary }, KernelJson.Options);
                     Count(Upsert(c, tx, "replica_chats", "chat_id", $"v2-chat:{chat.Id}", """
                         INSERT INTO replica_chats(chat_id, person_id, title, as_of_ms, context_json, archived, created_at_ms, updated_at_ms)
                         VALUES($id,$p,$t,$a,$cx,$ar,$c,$u)
-                        ON CONFLICT(chat_id) DO UPDATE SET title=excluded.title, as_of_ms=excluded.as_of_ms, context_json=excluded.context_json,
-                            archived=excluded.archived, updated_at_ms=excluded.updated_at_ms
-                        WHERE replica_chats.updated_at_ms <> excluded.updated_at_ms OR replica_chats.archived <> excluded.archived
+                        ON CONFLICT(chat_id) DO NOTHING
                         """, ("$p", chat.Person), ("$t", chat.Title), ("$a", MsOrNull(chat.AsOf)), ("$cx", context), ("$ar", chat.Archived != 0 ? 1 : 0),
                         ("$c", Ms(chat.Created, now)), ("$u", Ms(chat.Updated, now))));
                 }
                 foreach (var group in chatMessages.Where(m => chatIds.Contains(m.Row.Chat)).GroupBy(m => m.Row.Chat))
                 {
-                    int seq = 0;
-                    foreach (var (_, m) in group.OrderBy(m => m.Row.Id))
+                    var fresh = group.OrderBy(m => m.Row.Id).Select((m, i) => (Seq: i + 1, m.Row))
+                        .Where(x => x.Row.Role != null && x.Row.Content != null && !storedLines.Contains(($"v2-chat:{group.Key}", x.Seq))).ToList();
+                    // Continued in v3 (a line that did not come from v2): later v2 lines are not woven into it.
+                    if (fresh.Count == 0 || c.Scalar<long>(tx, "SELECT COUNT(*) FROM replica_chat_messages WHERE chat_id=$c AND instr(COALESCE(meta_json,''), 'v2MessageId') = 0",
+                            ("$c", $"v2-chat:{group.Key}")) > 0) continue;
+                    foreach (var (seq, m) in fresh)
                     {
-                        seq++;
-                        if (m.Role == null || m.Content == null) continue;
                         string meta = JsonSerializer.Serialize(new
                         {
                             v2MessageId = m.Id, model = m.Model, promptTokens = m.Prompt, completionTokens = m.Completion, latencyMs = m.Latency,

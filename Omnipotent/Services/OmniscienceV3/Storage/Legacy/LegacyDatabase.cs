@@ -77,8 +77,12 @@ namespace Omnipotent.Services.OmniscienceV3.Storage.Legacy
         /// Copies the live v2 database into <paramref name="directory"/> with SQLite's online backup API, which
         /// includes committed WAL content and never blocks v2's writer for long. Checks free space first (twice the
         /// database plus its WAL, plan F-Storage). Returns the snapshot's path.
+        /// <para>The copy is taken a piece at a time inside one read transaction (so the pieces are one consistent
+        /// snapshot), saying after each piece how far it has got and stopping between pieces when cancelled: on the slow
+        /// drive a large v2 database takes longer than the Io lane lets a silent job run.</para>
         /// </summary>
-        public static async Task<string> SnapshotAsync(string livePath, string directory, IClock clock, CancellationToken ct)
+        public static async Task<string> SnapshotAsync(string livePath, string directory, IClock clock, CancellationToken ct,
+            Func<LegacyProgress, Task>? progress = null)
         {
             Directory.CreateDirectory(directory);
             long need = 2 * (FileLength(livePath) + FileLength(livePath + "-wal"));
@@ -89,25 +93,85 @@ namespace Omnipotent.Services.OmniscienceV3.Storage.Legacy
             string target = System.IO.Path.Combine(directory, $"omniscience-v2-{Instant.ToUtcDateTime(clock.NowMs):yyyyMMdd'T'HHmmss'Z'}.db");
             string partial = target + ".partial";
             if (File.Exists(partial)) File.Delete(partial);
-            await Task.Run(() =>
+            try
             {
-                using var source = new SqliteConnection(new SqliteConnectionStringBuilder
-                {
-                    DataSource = livePath, Mode = SqliteOpenMode.ReadOnly, Pooling = false, DefaultTimeout = 60,
-                }.ToString());
-                using var destination = new SqliteConnection(new SqliteConnectionStringBuilder
-                {
-                    DataSource = partial, Mode = SqliteOpenMode.ReadWriteCreate, Pooling = false,
-                }.ToString());
-                source.Open();
-                destination.Open();
-                source.BackupDatabase(destination);
-                destination.Exec(null, "PRAGMA journal_mode=DELETE;");
-            }, ct).ConfigureAwait(false);
-            ct.ThrowIfCancellationRequested();
+                await Task.Run(() => CopyAsync(livePath, partial, progress, ct), ct).ConfigureAwait(false);
+                ct.ThrowIfCancellationRequested();
+            }
+            catch
+            {
+                // Both connections were unpooled, so the half-written copy is closed and can go. If it cannot be deleted now,
+                // the next attempt removes it (LegacyImportModule clears old snapshots first).
+                TryDelete(partial);
+                throw;
+            }
             // Both connections were unpooled, so the files are closed by now.
             File.Move(partial, target, overwrite: true);
             return target;
+        }
+
+        private static bool TryDelete(string path)
+        {
+            try
+            {
+                File.Delete(path);
+                return true;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                return false;
+            }
+        }
+
+        private const int SnapshotPagesPerStep = 1024;
+
+        private static async Task CopyAsync(string livePath, string partial, Func<LegacyProgress, Task>? progress, CancellationToken ct)
+        {
+            using (var source = new SqliteConnection(new SqliteConnectionStringBuilder
+                   {
+                       DataSource = livePath, Mode = SqliteOpenMode.ReadOnly, Pooling = false, DefaultTimeout = 60,
+                   }.ToString()))
+            using (var destination = new SqliteConnection(new SqliteConnectionStringBuilder
+                   {
+                       DataSource = partial, Mode = SqliteOpenMode.ReadWriteCreate, Pooling = false,
+                   }.ToString()))
+            {
+                source.Open();
+                destination.Open();
+                using (var snapshot = source.BeginTransaction(deferred: true))
+                {
+                    source.Scalar<long?>(snapshot, "SELECT COUNT(*) FROM sqlite_schema"); // the first read is what fixes the snapshot
+                    var backup = SQLitePCL.raw.sqlite3_backup_init(destination.Handle, "main", source.Handle, "main")
+                        ?? throw new IOException($"The v2 snapshot could not be started: {SQLitePCL.raw.sqlite3_errmsg(destination.Handle).utf8_to_string()}");
+                    try
+                    {
+                        while (true)
+                        {
+                            ct.ThrowIfCancellationRequested();
+                            int rc = SQLitePCL.raw.sqlite3_backup_step(backup, SnapshotPagesPerStep);
+                            if (rc == SQLitePCL.raw.SQLITE_DONE) break;
+                            if (rc is SQLitePCL.raw.SQLITE_BUSY or SQLitePCL.raw.SQLITE_LOCKED)
+                            {
+                                await Task.Delay(50, ct).ConfigureAwait(false);
+                                continue;
+                            }
+                            if (rc != SQLitePCL.raw.SQLITE_OK)
+                                throw new IOException($"The v2 snapshot stopped (SQLite result {rc}): {SQLitePCL.raw.sqlite3_errmsg(destination.Handle).utf8_to_string()}");
+                            if (progress != null)
+                            {
+                                int pages = SQLitePCL.raw.sqlite3_backup_pagecount(backup), left = SQLitePCL.raw.sqlite3_backup_remaining(backup);
+                                await progress(new LegacyProgress("snapshot", pages - left, pages)).ConfigureAwait(false);
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        SQLitePCL.raw.sqlite3_backup_finish(backup);
+                    }
+                    snapshot.Rollback();
+                }
+                destination.Exec(null, "PRAGMA journal_mode=DELETE;");
+            }
         }
 
         private static long FileLength(string path) => File.Exists(path) ? new FileInfo(path).Length : 0;

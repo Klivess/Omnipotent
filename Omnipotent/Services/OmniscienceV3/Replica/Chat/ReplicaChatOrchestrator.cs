@@ -65,7 +65,7 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
         public async Task<bool> DeleteAsync(string chatId, string actor, CancellationToken ct)
         {
             await CancelAsync(chatId, "chat deleted", ct).ConfigureAwait(false);
-            bool deleted = await chats.DeleteAsync(chatId, ct).ConfigureAwait(false);
+            bool deleted = await chats.DeleteAsync(chatId, s.Clock.NowMs, ct).ConfigureAwait(false);
             await memory.ForgetAsync(chatId, ct).ConfigureAwait(false);
             await s.Stores.Intel.WriteAsync((c, tx) => Storage.Sqlite.SqliteExtensions.Exec(c, tx, "DELETE FROM replica_generations WHERE chat_id=$c", ("$c", chatId)), ct).ConfigureAwait(false);
             if (deleted) await OperatorAudit.WriteAsync(s.Stores.Operator, s.Clock, actor, "replica.chat.delete", chatId, null, ct).ConfigureAwait(false);

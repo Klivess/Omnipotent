@@ -1,5 +1,6 @@
 using System.Globalization;
 using Microsoft.Data.Sqlite;
+using Omnipotent.Services.OmniscienceV3.Ingest;
 using Omnipotent.Services.OmniscienceV3.Storage.Sqlite;
 using Omnipotent.Services.OmniscienceV3.Temporal;
 
@@ -15,6 +16,16 @@ namespace Omnipotent.Services.OmniscienceV3.Storage.Legacy
         private async Task ImportConversationsAsync(LegacyDatabase legacy, Context ctx, LegacyImportReport report, CancellationToken ct)
         {
             const string table = "conversations";
+            // Participants after the cursor: v2 only ever adds them (INSERT OR IGNORE, never deleted).
+            // Only those there before the identities were read, so the identity and conversation of each are known here;
+            // later ones wait for the next tail instead of being passed over by the cursor.
+            const string participantTable = "conversation_participants";
+            long participantCursor = Cursor(participantTable);
+            var participants = legacy.HasTable(participantTable)
+                ? legacy.Connection.Query(null, "SELECT rowid, conversation_id, identity_id FROM conversation_participants WHERE rowid > $c AND rowid <= $m ORDER BY rowid",
+                    r => (Rowid: r.GetInt64(0), Conv: r.Text(1) ?? "", Ident: r.Text(2) ?? ""), ("$c", participantCursor), ("$m", ctx.ParticipantsUpTo))
+                : new List<(long Rowid, string Conv, string Ident)>();
+            long participantLast = participants.Count == 0 ? participantCursor : participants[^1].Rowid;
             var rows = ReadAll(legacy, table,
                 $"conversation_id, platform, {legacy.ColumnOrNull(table, "kind")}, {legacy.ColumnOrNull(table, "guild_id")}, {legacy.ColumnOrNull(table, "guild_name")}, " +
                 $"{legacy.ColumnOrNull(table, "channel_id")}, {legacy.ColumnOrNull(table, "title")}, {legacy.ColumnOrNull(table, "first_seen")}, {legacy.ColumnOrNull(table, "last_seen")}",
@@ -32,6 +43,7 @@ namespace Omnipotent.Services.OmniscienceV3.Storage.Legacy
                 string? guild = cv.GuildId != null ? CorpusIds.Guild(platform, cv.GuildId) : null;
                 if (ctx.Gone.Conversations.Contains(v3Id)) { ctx.ForgottenConversations.Add(cv.Id); continue; } // a forgotten person's direct chat
                 ctx.Conversations[cv.Id] = (v3Id, guild, platform);
+                ctx.GuildByConversation.TryAdd(v3Id, guild);
             }
 
             // A guild's name as v2 saw it, per conversation: the earliest sighting of each distinct name opens its interval.
@@ -41,23 +53,39 @@ namespace Omnipotent.Services.OmniscienceV3.Storage.Legacy
                     .Select(n => (Name: n.Key, From: n.Min(x => Ms(x.Row.FirstSeen, now)), Last: n.Max(x => Ms(x.Row.LastSeen, now))))
                     .OrderBy(n => n.From).ToList(), StringComparer.Ordinal);
 
-            var participants = legacy.HasTable("conversation_participants")
-                ? legacy.Connection.Query(null, "SELECT conversation_id, identity_id FROM conversation_participants", r => (Conv: r.Text(0) ?? "", Ident: r.Text(1) ?? ""))
-                : new List<(string Conv, string Ident)>();
+            // Compared outside the writer first (the tail runs every two minutes): only new and changed rows go to it.
+            const string conversationSql = "SELECT conversation_id, title, kind, guild_id FROM conversations";
+            static (string Id, string? Title, string Kind, string? Guild) ReadConversation(SqliteDataReader r) => (r.GetString(0), r.GetStringOrNull(1), r.GetString(2), r.GetStringOrNull(3));
+            List<(long Rowid, LegacyConversation Row)> pending;
+            bool guildsDue;
+            using (var corpus = stores.Corpus.OpenRead())
+            {
+                var seen = corpus.Query(null, conversationSql, ReadConversation).ToDictionary(x => x.Id, StringComparer.Ordinal);
+                var guilds = GuildsInV3.Load(corpus, null);
+                pending = rows.Where(x => !ctx.ForgottenConversations.Contains(x.Row.Id)
+                                          && (!ctx.Conversations.TryGetValue(x.Row.Id, out var mapped) || !seen.TryGetValue(mapped.ConversationId, out var cur)
+                                              || Fills(cur, x.Row, mapped.GuildId))).ToList();
+                guildsDue = guildNames.Any(g => guilds.Due(g.Key, g.Value))
+                            || ctx.Conversations.Values.Any(v => v.GuildId != null && !guilds.Names.ContainsKey(v.GuildId) && !guildNames.ContainsKey(v.GuildId));
+            }
 
             var tr = report.Table(table);
+            var unchanged = new BatchCounts(0, 0, rows.Count - pending.Count, 0);
+            if (pending.Count == 0 && participants.Count == 0 && !guildsDue)
+            {
+                tr.Add(unchanged, rows.Count);
+                return;
+            }
             var counts = await stores.Corpus.WriteAsync((c, tx) =>
             {
-                var bc = new BatchCounts();
-                var existing = c.Query(tx, "SELECT conversation_id, title, kind, guild_id FROM conversations",
-                        r => (Id: r.GetString(0), Title: r.GetStringOrNull(1), Kind: r.GetString(2), Guild: r.GetStringOrNull(3)))
-                    .ToDictionary(x => x.Id, StringComparer.Ordinal);
-                var existingGuilds = c.Query(tx, "SELECT guild_id, name FROM guilds", r => (r.GetString(0), r.GetStringOrNull(1)))
-                    .ToDictionary(x => x.Item1, x => x.Item2, StringComparer.Ordinal);
+                var bc = unchanged;
+                var guilds = GuildsInV3.Load(c, tx);
+                var existingGuilds = guilds.Names;
 
                 foreach (var (guildId, names) in guildNames)
                 {
-                    var latest = names.OrderBy(n => n.Last).Last();
+                    if (!guilds.Due(guildId, names)) continue;
+                    var latest = GuildsInV3.Latest(names);
                     long first = names.Min(n => n.From), last = names.Max(n => n.Last);
                     if (!existingGuilds.TryGetValue(guildId, out var oldName))
                     {
@@ -73,6 +101,7 @@ namespace Omnipotent.Services.OmniscienceV3.Storage.Legacy
                     for (int i = 0; i < names.Count; i++)
                     {
                         long? to = i + 1 < names.Count ? names[i + 1].From : null;
+                        if (guilds.Has(guildId, names[i], to)) continue;
                         c.Exec(tx, """
                             INSERT INTO guild_names(guild_id, name, valid_from_ms, valid_to_ms) VALUES($g,$n,$f,$t)
                             ON CONFLICT(guild_id, valid_from_ms) DO UPDATE SET name=excluded.name, valid_to_ms=excluded.valid_to_ms
@@ -87,9 +116,8 @@ namespace Omnipotent.Services.OmniscienceV3.Storage.Legacy
                         ("$g", guildId), ("$p", guildId[..guildId.IndexOf(':')]), ("$n", now));
                 }
 
-                foreach (var (rowid, cv) in rows)
+                foreach (var (rowid, cv) in pending)
                 {
-                    if (ctx.ForgottenConversations.Contains(cv.Id)) { bc += new BatchCounts(0, 0, 1, 0); continue; }
                     if (!ctx.Conversations.TryGetValue(cv.Id, out var mapped))
                     {
                         if (Quarantine(c, tx, table, rowid.ToString(CultureInfo.InvariantCulture), "conversation without id or platform", cv, now)) bc += new BatchCounts(0, 0, 0, 1);
@@ -97,7 +125,8 @@ namespace Omnipotent.Services.OmniscienceV3.Storage.Legacy
                     }
                     string kind = NullIfBlank(cv.Kind) ?? "unknown";
                     long first = Ms(cv.FirstSeen, now);
-                    if (!existing.TryGetValue(mapped.ConversationId, out var cur))
+                    var cur = c.Query(tx, conversationSql + " WHERE conversation_id=$id", ReadConversation, ("$id", mapped.ConversationId)).FirstOrDefault();
+                    if (cur.Id == null)
                     {
                         c.Exec(tx, """
                             INSERT INTO conversations(conversation_id, platform, kind, guild_id, title, first_seen_ms) VALUES($id,$p,$k,$g,$t,$f)
@@ -108,16 +137,17 @@ namespace Omnipotent.Services.OmniscienceV3.Storage.Legacy
                         Change(c, tx, now, ChangeKinds.ConversationUpsert, mapped.ConversationId, null, mapped.ConversationId);
                         bc += new BatchCounts(1, 0, 0, 0);
                     }
-                    else if (cur.Title != cv.Title || cur.Kind != kind || cur.Guild != mapped.GuildId)
+                    // v2 only fills what v3 does not know yet: live ingest also writes these columns, and v2 keeps its
+                    // first title forever and calls every server conversation "guild_channel", so writing v2's values
+                    // over v3's would flip them back and forth with every tail and every live batch.
+                    else if (Fills(cur, cv, mapped.GuildId))
                     {
-                        c.Exec(tx, "UPDATE conversations SET title=$t, kind=$k, guild_id=$g WHERE conversation_id=$id",
-                            ("$t", cv.Title), ("$k", kind), ("$g", mapped.GuildId), ("$id", mapped.ConversationId));
-                        if (cv.Title != null && cur.Title != cv.Title)
-                        {
-                            c.Exec(tx, "UPDATE conversation_names SET valid_to_ms=$n WHERE conversation_id=$id AND valid_to_ms IS NULL AND valid_from_ms < $n", ("$n", now), ("$id", mapped.ConversationId));
+                        bool kindLearned = KindLearned(cur.Kind, kind);
+                        c.Exec(tx, "UPDATE conversations SET title=COALESCE(title,$t), kind=$k, guild_id=COALESCE(guild_id,$g) WHERE conversation_id=$id",
+                            ("$t", cv.Title), ("$k", kindLearned ? kind : cur.Kind), ("$g", mapped.GuildId), ("$id", mapped.ConversationId));
+                        if (cur.Title == null && cv.Title != null)
                             c.Exec(tx, "INSERT OR IGNORE INTO conversation_names(conversation_id, name, valid_from_ms) VALUES($id,$n,$f)",
-                                ("$id", mapped.ConversationId), ("$n", cv.Title), ("$f", cur.Title == null ? first : now));
-                        }
+                                ("$id", mapped.ConversationId), ("$n", cv.Title), ("$f", first));
                         Change(c, tx, now, ChangeKinds.ConversationUpsert, mapped.ConversationId, null, mapped.ConversationId);
                         bc += new BatchCounts(0, 1, 0, 0);
                     }
@@ -129,14 +159,59 @@ namespace Omnipotent.Services.OmniscienceV3.Storage.Legacy
                     "INSERT OR IGNORE INTO conversation_members(conversation_id, identity_id, role, from_ms) VALUES($c,$i,'participant',$f)", "$c", "$i", "$f");
                 var firstSeen = rows.GroupBy(x => x.Row.Id, StringComparer.Ordinal)
                     .ToDictionary(g => g.Key, g => Ms(g.First().Row.FirstSeen, now), StringComparer.Ordinal);
-                foreach (var (conv, ident) in participants)
+                foreach (var (_, conv, ident) in participants)
                 {
                     if (!ctx.Conversations.TryGetValue(conv, out var mc) || !ctx.Identities.TryGetValue(ident, out var mi)) continue;
                     member.Run(mc.ConversationId, mi.IdentityId, firstSeen.GetValueOrDefault(conv, now));
                 }
+                SaveCursor(c, tx, participantTable, participantLast, participants.Count, 0, now);
                 return bc;
             }, ct).ConfigureAwait(false);
             tr.Add(counts, rows.Count);
+        }
+
+        private static bool KindLearned(string current, string legacy) =>
+            current != legacy && ConversationKinds.IsVague(current) && !ConversationKinds.IsVague(legacy);
+
+        /// <summary>v2 knows something about the conversation that v3 does not.</summary>
+        private static bool Fills((string Id, string? Title, string Kind, string? Guild) cur, LegacyConversation cv, string? guildId) =>
+            (cur.Title == null && cv.Title != null) || KindLearned(cur.Kind, NullIfBlank(cv.Kind) ?? "unknown") || (cur.Guild == null && guildId != null);
+
+        /// <summary>v3's servers and their names over time, as v2's sightings are compared with them.</summary>
+        private sealed class GuildsInV3
+        {
+            public Dictionary<string, string?> Names { get; private init; } = null!;
+            private Dictionary<(string Guild, long From), (string Name, long? To)> Intervals { get; init; } = null!;
+            private Dictionary<string, long> Newest { get; init; } = null!;
+
+            public static GuildsInV3 Load(SqliteConnection c, SqliteTransaction? tx)
+            {
+                var intervals = c.Query(tx, "SELECT guild_id, valid_from_ms, name, valid_to_ms FROM guild_names",
+                        r => (Key: (Guild: r.GetString(0), From: r.GetInt64(1)), Name: r.GetString(2), To: r.GetInt64OrNull(3)))
+                    .ToDictionary(x => x.Key, x => (x.Name, x.To));
+                return new GuildsInV3
+                {
+                    Names = c.Query(tx, "SELECT guild_id, name FROM guilds", r => (r.GetString(0), r.GetStringOrNull(1))).ToDictionary(x => x.Item1, x => x.Item2, StringComparer.Ordinal),
+                    Intervals = intervals,
+                    Newest = intervals.Keys.GroupBy(k => k.Guild, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.Max(k => k.From), StringComparer.Ordinal),
+                };
+            }
+
+            public static (string Name, long From, long Last) Latest(List<(string Name, long From, long Last)> names) => names.OrderBy(n => n.Last).Last();
+
+            public bool Has(string guild, (string Name, long From, long Last) name, long? to) =>
+                Intervals.TryGetValue((guild, name.From), out var stored) && stored.Name == name.Name && stored.To == to;
+
+            /// <summary>False when nothing of v2's is new, or when live ingest saw a newer name than any v2 has: v2's would only
+            /// undo it, and live ingest put it back.</summary>
+            public bool Due(string guild, List<(string Name, long From, long Last)> names)
+            {
+                if (Newest.TryGetValue(guild, out long newest) && newest > names[^1].From) return false;
+                if (!Names.TryGetValue(guild, out var name) || name != Latest(names).Name) return true;
+                for (int i = 0; i < names.Count; i++)
+                    if (!Has(guild, names[i], i + 1 < names.Count ? names[i + 1].From : null)) return true;
+                return false;
+            }
         }
 
         // ── messages ─────────────────────────────────────────────────────────────
@@ -476,7 +551,7 @@ namespace Omnipotent.Services.OmniscienceV3.Storage.Legacy
             string native = CorpusIds.Native(d.MessageId);
             if (platform != "discord" || !Instant.TryFromDiscordSnowflake(native, out long sent) || !LegacyTime.IsPlausible(sent)) return null;
             string conversation = CorpusIds.Conversation(platform, d.ChannelId);
-            string? guild = ctx.Conversations.Values.FirstOrDefault(v => v.ConversationId == conversation).GuildId;
+            string? guild = ctx.GuildByConversation.GetValueOrDefault(conversation);
             return new MessagePlan(rowid, CorpusIds.Message(platform, native), platform, native, conversation, guild, author.IdentityId,
                 ctx.CanonicalOf(author.PersonId), new LegacyInstant(sent, TimeQuality.Exact, 0, false, false), (long)ulong.Parse(native, CultureInfo.InvariantCulture),
                 null, null, new[] { new VersionRow(1, d.Content, null) }, sent, null);

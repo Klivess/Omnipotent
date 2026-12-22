@@ -122,6 +122,9 @@ namespace Omnipotent.Services.OmniscienceV3.Storage.Legacy
 
         private sealed record LegacyPerson(string Id, string? DisplayName, string? Notes, object? CreatedAt, object? UpdatedAt, string? MergedInto, string? Tier);
 
+        /// <summary>The reason a v2 merge row is given when the importer closes it because v2 unmerged (or re-pointed) the person.</summary>
+        public const string UnmergedInV2Reason = "merged in Omniscience v2; unmerged there";
+
         private async Task ImportPersonsAsync(LegacyDatabase legacy, Context ctx, LegacyImportReport report, CancellationToken ct)
         {
             const string table = "persons";
@@ -138,19 +141,29 @@ namespace Omnipotent.Services.OmniscienceV3.Storage.Legacy
             ctx.Persons.Clear();
             foreach (var (_, p) in valid)
                 if (!ctx.PersonForgotten(p.Id)) ctx.Persons[p.Id] = p;
+            // v2's own direct links, as they are written into person_merges.
+            var v2Links = valid.ToDictionary(x => x.Row.Id,
+                x => x.Row.MergedInto == x.Row.Id || chains.DanglingLinks.Contains(x.Row.Id) ? null : x.Row.MergedInto, StringComparer.Ordinal);
 
             var tr = report.Table(table);
+            // Compared outside the writer first: nearly every tail finds nobody new or changed and leaves the writer alone.
+            PeopleInV3 seen;
+            using (var corpus = stores.Corpus.OpenRead()) seen = PeopleInV3.Load(corpus, null);
+            if (valid.Count == rows.Count && valid.All(x => ctx.PersonForgotten(x.Row.Id) || !seen.Due(x.Row.Id, NullIfBlank(x.Row.DisplayName), v2Links[x.Row.Id])))
+            {
+                KeepCanonical(ctx, seen.Canonical);
+                tr.Add(new BatchCounts(0, 0, rows.Count, 0), rows.Count);
+                return;
+            }
+
             long now = clock.NowMs;
             var counts = await stores.Corpus.WriteAsync((c, tx) =>
             {
                 var bc = new BatchCounts();
-                var existing = c.Query(tx, "SELECT person_id, display_name FROM persons", r => (r.GetString(0), r.GetStringOrNull(1)))
-                    .ToDictionary(x => x.Item1, x => x.Item2, StringComparer.Ordinal);
-                var openMerges = c.Query(tx, "SELECT from_person_id, into_person_id FROM person_merges WHERE undone_at_ms IS NULL",
-                        r => (r.GetString(0), r.GetString(1)))
-                    .GroupBy(x => x.Item1, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.Last().Item2, StringComparer.Ordinal);
-                var canonicalNow = c.Query(tx, "SELECT person_id, canonical_id FROM person_canonical", r => (r.GetString(0), r.GetString(1)))
-                    .ToDictionary(x => x.Item1, x => x.Item2, StringComparer.Ordinal);
+                var v3 = PeopleInV3.Load(c, tx);
+                var canonicalNow = v3.Canonical;
+                // People whose canonical id must be worked out again: new to v3, or v2 changed their merge.
+                var recompute = new HashSet<string>(StringComparer.Ordinal);
 
                 using var insertPerson = new PreparedStatement(c, tx,
                     "INSERT INTO persons(person_id, created_at_ms, display_name, is_self) VALUES($id,$c,$n,0)", "$id", "$c", "$n");
@@ -163,7 +176,7 @@ namespace Omnipotent.Services.OmniscienceV3.Storage.Legacy
                     }
                     if (ctx.PersonForgotten(p.Id)) { bc += new BatchCounts(0, 0, 1, 0); continue; } // forgotten: never brought back
                     string? name = NullIfBlank(p.DisplayName);
-                    if (!existing.TryGetValue(p.Id, out var oldName))
+                    if (!v3.Names.TryGetValue(p.Id, out var oldName))
                     {
                         insertPerson.Run(p.Id, Ms(p.CreatedAt, now), name);
                         Change(c, tx, now, ChangeKinds.PersonCreate, p.Id, p.Id, null);
@@ -177,34 +190,151 @@ namespace Omnipotent.Services.OmniscienceV3.Storage.Legacy
                     }
                     else bc += new BatchCounts(0, 0, 1, 0);
 
-                    // Merge record: v2's direct link (not the resolved root) is what Klives decided.
-                    string? target = p.MergedInto == p.Id ? null : p.MergedInto;
-                    if (target != null && !chains.DanglingLinks.Contains(p.Id))
+                    // Merge record: v2's direct link (not the resolved root) is what Klives decided there. It is applied only
+                    // when v2 changed it since the last read; merges and unmerges made in v3 are never undone or redone here.
+                    string? target = v2Links[p.Id];
+                    if (v3.MergeDue(p.Id, target))
                     {
-                        if (!openMerges.TryGetValue(p.Id, out var currentTarget) || currentTarget != target)
+                        if (c.Exec(tx, "UPDATE person_merges SET undone_at_ms=$n, reason=$r WHERE from_person_id=$f AND actor=$a AND undone_at_ms IS NULL",
+                                ("$n", now), ("$r", UnmergedInV2Reason), ("$f", p.Id), ("$a", LegacyActor)) > 0)
+                            recompute.Add(p.Id);
+                        // A person merged elsewhere in v3 keeps that merge: v3's decision is the newer one.
+                        if (target != null && !v3.MergedInV3.Contains(p.Id))
                         {
-                            if (currentTarget != null)
-                                c.Exec(tx, "UPDATE person_merges SET undone_at_ms=$n WHERE from_person_id=$f AND undone_at_ms IS NULL", ("$n", now), ("$f", p.Id));
-                            c.Exec(tx, "INSERT INTO person_merges(from_person_id, into_person_id, merged_at_ms, actor, reason) VALUES($f,$i,$t,'klives (v2)','merged in Omniscience v2')",
-                                ("$f", p.Id), ("$i", target), ("$t", Ms(p.UpdatedAt, now)));
+                            c.Exec(tx, "INSERT INTO person_merges(from_person_id, into_person_id, merged_at_ms, actor, reason) VALUES($f,$i,$t,$a,'merged in Omniscience v2')",
+                                ("$f", p.Id), ("$i", target), ("$t", Ms(p.UpdatedAt, now)), ("$a", LegacyActor));
+                            recompute.Add(p.Id);
                         }
                     }
-                    else if (openMerges.ContainsKey(p.Id))
-                    {
-                        c.Exec(tx, "UPDATE person_merges SET undone_at_ms=$n WHERE from_person_id=$f AND undone_at_ms IS NULL", ("$n", now), ("$f", p.Id));
-                    }
-
-                    string root = ctx.CanonicalOf(p.Id)!;
-                    if (!canonicalNow.TryGetValue(p.Id, out var currentRoot) || currentRoot != root)
-                    {
-                        c.Exec(tx, "INSERT INTO person_canonical(person_id, canonical_id) VALUES($p,$c) ON CONFLICT(person_id) DO UPDATE SET canonical_id=excluded.canonical_id",
-                            ("$p", p.Id), ("$c", root));
-                        if (currentRoot != null || root != p.Id) Change(c, tx, now, ChangeKinds.PersonMerge, p.Id, root, null);
-                    }
+                    if (!canonicalNow.ContainsKey(p.Id)) recompute.Add(p.Id);
                 }
+
+                if (recompute.Count > 0) WriteCanonical(c, tx, ctx, v2Links, recompute, canonicalNow, now);
+                KeepCanonical(ctx, canonicalNow);
                 return bc;
             }, ct).ConfigureAwait(false);
             tr.Add(counts, rows.Count);
+        }
+
+        private static void KeepCanonical(Context ctx, Dictionary<string, string> canonicalNow)
+        {
+            ctx.CanonicalInV3.Clear();
+            foreach (var (person, canonical) in canonicalNow) ctx.CanonicalInV3[person] = canonical;
+        }
+
+        /// <summary>v3's people, their merges and canonical ids, as v2's persons are compared with them.</summary>
+        private sealed class PeopleInV3
+        {
+            /// <summary>Person id → display name.</summary>
+            public Dictionary<string, string?> Names { get; private init; } = null!;
+            public Dictionary<string, string> Canonical { get; private init; } = null!;
+            /// <summary>People with an open merge that was made in v3.</summary>
+            public HashSet<string> MergedInV3 { get; private init; } = null!;
+            /// <summary>People with an open merge that came from v2.</summary>
+            private HashSet<string> MergedByV2 { get; init; } = null!;
+            /// <summary>What v2 said about a person the last time it was read: its own newest merge row (by actor). One this importer
+            /// closed because v2 unmerged (<see cref="UnmergedInV2Reason"/>) says "not merged"; any other closed one was undone in v3.</summary>
+            private Dictionary<string, string?> SaidByV2 { get; init; } = null!;
+
+            public static PeopleInV3 Load(SqliteConnection c, SqliteTransaction? tx)
+            {
+                var merges = c.Query(tx, "SELECT from_person_id, into_person_id, actor, reason, undone_at_ms FROM person_merges ORDER BY merge_id",
+                    r => (From: r.GetString(0), Into: r.GetString(1), ByV2: r.GetString(2) == LegacyActor, Reason: r.GetStringOrNull(3), Open: r.IsDBNull(4)));
+                return new PeopleInV3
+                {
+                    Names = c.Query(tx, "SELECT person_id, display_name FROM persons", r => (r.GetString(0), r.GetStringOrNull(1)))
+                        .ToDictionary(x => x.Item1, x => x.Item2, StringComparer.Ordinal),
+                    Canonical = c.Query(tx, "SELECT person_id, canonical_id FROM person_canonical", r => (r.GetString(0), r.GetString(1)))
+                        .ToDictionary(x => x.Item1, x => x.Item2, StringComparer.Ordinal),
+                    MergedInV3 = merges.Where(m => !m.ByV2 && m.Open).Select(m => m.From).ToHashSet(StringComparer.Ordinal),
+                    MergedByV2 = merges.Where(m => m.ByV2 && m.Open).Select(m => m.From).ToHashSet(StringComparer.Ordinal),
+                    SaidByV2 = merges.Where(m => m.ByV2).GroupBy(m => m.From, StringComparer.Ordinal)
+                        .ToDictionary(g => g.Key, g => g.Last() is var m && !m.Open && m.Reason == UnmergedInV2Reason ? null : g.Last().Into, StringComparer.Ordinal),
+                };
+            }
+
+            /// <summary>v2 changed whom it merged this person into since the last read, and v3 has something to change for it.</summary>
+            public bool MergeDue(string id, string? target) =>
+                target != SaidByV2.GetValueOrDefault(id) && (MergedByV2.Contains(id) || (target != null && !MergedInV3.Contains(id)));
+
+            public bool Due(string id, string? name, string? target) =>
+                !Names.TryGetValue(id, out var known) || known != name || !Canonical.ContainsKey(id) || MergeDue(id, target);
+        }
+
+        /// <summary>
+        /// Works out the canonical id of everyone connected to <paramref name="seeds"/> (by an open merge or a shared canonical
+        /// id) and writes the ones that changed. Where the open merges among them are exactly v2's own links, v2's resolution
+        /// stands (its cycles included); once v3 has merged or unmerged any of them, the open merges are replayed in order, as
+        /// an unmerge does, so what Klives decided in v3 is kept.
+        /// </summary>
+        private static void WriteCanonical(SqliteConnection c, SqliteTransaction tx, Context ctx, IReadOnlyDictionary<string, string?> v2Links, HashSet<string> seeds,
+            Dictionary<string, string> canonicalNow, long now)
+        {
+            var open = c.Query(tx, "SELECT from_person_id, into_person_id, actor FROM person_merges WHERE undone_at_ms IS NULL ORDER BY merged_at_ms, merge_id",
+                r => (From: r.GetString(0), Into: r.GetString(1), Actor: r.GetString(2)));
+            var links = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+            var mergesFrom = new Dictionary<string, List<int>>(StringComparer.Ordinal);
+            void Link(string a, string b)
+            {
+                if (a == b) return;
+                if (!links.TryGetValue(a, out var la)) links[a] = la = new List<string>();
+                la.Add(b);
+                if (!links.TryGetValue(b, out var lb)) links[b] = lb = new List<string>();
+                lb.Add(a);
+            }
+            for (int i = 0; i < open.Count; i++)
+            {
+                Link(open[i].From, open[i].Into);
+                if (!mergesFrom.TryGetValue(open[i].From, out var list)) mergesFrom[open[i].From] = list = new List<int>();
+                list.Add(i);
+            }
+            foreach (var (person, canonical) in canonicalNow) Link(person, canonical);
+
+            var done = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var seed in seeds)
+            {
+                if (!done.Add(seed)) continue;
+                var component = new List<string> { seed };
+                for (int k = 0; k < component.Count; k++)
+                    if (links.TryGetValue(component[k], out var next))
+                        foreach (var n in next)
+                            if (done.Add(n)) component.Add(n);
+                var members = component.ToHashSet(StringComparer.Ordinal);
+                var merges = component.SelectMany(p => mergesFrom.GetValueOrDefault(p) ?? new List<int>()).Where(i => members.Contains(open[i].Into)).Order().Select(i => open[i]).ToList();
+
+                var openTarget = merges.GroupBy(m => m.From, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.Count() == 1 ? g.First().Into : null, StringComparer.Ordinal);
+                bool asV2Says = merges.All(m => m.Actor == LegacyActor)
+                                && component.All(p => openTarget.TryGetValue(p, out var into) ? into != null && v2Links.GetValueOrDefault(p) == into : v2Links.GetValueOrDefault(p) == null);
+                Func<string, string> rootOf;
+                if (asV2Says) rootOf = p => ctx.Canonical.GetValueOrDefault(p, p);
+                else
+                {
+                    var parent = component.ToDictionary(p => p, p => p, StringComparer.Ordinal);
+                    string Find(string p)
+                    {
+                        while (parent[p] != p) p = parent[p];
+                        return p;
+                    }
+                    foreach (var m in merges)
+                    {
+                        string from = Find(m.From), into = Find(m.Into);
+                        if (from != into) parent[from] = into;
+                    }
+                    rootOf = Find;
+                }
+
+                foreach (var person in component)
+                {
+                    if (ctx.PersonForgotten(person)) continue;
+                    string root = rootOf(person);
+                    canonicalNow.TryGetValue(person, out var current);
+                    if (current == root) continue;
+                    c.Exec(tx, "INSERT INTO person_canonical(person_id, canonical_id) VALUES($p,$c) ON CONFLICT(person_id) DO UPDATE SET canonical_id=excluded.canonical_id",
+                        ("$p", person), ("$c", root));
+                    canonicalNow[person] = root;
+                    if (current != null || root != person) Change(c, tx, now, ChangeKinds.PersonMerge, person, root, null);
+                }
+            }
         }
 
         // ── identities and their names ───────────────────────────────────────────
@@ -217,6 +347,16 @@ namespace Omnipotent.Services.OmniscienceV3.Storage.Legacy
         private async Task ImportIdentitiesAsync(LegacyDatabase legacy, Context ctx, LegacyImportReport report, Func<LegacyProgress, Task>? progress, CancellationToken ct)
         {
             const string table = "platform_identities";
+            // Alternative names after the cursor: v2 only ever adds rows (its upsert keeps the row and its first sighting).
+            // Read before the identities, so every name read belongs to an identity that is read too.
+            const string altTable = "identity_alt_names";
+            long altCursor = Cursor(altTable);
+            var altNames = legacy.HasTable(altTable)
+                ? legacy.Connection.Query(null, $"SELECT rowid, identity_id, alt_name, {legacy.ColumnOrNull(altTable, "source")}, {legacy.ColumnOrNull(altTable, "first_seen")} FROM {altTable} WHERE rowid > $c ORDER BY rowid",
+                    r => (Rowid: r.GetInt64(0), Identity: r.Text(1) ?? "", Name: r.Text(2), Source: r.Text(3), FirstSeen: r.Raw(4)), ("$c", altCursor))
+                : new List<(long Rowid, string Identity, string? Name, string? Source, object? FirstSeen)>();
+            long altLast = altNames.Count == 0 ? altCursor : altNames[^1].Rowid;
+            ctx.ParticipantsUpTo = legacy.MaxRowid("conversation_participants");
             var rows = ReadAll(legacy, table,
                 $"identity_id, person_id, platform, platform_user_id, {legacy.ColumnOrNull(table, "platform_username")}, {legacy.ColumnOrNull(table, "display_name")}, " +
                 $"{legacy.ColumnOrNull(table, "bio")}, {legacy.ColumnOrNull(table, "first_seen")}, {legacy.ColumnOrNull(table, "last_seen")}",
@@ -248,20 +388,44 @@ namespace Omnipotent.Services.OmniscienceV3.Storage.Legacy
             var historyByIdentity = history.GroupBy(h => h.IdentityId, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.ToList(), StringComparer.Ordinal);
             long historyLast = history.Count == 0 ? historyCursor : history[^1].Rowid;
 
-            var altNames = legacy.HasTable("identity_alt_names")
-                ? legacy.Connection.Query(null, $"SELECT identity_id, alt_name, {legacy.ColumnOrNull("identity_alt_names", "source")}, {legacy.ColumnOrNull("identity_alt_names", "first_seen")} FROM identity_alt_names",
-                    r => (Identity: r.Text(0) ?? "", Name: r.Text(1), Source: r.Text(2), FirstSeen: r.Raw(3)))
-                : new List<(string Identity, string? Name, string? Source, object? FirstSeen)>();
+            // Which names v3 has open, read outside the writer: the tail runs every two minutes and must not probe every
+            // identity's names while it holds the one corpus writer.
+            // For the same reason the rows are compared here, and only new and changed ones go to the writer.
+            const string identitySql = "SELECT identity_id, person_id, first_seen_ms, last_seen_ms FROM identities";
+            static (string Id, string Person, long First, long Last) ReadIdentity(SqliteDataReader r) => (r.GetString(0), r.GetString(1), r.GetInt64(2), r.GetInt64(3));
+            long now = clock.NowMs;
+            HashSet<(string Identity, string Kind)> openNames;
+            List<(long Rowid, LegacyIdentity Row)> pending;
+            bool selfDue;
+            using (var corpus = stores.Corpus.OpenRead())
+            {
+                openNames = corpus.Query(null, "SELECT identity_id, name_kind FROM identity_names WHERE valid_to_ms IS NULL AND name_kind IN ('username','display','bio')",
+                    r => (r.GetString(0), r.GetString(1))).ToHashSet();
+                var seen = corpus.Query(null, identitySql, ReadIdentity).ToDictionary(x => x.Id, StringComparer.Ordinal);
+                bool Due(LegacyIdentity i)
+                {
+                    if (ctx.ForgottenIdentities.Contains(i.Id)) return false; // forgotten: no row, no quarantine
+                    if (!ctx.Identities.TryGetValue(i.Id, out var mapped) || !seen.TryGetValue(mapped.IdentityId, out var cur)) return true;
+                    long first = Ms(i.FirstSeen, now);
+                    return cur.Person != i.PersonId || first < cur.First || Math.Max(first, Ms(i.LastSeen, first)) > cur.Last || historyByIdentity.ContainsKey(i.Id)
+                           || new[] { ("username", i.Username), ("display", i.DisplayName), ("bio", i.Bio) }.Any(n => NullIfBlank(n.Item2) != null && !openNames.Contains((mapped.IdentityId, n.Item1)));
+                }
+                pending = rows.Where(x => Due(x.Row)).ToList();
+                selfDue = ctx.SelfIdentities.Any(self => seen.TryGetValue(self, out var i)
+                    && corpus.Scalar<long>(null, "SELECT COUNT(*) FROM persons WHERE person_id IN ($p,$r) AND is_self=0", ("$p", i.Person), ("$r", ctx.CanonicalOf(i.Person))) > 0);
+            }
 
             var tr = report.Table(table);
             var htr = report.Table(historyTable);
-            long now = clock.NowMs;
+            var unchanged = new BatchCounts(0, 0, rows.Count - pending.Count, 0);
+            if (pending.Count == 0 && history.Count == 0 && altNames.Count == 0 && !selfDue)
+            {
+                tr.Add(unchanged, rows.Count);
+                return;
+            }
             var counts = await stores.Corpus.WriteAsync((c, tx) =>
             {
-                var bc = new BatchCounts();
-                var existing = c.Query(tx, "SELECT identity_id, person_id, first_seen_ms, last_seen_ms FROM identities",
-                        r => (Id: r.GetString(0), Person: r.GetString(1), First: r.GetInt64(2), Last: r.GetInt64(3)))
-                    .ToDictionary(x => x.Id, StringComparer.Ordinal);
+                var bc = unchanged;
                 using var insertIdentity = new PreparedStatement(c, tx,
                     "INSERT INTO identities(identity_id, platform, platform_user_id, person_id, kind, first_seen_ms, last_seen_ms) VALUES($id,$p,$u,$person,'user',$f,$l)",
                     "$id", "$p", "$u", "$person", "$f", "$l");
@@ -272,9 +436,8 @@ namespace Omnipotent.Services.OmniscienceV3.Storage.Legacy
                     "INSERT OR IGNORE INTO identity_avatars(identity_id, avatar_hash, valid_from_ms, valid_to_ms) VALUES($id,$h,$f,$t)",
                     "$id", "$h", "$f", "$t");
 
-                foreach (var (rowid, i) in rows)
+                foreach (var (rowid, i) in pending)
                 {
-                    if (ctx.ForgottenIdentities.Contains(i.Id)) { bc += new BatchCounts(0, 0, 1, 0); continue; } // forgotten: no row, no quarantine
                     if (string.IsNullOrWhiteSpace(i.Id) || string.IsNullOrWhiteSpace(i.Platform) || string.IsNullOrWhiteSpace(i.PlatformUserId) || string.IsNullOrWhiteSpace(i.PersonId))
                     {
                         if (Quarantine(c, tx, table, rowid.ToString(), "identity without platform, user id or person", i, now)) bc += new BatchCounts(0, 0, 0, 1);
@@ -287,7 +450,8 @@ namespace Omnipotent.Services.OmniscienceV3.Storage.Legacy
                     historyByIdentity.TryGetValue(i.Id, out var changes);
                     changes ??= new List<LegacyHistory>();
 
-                    if (!existing.TryGetValue(v3Id, out var cur))
+                    var cur = c.Query(tx, identitySql + " WHERE identity_id=$id", ReadIdentity, ("$id", v3Id)).FirstOrDefault();
+                    if (cur.Id == null)
                     {
                         insertIdentity.Run(v3Id, platform, i.PlatformUserId!.Trim(), personId, first, last);
                         foreach (var (kind, current) in new[] { ("username", i.Username), ("display", i.DisplayName), ("bio", i.Bio) })
@@ -335,6 +499,8 @@ namespace Omnipotent.Services.OmniscienceV3.Storage.Legacy
                     foreach (var (kind, current) in new[] { ("username", i.Username), ("display", i.DisplayName), ("bio", i.Bio) })
                     {
                         if (NullIfBlank(current) is not { } value) continue;
+                        // Only a change just applied above can have closed an open name.
+                        if (changes.Count == 0 && openNames.Contains((v3Id, kind))) continue;
                         bool hasOpen = c.Scalar<long>(tx, "SELECT COUNT(*) FROM identity_names WHERE identity_id=$id AND name_kind=$k AND valid_to_ms IS NULL",
                             ("$id", v3Id), ("$k", kind)) > 0;
                         if (!hasOpen) { insertName.Run(v3Id, kind, value, first, null); changed = true; }
@@ -352,7 +518,7 @@ namespace Omnipotent.Services.OmniscienceV3.Storage.Legacy
                 {
                     if (!ctx.Identities.TryGetValue(a.Identity, out var ident) || NullIfBlank(a.Name) is not { } alt) continue;
                     string kind = "alt:" + (NullIfBlank(a.Source) ?? "unknown");
-                    long from = Ms(a.FirstSeen, existing.TryGetValue(ident.IdentityId, out var e) ? e.First : now);
+                    long from = MsOrNull(a.FirstSeen) ?? c.Scalar<long?>(tx, "SELECT first_seen_ms FROM identities WHERE identity_id=$id", ("$id", ident.IdentityId)) ?? now;
                     insertName.Run(ident.IdentityId, kind, alt, from, null);
                 }
 
@@ -366,6 +532,7 @@ namespace Omnipotent.Services.OmniscienceV3.Storage.Legacy
                 }
 
                 SaveCursor(c, tx, historyTable, historyLast, history.Count, 0, now);
+                SaveCursor(c, tx, altTable, altLast, altNames.Count, 0, now);
                 return bc;
             }, ct).ConfigureAwait(false);
             tr.Add(counts, rows.Count);

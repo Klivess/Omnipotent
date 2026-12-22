@@ -73,7 +73,7 @@ namespace Omnipotent.Services.OmniscienceV3.Storage.Legacy
                 string dir = Context.Stores.Paths.LegacySnapshots;
                 RemoveOldSnapshots(dir);
                 Context.Log($"[OmniscienceV3] taking a snapshot of the v2 database for the initial import ({livePath}).");
-                string snapshot = await LegacyDatabase.SnapshotAsync(livePath, dir, Context.Clock, job.Cancellation).ConfigureAwait(false);
+                string snapshot = await LegacyDatabase.SnapshotAsync(livePath, dir, Context.Clock, job.Cancellation, Progress).ConfigureAwait(false);
                 try
                 {
                     using (var db = LegacyDatabase.OpenReadOnly(snapshot))
