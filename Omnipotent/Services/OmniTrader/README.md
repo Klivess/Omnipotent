@@ -961,6 +961,11 @@ calendar day including quiet ones, with the running total), `PnLDistribution` an
 is one point — nothing is grouped or summed. `Points` is empty and every figure null rather than
 fabricated when nothing has been recorded: a firm whose value has never been measured is not a firm
 worth £0.
+`Controls` (safe mode and kill switches) is read when the request arrives; everything else is as of
+`AsOfUtc`. The overview and the risk page share one valuation of the firm per refresh.
+
+**`markets`** rows annualise volatility by the bars their interval and market have in a year, and find
+`ChangePercent24h` by time, so an exchange listing is measured against the session before.
 
 **`markets`** rows carry `Spark`, ~48 downsampled closes. The downsampler keeps each bucket's extreme
 in the direction the bucket moved, so a spike survives rather than being averaged flat, and the final

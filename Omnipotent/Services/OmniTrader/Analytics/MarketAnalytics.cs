@@ -1,4 +1,5 @@
 using Omnipotent.Services.OmniTrader.Contracts;
+using Omnipotent.Services.OmniTrader.MarketData;
 using Omnipotent.Services.OmniTrader.Strategy;
 
 namespace Omnipotent.Services.OmniTrader.Analytics
@@ -19,11 +20,16 @@ namespace Omnipotent.Services.OmniTrader.Analytics
         private static IList<OHLCCandle> AsList(IReadOnlyList<OHLCCandle> candles)
             => candles as IList<OHLCCandle> ?? candles.ToList();
 
+        /// <summary>Annualisation for daily bars of a 24/7 market, assumed when the caller does not say.
+        /// Any other series must pass its own <see cref="CandleClock.BarsPerYear"/>.</summary>
+        private const double DailyBarsPerYear = 365;
+
         // ── regime ────────────────────────────────────────────────────────────────
 
         /// <summary>Classify the regime from trend slope versus realized volatility. A market that is
         /// moving but whose move is small relative to its noise is range-bound, not trending.</summary>
-        public static RegimeReading ClassifyRegime(IReadOnlyList<OHLCCandle> candles, int lookback = 100)
+        public static RegimeReading ClassifyRegime(IReadOnlyList<OHLCCandle> candles, int lookback = 100,
+            double barsPerYear = DailyBarsPerYear)
         {
             if (candles.Count < 20)
                 return new RegimeReading { Regime = MarketRegime.Unknown, Confidence = 0, Detail = "insufficient history" };
@@ -35,12 +41,12 @@ namespace Omnipotent.Services.OmniTrader.Analytics
                 return new RegimeReading { Regime = MarketRegime.Unknown, Confidence = 0, Detail = "invalid prices" };
 
             decimal change = (last - first) / first;
-            double vol = RealizedVolatility(candles, n);
+            double vol = RealizedVolatility(candles, n, barsPerYear);
             decimal ma = Indicators.SMA(AsList(candles), Math.Min(50, n - 1), candles.Count - 1);
             bool aboveMa = last > ma;
 
             // Signal-to-noise: the move measured against what the market normally does over the window.
-            double noise = Math.Max(vol * Math.Sqrt(n / 252.0), 1e-9);
+            double noise = Math.Max(vol * Math.Sqrt(n / barsPerYear), 1e-9);
             double ratio = Math.Abs((double)change) / noise;
 
             MarketRegime regime;
@@ -62,7 +68,8 @@ namespace Omnipotent.Services.OmniTrader.Analytics
         }
 
         /// <summary>Annualised realized volatility from close-to-close log returns.</summary>
-        public static double RealizedVolatility(IReadOnlyList<OHLCCandle> candles, int lookback = 30)
+        public static double RealizedVolatility(IReadOnlyList<OHLCCandle> candles, int lookback = 30,
+            double barsPerYear = DailyBarsPerYear)
         {
             int n = Math.Min(lookback, candles.Count - 1);
             if (n < 2) return 0;
@@ -76,14 +83,15 @@ namespace Omnipotent.Services.OmniTrader.Analytics
             }
             double mean = returns.Average();
             double variance = returns.Sum(r => (r - mean) * (r - mean)) / Math.Max(1, n - 1);
-            return Math.Sqrt(variance) * Math.Sqrt(365);
+            return Math.Sqrt(variance) * Math.Sqrt(barsPerYear);
         }
 
         // ── momentum ──────────────────────────────────────────────────────────────
 
         /// <summary>Risk-adjusted momentum: the lookback return with an optional recency skip,
         /// divided by realized volatility so instruments of different volatility rank comparably.</summary>
-        public static decimal MomentumScore(IReadOnlyList<OHLCCandle> candles, int lookback = 30, int skip = 1, bool riskAdjusted = true)
+        public static decimal MomentumScore(IReadOnlyList<OHLCCandle> candles, int lookback = 30, int skip = 1, bool riskAdjusted = true,
+            double barsPerYear = DailyBarsPerYear)
         {
             if (candles.Count < lookback + skip + 1) return 0m;
             int endIndex = candles.Count - 1 - skip;
@@ -95,14 +103,15 @@ namespace Omnipotent.Services.OmniTrader.Analytics
             decimal raw = (to - from) / from;
             if (!riskAdjusted) return raw * 100m;
 
-            double vol = RealizedVolatility(candles, lookback);
+            double vol = RealizedVolatility(candles, lookback, barsPerYear);
             return vol <= 0 ? raw * 100m : raw * 100m / (decimal)Math.Max(vol, 0.01);
         }
 
         /// <summary>Rank instruments by momentum. Returns descending, so index 0 is the strongest.</summary>
         public static List<(string InstrumentId, decimal Score)> RankByMomentum(
-            IReadOnlyDictionary<string, IReadOnlyList<OHLCCandle>> series, int lookback = 30, int skip = 1)
-            => series.Select(kv => (kv.Key, MomentumScore(kv.Value, lookback, skip)))
+            IReadOnlyDictionary<string, IReadOnlyList<OHLCCandle>> series, int lookback = 30, int skip = 1,
+            double barsPerYear = DailyBarsPerYear)
+            => series.Select(kv => (kv.Key, MomentumScore(kv.Value, lookback, skip, barsPerYear: barsPerYear)))
                      .OrderByDescending(x => x.Item2)
                      .ToList();
 
@@ -180,13 +189,16 @@ namespace Omnipotent.Services.OmniTrader.Analytics
         // ── multi-timeframe alignment ─────────────────────────────────────────────
 
         /// <summary>Agreement across timeframes: +1 when every supplied series trends the same way,
-        /// 0 when they cancel out. Series are keyed by their timeframe label.</summary>
-        public static AlignmentReading AnalyseAlignment(IReadOnlyDictionary<string, IReadOnlyList<OHLCCandle>> byTimeframe, int lookback = 50)
+        /// 0 when they cancel out. Series are keyed by their timeframe label ("OneHour", "1h"), which
+        /// also decides how each one is annualised.</summary>
+        public static AlignmentReading AnalyseAlignment(IReadOnlyDictionary<string, IReadOnlyList<OHLCCandle>> byTimeframe, int lookback = 50,
+            bool continuousMarket = true)
         {
             var votes = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             foreach (var (label, candles) in byTimeframe)
             {
-                var regime = ClassifyRegime(candles, lookback);
+                var regime = ClassifyRegime(candles, lookback,
+                    CandleClock.BarsPerYear(CandleClock.Parse(label) ?? TimeInterval.OneDay, continuousMarket));
                 votes[label] = regime.Regime switch
                 {
                     MarketRegime.TrendingUp => 1,

@@ -1,16 +1,19 @@
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
+using Omnipotent.Services.KliveAPI.Caching;
 using Omnipotent.Services.OmniTrader.Contracts;
 using Omnipotent.Services.OmniTrader.Ops;
+using Omnipotent.Services.OmniTrader.Persistence;
+using Omnipotent.Services.OmniTrader.Portfolio;
 using System.Threading;
 
 namespace Omnipotent.Services.OmniTrader.Api
 {
     /// <summary>
-    /// The overview can spend many seconds waiting on market data and repositories. Build
-    /// every supported trend window once on a worker, then let requests read only a
-    /// serialized, immutable snapshot. A failed refresh leaves the last good snapshot
-    /// available until its age limit; it never starts work from an HTTP request.
+    /// The overview can spend many seconds waiting on market data and repositories. A worker
+    /// builds it, and requests read only an immutable snapshot plus the firm's current controls,
+    /// all from memory. A trend window other than the default is worked out the first time it
+    /// is asked for. A failed refresh leaves the last good snapshot available until its age limit.
     /// </summary>
     public sealed partial class FirmRoutes
     {
@@ -19,6 +22,11 @@ namespace Omnipotent.Services.OmniTrader.Api
         private FirmOverviewSnapshots? overviewSnapshots;
         private int overviewLoopStarted;
         private CancellationToken overviewLifetimeToken;
+        private readonly SemaphoreSlim overviewRefreshRequested = new(0, 1);
+        private readonly SharedPortfolioView sharedPortfolio = new();
+        /// <summary>The last year of firm value, oldest first. Replaced, never changed in place:
+        /// published snapshots keep reading the array they were built with.</summary>
+        private FirmValueTrendPoint[] valueHistory = Array.Empty<FirmValueTrendPoint>();
 
         private string OverviewSnapshotPath => Path.Combine(
             Path.GetDirectoryName(parent.Db.DbPath)!, "firm-overview-snapshot.json");
@@ -30,7 +38,24 @@ namespace Omnipotent.Services.OmniTrader.Api
             if (Volatile.Read(ref overviewLoopStarted) == 0 || overviewLifetimeToken.IsCancellationRequested)
                 return null;
             var snapshot = Volatile.Read(ref overviewSnapshots);
-            return snapshot?.GetBody(trendDays, DateTime.UtcNow, OverviewMaxAge);
+            string? body = snapshot?.GetBody(trendDays, DateTime.UtcNow, OverviewMaxAge);
+            if (body == null) return null;
+
+            // Safe mode and kill switches act at once, so they are read now and not as of the snapshot.
+            CacheDeps.MarkUncacheable("live firm controls");
+            return FirmOverviewSnapshots.AddField(body, "Controls", JsonConvert.SerializeObject(new
+            {
+                Firm.Emergency.SafeModeActive,
+                Firm.Emergency.SafeModeReason,
+                Firm.Emergency.SafeModeSinceUtc,
+                KillSwitches = Firm.Emergency.Active.Select(k => new { k.Key, k.Reason, k.TriggeredBy, k.TriggeredUtc, k.Automatic })
+            }, JsonSettings));
+        }
+
+        private void RequestOverviewRefresh()
+        {
+            try { overviewRefreshRequested.Release(); }
+            catch (SemaphoreFullException) { /* a refresh is already queued */ }
         }
 
         private void LoadOverviewSnapshotFromDisk()
@@ -78,7 +103,7 @@ namespace Omnipotent.Services.OmniTrader.Api
                     await parent.ServiceLogError(ex, "Firm overview snapshot refresh failed");
                 }
 
-                try { await Task.Delay(OverviewRefreshDelay, cancellationToken); }
+                try { await overviewRefreshRequested.WaitAsync(OverviewRefreshDelay, cancellationToken); }
                 catch (OperationCanceledException) { break; }
             }
         }
@@ -87,25 +112,24 @@ namespace Omnipotent.Services.OmniTrader.Api
         {
             // Age the snapshot from the first account observation, not from the
             // end of several potentially slow venue and repository calls.
-            DateTime asOf = DateTime.UtcNow;
-            var portfolio = await Firm.Portfolio.BuildAsync(cancellationToken);
+            var portfolio = await sharedPortfolio.GetAsync(Firm.Portfolio.BuildAsync, cancellationToken);
+            DateTime asOf = portfolio.AsOfUtc;
             var health = await Firm.Health.EvaluateAsync(cancellationToken);
             var alerts = await Firm.Alerts.ListAsync(openOnly: true, limit: 50, ct: cancellationToken);
             var awaiting = await Firm.OrderRepo.ListAwaitingApprovalAsync(cancellationToken);
             var unknown = await Firm.OrderRepo.ListUnknownAsync(cancellationToken);
             var breaks = await Firm.Reconciliation.ListOpenBreaksAsync(cancellationToken);
             var deployments = await parent.DeploymentRepo.ListAllAsync(cancellationToken);
-            var history = await Firm.Portfolio.ValueSeriesAsync(asOf.AddDays(-365), cancellationToken);
+            // The whole year is read once; after that only the points added since.
+            DateTime historyFrom = valueHistory.Length > 0 ? valueHistory[^1].Ts : asOf.AddDays(-365);
+            valueHistory = AppendHistory(valueHistory,
+                await Firm.Portfolio.ValueSeriesAsync(historyFrom, cancellationToken), asOf.AddDays(-365));
+            var history = valueHistory;
             cancellationToken.ThrowIfCancellationRequested();
-            var orderedHistory = history
-                .Select(p => new FirmValueTrendPoint { Ts = p.Ts, Value = p.TotalValue })
-                .OrderBy(p => p.Ts)
-                .ToArray();
 
-            // Convert the common fields just once. This freezes enumerables and mutable
+            // Serialise the common fields just once. This freezes enumerables and mutable
             // firm state at the same instant for every trendDays variant.
-            var serializer = JsonSerializer.Create(JsonSettings);
-            JObject shared = JObject.FromObject(new
+            string shared = JsonConvert.SerializeObject(new
             {
                 AsOfUtc = asOf,
                 Portfolio = new
@@ -136,13 +160,6 @@ namespace Omnipotent.Services.OmniTrader.Api
                     RealizedPnLToday = portfolio.SimulatedRealizedPnLToday
                 },
                 Health = new { health.TradingPermitted, health.Summary, health.Blockers },
-                Controls = new
-                {
-                    Firm.Emergency.SafeModeActive,
-                    Firm.Emergency.SafeModeReason,
-                    Firm.Emergency.SafeModeSinceUtc,
-                    KillSwitches = Firm.Emergency.Active.Select(k => new { k.Key, k.Reason, k.TriggeredBy, k.TriggeredUtc, k.Automatic })
-                },
                 Exceptions = new
                 {
                     AwaitingApproval = awaiting.Count,
@@ -166,21 +183,35 @@ namespace Omnipotent.Services.OmniTrader.Api
                     Total = parent.StrategyRegistry.All.Count,
                     Running = deployments.Count(d => d.Status == DeploymentStatus.Running),
                     Deployments = deployments.Count
-                },
-                Trend = (FirmValueTrend?)null
-            }, serializer);
+                }
+            }, JsonSettings);
+
+            string BuildBody(int days) => FirmOverviewSnapshots.AddField(shared, "Trend",
+                JsonConvert.SerializeObject(BuildValueTrendFromOrdered(history,
+                    FirstHistoryPointAtOrAfter(history, asOf.AddDays(-days)), days, asOf), JsonSettings));
 
             var bodies = new string?[366];
-            for (int days = 1; days <= 365; days++)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                DateTime from = asOf.AddDays(-days);
-                int start = FirstHistoryPointAtOrAfter(orderedHistory, from);
-                shared["Trend"] = JToken.FromObject(
-                    BuildValueTrendFromOrdered(orderedHistory, start, days, asOf), serializer);
-                bodies[days] = shared.ToString(Formatting.None);
-            }
-            return new FirmOverviewSnapshots(asOf, bodies);
+            bodies[FirmOverviewSnapshots.DefaultTrendDays] = BuildBody(FirmOverviewSnapshots.DefaultTrendDays);
+            return new FirmOverviewSnapshots(asOf, bodies, BuildBody);
+        }
+
+        /// <summary>
+        /// The history with the points newer than its last one added and those before
+        /// <paramref name="oldest"/> dropped. The same array comes back when nothing is new, which is
+        /// most refreshes: points are recorded minutes apart.
+        /// </summary>
+        internal static FirmValueTrendPoint[] AppendHistory(FirmValueTrendPoint[] history,
+            List<FirmValuePoint> read, DateTime oldest)
+        {
+            DateTime last = history.Length > 0 ? history[^1].Ts : DateTime.MinValue;
+            var added = read
+                .Where(p => p.Ts > last)
+                .Select(p => new FirmValueTrendPoint { Ts = p.Ts, Value = p.TotalValue })
+                .OrderBy(p => p.Ts)
+                .ToArray();
+            if (added.Length == 0) return history;
+            int start = FirstHistoryPointAtOrAfter(history, oldest);
+            return history.Skip(start).Concat(added).ToArray();
         }
 
         private static int FirstHistoryPointAtOrAfter(IReadOnlyList<FirmValueTrendPoint> points, DateTime from)
@@ -196,22 +227,72 @@ namespace Omnipotent.Services.OmniTrader.Api
         }
     }
 
+    /// <summary>
+    /// One valuation of the firm, read by both the overview and the risk worker. Each used to value
+    /// the firm for itself on the same cadence, so every private account call was made twice.
+    /// </summary>
+    internal sealed class SharedPortfolioView
+    {
+        // Shorter than either worker's delay, so no worker ever sees its own last view again. Counted
+        // from the end of the build: slow venues can make one take longer than this by itself, and the
+        // caller that waited for it must still get it.
+        private static readonly TimeSpan ReuseFor = TimeSpan.FromSeconds(10);
+        private readonly TimeProvider clock;
+        private readonly SemaphoreSlim gate = new(1, 1);
+        private FirmPortfolioView? current;
+        private long builtAt;
+        private long notBeforeTicks;
+
+        public SharedPortfolioView(TimeProvider? clock = null) => this.clock = clock ?? TimeProvider.System;
+
+        /// <summary>The next caller gets a valuation that started after this moment.</summary>
+        public void Invalidate() => Interlocked.Exchange(ref notBeforeTicks, DateTime.UtcNow.Ticks);
+
+        public async Task<FirmPortfolioView> GetAsync(Func<CancellationToken, Task<FirmPortfolioView>> build,
+            CancellationToken cancellationToken)
+        {
+            await gate.WaitAsync(cancellationToken);
+            try
+            {
+                if (current is { } view && view.AsOfUtc.Ticks > Interlocked.Read(ref notBeforeTicks)
+                    && clock.GetElapsedTime(builtAt) <= ReuseFor)
+                    return view;
+                current = await build(cancellationToken);
+                builtAt = clock.GetTimestamp();
+                return current;
+            }
+            finally { gate.Release(); }
+        }
+    }
+
     internal sealed class FirmOverviewSnapshots
     {
+        public const int DefaultTrendDays = 30;
         private readonly string?[] bodies;
+        private readonly Func<int, string>? buildBody;
         public DateTime AsOfUtc { get; }
 
-        public FirmOverviewSnapshots(DateTime asOfUtc, string?[] bodies)
+        /// <param name="buildBody">Makes the body of a window that <paramref name="bodies"/> leaves
+        /// empty, from data already in memory. Without it such a window is not available.</param>
+        public FirmOverviewSnapshots(DateTime asOfUtc, string?[] bodies, Func<int, string>? buildBody = null)
         {
             if (bodies.Length != 366) throw new ArgumentException("Expected trend windows 1 through 365.", nameof(bodies));
             AsOfUtc = asOfUtc;
             this.bodies = (string?[])bodies.Clone();
+            this.buildBody = buildBody;
         }
+
+        /// <summary>Append one field to a serialized, non-empty JSON object.</summary>
+        public static string AddField(string jsonObject, string name, string valueJson)
+            => string.Concat(jsonObject.AsSpan(0, jsonObject.Length - 1), $",\"{name}\":", valueJson, "}");
 
         public string? GetBody(int trendDays, DateTime nowUtc, TimeSpan maxAge)
         {
             if (trendDays is < 1 or > 365 || nowUtc - AsOfUtc > maxAge || AsOfUtc > nowUtc.AddMinutes(1)) return null;
-            return bodies[trendDays];
+            string? body = Volatile.Read(ref bodies[trendDays]);
+            if (body == null && buildBody != null)
+                Volatile.Write(ref bodies[trendDays], body = buildBody(trendDays));
+            return body;
         }
 
         public static FirmOverviewSnapshots? LoadDefault(string path, DateTime nowUtc, TimeSpan maxAge)
@@ -220,17 +301,20 @@ namespace Omnipotent.Services.OmniTrader.Api
             string body = File.ReadAllText(path);
             JObject parsed = JObject.Parse(body);
             DateTime? asOf = parsed.Value<DateTime?>("AsOfUtc");
-            if (asOf == null || parsed["Portfolio"] == null || parsed["Trend"]?.Value<int?>("WindowDays") != 30)
+            // Controls are added live to every response. A file that holds its own was written before
+            // that, and its last-known state must not be served beside the current one.
+            if (asOf == null || parsed["Portfolio"] == null || parsed["Controls"] != null
+                || parsed["Trend"]?.Value<int?>("WindowDays") != DefaultTrendDays)
                 return null;
             var bodies = new string?[366];
-            bodies[30] = body;
+            bodies[DefaultTrendDays] = body;
             var snapshot = new FirmOverviewSnapshots(asOf.Value.ToUniversalTime(), bodies);
-            return snapshot.GetBody(30, nowUtc, maxAge) == null ? null : snapshot;
+            return snapshot.GetBody(DefaultTrendDays, nowUtc, maxAge) == null ? null : snapshot;
         }
 
         public async Task SaveDefaultAsync(string path, CancellationToken cancellationToken)
         {
-            string body = bodies[30] ?? throw new InvalidOperationException("Default overview missing.");
+            string body = bodies[DefaultTrendDays] ?? throw new InvalidOperationException("Default overview missing.");
             string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
             try
             {
