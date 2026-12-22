@@ -31,7 +31,9 @@ namespace Omnipotent.Services.OmniTrader.Api
             await Get("/deploy/catalog", OmniTraderPerms.DeploymentsRead, async req =>
             {
                 Live();
-                var cache = await CatalogAsync(ParseBool(req.userParameters.Get("fresh")));
+                // A rebuild reads every candidate and studio document, so someone who can only look gets one a minute.
+                var floor = TimeSpan.FromSeconds(req.Can(OmniTraderPerms.DeploymentsManage) ? 5 : 60);
+                var cache = await CatalogAsync(ParseBool(req.userParameters.Get("fresh")), floor);
                 var deployments = await parent.DeploymentRepo.ListAllAsync();
                 var rows = cache.Rows.Select(r => r with
                 {
@@ -119,24 +121,24 @@ namespace Omnipotent.Services.OmniTrader.Api
                   || (d.Config.Origin?.CandidateId == null && DeployPlanner.BaseClass(d.StrategyClass).Equals(DeployPlanner.BaseClass(r.StrategyClass), StringComparison.OrdinalIgnoreCase))
                 : DeployPlanner.BaseClass(d.StrategyClass).Equals(DeployPlanner.BaseClass(r.StrategyClass), StringComparison.OrdinalIgnoreCase);
 
-        private async Task<CatalogCache> CatalogAsync(bool fresh)
+        private async Task<CatalogCache> CatalogAsync(bool fresh, TimeSpan floor)
         {
             var cache = catalogCache;
             if (cache != null && !fresh)
             {
                 if (DateTime.UtcNow - cache.BuiltUtc > CatalogFresh && (catalogRefresh == null || catalogRefresh.IsCompleted))
-                    catalogRefresh = Task.Run(async () => { try { await RebuildCatalogAsync(); } catch (Exception ex) { await parent.ServiceLogError(ex, "Deploy catalog rebuild failed"); } });
+                    catalogRefresh = Task.Run(async () => { try { await RebuildCatalogAsync(floor); } catch (Exception ex) { await parent.ServiceLogError(ex, "Deploy catalog rebuild failed"); } });
                 return cache;
             }
-            return await RebuildCatalogAsync();
+            return await RebuildCatalogAsync(floor);
         }
 
-        private async Task<CatalogCache> RebuildCatalogAsync()
+        private async Task<CatalogCache> RebuildCatalogAsync(TimeSpan floor)
         {
             await catalogGate.WaitAsync();
             try
             {
-                if (catalogCache != null && DateTime.UtcNow - catalogCache.BuiltUtc < TimeSpan.FromSeconds(5)) return catalogCache;
+                if (catalogCache != null && DateTime.UtcNow - catalogCache.BuiltUtc < floor) return catalogCache;
                 var sw = System.Diagnostics.Stopwatch.StartNew();
                 var candidates = parent.AlphaLab == null ? new List<AlphaCandidate>() : await parent.AlphaLab.ListCandidatesAsync(limit: 1000);
                 var studios = parent.Studio == null ? new List<StudioStrategy>() : await parent.Studio.ListAsync(limit: 1000);

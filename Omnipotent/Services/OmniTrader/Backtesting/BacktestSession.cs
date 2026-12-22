@@ -183,7 +183,7 @@ namespace Omnipotent.Services.OmniTrader.Backtesting
             var histories = new Dictionary<string, List<OHLCCandle>>(StringComparer.OrdinalIgnoreCase);
             var historyViews = new Dictionary<string, IReadOnlyList<OHLCCandle>>(StringComparer.OrdinalIgnoreCase);
 
-            TradeRecord CloseLeg(string sym, OpenLeg leg, DateTime exitTime, decimal exitPrice, decimal exitFee, string reason)
+            TradeRecord CloseLeg(string sym, OpenLeg leg, DateTime exitTime, decimal exitPrice, decimal exitFee, string reason, decimal? partQty = null)
             {
                 var h = histories.TryGetValue(sym, out var list) ? list : null;
                 int exitBar = h != null ? h.Count - 1 : leg.EntryBar;
@@ -200,6 +200,9 @@ namespace Omnipotent.Services.OmniTrader.Backtesting
                         if (adv > mae) mae = adv;
                     }
                 }
+                // Closing part of a leg takes its share of the fees paid to open it.
+                decimal qty = partQty ?? leg.EntryQty;
+                decimal entryFees = partQty.HasValue ? leg.AccruedFees * qty / leg.EntryQty : leg.AccruedFees;
                 return new TradeRecord
                 {
                     Symbol = sym,
@@ -207,9 +210,9 @@ namespace Omnipotent.Services.OmniTrader.Backtesting
                     ExitTime = exitTime,
                     EntryPrice = leg.EntryPrice!.Value,
                     ExitPrice = exitPrice,
-                    Qty = leg.EntryQty,
+                    Qty = qty,
                     IsShort = leg.EntryShort,
-                    Fees = leg.AccruedFees + exitFee,
+                    Fees = entryFees + exitFee,
                     TakeProfit = leg.TakeProfit,
                     StopLoss = leg.StopLoss,
                     BarsHeld = Math.Max(0, exitBar - leg.EntryBar),
@@ -264,13 +267,24 @@ namespace Omnipotent.Services.OmniTrader.Backtesting
                 }
                 else
                 {
-                    leg.AccruedFees += fill.Fee;
-                    if (!flatNow && leg.EntryPrice.HasValue)
+                    decimal size = flatNow ? 0m : Math.Abs(simState.Positions[sym].Qty);
+                    if (!flatNow && leg.EntryPrice.HasValue && size < leg.EntryQty)
                     {
-                        // Scaling in or out: the leg carries the running average and its largest size.
-                        var pos = simState.Positions[sym];
-                        leg.EntryPrice = pos.AveragePrice;
-                        leg.EntryQty = Math.Max(leg.EntryQty, Math.Abs(pos.Qty));
+                        // Scaling out: the part sold is a trade at this price, the rest stays open.
+                        var part = CloseLeg(sym, leg, fill.FilledUtc, fill.Price, fill.Fee, reason, leg.EntryQty - size);
+                        trades.Add(part);
+                        leg.AccruedFees -= part.Fees - fill.Fee;
+                        leg.EntryQty = size;
+                    }
+                    else
+                    {
+                        leg.AccruedFees += fill.Fee;
+                        if (!flatNow && leg.EntryPrice.HasValue)
+                        {
+                            // Scaling in: the leg carries the running average.
+                            leg.EntryPrice = simState.Positions[sym].AveragePrice;
+                            leg.EntryQty = size;
+                        }
                     }
                 }
                 try { await strategy.OnOrderFilled(fill, ct); }
@@ -417,7 +431,7 @@ namespace Omnipotent.Services.OmniTrader.Backtesting
                 if (h.Count == 0) continue;
                 trades.Add(CloseLeg(sym, leg, h[^1].Timestamp, h[^1].Close, 0m, "open"));
             }
-            trades.Sort((x, y) => x.EntryTime.CompareTo(y.EntryTime));
+            trades = trades.OrderBy(t => t.EntryTime).ThenBy(t => t.ExitTime).ToList();
 
             // Benchmark = an explicit benchmark symbol when supplied, else the single symbol / regime asset.
             string? benchSymbol = !string.IsNullOrWhiteSpace(config.Benchmark) && input.Candles.ContainsKey(config.Benchmark!)

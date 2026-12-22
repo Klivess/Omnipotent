@@ -1,5 +1,6 @@
 using Newtonsoft.Json;
 using Omnipotent.Profiles;
+using Omnipotent.Services.KliveAPI.Caching;
 using Omnipotent.Services.OmniTrader.Contracts;
 using Omnipotent.Services.OmniTrader.Strategy.Strategies;
 using System.Globalization;
@@ -58,6 +59,9 @@ namespace Omnipotent.Services.OmniTrader.Api
             {
                 string? id = req.userParameters.Get("id");
                 if (string.IsNullOrWhiteSpace(id)) { await req.ReturnResponse("Missing id", code: HttpStatusCode.BadRequest); return; }
+                // Health comes from the clock and the session's pulse, neither of which any store tracks: a
+                // cached body kept saying "ok" for exactly as long as no bar arrived.
+                CacheDeps.MarkUncacheable("deployment health");
                 var row = await parent.DeploymentRepo.GetAsync(id);
                 if (row == null) { await req.ReturnResponse("Not found", code: HttpStatusCode.NotFound); return; }
                 var orders = await parent.OrderRepo.ListByDeploymentAsync(id, 100);
@@ -129,12 +133,11 @@ namespace Omnipotent.Services.OmniTrader.Api
                 var all = await parent.DeploymentRepo.ListAllAsync();
                 var selected = all.Where(d => string.Equals(d.Mode.ToString(), mode, StringComparison.OrdinalIgnoreCase)).ToList();
 
-                var serieses = new List<List<EquityPoint>>();
-                foreach (var d in selected)
-                {
-                    var s = await parent.EquityRepo.GetSeriesAsync(d.Id);
-                    if (s.Count > 0) serieses.Add(s);
-                }
+                // Each series is thinned as it is read; the merged total is cut to as many points anyway.
+                var read = new List<EquityPoint>[selected.Count];
+                await Parallel.ForEachAsync(Enumerable.Range(0, selected.Count), new ParallelOptions { MaxDegreeOfParallelism = 4 },
+                    async (i, ct) => read[i] = await parent.EquityRepo.GetSeriesAsync(selected[i].Id, ct: ct, maxPoints: MergedEquityPoints));
+                var serieses = read.Where(s => s.Count > 0).ToList();
 
                 var total = MergeEquity(serieses);
                 await req.ReturnResponse(JsonConvert.SerializeObject(new
@@ -275,9 +278,15 @@ namespace Omnipotent.Services.OmniTrader.Api
             {
                 string? id = req.userParameters.Get("id");
                 if (string.IsNullOrWhiteSpace(id)) { await req.ReturnResponse("Missing id", code: HttpStatusCode.BadRequest); return; }
-                bool ok = await parent.SessionManager.PauseAsync(id);
+                bool mayClose = req.Can(OmniTraderPerms.OrdersPlace) || req.Can(OmniTraderPerms.RiskManage);
+                var (ok, keptPosition) = await PauseAsync(parent.SessionManager, parent.DeploymentRepo, id, mayClose);
                 if (ok) NotifyDeploymentMutation();
-                await req.ReturnResponse(JsonConvert.SerializeObject(new { Paused = ok }), code: ok ? HttpStatusCode.OK : HttpStatusCode.NotFound);
+                await req.ReturnResponse(JsonConvert.SerializeObject(new
+                {
+                    Paused = ok,
+                    KeptPosition = keptPosition,
+                    Note = keptPosition ? "Disarmed. Its Kraken position was left open: closing it needs the orders.place or risk.manage permission." : null
+                }), code: ok ? HttpStatusCode.OK : HttpStatusCode.NotFound);
             }, HttpMethod.Post, OmniTraderPerms.DeploymentsControl);
 
             await parent.RegisterRouteAsync("/api/omnitrader/deployment/resume", async req =>
@@ -397,6 +406,19 @@ namespace Omnipotent.Services.OmniTrader.Api
         }
 
         /// <summary>
+        /// Pause a deployment. Pausing a live single-symbol one also sells or buys back its Kraken position at
+        /// market, which is a real order: a caller who may not place orders only disarms it.
+        /// </summary>
+        internal static async Task<(bool Ok, bool KeptPosition)> PauseAsync(Sessions.SessionManager sessions,
+            Persistence.DeploymentRepository deployments, string id, bool mayClosePositions)
+        {
+            if (mayClosePositions || !sessions.TryGetLive(id, out var live)) return (await sessions.PauseAsync(id), false);
+            live!.Disarm();
+            await deployments.SetPausedAsync(id, DateTime.UtcNow);
+            return (true, live.GetPosition() is { Qty: not 0m });
+        }
+
+        /// <summary>
         /// Orders with what filled: quantity, average price and fees. The old drawer read Quantity, Price and
         /// Timestamp, which an order row does not have, so every line was blank.
         /// </summary>
@@ -426,6 +448,8 @@ namespace Omnipotent.Services.OmniTrader.Api
             }).ToList();
         }
 
+        private const int MergedEquityPoints = 1500;
+
         // Forward-fill merge of several equity series into a single total-value series. At each
         // distinct timestamp, every series contributes its last-known equity (0 before it starts).
         // Downsamples to keep the payload light.
@@ -451,10 +475,9 @@ namespace Omnipotent.Services.OmniTrader.Api
                 result.Add((t, sum));
             }
 
-            const int maxPoints = 1500;
-            if (result.Count > maxPoints)
+            if (result.Count > MergedEquityPoints)
             {
-                int stride = (int)Math.Ceiling(result.Count / (double)maxPoints);
+                int stride = (int)Math.Ceiling(result.Count / (double)MergedEquityPoints);
                 var sampled = new List<(DateTime, decimal)>();
                 for (int i = 0; i < result.Count; i += stride) sampled.Add(result[i]);
                 if (sampled[^1].Item1 != result[^1].Item1) sampled.Add(result[^1]); // keep the latest point

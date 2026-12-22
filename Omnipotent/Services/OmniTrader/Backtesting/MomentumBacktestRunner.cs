@@ -142,19 +142,28 @@ namespace Omnipotent.Services.OmniTrader.Backtesting
             return new PortfolioInput { Candles = candles, MarketCaps = caps, RegimeSymbol = regime };
         }
 
-        private static BacktestConfig WithMargin(BacktestConfig c, MarginSettings margin) => new()
+        internal static BacktestConfig WithMargin(BacktestConfig c, MarginSettings margin) => new()
         {
             StrategyClass = c.StrategyClass,
             Coin = c.Coin,
             Currency = c.Currency,
             Interval = c.Interval,
             CandleCount = c.CandleCount,
+            FromUtc = c.FromUtc,
+            ToUtc = c.ToUtc,
             InitialQuoteBalance = c.InitialQuoteBalance,
             InitialBaseBalance = c.InitialBaseBalance,
             FeeFraction = c.FeeFraction,
             SlippageFraction = c.SlippageFraction,
             Margin = margin,
             Momentum = c.Momentum,
+            Validation = c.Validation,
+            Parameters = c.Parameters,
+            Execution = c.Execution,
+            Benchmark = c.Benchmark,
+            Label = c.Label,
+            Origin = c.Origin,
+            StudyId = c.StudyId,
         };
     }
 }

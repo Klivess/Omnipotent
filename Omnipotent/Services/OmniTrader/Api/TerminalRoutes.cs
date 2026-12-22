@@ -202,6 +202,16 @@ namespace Omnipotent.Services.OmniTrader.Api
             catch (Exception ex) { await Bad(req, ex.Message); }
         }
 
+        internal const int MaxChartBars = 20_000;
+
+        /// <summary>A requested date range, cut to its newest <see cref="MaxChartBars"/> bars so it costs no more than the largest count.</summary>
+        internal static (DateTime From, DateTime To) ChartRange(DateTime from, DateTime? to, TimeInterval interval, DateTime nowUtc)
+        {
+            var end = to is { } t && t < nowUtc ? t : nowUtc;
+            var longest = CandleClock.Span(interval) * MaxChartBars;
+            return (end - from > longest ? end - longest : from, end);
+        }
+
         /// <summary>
         /// Bars (closed plus the forming one), any catalog indicators, any formulas and comparison
         /// symbols, all aligned to the same bar index. Columnar so a 5,000-bar chart stays small.
@@ -210,14 +220,15 @@ namespace Omnipotent.Services.OmniTrader.Api
         {
             string symbol = r.Symbol!.Trim().ToUpperInvariant();
             var interval = CandleClock.Parse(r.Interval) ?? TimeInterval.OneDay;
-            int count = Math.Clamp(r.Count ?? 500, 20, 20_000);
+            int count = Math.Clamp(r.Count ?? 500, 20, MaxChartBars);
+            var range = r.From.HasValue ? ChartRange(r.From.Value, r.To, interval, DateTime.UtcNow) : default;
 
             IReadOnlyList<OHLCCandle> closed;
             OHLCCandle? forming = null;
             string? source;
             if (r.From.HasValue)
             {
-                closed = await parent.MarketData.GetHistoricalCandlesRangeAsync(symbol, interval, r.From.Value, r.To ?? DateTime.UtcNow);
+                closed = await parent.MarketData.GetHistoricalCandlesRangeAsync(symbol, interval, range.From, range.To);
                 source = parent.MarketData.SourceFor(symbol, interval);
             }
             else
@@ -245,7 +256,7 @@ namespace Omnipotent.Services.OmniTrader.Api
                     try
                     {
                         var bars = r.From.HasValue
-                            ? await parent.MarketData.GetHistoricalCandlesRangeAsync(other, interval, r.From.Value, r.To ?? DateTime.UtcNow)
+                            ? await parent.MarketData.GetHistoricalCandlesRangeAsync(other, interval, range.From, range.To)
                             : (await parent.MarketData.GetChartCandlesAsync(other, interval, Math.Min(candles.Count + 50, 20_000))) is var cf
                                 && cf.Forming is { } of ? cf.Closed.Append(of).ToList() : cf.Closed;
                         return (other, bars, null);

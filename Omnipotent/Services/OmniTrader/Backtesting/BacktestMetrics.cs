@@ -126,6 +126,27 @@ namespace Omnipotent.Services.OmniTrader.Backtesting
         }
 
         /// <summary>
+        /// Time each symbol was held, summed over symbols. A position closed in parts is several trades over
+        /// the same stretch, which counts once.
+        /// </summary>
+        public static TimeSpan TimeInMarket(IReadOnlyList<TradeRecord> trades)
+        {
+            var total = TimeSpan.Zero;
+            foreach (var symbol in trades.GroupBy(t => t.Symbol ?? "", StringComparer.OrdinalIgnoreCase))
+            {
+                var covered = DateTime.MinValue;
+                foreach (var t in symbol.OrderBy(t => t.EntryTime))
+                {
+                    var from = t.EntryTime > covered ? t.EntryTime : covered;
+                    if (t.ExitTime <= from) continue;
+                    total += t.ExitTime - from;
+                    covered = t.ExitTime;
+                }
+            }
+            return total;
+        }
+
+        /// <summary>
         /// Longest streaks of consecutive winning and losing trades.
         /// </summary>
         public static (int wins, int losses) MaxConsecutive(IReadOnlyList<TradeRecord> trades)
