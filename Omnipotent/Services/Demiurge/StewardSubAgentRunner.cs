@@ -1310,7 +1310,8 @@ THE STEWARD'S GOAL (context, not your whole job): {steward.Goal}";
             catch { }
             string directives = "";
             try { directives = parent.Directives.DescribeForPrompt(steward.StewardID, agent.AgentID,
-                StewardDirectiveStore.TryExtractDirectiveID(trigger)); } catch { }
+                StewardDirectiveStore.TryExtractDirectiveID(trigger)); }
+            catch { directives = StewardDirectiveStore.UnreadableNotice; }
             if (!string.IsNullOrWhiteSpace(directives))
             {
                 sb.BeginSection("directives","── NON-NEGOTIABLE KLIVES DIRECTIVES (durable Steward memory; obey before the assignment) ──");

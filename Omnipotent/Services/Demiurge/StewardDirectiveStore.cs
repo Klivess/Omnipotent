@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Text;
 using System.Text.RegularExpressions;
 using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
 using Omnipotent.Data_Handling;
 using Omnipotent.Services.KliveAPI.Caching;
 
@@ -36,9 +37,6 @@ namespace Omnipotent.Services.Demiurge
         private readonly string root;
         private readonly Action<string> log;
         private readonly ConcurrentDictionary<string, object> locks = new(StringComparer.Ordinal);
-        // A corrupt memory document must fail closed. Returning an empty list then saving it on
-        // the next mutation would turn one bad write into permanent loss of every rule/task.
-        private readonly ConcurrentDictionary<string, byte> unavailableStewards = new(StringComparer.Ordinal);
         // The parsed document per Steward, keyed to the file stamp it was read at. Every agent tool
         // call reads this store, and re-parsing the file each time held the lock directive writes need.
         // Only touched under the Steward's lock; a save refreshes it and a failed save drops it.
@@ -53,6 +51,14 @@ namespace Omnipotent.Services.Demiurge
                 : Path.GetFullPath(rootOverride);
             Directory.CreateDirectory(root);
         }
+
+        /// <summary>What an agent is told in place of its directives when they cannot be read.</summary>
+        internal const string UnreadableNotice = "[Klives' rules and instructions could not be read just now. They still apply: " +
+            "read them with steward_directive op:list before doing anything they may cover.]";
+
+        /// <summary>Set by the service: what a damaged document with no backup is rebuilt from, and where
+        /// that is reported. Without it such a document is refused.</summary>
+        public StewardEventLogStore? EventLog { get; set; }
 
         private static string CacheKey(string stewardID) => "demiurge:memory:" + stewardID;
         private object LockFor(string stewardID) => locks.GetOrAdd(stewardID, _ => new object());
@@ -185,31 +191,32 @@ namespace Omnipotent.Services.Demiurge
             });
 
         public StewardDirective? MarkDelivered(string stewardID, string directiveID, string agentID, string? wakeID)
-            => Mutate(stewardID, directiveID, item =>
+            => Mutate(stewardID, directiveID, item => ApplyDelivery(item, agentID, wakeID, DateTime.UtcNow));
+
+        private static bool ApplyDelivery(StewardDirective item, string agentID, string? wakeID, DateTime deliveredAt)
+        {
+            if (!item.IsOpen) return false;
+            bool changed = item.Status == StewardDirectiveStatus.Active ||
+                !string.Equals(item.DeliveredWakeID, wakeID, StringComparison.Ordinal) ||
+                !string.Equals(item.DeliveredToAgentID, agentID, StringComparison.Ordinal);
+            if (!changed) return false;
+            // An acknowledged task is still open work, but recovery must not erase who
+            // accepted it by moving it backwards to Delivered.
+            if (item.Kind != StewardDirectiveKind.Rule && item.Status == StewardDirectiveStatus.Active)
+                item.Status = StewardDirectiveStatus.Delivered;
+            item.DeliveredAt = deliveredAt;
+            item.DeliveredToAgentID = agentID;
+            item.DeliveredWakeID = wakeID;
+            var delivery = item.Deliveries.FirstOrDefault(x => string.Equals(x.AgentID, agentID, StringComparison.OrdinalIgnoreCase));
+            if (delivery == null)
+                item.Deliveries.Add(new StewardDirectiveDelivery { AgentID = agentID, WakeID = wakeID, DeliveredAt = deliveredAt });
+            else
             {
-                if (!item.IsOpen) return false;
-                bool changed = item.Status == StewardDirectiveStatus.Active ||
-                    !string.Equals(item.DeliveredWakeID, wakeID, StringComparison.Ordinal) ||
-                    !string.Equals(item.DeliveredToAgentID, agentID, StringComparison.Ordinal);
-                if (!changed) return false;
-                // An acknowledged task is still open work, but recovery must not erase who
-                // accepted it by moving it backwards to Delivered.
-                if (item.Kind != StewardDirectiveKind.Rule && item.Status == StewardDirectiveStatus.Active)
-                    item.Status = StewardDirectiveStatus.Delivered;
-                DateTime deliveredAt = DateTime.UtcNow;
-                item.DeliveredAt = deliveredAt;
-                item.DeliveredToAgentID = agentID;
-                item.DeliveredWakeID = wakeID;
-                var delivery = item.Deliveries.FirstOrDefault(x => string.Equals(x.AgentID, agentID, StringComparison.OrdinalIgnoreCase));
-                if (delivery == null)
-                    item.Deliveries.Add(new StewardDirectiveDelivery { AgentID = agentID, WakeID = wakeID, DeliveredAt = deliveredAt });
-                else
-                {
-                    delivery.WakeID = wakeID;
-                    delivery.DeliveredAt = deliveredAt;
-                }
-                return true;
-            });
+                delivery.WakeID = wakeID;
+                delivery.DeliveredAt = deliveredAt;
+            }
+            return true;
+        }
 
         /// <summary>
         /// Re-points an agent-scoped directive at the Commander because its only recipient was retired.
@@ -222,23 +229,25 @@ namespace Omnipotent.Services.Demiurge
         /// Returns null when there is no such directive, and leaves resolved directives untouched.
         /// </summary>
         public StewardDirective? ReassignToCommander(string stewardID, string directiveID)
-            => Mutate(stewardID, directiveID, item =>
-            {
-                if (!item.IsOpen || item.Scope != StewardDirectiveScope.SpecificAgents) return false;
-                item.Scope = StewardDirectiveScope.Commander;
-                item.TargetAgentIDs = new List<string>();
-                item.Status = StewardDirectiveStatus.Active;
-                item.DeliveredAt = null;
-                item.DeliveredToAgentID = null;
-                item.DeliveredWakeID = null;
-                item.Deliveries = new List<StewardDirectiveDelivery>();
-                item.AcknowledgedAt = null;
-                item.AcknowledgedBy = null;
-                item.Acknowledgement = null;
-                item.RetryCount = 0;
-                item.LastRetryAt = null;
-                return true;
-            });
+            => Mutate(stewardID, directiveID, ApplyReassignment);
+
+        private static bool ApplyReassignment(StewardDirective item)
+        {
+            if (!item.IsOpen || item.Scope != StewardDirectiveScope.SpecificAgents) return false;
+            item.Scope = StewardDirectiveScope.Commander;
+            item.TargetAgentIDs = new List<string>();
+            item.Status = StewardDirectiveStatus.Active;
+            item.DeliveredAt = null;
+            item.DeliveredToAgentID = null;
+            item.DeliveredWakeID = null;
+            item.Deliveries = new List<StewardDirectiveDelivery>();
+            item.AcknowledgedAt = null;
+            item.AcknowledgedBy = null;
+            item.Acknowledgement = null;
+            item.RetryCount = 0;
+            item.LastRetryAt = null;
+            return true;
+        }
 
         /// <summary>Open directives addressed to exactly this agent (not Steward-wide rules, which
         /// every future agent inherits anyway and must not be narrowed to the Commander).</summary>
@@ -550,10 +559,11 @@ namespace Omnipotent.Services.Demiurge
             log($"StewardDirectiveStore: archived {items.Count} finished, superseded or answered directive(s) for {stewardID} to keep room under the {MaxDirectivesPerSteward} cap.");
         }
 
+        /// <summary>A damaged document is restored from its backup, else rebuilt from the event log. One that
+        /// cannot be read just now throws and is tried again at the next call: an empty list here would hide
+        /// every rule, and the next save would erase them.</summary>
         private List<StewardDirective> LoadLocked(string stewardID)
         {
-            if (unavailableStewards.ContainsKey(stewardID))
-                throw new InvalidOperationException($"Durable Steward memory for '{stewardID}' is unavailable because its on-disk document is corrupt. Repair or restore it before changing directives.");
             string path = GetPath(stewardID);
             var info = new FileInfo(path);
             if (!StewardDurableFile.Exists(path))
@@ -566,8 +576,13 @@ namespace Omnipotent.Services.Demiurge
                 return cached.Items;
             try
             {
-                var all = StewardDurableFile.LoadOrRecover<List<StewardDirective>>(path, "StewardDirectiveStore", log, out string? recovered);
-                if (recovered != null) CacheDeps.Bump(CacheKey(stewardID));
+                var all = StewardDurableFile.LoadOrRecover<List<StewardDirective>>(path, "StewardDirectiveStore", log, out string? recovered,
+                    startOver: EventLog is { } history ? () => RebuildFromEventLog(history, stewardID) : null);
+                if (recovered != null)
+                {
+                    CacheDeps.Bump(CacheKey(stewardID));
+                    StewardDurableFile.ReportRecovery(EventLog, stewardID, "The file of Klives' rules and instructions to this Steward, " + recovered, log);
+                }
                 foreach (var item in all) Normalize(item, stewardID);
                 info.Refresh();
                 loaded[stewardID] = (info.LastWriteTimeUtc, info.Length, all);
@@ -575,11 +590,97 @@ namespace Omnipotent.Services.Demiurge
             }
             catch (Exception ex)
             {
-                // A file that is only locked is read again at the next call.
-                if (ex is not (IOException or UnauthorizedAccessException)) unavailableStewards[stewardID] = 0;
-                log($"StewardDirectiveStore: failed to load {path} ({ex.Message}); preserving the file and refusing memory mutations until it is repaired.");
-                throw new InvalidOperationException($"Durable Steward memory for '{stewardID}' could not be read. Its file was preserved and no directives were changed.", ex);
+                StewardDurableFile.LogRefusal(path, "StewardDirectiveStore", ex, log);
+                throw new InvalidOperationException($"Klives' rules and instructions to this Steward could not be read just now ({ex.Message}); no directive was changed. Try again shortly.", ex);
             }
+        }
+
+        /// <summary>Every message from Klives with what became of it since, from the events each step writes.
+        /// Priority, batch and the acknowledgement note are not in the log.</summary>
+        private static (List<StewardDirective> Document, string Note) RebuildFromEventLog(StewardEventLogStore history, string stewardID)
+        {
+            var all = new List<StewardDirective>();
+            var byID = new Dictionary<string, StewardDirective>(StringComparer.Ordinal);
+            foreach (var evt in history.EnumerateRange(stewardID, null, null))
+            {
+                if (evt.Type is not (StewardEventTypes.KlivesMessage or StewardEventTypes.DirectiveCreated
+                    or StewardEventTypes.DirectiveDelivered or StewardEventTypes.DirectiveAcknowledged
+                    or StewardEventTypes.DirectiveCompleted or StewardEventTypes.DirectiveRevoked or StewardEventTypes.AgentHandover)) continue;
+                JObject? payload = null;
+                try { payload = JObject.Parse(evt.PayloadJson ?? "{}"); } catch (JsonException) { }
+
+                if (evt.Type == StewardEventTypes.AgentHandover)
+                {
+                    // Retiring an agent moved its open instructions to the Commander.
+                    foreach (string? moved in (payload?["directives"] as JArray)?.Values<string>() ?? [])
+                        if (moved != null && byID.TryGetValue(moved, out var orphan)) ApplyReassignment(orphan);
+                    continue;
+                }
+
+                string? id = payload?["directiveID"]?.ToString();
+                if (string.IsNullOrWhiteSpace(id)) id = evt.StimulusID;
+                if (string.IsNullOrWhiteSpace(id)) id = Regex.Match(evt.Text ?? "", "^Directive ([A-Za-z0-9]+) ").Groups[1].Value;
+                if (evt.Type == StewardEventTypes.KlivesMessage)
+                {
+                    if (payload?["directiveKind"] == null || string.IsNullOrWhiteSpace(id) || string.IsNullOrWhiteSpace(evt.Text)) continue;
+                    // The same ID again is a rule Klives replaced in place under its key.
+                    if (!byID.TryGetValue(id, out var item))
+                        all.Add(item = byID[id] = new StewardDirective { DirectiveID = id, StewardID = stewardID, CreatedAt = evt.Timestamp });
+                    item.Kind = Enum.TryParse(payload["directiveKind"]!.ToString(), out StewardDirectiveKind kind) ? kind : StewardDirectiveKind.Steering;
+                    item.Scope = Enum.TryParse(payload["directiveScope"]?.ToString(), out StewardDirectiveScope scope) ? scope : StewardDirectiveScope.Commander;
+                    item.TargetAgentIDs = item.Scope == StewardDirectiveScope.SpecificAgents ? NormalizeTargets([evt.AgentID!]) : new();
+                    item.Text = NormalizeText(evt.Text, item.Kind);
+                    item.ExpectedArtifactPaths = NormalizeArtifacts((payload["expectedArtifactPaths"] as JArray)?.Values<string>()!);
+                    item.Status = StewardDirectiveStatus.Active;
+                    item.SourceEventID = evt.EventID;
+                    item.SourceEventSequence = evt.Sequence;
+                    item.UpdatedAt = evt.Timestamp;
+                    item.Revision++;
+                    continue;
+                }
+                if (string.IsNullOrWhiteSpace(id) || !byID.TryGetValue(id, out var directive)) continue;
+                switch (evt.Type)
+                {
+                    case StewardEventTypes.DirectiveCreated:
+                        directive.Key = NormalizeKey(payload?["Key"]?.ToString());
+                        if (directive.Key == null) continue;
+                        // A new instruction under the same key replaced the earlier ones.
+                        foreach (var old in all.Where(x => x != directive && IsLive(x) && x.SupersededBy == null
+                            && string.Equals(x.Key, directive.Key, StringComparison.OrdinalIgnoreCase)))
+                            (old.SupersededBy, old.SupersededAt) = (directive.DirectiveID, evt.Timestamp);
+                        continue;
+                    case StewardEventTypes.DirectiveDelivered:
+                        if (string.IsNullOrWhiteSpace(evt.AgentID) || !ApplyDelivery(directive, evt.AgentID, evt.WakeID, evt.Timestamp)) continue;
+                        break;
+                    case StewardEventTypes.DirectiveAcknowledged:
+                        directive.Status = StewardDirectiveStatus.Acknowledged;
+                        (directive.AcknowledgedAt, directive.AcknowledgedBy) = (evt.Timestamp, evt.AgentID);
+                        break;
+                    case StewardEventTypes.DirectiveCompleted:
+                        directive.Status = StewardDirectiveStatus.Completed;
+                        (directive.CompletedAt, directive.CompletedBy) = (evt.Timestamp, evt.AgentID);
+                        directive.CompletionSummary = NormalizeCompletion(evt.Text);
+                        directive.CompletionArtifactPaths = NormalizeArtifacts((payload?["artifactPaths"] as JArray)?.Values<string>()!);
+                        break;
+                    case StewardEventTypes.DirectiveRevoked:
+                        directive.Status = StewardDirectiveStatus.Revoked;
+                        break;
+                }
+                directive.UpdatedAt = evt.Timestamp;
+                directive.Revision++;
+            }
+
+            // The log holds every message ever sent; the document only what fits its cap.
+            if (all.Count > MaxDirectivesPerSteward)
+            {
+                var gone = Archivable(all).Take(all.Count - MaxDirectivesPerSteward).ToHashSet();
+                all.RemoveAll(gone.Contains);
+            }
+            int rules = all.Count(x => x.Kind == StewardDirectiveKind.Rule && IsLive(x) && x.SupersededBy == null);
+            int open = all.Count(x => x.Kind != StewardDirectiveKind.Rule && x.IsOpen && x.SupersededBy == null);
+            return (all, all.Count == 0
+                ? "it was started again empty, because the event log holds no message from Klives"
+                : $"{rules} standing rule(s) and {open} open message(s) were rebuilt from the event log, all at the default priority. Read them with steward_directive op:list");
         }
 
         private void SaveLocked(string stewardID, List<StewardDirective> all)

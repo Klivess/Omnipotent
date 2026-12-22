@@ -54,6 +54,15 @@ namespace Omnipotent.Services.Demiurge
             }
         }
 
+        /// <summary>Gives a file that has just been read successfully its first backup. Files last saved by
+        /// a build that kept none would otherwise have nothing to be restored from until their next save.</summary>
+        public static void EnsureBackup(string path, string content)
+        {
+            if (File.Exists(BackupPath(path))) return;
+            try { WriteAllBytes(BackupPath(path), Utf8NoBom.GetBytes(content)); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { /* the next read tries again */ }
+        }
+
         /// <summary>
         /// Reads a document for which <see cref="Exists"/> is true. When its content is damaged, empty or
         /// gone, the damaged file is copied aside as <c>path.unreadable-&lt;utc&gt;</c>, the .bak (or, with no
@@ -67,7 +76,11 @@ namespace Omnipotent.Services.Demiurge
         {
             recovered = null;
             string? text = ReadIfPresent(path);
-            if (TryParse<T>(text, out string failure) is { } live) return live;
+            if (TryParse<T>(text, out string failure) is { } live)
+            {
+                EnsureBackup(path, text!);
+                return live;
+            }
 
             string? backupText = ReadIfPresent(BackupPath(path));
             T? document = TryParse<T>(backupText, out string backupFailure);
@@ -147,7 +160,7 @@ namespace Omnipotent.Services.Demiurge
             DateTime now = DateTime.UtcNow;
             if (refusalLogged.TryGetValue(path, out DateTime last) && now - last < TimeSpan.FromMinutes(15)) return;
             refusalLogged[path] = now;
-            log($"{owner}: {path} could not be read ({ex.Message}); it reads as empty and changes are refused until it can be.");
+            log($"{owner}: {path} could not be read ({ex.Message}); nothing in it can change until it can be.");
         }
 
         private static void WriteAllBytes(string path, byte[] payload)

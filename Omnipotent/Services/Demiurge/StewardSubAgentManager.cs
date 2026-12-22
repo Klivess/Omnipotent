@@ -515,7 +515,8 @@ namespace Omnipotent.Services.Demiurge
 
             List<StewardAgentRecord>? agents;
             string? failure = null;
-            try { agents = ParseRoster(ReadWithRetry(path)); }
+            string json = "";
+            try { agents = ParseRoster(json = ReadWithRetry(path)); }
             catch (FileNotFoundException) { rosters.TryRemove(stewardID, out _); return MissingRosterLocked(stewardID); }
             catch (IOException ex)
             {
@@ -527,6 +528,7 @@ namespace Omnipotent.Services.Demiurge
             {
                 return RecoverLocked(stewardID, failure ?? "the file is empty or not a roster");
             }
+            StewardDurableFile.EnsureBackup(path, json);
 
             rosters[stewardID] = new CachedRoster(agents, info.LastWriteTimeUtc, info.Length);
             return agents;

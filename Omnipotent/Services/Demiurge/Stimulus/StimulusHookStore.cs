@@ -134,15 +134,18 @@ namespace Omnipotent.Services.Demiurge.Stimulus
 
         // Read paths take a raw ID (the webhook route is public): refuse an unsafe ID before it
         // touches the disk, and don't add a lock for a Steward that has no hooks file.
-        private bool HasHooksFile(string stewardID) => IsSafeID(stewardID) && File.Exists(HooksPath(stewardID));
+        private bool HasHooksFile(string stewardID) => IsSafeID(stewardID) && StewardDurableFile.Exists(HooksPath(stewardID));
 
         /// <summary>All hooks across all Stewards (for the adapters to arm on boot).</summary>
         public List<StimulusHookRecord> AllHooks()
         {
             var all = new List<StimulusHookRecord>();
             if (!Directory.Exists(dir)) return all;
-            foreach (var f in Directory.EnumerateFiles(dir, "*.hooks.json"))
-                all.AddRange(List(Path.GetFileName(f)[..^".hooks.json".Length]));
+            // A Steward whose live file is gone still has its hooks in the backup.
+            var stewardIDs = new[] { ".hooks.json", StewardDurableFile.BackupPath(".hooks.json") }
+                .SelectMany(suffix => Directory.EnumerateFiles(dir, "*" + suffix).Select(f => Path.GetFileName(f)[..^suffix.Length]))
+                .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            foreach (string stewardID in stewardIDs) all.AddRange(List(stewardID));
             return all;
         }
 

@@ -169,6 +169,133 @@ namespace Omnipotent.Tests.AuditFixes.F3_Demiurge
         }
 
         [Fact]
+        public void KlivesInstructionsWithNoBackupAreRebuiltFromTheEventLog()
+        {
+            string dir = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "f3-directives-" + Guid.NewGuid().ToString("N"))).FullName;
+            try
+            {
+                var store = new StewardDirectiveStore(_ => { }, dir) { EventLog = log };
+                static string Id(int n) => new((char)('a' + n), 32);
+                void Event(string type, int id, string text, object? payload = null, string agent = "commander", string? stimulus = null) => log.Append(new StewardEvent
+                    { StewardID = pid, Type = type, Author = "klives", AgentID = agent, WakeID = "w", StimulusID = stimulus, Text = text, PayloadJson = payload == null ? null : JsonConvert.SerializeObject(payload) });
+                void Sent(int id, string text, string kind, string scope, string? key = null, string agent = "commander")
+                {
+                    Event(StewardEventTypes.KlivesMessage, id, text, new { directiveID = Id(id), directiveKind = kind, directiveScope = scope, expectedArtifactPaths = new[] { "report.pdf" } }, agent, Id(id));
+                    Event(StewardEventTypes.DirectiveCreated, id, "created", new { directiveID = Id(id), Key = key, Kind = 0, Scope = 0 }, agent, Id(id));
+                }
+                Event(StewardEventTypes.KlivesMessage, 0, "from before directives existed");
+                Sent(0, "Spend at most 5.", "Rule", "AllAgents", key: "spend");
+                Sent(0, "Spend at most 9.", "Rule", "AllAgents", key: "spend");
+                Event(StewardEventTypes.DirectiveDelivered, 0, "delivered", stimulus: Id(0));
+                Sent(1, "Post daily.", "Rule", "AllAgents");
+                Event(StewardEventTypes.DirectiveRevoked, 1, $"Directive {Id(1)} revoked by Klives.", stimulus: Id(1));
+                Sent(2, "Write the report.", "Task", "Commander");
+                Event(StewardEventTypes.DirectiveAcknowledged, 2, $"Directive {Id(2)} acknowledged by commander.");
+                Event(StewardEventTypes.DirectiveCompleted, 2, "done", new { directiveID = Id(2), artifactPaths = new[] { "report.pdf" } }, stimulus: Id(2));
+                Sent(3, "Why so slow?", "Steering", "Commander");
+                Event(StewardEventTypes.DirectiveAcknowledged, 3, $"Directive {Id(3)} acknowledged by commander.");
+                Sent(4, "Check the shop.", "Task", "SpecificAgents", agent: "w1");
+                Sent(5, "Fix the login.", "Task", "SpecificAgents", agent: "w2");
+                Event(StewardEventTypes.AgentHandover, 5, "retired", new { directives = new[] { Id(5) } }, agent: "w2");
+                Sent(6, "Use plan A.", "Task", "Commander", key: "plan");
+                Sent(7, "Use plan B.", "Task", "Commander", key: "plan");
+                File.WriteAllText(store.GetPath(pid), "[{");
+
+                var all = store.List(pid).ToDictionary(d => d.DirectiveID);
+
+                Assert.Equal(8, all.Count);
+                Assert.Equal((StewardDirectiveKind.Rule, "Spend at most 9.", StewardDirectiveScope.AllAgents, StewardDirectiveStatus.Active, "spend"),
+                    (all[Id(0)].Kind, all[Id(0)].Text, all[Id(0)].Scope, all[Id(0)].Status, all[Id(0)].Key));
+                Assert.Equal("commander", Assert.Single(all[Id(0)].Deliveries).AgentID);
+                Assert.Equal(StewardDirectiveStatus.Revoked, all[Id(1)].Status);
+                Assert.Equal((StewardDirectiveStatus.Completed, "report.pdf"), (all[Id(2)].Status, all[Id(2)].CompletionArtifactPaths.Single()));
+                Assert.Equal((StewardDirectiveStatus.Acknowledged, "commander"), (all[Id(3)].Status, all[Id(3)].AcknowledgedBy));
+                Assert.Equal("w1", all[Id(4)].TargetAgentIDs.Single());
+                Assert.Equal("report.pdf", all[Id(4)].ExpectedArtifactPaths.Single());
+                Assert.Equal(StewardDirectiveScope.Commander, all[Id(5)].Scope);
+                Assert.Equal((Id(7), null), (all[Id(6)].SupersededBy, all[Id(7)].SupersededBy));
+                AssertKeptAndReported(store.GetPath(pid), "[{", "1 standing rule(s) and 4 open message(s)");
+                string added = store.Create(pid, "Never buy domains.", StewardDirectiveKind.Rule, StewardDirectiveScope.AllAgents).DirectiveID;
+                Assert.Contains(new StewardDirectiveStore(_ => { }, dir).List(pid), d => d.DirectiveID == added);
+            }
+            finally { Directory.Delete(dir, recursive: true); }
+        }
+
+        [Fact]
+        public void KlivesInstructionsAreNotStartedAgainWhileTheEventLogIsOnlyLocked()
+        {
+            string dir = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "f3-directives-" + Guid.NewGuid().ToString("N"))).FullName;
+            try
+            {
+                var store = new StewardDirectiveStore(_ => { }, dir) { EventLog = log };
+                log.Append(new StewardEvent
+                {
+                    StewardID = pid, Type = StewardEventTypes.KlivesMessage, AgentID = "commander", Text = "Never buy domains.",
+                    PayloadJson = JsonConvert.SerializeObject(new { directiveID = "d1", directiveKind = "Rule", directiveScope = "AllAgents" }),
+                });
+                File.WriteAllText(store.GetPath(pid), "");
+                string logPath = (string)typeof(StewardEventLogStore).GetMethod("LogPath", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(log, new object[] { pid })!;
+
+                using (new FileStream(logPath, FileMode.Open, FileAccess.Read, FileShare.None))
+                    Assert.Throws<InvalidOperationException>(() => store.List(pid));
+                Assert.Equal("", File.ReadAllText(store.GetPath(pid)));
+                Assert.Equal("Never buy domains.", Assert.Single(store.List(pid)).Text);
+            }
+            finally { Directory.Delete(dir, recursive: true); }
+        }
+
+        /// <summary>The builds before this one kept no backup; reading a healthy file once makes it.</summary>
+        [Fact]
+        public void AFileSavedByAnOlderBuildGetsItsBackupWhenItIsFirstRead()
+        {
+            string dir = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "f3-directives-" + Guid.NewGuid().ToString("N"))).FullName;
+            try
+            {
+                string directives = new StewardDirectiveStore(_ => { }, dir).GetPath(pid);
+                new StewardDirectiveStore(_ => { }, dir).Create(pid, "Never buy domains.", StewardDirectiveKind.Rule, StewardDirectiveScope.AllAgents);
+                File.Delete(directives + ".bak");
+                Assert.Single(new StewardDirectiveStore(_ => { }, dir).List(pid));
+                File.WriteAllText(directives, "[{");
+                Assert.Equal("Never buy domains.", Assert.Single(new StewardDirectiveStore(_ => { }, dir).List(pid)).Text);
+
+                var hooks = new StimulusHookStore(log);
+                string hooksPath = PathOf(hooks, "HooksPath");
+                var hook = hooks.Create(new StimulusHookRecord { StewardID = pid, SourceKind = "webhook" });
+                File.Delete(hooksPath + ".bak");
+                Assert.Single(hooks.List(pid));
+                File.WriteAllText(hooksPath, "[{");
+                Assert.Equal(hook.IngressToken, Assert.Single(hooks.List(pid)).IngressToken);
+
+                string roster = PathOf(new StewardSubAgentManager(new StewardStore(_ => { }, Path.Combine(dir, "stewards.json")), log), "AgentsPath");
+                StewardSubAgentManager Agents() => new(new StewardStore(_ => { }, Path.Combine(dir, "stewards.json")), log);
+                Agents().EnsureCommander(pid);
+                Assert.False(File.Exists(roster + ".bak"));
+                Assert.Single(Agents().ListActive(pid));
+                File.WriteAllText(roster, "[{");
+                Assert.Equal("commander", Assert.Single(Agents().ListActive(pid)).AgentID);
+            }
+            finally { Directory.Delete(dir, recursive: true); }
+        }
+
+        [Fact]
+        public void HooksWhoseFileIsGoneAreArmedFromTheBackup()
+        {
+            var hooks = new StimulusHookStore(log);
+            string path = PathOf(hooks, "HooksPath");
+            var hook = hooks.Create(new StimulusHookRecord { StewardID = pid, SourceKind = "webhook" });
+
+            foreach (Func<StimulusHookStore, StimulusHookRecord?> read in new Func<StimulusHookStore, StimulusHookRecord?>[]
+                { s => s.AllHooks().SingleOrDefault(h => h.StewardID == pid), s => s.List(pid).SingleOrDefault(), s => s.GetReadable(pid, hook.HookID) })
+            {
+                File.Delete(path);
+                Assert.Equal(hook.IngressToken, read(new StimulusHookStore(log))?.IngressToken);
+                Assert.True(File.Exists(path));
+            }
+            Assert.True(SpinWait.SpinUntil(() => log.ReadTail(pid, 50).Any(e => e.Type == StewardEventTypes.Status && e.Text.Contains("restored from its last backup")),
+                TimeSpan.FromSeconds(10)));
+        }
+
+        [Fact]
         public void ADamagedStewardIndexIsRestoredWithTheStatusLastSaved()
         {
             string index = Path.Combine(Path.GetTempPath(), "f3-index-" + Guid.NewGuid().ToString("N"), "stewards.json");

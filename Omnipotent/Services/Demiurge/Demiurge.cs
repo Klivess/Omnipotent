@@ -223,7 +223,7 @@ namespace Omnipotent.Services.Demiurge
             Activity = new StewardAgentActivityTracker();
             EventBroadcaster = new StewardEventBroadcaster(EventLog, msg => ServiceLog(msg), Activity);
             Digests = new StewardDigestStore(msg => ServiceLog(msg));
-            Directives = new StewardDirectiveStore(msg => ServiceLog(msg));
+            Directives = new StewardDirectiveStore(msg => ServiceLog(msg)) { EventLog = EventLog };
             Handovers = new StewardAgentHandoverStore(msg => ServiceLog(msg));
             RuntimeState = new StewardRuntimeStateStore(msg => ServiceLog(msg));
             Retrieval = new StewardRetrievalIndex(EventLog);
@@ -662,6 +662,7 @@ namespace Omnipotent.Services.Demiurge
             {
                 _ = Task.Run(() =>
                 {
+                    foreach (var existing in Store.ListStewards()) LoadStewardStateFiles(existing.StewardID);
                     try { Files.CleanupExpiredUploads(); }
                     catch (Exception ex) { _ = ServiceLogError(ex, "Demiurge: expired upload cleanup failed during startup"); }
                     foreach (var existing in Store.ListStewards())
@@ -672,6 +673,25 @@ namespace Omnipotent.Services.Demiurge
                     ServiceLog("Demiurge: shared-file scaffold refresh complete.");
                 });
             }
+        }
+
+        /// <summary>
+        /// Reads every state file of a Steward once at start: one written by a build that kept no backup
+        /// gets it now rather than at its next save, which can be months away, and a damaged one is repaired.
+        /// </summary>
+        private void LoadStewardStateFiles(string stewardID)
+        {
+            void Load(string what, Action read)
+            {
+                try { read(); }
+                catch (Exception ex) { _ = ServiceLogError(ex, $"Demiurge: the {what} of {stewardID} could not be read at start"); }
+            }
+            Load("instructions", () => Directives.List(stewardID));
+            Load("stimulus hooks", () => Hooks.List(stewardID));
+            Load("approvals", () => Gates.ListPending(stewardID));
+            Load("Grand Plan", () => GrandPlans.GetCurrentApproved(stewardID));
+            Load("observables", () => Observables.List(stewardID));
+            Load("agent roster", () => SubAgents.ListActive(stewardID));
         }
 
         /// <summary>
