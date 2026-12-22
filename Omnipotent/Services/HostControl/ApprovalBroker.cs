@@ -66,11 +66,18 @@ namespace Omnipotent.Services.HostControl
                         return approved;
                     }
 
-                    if (discordTask.IsCompletedSuccessfully)
+                    if (discordTask.IsCompleted)
                     {
-                        var approved = discordTask.Result;
-                        Resolve(onProgress, approval, approved);
-                        return approved;
+                        if (discordTask.IsCompletedSuccessfully && discordTask.Result is bool approved)
+                        {
+                            Resolve(onProgress, approval, approved);
+                            return approved;
+                        }
+                        // The Discord channel failed (Notifications/KliveBot down, send error, prompt expired):
+                        // that is not Klives' answer. Drop it from the race; the website card or Stop resolves.
+                        discordTask = new TaskCompletionSource<bool?>().Task;
+                        onProgress(new HostControlProgress { Note = $"Discord approval prompt unavailable; approve or deny on the website: {message}", Approval = approval });
+                        continue;
                     }
 
                     if (ct.IsCancellationRequested)
