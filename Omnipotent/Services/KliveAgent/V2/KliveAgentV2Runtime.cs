@@ -41,28 +41,13 @@ internal sealed class KliveAgentV2Runtime
     /// <summary>The goal suite runner (POST /kliveagent/evals/run).</summary>
     public V2Evals Evals => LazyInitializer.EnsureInitialized(ref evals, () => new V2Evals(agent))!;
 
-    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> heldByConversation = new(StringComparer.Ordinal);
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, HeldAction> heldByConversation = new(StringComparer.Ordinal);
 
-    private static readonly System.Text.RegularExpressions.Regex Affirmative = new(
-        @"^\s*(yes|yep|yeah|ya|y|ok|okay|sure|go|go ahead|do it|approved?|confirm(ed)?|fine|alright|please do)\b",
-        System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled);
+    /// <summary>A run in this conversation held an action for Klives, or asked him about one.</summary>
+    public void RecordHeld(string conversationId, HeldAction held) => heldByConversation[conversationId] = held;
 
-    /// <summary>A run in this conversation held an action for Klives (the reason is the policy's).</summary>
-    public void RecordHeld(string conversationId, string reason) => heldByConversation[conversationId] = reason;
-
-    /// <summary>
-    /// When the last run held an action and Klives now says yes, the words the policy reads as that action being
-    /// asked for; null otherwise. Taken once: the approval covers the held action, not every later one.
-    /// </summary>
-    public string? TakeApproval(string conversationId, string message)
-    {
-        if (!heldByConversation.TryRemove(conversationId, out var reason)) return null;
-        if (!Affirmative.IsMatch(message ?? "")) return null;
-        if (reason.Contains("delet", StringComparison.OrdinalIgnoreCase)) return "approved by Klives: delete it";
-        if (reason.Contains("money", StringComparison.OrdinalIgnoreCase)) return "approved by Klives: pay, buy, trade";
-        if (reason.Contains("message", StringComparison.OrdinalIgnoreCase)) return "approved by Klives: send the message";
-        return "approved by Klives";
-    }
+    /// <summary>What the conversation last held for Klives, taken once: his next message answers it or drops it.</summary>
+    public HeldAction? TakeHeld(string conversationId) => heldByConversation.TryRemove(conversationId, out var held) ? held : null;
 
     /// <summary>The Roslyn host (held root, kept sessions, repair, diagnostics), warmed on first use.</summary>
     public KliveAgentScriptEngine Scripts => LazyInitializer.EnsureInitialized(ref scripts, () => new KliveAgentScriptEngine(agent))!;

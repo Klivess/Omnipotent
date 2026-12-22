@@ -26,7 +26,8 @@ internal interface ITalkBackend
 /// reserve for the agent behind it, and the ledger.</summary>
 internal interface ITalkVoice
 {
-    /// <summary>Null when GPT-Live can be used; otherwise why not (the OpenAI router is switched off).</summary>
+    /// <summary>Null when GPT-Live can be used; otherwise why not (the OpenAI router is switched off, or the voice
+    /// lane is paused, may not spend or has used its budget).</summary>
     string? Unavailable { get; }
     Task<OpenAILiveCreated> CreateSessionAsync(JObject session, string offerSdp, CancellationToken cancellationToken);
     Task<IOpenAILiveSideband> AttachAsync(string sessionId, CancellationToken cancellationToken);
@@ -76,20 +77,66 @@ internal sealed class KliveAgentTalkBackend : ITalkBackend
 }
 
 /// <summary>GPT-Live through KliveLLM's OpenAI router, plus the AIRouter slot reserve and connection warm-up
-/// for the agent that answers.</summary>
+/// for the agent that answers. A session starts only when the KliveLLM page's routing for the voice lane lets it,
+/// and is ended when it passes a limit or the lane is paused or out of budget (see <see cref="LiveSessionLimits"/>).</summary>
 internal sealed class KliveLLMTalkVoice : ITalkVoice
 {
     private readonly KliveLLM.KliveLLM llm;
+    private readonly LiveSessionLimits limits;
+    private readonly Func<Task<KliveAgentTalkSettings?>> loadSettings;
+    private LiveSessionLimits.Session? open;
 
-    internal KliveLLMTalkVoice(KliveLLM.KliveLLM llm) => this.llm = llm;
+    internal KliveLLMTalkVoice(KliveLLM.KliveLLM llm, LiveSessionLimits? limits = null, Func<Task<KliveAgentTalkSettings?>>? loadSettings = null)
+    {
+        this.llm = llm;
+        this.limits = limits ?? LiveSessionLimits.Shared;
+        this.loadSettings = loadSettings ?? (async () =>
+            llm.GetActiveServices().OfType<KliveAgent>().FirstOrDefault() is { } agent ? await KliveAgentTalkSettings.LoadAsync(agent) : null);
+    }
 
-    public string? Unavailable => llm.OpenAIEnabled ? null : "The OpenAI router is switched off on the KliveLLM page.";
+    public string? Unavailable => !llm.OpenAIEnabled ? "The OpenAI router is switched off on the KliveLLM page." : Blocked();
 
-    public Task<OpenAILiveCreated> CreateSessionAsync(JObject session, string offerSdp, CancellationToken cancellationToken) =>
-        llm.OpenAILive.CreateWebRtcSessionAsync(session, offerSdp, cancellationToken);
+    /// <summary>Why the KliveLLM page's routing does not let the voice lane run now, counting what the open sessions
+    /// have cost so far (the ledger hears of a session only when it ends). Null when it may.</summary>
+    private string? Blocked()
+    {
+        var caller = LlmConsumerCatalog.Callers.KliveAgentVoice;
+        double running = limits.RunningCostUsd(DateTime.UtcNow);
+        var decision = LlmRouteResolver.Resolve(llm.Routing.Peek, llm.Routers(), llm.DefaultRouterIdNow(), caller, false, DateTime.UtcNow, key =>
+        {
+            var spent = llm.Ledger?.Usage(key) ?? LlmUsageSnapshot.Zero;
+            return spent with { DayCostUsd = spent.DayCostUsd + running, MonthCostUsd = spent.MonthCostUsd + running };
+        });
+        if (decision.IsBlocked) return decision.BlockReason ?? "The voice is blocked on the KliveLLM page.";
+        // A fallback router can answer a chat call, but only OpenAI serves GPT-Live.
+        return string.Equals(decision.Primary?.Id, LlmRouterIds.OpenAI, StringComparison.OrdinalIgnoreCase) ? null
+            : "The KliveLLM page's spending rules or budget keep the voice off OpenAI, and GPT-Live runs nowhere else.";
+    }
 
-    public async Task<IOpenAILiveSideband> AttachAsync(string sessionId, CancellationToken cancellationToken) =>
-        await llm.OpenAILive.AttachAsync(sessionId, cancellationToken);
+    public async Task<OpenAILiveCreated> CreateSessionAsync(JObject session, string offerSdp, CancellationToken cancellationToken)
+    {
+        var settings = await loadSettings();
+        // Checked again here: this is the last step before a session that bills.
+        if (Unavailable is { } why) throw new OpenAILiveException(why);
+        var slot = limits.Open(settings, DateTime.UtcNow);
+        try
+        {
+            var created = await llm.OpenAILive.CreateWebRtcSessionAsync(session, offerSdp, cancellationToken);
+            open = slot;
+            return created;
+        }
+        catch
+        {
+            limits.End(slot);
+            throw;
+        }
+    }
+
+    public async Task<IOpenAILiveSideband> AttachAsync(string sessionId, CancellationToken cancellationToken)
+    {
+        IOpenAILiveSideband sideband = await llm.OpenAILive.AttachAsync(sessionId, cancellationToken);
+        return open is { } slot ? limits.Watch(slot, sideband, Blocked, message => { try { _ = llm.ServiceLog(message); } catch { } }) : sideband;
+    }
 
     public Task WarmAsync(CancellationToken cancellationToken) =>
         llm.WarmUpConnectionAsync(cancellationToken, LlmConsumerCatalog.Callers.KliveAgentTalk);
@@ -99,6 +146,9 @@ internal sealed class KliveLLMTalkVoice : ITalkVoice
     public void ReleaseReserve(string ownerId) => llm.ReleaseInteractiveReserve(ownerId);
 
     public void RecordSession(string sessionId, string model, DateTimeOffset started, DateTimeOffset ended,
-        OpenAILiveUsage? usage, bool usageFinal, double activePerMinute, double standbyPerMinute, string outcome, string? error) =>
+        OpenAILiveUsage? usage, bool usageFinal, double activePerMinute, double standbyPerMinute, string outcome, string? error)
+    {
+        if (open is { } slot) limits.End(slot);
         llm.RecordLiveSession(sessionId, model, started, ended, usage, usageFinal, activePerMinute, standbyPerMinute, outcome, error);
+    }
 }

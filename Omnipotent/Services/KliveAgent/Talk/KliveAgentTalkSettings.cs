@@ -30,6 +30,15 @@ internal sealed record KliveAgentTalkSettings(
     int ReserveIdleMinutes,
     int SessionMaxTokens)
 {
+    /// <summary>A voice session is ended after this many minutes, however busy. 0 = no limit.</summary>
+    internal int MaxSessionMinutes { get; init; } = 240;
+
+    /// <summary>A voice session nobody has spoken in for this many minutes is ended: standby still bills. 0 = no limit.</summary>
+    internal int MaxQuietMinutes { get; init; } = 15;
+
+    /// <summary>How many voice sessions may be open at once, over every tab and conversation.</summary>
+    internal int MaxSessions { get; init; } = 3;
+
     internal static readonly string[] ThinkingLevels = { "off", "low", "medium" };
 
     /// <summary>The default only: any GPT-Live model id can be set in KliveAgent_LiveModel.</summary>
@@ -72,7 +81,11 @@ internal sealed record KliveAgentTalkSettings(
         var reserve = agent.GetBoolOmniSetting("KliveAgent_TalkReserveSlot", true);
         var reserveIdle = agent.GetIntOmniSetting("KliveAgent_TalkReserveIdleMinutes", 3);
         var maxTokens = agent.GetIntOmniSetting("KliveAgent_TalkSessionMaxTokens", 48_000);
-        await Task.WhenAll(enabled, liveModel, liveVoice, idle, ackDelay, extra, history, progress, activePrice, standbyPrice,
+        // Limits on what a forgotten tab can bill (LiveSessionLimits enforces them).
+        var maxSession = agent.GetIntOmniSetting("KliveAgent_LiveMaxMinutes", 240);
+        var maxQuiet = agent.GetIntOmniSetting("KliveAgent_LiveMaxQuietMinutes", 15);
+        var maxSessions = agent.GetIntOmniSetting("KliveAgent_LiveMaxSessions", 3);
+        await Task.WhenAll(maxSession, maxQuiet, maxSessions, enabled, liveModel, liveVoice, idle, ackDelay, extra, history, progress, activePrice, standbyPrice,
             thinking, model, vocabulary, pronunciations, reserve, reserveIdle, maxTokens);
 
         string thinkingLevel = (await thinking ?? "low").Trim().ToLowerInvariant();
@@ -97,7 +110,12 @@ internal sealed record KliveAgentTalkSettings(
             await pronunciations ?? "",
             await reserve,
             Math.Clamp(await reserveIdle, 1, 60),
-            Math.Clamp(await maxTokens, 8_000, 200_000));
+            Math.Clamp(await maxTokens, 8_000, 200_000))
+        {
+            MaxSessionMinutes = Math.Clamp(await maxSession, 0, 24 * 60),
+            MaxQuietMinutes = Math.Clamp(await maxQuiet, 0, 24 * 60),
+            MaxSessions = Math.Clamp(await maxSessions, 1, 20),
+        };
     }
 
     private static double Price(string? text, double fallback) =>
