@@ -48,10 +48,16 @@ namespace Omnipotent.Services.Omniscience.Deduction
                     var a = anchors[i];
                     foreach (var b in persons)
                     {
-                        if (string.CompareOrdinal(a.PersonId, b.PersonId) >= 0) continue; // unordered pairs once
+                        int order = string.CompareOrdinal(a.PersonId, b.PersonId);
+                        if (order == 0) continue;
+                        // Two anchors meet twice, so keep one ordering; an archive person is never an
+                        // anchor, so its pair with this anchor is scored here or not at all.
+                        if (order > 0 && b.Tier != "archive") continue;
                         if (a.Platforms.Overlaps(b.Platforms)) continue;                   // same platform → not a cross-platform link
                         var (score, reason) = ScorePair(a, b);
-                        if (score >= MinScore) suggestions.Add((a.PersonId, b.PersonId, score, reason));
+                        // Stored lowest id first, so a pair maps to one person_link_suggestions row.
+                        if (score >= MinScore)
+                            suggestions.Add(order < 0 ? (a.PersonId, b.PersonId, score, reason) : (b.PersonId, a.PersonId, score, reason));
                     }
                 }
 

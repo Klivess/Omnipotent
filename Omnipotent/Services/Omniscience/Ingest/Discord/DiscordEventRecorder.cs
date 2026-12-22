@@ -27,6 +27,12 @@ namespace Omnipotent.Services.Omniscience.Ingest.Discord
         private readonly ConcurrentDictionary<string, string> lastCustomStatus = new();
         private readonly ConcurrentDictionary<string, string> lastAvatarHash = new();
 
+        // KliveBot and every user-token gateway in a shared guild deliver the same typing, reaction
+        // and delete events within moments of each other; only the first sensor's copy is recorded.
+        private readonly ConcurrentDictionary<string, long> recentEvents = new();
+        private const long DuplicateWindowMs = 15_000;
+        private long lastRecentEventsPrune;
+
         private const int FlushIntervalMs = 8000;
         private const int FlushThreshold = 200;
 
@@ -109,12 +115,32 @@ namespace Omnipotent.Services.Omniscience.Ingest.Discord
             lastCustomStatus[userId] = customStatus;
         }
 
+        /// <summary>True when another sensor already delivered this event moments ago.</summary>
+        private bool IsDuplicate(string key)
+        {
+            long now = Environment.TickCount64;
+            if (now - Interlocked.Read(ref lastRecentEventsPrune) > 60_000)
+            {
+                Interlocked.Exchange(ref lastRecentEventsPrune, now);
+                foreach (var kv in recentEvents)
+                    if (now - kv.Value > DuplicateWindowMs) recentEvents.TryRemove(kv.Key, out _);
+            }
+            bool duplicate = false;
+            recentEvents.AddOrUpdate(key, now, (_, seen) =>
+            {
+                duplicate = now - seen <= DuplicateWindowMs;
+                return duplicate ? seen : now;
+            });
+            return duplicate;
+        }
+
         private void HandleTyping(JObject d)
         {
             string? userId = d.Value<string>("user_id");
             string? channelId = d.Value<string>("channel_id");
             if (string.IsNullOrEmpty(userId)) return;
             long startedAt = (d.Value<long?>("timestamp") ?? DateTimeOffset.UtcNow.ToUnixTimeSeconds()) * 1000;
+            if (IsDuplicate($"typing|{userId}|{channelId}|{startedAt}")) return;
             queue.Enqueue((conn, tx) =>
             {
                 using var cmd = conn.CreateCommand();
@@ -137,6 +163,10 @@ namespace Omnipotent.Services.Omniscience.Ingest.Discord
             string emoji = emojiObj?.Value<string>("name") ?? "?";
             if (emojiObj?.Value<string>("id") is string custom && !string.IsNullOrEmpty(custom))
                 emoji = ":" + emoji + ":";
+            string target = $"|{messageId}|{userId}|{emoji}";
+            if (IsDuplicate("reaction|" + action + target)) return;
+            // Taking a reaction off and putting it back (or the reverse) is a new event, not a copy.
+            recentEvents.TryRemove("reaction|" + (action == "add" ? "remove" : "add") + target, out _);
             long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             queue.Enqueue((conn, tx) =>
             {
@@ -206,10 +236,19 @@ namespace Omnipotent.Services.Omniscience.Ingest.Discord
             if (string.IsNullOrEmpty(platformMessageId)) return;
             string? channelId = d.Value<string>("channel_id");
             string compositeId = DiscordNormaliser.Platform + ":" + platformMessageId;
+            if (IsDuplicate("delete|" + compositeId)) return;
             long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 
             queue.Enqueue((conn, tx) =>
             {
+                // A message is deleted once: a later copy of the event (another sensor, a restart) adds nothing.
+                using (var seen = conn.CreateCommand())
+                {
+                    seen.Transaction = tx;
+                    seen.CommandText = "SELECT 1 FROM message_deletes WHERE message_id=$id LIMIT 1";
+                    seen.Parameters.AddWithValue("$id", compositeId);
+                    if (seen.ExecuteScalar() != null) return;
+                }
                 // Recover the content we already captured — the deleted-message archive.
                 string? content = null, author = null;
                 using (var get = conn.CreateCommand())
