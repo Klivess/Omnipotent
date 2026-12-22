@@ -263,7 +263,7 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
                 var turns = prepared.Window.Select(l => new ChatTurn(l.Role == "assistant" ? "assistant" : "user", l.Content, l.AtMs)).ToList();
                 var config = (snapshot.Config with { Candidates = chat.Context.Fidelity ? s.Settings.CandidatesFidelity : s.Settings.CandidatesInteractive, LlmJudge = s.Settings.LlmJudge });
                 var request = await ReplicaPrep.RequestAsync(s, snapshot, coreAsOf, nowForReplica, context, addressee, addresseeName, turns, mine.Select(l => l.Content).ToList(),
-                    config, prepared.Summary, null, null, ct).ConfigureAwait(false);
+                    config, prepared.WithGap, null, null, ct).ConfigureAwait(false);
                 var prompt = s.Composer.Compose(request);
                 if (s.Generator == null) throw ReplicaFailures.Permanent("This engine has no LLM gateway.");
                 var result = await s.Generator.GenerateAsync(new GenerateRequest
@@ -280,7 +280,7 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
                     Progress = (stage, i, of) => Stage(stage, i, of),
                 }, ct).ConfigureAwait(false);
                 string generationId = "rg_" + TextFeatures.Hash(turnId + "|" + job.Job.Attempts, 16);
-                await GenerationLog.WriteAsync(s, generationId, "chat", chatId, turnId, null, personId, versionId, coreAsOf, context, prompt, result, ct).ConfigureAwait(false);
+                await GenerationLog.WriteAsync(s, generationId, "chat", chatId, turnId, null, personId, versionId, coreAsOf, context, prompt, result, ct, prepared.Uncovered).ConfigureAwait(false);
                 if (!result.Ok) throw ReplicaFailures.Transient("No usable reply: " + result.Problem);
 
                 var replyLines = result.Lines.Select((text, i) => ("assistant", text, (object)new
@@ -336,7 +336,7 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
     internal static class GenerationLog
     {
         public static Task WriteAsync(ReplicaServices s, string generationId, string source, string? chatId, string? turnId, string? runId, string personId, string versionId,
-            long asOfMs, string contextKind, ComposedPrompt prompt, GenerationResult r, CancellationToken ct) =>
+            long asOfMs, string contextKind, ComposedPrompt prompt, GenerationResult r, CancellationToken ct, int uncoveredHistory = 0) =>
             s.Stores.Intel.WriteAsync((c, tx) => Storage.Sqlite.SqliteExtensions.Exec(c, tx, """
                 INSERT OR REPLACE INTO replica_generations(generation_id, source, chat_id, turn_id, run_id, person_id, version_id, as_of_ms, context_kind, model, prompt_version,
                     candidates, chosen_index, chosen_score, outcome, latency_ms, prompt_tokens, cached_tokens, completion_tokens, coverage_json, candidates_json, created_at_ms)
@@ -345,7 +345,7 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
                 ("$m", r.Model), ("$pv", ReplicaPrompts.Compose), ("$n", r.Candidates.Count), ("$ci", r.Chosen < 0 ? null : r.Chosen),
                 ("$cs", r.Chosen < 0 ? null : r.Candidates[r.Chosen].Score?.Total), ("$o", r.Ok ? "ok" : "failed"), ("$l", r.LatencyMs), ("$pt", r.PromptTokens),
                 ("$ct", r.CachedTokens), ("$cpt", r.CompletionTokens),
-                ("$cov", RJson.Write(new { prompt.Coverage, reflex = prompt.ReflexClass, reflexConfidence = prompt.ReflexConfidence, r.Transforms, r.Signals, r.Problem })),
+                ("$cov", RJson.Write(new { prompt.Coverage, reflex = prompt.ReflexClass, reflexConfidence = prompt.ReflexConfidence, r.Transforms, r.Signals, r.Problem, uncoveredHistory })),
                 ("$cand", RJson.Write(r.Candidates)), ("$now", s.Clock.NowMs)), ct);
     }
 }

@@ -13,6 +13,8 @@ namespace Omnipotent.Services.OmniscienceV3
         public required Func<Task<string?>> KliveBotToken { get; init; }
         /// <summary>Klives's own Discord account id.</summary>
         public string? OwnerDiscordUserId { get; init; }
+        /// <summary>The id of Klives's own profile on this server (null while the profiles are not loaded).</summary>
+        public Func<string?>? OwnerProfileId { get; init; }
         /// <summary>Resolves the speech service when a transcript is first needed; null result = none available.</summary>
         public required Func<Task<Ingest.Media.ITranscriber?>> Transcriber { get; init; }
     }
@@ -65,7 +67,7 @@ namespace Omnipotent.Services.OmniscienceV3
             // Explore mirrors the datasets of every module in this list that offers them (IExploreSourceProvider).
             modules.Add(new Modules.Insights.InsightsModule(signals, () => modules.OfType<Kernel.Explore.IExploreEngine>().FirstOrDefault()));
             // Transforms checks saved charts against the datasets the modules in this list declare.
-            modules.Add(new Modules.Transforms.TransformsModule(() => modules));
+            modules.Add(new Modules.Transforms.TransformsModule(() => modules, inputs.OwnerProfileId));
             modules.Add(new Modules.Explore.ExploreModule(() => modules));
             // The knowledge layer's plug-in points that need another module (Explore, translations).
             modules.Add(new Integration.IntegrationModule(() => modules));

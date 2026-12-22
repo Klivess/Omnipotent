@@ -12,7 +12,7 @@ namespace Omnipotent.Services.OmniscienceV3.Agent
     /// </summary>
     public sealed class OmniscienceV3AgentTools
     {
-        private const string Actor = "kliveagent";
+        internal const string Actor = "kliveagent";
 
         private readonly V3Host host;
         private readonly EngineQueries queries;

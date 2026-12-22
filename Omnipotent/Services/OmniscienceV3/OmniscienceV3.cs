@@ -145,6 +145,7 @@ namespace Omnipotent.Services.OmniscienceV3
                 DiscordFeed = new Ingest.Discord.KliveBotFeed(() => GetActiveServices().OfType<KliveBot_Discord.KliveBotDiscord>().FirstOrDefault()?.Client, owner),
                 KliveBotToken = ReadKliveBotTokenAsync,
                 OwnerDiscordUserId = owner,
+                OwnerProfileId = () => GetActiveServices().OfType<Omnipotent.Profiles.KMProfileManager>().FirstOrDefault()?.GetOwner()?.UserID,
                 // Speech-to-text comes from KliveLLM's AIRouter audio client, resolved when a transcript is first needed.
                 Transcriber = async () => await ResolveKliveLlmAsync().ConfigureAwait(false) is { } llm ? new Ingest.Media.AiRouterTranscriber(llm.Audio) : null,
             });

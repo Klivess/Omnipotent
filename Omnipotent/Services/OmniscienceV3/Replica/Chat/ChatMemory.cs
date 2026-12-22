@@ -7,7 +7,9 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
     /// <summary>
     /// Memory of a long replica chat (F325/F326). The newest lines that fit the live-history budget are sent verbatim;
     /// everything older is covered by a running summary whose watermark only ever advances through lines it actually
-    /// included — a line is never neither summarised nor shown. The summary is chat memory only: it is isolated from the
+    /// included. When it could not be brought up to the window (no model, a failed call, a very long backlog), the lines
+    /// that are neither summarised nor shown are counted in <see cref="Prepared.Uncovered"/>, and the prompt and the
+    /// generation log say so (<see cref="WithGap"/>). The summary is chat memory only: it is isolated from the
     /// person's archived knowledge and never becomes evidence (Guardrails: generated text never becomes evidence).
     /// </summary>
     public sealed class ChatMemory
@@ -16,7 +18,12 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
 
         public ChatMemory(ReplicaServices services) => s = services;
 
-        public sealed record Prepared(string? Summary, IReadOnlyList<ChatLine> Window, int Uncovered);
+        public sealed record Prepared(string? Summary, IReadOnlyList<ChatLine> Window, int Uncovered)
+        {
+            /// <summary>The summary as the prompt gets it: with a note about the lines nobody summarised, when there are some.</summary>
+            public string? WithGap => Uncovered == 0 ? Summary
+                : (Summary == null ? "" : Summary.TrimEnd() + " ") + $"({Uncovered} earlier message{(Uncovered == 1 ? " is" : "s are")} not shown here and may be missing from this summary.)";
+        }
 
         private static int Cost(ReplicaServices s, ChatLine l) => s.Estimator.Estimate(l.Content) + 6;
 

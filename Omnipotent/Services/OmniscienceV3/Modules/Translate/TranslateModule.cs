@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Runtime.ExceptionServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -19,8 +20,8 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Translate
 {
     /// <summary>
     /// One message beside its translation. <c>state</c>: translated, same (already in the target language), skipped (nothing
-    /// to translate, or not allowed) or failed. <c>lossy</c>: the model dropped a mention, link or piece of code, so the
-    /// original must be read for those. The original is always there.
+    /// to translate, or not allowed) or failed. <c>lossy</c>: the model dropped a mention, link or piece of code, or the
+    /// message was too long to be translated whole, so the original must be read for those. The original is always there.
     /// </summary>
     [Api.ApiContract]
     public sealed record TranslationDto(string MessageId, int Version, string? Original, string? Translation, string? SourceLanguage, string Target, string State, bool Lossy, string? Note);
@@ -52,8 +53,13 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Translate
         public const string ModuleId = "translate";
         public const string CollectKind = "collect";
         public const string AutoKind = "auto";
-        public const string PromptVersion = "translate-1";
+        public const string PromptVersion = "translate-2";
+        /// <summary>Until this version anything past <see cref="FirstVersionChars"/> characters lost its middle without a word about it.</summary>
+        private const string FirstPromptVersion = "translate-1";
+        private const int FirstVersionChars = 2_000;
         private const int MaxBatchChars = 6_000;
+        /// <summary>A longer message is cut to this, and its translation marked as not complete (Discord allows 4,000, Telegram 4,096).</summary>
+        private const int MaxMessageChars = 6_000;
 
         private static readonly Dictionary<string, string> LanguageNames = new(StringComparer.Ordinal)
         {
@@ -169,14 +175,18 @@ CREATE TABLE tr_state(
                 r.GetString(8), r.GetStringOrNull(9)));
         }
 
-        private Dictionary<string, (int Version, string Lang, string Text, bool Lossy)> Stored(IReadOnlyCollection<string> ids, string target)
+        private Dictionary<string, (int Version, string Lang, string Text, bool Lossy, string Prompt)> Stored(IReadOnlyCollection<string> ids, string target)
         {
             using var c = Context.Stores.Intel.OpenRead();
             // The newest version stored for each message; the caller checks that it is the message's current one.
-            return c.QueryInWith("SELECT message_id, version, source_lang, text, lossy FROM tr_messages WHERE target=$t AND message_id IN ({keys}) ORDER BY version", ids,
-                    r => (Id: r.GetString(0), Version: r.GetInt32(1), Lang: r.GetString(2), Text: r.GetString(3), Lossy: r.GetInt64(4) == 1), ("$t", target))
-                .GroupBy(x => x.Id, StringComparer.Ordinal).ToDictionary(g => g.Key, g => (g.Last().Version, g.Last().Lang, g.Last().Text, g.Last().Lossy), StringComparer.Ordinal);
+            return c.QueryInWith("SELECT message_id, version, source_lang, text, lossy, prompt_version FROM tr_messages WHERE target=$t AND message_id IN ({keys}) ORDER BY version", ids,
+                    r => (Id: r.GetString(0), Version: r.GetInt32(1), Lang: r.GetString(2), Text: r.GetString(3), Lossy: r.GetInt64(4) == 1, Prompt: r.GetString(5)), ("$t", target))
+                .GroupBy(x => x.Id, StringComparer.Ordinal).ToDictionary(g => g.Key, g => (g.Last().Version, g.Last().Lang, g.Last().Text, g.Last().Lossy, g.Last().Prompt), StringComparer.Ordinal);
         }
+
+        /// <summary>Whether a stored translation is one of the whole message as it is now.</summary>
+        private static bool IsCurrent((int Version, string Lang, string Text, bool Lossy, string Prompt) stored, Source m) =>
+            stored.Version == m.Version && !(stored.Prompt == FirstPromptVersion && Shield(m.Text ?? "").Text.Length > FirstVersionChars);
 
         /// <inheritdoc />
         public IReadOnlyDictionary<string, Translation> Cached(IReadOnlyCollection<string> messageIds)
@@ -187,7 +197,7 @@ CREATE TABLE tr_state(
             var stored = Stored(messageIds, target);
             if (stored.Count == 0) return result;
             foreach (var m in LoadSources(stored.Keys))
-                if (stored.TryGetValue(m.Id, out var s) && s.Version == m.Version) result[m.Id] = new Translation(m.Id, s.Version, s.Lang, target, s.Text);
+                if (stored.TryGetValue(m.Id, out var s) && IsCurrent(s, m)) result[m.Id] = new Translation(m.Id, s.Version, s.Lang, target, s.Text);
             return result;
         }
 
@@ -257,7 +267,7 @@ CREATE TABLE tr_state(
                 int n = 0;
                 foreach (var (s, lang, priority) in queue)
                 {
-                    if (stored.TryGetValue(s.Id, out var have) && have.Version == s.Version) continue;
+                    if (stored.TryGetValue(s.Id, out var have) && IsCurrent(have, s)) continue;
                     n += c.Exec(tx, """
                         INSERT INTO tr_queue(message_id, version, lang, priority, sent_at_ms) VALUES($m,$v,$l,$p,$t)
                         ON CONFLICT(message_id) DO UPDATE SET version=excluded.version, lang=excluded.lang, priority=excluded.priority, attempts=0 WHERE tr_queue.version <> excluded.version
@@ -283,7 +293,7 @@ CREATE TABLE tr_state(
             if (Context.Llm == null || !Context.Settings.Get("translate.auto.enabled", true)) return Json(new { skipped = Context.Llm == null ? "no model" : "switched off" });
             int perHour = Context.Settings.Get("translate.auto.per_hour", 300), batch = Context.Settings.Get("translate.batch", 20);
             string usedKey = "used:" + Hour().ToString(CultureInfo.InvariantCulture);
-            int used, translated = 0, dropped = 0;
+            int used, translated = 0, dropped = 0, refused = 0;
             using (var c = Context.Stores.Intel.OpenRead()) used = (int)(c.Scalar<long?>(null, "SELECT value FROM tr_state WHERE name=$n", ("$n", usedKey)) ?? 0);
             string target = Target;
             while (used < perHour)
@@ -298,20 +308,33 @@ CREATE TABLE tr_state(
                 var sources = LoadSources(next.Select(n => n.Id).ToList()).ToDictionary(s => s.Id, StringComparer.Ordinal);
                 // Gone, edited since, deleted, or no longer allowed: out of the queue (an edit is queued again by its new reading).
                 var stale = next.Where(n => !sources.TryGetValue(n.Id, out var s) || s.Version != n.Version || s.DeletedAt != null || string.IsNullOrWhiteSpace(s.Text) || off.Author(s.Author)).Select(n => n.Id).ToList();
+                // Translated already (on request, or by a run that was cut off before it could say so): not paid for again.
+                var stored = Stored(next.Select(n => n.Id).ToList(), target);
+                stale.AddRange(next.Where(n => !stale.Contains(n.Id) && stored.TryGetValue(n.Id, out var have) && IsCurrent(have, sources[n.Id])).Select(n => n.Id));
                 var work = next.Where(n => !stale.Contains(n.Id)).Select(n => (Source: sources[n.Id], n.Lang)).ToList();
-                var done = work.Count == 0 ? new Dictionary<string, (string Text, string Lang, bool Lossy)>()
-                    : await TranslateBatchAsync(work.Select(w => (w.Source, (string?)w.Lang)).ToList(), target, AIRouterWorkClass.Background, job.Job.JobId, ct).ConfigureAwait(false);
-                long now = Context.Clock.NowMs;
-                used += work.Count;
+                var outcome = new BatchOutcome();
+                ExceptionDispatchInfo? stopped = null;
+                try
+                {
+                    if (work.Count > 0) await TranslateBatchAsync(work.Select(w => (w.Source, (string?)w.Lang)).ToList(), target, AIRouterWorkClass.Background, job.Job.JobId, outcome, ct).ConfigureAwait(false);
+                }
+                catch (JobFailureException ex)
+                {
+                    // The model cannot be reached now. What was translated before that is kept and counted; the rest waits as it was.
+                    stopped = ExceptionDispatchInfo.Capture(ex);
+                }
+                var done = outcome.Done;
+                used += outcome.Sent;
                 int usedNow = used;
                 await Context.Stores.Intel.WriteAsync((c, tx) =>
                 {
                     foreach (string id in stale) c.Exec(tx, "DELETE FROM tr_queue WHERE message_id=$m", ("$m", id));
                     foreach (var (s, _) in work)
                     {
-                        // What the model did not return is tried twice more, then left for a request.
-                        if (done.ContainsKey(s.Id)) c.Exec(tx, "DELETE FROM tr_queue WHERE message_id=$m", ("$m", s.Id));
-                        else
+                        // What the model did not return is tried twice more, then left for a request; what it refused, at once
+                        // (the same question gets the same refusal).
+                        if (done.ContainsKey(s.Id) || outcome.Refused.Contains(s.Id)) c.Exec(tx, "DELETE FROM tr_queue WHERE message_id=$m", ("$m", s.Id));
+                        else if (stopped == null)
                         {
                             c.Exec(tx, "UPDATE tr_queue SET attempts=attempts+1, priority=priority-1 WHERE message_id=$m", ("$m", s.Id));
                             c.Exec(tx, "DELETE FROM tr_queue WHERE message_id=$m AND attempts >= 3", ("$m", s.Id));
@@ -321,11 +344,13 @@ CREATE TABLE tr_state(
                     // Old hours' counters are not kept.
                     c.Exec(tx, "DELETE FROM tr_state WHERE name LIKE 'used:%' AND name <> $n", ("$n", usedKey));
                 }, ct).ConfigureAwait(false);
+                stopped?.Throw();
                 translated += done.Count;
                 dropped += stale.Count;
+                refused += outcome.Refused.Count;
                 await job.ReportProgressAsync(new { translated, used }).ConfigureAwait(false);
             }
-            return Json(new { translated, dropped, used, perHour });
+            return Json(new { translated, dropped, refused, used, perHour });
         }
 
         // ── the model call ───────────────────────────────────────────────────────
@@ -367,12 +392,25 @@ CREATE TABLE tr_state(
             return (restored.Trim(), invented || seen.Count != pieces.Count);
         }
 
-        /// <summary>Translates a batch. Returns what the model returned usably, by message id (with the language it said the message was in).</summary>
-        private async Task<Dictionary<string, (string Text, string Lang, bool Lossy)>> TranslateBatchAsync(IReadOnlyList<(Source Source, string? Lang)> items, string target, AIRouterWorkClass workClass,
-            long? jobId, CancellationToken ct)
+        /// <summary>What came of a batch so far. It belongs to the caller, who still has it when a later call of the batch throws.</summary>
+        private sealed class BatchOutcome
+        {
+            /// <summary>What the model returned usably, by message id (with the language it said the message was in). Stored already.</summary>
+            public Dictionary<string, (string Text, string Lang, bool Lossy)> Done { get; } = new(StringComparer.Ordinal);
+            /// <summary>Messages the model refused when it was asked about them alone.</summary>
+            public HashSet<string> Refused { get; } = new(StringComparer.Ordinal);
+            /// <summary>Messages sent to the model, each time they were.</summary>
+            public int Sent { get; set; }
+        }
+
+        /// <summary>
+        /// Translates a batch and stores what comes back. A request the model refuses, or does not answer in the asked form,
+        /// is asked again in halves, so one such message costs its neighbours nothing; asked about alone, it is left out.
+        /// Throws only when the model cannot be reached at all.
+        /// </summary>
+        private async Task TranslateBatchAsync(IReadOnlyList<(Source Source, string? Lang)> items, string target, AIRouterWorkClass workClass, long? jobId, BatchOutcome outcome, CancellationToken ct)
         {
             var llm = Context.Llm ?? throw new TacticRefusedException("Translation needs the model.");
-            var result = new Dictionary<string, (string, string, bool)>(StringComparer.Ordinal);
             // Names of the people involved: the model is told to keep them as written.
             List<string> names;
             using (var corpus = Context.Stores.Corpus.OpenRead())
@@ -386,14 +424,22 @@ CREATE TABLE tr_state(
                 {"type":"object","properties":{"items":{"type":"array","items":{"type":"object","properties":{
                   "ref":{"type":"string"},"lang":{"type":"string"},"text":{"type":"string"}},"required":["ref","text"]}}},"required":["items"]}
                 """));
-            foreach (var group in Batches(items))
+            var groups = new Stack<List<(Source Source, string? Lang)>>(Batches(items).Reverse());
+            while (groups.TryPop(out var group))
             {
                 ct.ThrowIfCancellationRequested();
+                void InHalves()
+                {
+                    if (group.Count < 2) return;
+                    int half = group.Count / 2;
+                    groups.Push(group.GetRange(half, group.Count - half));
+                    groups.Push(group.GetRange(0, half));
+                }
                 var refs = group.Select((x, i) => (Ref: (i + 1).ToString(CultureInfo.InvariantCulture), x.Source, x.Lang, Shielded: Shield(x.Source.Text ?? ""))).ToList();
                 var user = new StringBuilder();
                 if (names.Count > 0) user.Append("Names (keep exactly as written): ").Append(string.Join(", ", names.Select(n => TeacherPrompt.Clean(n, 40)))).Append('\n');
                 foreach (var r in refs)
-                    user.Append("<m ref=\"").Append(r.Ref).Append('"').Append(r.Lang == null ? "" : " lang=\"" + r.Lang + "\"").Append('>').Append(TeacherPrompt.Clean(r.Shielded.Text, 2_000)).Append("</m>\n");
+                    user.Append("<m ref=\"").Append(r.Ref).Append('"').Append(r.Lang == null ? "" : " lang=\"" + r.Lang + "\"").Append('>').Append(TeacherPrompt.Clean(r.Shielded.Text, MaxMessageChars)).Append("</m>\n");
                 var answer = await llm.CallAsync(new LlmCall
                 {
                     ModuleId = ModuleId, Purpose = "translate.batch", PromptVersion = PromptVersion, JobId = jobId,
@@ -403,7 +449,13 @@ CREATE TABLE tr_state(
                         MaxOutputTokens = 300 + refs.Sum(r => r.Shielded.Text.Length), WorkClass = workClass, OutputSchema = schema, Sampling = new ModelSamplingParameters(Temperature: 0),
                     },
                 }, ct).ConfigureAwait(false);
-                if (!answer.Success) throw new JobFailureException(ErrorClass.Transient, $"The model could not translate ({answer.ErrorKind}).");
+                outcome.Sent += group.Count;
+                if (!answer.Success)
+                {
+                    if (group.Count == 1 && answer.ErrorKind == LlmErrorKind.Refused) outcome.Refused.Add(group[0].Source.Id);
+                    InHalves();
+                    continue;
+                }
                 var rows = new List<(Source S, string Text, string Lang, bool Lossy)>();
                 try
                 {
@@ -414,8 +466,12 @@ CREATE TABLE tr_state(
                             string? rf = item.TryGetProperty("ref", out var re) ? (re.ValueKind == JsonValueKind.Number ? re.GetRawText() : re.GetString()) : null;
                             var match = refs.FirstOrDefault(r => r.Ref == rf);
                             if (match.Ref == null || !item.TryGetProperty("text", out var t) || t.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(t.GetString())) continue;
-                            var (text, lossy) = Unshield(t.GetString()!, match.Shielded.Pieces);
-                            if (text.Length == 0 || text.Length > 8_000) continue;
+                            string source = match.Shielded.Text, returned = t.GetString()!;
+                            // The angle brackets that were turned into look-alikes for the prompt are turned back ("<3").
+                            if (!source.Contains('‹') && !source.Contains('›')) returned = returned.Replace('‹', '<').Replace('›', '>');
+                            var (text, lossy) = Unshield(returned, match.Shielded.Pieces);
+                            if (text.Length == 0 || text.Length > Math.Max(8_000, 4 * source.Length)) continue;
+                            lossy |= source.Replace("\r", "").Length > MaxMessageChars;
                             string lang = item.TryGetProperty("lang", out var lg) && lg.ValueKind == JsonValueKind.String && lg.GetString() is { Length: >= 2 and <= 8 } code && code.All(ch => char.IsAsciiLetter(ch) || ch == '-')
                                 ? code.ToLowerInvariant() : match.Lang ?? "und";
                             rows.Add((match.Source, text, lang, lossy));
@@ -423,7 +479,9 @@ CREATE TABLE tr_state(
                 }
                 catch (JsonException ex)
                 {
-                    throw new JobFailureException(ErrorClass.Transient, "The model's translation was not valid JSON: " + ex.Message);
+                    Context.LogError($"[Translate] an answer for {group.Count} message(s) was not valid JSON" + (group.Count > 1 ? "; asking again in halves." : "; the message is left out."), ex);
+                    InHalves();
+                    continue;
                 }
                 long now = Context.Clock.NowMs;
                 await Context.Stores.Intel.WriteAsync((c, tx) =>
@@ -437,9 +495,8 @@ CREATE TABLE tr_state(
                     // Translations of versions that are no longer current are of no use to anyone.
                     foreach (var (s, _, _, _) in rows) c.Exec(tx, "DELETE FROM tr_messages WHERE message_id=$m AND target=$t AND version < $v", ("$m", s.Id), ("$t", target), ("$v", s.Version));
                 }, ct).ConfigureAwait(false);
-                foreach (var (s, text, lang, lossy) in rows) result[s.Id] = (text, lang, lossy);
+                foreach (var (s, text, lang, lossy) in rows) outcome.Done[s.Id] = (text, lang, lossy);
             }
-            return result;
         }
 
         private IEnumerable<List<(Source Source, string? Lang)>> Batches(IReadOnlyList<(Source Source, string? Lang)> items)
@@ -448,7 +505,7 @@ CREATE TABLE tr_state(
             var current = new List<(Source, string?)>();
             foreach (var item in items)
             {
-                int length = Math.Min(2_000, item.Source.Text?.Length ?? 0);
+                int length = Math.Min(MaxMessageChars, item.Source.Text?.Length ?? 0);
                 if (current.Count > 0 && (current.Count >= size || chars + length > MaxBatchChars))
                 {
                     yield return current;
@@ -488,7 +545,7 @@ CREATE TABLE tr_state(
                                && p.Probability >= minP ? p.Label : null;
                 if (string.IsNullOrWhiteSpace(s.Text)) items[id] = new TranslationDto(id, s.Version, s.Text, null, lang, target, "skipped", false, "There is no text to translate.");
                 else if (off.Author(s.Author)) items[id] = new TranslationDto(id, s.Version, s.Text, null, lang, target, "skipped", false, "Analysis is switched off for the author; their messages are not sent to the model.");
-                else if (stored.TryGetValue(id, out var have) && have.Version == s.Version)
+                else if (stored.TryGetValue(id, out var have) && IsCurrent(have, s))
                 {
                     items[id] = new TranslationDto(id, s.Version, s.Text, have.Text, have.Lang, target, have.Lang == target ? "same" : "translated", have.Lossy, null);
                     fromCache++;
@@ -499,7 +556,9 @@ CREATE TABLE tr_state(
             int translated = 0;
             if (work.Count > 0)
             {
-                var done = await TranslateBatchAsync(work, target, AIRouterWorkClass.Interactive, jobId, ct).ConfigureAwait(false);
+                var outcome = new BatchOutcome();
+                await TranslateBatchAsync(work, target, AIRouterWorkClass.Interactive, jobId, outcome, ct).ConfigureAwait(false);
+                var done = outcome.Done;
                 foreach (var (s, lang) in work)
                 {
                     if (done.TryGetValue(s.Id, out var d))
@@ -508,7 +567,8 @@ CREATE TABLE tr_state(
                         items[s.Id] = new TranslationDto(s.Id, s.Version, s.Text, d.Lang == target ? null : d.Text, d.Lang, target, d.Lang == target ? "same" : "translated", d.Lossy, null);
                         translated++;
                     }
-                    else items[s.Id] = new TranslationDto(s.Id, s.Version, s.Text, null, lang, target, "failed", false, "The model returned nothing usable for this message.");
+                    else items[s.Id] = new TranslationDto(s.Id, s.Version, s.Text, null, lang, target, "failed", false,
+                        outcome.Refused.Contains(s.Id) ? "The model refused to translate this message." : "The model returned nothing usable for this message.");
                 }
                 await Context.Stores.Intel.WriteAsync((c, tx) =>
                 {

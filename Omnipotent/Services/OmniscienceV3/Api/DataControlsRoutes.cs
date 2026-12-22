@@ -124,6 +124,9 @@ namespace Omnipotent.Services.OmniscienceV3.Api
 
             await Post("data/export/person", OmniscienceV3Perms.DataExport, async req =>
             {
+                // The file holds every message they wrote and every fact about them: exporting never shows more than the caller may read.
+                foreach (var needed in new[] { OmnisciencePerms.MessagesRead, OmnisciencePerms.PersonsRead })
+                    if (!req.Can(needed)) throw ApiException.Forbidden($"Exporting a person needs the '{needed.Title}' permission.");
                 var body = ApiBody.Read<PersonExportRequest>(req);
                 string format = (body.Format ?? "json").Trim().ToLowerInvariant();
                 string path = Path.Combine(Path.GetTempPath(), "omniv3-person-" + Guid.NewGuid().ToString("N") + (format == "markdown" ? ".md" : ".json"));

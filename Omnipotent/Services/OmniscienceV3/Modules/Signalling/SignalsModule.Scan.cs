@@ -108,10 +108,16 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Signalling
 
             int alerts = 0, items = 0, answered = 0, queued = 0, looked = 0;
             bool erased = false;
-            var events = new List<object>();
+            // Pushed as soon as what they announce is stored, and not given up when the job is cancelled in between: an alert
+            // is stored as pushed, and no later pass announces it again.
+            async Task PublishAsync(List<object> events)
+            {
+                foreach (var e in events) await Context.Events.PublishAsync(Topics.Alert, e, CancellationToken.None).ConfigureAwait(false);
+            }
             while (true)
             {
                 ct.ThrowIfCancellationRequested();
+                var events = new List<object>();
                 var triggers = new Dictionary<string, Trigger>(StringComparer.Ordinal);
                 var decisions = new Decisions();
                 long nextChange = changeCursor, nextLabel = labelCursor;
@@ -168,6 +174,7 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Signalling
                     SetCursor(c, tx, "labels", c2);
                     return applied;
                 }, ct).ConfigureAwait(false);
+                await PublishAsync(events).ConfigureAwait(false);
                 alerts += a; items += i; answered += r2; queued += q;
                 changeCursor = nextChange;
                 labelCursor = nextLabel;
@@ -176,8 +183,9 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Signalling
             }
 
             if (erased) await PurgeGoneAsync(ct).ConfigureAwait(false);
-            int housekept = await Context.Stores.Intel.WriteAsync((c, tx) => Housekeep(c, tx, now, state, events), ct).ConfigureAwait(false);
-            foreach (var e in events) await Context.Events.PublishAsync(Topics.Alert, e, ct).ConfigureAwait(false);
+            var nudges = new List<object>();
+            int housekept = await Context.Stores.Intel.WriteAsync((c, tx) => Housekeep(c, tx, now, state, nudges), ct).ConfigureAwait(false);
+            await PublishAsync(nudges).ConfigureAwait(false);
             await EnsureWatchesActiveAsync(ct).ConfigureAwait(false);
             if (ConfirmableCandidates() > 0)
                 await Context.Jobs.EnqueueAsync(Job(ConfirmKind, "stream", "confirm", priority: 250, lane: Lane.LlmBackground), ct).ConfigureAwait(false);

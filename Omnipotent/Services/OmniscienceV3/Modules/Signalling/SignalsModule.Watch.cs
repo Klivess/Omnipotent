@@ -162,7 +162,8 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Signalling
         // ── activation: policy check, rule vector, calibration ───────────────────
 
         /// <summary>Queues the activation of every enabled rule that needs one: new or changed text, a new encoder, a calibration
-        /// that is a week old, a rule whose scope now includes a minor, or an activation that got stuck.</summary>
+        /// that is a week old, a rule whose scope now includes a minor, a rule refused earlier whose reason may no longer hold,
+        /// or an activation that got stuck.</summary>
         private async Task EnsureWatchesActiveAsync(CancellationToken ct)
         {
             var rules = LoadRules().Where(r => r.Enabled && r.Definition != null).ToList();
@@ -175,7 +176,8 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Signalling
                 states.TryGetValue(r.Id, out var s);
                 bool due = s == null || s.TextHash != TextHash(r.Definition!.Text)
                            || (s.State == "active" && (s.Encoder != model || now - (s.CalibratedAtMs ?? 0) > RecalibrateMs || AimedAtMinor(r.Definition, now)))
-                           || (s.State is "checking" or "calibrating" or "error" && now - s.UpdatedAtMs > RetryMs);
+                           || (s.State is "checking" or "calibrating" or "error" && now - s.UpdatedAtMs > RetryMs)
+                           || (s.State == "refused" && !AimedAtMinor(r.Definition, now) && now - s.UpdatedAtMs > RetryMs);
                 if (due) await Context.Jobs.EnqueueAsync(Job(ActivateKind, "watch", r.Id, priority: 280, lane: Lane.LlmInteractive), ct).ConfigureAwait(false);
             }
         }
@@ -216,8 +218,8 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Signalling
             }
             LoadStates().TryGetValue(watchId, out var existing);
             bool sameText = existing?.TextHash == hash;
-            if (sameText && existing!.State == "refused") return Json(new { watchId, state = "refused", unchanged = true });
             // The policy check runs once per text: a rule already checked (active, or checked by the tactic that created it) is not asked again.
+            // A refusal is not kept: what refused the rule (the check itself, a person's age) may have changed since.
             if (!(sameText && existing!.State is "active" or "calibrating"))
             {
                 if (Context.Llm == null)
@@ -441,7 +443,7 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Signalling
                     matchedTotal += hits;
                     alerts += created;
                     dropped += batch.Length - usable.Count;
-                    foreach (var e in events) await Context.Events.PublishAsync(Topics.Alert, e, ct).ConfigureAwait(false);
+                    foreach (var e in events) await Context.Events.PublishAsync(Topics.Alert, e, CancellationToken.None).ConfigureAwait(false);
                     await job.ReportProgressAsync(new { rule = watch.Id, checkedTotal, matchedTotal }).ConfigureAwait(false);
                 }
             }
