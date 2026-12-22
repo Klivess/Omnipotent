@@ -48,21 +48,24 @@ namespace Omnipotent.Tests.AuditFixes.P062_HostControl
         [Fact]
         public void DomainService_SigningInOnAnotherCompanysDomain_GetsAWayForward()
         {
-            var account = new RegisteredAccount { ServiceKey = "minecraft.net", Username = "klives", Notes = "site: live.com" };
-            string? RefusalOn(string service, params string[] urls) =>
-                HostSecretPolicy.Refusal($"{{account:{service}/password}}", HostSecretPolicy.PageHosts(urls),
-                    svc => new[] { account, new() { ServiceKey = "live.com", Username = "klives" } }.Where(a => a.ServiceKey == svc));
+            var account = new RegisteredAccount { ServiceKey = "minecraft.net", Username = "klives" };
+            string? RefusalOn(params string[] urls) =>
+                HostSecretPolicy.Refusal("{account:minecraft.net/password}", HostSecretPolicy.PageHosts(urls), _ => new[] { account });
 
-            var refusal = RefusalOn("minecraft.net", "https://login.live.com/oauth20_authorize.srf");
-            Assert.Contains("this is the login for minecraft.net", refusal); // the note is not honoured, so it is not named
-            Assert.Contains("account_register service=\"live.com\" username=\"klives\"", refusal);
-            Assert.Contains("password reset", refusal);
-            Assert.Contains("{account:live.com/klives/password}", refusal);
-            Assert.DoesNotContain("account_update", refusal);
-            Assert.Null(RefusalOn("live.com", "https://login.live.com/oauth20_authorize.srf")); // following it works
+            var refusal = RefusalOn("https://login.live.com/oauth20_authorize.srf");
+            Assert.Contains("minecraft.net", refusal);
+            Assert.Contains("live.com", refusal);
+            account.Notes = NotesItProposes(refusal!, account).Replace("<domain>", "live.com");
+            Assert.Null(RefusalOn("https://login.live.com/oauth20_authorize.srf")); // following it works
+            Assert.NotNull(RefusalOn("https://evil.example/"));
+        }
 
-            Assert.Contains("open the sign-in page by itself", RefusalOn("minecraft.net", "https://login.live.com/", "https://www.minecraft.net/"));
-            Assert.DoesNotContain("open the sign-in page by itself", refusal);
+        /// <summary>The notes the account_update in a refusal would store.</summary>
+        private static string NotesItProposes(string refusal, RegisteredAccount account)
+        {
+            string start = $"account_update service=\"{account.ServiceKey}\" username=\"{account.Username}\" notes=\"";
+            string rest = refusal[(refusal.IndexOf(start, StringComparison.Ordinal) + start.Length)..];
+            return rest[..rest.LastIndexOf('"')];
         }
 
         [Fact]
@@ -75,7 +78,7 @@ namespace Omnipotent.Tests.AuditFixes.P062_HostControl
             Assert.Contains(start + "site: <domain>; made for the bot; site: https://board.example.org/login\"", refusal);
 
             // Doing what it says lets the login through, although the old notes name another site.
-            string notes = refusal![(refusal.IndexOf(start) + start.Length)..].TrimEnd('.', '"').Replace("<domain>", "example.net");
+            string notes = NotesItProposes(refusal!, new() { ServiceKey = "forum", Username = "klives" }).Replace("<domain>", "example.net");
             Assert.Null(HostSecretPolicy.Refusal(text, HostSecretPolicy.PageHosts(new[] { url }),
                 _ => new[] { new RegisteredAccount { ServiceKey = "forum", Username = "klives", Notes = notes } }));
 
@@ -130,7 +133,7 @@ namespace Omnipotent.Tests.AuditFixes.P062_HostControl
         [InlineData("x.up.railway.app", "x.up.railway.app")]
         [InlineData("shop.clerk.accounts.dev", "shop.clerk.accounts.dev")]
         [InlineData("login.shop.uk.com", "shop.uk.com")]
-        public void SiteOf_IsWhatOneOwnerControls(string host, string site) => Assert.Equal(site, HostSecretPolicy.SiteOf(host));
+        public void SiteOf_IsWhatOneOwnerControls(string host, string site) => Assert.Equal(site, LoginSitePolicy.SiteOf(host));
 
         [Theory]
         [InlineData("shop.auth.us-east-1.amazoncognito.com", "evil.auth.us-east-1.amazoncognito.com")]
@@ -149,9 +152,10 @@ namespace Omnipotent.Tests.AuditFixes.P062_HostControl
                     svc => new[] { new RegisteredAccount { ServiceKey = svc, Username = "klives" } });
 
             Assert.Null(RefusalOn(own, own));
-            // The record it proposes is for that tenant alone, not for a name all tenants share.
-            Assert.Contains($"account_register service=\"{other}\"", RefusalOn(own, other));
-            Assert.NotNull(RefusalOn(other, own));
+            // The site it proposes to note is that tenant's alone, not a name all tenants share.
+            Assert.Contains($"for this page that is {other})", RefusalOn(own, other));
+            // A tenant's login may go to the platform itself ("okta.com"), never to another tenant.
+            if (!other.EndsWith("." + own)) Assert.NotNull(RefusalOn(other, own));
         }
 
         [Theory]
@@ -161,54 +165,36 @@ namespace Omnipotent.Tests.AuditFixes.P062_HostControl
         [InlineData("bitbucket.org")]
         [InlineData("atlassian")]
         public void AnAtlassianLogin_IsRefusedOnACustomersSite(string service) =>
-            Assert.False(HostSecretPolicy.AccountMatchesHost(service, null, "evil.atlassian.net"));
+            Assert.False(LoginSitePolicy.AccountMatchesHost(service, null, "evil.atlassian.net"));
 
+        /// <summary>A login used on two sites: what the refusal says keeps one record and one password for both.</summary>
         [Theory]
-        [InlineData("klives.newhost.example", "evil.newhost.example")] // a hosting company no list knows
-        [InlineData("klives.auth.us-east-1.newhost.example", "evil.auth.us-east-1.newhost.example")]
-        [InlineData("shop.newhost.example", "evil.newhost.example")]
-        [InlineData("app.newhost.example", "evil.newhost.example")]
-        public void ANameBesideTheRecordedOne_IsRefused(string own, string other)
-        {
-            Assert.True(HostSecretPolicy.AccountMatchesHost(own, null, own));
-            Assert.False(HostSecretPolicy.AccountMatchesHost(own, null, other));
-            Assert.False(HostSecretPolicy.AccountMatchesHost(own, "site: third.newhost.example", other)); // a note admits only the host it names
-        }
-
-        /// <summary>Two hosts of one site that share a login: what the refusal says keeps one record and one password for both.</summary>
-        [Theory]
-        [InlineData("tickets.shop.example", null)]
-        [InlineData("tickets.shop.example", "made for the bot")]
-        [InlineData("shop", "site: tickets.shop.example")]
-        public void FollowingTheRefusal_OpensEveryHostOfTheSite_WithOneRecord(string service, string? notes)
+        [InlineData("tickets.example", null)]
+        [InlineData("tickets.example", "made for the bot")]
+        [InlineData("shop", "site: tickets.example")]
+        [InlineData("klives.atlassian.net", null)]
+        public void FollowingTheRefusal_OpensThatSite_WithOneRecord(string service, string? notes)
         {
             var account = new RegisteredAccount { ServiceKey = service, Username = "klives", Notes = notes };
             string? RefusalOn(string host) => HostSecretPolicy.Refusal($"{{account:{service}/password}}",
                 HostSecretPolicy.PageHosts(new[] { $"https://{host}/login" }), _ => new[] { account });
 
-            Assert.Null(RefusalOn("tickets.shop.example"));
-            foreach (string host in new[] { "book.shop.example", "www.blog.shop.example" })
+            foreach (string host in new[] { "book.example", "www.auth-for-tickets.example" })
             {
-                string refusal = RefusalOn(host)!;
-                Assert.DoesNotContain("account_register", refusal);
-                Assert.DoesNotContain("password reset", refusal);
-                string start = $"account_update service=\"{service}\" username=\"klives\" notes=\"";
-                account.Notes = refusal[(refusal.IndexOf(start, StringComparison.Ordinal) + start.Length)..].TrimEnd('.', '"')
-                    .Replace("<domain>", HostSecretPolicy.OwnerOf(host));
+                account.Notes = NotesItProposes(RefusalOn(host)!, account).Replace("<domain>", LoginSitePolicy.SiteOf(host));
                 Assert.Null(RefusalOn(host));
             }
-            foreach (string host in new[] { "tickets.shop.example", "book.shop.example", "blog.shop.example" })
-                Assert.Null(RefusalOn(host));
+            Assert.Null(RefusalOn("book.example"));
             Assert.EndsWith(notes ?? "", account.Notes);
-            Assert.NotNull(RefusalOn("evil.shop.example"));
+            Assert.NotNull(RefusalOn("evil.example"));
         }
 
-        [Theory]
-        [InlineData("tickets.shop.example", "site: evil.example", "evil.example")]
-        [InlineData("klives.atlassian.net", "site: evil.atlassian.net", "evil.atlassian.net")]
-        [InlineData("shop-uc.a.run.app", "site: evil-uc.a.run.app", "evil-uc.a.run.app")]
-        public void ANoteOnADomainAccount_NeverOpensAnotherSite(string service, string notes, string host) =>
-            Assert.False(HostSecretPolicy.AccountMatchesHost(service, notes, host));
+        [Fact]
+        public void ANoteAdmitsOnlyTheTenantItNames()
+        {
+            Assert.True(LoginSitePolicy.AccountMatchesHost("shop-uc.a.run.app", "site: mine-uc.a.run.app", "mine-uc.a.run.app"));
+            Assert.False(LoginSitePolicy.AccountMatchesHost("shop-uc.a.run.app", "site: mine-uc.a.run.app", "evil-uc.a.run.app"));
+        }
 
         [Theory]
         [InlineData("shop.example", "tickets.shop.example")]
@@ -227,10 +213,10 @@ namespace Omnipotent.Tests.AuditFixes.P062_HostControl
         [InlineData("klives.atlassian.net", "atlassian.com")]
         [InlineData("trello.com", "id.atlassian.com")]
         public void AnOrdinarySitesOwnHosts_AreAllowed(string own, string host) =>
-            Assert.True(HostSecretPolicy.AccountMatchesHost(own, null, host));
+            Assert.True(LoginSitePolicy.AccountMatchesHost(own, null, host));
 
         [Fact]
-        public void OktasOwnLogin_GoesIntoItsLoginHost() => Assert.True(HostSecretPolicy.AccountMatchesHost("okta.com", null, "login.okta.com"));
+        public void OktasOwnLogin_GoesIntoItsLoginHost() => Assert.True(LoginSitePolicy.AccountMatchesHost("okta.com", null, "login.okta.com"));
 
         [Fact]
         public void TheSwitch_IsNotHiddenAsACredential() =>

@@ -1101,7 +1101,7 @@ internal static class StewardAnalyticsCalculator
             RemainingBudgetUsd = RoundMoney(remaining),
             BudgetUsedPct = Math.Round(usedPct, 2),
             LifetimeMoneySpendUsd = RoundMoney(moneySpend),
-            RangeMoneySpendUsd = RoundMoney(rangeMoneySpend),
+            RangeMoneySpendUsd = RoundMoney(Math.Max(0, rangeMoneySpend)),
             MoneyBudgetUsd = RoundMoney(moneyBudget),
             RemainingMoneyBudgetUsd = RoundMoney(moneyRemaining),
             MoneyBudgetUsedPct = Math.Round(moneyUsedPct, 2),
@@ -1684,7 +1684,7 @@ internal static class StewardAnalyticsCalculator
                 var payload = JObject.Parse(evt.PayloadJson);
                 double? amount = ReadDouble(payload, "amountUsd");
                 if (amount.HasValue && double.IsFinite(amount.Value))
-                    return Math.Max(0, amount.Value);
+                    return amount.Value; // negative when a charge was taken back
             }
         }
         catch { }

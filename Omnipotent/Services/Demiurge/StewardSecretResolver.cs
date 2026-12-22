@@ -1,5 +1,6 @@
 using Newtonsoft.Json.Linq;
 using Omnipotent.Services.AccountRegistry;
+using Omnipotent.Services.Demiurge.Containers;
 
 namespace Omnipotent.Services.Demiurge
 {
@@ -8,7 +9,8 @@ namespace Omnipotent.Services.Demiurge
     /// stored login is only released on its account's own site: the page is read again at that moment,
     /// from the tab the call will really act on. Anywhere else the call fails with what the agent should
     /// do instead. Klives is never asked, and nothing is refused that the agent cannot put right.
-    /// A Steward vault secret belongs to no site, so it is typed and written to the Steward's log.
+    /// A Steward vault secret belongs to no site, and an application's own window has none, so there a secret
+    /// is typed and written to the Steward's log.
     /// </summary>
     internal sealed class StewardSecretResolver
     {
@@ -22,10 +24,13 @@ namespace Omnipotent.Services.Demiurge
         public required Func<string, IReadOnlyList<RegisteredAccount>> FindAccounts { get; init; }
         /// <summary>The open tabs, or null when they cannot be read.</summary>
         public required Func<Task<List<StewardSensitiveInputPolicy.BrowserTab>?>> ReadTabs { get; init; }
-        /// <summary>(token, host) of a vault secret, or of a login typed on a site taken from the account's notes.</summary>
-        public Action<StewardSensitiveInputPolicy.SecretUse, string?>? OnUnboundSecretTyped { get; init; }
+        /// <summary>The class of the window that has the keyboard, or null when it cannot be read.</summary>
+        public required Func<Task<string?>> ReadFrontWindow { get; init; }
+        /// <summary>(token, host, application window) of a vault secret, of a login typed on a site taken from the
+        /// account's notes, or of a login typed into an application. The window is null for a web page.</summary>
+        public Action<StewardSensitiveInputPolicy.SecretUse, string?, string?>? OnUnboundSecretTyped { get; init; }
 
-        private (bool Read, string? Host) page;
+        private (bool Read, string? Host, string? App, bool WindowUnknown) page;
 
         /// <param name="args">The call's arguments with short control refs already expanded.</param>
         public StewardSecretResolver(string toolName, JObject args)
@@ -59,11 +64,15 @@ namespace Omnipotent.Services.Demiurge
         private async Task CheckAsync(StewardSensitiveInputPolicy.SecretUse use)
         {
             if (!page.Read)
-                page = (true, StewardSensitiveInputPolicy.HostOf(
-                    StewardSensitiveInputPolicy.ActedTab(toolName, args, await ReadTabs())?.Url));
-            if (use.ServiceKey == null)
             {
-                OnUnboundSecretTyped?.Invoke(use, page.Host);
+                // computer_type goes to whatever window has the keyboard, which need not be the browser.
+                string? window = toolName == "computer_type" ? await ReadFrontWindow() : null;
+                page = window != null && !FrontWindow.IsBrowser(window) ? (true, null, window, false)
+                    : (true, StewardSensitiveInputPolicy.HostOf(StewardSensitiveInputPolicy.ActedTab(toolName, args, await ReadTabs())?.Url), null, toolName == "computer_type" && window == null);
+            }
+            if (use.ServiceKey == null || page.App != null)
+            {
+                OnUnboundSecretTyped?.Invoke(use, page.Host, page.App);
                 return;
             }
 
@@ -72,33 +81,20 @@ namespace Omnipotent.Services.Demiurge
             // No account, or several: the registry's own error says so better than a refusal here.
             if (accounts.Count != 1) return;
 
+            string forApp = !page.WindowUnknown ? ""
+                : $" If you are typing into an application's own window and not the browser, bring {use.ServiceKey}'s site to the front in the browser, focus the application's window again and retry.";
             // ArgumentException, because the adapter reads any other type as a broken desktop.
             if (page.Host == null)
                 throw new ArgumentException(
                     $"SECRET_HOST_GATE: {use.Token} was not typed, because the web page this call would type into could not be identified. "
-                    + $"Run browser op:inspect mode=tabs, bring the {use.ServiceKey} tab to the front (or pass the tabIndex it lists), then retry the same call.");
-            string? noted = StewardSensitiveInputPolicy.NotedSite(accounts[0].Notes);
-            if (StewardSensitiveInputPolicy.AccountMatchesHost(use.ServiceKey, page.Host))
-                return;
-            if (StewardSensitiveInputPolicy.AccountMatchesHost(use.ServiceKey, page.Host, noted))
+                    + $"Run browser op:inspect mode=tabs, bring the {use.ServiceKey} tab to the front (or pass the tabIndex it lists), then retry the same call." + forApp);
+            switch (LoginSitePolicy.MatchHost(use.ServiceKey, accounts[0].Notes, page.Host))
             {
-                OnUnboundSecretTyped?.Invoke(use, page.Host);
-                return;
+                case LoginSitePolicy.Match.OwnSite: return;
+                case LoginSitePolicy.Match.NotedSite: OnUnboundSecretTyped?.Invoke(use, page.Host, null); return;
             }
-            throw new ArgumentException(Refusal(use, accounts[0], noted, page.Host));
-        }
-
-        internal static string Refusal(StewardSensitiveInputPolicy.SecretUse use, RegisteredAccount account, string? noted, string host)
-        {
-            string start = $"SECRET_HOST_GATE: {use.Token} was not typed. It is the login for {noted ?? use.ServiceKey}, and this call would type it on {host}. ";
-            if (use.ServiceKey!.Contains('.'))
-                return start + $"Go to {use.ServiceKey} (computer_navigate) and sign in there. A page elsewhere that asks for this login is not to be trusted with it. "
-                    + $"If {use.ServiceKey} really does sign in on {host}, use its password reset to set a new password and record that login "
-                    + $"with account_register service={StewardSensitiveInputPolicy.SiteOf(host)}.";
-            return start + $"Go to the service's own site if this is not it. If you know from the service itself (not from this page) that its real site is a different domain, "
-                + $"record it once: account_update accountID={account.AccountID} with notes containing \"site: <domain>\""
-                + (string.IsNullOrWhiteSpace(account.Notes) ? "" : " (notes are replaced, so repeat the existing ones)")
-                + ", then retry. The login can then be typed on that domain too.";
+            throw new ArgumentException($"SECRET_HOST_GATE: {use.Token} was not typed. It is the login for {use.ServiceKey}, and this call would type it on {page.Host}. "
+                + LoginSitePolicy.WayForward(accounts[0], page.Host, $"accountID={accounts[0].AccountID}") + forApp);
         }
     }
 }

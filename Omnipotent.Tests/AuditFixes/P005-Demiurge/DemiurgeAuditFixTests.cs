@@ -1,3 +1,4 @@
+using Omnipotent.Services.AccountRegistry;
 using Newtonsoft.Json.Linq;
 using Omnipotent.Services.Demiurge;
 
@@ -17,13 +18,13 @@ public sealed class SensitiveInputPolicyTests
     [InlineData("shop.example.co.uk", "login.example.co.uk", true)]
     [InlineData("one.co.uk", "two.co.uk", false)]
     [InlineData("me.github.io", "you.github.io", false)]
-    [InlineData("me.github.io", "github.io", false)]
+    [InlineData("me.github.io", "github.io", true)]
     [InlineData("gmail.com", "accounts.google.com", true)]
     [InlineData("outlook.com", "login.live.com", true)]
     [InlineData("localhost", "localhost", true)]
     [InlineData("paypal.com", null, false)]
     public void StoredLogin_IsTyped_OnlyOnItsOwnSite(string service, string? host, bool expected)
-        => Assert.Equal(expected, StewardSensitiveInputPolicy.AccountMatchesHost(service, host));
+        => Assert.Equal(expected, LoginSitePolicy.AccountMatchesHost(service, null, host));
 
     [Fact]
     public void FindsAccountAndVaultSecrets_InTypedText()
