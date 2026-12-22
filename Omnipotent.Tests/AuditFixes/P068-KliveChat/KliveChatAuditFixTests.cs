@@ -146,16 +146,29 @@ public class KliveChatAuditFixTests
     {
         var room = NewRoom();
         var target = await JoinAsync(room, Creator());
-        var flooder = await JoinAsync(room, Guest("Flooder", "198.51.100.1"));
+        var flooder = new SlowWebSocket();
+        _ = room.RunConnectionAsync(Guest("Flooder", "198.51.100.1"), flooder);
+        await flooder.Browser.ExpectAsync("room-info");
 
-        int sent = KliveChatRoom.InboundFrameBurst + 100;
-        for (int i = 0; i < sent; i++) flooder.Socket.ClientSend(new { type = "ice-candidate", targetId = target.Id, payload = new { n = i } });
-        // Hanging up is read after every frame before it, so by user-left the whole flood has been judged.
-        flooder.Socket.ClientClose();
-        await target.Socket.ExpectAsync("user-left");
+        // Each chunk is received before the next is sent, so only the sender's cap can drop a frame, never RelayQueueLimit.
+        const int chunk = KliveChatRoom.RelayQueueLimit / 2;
+        int sent = 0;
+        while (sent < KliveChatRoom.InboundFrameBurst + 100)
+        {
+            for (int i = 0; i < chunk; i++) flooder.Browser.ClientSend(new { type = "ice-candidate", targetId = target.Id, payload = new { n = sent + i } });
+            int allowed = Math.Min(chunk, Math.Max(0, KliveChatRoom.InboundFrameBurst - sent));
+            sent += chunk;
+            await flooder.HandledAsync(sent);
+            for (int i = 0; i < allowed; i++) await target.Socket.ExpectAsync("ice-candidate");
+        }
+
+        // Queued behind anything the flood still had on its way to either of them.
+        target.Socket.ClientSend(new { type = "chat-message", payload = new { text = "marker" } });
+        await target.Socket.ExpectAsync("chat-message");
+        await flooder.Browser.ExpectAsync("chat-message");
 
         Assert.Equal(KliveChatRoom.InboundFrameBurst, target.Socket.All("ice-candidate").Count);
-        Assert.Single(flooder.Socket.All("room-error"));
+        Assert.Single(flooder.Browser.All("room-error"));
         Assert.False(target.Run.IsCompleted);
     }
 
@@ -275,13 +288,15 @@ public class KliveChatAuditFixTests
         }
 
         await SendAsync(KliveChatRoom.InboundFrameBurst + 1);
+        // Read before going on: with the replies still to come they could overflow the flooder's own queue.
+        for (int i = 0; i < KliveChatRoom.InboundFrameBurst; i++) await flooder.Browser.ExpectAsync("pong");
         for (int step = 0; step < 200; step++)
         {
             host.Advance(TimeSpan.FromMilliseconds(25));
             await SendAsync(3);
         }
         // Frames were getting through all along, so this was a limit being ridden, not a silenced sender.
-        for (int i = 0; i < KliveChatRoom.InboundFrameBurst + 190; i++) await flooder.Browser.ExpectAsync("pong");
+        for (int i = 0; i < 190; i++) await flooder.Browser.ExpectAsync("pong");
         Assert.Single(flooder.Browser.All("room-error"));
 
         host.Advance(KliveChatRoom.LimitNoticeInterval);
