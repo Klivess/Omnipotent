@@ -6,16 +6,20 @@ REM which is only a label, and then runs this script from here.
 setlocal EnableExtensions
 
 REM Run from a copy, so a pull that changes this script cannot change the lines still to be read.
-if /i not "%~1"=="--from-copy" goto relaunch
-set "REPO=%~2"
-goto main
+if /i "%~1"=="--from-copy" goto main
 
-:relaunch
+REM One run at a time, whoever launched it: PowerShell keeps deploy.lock open while the copy runs. Windows
+REM frees it if this window is closed, and the monitor and server started below do not inherit it, as they
+REM would a handle from a cmd redirection. A second run changes nothing. The block is read whole before it
+REM runs, for the same reason as the copy, so everything up to its exit must stay inside it.
 set "REPO=%~dp0"
+set "DEPLOY_SCRIPT=%~f0"
 if not exist "%REPO%serverBuild\deploy-state" mkdir "%REPO%serverBuild\deploy-state"
-copy /y "%~f0" "%REPO%serverBuild\deploy-state\update-running.bat" >nul
-if errorlevel 1 goto main
-"%REPO%serverBuild\deploy-state\update-running.bat" --from-copy "%REPO%"
+(
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -Command "$state = $env:REPO + 'serverBuild\deploy-state\'; try { $lock = [IO.File]::Open($state + 'deploy.lock', 'OpenOrCreate', 'Write', 'None') } catch { $e = $_.Exception.GetBaseException(); if ($e.HResult -eq -2147024864) { [Console]::WriteLine('An update is already under way. This one was not started.') } else { [Console]::WriteLine('The update was not started, deploy.lock could not be opened: ' + $e.Message) }; exit 1 }; $run = $state + 'update-running.bat'; try { [IO.File]::Copy($env:DEPLOY_SCRIPT, $run, $true) } catch { $run = $env:DEPLOY_SCRIPT }; try { & $run --from-copy } finally { $lock.Dispose() }"
+PAUSE
+exit /b 0
+)
 
 :main
 cd /d "%REPO%"
@@ -155,7 +159,6 @@ start OmnipotentProcessMonitor.exe
 echo.
 echo Deploy step: %STEP%
 echo %DETAIL%
-PAUSE
 exit /b 0
 
 REM Errorlevel 0 when a process with this image name runs. CSV, as the table format cuts long names.

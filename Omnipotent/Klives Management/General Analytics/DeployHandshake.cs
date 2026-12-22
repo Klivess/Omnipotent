@@ -47,9 +47,9 @@ namespace Omnipotent.Klives_Management.General_Analytics
         private static long lastLaunchTicks;
 
         /// <summary>
-        /// Claims the launch of the update script; false while an earlier run is still at work. The server
-        /// stays up through the pull and the clean stop, and a second script would force-kill what the
-        /// first has just started.
+        /// Claims the launch of the update script; false while an earlier run is still at work, so the caller
+        /// can be told. The script holds its own lock (deploy.lock), which also covers launches that do not
+        /// come through here.
         /// </summary>
         public static bool TryBeginLaunch(DateTime nowUtc)
         {
