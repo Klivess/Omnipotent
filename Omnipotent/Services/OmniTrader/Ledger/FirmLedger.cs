@@ -25,6 +25,7 @@ namespace Omnipotent.Services.OmniTrader.Ledger
         private readonly ConcurrentDictionary<string, decimal> cash = new(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentDictionary<string, bool> tradedPositions = new(StringComparer.OrdinalIgnoreCase);
         private readonly object bookLock = new();
+        private long tradesFinished;
 
         public FirmLedger(LedgerRepository repo, ReconciliationRepository reconRepo, InstrumentMaster instruments)
         {
@@ -58,6 +59,10 @@ namespace Omnipotent.Services.OmniTrader.Ledger
         public bool HasPlatformFills(string accountId, string instrumentId)
             => tradedPositions.ContainsKey(PositionKey(accountId, instrumentId));
 
+        /// <summary>Moves each time a position the platform traded goes flat or turns over, so the journal
+        /// knows when <see cref="FinishedTradesAsync"/> has something new.</summary>
+        public long TradesFinished => Interlocked.Read(ref tradesFinished);
+
         /// <summary>Rebuild the in-memory book from the durable entry log. Called at startup, so a
         /// restart never invents or loses a position. The whole log is replayed, cash and positions
         /// alike, in the order it was booked.</summary>
@@ -71,6 +76,7 @@ namespace Omnipotent.Services.OmniTrader.Ledger
                 cash.Clear();
                 tradedPositions.Clear();
                 foreach (var e in entries) ReplayEntry(e);
+                foreach (var p in positions.Values) p.MarkReplayed = true;
             }
         }
 
@@ -313,7 +319,10 @@ namespace Omnipotent.Services.OmniTrader.Ledger
         {
             foreach (var p in positions.Values)
                 if (marksByInstrument.TryGetValue(p.InstrumentId, out var mark) && mark > 0m)
+                {
                     p.MarkPrice = mark;
+                    p.MarkReplayed = false;
+                }
         }
 
         // ── internals ─────────────────────────────────────────────────────────────
@@ -370,14 +379,7 @@ namespace Omnipotent.Services.OmniTrader.Ledger
                     return;
                 }
 
-                decimal existing = GetPosition(accountId, instrumentId)?.Quantity ?? 0m;
-                // Adoptions written before entries carried their resulting quantity were all taken
-                // against an empty book (rehydration used to drop every position), so each one states
-                // the venue's whole holding at that moment rather than a change to the true book.
-                decimal target = e.ResultingQuantity
-                    ?? (e.SourceType == "reconciliation" && (e.Note?.StartsWith("Adopted ", StringComparison.Ordinal) ?? false)
-                        ? e.Quantity
-                        : existing + e.Quantity);
+                decimal target = AlignedQuantity(e, GetPosition(accountId, instrumentId)?.Quantity ?? 0m);
                 ApplyAlignment(e.Venue, e.Environment, instrumentId, exposure, target, price, e.Ts);
                 return;
             }
@@ -385,6 +387,49 @@ namespace Omnipotent.Services.OmniTrader.Ledger
             if (e.Kind == LedgerEntryKind.Cost && e.SourceType == "fill"
                 && positions.TryGetValue(PositionKey(accountId, instrumentId), out var held))
                 held.Fees += Math.Abs(e.Amount);
+        }
+
+        /// <summary>
+        /// The quantity an alignment entry leaves. Adoptions written before entries carried their resulting
+        /// quantity were all taken against an empty book (rehydration used to drop every position), so each
+        /// one states the venue's whole holding at that moment rather than a change to the true book.
+        /// </summary>
+        private static decimal AlignedQuantity(LedgerEntry e, decimal existing)
+            => e.ResultingQuantity
+                ?? (e.SourceType == "reconciliation" && (e.Note?.StartsWith("Adopted ", StringComparison.Ordinal) ?? false)
+                    ? e.Quantity
+                    : existing + e.Quantity);
+
+        /// <summary>Every position the platform opened that has since gone flat (or turned over), read from
+        /// the entry log so that none is missed across a restart.</summary>
+        public async Task<List<FinishedTrade>> FinishedTradesAsync(CancellationToken ct = default)
+        {
+            var open = new Dictionary<string, FinishedTrade>(StringComparer.OrdinalIgnoreCase);
+            var finished = new List<FinishedTrade>();
+            await repo.ForEachChronologicalAsync(e =>
+            {
+                if (e.Kind is not (LedgerEntryKind.Inventory or LedgerEntryKind.Exposure) || string.IsNullOrWhiteSpace(e.InstrumentId)) return;
+                string key = PositionKey(AccountFor(e.Venue, e.Environment), e.InstrumentId!);
+                bool fill = e.SourceType == "fill";
+                if (!open.TryGetValue(key, out var trade)) open[key] = trade = new FinishedTrade();
+
+                decimal change = fill ? e.Quantity : AlignedQuantity(e, trade.Quantity) - trade.Quantity;
+                if (change == 0m) return;
+                decimal closing = trade.Quantity != 0m && Math.Sign(change) != Math.Sign(trade.Quantity)
+                    ? Math.Min(Math.Abs(change), Math.Abs(trade.Quantity)) : 0m;
+                if (closing > 0m)
+                {
+                    trade.Close(e, closing, fill);
+                    if (trade.Quantity == 0m)
+                    {
+                        if (trade.Entries.Count > 0) finished.Add(trade);
+                        open[key] = trade = new FinishedTrade();
+                    }
+                }
+                decimal opening = Math.Abs(change) - closing;
+                if (opening > 0m) trade.Open(e, Math.Sign(change) * opening, fill);
+            }, ct: ct);
+            return finished;
         }
 
         /// <summary>Set a position to the venue's quantity. The mark is the only defensible cost for units
@@ -410,7 +455,7 @@ namespace Omnipotent.Services.OmniTrader.Ledger
             if (quantity == 0m)
             {
                 position.OpenedUtc = null;
-                tradedPositions.TryRemove(key, out _);
+                if (tradedPositions.TryRemove(key, out _)) Interlocked.Increment(ref tradesFinished);
             }
             else
             {
@@ -426,7 +471,11 @@ namespace Omnipotent.Services.OmniTrader.Ledger
                             + Math.Abs(quantity - existing) * price) / Math.Abs(quantity);
                 }
             }
-            if (price > 0m) position.MarkPrice = price;
+            if (price > 0m)
+            {
+                position.MarkPrice = price;
+                position.MarkReplayed = false;
+            }
             return position;
         }
 
@@ -450,6 +499,7 @@ namespace Omnipotent.Services.OmniTrader.Ledger
             decimal existing = position.Quantity;
             position.Fees += Math.Abs(fee);
             position.MarkPrice = price;
+            position.MarkReplayed = false;
 
             if (existing == 0m)
             {
@@ -475,11 +525,12 @@ namespace Omnipotent.Services.OmniTrader.Ledger
             {
                 position.Quantity = 0m;
                 position.OpenedUtc = null;
-                tradedPositions.TryRemove(key, out _);
+                if (tradedPositions.TryRemove(key, out _)) Interlocked.Increment(ref tradesFinished);
                 return;
             }
             if (Math.Sign(next) != Math.Sign(existing))
             {
+                Interlocked.Increment(ref tradesFinished);
                 // Flipped through flat — the remainder is a fresh position at this price.
                 position.AveragePrice = price;
                 position.OpenedUtc = ts;

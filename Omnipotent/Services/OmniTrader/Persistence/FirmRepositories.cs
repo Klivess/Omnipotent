@@ -1148,6 +1148,16 @@ namespace Omnipotent.Services.OmniTrader.Persistence
             CacheDeps.Bump(CacheKey);
         }, ct);
 
+        /// <summary>Keep a value that cannot be parsed under "{key}.unreadable" before it is replaced.</summary>
+        public Task SetAsideAsync(string key, CancellationToken ct = default) => db.WithWriteLockAsync(async conn =>
+        {
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = @"INSERT OR REPLACE INTO firm_settings (key, value, updated_utc)
+                                SELECT key || '.unreadable', value, updated_utc FROM firm_settings WHERE key=$k";
+            cmd.Parameters.AddWithValue("$k", key);
+            await cmd.ExecuteNonQueryAsync(ct);
+        }, ct);
+
         public async Task<T?> GetAsync<T>(string key, CancellationToken ct = default) where T : class
         {
             CacheDeps.NoteRead(CacheKey);

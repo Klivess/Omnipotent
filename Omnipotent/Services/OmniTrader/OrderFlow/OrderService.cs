@@ -124,8 +124,9 @@ namespace Omnipotent.Services.OmniTrader.OrderFlow
                 decision = risk.Evaluate(proposal, instrument, capabilities, freshness, portfolio, operations);
 
                 // An engaged kill switch is a hard block layered on top of the rule engine so an operator's
-                // explicit decision cannot be out-voted by a clean rule sweep.
-                if (emergency.IsBlocked(proposal.Venue, proposal.AccountId, proposal.StrategyId, out var blockReason))
+                // explicit decision cannot be out-voted by a clean rule sweep. It stops new exposure only:
+                // an order that closes what is held is how the book gets cut while the switch is on.
+                if (emergency.IsBlocked(proposal.Venue, proposal.AccountId, proposal.StrategyId, decision.ReducesExposure, out var blockReason))
                 {
                     decision.Rules.Add(RiskRuleResult.Hard(RiskLayer.OperationalRisk, "killswitch.engaged",
                         blockReason ?? "An emergency control is engaged for this scope."));
@@ -209,7 +210,8 @@ namespace Omnipotent.Services.OmniTrader.OrderFlow
 
                 // A switch engaged while the order was held outranks the approval, exactly as it
                 // outranks a clean rule sweep at proposal time.
-                if (emergency.IsBlocked(order.Venue, order.AccountId, order.StrategyId, out var blockReason))
+                if (emergency.IsBlocked(order.Venue, order.AccountId, order.StrategyId, out var blockReason)
+                    && !await StillReducesAsync(order, ct))
                 {
                     order.Error = blockReason ?? "An emergency control is engaged for this scope.";
                     OrderStateMachine.Apply(order, FirmOrderState.RiskRejected, approvedBy, order.Error);
@@ -287,7 +289,8 @@ namespace Omnipotent.Services.OmniTrader.OrderFlow
                     if (stored != null) CopyState(stored, order);
                     if (order.State != FirmOrderState.RiskApproved) return;
 
-                    if (emergency.IsBlocked(order.Venue, order.AccountId, order.StrategyId, out var blockReason))
+                    if (emergency.IsBlocked(order.Venue, order.AccountId, order.StrategyId, out var blockReason)
+                        && !await StillReducesAsync(order, ct))
                     {
                         order.Error = blockReason ?? "An emergency control is engaged for this scope.";
                         OrderStateMachine.Apply(order, FirmOrderState.Cancelled, actor, order.Error);
@@ -688,7 +691,58 @@ namespace Omnipotent.Services.OmniTrader.OrderFlow
             finally { bookingLock.Release(); }
 
             pending.RemoveAll(o => o.ClientReference == ownReference || IsSettledIgDeal(o));
-            return AddWorkingOrders(await portfolioProvider(), pending, proposal, held);
+            var portfolio = await portfolioProvider();
+            portfolio = portfolio with { HeldQuantity = LessSentCloses(portfolio.HeldQuantity, pending) };
+            return AddWorkingOrders(portfolio, pending, proposal, held);
+        }
+
+        /// <summary>
+        /// What is left of each position to close: the held quantity less every close already approved or
+        /// sent, one with an unproven outcome included. Two closes of the same holding would otherwise both
+        /// count as reducing it, and the second would open the other side past every control. A close still
+        /// waiting for approval holds nothing back; it is measured again when it is approved.
+        /// </summary>
+        private static Dictionary<string, decimal> LessSentCloses(IReadOnlyDictionary<string, decimal> held, IEnumerable<FirmOrder> pending)
+        {
+            var left = new Dictionary<string, decimal>(held, StringComparer.OrdinalIgnoreCase);
+            foreach (var o in pending.Where(o => o.State != FirmOrderState.AwaitingApproval && o.RemainingQuantity > 0m))
+            {
+                string key = HeldKey(o.InstrumentId, o.Venue, o.Environment);
+                if (!left.TryGetValue(key, out var quantity) || quantity == 0m) continue;
+                if (o.Side == (quantity > 0m ? OrderSide.Sell : OrderSide.Buy))
+                    left[key] = Math.Sign(quantity) * Math.Max(0m, Math.Abs(quantity) - o.RemainingQuantity);
+            }
+            return left;
+        }
+
+        /// <summary>
+        /// Whether a stored order would still only close what is held if it were sent now, which is what lets
+        /// it past safe mode and the kill switches. Read from the book at that moment: the position may have
+        /// been closed since the decision. Orders not sent yet are not counted against it, because a
+        /// venue's submissions go one at a time and each is measured in its turn.
+        /// </summary>
+        private async Task<bool> StillReducesAsync(FirmOrder order, CancellationToken ct)
+        {
+            if (order.StopLossPrice.HasValue || order.TakeProfitPrice.HasValue || order.Quantity <= 0m) return false;
+            string key = HeldKey(order.InstrumentId, order.Venue, order.Environment);
+            await bookingLock.WaitAsync(ct);
+            try
+            {
+                decimal held = ledger.Positions
+                    .Where(p => string.Equals(HeldKey(p.InstrumentId, p.Venue, p.Environment), key, StringComparison.OrdinalIgnoreCase))
+                    // The smaller of the book's and the venue's quantity, as the risk engine is given it.
+                    .Sum(p => p.VenueQuantity is not { } atVenue ? p.Quantity
+                        : Math.Sign(atVenue) != Math.Sign(p.Quantity) ? 0m
+                        : Math.Sign(p.Quantity) * Math.Min(Math.Abs(p.Quantity), Math.Abs(atVenue)));
+                var sent = (await orderRepo.ListByStateAsync(new[]
+                {
+                    FirmOrderState.Submitting, FirmOrderState.Acknowledged, FirmOrderState.Working,
+                    FirmOrderState.PartiallyFilled, FirmOrderState.Unknown
+                }, 2000, ct)).Where(o => o.Id != order.Id && !IsSettledIgDeal(o));
+                decimal left = LessSentCloses(new Dictionary<string, decimal> { [key] = held }, sent)[key];
+                return order.Side == (left > 0m ? OrderSide.Sell : OrderSide.Buy) && order.Quantity <= Math.Abs(left);
+            }
+            finally { bookingLock.Release(); }
         }
 
         /// <summary>An acknowledged IG deal never rests, so an old one is not waiting to become
@@ -838,7 +892,8 @@ namespace Omnipotent.Services.OmniTrader.OrderFlow
             Rules = decision.Rules,
             ProjectedGrossExposure = decision.ProjectedGrossExposure,
             ProjectedNetExposure = decision.ProjectedNetExposure,
-            ProjectedVenueExposure = decision.ProjectedVenueExposure
+            ProjectedVenueExposure = decision.ProjectedVenueExposure,
+            ReducesExposure = decision.ReducesExposure
         };
 
         private static RiskDecision WithRule(RiskDecision decision, RiskRuleResult rule)

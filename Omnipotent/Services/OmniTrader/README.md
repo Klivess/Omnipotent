@@ -729,7 +729,15 @@ proves which controls ran.
 
 `EmergencyControls` owns **safe mode** (firm-wide stop on new automated proposals) and scoped
 **kill switches** (`Firm | Venue | Account | Strategy`). `EvaluateAutomaticTriggers` trips safe mode on
-daily loss, drawdown, unknown orders, unresolved breaks or repeated rejections.
+daily loss, drawdown, unknown orders, unresolved breaks or repeated rejections. Both are stored
+(`Risk/EmergencyStateStore.cs`) and put back as the first step of a start; when they cannot be read, the
+firm starts in safe mode.
+
+They stop new exposure only. An order that does no more than close what is held (less every close already
+sent, and with no stop or target attached) passes them, and is measured again when it is approved and
+when it is sent. Armed live sessions are disarmed by them, and their orders are held to the firm's gross
+and venue exposure limits by `Risk/SessionExposureGuard.cs` (setting
+`OmniTrader.FirmLimitsCoverLiveSessions`, on by default).
 
 It deliberately **does not close positions**. Killing automation and unwinding a book are different
 decisions with different blast radii; exposure reduction is a separate, preview-then-confirm action
@@ -841,7 +849,8 @@ distorting the total.
 carries the whole decision trail: signal time, data snapshot, risk verdict and rule failures, approval
 and its delay, intended-versus-actual size and price, slippage, protection, fees, realized P&L,
 maximum favourable and adverse excursion (computed from candles, so a restart cannot lose it), holding
-period, and every manual intervention with the state either side of it.
+period, and every manual intervention with the state either side of it. The outcome is filled in when the
+position goes flat, on the record of each order that opened it, in the reporting currency (`PnLCurrency`).
 
 **Research** — `ExperimentRegistry` records a hypothesis *before* the test, attaches backtest jobs and
 folds their headline metrics in, and owns immutable `StrategyVersionRecord`s.
@@ -908,6 +917,7 @@ backtests.
 | POST | `reconciliation/run`, `reconciliation/resolve` | reconcile now; explain a break |
 | GET | `risk` | limits, utilisation, portfolio and operational state, recent decisions |
 | POST | `risk/limits`, `risk/safe-mode`, `risk/killswitch` | change the risk budget and controls |
+| POST | `risk/peak/reset` | measure drawdown from the firm's value now, after money moved where the ledger cannot see it |
 | POST | `risk/reduce/preview` then `risk/reduce/execute` | **two-step** exposure reduction |
 | GET | `orders`, `order`, `ticket` | blotter; order with decision and lifecycle; capability-driven ticket |
 | GET | `ticket/accounts` | the venue's accounts with live spending power, for sizing an order as a share of buying power |
@@ -1254,7 +1264,8 @@ Presets ship in code; saved screens live in a `DocumentStore` (`screens.manage` 
 `Screening/MarketAlerts.cs` watches a formula on one symbol's closed bars. Modes: `Once` (fire then
 disable), `OnChange` (false → true), `EveryBar`. Alerts have an optional expiry and message, push to
 Discord when `Notify` is set, and log every firing as an `AlertEvent`. `terminal/alert/test` evaluates a
-condition over recent bars without saving it.
+condition over recent bars without saving it. That and `terminal/screener/run` are limited to 10 a minute
+for a caller without `screens.manage`, and a caller's screens run one at a time.
 
 ## 35. Strategy Studio
 

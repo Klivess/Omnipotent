@@ -123,6 +123,9 @@ namespace Omnipotent.Services.OmniTrader.Ledger
         public decimal Quantity { get; set; }
         public decimal AveragePrice { get; set; }
         public decimal? MarkPrice { get; set; }
+        /// <summary>True while the mark is only the price of the last entry replayed at a start, which can
+        /// be months old, and no price has been read since.</summary>
+        internal bool MarkReplayed { get; set; }
         public decimal RealizedPnL { get; set; }
         public decimal Fees { get; set; }
         public string? StrategyId { get; set; }
@@ -135,6 +138,44 @@ namespace Omnipotent.Services.OmniTrader.Ledger
         public decimal SignedNotional => Quantity * (MarkPrice ?? AveragePrice);
         public decimal UnrealizedPnL => MarkPrice is > 0m ? (MarkPrice.Value - AveragePrice) * Quantity : 0m;
         public bool Disagrees => VenueQuantity.HasValue && Math.Abs(VenueQuantity.Value - Quantity) > 0.00000001m;
+    }
+
+    /// <summary>One position from the moment it left flat until it went flat again, or turned over.</summary>
+    public sealed class FinishedTrade
+    {
+        /// <summary>The platform's fills that opened or added to it. Units adopted from the venue are not here.</summary>
+        public List<(string OrderId, decimal Quantity, decimal Price)> Entries { get; } = new();
+        /// <summary>The platform's orders that closed any of it.</summary>
+        public HashSet<string> ExitOrderIds { get; } = new(StringComparer.Ordinal);
+        public DateTime ClosedUtc { get; private set; }
+        /// <summary>True when the platform's own fill took it flat, false when the venue's quantity did.</summary>
+        public bool ClosedByPlatform { get; private set; }
+        /// <summary>Average price it was closed at; null when part of it was closed at an unknown price.</summary>
+        public decimal? ExitPrice => exitUnpriced || exitQuantity == 0m ? null : exitNotional / exitQuantity;
+        public bool Long { get; private set; }
+
+        /// <summary>Signed quantity still open.</summary>
+        internal decimal Quantity { get; private set; }
+        private decimal exitQuantity, exitNotional;
+        private bool exitUnpriced;
+
+        internal void Open(LedgerEntry e, decimal signedQuantity, bool fill)
+        {
+            Quantity += signedQuantity;
+            Long = Quantity > 0m;
+            if (fill && e.SourceId != null) Entries.Add((e.SourceId, Math.Abs(signedQuantity), e.Price ?? 0m));
+        }
+
+        internal void Close(LedgerEntry e, decimal quantity, bool fill)
+        {
+            Quantity -= Math.Sign(Quantity) * quantity;
+            exitQuantity += quantity;
+            if (e.Price is > 0m) exitNotional += quantity * e.Price.Value;
+            else exitUnpriced = true;
+            if (fill && e.SourceId != null) ExitOrderIds.Add(e.SourceId);
+            ClosedByPlatform = fill;
+            ClosedUtc = e.Ts;
+        }
     }
 
     // ── reconciliation ────────────────────────────────────────────────────────────

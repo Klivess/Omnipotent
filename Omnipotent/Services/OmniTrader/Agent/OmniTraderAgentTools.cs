@@ -437,6 +437,8 @@ namespace Omnipotent.Services.OmniTrader.Agent
             return bars.Select(b => new object[] { b.Timestamp.ToString("yyyy-MM-ddTHH:mm"), b.Open, b.High, b.Low, b.Close, b.Volume });
         }
 
+        private static readonly SemaphoreSlim agentScreens = new(1, 1);
+
         [OmniTool("screen", "Run a screen over a universe with formula filters (AND-combined, one per line or ';'-separated). Universes: sp500, ftse100, megacaps, sectors, factors, crypto-top50, crypto-top100, crypto-mcap100, world-indices, fx, commodities.", Group = "data")]
         public async Task<object> ScreenAsync(string universe, string filters, string? sort = null, int limit = 25, string interval = "OneDay")
         {
@@ -448,7 +450,13 @@ namespace Omnipotent.Services.OmniTrader.Agent
             };
             var errors = ScreenerEngine.Validate(def);
             if (errors.Count > 0) return new { Ok = false, Errors = errors };
-            var result = await trader.Screener.RunAsync(def);
+            // Agents' screens take turns, so parallel tool calls cannot fill every slot the terminal has.
+            if (!await agentScreens.WaitAsync(TimeSpan.FromMinutes(3)))
+                return new { Ok = false, Errors = new[] { "Other agent screens are still running; try again in a minute." } };
+            ScreenResult result;
+            try { result = await trader.Screener.RunAsync(def, caller: "kliveagent"); }
+            catch (ScreenerBusyException ex) { return new { Ok = false, Errors = new[] { ex.Message } }; }
+            finally { agentScreens.Release(); }
             return new
             {
                 result.Universe, result.Passed, result.ElapsedMs,

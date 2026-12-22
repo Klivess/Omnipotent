@@ -785,6 +785,19 @@ namespace Omnipotent.Services.OmniTrader.Api
                 await Json(req, new { Engaged = true, Active = Firm.Emergency.Active });
             });
 
+            // For money moved where the ledger cannot see it, such as a withdrawal from an IG account.
+            await Post("/api/omnitrader/firm/risk/peak/reset", OmniTraderPerms.RiskManage, async req =>
+            {
+                decimal before = Firm.Portfolio.PeakEquity, peak;
+                try { peak = await Firm.Portfolio.ResetPeakAsync(); }
+                catch (InvalidOperationException ex) { await Bad(req, ex.Message); return; }
+                string currency = Firm.Portfolio.ReportingCurrency;
+                await Firm.Audit.AppendAsync(Actor(req), "risk.peak_reset", "firm",
+                    $"drawdown is measured from {peak:F2} {currency} (was {before:F2})");
+                NotifyRiskMutation();
+                await Json(req, new { PeakEquity = peak, PreviousPeakEquity = before, Currency = currency });
+            });
+
             // Reducing exposure is deliberately separate from disabling automation, and previews what
             // it will do before it does it.
             await Post("/api/omnitrader/firm/risk/reduce/preview", OmniTraderPerms.RiskManage, async req =>
@@ -1568,7 +1581,7 @@ namespace Omnipotent.Services.OmniTrader.Api
                 {
                     "wins" => filtered.Where(r => (r.RealizedPnL ?? 0m) > 0m),
                     "losses" => filtered.Where(r => r.RealizedPnL.HasValue && r.RealizedPnL.Value <= 0m),
-                    "open" => filtered.Where(r => !r.RealizedPnL.HasValue),
+                    "open" => filtered.Where(r => !r.RealizedPnL.HasValue && r.ExitTimeUtc == null && !r.ClosesPosition),
                     "intervened" => filtered.Where(r => r.Interventions.Count > 0),
                     _ => filtered
                 };

@@ -17,6 +17,7 @@ namespace Omnipotent.Services.OmniTrader.Execution
     /// flatten), or an unrelated block would leave a real position nobody can close. When the firm layer
     /// is not up there are no controls to consult, and the same rule applies: reductions go, anything
     /// that opens or adds is refused rather than sent unguarded. Cancels and fill queries always pass.
+    /// The firm's gross and venue exposure limits hold for the part of an order that adds exposure.
     /// </summary>
     public sealed class FirmGatedOrderRouter : IOrderRouter
     {
@@ -24,6 +25,7 @@ namespace Omnipotent.Services.OmniTrader.Execution
         private readonly Func<EmergencyControls?> controls;
         private readonly Func<string, Func<string, decimal>?> positionsOf;
         private readonly Action<string>? log;
+        private readonly Func<CancellationToken, Task<SessionExposureGuard?>>? exposure;
 
         // Killing a deployment takes its session off the running list before flattening it, so the
         // position reader found for its earlier orders is kept for that last one.
@@ -35,9 +37,12 @@ namespace Omnipotent.Services.OmniTrader.Execution
         /// <param name="controls">The firm's emergency controls, or null while the firm layer is not running.</param>
         /// <param name="positionsOf">For a running deployment, the signed quantity it holds of a symbol;
         /// null when the deployment is not running.</param>
+        /// <param name="exposure">The firm's exposure limits, or null when they do not cover sessions.</param>
         public FirmGatedOrderRouter(IOrderRouter inner, Func<EmergencyControls?> controls,
-            Func<string, Func<string, decimal>?> positionsOf, Action<string>? log = null)
+            Func<string, Func<string, decimal>?> positionsOf, Action<string>? log = null,
+            Func<CancellationToken, Task<SessionExposureGuard?>>? exposure = null)
         {
+            this.exposure = exposure;
             this.inner = inner;
             this.controls = controls;
             this.positionsOf = positionsOf;
@@ -49,20 +54,35 @@ namespace Omnipotent.Services.OmniTrader.Execution
             if (positionsOf(deploymentId) is { } running) knownPositions[deploymentId] = running;
 
             if (BlockReason(deploymentId) is { } reason && !OnlyReduces(deploymentId, request))
+                return Refuse(deploymentId, request, "Blocked by firm controls", reason);
+
+            var guard = exposure == null ? null : await exposure(ct);
+            if (guard == null) return await inner.PlaceOrderAsync(deploymentId, request, ct);
+
+            decimal added = AddedQuantity(deploymentId, request);
+            var (admitted, refusal) = await guard.AdmitAsync(request, added, ct);
+            if (refusal != null) return Refuse(deploymentId, request, "Blocked by firm limits", refusal);
+
+            // A throw leaves the order's outcome unknown, so it goes on counting.
+            var intent = await inner.PlaceOrderAsync(deploymentId, request, ct);
+            if (intent.Status == OrderStatus.Rejected) { if (admitted != null) guard.Release(admitted); }
+            else if (added == 0m) await guard.NoteReductionAsync(request, ct);
+            return intent;
+        }
+
+        private OrderIntent Refuse(string deploymentId, OrderRequest request, string by, string reason)
+        {
+            log?.Invoke($"[{deploymentId}] {request.Side} {request.Qty} {request.Symbol} refused: {reason}");
+            return new OrderIntent
             {
-                log?.Invoke($"[{deploymentId}] {request.Side} {request.Qty} {request.Symbol} refused: {reason}");
-                return new OrderIntent
-                {
-                    Id = Guid.NewGuid().ToString("N"),
-                    IntentId = request.IntentId,
-                    DeploymentId = deploymentId,
-                    Request = request,
-                    Status = OrderStatus.Rejected,
-                    PlacedUtc = DateTime.UtcNow,
-                    Error = $"Blocked by firm controls: {reason}"
-                };
-            }
-            return await inner.PlaceOrderAsync(deploymentId, request, ct);
+                Id = Guid.NewGuid().ToString("N"),
+                IntentId = request.IntentId,
+                DeploymentId = deploymentId,
+                Request = request,
+                Status = OrderStatus.Rejected,
+                PlacedUtc = DateTime.UtcNow,
+                Error = $"{by}: {reason}"
+            };
         }
 
         public Task CancelOrderAsync(OrderIntent intent, CancellationToken ct = default)
@@ -86,15 +106,23 @@ namespace Omnipotent.Services.OmniTrader.Execution
         private bool OnlyReduces(string deploymentId, OrderRequest request)
         {
             if (request.Qty <= 0m || request.StopLossPrice.HasValue || request.TakeProfitPrice.HasValue) return false;
-            if (!knownPositions.TryGetValue(deploymentId, out var held)) return false;
+            return AddedQuantity(deploymentId, request) == 0m;
+        }
+
+        /// <summary>The part of an order that goes beyond closing what the deployment holds; all of it when
+        /// that cannot be read.</summary>
+        private decimal AddedQuantity(string deploymentId, OrderRequest request)
+        {
+            if (!knownPositions.TryGetValue(deploymentId, out var held)) return request.Qty;
             decimal position;
             try { position = held(request.Symbol); }
             catch (Exception ex)
             {
                 log?.Invoke($"[{deploymentId}] position in {request.Symbol} could not be read: {ex.Message}");
-                return false;
+                return request.Qty;
             }
-            return request.Side == OrderSide.Sell ? position >= request.Qty : -position >= request.Qty;
+            decimal closable = Math.Max(0m, request.Side == OrderSide.Sell ? position : -position);
+            return Math.Max(0m, request.Qty - closable);
         }
     }
 }

@@ -692,7 +692,7 @@ namespace Omnipotent.Tests.AuditFixes.P002_OmniTrader
             public Task<IReadOnlyList<VenueOrderSnapshot>> QueryOrdersAsync(IEnumerable<string> venueOrderIds, CancellationToken ct = default) => throw new NotSupportedException();
             public Task<VenueSubmissionResult> SubmitOrderAsync(OrderRequest request, string clientReference, CancellationToken ct = default) => throw new NotSupportedException();
             public Task<bool> CancelOrderAsync(string venueOrderId, CancellationToken ct = default) => throw new NotSupportedException();
-            public Task<decimal> GetLatestPriceAsync(string venueSymbol, CancellationToken ct = default) { PriceCalls++; return Task.FromResult(Marks[venueSymbol]); }
+            public Task<decimal> GetLatestPriceAsync(string venueSymbol, CancellationToken ct = default) { PriceCalls++; return Down != null ? throw Down : Task.FromResult(Marks[venueSymbol]); }
             public Task<IReadOnlyList<OHLCCandle>> GetHistoricalCandlesAsync(string venueSymbol, TimeInterval interval, int count, CancellationToken ct = default) => throw new NotSupportedException();
         }
 
@@ -711,7 +711,7 @@ namespace Omnipotent.Tests.AuditFixes.P002_OmniTrader
             var ledgerRepo = new LedgerRepository(db);
             var ledger = new FirmLedger(ledgerRepo, new ReconciliationRepository(db), instruments);
             var portfolio = new PortfolioService(ledger, instruments, venues, new MarketDataRouter(new CandleCacheRepository(db)),
-                ledgerRepo, new AccountRepository(db), new FirmValueRepository(db)) { ReportingCurrency = reporting };
+                ledgerRepo, new AccountRepository(db), new FirmValueRepository(db)) { ReportingCurrency = reporting, FeedPrice = (_, _) => Task.FromResult(0m) };
             return (ledger, portfolio, instruments);
         }
 
@@ -791,8 +791,18 @@ namespace Omnipotent.Tests.AuditFixes.P002_OmniTrader
             Assert.Equal(800m, (await new FirmValueRepository(db).GetPeakAsync())!.Value);
         }
 
-        /// <summary>A stored peak of 1,100 (10 shares at 100 and 100 cash), then a restart that has read no holding yet.</summary>
+        /// <summary>The same restart when the holding's own entry never reached the store, so only the stored
+        /// valuation knows of it.</summary>
         private async Task<(FirmLedger Ledger, PortfolioService Portfolio)> RestartWithNothingReadAsync(bool connected = true)
+        {
+            var (ledger, portfolio) = await RestartAsync(connected, entryLost: true);
+            Assert.Empty(ledger.Positions);
+            return (ledger, portfolio);
+        }
+
+        /// <summary>A stored peak of 1,100 (10 shares at 100 and 100 cash), then a restart. The ledger
+        /// remembers the holding, but nothing has been read from the broker yet.</summary>
+        private async Task<(FirmLedger Ledger, PortfolioService Portfolio)> RestartAsync(bool connected = true, bool entryLost = false)
         {
             var (ledger, portfolio, _) = Start();
             venue.Quantities["AAPL_US_EQ"] = 10m;
@@ -802,9 +812,15 @@ namespace Omnipotent.Tests.AuditFixes.P002_OmniTrader
             await portfolio.BuildAsync();
             Assert.Equal(1_100m, portfolio.PeakEquity);
 
+            if (entryLost)
+                await db.WithWriteLockAsync(async conn =>
+                {
+                    await using var cmd = conn.CreateCommand();
+                    cmd.CommandText = $"DELETE FROM ledger_entries WHERE instrument_id='{Apple}'";
+                    await cmd.ExecuteNonQueryAsync();
+                });
             var (ledger2, portfolio2, _) = Start(connected: connected);
             await ledger2.RehydrateAsync();
-            Assert.Empty(ledger2.Positions);
             // Neither how long it waits nor how often it asks may change the outcome.
             portfolio2.BookSettleLimit = TimeSpan.Zero;
             portfolio2.VenueAskEvery = TimeSpan.Zero;
@@ -820,6 +836,91 @@ namespace Omnipotent.Tests.AuditFixes.P002_OmniTrader
             var emergency = new EmergencyControls();
             emergency.EvaluateAutomaticTriggers(state, new RiskOperationalState(), new RiskLimits { MaxDrawdownPercent = 15m });
             return (view, state.DrawdownPercent, recorded, emergency.SafeModeActive);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)] // an HTTP timeout surfaces as a cancellation
+        public async Task ARememberedHoldingKeepsItsLastValue_UntilTheBrokerAnswers(bool timesOut)
+        {
+            var (ledger, portfolio) = await RestartAsync();
+            Assert.Equal(10m, Assert.Single(ledger.Positions).Quantity);
+            venue.Down = timesOut ? new TaskCanceledException("timed out") : new HttpRequestException("down");
+            string before = Newtonsoft.Json.JsonConvert.SerializeObject(await new FirmValueRepository(db).GetPeakAsync());
+            for (int i = 0; i < 3; i++)
+            {
+                var sweep = await SweepAsync(portfolio);
+                Assert.Equal(1_100m, sweep.View.TotalValue);
+                Assert.Equal(0m, sweep.Drawdown);
+                Assert.False(sweep.SafeMode);
+                Assert.False(sweep.Recorded);
+                Assert.Contains(sweep.View.Warnings, w => w.Contains(Apple));
+            }
+            Assert.Equal(before, Newtonsoft.Json.JsonConvert.SerializeObject(await new FirmValueRepository(db).GetPeakAsync()));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => portfolio.ResetPeakAsync());
+
+            // It answers, 20% down: the peak is the original one and the loss is a loss.
+            venue.Down = null;
+            venue.Marks["AAPL_US_EQ"] = 78m;
+            var after = await SweepAsync(portfolio);
+            Assert.Equal(880m, after.View.TotalValue);
+            Assert.Equal(1_100m, portfolio.PeakEquity);
+            Assert.Equal(20m, after.Drawdown);
+            Assert.True(after.SafeMode);
+            Assert.True(after.Recorded);
+
+            // Once it has been read, a call that times out changes nothing.
+            venue.Down = new TaskCanceledException("timed out");
+            Assert.Equal(20m, (await SweepAsync(portfolio)).Drawdown);
+        }
+
+        [Fact]
+        public async Task ARememberedHolding_IsNotValuedAtTheOldPriceItWasBookedAt()
+        {
+            var (ledger, portfolio, _) = Start();
+            await HoldAsync(ledger, Apple, 10m);
+            venue.Marks["AAPL_US_EQ"] = 200m;
+            await portfolio.BuildAsync();
+            Assert.Equal(2_000m, portfolio.PeakEquity);
+
+            var (ledger2, portfolio2, _) = Start();
+            await ledger2.RehydrateAsync();
+            venue.Down = new HttpRequestException("down");
+            var sweep = await SweepAsync(portfolio2);
+            Assert.Equal(2_000m, sweep.View.TotalValue);
+            Assert.Equal(0m, sweep.Drawdown);
+            Assert.False(sweep.SafeMode);
+        }
+
+        [Fact]
+        public async Task ARememberedHoldingWithdrawnMeanwhile_IsNotDrawdown()
+        {
+            var (ledger, portfolio) = await RestartAsync();
+            venue.Down = new HttpRequestException("down");
+            Assert.Equal(0m, (await SweepAsync(portfolio)).Drawdown);
+
+            // It answers without the holding, and reconciliation takes the book to what it says.
+            venue.Down = null;
+            venue.Quantities["AAPL_US_EQ"] = 0m;
+            await HoldAsync(ledger, Apple, 0m);
+            var sweep = await SweepAsync(portfolio);
+            Assert.Equal(0m, sweep.Drawdown, 6);
+            Assert.False(sweep.SafeMode);
+            Assert.True(sweep.Recorded);
+            Assert.Equal(100m, portfolio.PeakEquity, 6);
+            Assert.Equal(100m, (await new FirmValueRepository(db).GetPeakAsync())!.Value, 6);
+        }
+
+        [Fact]
+        public async Task ARememberedHoldingAtARemovedVenue_KeepsItsLastValue()
+        {
+            var (_, portfolio) = await RestartAsync(connected: false);
+            var sweep = await SweepAsync(portfolio);
+            Assert.Equal(1_100m, sweep.View.TotalValue);
+            Assert.Equal(0m, sweep.Drawdown);
+            Assert.True(sweep.Recorded);
+            Assert.Contains(sweep.View.Warnings, w => w.Contains("not connected"));
+            Assert.Equal(1_100m, (await new FirmValueRepository(db).GetPeakAsync())!.Value);
         }
 
         [Theory]
