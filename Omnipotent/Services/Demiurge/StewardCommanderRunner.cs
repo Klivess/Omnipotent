@@ -65,6 +65,10 @@ namespace Omnipotent.Services.Demiurge
         private readonly ConcurrentDictionary<string, (string Text, DateTime At)> lastTroubleClosings = new(StringComparer.Ordinal);
         internal static readonly TimeSpan TroubleClosingRepeatWindow = TimeSpan.FromMinutes(30);
 
+        // Set when Demiurge stops or replaces this runner. Its wakes end and it starts no more.
+        private volatile bool retired;
+        private bool Retired => retired || !ReferenceEquals(parent.CommanderRunner, this);
+
         private object WakeGate(string stewardID) => wakeGates.GetOrAdd(stewardID, _ => new object());
 
         /// <summary>True when this exact warning already went to Klives inside the repeat window.</summary>
@@ -83,13 +87,13 @@ namespace Omnipotent.Services.Demiurge
         /// dedupe, and a held trigger is usually already there (the drain replays durable payloads), so it
         /// is only added when absent — otherwise every refused attempt would grow the inbox by one.
         /// </summary>
-        private void HoldTrigger(string stewardID, string triggerDescription)
+        private void HoldTrigger(string stewardID, string triggerDescription, bool fromKlives)
         {
             try
             {
                 if (parent.RuntimeState.ListPendingTriggers(stewardID)
                     .Any(t => string.Equals(t.Payload, triggerDescription, StringComparison.Ordinal))) return;
-                parent.RuntimeState.EnqueueTrigger(stewardID, TriggerFor(triggerDescription));
+                parent.RuntimeState.EnqueueTrigger(stewardID, TriggerFor(triggerDescription, fromKlives));
             }
             catch { /* the inbox is best-effort here; the keepalive still wakes the Steward */ }
         }
@@ -97,6 +101,9 @@ namespace Omnipotent.Services.Demiurge
         public StewardCommanderRunner(Demiurge parent)
         {
             this.parent = parent;
+            // An in-process restart builds a new runner on the same service while the old one's wakes, which
+            // run on their own tokens, are still going. Stop them before recovery starts replacements.
+            parent.CommanderRunner?.CancelAllActiveWakes("Demiurge restarted.");
         }
 
         /// <summary>
@@ -124,7 +131,7 @@ namespace Omnipotent.Services.Demiurge
                         .Enqueue(new QueuedSteer(text, directiveID));
                     return activeWakeID;
                 }
-                return WakeLocked(steward, $"Message from Klives: {text}", queueIfBusy: true);
+                return WakeLocked(steward, KlivesMessagePrefix + text, queueIfBusy: true, fromKlives: true);
             }
         }
 
@@ -161,12 +168,6 @@ namespace Omnipotent.Services.Demiurge
         }
 
         /// <summary>
-        /// Halts the Steward's in-flight wake, if any (Klives paused/archived it). Cancels the
-        /// live tool loop; rehydrate-on-wake makes this safe — no in-memory state is corrupted, the
-        /// committed event log is intact, and a later resume simply wakes fresh. Returns true if a
-        /// wake was actually cancelled.
-        /// </summary>
-        /// <summary>
         /// True while THIS process is running a Commander wake for the Steward. Deliberately reads
         /// only in-process state (no runtime-state file), because its one caller is the corrupt-state
         /// repair path — asking the unreadable file whether it has a lease would be circular.
@@ -182,6 +183,12 @@ namespace Omnipotent.Services.Demiurge
             queue.Enqueue(new InstantReplyNote(reply, DateTime.UtcNow));
         }
 
+        /// <summary>
+        /// Halts the Steward's in-flight wake, if any (Klives paused/archived it). Cancels the
+        /// live tool loop; rehydrate-on-wake makes this safe — no in-memory state is corrupted, the
+        /// committed event log is intact, and a later resume simply wakes fresh. Returns true if a
+        /// wake was actually cancelled.
+        /// </summary>
         public bool CancelActiveWake(string stewardID)
         {
             steerQueue.TryRemove(stewardID, out _);
@@ -238,8 +245,19 @@ namespace Omnipotent.Services.Demiurge
                 return WakeLocked(steward, triggerDescription, queueIfBusy, urgent);
         }
 
-        private string? WakeLocked(Steward steward, string triggerDescription, bool queueIfBusy, bool urgent = false)
+        /// <param name="fromKlives">
+        /// Set only by the paths that carry Klives' own words (<see cref="Steer"/> and inbox items stored
+        /// as <see cref="StewardWakeTriggerKind.HumanMessage"/>). Never inferred from the trigger text,
+        /// which embeds Discord messages, webhook bodies and sub-agent reports verbatim.
+        /// </param>
+        private string? WakeLocked(Steward steward, string triggerDescription, bool queueIfBusy, bool urgent = false,
+            bool fromKlives = false)
         {
+            if (retired)
+            {
+                if (queueIfBusy) HoldTrigger(steward.StewardID, triggerDescription, fromKlives);
+                return null;
+            }
             var digest = parent.Digests.GetDigest(steward.StewardID);
             if (!string.IsNullOrWhiteSpace(digest.ActiveWakeID))
             {
@@ -248,7 +266,7 @@ namespace Omnipotent.Services.Demiurge
                 var q = pendingTriggers.GetOrAdd(steward.StewardID, _ => new ConcurrentQueue<string>());
                 if (q.Count < MaxPendingTriggers && !q.Contains(triggerDescription))
                     q.Enqueue(triggerDescription);
-                try { parent.RuntimeState.EnqueueTrigger(steward.StewardID, TriggerFor(triggerDescription)); } catch { }
+                try { parent.RuntimeState.EnqueueTrigger(steward.StewardID, TriggerFor(triggerDescription, fromKlives)); } catch { }
                 }
                 return null; // already awake — queued for the follow-up wake
             }
@@ -261,7 +279,7 @@ namespace Omnipotent.Services.Demiurge
             // durable inbox and the keepalive starts the wake once admission reopens.
             if (parent.FleetAdmissionRefusal() is { } fleetRefusal)
             {
-                if (queueIfBusy) HoldTrigger(steward.StewardID, triggerDescription);
+                if (queueIfBusy) HoldTrigger(steward.StewardID, triggerDescription, fromKlives);
                 parent.NoteWakeWaiting(steward.StewardID, "commander", "fleet-halt",
                     $"The Commander is held because {fleetRefusal} It starts by itself once the halt is cleared.");
                 return null;
@@ -273,7 +291,7 @@ namespace Omnipotent.Services.Demiurge
             // left by earlier failures — up to fifteen minutes for an open circuit — used to hold his
             // message in the inbox for the whole of it. One probe costs a failed request at worst; if the
             // cause persists, the probe defers again on its own and the backoff resumes from there.
-            bool klivesWaiting = urgent || TriggeredByKlives(triggerDescription);
+            bool klivesWaiting = urgent || fromKlives;
             if (klivesWaiting && (StewardWakeRecovery.BlockedUntil(runtime, "commander", DateTime.UtcNow) != null
                                   || runtime.Health.Circuit.Status == StewardCircuitStatus.Open))
             {
@@ -286,7 +304,7 @@ namespace Omnipotent.Services.Demiurge
             {
                 parent.RuntimeState.DeferProviderAdmission(steward.StewardID, "commander", admissionRetryAt);
                 if (queueIfBusy)
-                    parent.RuntimeState.EnqueueTrigger(steward.StewardID, TriggerFor(triggerDescription));
+                    parent.RuntimeState.EnqueueTrigger(steward.StewardID, TriggerFor(triggerDescription, fromKlives));
                 parent.NoteWakeWaiting(steward.StewardID, "commander", "provider",
                     $"The Commander is held while the model provider backs off; it retries {StewardWakeWaiting.Until(admissionRetryAt, DateTime.UtcNow)}.");
                 return null;
@@ -312,7 +330,7 @@ namespace Omnipotent.Services.Demiurge
                     triggerDescription, out string capacity, mustAdmit: klivesWaiting))
             {
                 if (queueIfBusy)
-                    parent.RuntimeState.EnqueueTrigger(steward.StewardID, TriggerFor(triggerDescription));
+                    parent.RuntimeState.EnqueueTrigger(steward.StewardID, TriggerFor(triggerDescription, fromKlives));
                 parent.NoteWakeWaiting(steward.StewardID, "commander", "capacity",
                     $"The Commander is waiting for LLM capacity ({capacity}). It starts by itself the moment a slot frees.");
                 return null;
@@ -321,9 +339,9 @@ namespace Omnipotent.Services.Demiurge
             var acquired = parent.RuntimeState.TryAcquireWakeLease(steward.StewardID, wakeID);
             if (!acquired.Acquired || acquired.Lease == null)
             {
-                parent.WakeAdmission.Release(steward.StewardID, StewardWakeAdmission.CommanderAgentID);
+                ReleasePermitLocked(steward.StewardID);
                 if (queueIfBusy)
-                    parent.RuntimeState.EnqueueTrigger(steward.StewardID, TriggerFor(triggerDescription));
+                    parent.RuntimeState.EnqueueTrigger(steward.StewardID, TriggerFor(triggerDescription, fromKlives));
                 return null;
             }
             // Claim (rather than remove) one durable inbox item for this wake.  A trigger must
@@ -334,6 +352,10 @@ namespace Omnipotent.Services.Demiurge
                 ? claimed.Trigger.Payload
                 : triggerDescription;
             string? claimedTriggerID = claimed.Claimed ? claimed.Trigger?.TriggerID : null;
+            // The claimed item may not be the one passed in; its stored kind says who it came from.
+            bool klivesTrigger = claimed.Claimed && claimed.Trigger != null
+                ? claimed.Trigger.Kind == StewardWakeTriggerKind.HumanMessage
+                : fromKlives;
 
             try
             {
@@ -363,22 +385,32 @@ namespace Omnipotent.Services.Demiurge
                     }
                     catch { }
                 }
-                parent.RuntimeState.ReleaseWakeLease(steward.StewardID, wakeID, acquired.Lease.Generation);
-                parent.WakeAdmission.Release(steward.StewardID, StewardWakeAdmission.CommanderAgentID);
-                parent.Digests.Update(steward.StewardID, d => { if (d.ActiveWakeID == wakeID) d.ActiveWakeID = null; });
+                ReleasePermitLocked(steward.StewardID);
+                _ = CleanUpWithRetryAsync(steward.StewardID, wakeID, "release the wake lease", () =>
+                    parent.RuntimeState.ReleaseWakeLease(steward.StewardID, wakeID, acquired.Lease.Generation));
+                _ = CleanUpWithRetryAsync(steward.StewardID, wakeID, "clear the active-wake marker", () =>
+                    parent.Digests.Update(steward.StewardID, d => { if (d.ActiveWakeID == wakeID) d.ActiveWakeID = null; }));
                 throw;
             }
 
             _ = Task.Run(() => ExecuteWakeAsync(steward, wakeID, acquired.Lease.Generation, effectiveTrigger, claimedTriggerID,
-                urgent));
+                klivesTrigger, urgent));
             return wakeID;
         }
 
+        /// <summary>Gives the admission permit back from inside the wake gate. The wakes that frees start on
+        /// the pool: starting them here would take their gates while holding this one.</summary>
+        private void ReleasePermitLocked(string stewardID)
+        {
+            var promoted = parent.WakeAdmission.Release(stewardID, StewardWakeAdmission.CommanderAgentID);
+            if (promoted.Count > 0) _ = Task.Run(() => parent.ResumeDeferredWakes(promoted));
+        }
+
         private async Task ExecuteWakeAsync(Steward steward, string wakeID, long leaseGeneration, string triggerDescription,
-            string? claimedTriggerID, bool urgent = false)
+            string? claimedTriggerID, bool fromKlives, bool urgent = false)
         {
             string stewardID = steward.StewardID;
-            long wakeStartSeq = parent.EventLog.GetLastSequence(stewardID);
+            long wakeStartSeq = 0;
             string outcome = StewardEventTypes.WakeCompleted;
             string outcomeText = "Wake completed; Commander asleep.";
             string? outcomePayloadJson = null;
@@ -409,7 +441,7 @@ namespace Omnipotent.Services.Demiurge
             StewardResumeAction? startingResumeAction = null;
             // Whether Klives is expecting a reply from this wake — either it was triggered by his
             // message, or he steered it mid-flight. Drives the Discord reply mirror.
-            bool klivesInvolved = TriggeredByKlives(triggerDescription);
+            bool klivesInvolved = fromKlives;
             // Whether he has actually been answered yet. A wake has no wall-clock limit, so a reply
             // owed but never sent is how the Commander reads as unresponsive: every exit path below
             // must either carry prose to him or leave this false for the closing backstop.
@@ -422,12 +454,16 @@ namespace Omnipotent.Services.Demiurge
             // one-minute fair-use window, not a spent balance, and must not stand the Steward down for
             // fifteen minutes.
             bool flatFeeProvider = false;
+            // Set when this wake finds its lease gone: a Demiurge restart in this process recovered it (and
+            // may have started a replacement).
+            bool leaseLost = false;
             using var cts = new CancellationTokenSource();
             activeWakeCts[stewardID] = cts; // registered so Klives can halt this wake
             if (cancelBeforeStart.TryRemove(stewardID, out _)) cts.Cancel();
 
             try
             {
+                wakeStartSeq = parent.EventLog.GetLastSequence(stewardID);
                 var running = parent.RuntimeState.MarkWakeRunning(stewardID, wakeID, leaseGeneration);
                 if (!running.Applied) throw new OperationCanceledException(running.Reason);
                 startingResumeAction = parent.RuntimeState.Get(stewardID).Checkpoint.ResumeAction;
@@ -566,7 +602,13 @@ namespace Omnipotent.Services.Demiurge
                 while (true)
                 {
                     cts.Token.ThrowIfCancellationRequested();
-                    parent.RuntimeState.HeartbeatWakeLease(stewardID, wakeID, leaseGeneration);
+                    if (Retired
+                        || !parent.RuntimeState.HeartbeatWakeLease(stewardID, wakeID, leaseGeneration).Applied)
+                    {
+                        leaseLost = true;
+                        cts.Cancel();
+                        cts.Token.ThrowIfCancellationRequested();
+                    }
                     if (!await providerRecovery.WaitForAdmissionAsync(
                             () => StewardWakeRecovery.BlockedUntil(parent.RuntimeState.Get(stewardID), "commander", DateTime.UtcNow),
                             () => parent.RuntimeState.HeartbeatWakeLease(stewardID, wakeID, leaseGeneration), cts.Token))
@@ -1091,10 +1133,18 @@ namespace Omnipotent.Services.Demiurge
             catch (OperationCanceledException) when (cts.IsCancellationRequested)
             {
                 outcome = StewardEventTypes.WakeCancelled;
-                var lease = parent.RuntimeState.Get(stewardID).ActiveWakeLease;
-                string reason = lease?.WakeID == wakeID ? lease.CancellationReason ?? "Wake stop requested." : "Wake stop requested.";
-                outcomeText = $"Wake cancelled: {reason}";
-                outcomePayloadJson = JsonConvert.SerializeObject(new { reason = "wake-cancellation-requested", detail = reason });
+                if (leaseLost || Retired)
+                {
+                    outcomeText = "Wake stopped: Demiurge restarted. The Steward continues in a new wake.";
+                    outcomePayloadJson = JsonConvert.SerializeObject(new { reason = "wake-superseded" });
+                }
+                else
+                {
+                    var lease = parent.RuntimeState.Get(stewardID).ActiveWakeLease;
+                    string reason = lease?.WakeID == wakeID ? lease.CancellationReason ?? "Wake stop requested." : "Wake stop requested.";
+                    outcomeText = $"Wake cancelled: {reason}";
+                    outcomePayloadJson = JsonConvert.SerializeObject(new { reason = "wake-cancellation-requested", detail = reason });
+                }
             }
             catch (OpenRouterCreditExhaustedException ex)
             {
@@ -1159,10 +1209,16 @@ namespace Omnipotent.Services.Demiurge
             }
             finally
             {
+                // A superseded wake leaves the Steward's shared state (indicator, desktop inputs, resume
+                // checkpoint, admission, follow-up wakes) to the runner that replaced it.
+                bool Superseded() => leaseLost || Retired;
                 // The wake is over on every path — clear the live indicator before the postamble, so
                 // the panel never shows a Commander still "thinking" after it went to sleep.
-                parent.Activity.End(stewardID, "commander");
-                try { if (parent.Desktops != null) await parent.Desktops.ReleaseAgentInputsAsync(stewardID, "commander"); } catch { }
+                if (!Superseded())
+                {
+                    try { parent.Activity.End(stewardID, "commander"); } catch { }
+                    try { if (parent.Desktops != null) await parent.Desktops.ReleaseAgentInputsAsync(stewardID, "commander"); } catch { }
+                }
 
                 // Hand the NEXT wake a verbatim view of how this one ended. The wake seed rehydrates
                 // everything durable from disk, but not the fine-grained "I was midway through X" detail
@@ -1207,7 +1263,7 @@ namespace Omnipotent.Services.Demiurge
                     // an EndWake tool, a budget stop, a cancellation or a provider failure all used
                     // to end in total silence — which is precisely what an unresponsive Commander
                     // looks like from the chat panel.
-                    if (klivesInvolved && !repliedToKlives)
+                    if (klivesInvolved && !repliedToKlives && !Superseded())
                     {
                         bool trouble = outcome is StewardEventTypes.WakeFailed
                             or StewardEventTypes.WakeDeferred or StewardEventTypes.WakeCancelled;
@@ -1235,31 +1291,40 @@ namespace Omnipotent.Services.Demiurge
                 }
                 catch { /* never mask the wake outcome */ }
 
-                // Hold the single-flight marker through the outcome writes above. The wake ID check
-                // fences a stale finally block defensively.
-                lock (WakeGate(stewardID))
+                // Each cleanup step below is guarded on its own. This runs in a fire-and-forget task, so
+                // one IO error used to skip everything after it and leave the marker, the lease and the
+                // admission permit held: every later wake only queued until the process restarted.
+                await CleanUpWithRetryAsync(stewardID, wakeID, "clear the active-wake marker", () =>
                 {
-                    parent.Digests.Update(stewardID, digest =>
+                    lock (WakeGate(stewardID))
                     {
-                        digest.RecentStuckLoopTrips = stuckTrips;
-                        if (digest.ActiveWakeID == wakeID) digest.ActiveWakeID = null;
-                    });
-                }
+                        parent.Digests.Update(stewardID, digest =>
+                        {
+                            if (digest.ActiveWakeID != wakeID) return; // another wake's marker by now
+                            digest.RecentStuckLoopTrips = stuckTrips;
+                            digest.ActiveWakeID = null;
+                        });
+                    }
+                });
 
-                long? verifiedProgressSequence = parent.EventLog.ReadSince(stewardID, wakeStartSeq, max: 2000)
-                    .Where(e => e.Type is StewardEventTypes.ArtifactAdded or StewardEventTypes.AgentSpawned
-                        or StewardEventTypes.GrandPlanProgress or StewardEventTypes.StewardFileChanged
-                        or StewardEventTypes.AccountChanged or StewardEventTypes.MoneySpent
-                        or StewardEventTypes.CheckpointChanged)
-                    .Select(e => (long?)e.Sequence).Max();
-                if (!verifiedProgressSequence.HasValue && productiveActions > 0)
-                    verifiedProgressSequence = parent.EventLog.ReadSince(stewardID, wakeStartSeq, max: 2000)
-                        .Where(e => e.Type == StewardEventTypes.ToolResult && e.AgentID == "commander")
-                        .Select(e => (long?)e.Sequence).Max();
-                if (outcome == StewardEventTypes.WakeCompleted)
+                try
                 {
-                    parent.RuntimeState.RecordExecutionSuccess(stewardID, verifiedProgressSequence, providerAgentID: "commander");
+                    long? verifiedProgressSequence = parent.EventLog.ReadSince(stewardID, wakeStartSeq, max: 2000)
+                        .Where(e => e.Type is StewardEventTypes.ArtifactAdded or StewardEventTypes.AgentSpawned
+                            or StewardEventTypes.GrandPlanProgress or StewardEventTypes.StewardFileChanged
+                            or StewardEventTypes.AccountChanged or StewardEventTypes.MoneySpent
+                            or StewardEventTypes.CheckpointChanged)
+                        .Select(e => (long?)e.Sequence).Max();
+                    if (!verifiedProgressSequence.HasValue && productiveActions > 0)
+                        verifiedProgressSequence = parent.EventLog.ReadSince(stewardID, wakeStartSeq, max: 2000)
+                            .Where(e => e.Type == StewardEventTypes.ToolResult && e.AgentID == "commander")
+                            .Select(e => (long?)e.Sequence).Max();
+                    if (outcome == StewardEventTypes.WakeCompleted)
+                    {
+                        parent.RuntimeState.RecordExecutionSuccess(stewardID, verifiedProgressSequence, providerAgentID: "commander");
+                    }
                 }
+                catch (Exception ex) { LogCleanupFailure(stewardID, wakeID, "record the wake's progress", ex); }
                 // The durable inbox entry is only removed after a successful wake. Failed and
                 // deferred wakes release their claim, allowing recovery/retry to replay the exact
                 // payload instead of silently losing it.
@@ -1272,57 +1337,161 @@ namespace Omnipotent.Services.Demiurge
                     }
                     catch { /* never mask the wake outcome */ }
                 }
-                parent.RuntimeState.ReleaseWakeLease(stewardID, wakeID, leaseGeneration);
-                var finalStewardStatus = parent.Store.GetSteward(stewardID)?.Status;
-                if (finalStewardStatus == StewardStatus.Paused)
-                    parent.RuntimeState.SetDisposition(stewardID, StewardExecutionDisposition.Paused);
-                else if (finalStewardStatus == StewardStatus.Archived)
-                    parent.RuntimeState.SetDisposition(stewardID, StewardExecutionDisposition.Archived);
-                else if (finalStewardStatus == StewardStatus.Completed)
-                    parent.RuntimeState.SetDisposition(stewardID, StewardExecutionDisposition.Completed);
+                bool releasedOwnLease = false;
+                await CleanUpWithRetryAsync(stewardID, wakeID, "release the wake lease", () =>
+                    releasedOwnLease = parent.RuntimeState.ReleaseWakeLease(stewardID, wakeID, leaseGeneration).Applied);
+                // Stopped by a restart before its recovery saw the lease: recovery resumes only wakes that
+                // still hold one, so leave the work in the durable inbox it reads next. (A claimed trigger
+                // went back there above.)
+                if (Superseded() && releasedOwnLease && (endedAtWorkSlice
+                        || outcome != StewardEventTypes.WakeCompleted && string.IsNullOrWhiteSpace(claimedTriggerID)))
+                    HoldTrigger(stewardID, "Recovery after a Demiurge restart. Rehydrate committed state and continue from the last verified action without re-discovery.", fromKlives: false);
+                try
+                {
+                    var finalStewardStatus = parent.Store.GetSteward(stewardID)?.Status;
+                    if (finalStewardStatus == StewardStatus.Paused)
+                        parent.RuntimeState.SetDisposition(stewardID, StewardExecutionDisposition.Paused);
+                    else if (finalStewardStatus == StewardStatus.Archived)
+                        parent.RuntimeState.SetDisposition(stewardID, StewardExecutionDisposition.Archived);
+                    else if (finalStewardStatus == StewardStatus.Completed)
+                        parent.RuntimeState.SetDisposition(stewardID, StewardExecutionDisposition.Completed);
+                }
+                catch (Exception ex) { LogCleanupFailure(stewardID, wakeID, "record the Steward's disposition", ex); }
 
                 // Deregister this wake's cancellation source (only if it's still ours).
                 activeWakeCts.TryRemove(new KeyValuePair<string, CancellationTokenSource>(stewardID, cts));
-                parent.StimulusQueue.AcknowledgeWake(wakeID, outcome == StewardEventTypes.WakeCompleted);
+                try { parent.StimulusQueue.AcknowledgeWake(wakeID, outcome == StewardEventTypes.WakeCompleted); }
+                catch (Exception ex) { LogCleanupFailure(stewardID, wakeID, "acknowledge the wake's stimuli", ex); }
 
-                // A context rollover never limits productive work. Queued stimuli take precedence;
-                // otherwise a fresh wake resumes immediately from the durable checkpoint.
-                bool continueAfterSlice = StewardWorkSliceBoundary.ShouldContinueAssignment(
-                    endedAtWorkSlice, outcome == StewardEventTypes.WakeCompleted);
-                if (StewardLoopRecovery.ShouldClearAfterProgress(startingResumeAction,
-                        outcome == StewardEventTypes.WakeCompleted, productiveActions, stuckTrips))
-                    parent.RuntimeState.ClearResumeAction(stewardID, startingResumeAction!.ActionID);
-                var consumedResume = parent.RuntimeState.Get(stewardID).Checkpoint.ResumeAction;
-                if (modelResponses > 0 && StewardWorkSliceBoundary.ShouldClearConsumedResume(endedAtWorkSlice, consumedResume))
-                    parent.RuntimeState.ClearResumeAction(stewardID, consumedResume!.ActionID);
-                // A Commander rolling straight into its next slice KEEPS its conversation permit:
-                // its prefix is warm right now, and handing the permit to a cold newcomer while this
-                // one re-queues turns one warm conversation into two cold ones. Only a Commander that
-                // is genuinely going to sleep gives the permit back — and that is the moment another
-                // Steward that has been waiting gets to start.
-                // A wake deferred before its first model call changed nothing, and the trigger it just
-                // released is the one a drain would start next: re-waking here is a hot loop, not a retry.
-                // The keepalive restarts it once admission reopens (its queued-work check).
-                bool deferredBeforeModel = outcome == StewardEventTypes.WakeDeferred && modelResponses == 0;
-                bool rollsStraightOn = !deferredBeforeModel && DrainPendingTriggers(stewardID);
-                if (!rollsStraightOn && continueAfterSlice) rollsStraightOn = ContinueProductiveWork(stewardID);
-                if (rollsStraightOn) parent.WakeAdmission.NoteTurn(stewardID, StewardWakeAdmission.CommanderAgentID);
-                else
-                    parent.ResumeDeferredWakes(
-                        parent.WakeAdmission.Release(stewardID, StewardWakeAdmission.CommanderAgentID));
+                bool rollsStraightOn = false;
+                bool continueAfterSlice = false;
+                try
+                {
+                    if (!Superseded())
+                    {
+                        // A context rollover never limits productive work. Queued stimuli take precedence;
+                        // otherwise a fresh wake resumes immediately from the durable checkpoint.
+                        continueAfterSlice = StewardWorkSliceBoundary.ShouldContinueAssignment(
+                            endedAtWorkSlice, outcome == StewardEventTypes.WakeCompleted);
+                        if (StewardLoopRecovery.ShouldClearAfterProgress(startingResumeAction,
+                                outcome == StewardEventTypes.WakeCompleted, productiveActions, stuckTrips))
+                            parent.RuntimeState.ClearResumeAction(stewardID, startingResumeAction!.ActionID);
+                        var consumedResume = parent.RuntimeState.Get(stewardID).Checkpoint.ResumeAction;
+                        if (modelResponses > 0 && StewardWorkSliceBoundary.ShouldClearConsumedResume(endedAtWorkSlice, consumedResume))
+                            parent.RuntimeState.ClearResumeAction(stewardID, consumedResume!.ActionID);
+                    }
+                }
+                catch (Exception ex) { LogCleanupFailure(stewardID, wakeID, "update the resume checkpoint", ex); }
+                try
+                {
+                    // A Commander rolling straight into its next slice KEEPS its conversation permit:
+                    // its prefix is warm right now, and handing the permit to a cold newcomer while this
+                    // one re-queues turns one warm conversation into two cold ones. Only a Commander that
+                    // is genuinely going to sleep gives the permit back — and that is the moment another
+                    // Steward that has been waiting gets to start.
+                    // A wake deferred before its first model call changed nothing, and the trigger it just
+                    // released is the one a drain would start next: re-waking here is a hot loop, not a retry.
+                    // The keepalive restarts it once admission reopens (its queued-work check).
+                    bool deferredBeforeModel = outcome == StewardEventTypes.WakeDeferred && modelResponses == 0;
+                    if (!Superseded())
+                    {
+                        rollsStraightOn = !deferredBeforeModel && DrainPendingTriggers(stewardID, wakeID);
+                        if (!rollsStraightOn && continueAfterSlice) rollsStraightOn = ContinueProductiveWork(stewardID);
+                    }
+                }
+                catch (Exception ex) { LogCleanupFailure(stewardID, wakeID, "start the follow-up wake", ex); }
+                finally
+                {
+                    // The permit goes back on every path. A superseded wake's permit lived in the gate
+                    // its restart replaced; releasing by key now would free its replacement's.
+                    if (!Superseded())
+                    {
+                        try
+                        {
+                            if (rollsStraightOn) parent.WakeAdmission.NoteTurn(stewardID, StewardWakeAdmission.CommanderAgentID);
+                            else
+                                parent.ResumeDeferredWakes(
+                                    parent.WakeAdmission.Release(stewardID, StewardWakeAdmission.CommanderAgentID));
+                        }
+                        catch (Exception ex) { LogCleanupFailure(stewardID, wakeID, "release the admission permit", ex); }
+                    }
+                }
 
-                // A productive Commander that stops while open work remains, with nobody else on it, is
-                // re-woken within a minute — while its prompt prefix is still warm — instead of idling
-                // until the 14-minute keepalive and then paying a cold restart.
-                if (!rollsStraightOn && outcome == StewardEventTypes.WakeCompleted && productiveActions > 0 && !endedAtWorkSlice)
-                    ScheduleMomentum(steward, wakeStartSeq);
+                if (!Superseded())
+                {
+                    // A productive Commander that stops while open work remains, with nobody else on it, is
+                    // re-woken within a minute — while its prompt prefix is still warm — instead of idling
+                    // until the 14-minute keepalive and then paying a cold restart.
+                    if (!rollsStraightOn && outcome == StewardEventTypes.WakeCompleted && productiveActions > 0 && !endedAtWorkSlice)
+                        ScheduleMomentum(steward, wakeStartSeq);
 
-                // Refresh the standing digest in the background now that the next wake (if any) is
-                // already on its way. Skipped for a cancelled wake (Klives paused it): the watermark is
-                // sequence-based, so the next rebuild covers these events anyway.
-                if (modelResponses > 0 && outcome != StewardEventTypes.WakeCancelled)
-                    parent.ScheduleDigestRebuild(steward, wakeStartSeq);
+                    // Refresh the standing digest in the background now that the next wake (if any) is
+                    // already on its way. Skipped for a cancelled wake (Klives paused it): the watermark is
+                    // sequence-based, so the next rebuild covers these events anyway.
+                    try
+                    {
+                        if (modelResponses > 0 && outcome != StewardEventTypes.WakeCancelled)
+                            parent.ScheduleDigestRebuild(steward, wakeStartSeq);
+                    }
+                    catch (Exception ex) { LogCleanupFailure(stewardID, wakeID, "schedule the digest rebuild", ex); }
+                }
             }
+        }
+
+        /// <summary>
+        /// Runs a cleanup step the Steward cannot wake again without (the single-flight marker and the
+        /// lease). A few quick tries, then every 30 seconds in the background until it lands: a lost write
+        /// here would otherwise hold the Steward until a restart. The step must be fenced by wake ID.
+        /// </summary>
+        private async Task CleanUpWithRetryAsync(string stewardID, string wakeID, string step, Action cleanUp)
+        {
+            for (int attempt = 1; attempt <= 4; attempt++)
+            {
+                try { cleanUp(); return; }
+                catch (Exception ex)
+                {
+                    if (attempt == 4) LogCleanupFailure(stewardID, wakeID, step + " yet; retrying in the background", ex);
+                    else await Task.Delay(250 * attempt);
+                }
+            }
+            _ = Task.Run(async () =>
+            {
+                while (!retired)
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(30));
+                    try { cleanUp(); return; } catch { /* reported once above */ }
+                }
+            });
+        }
+
+        private void LogCleanupFailure(string stewardID, string wakeID, string step, Exception ex)
+        {
+            try { _ = parent.ServiceLogError(ex, $"Demiurge: Commander wake {wakeID} for {stewardID} could not {step}."); }
+            catch { }
+        }
+
+        /// <summary>
+        /// Retires this runner: every Commander wake it is running ends at once, instead of running on beside
+        /// the replacements a restart starts, and it starts no more. Triggers wait in the durable inbox.
+        /// </summary>
+        public int CancelAllActiveWakes(string reason)
+        {
+            retired = true;
+            int cancelled = 0;
+            foreach (var (stewardID, wakeCts) in activeWakeCts.ToArray())
+            {
+                try
+                {
+                    var lease = parent.RuntimeState.Get(stewardID).ActiveWakeLease;
+                    if (lease != null)
+                        parent.RuntimeState.RequestWakeCancellation(stewardID, lease.WakeID, lease.Generation, reason);
+                }
+                catch { /* cancelling the token below is what stops the wake */ }
+                // Asynchronous so a wake's own cancellation callbacks cannot run on, or throw into, this caller.
+                try { _ = wakeCts.CancelAsync(); cancelled++; }
+                catch (ObjectDisposedException) { }
+            }
+            return cancelled;
         }
 
         /// <summary>Queues the momentum follow-up described in <see cref="StewardMomentum"/>, if it applies.</summary>
@@ -1365,14 +1534,16 @@ namespace Omnipotent.Services.Demiurge
             catch { return false; /* never mask the wake outcome */ }
         }
 
-        /// <summary>Klives-message triggers get their wake's closing status mirrored to Discord.</summary>
-        private static bool TriggeredByKlives(string trigger) =>
-            trigger.Contains("Message from Klives", StringComparison.Ordinal);
+        /// <summary>Prefix of the trigger text for Klives' own messages. Text only: whether a trigger came
+        /// from Klives travels as a flag or as the stored trigger kind, never by searching for this.</summary>
+        private const string KlivesMessagePrefix = "Message from Klives: ";
 
         /// <summary>Re-wakes the Commander with any triggers or steers that arrived during (or at the tail
         /// end of) the wake that just ended — so nothing is stranded by the finish/enqueue race.
-        /// Returns true if a follow-up wake was started for them.</summary>
-        private bool DrainPendingTriggers(string stewardID)
+        /// Returns true if a follow-up wake now holds the Commander's admission permit (one was started,
+        /// or another wake already holds the lease); false when the wake was refused, so the caller
+        /// releases the permit.</summary>
+        private bool DrainPendingTriggers(string stewardID, string endedWakeID)
         {
             try
             {
@@ -1384,19 +1555,28 @@ namespace Omnipotent.Services.Demiurge
 
                 var missed = new List<string>();
                 if (queued != null) missed.AddRange(queued);
-                if (leftoverSteers != null) missed.AddRange(leftoverSteers.Select(s => $"Message from Klives: {s.Text}"));
+                var klivesPayloads = new HashSet<string>(StringComparer.Ordinal);
+                if (leftoverSteers != null)
+                    foreach (var steer in leftoverSteers)
+                    {
+                        missed.Add(KlivesMessagePrefix + steer.Text);
+                        klivesPayloads.Add(KlivesMessagePrefix + steer.Text);
+                    }
                 if (leftoverAgentMessages != null) missed.AddRange(leftoverAgentMessages);
                 // RuntimeState is the durable wake inbox. Earlier versions wrote here when a
                 // wake was busy, but only drained the in-memory queues above; after a restart
                 // every such trigger was stranded forever. Fold all applicable persisted work
-                // back into the scheduler. We start one exact payload at a time so WakeLocked's
-                // exact-match removal acknowledges it without losing the remaining FIFO work.
+                // back into the scheduler. missed[0] only starts the wake: WakeLocked claims the
+                // highest-priority applicable durable item, which may be a different one, and
+                // missed[0] is the wake's trigger only when nothing durable could be claimed.
                 var runtime = parent.RuntimeState.Get(stewardID);
                 var durableTriggers = parent.RuntimeState.ListPendingTriggers(stewardID, includeClaimed: false)
                     .Where(t => StewardRuntimeStateStore.EvaluateApplicability(t, runtime, DateTime.UtcNow)
                         == StewardWakeTriggerApplicability.Applicable)
                     .ToList();
                 var durablePayloads = durableTriggers.Select(t => t.Payload).ToHashSet(StringComparer.Ordinal);
+                foreach (var t in durableTriggers.Where(t => t.Kind == StewardWakeTriggerKind.HumanMessage))
+                    klivesPayloads.Add(t.Payload);
                 missed.AddRange(durableTriggers.Select(t => t.Payload));
                 // Legacy/in-flight keepalives are ephemeral and state-specific. A planning nudge
                 // queued before plan approval must never be replayed into an Active Steward (and
@@ -1411,19 +1591,20 @@ namespace Omnipotent.Services.Demiurge
                 // The durable cap is 512 and EnqueueTrigger returns a visible store result; unlike
                 // the old 12-item in-memory cap this cannot silently forget a command.
                 foreach (string trigger in missed.Where(x => !durablePayloads.Contains(x)))
-                    try { parent.RuntimeState.EnqueueTrigger(stewardID, TriggerFor(trigger)); } catch { }
-                Wake(refreshed, missed[0]);
-                return true;
+                    try { parent.RuntimeState.EnqueueTrigger(stewardID, TriggerFor(trigger, klivesPayloads.Contains(trigger))); } catch { }
+                string? started;
+                lock (WakeGate(stewardID))
+                    started = WakeLocked(refreshed, missed[0], queueIfBusy: true,
+                        fromKlives: klivesPayloads.Contains(missed[0]));
+                if (started != null) return true;
+                // Refused (fleet halt, provider backoff, open circuit): the trigger waits in the inbox
+                // and the permit must go back. Only a wake that slipped in and holds the lease keeps it.
+                string? holder = parent.RuntimeState.Get(stewardID).ActiveWakeLease?.WakeID;
+                return !string.IsNullOrWhiteSpace(holder) && !string.Equals(holder, endedWakeID, StringComparison.Ordinal);
             }
             catch { return false; /* never mask the wake outcome */ }
         }
 
-        /// <summary>
-        /// Watchdog escalation (P7): forces a fresh wake even if the digest still marks one active
-        /// — the previous wake is presumed wedged. Safe by construction: rehydrate-on-wake means
-        /// there is no in-memory state to corrupt, so clearing the stale marker and waking again is
-        /// indistinguishable from any other wake. Never a hard kill.
-        /// </summary>
         /// <summary>
         /// Delivers watchdog advice to a Commander that is already working, without cancelling it.
         /// Cancelling a live wake discards everything it had in flight — a half-filled signup form,
@@ -1445,6 +1626,12 @@ namespace Omnipotent.Services.Demiurge
             }
         }
 
+        /// <summary>
+        /// Watchdog escalation (P7): the previous wake is presumed wedged. With no wake marked active
+        /// this starts a fresh one. Otherwise it queues the recovery trigger behind the active wake and
+        /// requests that wake's cancellation; the old wake's postamble starts the recovery once it has
+        /// released the single-flight marker. Rehydrate-on-wake makes the restart safe. Never a hard kill.
+        /// </summary>
         public string ForceWake(Steward steward, string reason)
         {
             string trigger = $"[watchdog recovery] {reason}";
@@ -1550,7 +1737,9 @@ namespace Omnipotent.Services.Demiurge
                         var next = parent.RuntimeState.ListPendingTriggers(steward.StewardID, includeClaimed: false)
                             .FirstOrDefault(t => StewardRuntimeStateStore.EvaluateApplicability(t, runtime, DateTime.UtcNow)
                                 == StewardWakeTriggerApplicability.Applicable);
-                        if (next != null) WakeLocked(steward, next.Payload, queueIfBusy: false);
+                        if (next != null)
+                            WakeLocked(steward, next.Payload, queueIfBusy: false,
+                                fromKlives: next.Kind == StewardWakeTriggerKind.HumanMessage);
                     }
                 }
                 catch { /* startup recovery is best effort per Steward */ }
@@ -1602,10 +1791,10 @@ namespace Omnipotent.Services.Demiurge
         private static long AddedContextTokens(string? text) =>
             DemiurgeContextBudget.EstimateTokens(text) + 16L; // role/tool envelope overhead
 
-        private static StewardWakeTrigger TriggerFor(string text)
+        private static StewardWakeTrigger TriggerFor(string text, bool fromKlives = false)
         {
-            var kind = text.StartsWith("Periodic keepalive:", StringComparison.Ordinal) ? StewardWakeTriggerKind.Keepalive
-                : text.Contains("Message from Klives", StringComparison.Ordinal) ? StewardWakeTriggerKind.HumanMessage
+            var kind = fromKlives ? StewardWakeTriggerKind.HumanMessage
+                : text.StartsWith("Periodic keepalive:", StringComparison.Ordinal) ? StewardWakeTriggerKind.Keepalive
                 : text.StartsWith("Continuation:", StringComparison.Ordinal)
                     || text.StartsWith("Automatic context rollover:", StringComparison.Ordinal)
                     || text.StartsWith("Continue the active assignment", StringComparison.Ordinal)

@@ -503,7 +503,7 @@ Token budget: ${steward.TokenBudgetUsd:0.##}. Real-money budget: ${steward.Money
                 Tool("grep", "Search text inside the shared /project workspace recursively. Regex by default; fixedString=true performs a literal search. Returns Steward-relative path:line matches. Use search_code for Omnipotent repository source.",
                     Obj(new { pattern = Str("Regex or literal text."), path = Str("Optional Steward-relative file or directory, including /project/...."), maxResults = Num("Maximum matches, default 30."), fixedString = Bool("Treat pattern literally."), caseSensitive = Bool("Use case-sensitive matching; default false.") }, "pattern")),
 
-                Tool("search_code", "Compatibility alias for grep. Search Omnipotent repository source by query and optional subfolder.",
+                Tool("search_code", "Search Omnipotent repository SOURCE (the host platform's code) by query and optional repo-relative subfolder. Regex by default; fixedString=true performs a literal search. This is not grep: grep searches the shared /project workspace and never repository source.",
                     Obj(new { query = Str("Regex or literal source query."), subfolder = Str("Optional repo-relative subfolder."), maxResults = Num("Maximum matches, default 30."), fixedString = Bool("Treat query literally.") }, "query")),
 
                 Tool("read_code_file", "Read an Omnipotent repository SOURCE file by repo-relative path. This is distinct from read_file, which reads the shared /project workspace.",

@@ -209,7 +209,17 @@ namespace Omnipotent.Services.Demiurge
         public string Name { get; set; } = "";
         /// <summary>The long-horizon goal, verbatim as Klives stated it.</summary>
         public string Goal { get; set; } = "";
-        public StewardStatus Status { get; set; } = StewardStatus.Active;
+        private int status = (int)StewardStatus.Active;
+        public StewardStatus Status
+        {
+            get => (StewardStatus)Volatile.Read(ref status);
+            set => Volatile.Write(ref status, (int)value);
+        }
+        /// <summary>Changes the status only if it is still <paramref name="from"/>, as one atomic step. The
+        /// store hands out this live instance, so an automatic change made with a separate check and set
+        /// could overwrite a pause Klives set in between.</summary>
+        public bool TryChangeStatus(StewardStatus from, StewardStatus to) =>
+            Interlocked.CompareExchange(ref status, (int)to, (int)from) == (int)from;
         public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
 
         /// <summary>Total LLM token spend allowed, in USD.</summary>

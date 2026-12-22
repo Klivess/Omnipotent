@@ -1,5 +1,6 @@
 ﻿using System.Collections.Concurrent;
 using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
 using Omnipotent.Data_Handling;
 using Omnipotent.Services.KliveAPI.Caching;
 
@@ -37,6 +38,12 @@ namespace Omnipotent.Services.Demiurge
 
         private const double WarnFraction = 0.80;
         private const double DefaultTurnReservationUsd = 0.05;
+
+        // A generation the cost endpoint still cannot price after this many lookups, or this long
+        // after the turn, never will (unknown ID, another router, a rotated key): its provisional
+        // figure stands and it leaves the pending map, instead of being retried every hour forever.
+        internal const int MaxReconcileAttempts = 24;
+        internal static readonly TimeSpan MaxReconcileAge = TimeSpan.FromDays(7);
 
         /// <summary>Raised (stewardID) when a Steward crosses 100% and is auto-paused, so a surface can alert Klives.</summary>
         public event Action<string>? BudgetPausedRaised;
@@ -141,7 +148,48 @@ namespace Omnipotent.Services.Demiurge
             public bool TokenWarned { get; set; }
             /// <summary>Generation IDs still awaiting real-cost reconciliation and their provisional cost.</summary>
             public Dictionary<string, double> PendingReconcile { get; set; } = new();
+            /// <summary>When each pending generation was first booked and how many lookups have failed,
+            /// so one that never reconciles expires. Kept beside PendingReconcile so older ledgers still load.</summary>
+            public Dictionary<string, PendingReconcileInfo> PendingReconcileInfo { get; set; } = new();
             public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
+            /// <summary>Deferred bookings already included in these totals, so a crash between saving them
+            /// and deleting their file cannot count them twice.</summary>
+            [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
+            public List<string>? FoldedBookings { get; set; }
+            /// <summary>The best known figures while the file itself cannot be used. Good for every budget
+            /// decision, never saved over the file.</summary>
+            [JsonIgnore]
+            internal bool StandIn { get; set; }
+        }
+
+        public class PendingReconcileInfo
+        {
+            public DateTime FirstSeenAt { get; set; } = DateTime.UtcNow;
+            public int Attempts { get; set; }
+        }
+
+        /// <summary>Spend booked while the ledger file could not be written; added to it when it can be.</summary>
+        private sealed class DeferredBooking
+        {
+            public string ID { get; set; } = Guid.NewGuid().ToString("N");
+            public DateTime At { get; set; } = DateTime.UtcNow;
+            public double TokenSpendUsd { get; set; }
+            public double MoneySpendUsd { get; set; }
+            public long PromptTokens { get; set; }
+            public long CompletionTokens { get; set; }
+            /// <summary>Set when the token cost is provisional and still to be reconciled.</summary>
+            public string? PendingGenerationID { get; set; }
+
+            public void AddTo(Ledger ledger)
+            {
+                ledger.TokenSpendUsd += TokenSpendUsd;
+                ledger.MoneySpendUsd += MoneySpendUsd;
+                ledger.PromptTokens += PromptTokens;
+                ledger.CompletionTokens += CompletionTokens;
+                if (string.IsNullOrWhiteSpace(PendingGenerationID)) return;
+                ledger.PendingReconcile[PendingGenerationID] = TokenSpendUsd;
+                ledger.PendingReconcileInfo[PendingGenerationID] = new PendingReconcileInfo { FirstSeenAt = At };
+            }
         }
 
         /// <summary>Spend as the fleet list and budget bars render it — the only two numbers those
@@ -150,8 +198,19 @@ namespace Omnipotent.Services.Demiurge
 
         private readonly ConcurrentDictionary<string, Spend> spendCache = new(StringComparer.Ordinal);
 
+        // What stands in for a ledger file that cannot be used (all guarded by the per-Steward lock):
+        // the text last read or saved; totals added up from the durable records when there is none; and
+        // the bookings the file has not received yet, mirrored in <id>.ledger.deferred.jsonl.
+        private readonly ConcurrentDictionary<string, string> lastGood = new(StringComparer.Ordinal);
+        private readonly ConcurrentDictionary<string, (string Json, bool Complete, DateTime At)> estimates = new(StringComparer.Ordinal);
+        private readonly ConcurrentDictionary<string, List<DeferredBooking>> deferred = new(StringComparer.Ordinal);
+        private readonly ConcurrentDictionary<string, byte> deferredLoaded = new(StringComparer.Ordinal);
+        private readonly ConcurrentDictionary<string, byte> heldOpen = new(StringComparer.Ordinal);
+        private static readonly TimeSpan EstimateRetryAfter = TimeSpan.FromMinutes(1);
+
         private object LockFor(string stewardID) => locks.GetOrAdd(stewardID, _ => new object());
         private string LedgerPath(string stewardID) => Path.Combine(dir, stewardID + ".ledger.json");
+        private string DeferredPath(string stewardID) => Path.Combine(dir, stewardID + ".ledger.deferred.jsonl");
 
         // Spend is read by /demiurge/list and /demiurge/state, so it must participate in the
         // response cache's version model or those views serve the spend they were first filled with.
@@ -160,11 +219,15 @@ namespace Omnipotent.Services.Demiurge
         public Ledger GetLedger(string stewardID)
         {
             CacheDeps.NoteRead(CacheKey(stewardID));
-            lock (LockFor(stewardID)) return LoadLocked(stewardID);
+            Ledger ledger;
+            lock (LockFor(stewardID)) ledger = LoadLocked(stewardID);
+            // Nothing bumps the key when the file merely becomes readable again.
+            if (ledger.StandIn) CacheDeps.MarkUncacheable("budget ledger file not usable");
+            return ledger;
         }
 
-        /// <summary>Cumulative token and money spend, served from memory. Every write goes through
-        /// <see cref="SaveLocked"/>, which refreshes the entry, so this never lags the ledger.</summary>
+        /// <summary>Cumulative token and money spend, served from memory. Every booking refreshes the
+        /// entry, so this never lags the ledger.</summary>
         public Spend GetSpend(string stewardID)
         {
             CacheDeps.NoteRead(CacheKey(stewardID));
@@ -174,7 +237,8 @@ namespace Omnipotent.Services.Demiurge
                 if (spendCache.TryGetValue(stewardID, out cached)) return cached;
                 var ledger = LoadLocked(stewardID);
                 var spend = new Spend(ledger.TokenSpendUsd, ledger.MoneySpendUsd);
-                spendCache[stewardID] = spend;
+                if (ledger.StandIn) CacheDeps.MarkUncacheable("budget ledger file not usable");
+                else spendCache[stewardID] = spend;
                 return spend;
             }
         }
@@ -309,16 +373,14 @@ namespace Omnipotent.Services.Demiurge
                     : promptTokens / 1_000_000.0 * ProvisionalPromptPerMillion
                     + completionTokens / 1_000_000.0 * ProvisionalCompletionPerMillion;
 
-            lock (LockFor(stewardID))
+            bool reconcileLater = !haveActual && !string.IsNullOrWhiteSpace(generationId);
+            Book(stewardID, new DeferredBooking
             {
-                var ledger = LoadLocked(stewardID);
-                ledger.PromptTokens += promptTokens;
-                ledger.CompletionTokens += completionTokens;
-                ledger.TokenSpendUsd += amount;
-                if (!haveActual && !string.IsNullOrWhiteSpace(generationId))
-                    ledger.PendingReconcile[generationId] = amount;
-                SaveLocked(ledger);
-            }
+                PromptTokens = promptTokens,
+                CompletionTokens = completionTokens,
+                TokenSpendUsd = amount,
+                PendingGenerationID = reconcileLater ? generationId : null,
+            });
 
             var pendingUsage = new StewardTokenUsageRecord
             {
@@ -373,7 +435,7 @@ namespace Omnipotent.Services.Demiurge
 
             CheckTokenThresholds(stewardID);
 
-            if (!haveActual && !string.IsNullOrWhiteSpace(generationId))
+            if (reconcileLater)
                 _ = Task.Run(() => ReconcileAsync(stewardID, generationId!, usageRecord));
         }
 
@@ -413,8 +475,9 @@ namespace Omnipotent.Services.Demiurge
                     {
                         cancellationToken.ThrowIfCancellationRequested();
                         provisionalByGeneration.TryGetValue(generationID, out var provisionalUsage);
+                        // Hours after the turn a 404 is an answer, not propagation delay: one lookup.
                         await ReconcileAsync(
-                            steward.StewardID, generationID, provisionalUsage, cancellationToken);
+                            steward.StewardID, generationID, provisionalUsage, cancellationToken, fetchAttempts: 1);
                     }
                 }
             }
@@ -428,14 +491,18 @@ namespace Omnipotent.Services.Demiurge
             string stewardID,
             string generationId,
             StewardTokenUsageRecord? provisionalUsage,
-            CancellationToken cancellationToken = default)
+            CancellationToken cancellationToken = default,
+            int fetchAttempts = 4)
         {
             try
             {
                 double? real = await costFetcher.TryGetCostAsync(
-                    generationId, ct: cancellationToken);
+                    generationId, fetchAttempts, cancellationToken);
                 if (real == null || !double.IsFinite(real.Value) || real.Value < 0)
-                    return; // keep the provisional figure
+                {
+                    NoteFailedReconcile(stewardID, generationId); // keep the provisional figure
+                    return;
+                }
                 double adjustment = 0;
                 bool reconciled = false;
                 lock (LockFor(stewardID))
@@ -446,8 +513,8 @@ namespace Omnipotent.Services.Demiurge
                         adjustment = real.Value - prov;
                         ledger.TokenSpendUsd += adjustment; // swap estimate for truth
                         ledger.PendingReconcile.Remove(generationId);
-                        SaveLocked(ledger);
-                        reconciled = true;
+                        ledger.PendingReconcileInfo.Remove(generationId);
+                        reconciled = TrySaveLocked(ledger); // not saved: still pending, the hourly sweep retries
                     }
                 }
                 if (reconciled && provisionalUsage != null)
@@ -480,6 +547,30 @@ namespace Omnipotent.Services.Demiurge
         }
 
         /// <summary>
+        /// Counts a lookup that returned no cost and, once the generation is past
+        /// <see cref="MaxReconcileAttempts"/> or <see cref="MaxReconcileAge"/>, accepts its
+        /// provisional figure and stops asking.
+        /// </summary>
+        private void NoteFailedReconcile(string stewardID, string generationId)
+        {
+            lock (LockFor(stewardID))
+            {
+                var ledger = LoadLocked(stewardID);
+                if (!ledger.PendingReconcile.ContainsKey(generationId)) return;
+                if (!ledger.PendingReconcileInfo.TryGetValue(generationId, out var info))
+                    ledger.PendingReconcileInfo[generationId] = info = new PendingReconcileInfo { FirstSeenAt = DateTime.UtcNow };
+                info.Attempts++;
+                if (info.Attempts >= MaxReconcileAttempts || DateTime.UtcNow - info.FirstSeenAt >= MaxReconcileAge)
+                {
+                    ledger.PendingReconcile.Remove(generationId);
+                    ledger.PendingReconcileInfo.Remove(generationId);
+                    log($"Budget reconcile for {stewardID}/{generationId} gave up after {info.Attempts} lookup(s); the provisional cost stands.");
+                }
+                TrySaveLocked(ledger);
+            }
+        }
+
+        /// <summary>
         /// Whether a single real-money spend is autonomous: at/below the Steward's per-action
         /// threshold AND within the remaining money budget. Above the threshold → Discord
         /// approval (P5). Stricter than, and separate from, the token budget.
@@ -502,12 +593,7 @@ namespace Omnipotent.Services.Demiurge
         {
             if (!double.IsFinite(amountUsd) || amountUsd <= 0)
                 throw new ArgumentOutOfRangeException(nameof(amountUsd), "Money spend must be positive and finite.");
-            lock (LockFor(stewardID))
-            {
-                var ledger = LoadLocked(stewardID);
-                ledger.MoneySpendUsd += amountUsd;
-                SaveLocked(ledger);
-            }
+            Book(stewardID, new DeferredBooking { MoneySpendUsd = amountUsd });
             eventLog.Append(new StewardEvent
             {
                 StewardID = stewardID,
@@ -531,11 +617,16 @@ namespace Omnipotent.Services.Demiurge
             lock (LockFor(stewardID)) ledger = LoadLocked(stewardID);
             double fraction = ledger.TokenSpendUsd / steward.TokenBudgetUsd;
 
-            if (fraction >= 1.0 && steward.Status is StewardStatus.Active or StewardStatus.Planning)
+            // Agents finishing turns together all land here, and Klives may be pausing the Steward at the
+            // same moment. The status moves atomically, so one caller pauses it (one event, one alert) and
+            // a status he has just set is never overwritten.
+            StewardStatus fromStatus = StewardStatus.Active;
+            bool paused = fraction >= 1.0
+                && (steward.TryChangeStatus(fromStatus, StewardStatus.BudgetPaused)
+                    || steward.TryChangeStatus(fromStatus = StewardStatus.Planning, StewardStatus.BudgetPaused));
+            if (paused) stewardStore.SaveSteward(steward);
+            if (paused)
             {
-                StewardStatus fromStatus = steward.Status;
-                steward.Status = StewardStatus.BudgetPaused;
-                stewardStore.SaveSteward(steward);
                 eventLog.Append(new StewardEvent
                 {
                     StewardID = stewardID,
@@ -549,12 +640,17 @@ namespace Omnipotent.Services.Demiurge
             }
             else if (fraction >= WarnFraction && !ledger.TokenWarned)
             {
+                bool warnedNow = false;
                 lock (LockFor(stewardID))
                 {
                     var l = LoadLocked(stewardID);
-                    l.TokenWarned = true;
-                    SaveLocked(l);
+                    if (!l.TokenWarned)
+                    {
+                        l.TokenWarned = true;
+                        warnedNow = TrySaveLocked(l); // not saved: a later turn warns instead
+                    }
                 }
+                if (!warnedNow) return;
                 eventLog.Append(new StewardEvent
                 {
                     StewardID = stewardID,
@@ -591,7 +687,7 @@ namespace Omnipotent.Services.Demiurge
                 if (ledger.TokenWarned && fraction < WarnFraction)
                 {
                     ledger.TokenWarned = false;
-                    SaveLocked(ledger);
+                    TrySaveLocked(ledger);
                 }
                 return fraction < 1.0;
             }
@@ -601,8 +697,8 @@ namespace Omnipotent.Services.Demiurge
         public string DescribeState(string stewardID)
         {
             var steward = stewardStore.GetSteward(stewardID);
-            var ledger = GetLedger(stewardID);
             if (steward == null) return "unknown Steward";
+            var ledger = GetLedger(stewardID);
             // Under a flat fee the token budget is not a constraint the agent should reason about —
             // saying "$0.00/$50 (0%)" every wake would invite it to economise for no reason.
             if (FlatFee)
@@ -613,23 +709,327 @@ namespace Omnipotent.Services.Demiurge
                    $"money ${ledger.MoneySpendUsd:0.##}/${steward.MoneyBudgetUsd:0.##}";
         }
 
+        /// <summary>
+        /// Loads the ledger. It always answers, because a Steward must neither stop nor ask Klives over its
+        /// own bookkeeping, and it never answers "nothing spent" for a file it could not use. A damaged file
+        /// is kept aside and rebuilt; one that is only held open is stood in for by the best known figures
+        /// (<see cref="Ledger.StandIn"/>) and left alone.
+        /// </summary>
         private Ledger LoadLocked(string stewardID)
         {
             string path = LedgerPath(stewardID);
-            if (!File.Exists(path)) return new Ledger { StewardID = stewardID };
-            try { return JsonConvert.DeserializeObject<Ledger>(File.ReadAllText(path)) ?? new Ledger { StewardID = stewardID }; }
-            catch { return new Ledger { StewardID = stewardID }; }
+            bool missing = !File.Exists(path);
+            Ledger ledger;
+            if (missing && !lastGood.ContainsKey(stewardID) && !File.Exists(path + ".bak")
+                && !Directory.EnumerateFiles(dir, Path.GetFileName(path) + ".corrupt-*").Any())
+            {
+                ledger = new Ledger { StewardID = stewardID }; // a Steward that has not spent anything yet
+            }
+            else
+            {
+                string? text = missing ? "" : ReadText(path, heldOpen.ContainsKey(stewardID) ? 1 : 3);
+                var read = TryParse(text, stewardID);
+                if (read != null)
+                {
+                    lastGood[stewardID] = text!;
+                    ledger = read;
+                }
+                else if (text == null)
+                {
+                    if (heldOpen.TryAdd(stewardID, 0))
+                        log($"Budget ledger for {stewardID} cannot be read right now; using the last known figures until it can.");
+                    ledger = BestKnownLocked(stewardID, out _, out _);
+                    ledger.StandIn = true;
+                }
+                else ledger = RestoreLocked(stewardID, missing);
+            }
+            if (ledger.StandIn)
+            {
+                AddDeferred(ledger, DeferredLocked(stewardID, out _));
+                return ledger;
+            }
+            heldOpen.TryRemove(stewardID, out _);
+            estimates.TryRemove(stewardID, out _);
+            return FoldDeferredLocked(ledger);
         }
 
-        private void SaveLocked(Ledger ledger)
+        /// <summary>Replaces a damaged or lost ledger file with the best known figures, keeping the damaged
+        /// file beside it. Until that succeeds the figures only stand in.</summary>
+        private Ledger RestoreLocked(string stewardID, bool missing)
         {
+            string path = LedgerPath(stewardID);
+            var ledger = BestKnownLocked(stewardID, out bool complete, out string source);
+            ledger.StandIn = true;
+            if (!complete) return ledger;
+            try
+            {
+                string json = JsonConvert.SerializeObject(ledger, Formatting.Indented);
+                string tmp = path + ".tmp";
+                File.WriteAllText(tmp, json);
+                if (missing) File.Move(tmp, path, overwrite: true);
+                else File.Replace(tmp, path, $"{path}.corrupt-{DateTime.UtcNow:yyyyMMddHHmmssfff}", ignoreMetadataErrors: true);
+                lastGood[stewardID] = json;
+                ledger.StandIn = false;
+            }
+            catch (Exception ex) when (IsFileError(ex))
+            {
+                log($"Budget ledger for {stewardID} is damaged and could not be replaced yet: {ex.Message}");
+                return ledger;
+            }
+            PublishSpend(ledger);
+            string notice = $"The budget ledger file was {(missing ? "missing" : "damaged")} and has been rebuilt from {source}: "
+                + $"tokens ${ledger.TokenSpendUsd:0.##}, money ${ledger.MoneySpendUsd:0.##}. Work continues against these totals.";
+            log($"{stewardID}: {notice}");
+            // Off this thread: appending takes the event log's lock and runs its subscribers.
+            _ = Task.Run(() =>
+            {
+                try
+                {
+                    eventLog.Append(new StewardEvent
+                    {
+                        StewardID = stewardID,
+                        Type = StewardEventTypes.Status,
+                        Author = "system",
+                        Text = notice,
+                    });
+                }
+                catch (Exception ex) { log($"Budget ledger rebuild notice failed for {stewardID}: {ex.Message}"); }
+            });
+            return ledger;
+        }
+
+        /// <summary>
+        /// The ledger without its file: the copy last read or saved by this process, else the previous save
+        /// (.bak) raised to what the usage journal and the MoneySpent events add up to.
+        /// <paramref name="complete"/> is false when those records could not be read either; the figures are
+        /// then a floor to work against, are not written to disk, and are added up again a minute later.
+        /// </summary>
+        private Ledger BestKnownLocked(string stewardID, out bool complete, out string source)
+        {
+            complete = true;
+            source = "the copy in memory";
+            if (lastGood.TryGetValue(stewardID, out string? good) && TryParse(good, stewardID) is { } known) return known;
+
+            source = "its last backup, the usage journal and the recorded money spends";
+            if (estimates.TryGetValue(stewardID, out var earlier)
+                && (earlier.Complete || DateTime.UtcNow - earlier.At < EstimateRetryAfter))
+            {
+                complete = earlier.Complete;
+                return TryParse(earlier.Json, stewardID)!;
+            }
+
+            string? backupText = ReadText(LedgerPath(stewardID) + ".bak", 1);
+            var backup = TryParse(backupText, stewardID);
+            var ledger = backup ?? new Ledger { StewardID = stewardID };
+            // The records already include bookings an earlier run deferred, so those count as folded here.
+            var bookings = DeferredLocked(stewardID, out bool deferredReadable);
+            var recorded = deferredReadable ? ReadRecordedSpend(stewardID) : null;
+            if (recorded != null)
+            {
+                AddDeferred(ledger, bookings);
+                ledger.FoldedBookings = bookings.Select(b => b.ID).ToList();
+                ledger.TokenSpendUsd = Math.Max(ledger.TokenSpendUsd, recorded.TokenSpendUsd);
+                ledger.MoneySpendUsd = Math.Max(ledger.MoneySpendUsd, recorded.MoneySpendUsd);
+                ledger.PromptTokens = Math.Max(ledger.PromptTokens, recorded.PromptTokens);
+                ledger.CompletionTokens = Math.Max(ledger.CompletionTokens, recorded.CompletionTokens);
+                if (backup == null)
+                {
+                    ledger.PendingReconcile = recorded.PendingReconcile;
+                    ledger.PendingReconcileInfo = recorded.PendingReconcileInfo;
+                }
+            }
+            complete = backup != null || (recorded != null && backupText != null);
+            estimates[stewardID] = (JsonConvert.SerializeObject(ledger), complete, DateTime.UtcNow);
+            return ledger;
+        }
+
+        /// <summary>Lifetime spend added up from the usage journal and the event log, or null when either
+        /// could not be read. The journal is younger than the ledger, so for the oldest Stewards this is a
+        /// lower bound.</summary>
+        private Ledger? ReadRecordedSpend(string stewardID)
+        {
+            var total = new Ledger { StewardID = stewardID };
+            try
+            {
+                foreach (var record in tokenUsage?.EnumerateRange(stewardID, null, null) ?? [])
+                {
+                    total.TokenSpendUsd += record.CostUsd;
+                    total.PromptTokens += record.PromptTokens;
+                    total.CompletionTokens += record.CompletionTokens;
+                    if (string.IsNullOrWhiteSpace(record.GenerationID)) continue;
+                    if (string.Equals(record.CostBasis, "provisional", StringComparison.OrdinalIgnoreCase)
+                        && DateTime.UtcNow - record.OccurredAt < MaxReconcileAge)
+                    {
+                        total.PendingReconcile[record.GenerationID] = record.CostUsd;
+                        total.PendingReconcileInfo[record.GenerationID] = new PendingReconcileInfo { FirstSeenAt = record.OccurredAt };
+                    }
+                    else if (total.PendingReconcile.Remove(record.GenerationID))
+                        total.PendingReconcileInfo.Remove(record.GenerationID);
+                }
+                foreach (var evt in eventLog.EnumerateRange(stewardID, null, null))
+                    if (evt.Type == StewardEventTypes.MoneySpent) total.MoneySpendUsd += MoneySpentAmount(evt);
+            }
+            catch (Exception ex) when (IsFileError(ex))
+            {
+                log($"Budget records for {stewardID} could not be added up: {ex.Message}");
+                return null;
+            }
+            total.TokenSpendUsd = Math.Max(0, total.TokenSpendUsd);
+            return total;
+        }
+
+        private static double MoneySpentAmount(StewardEvent evt)
+        {
+            try
+            {
+                double amount = (double?)JObject.Parse(evt.PayloadJson ?? "{}")["amountUsd"] ?? 0;
+                return double.IsFinite(amount) && amount > 0 ? amount : 0;
+            }
+            catch (Exception ex) when (ex is JsonException or FormatException or InvalidCastException or ArgumentException) { return 0; }
+        }
+
+        /// <summary>Adds spend to the ledger. When the file cannot take it, the booking is kept beside it
+        /// and counted by every reader until the file can.</summary>
+        private void Book(string stewardID, DeferredBooking booking)
+        {
+            lock (LockFor(stewardID))
+            {
+                var ledger = LoadLocked(stewardID);
+                booking.AddTo(ledger);
+                if (TrySaveLocked(ledger)) return;
+                DeferredLocked(stewardID, out _).Add(booking);
+                try
+                {
+                    // Leading newline: a line torn by a crash must not swallow this one.
+                    File.AppendAllText(DeferredPath(stewardID),
+                        Environment.NewLine + JsonConvert.SerializeObject(booking) + Environment.NewLine);
+                }
+                catch (Exception ex) when (IsFileError(ex))
+                {
+                    log($"A budget booking for {stewardID} is held in memory only: {ex.Message}");
+                }
+                PublishSpend(ledger);
+            }
+        }
+
+        /// <summary>Bookings the ledger file has not received, including any a previous run left on disk.</summary>
+        private List<DeferredBooking> DeferredLocked(string stewardID, out bool readable)
+        {
+            readable = true;
+            var bookings = deferred.GetOrAdd(stewardID, _ => new List<DeferredBooking>());
+            if (deferredLoaded.ContainsKey(stewardID)) return bookings;
+            string? text = ReadText(DeferredPath(stewardID), 1);
+            if (text == null)
+            {
+                readable = false;
+                return bookings;
+            }
+            foreach (string line in text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                DeferredBooking? booking = null;
+                try { booking = JsonConvert.DeserializeObject<DeferredBooking>(line); } catch (JsonException) { }
+                if (booking != null && bookings.All(b => b.ID != booking.ID)) bookings.Add(booking);
+            }
+            deferredLoaded[stewardID] = 0;
+            return bookings;
+        }
+
+        private static bool AddDeferred(Ledger ledger, List<DeferredBooking> bookings)
+        {
+            bool any = false;
+            foreach (var booking in bookings)
+            {
+                if (ledger.FoldedBookings?.Contains(booking.ID) == true) continue;
+                booking.AddTo(ledger);
+                any = true;
+            }
+            return any;
+        }
+
+        private Ledger FoldDeferredLocked(Ledger ledger)
+        {
+            var bookings = DeferredLocked(ledger.StewardID, out bool readable);
+            if (readable && bookings.Count == 0) return ledger;
+            bool added = AddDeferred(ledger, bookings);
+            if (!readable)
+            {
+                ledger.StandIn = true;
+                return ledger;
+            }
+            ledger.FoldedBookings = bookings.Select(b => b.ID).ToList();
+            if (added && !TrySaveLocked(ledger))
+            {
+                ledger.StandIn = true;
+                return ledger;
+            }
+            try
+            {
+                File.Delete(DeferredPath(ledger.StewardID));
+                bookings.Clear();
+            }
+            catch (Exception ex) when (IsFileError(ex)) { } // already folded by ID; the next load tries again
+            return ledger;
+        }
+
+        private static bool IsFileError(Exception ex) => ex is IOException or UnauthorizedAccessException;
+
+        /// <summary>The file's text, empty when there is no file, null when it could not be read.</summary>
+        private static string? ReadText(string path, int attempts)
+        {
+            for (int attempt = 1; ; attempt++)
+            {
+                try { return File.Exists(path) ? File.ReadAllText(path) : ""; }
+                catch (Exception ex) when (IsFileError(ex))
+                {
+                    if (attempt >= attempts) return null;
+                    Thread.Sleep(50 * attempt);
+                }
+            }
+        }
+
+        private static Ledger? TryParse(string? text, string stewardID)
+        {
+            if (string.IsNullOrWhiteSpace(text)) return null;
+            Ledger? ledger;
+            try { ledger = JsonConvert.DeserializeObject<Ledger>(text); }
+            catch (JsonException) { return null; }
+            if (ledger == null) return null;
+            ledger.StewardID = stewardID;
+            ledger.PendingReconcile ??= new();
+            ledger.PendingReconcileInfo ??= new();
+            return ledger;
+        }
+
+        /// <summary>Saves the ledger. False when it only stands in for a file that cannot be used, or when
+        /// the file would not take the write.</summary>
+        private bool TrySaveLocked(Ledger ledger)
+        {
+            if (ledger.StandIn) return false;
             ledger.UpdatedAt = DateTime.UtcNow;
             string path = LedgerPath(ledger.StewardID);
             string tmp = path + ".tmp";
-            File.WriteAllText(tmp, JsonConvert.SerializeObject(ledger, Formatting.Indented));
-            File.Move(tmp, path, overwrite: true);
-            // Single write chokepoint: refresh the projection and invalidate cached responses
-            // together, so no future mutator can update spend without both following.
+            string json = JsonConvert.SerializeObject(ledger, Formatting.Indented);
+            try
+            {
+                File.WriteAllText(tmp, json);
+                // The previous good copy becomes the .bak a damaged file is rebuilt from.
+                if (File.Exists(path)) File.Replace(tmp, path, path + ".bak", ignoreMetadataErrors: true);
+                else File.Move(tmp, path, overwrite: true);
+            }
+            catch (Exception ex) when (IsFileError(ex))
+            {
+                log($"Budget ledger for {ledger.StewardID} could not be saved: {ex.Message}");
+                return false;
+            }
+            lastGood[ledger.StewardID] = json;
+            PublishSpend(ledger);
+            return true;
+        }
+
+        /// <summary>Single chokepoint for changed totals: refreshes the projection and invalidates cached
+        /// responses together, so no mutator can update spend without both following.</summary>
+        private void PublishSpend(Ledger ledger)
+        {
             spendCache[ledger.StewardID] = new Spend(ledger.TokenSpendUsd, ledger.MoneySpendUsd);
             CacheDeps.Bump(CacheKey(ledger.StewardID));
         }
