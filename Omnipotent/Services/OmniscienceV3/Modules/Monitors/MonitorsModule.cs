@@ -214,8 +214,11 @@ CREATE TABLE mon_health(
         // ── findings ─────────────────────────────────────────────────────────────
 
         /// <summary>
-        /// Records a finding once, by its id, and hands it to the notice sink. A finding about a person who is, or may be, a
+        /// Hands a finding to the notice sink and records it once, by its id. A finding about a person who is, or may be, a
         /// minor is neither recorded nor told (MinorGuard: no person-targeted alerts). Returns false when it was already there.
+        /// <para>It is recorded after the sink has taken it: when the hand-over fails, nothing says it was done, and the pass
+        /// that is tried again finds it again (the sink keeps one notice per id, so nothing is told twice). Callers keep their
+        /// own place the same way: moved on only once what they found was fired.</para>
         /// </summary>
         private async Task<bool> FireAsync(string eventId, string kind, string? ruleId, string? person, string? guild, string? conversation, long atMs, object data, string severity,
             bool personTargeted, CancellationToken ct)
@@ -223,17 +226,15 @@ CREATE TABLE mon_health(
             long now = Context.Clock.NowMs;
             if (person != null && (Restricted(person, now) || AnalysisOff.IsOff(Context.Stores, person))) return false;
             string json = Json(data);
-            bool fresh = await Context.Stores.Intel.WriteAsync((c, tx) => c.Exec(tx, """
+            using (var c = Context.Stores.Intel.OpenRead())
+                if (c.Scalar<long>(null, "SELECT COUNT(*) FROM mon_events WHERE event_id=$e", ("$e", eventId)) > 0) return false;
+            bool told = notices != null
+                        && await notices.NoticeAsync(new Notice("mon:" + eventId, kind, ModuleId, atMs, data, severity, person, null, guild, conversation, personTargeted), ct).ConfigureAwait(false);
+            return await Context.Stores.Intel.WriteAsync((c, tx) => c.Exec(tx, """
                 INSERT OR IGNORE INTO mon_events(event_id, kind, rule_id, person_id, guild_id, conversation_id, at_ms, data_json, notified, created_at_ms)
-                VALUES($e,$k,$r,$p,$g,$c,$a,$d,0,$n)
-                """, ("$e", eventId), ("$k", kind), ("$r", ruleId), ("$p", person), ("$g", guild), ("$c", conversation), ("$a", atMs), ("$d", json), ("$n", now)) == 1, ct).ConfigureAwait(false);
-            if (!fresh) return false;
-            if (notices != null)
-            {
-                bool told = await notices.NoticeAsync(new Notice("mon:" + eventId, kind, ModuleId, atMs, data, severity, person, null, guild, conversation, personTargeted), ct).ConfigureAwait(false);
-                if (told) await Context.Stores.Intel.WriteAsync((c, tx) => c.Exec(tx, "UPDATE mon_events SET notified=1 WHERE event_id=$e", ("$e", eventId)), ct).ConfigureAwait(false);
-            }
-            return true;
+                VALUES($e,$k,$r,$p,$g,$c,$a,$d,$told,$n)
+                """, ("$e", eventId), ("$k", kind), ("$r", ruleId), ("$p", person), ("$g", guild), ("$c", conversation), ("$a", atMs), ("$d", json), ("$told", told ? 1 : 0), ("$n", now)) == 1, ct)
+                .ConfigureAwait(false);
         }
 
         /// <summary>Recent findings, newest first; people who are now protected or switched off are left out.</summary>

@@ -161,7 +161,11 @@ CREATE TABLE projection_cursors(
             if (context.DueSchedules.Any(s => s.Name == "overview") || context.VersionChanged) jobs.Add(Job("overview", "view", "global", priority: 120));
             if (context.DueSchedules.Any(s => s.Name == "health") || context.VersionChanged) jobs.Add(Job("health", "view", "global", priority: 120));
             if (context.DueSchedules.Any(s => s.Name == "policy")) jobs.Add(Job("policy", "stream", "operator", priority: 125));
-            if (context.DueSchedules.Any(s => s.Name == "daily") || context.VersionChanged) jobs.Add(Job("daily", "stream", "all", priority: 60));
+            if (context.DueSchedules.Any(s => s.Name == "daily") || context.VersionChanged)
+            {
+                jobs.Add(Job("daily", "stream", "all", priority: 60));
+                jobs.Add(Job("cards", "stream", "all", priority: 55));
+            }
             return jobs;
         }
 
@@ -178,6 +182,7 @@ CREATE TABLE projection_cursors(
                 case "health": await ProjectHealthAsync(ct).ConfigureAwait(false); return null;
                 case "policy": return await PolicyAsync(job).ConfigureAwait(false);
                 case "daily": return await DailyAsync(job).ConfigureAwait(false);
+                case "cards": return await CardsAsync(job).ConfigureAwait(false);
                 default: throw new JobFailureException(ErrorClass.Permanent, $"Unknown projections job kind '{job.Job.Kind}'.");
             }
         }
@@ -255,7 +260,10 @@ CREATE TABLE projection_cursors(
         internal const string DailyCursor = "daily";
         internal const long DailyStride = 10_000_000;
 
-        /// <summary>How many people the daily pass projects between two notes of how far it is.</summary>
+        /// <summary>The same for the daily pass over the conversation and server cards.</summary>
+        internal const string CardsCursor = "cards";
+
+        /// <summary>How many people (or cards) a daily pass projects between two notes of how far it is.</summary>
         internal static int DailyCheckpoint { get; set; } = 100;
 
         /// <summary>
@@ -267,31 +275,56 @@ CREATE TABLE projection_cursors(
         /// </summary>
         private async Task<string?> DailyAsync(JobContext job)
         {
-            var ct = job.Cancellation;
-            List<string> persons;
+            List<(string Kind, string Id)> persons;
             using (var corpus = Context.Stores.Corpus.OpenRead())
                 persons = corpus.Query(null, """
                     SELECT p.person_id FROM persons p LEFT JOIN person_canonical pc ON pc.person_id=p.person_id
                     WHERE COALESCE(pc.canonical_id, p.person_id)=p.person_id ORDER BY p.person_id
-                    """, r => r.GetString(0));
+                    """, r => ("person", r.GetString(0)));
+            var (n, resumedAt) = await DailyPassAsync(job, DailyCursor, persons).ConfigureAwait(false);
+            await ProjectOverviewAsync(job.Cancellation).ConfigureAwait(false);
+            return JsonSerializer.Serialize(new { persons = n, resumedAt });
+        }
+
+        /// <summary>
+        /// Every conversation's and server's card, once a day, keeping its place like the pass over people. Their 30 and 90
+        /// days slide too, and this is what makes good a change the outbox never handed over: the rollups keep a change for
+        /// a week, so projections that fall further behind than that find it gone, and nothing else would build the card of
+        /// a conversation that has gone quiet again.
+        /// </summary>
+        private async Task<string?> CardsAsync(JobContext job)
+        {
+            List<(string Kind, string Id)> cards;
+            using (var corpus = Context.Stores.Corpus.OpenRead())
+            {
+                cards = corpus.Query(null, "SELECT conversation_id FROM conversations ORDER BY conversation_id", r => ("conversation", r.GetString(0)));
+                cards.AddRange(corpus.Query(null, "SELECT guild_id FROM guilds ORDER BY guild_id", r => ("guild", r.GetString(0))));
+            }
+            var (n, resumedAt) = await DailyPassAsync(job, CardsCursor, cards).ConfigureAwait(false);
+            return JsonSerializer.Serialize(new { cards = n, resumedAt });
+        }
+
+        /// <summary>Projects a day's list from where that day's last attempt stopped, noting its place as it goes.</summary>
+        private async Task<(int Done, int ResumedAt)> DailyPassAsync(JobContext job, string cursorName, List<(string Kind, string Id)> subjects)
+        {
+            var ct = job.Cancellation;
             long day = long.Parse(Today().Replace("-", ""), CultureInfo.InvariantCulture);
-            long cursor = Cursor(DailyCursor);
-            int resumedAt = cursor / DailyStride == day ? (int)Math.Min(persons.Count, cursor % DailyStride) : 0;
+            long cursor = Cursor(cursorName);
+            int resumedAt = cursor / DailyStride == day ? (int)Math.Min(subjects.Count, cursor % DailyStride) : 0;
             int n = resumedAt;
-            if (resumedAt > 0) await job.ReportProgressAsync(new { projected = n, of = persons.Count, resumedAt }).ConfigureAwait(false);
-            for (int i = resumedAt; i < persons.Count; i++)
+            if (resumedAt > 0) await job.ReportProgressAsync(new { projected = n, of = subjects.Count, resumedAt }).ConfigureAwait(false);
+            for (int i = resumedAt; i < subjects.Count; i++)
             {
                 ct.ThrowIfCancellationRequested();
-                await ProjectPersonAsync(persons[i], ct).ConfigureAwait(false);
+                await ProjectAsync(subjects[i].Kind, subjects[i].Id, ct).ConfigureAwait(false);
                 if (++n % DailyCheckpoint == 0)
                 {
-                    await SetCursorAsync(DailyCursor, day * DailyStride + n, ct).ConfigureAwait(false);
-                    await job.ReportProgressAsync(new { projected = n, of = persons.Count, resumedAt }).ConfigureAwait(false);
+                    await SetCursorAsync(cursorName, day * DailyStride + n, ct).ConfigureAwait(false);
+                    await job.ReportProgressAsync(new { projected = n, of = subjects.Count, resumedAt }).ConfigureAwait(false);
                 }
             }
-            await SetCursorAsync(DailyCursor, day * DailyStride + n, ct).ConfigureAwait(false);
-            await ProjectOverviewAsync(ct).ConfigureAwait(false);
-            return JsonSerializer.Serialize(new { persons = n, resumedAt });
+            await SetCursorAsync(cursorName, day * DailyStride + n, ct).ConfigureAwait(false);
+            return (n, resumedAt);
         }
 
         // ── helpers ──────────────────────────────────────────────────────────────
@@ -315,9 +348,9 @@ CREATE TABLE projection_cursors(
         {
             string? name = corpus.Scalar<string>(null, "SELECT display_name FROM persons WHERE person_id=$p", ("$p", person));
             if (!string.IsNullOrWhiteSpace(name)) return name;
-            return corpus.Scalar<string>(null, """
-                SELECT n.value FROM identity_names n JOIN identities i ON i.identity_id=n.identity_id LEFT JOIN person_canonical pc ON pc.person_id=i.person_id
-                WHERE COALESCE(pc.canonical_id, i.person_id)=$p AND n.valid_to_ms IS NULL ORDER BY n.valid_from_ms DESC LIMIT 1
+            return corpus.Scalar<string>(null, $"""
+                SELECT n.value FROM identities i CROSS JOIN identity_names n ON n.identity_id=i.identity_id
+                WHERE i.person_id IN ({RollupModule.PersonIdsSql}) AND n.valid_to_ms IS NULL ORDER BY n.valid_from_ms DESC LIMIT 1
                 """, ("$p", person)) ?? person;
         }
 

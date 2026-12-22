@@ -46,7 +46,9 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Links
 
     /// <summary>
     /// Everything about one link, or about every link to one site (<c>targetKind</c>: url or site): who shared it first, who
-    /// shared it at all, where, month by month, and how the messages that carried it were received.
+    /// shared it at all, where, month by month, and how the messages that carried it were received. <c>items</c> are the
+    /// latest shares, oldest of them first (<c>truncated</c>: there are earlier ones); everything else counts every share, but
+    /// for reactions, which are those of the newest few thousand messages when more than that carried it.
     /// </summary>
     [Api.ApiContract]
     public sealed record LinkTrackDto(string Target, string TargetKind, LinkDto? Link, int Shares, int Sharers, int Reactions, long? FirstAtMs, long? LastAtMs, LinkShareDto? First,
@@ -78,19 +80,14 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Links
             long now = Context.Clock.NowMs;
             var hidden = rows.Select(r => r.Person).OfType<string>().Distinct(StringComparer.Ordinal).Where(p => Restricted(p, now)).ToHashSet(StringComparer.Ordinal);
             Dictionary<string, string?> names, titles;
-            var reactions = new Dictionary<string, int>(StringComparer.Ordinal);
+            Dictionary<string, int> reactions;
             using (var corpus = Context.Stores.Corpus.OpenRead())
             {
                 names = corpus.QueryIn(null, "SELECT person_id, display_name FROM persons WHERE person_id IN ({keys})", rows.Select(r => r.Person).OfType<string>().Distinct(StringComparer.Ordinal).ToList(),
                     r => (r.GetString(0), r.GetStringOrNull(1))).ToDictionary(x => x.Item1, x => x.Item2, StringComparer.Ordinal);
                 titles = corpus.QueryIn(null, "SELECT conversation_id, title FROM conversations WHERE conversation_id IN ({keys})", rows.Select(r => r.Conversation).Distinct(StringComparer.Ordinal).ToList(),
                     r => (r.GetString(0), r.GetStringOrNull(1))).ToDictionary(x => x.Item1, x => x.Item2, StringComparer.Ordinal);
-                var ids = rows.Select(r => r.Message).Distinct(StringComparer.Ordinal).ToList();
-                // The counts the platform reported, or the reactions seen one by one, whichever knows of more.
-                foreach (var (m, n) in corpus.QueryIn(null, "SELECT message_id, SUM(count) FROM reaction_counts WHERE message_id IN ({keys}) GROUP BY message_id", ids, r => (r.GetString(0), r.GetInt32(1))))
-                    reactions[m] = n;
-                foreach (var (m, n) in corpus.QueryIn(null, "SELECT message_id, COUNT(*) FROM reactions WHERE removed_at_ms IS NULL AND message_id IN ({keys}) GROUP BY message_id", ids, r => (r.GetString(0), r.GetInt32(1))))
-                    reactions[m] = Math.Max(reactions.GetValueOrDefault(m), n);
+                reactions = ReactionsTo(corpus, rows.Select(r => r.Message).Distinct(StringComparer.Ordinal).ToList());
             }
             return rows.Select(r =>
             {
@@ -98,6 +95,17 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Links
                 return new LinkShareDto(r.Message, hide ? null : r.Person, hide ? null : names.GetValueOrDefault(r.Person!), r.Conversation, titles.GetValueOrDefault(r.Conversation), r.Guild, r.At,
                     reactions.GetValueOrDefault(r.Message), r.Link);
             }).ToList();
+        }
+
+        /// <summary>Reactions per message: the counts the platform reported, or the reactions seen one by one, whichever knows of more.</summary>
+        private static Dictionary<string, int> ReactionsTo(SqliteConnection corpus, IReadOnlyCollection<string> messageIds)
+        {
+            var reactions = new Dictionary<string, int>(StringComparer.Ordinal);
+            foreach (var (m, n) in corpus.QueryIn(null, "SELECT message_id, SUM(count) FROM reaction_counts WHERE message_id IN ({keys}) GROUP BY message_id", messageIds, r => (r.GetString(0), r.GetInt32(1))))
+                reactions[m] = n;
+            foreach (var (m, n) in corpus.QueryIn(null, "SELECT message_id, COUNT(*) FROM reactions WHERE removed_at_ms IS NULL AND message_id IN ({keys}) GROUP BY message_id", messageIds, r => (r.GetString(0), r.GetInt32(1))))
+                reactions[m] = Math.Max(reactions.GetValueOrDefault(m), n);
+            return reactions;
         }
 
         private List<LinkCountDto> Counts(string column, string where, IReadOnlyList<(string, object?)> args, int limit)
@@ -390,6 +398,9 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Links
             return s.StartsWith("www.", StringComparison.Ordinal) ? s[4..] : s;
         }
 
+        /// <summary>How many of the newest messages that carried a link the tracker counts reactions for (each one is looked up in the archive).</summary>
+        internal static int TrackReactionCap { get; set; } = 5_000;
+
         /// <summary>
         /// The link tracker (X23): one address, or every link to one site, optionally inside given servers, conversations or a
         /// time range, or under the filters every search shares (<paramref name="scope"/>: who, platform, server, conversation,
@@ -442,6 +453,8 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Links
             long? firstAt, lastAt;
             List<LinkCountDto> people, places, months;
             List<LinkDto> top;
+            List<string> carriers;
+            var zone = Context.Settings.KlivesZone;
             using (var c = Context.Stores.Intel.OpenRead())
             {
                 (shares, sharers, firstAt, lastAt) = c.Query(null, $"SELECT COUNT(*), COUNT(DISTINCT s.person_id), MIN(s.at_ms), MAX(s.at_ms) FROM link_shares s JOIN link_urls u ON u.url_id=s.url_id WHERE {filter}",
@@ -449,21 +462,33 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Links
                 top = targetKind == "site"
                     ? c.Query(null, $"SELECT {UrlColumns}, COUNT(*) AS n FROM link_shares s JOIN link_urls u ON u.url_id=s.url_id WHERE {filter} GROUP BY u.url_id ORDER BY n DESC, u.url LIMIT 10", r => ReadUrl(r), args.ToArray())
                     : new List<LinkDto>();
+                // Months in Klives's zone, over every share: counted by the quarter of an hour (every zone is a whole number of
+                // them from UTC), then put in the month each quarter falls in.
+                const long quarter = 900_000;
+                months = c.Query(null, $"SELECT s.at_ms / {quarter}, COUNT(*) FROM link_shares s JOIN link_urls u ON u.url_id=s.url_id WHERE {filter} GROUP BY 1", r => (Quarter: r.GetInt64(0), N: r.GetInt32(1)), args.ToArray())
+                    .GroupBy(x => Zones.LocalDate(x.Quarter * quarter, zone).ToString("yyyy-MM", CultureInfo.InvariantCulture)).OrderBy(g => g.Key, StringComparer.Ordinal)
+                    .Select(g => new LinkCountDto(g.Key, null, g.Sum(x => x.N))).ToList();
+                carriers = c.Query(null, $"SELECT s.message_id FROM link_shares s JOIN link_urls u ON u.url_id=s.url_id WHERE {filter} GROUP BY s.message_id ORDER BY MAX(s.at_ms) DESC LIMIT $lim",
+                    r => r.GetString(0), args.Append(("$lim", (object?)TrackReactionCap)).ToArray());
             }
             people = Counts("s.person_id", filter, args, 50);
             places = Counts("s.conversation_id", filter, args, 20);
-            // Months in Klives's zone, from the shares themselves (bounded: the newest 20,000).
-            var zone = Context.Settings.KlivesZone;
-            var all = Shares(filter, args, "s.at_ms, s.message_id", 20_000);
-            months = all.GroupBy(r => Zones.LocalDate(r.At, zone).ToString("yyyy-MM", CultureInfo.InvariantCulture)).OrderBy(g => g.Key, StringComparer.Ordinal)
-                .Select(g => new LinkCountDto(g.Key, null, g.Count())).ToList();
-            var items = Present(all.Take(limit).ToList());
+            // The latest shares, in the order they were made; whoever shared it first is read on their own when that was earlier.
+            var latest = Shares(filter, args, "s.at_ms DESC, s.message_id DESC", limit + 1);
+            bool truncated = latest.Count > limit;
+            var rows = latest.Take(limit).Reverse().ToList();
+            if (truncated) rows.InsertRange(0, Shares(filter, args, "s.at_ms, s.message_id", 1));
+            var items = Present(rows);
+            var firstShare = items.FirstOrDefault();
+            if (truncated) items.RemoveAt(0);
 
             // People and places by name; a minor is counted under "not named".
             long now = Context.Clock.NowMs;
             Dictionary<string, string?> names, titles;
+            int reactions;
             using (var corpus = Context.Stores.Corpus.OpenRead())
             {
+                reactions = ReactionsTo(corpus, carriers).Values.Sum();
                 names = corpus.QueryIn(null, "SELECT person_id, display_name FROM persons WHERE person_id IN ({keys})", people.Select(p => p.Key).ToList(), r => (r.GetString(0), r.GetStringOrNull(1)))
                     .ToDictionary(x => x.Item1, x => x.Item2, StringComparer.Ordinal);
                 titles = corpus.QueryIn(null, "SELECT conversation_id, title FROM conversations WHERE conversation_id IN ({keys})", places.Select(p => p.Key).ToList(), r => (r.GetString(0), r.GetStringOrNull(1)))
@@ -472,7 +497,7 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Links
             people = people.Select(p => Restricted(p.Key, now) ? new LinkCountDto("", "not named", p.Shares) : p with { Label = names.GetValueOrDefault(p.Key) })
                 .GroupBy(p => p.Key, StringComparer.Ordinal).Select(g => g.First() with { Shares = g.Sum(x => x.Shares) }).OrderByDescending(p => p.Shares).ThenBy(p => p.Key, StringComparer.Ordinal).ToList();
             places = places.Select(p => p with { Label = titles.GetValueOrDefault(p.Key) }).ToList();
-            return new LinkTrackDto(target, targetKind, link, shares, sharers, items.Sum(i => i.Reactions), firstAt, lastAt, items.FirstOrDefault(), people, places, months, top, items, all.Count > limit);
+            return new LinkTrackDto(target, targetKind, link, shares, sharers, reactions, firstAt, lastAt, firstShare, people, places, months, top, items, truncated);
         }
 
         /// <summary>The links in these messages, in the order they were written (for a tactic that starts from a selection).</summary>

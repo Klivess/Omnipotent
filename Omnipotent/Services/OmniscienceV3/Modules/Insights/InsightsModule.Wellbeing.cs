@@ -108,7 +108,8 @@ CREATE INDEX ix_ins_wellbeing_state ON ins_wellbeing(state, created_at_ms DESC);
                     """, people, x => (x.GetString(0), x.GetString(1), x.GetInt32(2), x.GetInt32(3), x.GetInt32(4)), ("$from", Week(84))))
                     weekly[(r.Item1, r.Item2)] = (r.Item3, r.Item4, r.Item5);
 
-            var found = new List<(string Person, string Kind, string Week, string State, object Data, string Severity)>();
+            // Key: what one suggestion of a kind is about, a week or (a crisis) the message that raised it.
+            var found = new List<(string Person, string Kind, string Week, string Key, string State, object Data, string Severity)>();
             foreach (string person in people)
             {
                 (int Msgs, int Negative, int Answered) At(int back) => weekly.GetValueOrDefault((person, Week(back)));
@@ -133,14 +134,14 @@ CREATE INDEX ix_ins_wellbeing_state ON ins_wellbeing(state, created_at_ms DESC);
                 if (Mood(0) is { } mood && mood.Z.All(z => z >= threshold))
                 {
                     bool seasonal = Mood(52) is { } lastYear && lastYear.Z.All(z => z >= threshold * 0.75);
-                    found.Add((person, "mood", Week(1), seasonal ? "seasonal" : "new",
+                    found.Add((person, "mood", Week(1), Week(1), seasonal ? "seasonal" : "new",
                         new { negativeShare = mood.Values.Select(v => Math.Round(v, 3)), usualShare = Math.Round(mood.Usual, 3), z = mood.Z.Select(z => Math.Round(z, 2)), weeks = new[] { Week(2), Week(1) }, seasonal },
                         NoticeSeverity.Attention));
                 }
                 if (Activity(0) is { } activity && activity.Z.All(z => z <= -threshold))
                 {
                     bool seasonal = Activity(52) is { } lastYear && lastYear.Z.All(z => z <= -threshold * 0.75);
-                    found.Add((person, "withdrawn", Week(1), seasonal ? "seasonal" : "new",
+                    found.Add((person, "withdrawn", Week(1), Week(1), seasonal ? "seasonal" : "new",
                         new { messages = activity.Values, usualMessages = Math.Round(activity.Usual, 1), z = activity.Z.Select(z => Math.Round(z, 2)), weeks = new[] { Week(2), Week(1) }, seasonal },
                         NoticeSeverity.Attention));
                 }
@@ -148,49 +149,61 @@ CREATE INDEX ix_ins_wellbeing_state ON ins_wellbeing(state, created_at_ms DESC);
 
             // Explicit crisis language in the last two days, from messages that arrived live.
             foreach (var (person, messages) in CrisisMessages(people, now))
-                found.Add((person, "crisis", WeekOf(now), "new", new { messageIds = messages, hours = 48 }, NoticeSeverity.Urgent));
+                found.Add((person, "crisis", WeekOf(now), messages[^1], "new", new { messageIds = messages, hours = 48 }, NoticeSeverity.Urgent));
             ct.ThrowIfCancellationRequested();
 
-            var created = await Context.Stores.Intel.WriteAsync((c, tx) =>
+            int suggested = 0, noticed = 0;
+            string cutoff = current.AddDays(-7 * CooldownWeeks).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            foreach (var f in found)
             {
-                var fresh = new List<(string Id, string Person, string Kind, string Week, object Data, string Severity)>();
-                foreach (var f in found)
+                string id = $"{f.Kind}|{f.Person}|{f.Key}";
+                using (var c = Context.Stores.Intel.OpenRead())
                 {
                     // One suggestion per kind and person at a time: a sustained stretch is one suggestion, not one every week.
-                    string cutoff = current.AddDays(-7 * CooldownWeeks).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
-                    if (f.Kind != "crisis" && c.Scalar<long>(tx, "SELECT COUNT(*) FROM ins_wellbeing WHERE person_id=$p AND kind=$k AND week >= $w", ("$p", f.Person), ("$k", f.Kind), ("$w", cutoff)) > 0) continue;
-                    string id = f.Kind == "crisis" ? $"crisis|{f.Person}|{LocalDay(now)}" : $"{f.Kind}|{f.Person}|{f.Week}";
-                    int n = c.Exec(tx, "INSERT OR IGNORE INTO ins_wellbeing(suggestion_id, person_id, kind, week, state, data_json, created_at_ms, updated_at_ms, change_seq) VALUES($i,$p,$k,$w,$s,$d,$n,$n,$ch)",
-                        ("$i", id), ("$p", f.Person), ("$k", f.Kind), ("$w", f.Week), ("$s", f.State), ("$d", Json(f.Data)), ("$n", now), ("$ch", NextChange(c, tx)));
-                    if (n > 0 && f.State == "new") fresh.Add((id, f.Person, f.Kind, f.Week, f.Data, f.Severity));
+                    if (f.Kind != "crisis" && c.Scalar<long>(null, "SELECT COUNT(*) FROM ins_wellbeing WHERE person_id=$p AND kind=$k AND week >= $w", ("$p", f.Person), ("$k", f.Kind), ("$w", cutoff)) > 0) continue;
+                    if (c.Scalar<long>(null, "SELECT COUNT(*) FROM ins_wellbeing WHERE suggestion_id=$i", ("$i", id)) > 0) continue;
                 }
-                return fresh;
-            }, ct).ConfigureAwait(false);
-            int noticed = 0;
-            if (notices != null)
-                foreach (var s in created)
-                    if (await notices.NoticeAsync(new Notice("wellbeing|" + s.Id, "wellbeing", ModuleId, now, new { suggestion = s.Kind, week = s.Week, detail = s.Data }, s.Severity, s.Person), ct).ConfigureAwait(false))
-                        noticed++;
-            return Json(new { people = people.Count, found = found.Count, suggested = created.Count, noticed });
+                // Told, then recorded: what is recorded is not told again, so when telling fails the next run must find it again
+                // (the sink keeps one notice per id).
+                if (f.State == "new" && notices != null
+                    && await notices.NoticeAsync(new Notice("wellbeing|" + id, "wellbeing", ModuleId, now, new { suggestion = f.Kind, week = f.Week, detail = f.Data }, f.Severity, f.Person), ct).ConfigureAwait(false))
+                    noticed++;
+                int n = await Context.Stores.Intel.WriteAsync((c, tx) => c.Exec(tx,
+                    "INSERT OR IGNORE INTO ins_wellbeing(suggestion_id, person_id, kind, week, state, data_json, created_at_ms, updated_at_ms, change_seq) VALUES($i,$p,$k,$w,$s,$d,$n,$n,$ch)",
+                    ("$i", id), ("$p", f.Person), ("$k", f.Kind), ("$w", f.Week), ("$s", f.State), ("$d", Json(f.Data)), ("$n", now), ("$ch", NextChange(c, tx))), ct).ConfigureAwait(false);
+                if (n > 0 && f.State == "new") suggested++;
+            }
+            return Json(new { people = people.Count, found = found.Count, suggested, noticed });
         }
 
-        /// <summary>The local day of an instant, as the id suffix of a crisis suggestion (one a day per person at most).</summary>
-        private string LocalDay(long ms) => Temporal.Zones.LocalDate(ms, Context.Settings.KlivesZone).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
-
+        /// <summary>
+        /// Messages of the last two days that explicitly say their author is in danger, per person, oldest first. One that an
+        /// earlier suggestion already named is left out: two days hold two nightly runs, and the second raised it again as
+        /// urgent, whatever Klives had done about the first.
+        /// </summary>
         private Dictionary<string, List<string>> CrisisMessages(List<string> people, long now)
         {
             var result = new Dictionary<string, List<string>>(StringComparer.Ordinal);
-            List<(string Message, string Person)> recent;
+            var named = new HashSet<string>(StringComparer.Ordinal);
+            using (var c = Context.Stores.Intel.OpenRead())
+                foreach (string json in c.Query(null, "SELECT data_json FROM ins_wellbeing WHERE kind='crisis' AND created_at_ms >= $t", r => r.GetString(0), ("$t", now - 72 * 3_600_000L)))
+                {
+                    using var doc = JsonDocument.Parse(json);
+                    if (doc.RootElement.TryGetProperty("messageIds", out var ids) && ids.ValueKind == JsonValueKind.Array)
+                        named.UnionWith(ids.EnumerateArray().Select(i => i.GetString()).OfType<string>());
+                }
+            List<(string Message, string Person, long SentAt)> recent;
             using (var corpus = Context.Stores.Corpus.OpenRead())
                 recent = corpus.QueryInWith("""
-                    SELECT m.message_id, COALESCE(pc.canonical_id, i.person_id) FROM messages m JOIN identities i ON i.identity_id=m.author_identity_id
+                    SELECT m.message_id, COALESCE(pc.canonical_id, i.person_id), m.sent_at_ms FROM messages m JOIN identities i ON i.identity_id=m.author_identity_id
                     LEFT JOIN person_canonical pc ON pc.person_id=i.person_id
                     WHERE COALESCE(pc.canonical_id, i.person_id) IN ({keys}) AND m.sent_at_ms >= $t AND m.deleted_at_ms IS NULL AND m.first_source_kind=$live
-                    """, people, r => (r.GetString(0), r.GetString(1)), ("$t", now - 48 * 3_600_000L), ("$live", SourceKinds.Live));
+                    """, people, r => (r.GetString(0), r.GetString(1), r.GetInt64(2)), ("$t", now - 48 * 3_600_000L), ("$live", SourceKinds.Live));
+            recent = recent.Where(r => !named.Contains(r.Message)).OrderBy(r => r.SentAt).ThenBy(r => r.Message, StringComparer.Ordinal).ToList();
             if (recent.Count == 0) return result;
             var labels = ClassificationReader.ForMessages(Context.Stores, recent.Select(r => r.Message).ToList());
             double sure = Context.Settings.Get("insights.wellbeing.crisis_probability", 0.6);
-            foreach (var (message, person) in recent)
+            foreach (var (message, person, _) in recent)
             {
                 if (!labels.TryGetValue(message, out var l) || l.NonAuthored) continue;
                 var crisis = l.Labels.FirstOrDefault(x => x.Task == "distress");

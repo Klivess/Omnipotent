@@ -126,6 +126,7 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Rollups
         {
             var ct = job.Cancellation;
             LoadPolicy();
+            daysNaming.Clear();
             var sw = Stopwatch.StartNew();
             long cursor = Cursor("changes");
             long upper = Upper();
@@ -335,6 +336,9 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Rollups
         {
             if (changes.Count == 0) return 0;
             var cells = new HashSet<(string Kind, string Key, string Day)>();
+            // Whose each identity is now, saved together with the cells its move marks: saved on its own first, a drain that
+            // stopped before the marks were written found no move when it tried again, and the cells stayed wrong.
+            var belongs = new Dictionary<string, string>(StringComparer.Ordinal);
             var tz = Context.Settings.KlivesZone;
             using (var corpus = Context.Stores.Corpus.OpenRead())
             {
@@ -359,10 +363,7 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Rollups
                     // An identity can move between persons: rebuild the person it belongs to now and the one it belonged to before.
                     string? now = corpus.Scalar<string>(null, "SELECT COALESCE(pc.canonical_id, i.person_id) FROM identities i LEFT JOIN person_canonical pc ON pc.person_id=i.person_id WHERE i.identity_id=$i",
                         ("$i", c.EntityId));
-                    string? before;
-                    using (var intel = Context.Stores.Intel.OpenRead())
-                        before = intel.Scalar<string>(null, "SELECT value_json FROM rollup_state WHERE key=$k", ("$k", "identity:" + c.EntityId));
-                    before = before == null ? null : JsonSerializer.Deserialize<string>(before);
+                    string? before = belongs.GetValueOrDefault(c.EntityId) ?? State<string>("identity:" + c.EntityId);
                     if (now != null && now != before)
                     {
                         // A first sighting needs nothing rebuilt (its messages mark their own cells); a real move rebuilds both people.
@@ -371,11 +372,11 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Rollups
                             cells.Add((Cells.PersonAll, now, "*"));
                             cells.Add((Cells.PersonAll, before, "*"));
                         }
-                        await SetStateAsync("identity:" + c.EntityId, now, ct).ConfigureAwait(false);
+                        belongs[c.EntityId] = now;
                     }
                 }
             }
-            return await AddDirtyAsync(cells, seq, ct).ConfigureAwait(false);
+            return await AddDirtyAsync(cells, seq, ct, belongs).ConfigureAwait(false);
         }
 
         /// <summary>Marks the day of everyone who reacted to (or took a reaction back from) these messages.</summary>
@@ -404,9 +405,10 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Rollups
             cells.Add((Cells.Slots, m.Person, Month(DateOnly.FromDateTime(Instant.ToUtcDateTime(m.SentAtMs)))));
         }
 
-        private Task<int> AddDirtyAsync(IReadOnlyCollection<(string Kind, string Key, string Day)> cells, long seq, CancellationToken ct)
+        /// <param name="belongs">Whose identities are now (identity id to person), when that changed: written in the same transaction.</param>
+        private Task<int> AddDirtyAsync(IReadOnlyCollection<(string Kind, string Key, string Day)> cells, long seq, CancellationToken ct, IReadOnlyDictionary<string, string>? belongs = null)
         {
-            if (cells.Count == 0) return Task.FromResult(0);
+            if (cells.Count == 0 && belongs is not { Count: > 0 }) return Task.FromResult(0);
             return Context.Stores.Intel.WriteAsync((c, tx) =>
             {
                 using var put = new PreparedStatement(c, tx, """
@@ -414,6 +416,8 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Rollups
                     ON CONFLICT(kind, key, day) DO UPDATE SET since_seq=MAX(since_seq, excluded.since_seq)
                     """, "$k", "$key", "$d", "$s");
                 foreach (var (kind, key, day) in cells) put.Run(kind, key, day, seq);
+                if (belongs != null)
+                    foreach (var (identity, person) in belongs) PutState(c, tx, "identity:" + identity, person);
                 return cells.Count;
             }, ct);
         }
@@ -504,6 +508,7 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Rollups
                         ORDER BY CASE kind WHEN 'person-all' THEN 0 ELSE 1 END, day DESC, kind, key LIMIT $l
                         """, r => (r.GetString(0), r.GetString(1), r.GetString(2), r.GetInt64(3)), ("$h", heldMonth), ("$l", CellBatch));
                 if (batch.Count == 0) break;
+                var people = batch.Where(b => b.Kind == Cells.PersonAll).Select(b => b.Key).Distinct(StringComparer.Ordinal).ToList();
                 foreach (var cell in batch)
                 {
                     // The time is looked at after every cell, and the job says where it is as it goes: a cell is a day of a
@@ -514,7 +519,7 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Rollups
                     if (built > 0 && built % 25 == 0) await job.ReportProgressAsync(new { built }).ConfigureAwait(false);
                     switch (cell.Kind)
                     {
-                        case Cells.PersonAll: await ExpandPersonAsync(cell.Key, cell.Day, cell.Seq, ct).ConfigureAwait(false); break;
+                        case Cells.PersonAll: await ExpandPersonAsync(cell.Key, cell.Day, cell.Seq, people, ct).ConfigureAwait(false); break;
                         case Cells.PersonDay: await BuildPersonDayAsync(cell.Key, ParseDay(cell.Day), cell.Seq, ct).ConfigureAwait(false); break;
                         case Cells.Slots: await BuildSlotsAsync(cell.Key, cell.Day, cell.Seq, ct).ConfigureAwait(false); break;
                         default: await BuildScopeDayAsync(cell.Kind, cell.Key, ParseDay(cell.Day), cell.Seq, ct).ConfigureAwait(false); break;
@@ -528,6 +533,38 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Rollups
             return built;
         }
 
+        /// <summary>Whether a person has cells of their own: they exist, were not merged into someone else, and their analysis is
+        /// on (someone whose analysis is switched off is treated exactly like someone who is gone).</summary>
+        private bool HasCells(SqliteConnection corpus, string person) =>
+            corpus.Scalar<long>(null, "SELECT COUNT(*) FROM persons WHERE person_id=$p", ("$p", person)) > 0
+            && (corpus.Scalar<string>(null, "SELECT canonical_id FROM person_canonical WHERE person_id=$p", ("$p", person)) ?? person) == person
+            && !off.Person(person);
+
+        /// <summary>The scope days that name people who are gone, read ahead for those whose turn has not come yet in this drain.</summary>
+        private readonly Dictionary<string, List<(string Scope, string Key, string Day)>> daysNaming = new(StringComparer.Ordinal);
+
+        /// <summary>
+        /// Every conversation, server and global day that names someone who is gone. Nothing indexes the names inside a day,
+        /// so finding them reads every day ever counted: it is read once for all of the <paramref name="waiting"/> people who
+        /// are gone, not once for each. An answer is used once; the same person marked again later is looked up again.
+        /// </summary>
+        private List<(string Scope, string Key, string Day)> ScopeDaysNaming(string person, IReadOnlyList<string> waiting)
+        {
+            if (!daysNaming.ContainsKey(person))
+            {
+                List<string> gone;
+                using (var corpus = Context.Stores.Corpus.OpenRead())
+                    gone = waiting.Where(p => p != person && !daysNaming.ContainsKey(p) && !HasCells(corpus, p)).Append(person).ToList();
+                foreach (string p in gone) daysNaming[p] = new();
+                using var c = Context.Stores.Intel.OpenRead();
+                foreach (var (named, scope, key, day) in c.QueryIn(null, "SELECT j.key, s.scope, s.key, s.day FROM rollup_scope_day s, json_each(s.persons) j WHERE j.key IN ({keys})",
+                             gone, r => (r.GetString(0), r.GetString(1), r.GetString(2), r.GetString(3))))
+                    daysNaming[named].Add((scope, key, day));
+            }
+            daysNaming.Remove(person, out var days);
+            return days!;
+        }
+
         /// <summary>
         /// A person's every cell must be rebuilt (merge, unmerge, erase, identity move, zone change). Days come from the cells
         /// the person (or anyone whose pair cells name them) has now plus the days of their current messages; a month
@@ -536,7 +573,7 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Rollups
         /// <summary>The scope of a person rebuild that also rebuilds the cells of the conversations, servers and people around them.</summary>
         private const string Readmit = "+";
 
-        private async Task ExpandPersonAsync(string person, string scope, long seq, CancellationToken ct)
+        private async Task ExpandPersonAsync(string person, string scope, long seq, IReadOnlyList<string> waiting, CancellationToken ct)
         {
             bool readmit = scope == Readmit;
             bool monthOnly = scope != "*" && !readmit;
@@ -563,10 +600,7 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Rollups
             var scopeCells = new HashSet<(string, string, string)>();
             using (var corpus = Context.Stores.Corpus.OpenRead())
             {
-                // Someone whose analysis is switched off is treated exactly like someone who is gone.
-                exists = corpus.Scalar<long>(null, "SELECT COUNT(*) FROM persons WHERE person_id=$p", ("$p", person)) > 0
-                         && (corpus.Scalar<string>(null, "SELECT canonical_id FROM person_canonical WHERE person_id=$p", ("$p", person)) ?? person) == person
-                         && !off.Person(person);
+                exists = HasCells(corpus, person);
                 if (exists && readmit)
                 {
                     var tz = Context.Settings.KlivesZone;
@@ -599,13 +633,11 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Rollups
                 // Merged away, erased or switched off: the days of every conversation and server they wrote in name them too (who wrote how
                 // much), so those are rebuilt as well. A person's day is in their own zone and a scope's day in Klives's, so
                 // the day before and after are included.
+                // Every scope day that names them is rebuilt, whoever removed their own rows first (a forget sweeps them
+                // before this runs, so their own cells cannot be relied on to say where they wrote).
+                foreach (var cell in ScopeDaysNaming(person, waiting)) scopeCells.Add(cell);
                 using (var c = Context.Stores.Intel.OpenRead())
                 {
-                    // Every scope day that names them is rebuilt, whoever removed their own rows first (a forget sweeps them
-                    // before this runs, so their own cells cannot be relied on to say where they wrote).
-                    foreach (var cell in c.Query(null, "SELECT scope, key, day FROM rollup_scope_day WHERE persons LIKE $l", r => (r.GetString(0), r.GetString(1), r.GetString(2)),
-                                 ("$l", "%" + JsonSerializer.Serialize(person) + "%")))
-                        scopeCells.Add(cell);
                     foreach (var (d, conversations, guilds) in c.Query(null, "SELECT day, conversations, guilds FROM rollup_person_day WHERE person_id=$p",
                                  r => (r.GetString(0), r.GetString(1), r.GetString(2)), ("$p", person)))
                     {
@@ -654,11 +686,16 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Rollups
             await AddDirtyAsync(cells, seq, ct).ConfigureAwait(false);
         }
 
+        /// <summary>
+        /// The person ids that are one person now, as the inside of <c>person_id IN (...)</c> with their canonical id bound to
+        /// <c>$p</c>: the ids mapped to it, and itself when it was never mapped. Both are read from an index; comparing
+        /// <c>COALESCE(canonical_id, person_id)</c> with it says the same and reads the whole table for every person.
+        /// </summary>
+        internal const string PersonIdsSql =
+            "SELECT person_id FROM person_canonical WHERE canonical_id=$p UNION ALL SELECT $p WHERE NOT EXISTS (SELECT 1 FROM person_canonical WHERE person_id=$p)";
+
         internal static List<string> IdentitiesOf(SqliteConnection corpus, string person) =>
-            corpus.Query(null, """
-                SELECT i.identity_id FROM identities i LEFT JOIN person_canonical pc ON pc.person_id=i.person_id
-                WHERE COALESCE(pc.canonical_id, i.person_id) = $p
-                """, r => r.GetString(0), ("$p", person));
+            corpus.Query(null, $"SELECT identity_id FROM identities WHERE person_id IN ({PersonIdsSql})", r => r.GetString(0), ("$p", person));
 
         /// <summary>A message as the rollups read it (with everything needed for person, pair and scope cells).</summary>
         private sealed record RollupMessage(string MessageId, string Author, string ConversationId, string? GuildId, string? ConversationKind, string Platform,
@@ -779,6 +816,7 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Rollups
                 }
             }
             var (labels, labelset) = LabelsFor(msgs.Select(m => m.MessageId).ToList());
+            var mentioned = mentionPersons.Where(x => x.Person != person).ToLookup(x => x.Message, x => x.Person, StringComparer.Ordinal);
 
             // Person cell.
             var hours = new int[24];
@@ -808,7 +846,7 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Rollups
                 else hours[Zones.ToLocal(m.SentAtMs, ZoneOf(person, m.SentAtMs) ?? TimeZoneInfo.Utc).Hour]++;
                 conversations[m.ConversationId] = conversations.GetValueOrDefault(m.ConversationId) + 1;
                 if (m.GuildId != null) guilds[m.GuildId] = guilds.GetValueOrDefault(m.GuildId) + 1;
-                mentionsMade += mentionPersons.Count(x => x.Message == m.MessageId && x.Person != person);
+                mentionsMade += mentioned[m.MessageId].Count();
                 if (!isDeleted && !nonAuth)
                 {
                     authored++;
@@ -834,7 +872,7 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Rollups
                     if (lat is >= 0 and <= 86_400_000) p.Explicit[LatencyBucket(lat)]++;
                     targetsOf.Add(ra.Person);
                 }
-                foreach (var (_, target) in mentionPersons.Where(x => x.Message == m.MessageId && x.Person != person))
+                foreach (string target in mentioned[m.MessageId])
                 {
                     Pair(target).Mentions++;
                     targetsOf.Add(target);
@@ -899,6 +937,10 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Rollups
             public Dictionary<string, Dictionary<string, int>> Labels = new(StringComparer.Ordinal);
         }
 
+        /// <summary>What a scope's day counts of a message. Not its text: the whole archive's current day is read again every
+        /// half minute while messages arrive.</summary>
+        private sealed record ScopeMessage(string MessageId, string Author, string Platform, long SentAtMs, bool Forwarded, long? DeletedAtMs, string? Person);
+
         /// <summary>Rebuilds a conversation, guild or global day (Klives's zone, plan T4: his zone defines the UI's days).</summary>
         private async Task BuildScopeDayAsync(string scope, string key, DateOnly day, long seq, CancellationToken ct)
         {
@@ -910,19 +952,23 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Rollups
                 Cells.Global => "m.sent_at_ms >= $a AND m.sent_at_ms < $b AND $k = 'all'",
                 _ => throw new JobFailureException(ErrorClass.Permanent, $"Unknown rollup scope '{scope}'."),
             };
-            List<(RollupMessage M, string? Person)> msgs;
+            List<ScopeMessage> msgs;
             using (var corpus = Context.Stores.Corpus.OpenRead())
                 msgs = corpus.Query(null, $"""
-                    SELECT {RollupColumns}, COALESCE(pc.canonical_id, i.person_id) {RollupFrom} LEFT JOIN person_canonical pc ON pc.person_id=i.person_id WHERE {where}
-                    """, r => (MapRollup(r), r.GetStringOrNull(19)), ("$k", key), ("$a", start), ("$b", end)).Where(x => !x.Item1.Bot && !x.Item1.System && !off.Person(x.Item2)).ToList();
-            var (labels, labelset) = LabelsFor(msgs.Select(m => m.M.MessageId).ToList());
+                    SELECT m.message_id, m.author_identity_id, m.platform, m.sent_at_ms, m.forwarded_from_json IS NOT NULL, m.deleted_at_ms, COALESCE(pc.canonical_id, i.person_id)
+                    FROM messages m LEFT JOIN identities i ON i.identity_id=m.author_identity_id LEFT JOIN person_canonical pc ON pc.person_id=i.person_id
+                    WHERE {where} AND NOT (m.is_bot=1 OR COALESCE(i.kind,'')='bot') AND m.is_system<>1
+                    """, r => new ScopeMessage(r.GetString(0), r.GetString(1), r.GetString(2), r.GetInt64(3), r.GetInt64(4) == 1, r.GetInt64OrNull(5), r.GetStringOrNull(6)),
+                    ("$k", key), ("$a", start), ("$b", end)).Where(m => !off.Person(m.Person)).ToList();
+            var (labels, labelset) = LabelsFor(msgs.Select(m => m.MessageId).ToList());
             var persons = new Dictionary<string, int>(StringComparer.Ordinal);
             var platforms = new Dictionary<string, int>(StringComparer.Ordinal);
             var labelCounts = new Dictionary<string, Dictionary<string, int>>(StringComparer.Ordinal);
             var klives = new ScopeKlives();
             int authored = 0, deleted = 0;
-            foreach (var (m, p) in msgs)
+            foreach (var m in msgs)
             {
+                string? p = m.Person;
                 if (p != null) persons[p] = persons.GetValueOrDefault(p) + 1;
                 platforms[m.Platform] = platforms.GetValueOrDefault(m.Platform) + 1;
                 labels.TryGetValue(m.MessageId, out var l);
@@ -953,7 +999,7 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Rollups
                             persons=excluded.persons, labels=excluded.labels, platforms=excluded.platforms, first_ms=excluded.first_ms, last_ms=excluded.last_ms,
                             labelset=excluded.labelset, source_seq=excluded.source_seq, computed_at_ms=excluded.computed_at_ms, klives=excluded.klives
                         """, ("$kl", klives.N == 0 ? null : Json(klives)), ("$sc", scope), ("$k", key), ("$d", dayText), ("$n", msgs.Count), ("$au", authored), ("$del", deleted), ("$pp", persons.Count),
-                        ("$ps", Json(persons)), ("$lab", Json(labelCounts)), ("$pl", Json(platforms)), ("$f", msgs.Min(m => m.M.SentAtMs)), ("$l", msgs.Max(m => m.M.SentAtMs)),
+                        ("$ps", Json(persons)), ("$lab", Json(labelCounts)), ("$pl", Json(platforms)), ("$f", msgs.Min(m => m.SentAtMs)), ("$l", msgs.Max(m => m.SentAtMs)),
                         ("$ls", labelset), ("$s", seq), ("$t", now));
                 c.Exec(tx, "INSERT INTO rollup_changes(subject_kind, subject_id, day, at_ms) VALUES($sc,$k,$d,$t)", ("$sc", scope), ("$k", key), ("$d", dayText), ("$t", now));
             }, ct).ConfigureAwait(false);
