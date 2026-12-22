@@ -1,3 +1,5 @@
+using System.Net;
+using System.Net.Sockets;
 using Omnipotent.Profiles.Permissions;
 using Omnipotent.Services.OmniscienceV3;
 using Omnipotent.Services.OmniscienceV3.Api;
@@ -213,6 +215,118 @@ namespace Omnipotent.Tests.AuditFixes.P092OmniscienceV3
             Assert.Equal(first, await h.R.Groups.AdvanceAsync(chatId, 1, CancellationToken.None));
             await jobs.PayloadOrCloseAsync(id, _ => true);
             Assert.NotEqual(first, await h.R.Groups.AdvanceAsync(chatId, 1, CancellationToken.None));
+        }
+
+        /// <summary>Runs <paramref name="act"/> while the model writes the turn after the first <paramref name="written"/>.</summary>
+        private static void DuringTurnAfter(ReplicaHarness h, string chatId, int written, Func<Task> act)
+        {
+            bool done = false;
+            h.Llm.FailWhen = r =>
+            {
+                if (!done && r.Purpose == "replica.compose" && Turns(h, chatId) == written)
+                {
+                    done = true;
+                    act().GetAwaiter().GetResult();
+                }
+                return false;
+            };
+        }
+
+        [Fact]
+        public async Task GroupAdvance_StoppedAfterAnotherRequestJoined_WritesOnlyWhatTheOtherAskedFor()
+        {
+            var (h, chatId) = await GroupAsync();
+            await using var _ = h;
+            var groups = h.R.Groups;
+            string token = await groups.AdvanceAsync(chatId, 5, CancellationToken.None, "a");
+            DuringTurnAfter(h, chatId, 2, async () =>
+            {
+                Assert.Equal(token, await groups.AdvanceAsync(chatId, 1, CancellationToken.None, "b"));
+                await groups.LeaveAsync(chatId, token, "a", false, CancellationToken.None);
+            });
+            await h.DrainAsync();
+            Assert.Equal(3, Turns(h, chatId));
+            Assert.Equal(JobStates.Succeeded, Job(h, token).State);
+        }
+
+        [Fact]
+        public async Task GroupAdvance_TheOneThatJoinedLeaves_TheFirstGetsAllItsTurns()
+        {
+            var (h, chatId) = await GroupAsync();
+            await using var _ = h;
+            var groups = h.R.Groups;
+            string token = await groups.AdvanceAsync(chatId, 3, CancellationToken.None, "a");
+            await groups.AdvanceAsync(chatId, 4, CancellationToken.None, "b");
+            DuringTurnAfter(h, chatId, 1, () => groups.LeaveAsync(chatId, token, "b", false, CancellationToken.None));
+            await h.DrainAsync();
+            Assert.Equal(3, Turns(h, chatId));
+            Assert.Equal(JobStates.Succeeded, Job(h, token).State);
+        }
+
+        [Fact]
+        public async Task GroupAdvance_NobodyFollowsAnyMore_IsCancelledAndTheNextRequestGetsItsOwnRun()
+        {
+            var (h, chatId) = await GroupAsync();
+            await using var _ = h;
+            var groups = h.R.Groups;
+            string token = await groups.AdvanceAsync(chatId, 5, CancellationToken.None, "a");
+            await groups.AdvanceAsync(chatId, 5, CancellationToken.None, "b");
+            await groups.LeaveAsync(chatId, token, "a", false, CancellationToken.None);
+            Assert.Equal(JobStates.Queued, Job(h, token).State);
+            DuringTurnAfter(h, chatId, 2, () => groups.LeaveAsync(chatId, token, "b", false, CancellationToken.None));
+            await h.DrainAsync();
+            Assert.Equal(JobStates.Cancelled, Job(h, token).State);
+            Assert.Equal(3, Turns(h, chatId)); // the turn that was being written, and none after it
+
+            Assert.NotEqual(token, await groups.AdvanceAsync(chatId, 1, CancellationToken.None, "c"));
+            await h.DrainAsync();
+            Assert.Equal(4, Turns(h, chatId));
+        }
+
+        [Fact]
+        public async Task GroupAdvanceStreams_OneIsClosed_TheOtherGetsItsTurnAndDone()
+        {
+            var (h, chatId) = await GroupAsync();
+            await using var _ = h;
+            var host = new V3Host();
+            host.Begin(h.Clock.NowMs);
+            Assert.True(host.SetReady(h.Runtime, h.Clock.NowMs));
+            var api = new Omnipotent.Services.KliveAPI.KliveAPI();
+            await new ReplicaRoutes(host, new RouteRegistrar(api, () => Array.Empty<object>(), (_, _) => { })).RegisterAsync(CancellationToken.None);
+            var advance = api.ControllerLookup["/omniscience/v3/replica/groups/advance"].action;
+
+            var probe = new TcpListener(IPAddress.Loopback, 0);
+            probe.Start();
+            int port = ((IPEndPoint)probe.LocalEndpoint).Port;
+            probe.Stop();
+            using var listener = new HttpListener();
+            listener.Prefixes.Add($"http://127.0.0.1:{port}/");
+            listener.Start();
+            using var client = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}") };
+            async Task<(HttpResponseMessage Response, StreamReader Lines, Task Served)> OpenAsync(int turns)
+            {
+                var asked = client.SendAsync(new HttpRequestMessage(HttpMethod.Get, "/"), HttpCompletionOption.ResponseHeadersRead);
+                var context = await listener.GetContextAsync().WaitAsync(TimeSpan.FromSeconds(10));
+                var served = Task.Run(() => advance(new Omnipotent.Services.KliveAPI.KliveAPI.UserRequest
+                {
+                    context = context, req = context.Request, userMessageContent = $$"""{"chatId":"{{chatId}}","turns":{{turns}}}""",
+                }));
+                var response = await asked.WaitAsync(TimeSpan.FromSeconds(10));
+                var lines = new StreamReader(await response.Content.ReadAsStreamAsync());
+                Assert.Contains("accepted", await lines.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(10)));
+                return (response, lines, served);
+            }
+
+            var first = await OpenAsync(5);
+            var second = await OpenAsync(1);
+            first.Response.Dispose(); // Stop: the server notices when it next writes
+            await first.Served.WaitAsync(TimeSpan.FromSeconds(40));
+            await h.DrainAsync();
+            Assert.Equal(1, Turns(h, chatId));
+            string rest = await second.Lines.ReadToEndAsync().WaitAsync(TimeSpan.FromSeconds(20));
+            Assert.True(rest.Contains("\"message\"") && rest.Contains("\"done\""), rest);
+            await second.Served.WaitAsync(TimeSpan.FromSeconds(10));
+            second.Response.Dispose();
         }
 
         [Fact]
