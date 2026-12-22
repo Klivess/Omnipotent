@@ -855,7 +855,7 @@ namespace Omnipotent.Services.KliveAgent.Models
         [JsonProperty("wasSteering")]
         public bool WasSteering { get; set; }
 
-        /// <summary>A scheduled task was not started because its conversation has a run working in it.</summary>
+        /// <summary>A scheduled task or a research run was not started because its conversation has a run working in it.</summary>
         [JsonIgnore]
         public bool ConversationBusy { get; set; }
 
@@ -963,6 +963,10 @@ namespace Omnipotent.Services.KliveAgent.Models
 
         [JsonProperty("senderName")]
         public string? SenderName { get; set; }
+
+        /// <summary>Which tools the run may use. Kept with the run, so its continuation after a restart gets no more.</summary>
+        [JsonProperty("toolProfile", DefaultValueHandling = DefaultValueHandling.Ignore)]
+        public KliveAgentToolProfile ToolProfile { get; set; }
 
         [JsonProperty("response")]
         public string Response { get; set; }

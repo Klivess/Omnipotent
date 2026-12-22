@@ -80,6 +80,10 @@ namespace Omnipotent.Services.KliveAgent
         /// engines). Null in a script no agent run started: nothing was asked for.</summary>
         internal V2.V2RunAuthority? Authority { get; set; }
 
+        /// <summary>Set for a run nobody is waiting on: a route that deletes, spends or messages is called only when the
+        /// run was given that.</summary>
+        internal bool SkipsUnasked { get; set; }
+
         /// <summary>
         /// Calls an Omnipotent route as Klives: <c>var r = await Route("GET", "/api/omnitrader/deployments");</c>
         /// then <c>r.Json</c>, <c>r.Text</c>, <c>r.Status</c>. Only registered routes; deleting data, moving money and
@@ -1303,14 +1307,15 @@ namespace Omnipotent.Services.KliveAgent
         /// date-time like "2026-07-15 09:00") a FULL agent turn fires with your instruction and every
         /// tool available; the outcome is reported to Klives. Optional repeatEvery ("1d", "2h") makes it
         /// recurring. Survives restarts (a missed task fires late with an explicit lateness note).
+        /// A recurring task can end by itself: endsAt (same forms as dueAt) and/or maxFires.
         /// Use this — not a promise in prose — whenever work must happen at a later time.
         /// </summary>
-        public async Task<string> ScheduleTask(string instruction, string dueAt, string? repeatEvery = null)
+        public async Task<string> ScheduleTask(string instruction, string dueAt, string? repeatEvery = null, string? endsAt = null, int? maxFires = null)
         {
             if (agentService.Scheduler == null) return "Scheduler unavailable.";
             // The task may do later what this run may do, not what its text says or a yes to one call allowed.
             return await agentService.Scheduler.ScheduleAsync(Authority?.Allowed ?? V2.ActionKinds.None, klivesWroteIt: false,
-                instruction, dueAt, repeatEvery, ConversationId);
+                instruction, dueAt, repeatEvery, ConversationId, endsAtText: endsAt, maxFires: maxFires);
         }
 
         /// <summary>List active scheduled tasks (with due times and ages) plus recent completed/cancelled ones.</summary>

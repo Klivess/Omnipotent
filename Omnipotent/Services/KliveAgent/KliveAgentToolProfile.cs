@@ -11,8 +11,9 @@ public enum KliveAgentToolProfile
 
     /// <summary>For runs a service starts on its own from text other people wrote (the Alpha Lab reading
     /// papers): the web, and OmniTrader's own research workspace. No host shell, no scripts, no routes called
-    /// as Klives, no other service, no schedules, memories or accounts. Only the v1 engine enforces it: whatever
-    /// starts such a run must send it to v1, whatever the engine setting or the conversation's own choice says.</summary>
+    /// as Klives, no other service, no schedules, memories or accounts. Both engines enforce it, so it holds
+    /// whichever one the engine setting or the conversation's own choice selects: v1 through
+    /// <see cref="KliveAgentToolProfiles"/>, v2 through <see cref="V2.V2RunAuthority.ResearchOnly"/>.</summary>
     Research,
 }
 
@@ -35,6 +36,11 @@ internal static class KliveAgentToolProfiles
     {
         "omnitrader_research", "omnitrader_studio", "omnitrader_lab", "omnitrader_data",
     };
+
+    /// <summary>The profile a run gets: what its caller asked for, and never more than research for the Alpha Lab,
+    /// by whatever way its message arrives.</summary>
+    internal static KliveAgentToolProfile For(string? sender, KliveAgentToolProfile asked) =>
+        string.Equals(sender, V2.V2RunAuthority.AlphaLab, StringComparison.OrdinalIgnoreCase) ? KliveAgentToolProfile.Research : asked;
 
     /// <summary>One line for the run's first message, or null for a full run.</summary>
     internal static string? PromptNote(KliveAgentToolProfile profile) => profile != KliveAgentToolProfile.Research ? null

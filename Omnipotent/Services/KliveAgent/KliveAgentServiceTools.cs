@@ -135,7 +135,8 @@ public sealed class KliveAgentServiceTools
 
     // -- Dispatch --
 
-    public async Task<string> DispatchAsync(string toolName, string? argumentsJson, CancellationToken ct)
+    /// <param name="allowed">What a run nobody is waiting on was given; null for one Klives started.</param>
+    public async Task<string> DispatchAsync(string toolName, string? argumentsJson, CancellationToken ct, ActionKinds? allowed = null)
     {
         if (!await IsEnabledAsync())
             return "Service tools are switched off (KliveAgent_ServiceToolsEnabled). Ask Klives to turn them "
@@ -145,7 +146,7 @@ public sealed class KliveAgentServiceTools
         {
             if (!await agent.GetBoolOmniSetting("KliveAgent_OmniApiEnabled", defaultValue: true))
                 return "omni_api is switched off (KliveAgent_OmniApiEnabled). Use omniservice, or a dedicated tool.";
-            return await RunRouteCallAsync(argumentsJson, FindRoute, () => Api.ExecuteAsync(argumentsJson, ct), ReportRouteCall);
+            return await RunRouteCallAsync(argumentsJson, FindRoute, () => Api.ExecuteAsync(argumentsJson, ct, allowed), ReportRouteCall);
         }
 
         Invoker.AllowUnverified = await agent.GetBoolOmniSetting("KliveAgent_ServiceToolsAllowUnverified", defaultValue: true);

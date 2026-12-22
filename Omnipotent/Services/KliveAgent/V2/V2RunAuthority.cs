@@ -8,7 +8,11 @@ namespace Omnipotent.Services.KliveAgent.V2;
 
 /// <summary>What waits for Klives's yes: the exact call the policy held, or (no tool) a question the agent asked
 /// him, whose reason is one of <see cref="ActionPolicy.AskReasons"/>.</summary>
-internal sealed record HeldAction(string? Tool, string Args, string Reason);
+internal sealed record HeldAction(string? Tool, string Args, string Reason)
+{
+    /// <summary>The same held action as a question about its kind, for v1, whose tools have other names than v2's.</summary>
+    public HeldAction AsQuestion() => Tool == null ? this : new(null, "", V2RunAuthority.CategoryOf(Reason) ?? Reason);
+}
 
 /// <summary>
 /// What a run may do, and what a "yes" allows.
@@ -41,7 +45,7 @@ internal sealed class V2RunAuthority
     private ActionKinds approvedKindAllows;
 
     public V2RunAuthority(AgentConversation? conversation, string message, string? sender, bool background,
-        Func<string?, bool> isKlives, Action<HeldAction> hold, AgentScheduledTask? task = null)
+        Func<string?, bool> isKlives, Action<HeldAction> hold, AgentScheduledTask? task = null, bool researchOnly = false)
     {
         this.isKlives = isKlives;
         this.hold = hold;
@@ -52,10 +56,10 @@ internal sealed class V2RunAuthority
         if (task != null) allowed = TaskGrants.Of(task);
         else foreach (var (_, text) in asked.Where(m => isKlives(m.Sender))) allowed |= ActionWords.Typed(text);
         klivesIsHere = task == null && isKlives(sender);
-        ResearchOnly = asked.Count > 0 && asked.All(m => string.Equals(m.Sender, AlphaLab, StringComparison.OrdinalIgnoreCase));
+        ResearchOnly = researchOnly || asked.Count > 0 && asked.All(m => string.Equals(m.Sender, AlphaLab, StringComparison.OrdinalIgnoreCase));
     }
 
-    /// <summary>A run the Alpha Lab started to read papers: the web and OmniTrader's research tools, nothing that
+    /// <summary>A run the Alpha Lab started to read papers (<see cref="KliveAgentToolProfile.Research"/>): the web and OmniTrader's research tools, nothing that
     /// reaches the host, code, Klives's own routes, memory or another service.</summary>
     public bool ResearchOnly { get; }
 
@@ -148,7 +152,7 @@ internal sealed class V2RunAuthority
         ["delete"] = ActionKinds.Delete | ActionKinds.Cancel, ["spend"] = ActionKinds.Money, ["message_unnamed"] = ActionKinds.Message,
     };
 
-    private static string? CategoryOf(string reason) =>
+    internal static string? CategoryOf(string reason) =>
         reason.Contains("delet", StringComparison.OrdinalIgnoreCase) || reason.Contains("undone", StringComparison.OrdinalIgnoreCase) ? "delete"
         : reason.Contains("money", StringComparison.OrdinalIgnoreCase) ? "spend"
         : reason.Contains("message", StringComparison.OrdinalIgnoreCase) ? "message_unnamed"
@@ -218,6 +222,29 @@ internal sealed class V2RunAuthority
         };
     }
 
+    /// <summary>
+    /// v1's check of a call Klives's request didn't ask for, in a conversation that keeps v2's holds: null when his
+    /// yes covers it, else what to tell the model. Without him there to ask, the action is left out as usual.
+    /// </summary>
+    public string? HoldForKlives(string tool, string? args, string action, string reason)
+    {
+        string? category = CategoryOf(reason);
+        lock (gate)
+        {
+            if (approvedKind != null && approvedKind == KindOf(tool, args)) return null;
+            if (approvedQuestion != null && approvedQuestion == category)
+            {
+                approvedQuestion = null;
+                approvedKind = KindOf(tool, args);
+                return null;
+            }
+        }
+        if (!KlivesWaits) return Skip(action, reason);
+        hold(new HeldAction(null, "", category ?? reason));
+        return $"Not run: {reason}. Do the rest of the request, then end your answer by telling Klives exactly what this would do and asking whether to go ahead. "
+            + "Don't try it another way. When he says yes, make this same call.";
+    }
+
     // ── What an unattended run left out ──
 
     private const int MaxShownSkips = 8;
@@ -237,6 +264,7 @@ internal sealed class V2RunAuthority
     public string? AnswerForKlives(string reason, string question)
     {
         if (KlivesWaits) return null;
+        if (ResearchOnly) return "Not asked: nobody is waiting on this research run. Carry on without it and say in your summary what you could not do.";
         var (kind, why) = reason switch
         {
             "delete" => (ActionKinds.Delete, "it deletes data, and the request didn't ask for that"),
@@ -277,7 +305,7 @@ internal sealed class V2RunAuthority
         var a = V2Loop.Args(args);
         return tool switch
         {
-            V2Tools.CallRoute => $"{a["method"]} {a["path"]}".Trim().ToLowerInvariant(),
+            V2Tools.CallRoute or OmniToolCatalog.UniversalApiTool => $"{a["method"]} {a["path"]}".Trim().ToLowerInvariant(),
             V2Tools.ServiceOp => $"{a["service"]}.{a["op"]}".Trim().ToLowerInvariant(),
             _ => null,
         };
@@ -301,6 +329,20 @@ internal sealed class V2RunAuthority
     };
 
     // ── Research runs ──
+
+    /// <summary>Told to the model with the request of a research run.</summary>
+    internal const string ResearchNote = "[Tools in this run] This is an unattended research run: web (search and fetch), service_op on omnitrader_research, "
+        + "omnitrader_studio, omnitrader_lab and omnitrader_data, describe for op:omnitrader_* ids, read_result, and agent_tool read_knowledge_doc for a fetched page. "
+        + "Shell, scripts, routes, the desktop, other services, memory, accounts and scheduling are not available and nobody is there to approve them; "
+        + "work without them and report anything they would have been needed for.";
+
+    private static readonly HashSet<string> ResearchOffer = new(StringComparer.Ordinal)
+    {
+        V2Tools.Web, V2Tools.ReadResult, V2Tools.Describe, V2Tools.AgentTool, V2Tools.ServiceOp, V2Tools.Plan, V2Tools.Step, V2Tools.Finish,
+    };
+
+    /// <summary>Whether this run's model is offered the tool. A call to one it was not offered is refused all the same.</summary>
+    public bool Offers(string tool) => !ResearchOnly || ResearchOffer.Contains(tool);
 
     private static readonly HashSet<string> ResearchTools = new(StringComparer.Ordinal) { "omnitrader_research", "omnitrader_studio", "omnitrader_lab", "omnitrader_data" };
 

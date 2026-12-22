@@ -320,7 +320,9 @@ namespace Omnipotent.Services.KliveAgent
             int maxTokens = KliveAgentContextBudget.MemoryBudget)
         {
             var shortcuts = await GetShortcutsAsync(conversationContext, maxShortcuts);
-            var relevant = await RecallMemoriesAsync(conversationContext, maxMemories);
+            // What a run that read outside content noted is not put in front of the model unasked; recall still finds it, labelled.
+            var relevant = (await RecallMemoriesAsync(conversationContext, int.MaxValue))
+                .Where(m => !V2.V2Knowledge.IsUnreviewed(m)).Take(maxMemories);
             var regularMemories = relevant.Where(m => m.MemoryType != "shortcut").ToList();
 
             // Budget-aware formatting: fit as many items as possible within the token limit

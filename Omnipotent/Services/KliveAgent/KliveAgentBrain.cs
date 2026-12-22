@@ -160,8 +160,11 @@ namespace Omnipotent.Services.KliveAgent
 
         public async Task<string> BuildSystemPrompt(string userMessage, AgentConversation conversation, bool toolCallingMode = false, bool computerUseEnabled = false,
             KliveAgentComputerTarget computerTarget = KliveAgentComputerTarget.Host, bool visionEnabled = true,
-            KliveAgentPerformance? performance = null)
+            KliveAgentPerformance? performance = null, KliveAgentToolProfile toolProfile = KliveAgentToolProfile.Full)
         {
+            // A research run reads what outsiders wrote and can fetch any page, so Klives's memories, knowledge
+            // and accounts are not in its prompt either.
+            bool research = toolProfile != KliveAgentToolProfile.Full;
             var missed = new System.Collections.Concurrent.ConcurrentQueue<string>();
             Task<T> Section<T>(string name, Func<Task<T>> build, T fallback) =>
                 BoundedSectionAsync(build, PromptSectionBudget, fallback, (ms, late) =>
@@ -181,7 +184,7 @@ namespace Omnipotent.Services.KliveAgent
             var seeds = KliveAgentRepoMap.ExtractSeedsFromText(userMessage);
 
             // All sections start together; the slowest one, capped at its budget, sets the build time.
-            var memoriesTask = Section("memories", () => memory.FormatMemoriesForPrompt(
+            var memoriesTask = research ? Task.FromResult(string.Empty) : Section("memories", () => memory.FormatMemoriesForPrompt(
                 userMessage,
                 maxMemories: 4,
                 maxShortcuts: 3,
@@ -189,12 +192,12 @@ namespace Omnipotent.Services.KliveAgent
 
             // Cross-system knowledge (KliveRAG) recall. KliveRAG bounds its own search; the section
             // budget here is the backstop if that ever stops being true.
-            var knowledgeTask = Section("knowledge", () => agentService.SearchKnowledgeForPromptAsync(
+            var knowledgeTask = research ? Task.FromResult(string.Empty) : Section("knowledge", () => agentService.SearchKnowledgeForPromptAsync(
                 userMessage, KliveAgentContextBudget.KnowledgeBudget), string.Empty);
 
             // Known accounts from the global shared registry, so you reuse them before creating
             // duplicates. Fail-soft (returns "" if the registry is absent).
-            var accountsTask = Section("accounts",
+            var accountsTask = research ? Task.FromResult(string.Empty) : Section("accounts",
                 () => agentService.DescribeAccountsForPromptAsync(KliveAgentContextBudget.KnownAccountsBudget), string.Empty);
 
             // Token-budgeted, task-personalised repo map (only when the task has code signals).
@@ -671,7 +674,9 @@ namespace Omnipotent.Services.KliveAgent
                     new { type = "object", properties = new {
                         instruction = new { type = "string", description = "What your future self must do, self-contained (it won't remember this turn unless the task fires in this conversation)." },
                         dueAt = new { type = "string", description = "When to fire: relative (\"in 2h30m\", \"45m\") or absolute UTC (\"2026-07-15 09:00\"; a bare time like \"09:00\" means the next occurrence)." },
-                        repeatEvery = new { type = "string", description = "Optional recurrence interval (\"1d\", \"2h30m\"); minimum 5m. Omit for one-shot." }
+                        repeatEvery = new { type = "string", description = "Optional recurrence interval (\"1d\", \"2h30m\"); minimum 5m. Omit for one-shot." },
+                        endsAt = new { type = "string", description = "Optional, recurring only: when to stop repeating, in the same forms as dueAt (\"in 30d\", \"2026-08-01\")." },
+                        maxFires = new { type = "integer", description = "Optional, recurring only: stop after this many firings." }
                     }, required = new[] { "instruction", "dueAt" } }),
 
                 Tool("list_scheduled_tasks",
@@ -974,7 +979,8 @@ namespace Omnipotent.Services.KliveAgent
                     return $"'{toolName}' is unavailable: the agent is still starting up. Try again in a moment.";
                 // Route and service results can carry a decrypted value (/accounts/secret's "value", a settings
                 // getter); the formatter only redacts fields named like credentials.
-                var bridged = MaskForModel(globals, await bridge.DispatchAsync(toolName, argsJson, globals.CancellationToken));
+                var bridged = MaskForModel(globals, await bridge.DispatchAsync(toolName, argsJson, globals.CancellationToken,
+                    globals.SkipsUnasked ? globals.Authority?.Allowed ?? V2.ActionKinds.None : null));
                 return KliveAgentOutsideContent.IsMailServiceCall(toolName, argsJson)
                     ? KliveAgentOutsideContent.Fence($"KliveMail ({toolName})", bridged)
                     : bridged;
@@ -1191,7 +1197,14 @@ namespace Omnipotent.Services.KliveAgent
                     var dueAt = Str("dueAt") ?? Str("due_at") ?? Str("when");
                     if (string.IsNullOrWhiteSpace(instruction)) return "Error: 'instruction' is required.";
                     if (string.IsNullOrWhiteSpace(dueAt)) return "Error: 'dueAt' is required (e.g. \"in 2h\" or \"2026-07-15 09:00\").";
-                    return await globals.ScheduleTask(instruction, dueAt, Str("repeatEvery") ?? Str("repeat_every"));
+                    int? maxFires = null;
+                    if (hasArgs && (root.TryGetProperty("maxFires", out var fires) || root.TryGetProperty("max_fires", out fires))
+                        && fires.ValueKind != System.Text.Json.JsonValueKind.Null)
+                    {
+                        if (!int.TryParse(fires.ToString(), out int times)) return "Error: 'maxFires' must be a whole number.";
+                        maxFires = times;
+                    }
+                    return await globals.ScheduleTask(instruction, dueAt, Str("repeatEvery") ?? Str("repeat_every"), Str("endsAt") ?? Str("ends_at"), maxFires);
                 }
                 case "list_scheduled_tasks":
                     return globals.ListScheduledTasks();
@@ -1755,7 +1768,7 @@ namespace Omnipotent.Services.KliveAgent
             var agent = globals.AgentService;
             var cancel = CancellationTokenSource.CreateLinkedTokenSource(globals.CancellationToken);
             if (!KliveAgentToolSpeed.IsWaitingTool(tool)) cancel.CancelAfter(BackgroundJobCeiling);
-            var jobGlobals = new ScriptGlobals(agent, cancel.Token) { ConversationId = globals.ConversationId, RunLedger = globals.RunLedger, Authority = globals.Authority };
+            var jobGlobals = new ScriptGlobals(agent, cancel.Token) { ConversationId = globals.ConversationId, RunLedger = globals.RunLedger, Authority = globals.Authority, SkipsUnasked = globals.SkipsUnasked };
             var timer = System.Diagnostics.Stopwatch.StartNew();
             var work = Task.Run(() => RunNativeToolAsync(jobGlobals, tool, innerArgs));
             var job = globals.ToolJobs.Add(tool, innerArgs, work, DateTime.UtcNow, moved: false, cancel);
@@ -2195,7 +2208,7 @@ namespace Omnipotent.Services.KliveAgent
                     ? Task.FromResult(string.Empty)
                     : performance.MeasureAsync("systemPrompt", () =>
                         BuildSystemPrompt(userMessage, conversation, toolCallingMode: useToolCalling, computerUseEnabled: computerUseEnabled,
-                            computerTarget: computerTarget, visionEnabled: visionEnabled, performance: performance));
+                            computerTarget: computerTarget, visionEnabled: visionEnabled, performance: performance, toolProfile: toolProfile));
                 var toolDefinitions = continueTalk
                     ? talkEpoch!.Tools
                     : useToolCalling
@@ -2263,9 +2276,18 @@ namespace Omnipotent.Services.KliveAgent
                 // it, and so do the tasks this run schedules. A run he started is only remarked on. One nobody is
                 // waiting on skips what it was not given (a task saved before tasks stored that runs as it did then).
                 var permission = new V2.V2RunAuthority(conversation, userMessage, senderName, background,
-                    agentService.V2Engine.IsKlives, _ => { }, runControl?.FiredTask) { RouteTool = ServiceTools.OmniToolCatalog.UniversalApiTool };
+                    agentService.V2Engine.IsKlives, held => agentService.V2.RecordHeld(conversation.ConversationId, held), runControl?.FiredTask)
+                    { RouteTool = ServiceTools.OmniToolCatalog.UniversalApiTool };
                 sharedGlobals.Authority = authority = permission;
                 bool skipsUnasked = background && !(runControl?.FiredTask is { } fired && V2.TaskGrants.Predates(fired));
+                sharedGlobals.SkipsUnasked = skipsUnasked;
+                // A conversation set to v2 runs here only because talk is attached to it. It keeps v2's holds: what
+                // Klives didn't ask for waits for his word in the conversation, spoken or typed.
+                bool keepsV2Holds = !background && await agentService.PrefersV2EngineAsync(conversation.ConversationId);
+                string? HearKlives(string? sender, string text, bool first = false) =>
+                    permission.Hear(sender, text, keepsV2Holds && agentService.V2Engine.IsKlives(sender)
+                        ? agentService.V2.TakeHeld(conversation.ConversationId)?.AsQuestion() : null, first);
+                string? approvedNote = keepsV2Holds ? HearKlives(senderName, userMessage, first: true) : null;
                 var outsideReads = new KliveAgentOutsideReads();
                 bool scriptsReadOutside = false;
                 // Before a call runs: null when this run may make it, else the refusal the model is given. A call
@@ -2276,6 +2298,10 @@ namespace Omnipotent.Services.KliveAgent
                     if (skipsUnasked && UnattendedRefusal(tool, args, permission.Allowed, conversation.ConversationId, agentService.ServiceTools,
                             agentService.Scheduler?.ListActive()) is { } unasked)
                         return permission.Skip(KliveAgentOutsideContent.Preview(tool, args), unasked);
+                    if (keepsV2Holds && UnattendedRefusal(tool, args, permission.Allowed, conversation.ConversationId, agentService.ServiceTools,
+                            agentService.Scheduler?.ListActive()) is { } unaskedNow
+                        && permission.HoldForKlives(tool, args, KliveAgentOutsideContent.Preview(tool, args), unaskedNow) is { } held)
+                        return held;
                     foreach (string? note in new[] { PolicyNote(tool, args, permission.Allowed), outsideReads.Describe(tool, args) })
                     {
                         if (note == null) continue;
@@ -2348,6 +2374,7 @@ namespace Omnipotent.Services.KliveAgent
                     };
                 }
                 if (KliveAgentToolProfiles.PromptNote(toolProfile) is { } toolsNote) userPrompt += "\n" + toolsNote;
+                if (approvedNote != null) userPrompt += "\n" + approvedNote;
                 if (!string.IsNullOrEmpty(preparedAttachments.text))
                     userPrompt += "\n[Files attached to this message]\n" + preparedAttachments.text;
                 if (preparedAttachments.images.Count > 0 && !useToolCalling)
@@ -2590,6 +2617,7 @@ namespace Omnipotent.Services.KliveAgent
                 {
                     if (messages == null || messages.Count == 0) return;
                     var guidance = new StringBuilder();
+                    string? approved = null;
                     guidance.AppendLine("[New user steering - apply this before continuing]");
                     foreach (var steering in messages.OrderBy(x => x.CreatedAt))
                     {
@@ -2597,7 +2625,7 @@ namespace Omnipotent.Services.KliveAgent
                         steering.AppliedAt = DateTime.UtcNow;
                         guidance.AppendLine(
                             $"[{Data_Handling.TemporalFormat.StampMinute(steering.CreatedAt)}] {steering.SenderName}: {steering.Message}");
-                        permission.Hear(steering.SenderName, steering.Message, null);
+                        approved = HearKlives(steering.SenderName, steering.Message) ?? approved;
                         try { onSteeringApplied?.Invoke(steering); } catch { }
                         ReportProgress("steering", "_...applying new guidance_", new AgentActivityEvent
                         {
@@ -2609,6 +2637,7 @@ namespace Omnipotent.Services.KliveAgent
                         });
                     }
 
+                    if (approved != null) guidance.AppendLine(approved);
                     string text = guidance.ToString().TrimEnd();
                     if (useToolCalling)
                         llm.AppendUserMessageToToolSession(llmSessionId, text);

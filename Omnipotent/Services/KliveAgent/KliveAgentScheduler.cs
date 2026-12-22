@@ -415,7 +415,6 @@ namespace Omnipotent.Services.KliveAgent
         /// Who a new task acts for: the given sender, else the sender of the conversation's current run. A
         /// task scheduled from inside a scheduled turn keeps that task's creator. A sender that is a
         /// profile's name (unique) is recorded with the profile's id so fire time can check it.
-        /// Known gap: a talk-mode turn is queued as "Klives" whoever is speaking (KliveAgentTalkBackend).
         /// </summary>
         private (string? Name, string? ProfileId) ResolveCreator(string? requestedBy, string? conversationId)
         {

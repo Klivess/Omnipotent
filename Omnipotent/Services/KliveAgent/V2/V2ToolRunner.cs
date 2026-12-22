@@ -88,6 +88,7 @@ internal sealed class V2ToolRunner
                            || outcome.Text.Contains(V2Knowledge.UnreviewedLabel, StringComparison.Ordinal)
                            || (tool is V2Tools.Find or V2Tools.Memory && outcome.Text.Contains("#" + V2Knowledge.UnreviewedTag, StringComparison.OrdinalIgnoreCase)));
             if (outside) readOutside = true;
+            outcome = outcome with { Text = Masked(outcome.Text) };
             return outside ? outcome with { OutsideContent = true } : outcome;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -98,8 +99,15 @@ internal sealed class V2ToolRunner
         {
             bool outside = ReadsOutside(tool, a);
             if (outside) readOutside = true;
-            return new ToolOutcome(false, $"{tool} failed: {ex.GetType().Name}: {ex.Message}", timer.ElapsedMilliseconds, OutsideContent: outside);
+            return new ToolOutcome(false, Masked($"{tool} failed: {ex.GetType().Name}: {ex.Message}"), timer.ElapsedMilliseconds, OutsideContent: outside);
         }
+    }
+
+    /// <summary>A result as the model may see it: a stored secret in it is replaced, as on v1.</summary>
+    private string Masked(string text)
+    {
+        try { return agent?.SecretGuard.MaskText(text) ?? text; }
+        catch { return text; }
     }
 
     /// <summary>The outcome of a check that did not allow the action; null when it did.</summary>
@@ -290,13 +298,14 @@ internal sealed class V2ToolRunner
     {
         if (value is JToken token) return token[member];
         if (value is IDictionary dictionary && dictionary.Contains(member)) return dictionary[member];
-        const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.IgnoreCase;
+        // Public members only: a service's private fields hold its credentials.
+        const BindingFlags flags = BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase;
         for (var type = value.GetType(); type != null; type = type.BaseType)
         {
             if (type.GetProperty(member, flags) is { GetMethod: not null } property && property.GetIndexParameters().Length == 0) return property.GetValue(value);
             if (type.GetField(member, flags) is { } field) return field.GetValue(value);
         }
-        throw new MissingMemberException($"{value.GetType().Name} has no member \"{member}\". inspect it without path to see its members.");
+        throw new MissingMemberException($"{value.GetType().Name} has no public member \"{member}\". inspect it without path to see its members.");
     }
 
     /// <summary>A value's members and their current values (never calling methods), or a collection's items, paged.</summary>

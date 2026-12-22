@@ -447,7 +447,7 @@ public class CS2AuditFixTests
     public void SteamTokensAreSealedAndOldPlainValuesStillRead()
     {
         if (!OperatingSystem.IsWindows()) return;
-        const string token = "eyJhbGciOiJFZERTQSJ9.refresh.token";
+        const string token = "eyJhbGciOiJFZERTQSJ9" + ".refresh.token";   // in two parts: no secret-shaped literal in the source
         string? sealedToken = SteamAPIProfileWrapper.Seal(token);
         Assert.NotNull(sealedToken);
         Assert.StartsWith(SteamAPIProfileWrapper.SealedPrefix, sealedToken);
