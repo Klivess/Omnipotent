@@ -165,21 +165,23 @@ namespace Omnipotent.Services.KliveGames.Runtime
         /// events (an adoption, a stop we could not deliver) in the live console and its replay buffer.</summary>
         public void AppendConsoleLine(string line) => HandleLine(line);
 
-        /// <summary>Sends a single console command (a line written to the process's stdin).</summary>
-        public async Task SendCommandAsync(string command)
+        /// <summary>Sends a single console command (a line written to the process's stdin). Returns whether it was written.</summary>
+        public async Task<bool> SendCommandAsync(string command)
         {
-            if (command == null) return;
+            if (command == null) return false;
             var process = _process;
-            if (process == null || !IsRunning) return;
-            if (_adopted) return; // no stdin to write to — the caller reports this to the user
+            if (process == null || !IsRunning) return false;
+            if (_adopted) return false; // no stdin to write to — the caller reports this to the user
             try
             {
                 await process.StandardInput.WriteLineAsync(command);
                 await process.StandardInput.FlushAsync();
+                return true;
             }
             catch (Exception ex)
             {
                 if (_logError != null) await _logError($"Failed to send command '{command}': {ex.Message}");
+                return false;
             }
         }
 

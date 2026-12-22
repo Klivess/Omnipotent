@@ -11,8 +11,10 @@ namespace Omnipotent.Services.KliveGames.Games.Terraria
     /// </summary>
     public sealed class TerrariaProvider : IGameProvider
     {
-        private static readonly Regex JoinRx = new(@"^(.+?) has joined\.?\s*$", RegexOptions.Compiled);
-        private static readonly Regex LeaveRx = new(@"^(.+?) has left\.?\s*$", RegexOptions.Compiled);
+        // A chat line reads "<Bob> Steve has joined.", so a name may not contain '<' or '>': without that,
+        // anyone could type a join into chat and add a player that nothing would ever remove.
+        private static readonly Regex JoinRx = new(@"^([^<>]+?) has joined\.?\s*$", RegexOptions.Compiled);
+        private static readonly Regex LeaveRx = new(@"^([^<>]+?) has left\.?\s*$", RegexOptions.Compiled);
 
         private readonly TerrariaVersionService _versions;
 
@@ -86,11 +88,15 @@ namespace Omnipotent.Services.KliveGames.Games.Terraria
 
         public Task<LaunchSpec> BuildLaunchSpecAsync(GameServerInstance inst, CancellationToken ct)
         {
+            if (string.IsNullOrWhiteSpace(inst.LaunchTarget))
+                throw new InvalidOperationException("This server's install did not finish, so there is nothing to start. Delete and redeploy it.");
+
             LaunchSpec spec;
             if (inst.Flavor == ServerFlavor.TModLoader)
             {
                 // The tModLoader launch script bootstraps the bundled .NET runtime; run it through cmd so
-                // stdin (console commands incl. "exit") is forwarded to the child dotnet process.
+                // stdin (console commands incl. "exit") is forwarded to the child dotnet process. The
+                // resource sampler counts the whole process tree, so the vitals are the dotnet server's.
                 spec = new LaunchSpec
                 {
                     Executable = "cmd.exe",

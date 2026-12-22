@@ -24,6 +24,8 @@ namespace Omnipotent.Profiles.Permissions
             "Download server files", "Download server files and backups.", ProfileRank.Klives, implies: new[] { "servers.read" });
 
         public static readonly PermissionDef FilesWrite = G.Define("files.write", "Files", PermissionTier.Manage,
-            "Edit server files", "Upload, edit and delete server files.", ProfileRank.Klives, implies: new[] { "files.read" });
+            "Edit server files", "Upload, edit and delete server files. Servers run their launch scripts, jars, mods and plugins, "
+            + "so this amounts to running any code on the host as the Omnipotent account: grant it only to someone trusted with that.",
+            ProfileRank.Klives, implies: new[] { "files.read" });
     }
 }

@@ -13,6 +13,10 @@ namespace Omnipotent.Services.KliveGames.Games.Minecraft
         private readonly Func<string, Task> _logError;
         private readonly SemaphoreSlim _gate = new(1, 1);
 
+        // Written last, once the whole runtime is on disk. java.exe lands before lib/ does, so java.exe
+        // alone does not mean a usable runtime.
+        private const string CompleteMarker = ".klivegames-complete";
+
         public JavaProvisioner(Func<string, Task> logError)
         {
             _logError = logError;
@@ -57,21 +61,31 @@ namespace Omnipotent.Services.KliveGames.Games.Minecraft
         {
             string baseDir = OmniPaths.GetPath(Path.Combine(OmniPaths.GlobalPaths.KliveGamesRuntimesDirectory, $"jre-{major}"));
 
-            string? existing = FindJavaExe(baseDir);
+            string? existing = FindCompleteJavaExe(baseDir);
             if (existing != null) return existing;
 
             await _gate.WaitAsync(ct);
             try
             {
-                existing = FindJavaExe(baseDir);
+                existing = FindCompleteJavaExe(baseDir);
                 if (existing != null) return existing;
 
-                Directory.CreateDirectory(baseDir);
+                // A runtime unpacked before the marker existed: keep it if it is whole. Its archive was
+                // deleted right after extraction, so one still lying there means extraction was cut off.
+                string tempZip = Path.Combine(baseDir, $"temurin-{major}.zip");
+                existing = FindJavaExe(baseDir);
+                if (existing != null && !File.Exists(tempZip) && IsWholeRuntime(existing))
+                {
+                    File.WriteAllText(Path.Combine(baseDir, CompleteMarker), DateTime.UtcNow.ToString("o"));
+                    return existing;
+                }
+
                 progress?.Report($"Downloading Java {major} runtime…");
 
-                string url = $"https://api.adoptium.net/v3/binary/latest/{major}/ga/windows/x64/jre/hotspot/normal/eclipse";
-                string tempZip = Path.Combine(baseDir, $"temurin-{major}.zip");
+                if (Directory.Exists(baseDir)) Directory.Delete(baseDir, true); // an earlier, incomplete attempt
+                Directory.CreateDirectory(baseDir);
 
+                string url = $"https://api.adoptium.net/v3/binary/latest/{major}/ga/windows/x64/jre/hotspot/normal/eclipse";
                 using (var resp = await _http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct))
                 {
                     resp.EnsureSuccessStatusCode();
@@ -84,15 +98,27 @@ namespace Omnipotent.Services.KliveGames.Games.Minecraft
                 try { File.Delete(tempZip); } catch { }
 
                 existing = FindJavaExe(baseDir);
-                if (existing == null)
-                    throw new Exception($"Java {major} was downloaded but java.exe could not be located under {baseDir}.");
+                if (existing == null || !IsWholeRuntime(existing))
+                    throw new Exception($"Java {major} was downloaded but no complete runtime could be located under {baseDir}.");
 
+                File.WriteAllText(Path.Combine(baseDir, CompleteMarker), DateTime.UtcNow.ToString("o"));
                 return existing;
             }
             finally
             {
                 _gate.Release();
             }
+        }
+
+        internal static string? FindCompleteJavaExe(string baseDir)
+            => File.Exists(Path.Combine(baseDir, CompleteMarker)) ? FindJavaExe(baseDir) : null;
+
+        /// <summary>Does the runtime around this java.exe have its class library (lib/modules, or rt.jar for Java 8)?</summary>
+        internal static bool IsWholeRuntime(string javaExe)
+        {
+            string? home = Path.GetDirectoryName(Path.GetDirectoryName(javaExe));
+            if (home == null) return false;
+            return File.Exists(Path.Combine(home, "lib", "modules")) || File.Exists(Path.Combine(home, "lib", "rt.jar"));
         }
 
         private static string? FindJavaExe(string baseDir)

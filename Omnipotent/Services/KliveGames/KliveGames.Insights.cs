@@ -23,6 +23,7 @@ namespace Omnipotent.Services.KliveGames
         private readonly ConcurrentDictionary<string, BackupJob> _backupJobs = new();
         private readonly ConcurrentDictionary<string, (DateTime atUtc, IReadOnlyList<BackupManager.BackupInfo> list)> _backupLists = new();
         private readonly ConcurrentDictionary<string, DateTime> _consoleStopUtc = new();
+        private readonly ConcurrentDictionary<string, (int count, DateTime lastUtc)> _backupFailures = new();
         private readonly ConcurrentDictionary<string, (Regex rx, TaskCompletionSource<bool> done)> _lineWaiters = new();
         private readonly object _jobGate = new();
         private int _choresRunning;
@@ -75,6 +76,7 @@ namespace Omnipotent.Services.KliveGames
             _backupJobs.TryRemove(id, out _);
             _backupLists.TryRemove(id, out _);
             _consoleStopUtc.TryRemove(id, out _);
+            _backupFailures.TryRemove(id, out _);
         }
 
         // ----------------------------------------------------------------- waiting for a console line
@@ -218,6 +220,7 @@ namespace Omnipotent.Services.KliveGames
                 var info = await Task.Run(() => _backups.Create(inst.Id, inst.ServerDirectory, prefix, job.Progress, job.Cts.Token));
                 job.Result = info;
                 inst.LastBackupUtc = DateTime.UtcNow;
+                _backupFailures.TryRemove(inst.Id, out _);
                 await SaveInstanceAsync(inst);
 
                 double seconds = Math.Round((DateTime.UtcNow - began).TotalSeconds, 1);
@@ -244,7 +247,9 @@ namespace Omnipotent.Services.KliveGames
             {
                 job.Stage = "failed";
                 job.Error = ex.Message;
-                _activity.Record(inst.Id, ActivityKinds.BackupFailed, $"Backup failed: {ex.Message}", e => e.Actor = job.Actor);
+                var failures = _backupFailures.AddOrUpdate(inst.Id, _ => (1, DateTime.UtcNow), (_, f) => (f.count + 1, DateTime.UtcNow));
+                string retry = inst.BackupEveryHours > 0 ? $" Scheduled backups wait {FormatSeconds(BackupRetryDelay(failures.count).TotalSeconds)} before trying again." : "";
+                _activity.Record(inst.Id, ActivityKinds.BackupFailed, $"Backup failed: {ex.Message}{retry}", e => e.Actor = job.Actor);
                 await ServiceLogError(ex, $"[KliveGames] Backup of '{inst.Name}' failed.");
             }
             finally
@@ -343,6 +348,14 @@ namespace Omnipotent.Services.KliveGames
             return due < nowUtc ? nowUtc : due;
         }
 
+        /// <summary>How long scheduled backups wait after a failed one: 15 minutes, doubling with each further
+        /// failure up to a day. Without it a full disk was re-zipped into every minute.</summary>
+        internal static TimeSpan BackupRetryDelay(int failures)
+            => TimeSpan.FromMinutes(Math.Min(24 * 60, 15 * Math.Pow(2, Math.Clamp(failures - 1, 0, 10))));
+
+        private DateTime? BackupRetryAtUtc(string id)
+            => _backupFailures.TryGetValue(id, out var f) ? f.lastUtc + BackupRetryDelay(f.count) : null;
+
         private static bool PlayedSince(GameServerInstance inst, DateTime since)
         {
             var active = inst.LastStoppedUtc ?? inst.LastStartedUtc;
@@ -363,6 +376,7 @@ namespace Omnipotent.Services.KliveGames
                     try
                     {
                         if (BackupJobOf(inst.Id) is { Finished: false }) continue;
+                        if (BackupRetryAtUtc(inst.Id) is DateTime retry && now < retry) continue;
                         if (BackupIsDue(inst, LastBackupUtcOf(inst), IsRunning(inst.Id), now))
                             StartBackup(inst.Id, "scheduled", null);
                     }
@@ -522,6 +536,8 @@ namespace Omnipotent.Services.KliveGames
             var book = PlayersOf(inst.Id);
             var lastActivity = _activity.Recent(inst.Id, 1).FirstOrDefault();
             var lastCrash = _activity.Last(inst.Id, ActivityKinds.Crashed, ActivityKinds.ProvisionFailed, ActivityKinds.StartFailed);
+            var nextDueUtc = NextBackupDueUtc(inst, lastBackupUtc, running, now);
+            if (nextDueUtc != null && BackupRetryAtUtc(inst.Id) is DateTime retryAt && retryAt > nextDueUtc) nextDueUtc = retryAt;
             DateTime? lastErrorAt = inst.LastErrorUtc ?? (inst.LastError != null ? (inst.LastStartedUtc ?? inst.CreatedUtc) : null);
 
             return new
@@ -569,7 +585,7 @@ namespace Omnipotent.Services.KliveGames
                     lastKind = backups.FirstOrDefault()?.Kind,
                     everyHours = inst.BackupEveryHours,
                     keep = inst.BackupKeep,
-                    nextDueUtc = NextBackupDueUtc(inst, lastBackupUtc, running, now),
+                    nextDueUtc,
                     job = job?.View(),
                 },
                 storage = storage == null ? null : new
