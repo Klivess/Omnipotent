@@ -18,6 +18,9 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
     ///    checks triggers a control run of the kit on its own to tell a kit bug from a game bug.
     /// 3. Ask the owner (8): the game pauses with an owner task explaining what keeps failing and what was
     ///    tried. Resuming (or steering) clears the ladder.
+    ///
+    /// Failures that change every time count at half weight and stop at the deep dive: the agents are getting
+    /// somewhere new each time, so the owner is told about a long run of them but the game carries on.
     /// </summary>
     public static class Watchdog
     {
@@ -64,62 +67,95 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
 
         /// <summary>
         /// Called after every cycle and every test run. <paramref name="failures"/> are this attempt's blocking
-        /// problems (empty when it went well). Returns the ladder level the game is now on.
+        /// problems (empty when it went well); <paramref name="what"/> names the kind of attempt ("a test run",
+        /// "a builder cycle"…). Each kind keeps its own counts: a failing test sends the game back to Build, and the
+        /// builder's clean cycle in between used to clear the test's failure and reset the ladder, so the same test
+        /// failure bounced between Test and Build forever without the watchdog ever stepping in.
+        /// Returns the ladder level the game is now on.
         /// </summary>
         public static int Observe(StudioContext ctx, string gameId, IEnumerable<string> failures, string what)
         {
             var game = ctx.Game(gameId);
             if (game == null) return 0;
+            var failureList = failures.ToList();
             string mark = Mark(ctx, game);
-            string? signature = Signature(failures);
+            string? signature = Signature(failureList);
+            string source = what.Trim().ToLowerInvariant();
             int level = 0;
             string? newDirective = null;
             bool askOwner = false;
+            int tellOwner = 0;
             string summary = "";
             ctx.Update(gameId, g =>
             {
                 var p = g.Progress;
-                bool moved = p.LastMark != mark;
+                // Attempts of an earlier stage are behind the game now (the builder's, once a test runs; the test's, once it launches).
+                foreach (var key in p.Tracks.Where(kv => kv.Value.Stage < g.Stage).Select(kv => kv.Key).ToList()) p.Tracks.Remove(key);
+                if (!p.Tracks.TryGetValue(source, out var t)) p.Tracks[source] = t = new FailureTrack();
+                // Moved is measured against the last attempt of the same kind: Test and Build alternate, and their marks always differ.
+                bool moved = t.LastMark != mark;
+                t.LastMark = mark;
+                t.Stage = g.Stage;
                 p.LastMark = mark;
+                bool newFailure = signature != null && signature != t.Signature;
                 if (signature == null)
                 {
-                    p.SameFailureCount = 0;
-                    p.LastFailureSignature = null;
-                }
-                else if (signature == p.LastFailureSignature)
-                {
-                    p.SameFailureCount++;
+                    t.Signature = null;
+                    t.Same = 0;
+                    t.FailedInARow = 0;
+                    t.Failures.Clear();
                 }
                 else
                 {
-                    p.LastFailureSignature = signature;
-                    p.SameFailureCount = 1;
+                    if (signature == t.Signature) t.Same++;
+                    else
+                    {
+                        t.Signature = signature;
+                        t.Same = 1;
+                    }
+                    t.FailedInARow++;
+                    t.Failures = failureList.Take(6).Select(f => Clip(f, 300)).ToList();
                 }
-                p.StalledCycles = moved ? 0 : p.StalledCycles + 1;
-                if (moved && signature == null)
+                t.Stalled = moved ? 0 : t.Stalled + 1;
+                bool wentWell = moved && signature == null;
+                // The game moved: a kind of attempt that is not failing has nothing left to hold against it.
+                if (wentWell)
+                    foreach (var x in p.Tracks.Values.Where(x => x.Signature == null)) x.Stalled = 0;
+                var worst = p.Tracks.Values.OrderByDescending(Warrants).ThenByDescending(Attempts).First();
+                p.StalledCycles = p.Tracks.Values.Max(x => x.Stalled);
+                p.SameFailureCount = worst.Same;
+                p.LastFailureSignature = worst.Signature;
+                int wanted = Warrants(worst);
+                if (wentWell)
                 {
                     p.LastProgressUtc = ctx.Clock();
-                    if (p.Level > 0) p.History.Add($"{ctx.Clock():MM-dd HH:mm} moving again after {what}; ladder reset");
-                    p.Level = 0;
-                    p.Directive = null;
+                    // What was just fixed lets go of the game; only what another kind of attempt still fails on holds it.
+                    if (wanted < p.Level)
+                    {
+                        Note(p, $"{ctx.Clock():MM-dd HH:mm} moving again after {what}; {(wanted == 0 ? "ladder reset" : $"back to level {wanted} for {Clip(Summary(worst), 200)}")}");
+                        p.Level = wanted;
+                    }
+                    if (p.Level == 0) p.Directive = null;
                 }
-                int pressure = Math.Max(p.SameFailureCount, p.StalledCycles);
-                int wanted = pressure >= AskOwnerAt ? 3 : pressure >= DeepDiveAt ? 2 : pressure >= RethinkAt ? 1 : 0;
                 if (wanted > p.Level)
                 {
                     p.Level = wanted;
-                    var repeated = failures.Take(6).ToList();
-                    summary = repeated.Count > 0 ? string.Join("; ", repeated) : "no visible progress (the game's files, checklist and milestones did not change)";
-                    newDirective = wanted switch
-                    {
-                        1 => $"WATCHDOG (rethink): the last {pressure} attempts ended the same way — {Clip(summary, 700)}. The approach so far is not working. Re-read the exact failure, find the code that produces it (diagnose_failure shows the failing check's own source), and change approach instead of repeating it.",
-                        2 => $"WATCHDOG (deep dive): {pressure} attempts in a row ended the same way — {Clip(summary, 700)}. Spend this cycle on diagnosis only until you have PROVED the cause: run diagnose_failure, read the check and the code it exercises, run run_tests after each single change, and write down what each experiment showed. Do not declare anything complete until the failure is gone.",
-                        _ => null,
-                    };
+                    summary = Summary(worst);
+                    newDirective = DirectiveFor(wanted, worst);
                     if (newDirective != null) p.Directive = newDirective;
-                    p.History.Add($"{ctx.Clock():MM-dd HH:mm} level {wanted} after {what}: {Clip(summary, 300)}");
-                    if (p.History.Count > HistoryKept) p.History.RemoveRange(0, p.History.Count - HistoryKept);
+                    Note(p, $"{ctx.Clock():MM-dd HH:mm} level {wanted} after {what}: {Clip(summary, 300)}");
                     askOwner = wanted == 3;
+                }
+                else if (p.Level > 0 && (wentWell || newFailure && worst == t && Attempts(worst) >= RethinkAt))
+                {
+                    // Same rung, but the directive may quote a failure that is gone: quote the one that is left.
+                    p.Directive = DirectiveFor(p.Level, worst) ?? p.Directive;
+                }
+                if (signature != null && t.FailedInARow == AskOwnerAt * 2 && p.Level < 3)
+                {
+                    tellOwner = t.FailedInARow;
+                    summary = Summary(t);
+                    Note(p, $"{ctx.Clock():MM-dd HH:mm} {tellOwner} failures in a row, in changing ways, after {what}; the owner was told, the game carries on");
                 }
                 level = p.Level;
             });
@@ -128,7 +164,64 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
                 ctx.Event(EventLevel.Warning, "watchdog", $"\"{game.DisplayTitle}\" is stalling ({what}); the watchdog {(level == 1 ? "asked for a new approach" : "started a deep dive")}.", gameId);
             if (askOwner)
                 AskOwner(ctx, gameId, summary);
+            if (tellOwner > 0)
+            {
+                ctx.Event(EventLevel.Warning, "watchdog.failing", $"\"{game.DisplayTitle}\" has failed {tellOwner} times in a row ({what}), in changing ways; the studio keeps working on it. Latest: {Clip(summary, 300)}", gameId);
+                _ = ctx.Alert($"OmniBlox: \"{game.DisplayTitle}\" has failed {tellOwner} times in a row ({what}), in changing ways. The studio keeps working on it; nothing waits for you. Latest: {Clip(summary, 200)}");
+            }
             return level;
+        }
+
+        /// <summary>
+        /// The game went live: every attempt on the way there is behind it. Nothing observes a live game, so what is
+        /// left here would brief every maintainer with an old failure and count towards the next launch.
+        /// </summary>
+        public static void LaunchDone(GameDossier g, DateTime now)
+        {
+            var p = g.Progress;
+            if (p.Level > 0) Note(p, $"{now:MM-dd HH:mm} launched; ladder reset");
+            p.Level = 0;
+            p.StalledCycles = 0;
+            p.SameFailureCount = 0;
+            p.LastFailureSignature = null;
+            p.Directive = null;
+            p.Tracks.Clear();
+        }
+
+        /// <summary>The same failure in a row, or nothing changing: what the ladder was built for.</summary>
+        private static int Repeats(FailureTrack t) => Math.Max(t.Same, t.Stalled);
+
+        /// <summary>True when what counts against this kind of attempt is a run of failures that keep changing.</summary>
+        private static bool Changing(FailureTrack t) => t.FailedInARow / 2 > Repeats(t);
+
+        private static int Attempts(FailureTrack t) => Changing(t) ? t.FailedInARow : Repeats(t);
+
+        /// <summary>The rung one kind of attempt warrants. Only repeats reach the owner; changing failures stop at the deep dive.</summary>
+        private static int Warrants(FailureTrack t)
+        {
+            if (Repeats(t) >= AskOwnerAt) return 3;
+            int pressure = Math.Max(Repeats(t), t.FailedInARow / 2);
+            return pressure >= DeepDiveAt ? 2 : pressure >= RethinkAt ? 1 : 0;
+        }
+
+        private static string Summary(FailureTrack t) =>
+            t.Failures.Count > 0 ? string.Join("; ", t.Failures) : "no visible progress (the game's files, checklist and milestones did not change)";
+
+        private static string? DirectiveFor(int level, FailureTrack t)
+        {
+            string how = Changing(t) ? "failed, in changing ways" : "ended the same way";
+            return level switch
+            {
+                1 => $"WATCHDOG (rethink): the last {Attempts(t)} attempts {how} — {Clip(Summary(t), 700)}. The approach so far is not working. Re-read the exact failure, find the code that produces it (diagnose_failure shows the failing check's own source), and change approach instead of repeating it.",
+                2 => $"WATCHDOG (deep dive): {Attempts(t)} attempts in a row {how} — {Clip(Summary(t), 700)}. Spend this cycle on diagnosis only until you have PROVED the cause: run diagnose_failure, read the check and the code it exercises, run run_tests after each single change, and write down what each experiment showed. Do not declare anything complete until the failure is gone.",
+                _ => null,
+            };
+        }
+
+        private static void Note(ProgressState p, string line)
+        {
+            p.History.Add(line);
+            if (p.History.Count > HistoryKept) p.History.RemoveRange(0, p.History.Count - HistoryKept);
         }
 
         /// <summary>The top of the ladder: pause and ask, with everything the owner needs to decide.</summary>
@@ -160,8 +253,8 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
             g.Progress.StalledCycles = 0;
             g.Progress.SameFailureCount = 0;
             g.Progress.Directive = null;
-            g.Progress.History.Add($"{now:MM-dd HH:mm} reset: {reason}");
-            if (g.Progress.History.Count > HistoryKept) g.Progress.History.RemoveRange(0, g.Progress.History.Count - HistoryKept);
+            g.Progress.Tracks.Clear();
+            Note(g.Progress, $"{now:MM-dd HH:mm} reset: {reason}");
         }
 
         private static string Hash(string text) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text)))[..20].ToLowerInvariant();

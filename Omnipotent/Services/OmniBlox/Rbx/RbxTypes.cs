@@ -317,14 +317,25 @@ namespace Omnipotent.Services.OmniBlox.Rbx
 
         public RbxInstance? FindFirstChildOfClass(string className) => Children.FirstOrDefault(c => c.ClassName == className);
 
+        /// <summary>The longest <see cref="FullName"/> returned; a longer path keeps its end, the part that names the instance.</summary>
+        public const int MaxFullName = 200;
+
+        /// <summary>
+        /// The names from the root down to this instance, joined with dots. Clipped while it is built: a small
+        /// model file can hold hundreds of thousands of instances whose whole paths are thousands of characters each.
+        /// </summary>
         public string FullName
         {
             get
             {
-                var parts = new List<string>();
-                for (var at = this; at != null; at = at.Parent) parts.Add(at.Name);
-                parts.Reverse();
-                return string.Join(".", parts);
+                string path = "";
+                for (var at = this; at != null; at = at.Parent)
+                {
+                    string name = at.Name.Length > MaxFullName ? at.Name[^(MaxFullName + 1)..] : at.Name;
+                    path = at == this ? name : name + "." + path;
+                    if (path.Length > MaxFullName) return "..." + path[^(MaxFullName - 3)..];
+                }
+                return path;
             }
         }
 
@@ -361,9 +372,36 @@ namespace Omnipotent.Services.OmniBlox.Rbx
         public override string ToString() => $"{ClassName} \"{Name}\"";
     }
 
+    /// <summary>A property past a limit that refuses the whole file, where any other bad property is only left unread.</summary>
+    internal sealed class RbxLimitException : FormatException
+    {
+        public RbxLimitException(string message) : base(message) { }
+    }
+
     /// <summary>A model or place file: its top-level instances plus the file's metadata.</summary>
     public sealed class RbxDocument
     {
+        /// <summary>
+        /// The deepest nesting the readers accept. Real models stay far shallower; a chain thousands deep only
+        /// serves to overflow the stack of whatever walks it recursively, and that kills the whole process.
+        /// </summary>
+        public const int MaxDepth = 512;
+        /// <summary>
+        /// The longest class name the readers accept (Roblox's own stay under 60). Each unread property is recorded
+        /// with its class name, so one huge name and many tiny properties would add up to gigabytes.
+        /// </summary>
+        public const int MaxClassName = 128;
+        /// <summary>
+        /// The longest property name the readers accept. The file names a property once per class, but the XML
+        /// writer repeats it for every instance, so one huge name would add up to gigabytes.
+        /// </summary>
+        public const int MaxPropertyName = 128;
+        /// <summary>
+        /// The longest script source the readers accept, ten times what Roblox lets a script hold. The analyzer
+        /// splits a source into lines, so tens of megabytes of tiny lines would cost it gigabytes.
+        /// </summary>
+        public const int MaxSource = 2_000_000;
+
         public List<RbxInstance> Roots { get; } = new();
         public Dictionary<string, string> Metadata { get; } = new(StringComparer.Ordinal);
 

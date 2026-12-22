@@ -126,10 +126,10 @@ namespace Omnipotent.Tests.OmniBlox
             Assert.Contains("rethink", game.Progress.Directive);
             Assert.Contains("the same error", game.Progress.Directive);
 
-            // The game moves (its files change) and nothing fails: back to level 0, the directive goes.
+            // The game moves (its files change) and the test passes: back to level 0, the directive goes.
             h.Ctx.Update(id, g => g.WorkingTitle = "moved");
             h.Ctx.Update(id, g => g.Concepts.Add(new GameConcept { ConceptId = "c1", Pitch = "x" }));
-            Assert.Equal(0, Watchdog.Observe(h.Ctx, id, Array.Empty<string>(), "a cycle"));
+            Assert.Equal(0, Watchdog.Observe(h.Ctx, id, Array.Empty<string>(), "a test"));
             Assert.Null(h.Game(id).Progress.Directive);
             await Task.CompletedTask;
         }

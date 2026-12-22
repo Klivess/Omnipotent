@@ -490,11 +490,12 @@ LIMIT $n";
 
         public void SaveAnalysis(long assetId, byte[] source, AssetAnalysis analysis, IReadOnlyList<(string View, byte[] Png)> renders, long triangles, DateTime nowUtc)
         {
-            Directory.CreateDirectory(FilesDirectory(assetId));
-            Core.OmniBloxStore.WriteAtomic(SourcePath(assetId), source);
             var cleanDoc = new RbxDocument();
             cleanDoc.AddRoot(analysis.Model);
-            Core.OmniBloxStore.WriteAtomic(CleanModelPath(assetId), RbxXmlWriter.WriteBytes(cleanDoc));
+            byte[] clean = RbxXmlWriter.WriteBytes(cleanDoc, RbxXmlWriter.MaxModelBytes); // refuses an outsized model before anything is saved
+            Directory.CreateDirectory(FilesDirectory(assetId));
+            Core.OmniBloxStore.WriteAtomic(SourcePath(assetId), source);
+            Core.OmniBloxStore.WriteAtomic(CleanModelPath(assetId), clean);
             foreach (var (view, png) in renders) Core.OmniBloxStore.WriteAtomic(RenderPath(assetId, view), png);
 
             var m = analysis.Measurements;

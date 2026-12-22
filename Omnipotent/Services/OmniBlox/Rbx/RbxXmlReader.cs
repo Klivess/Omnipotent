@@ -17,9 +17,14 @@ namespace Omnipotent.Services.OmniBlox.Rbx
 
         public static RbxDocument Read(byte[] data)
         {
+            // Before anything is loaded: XElement.Value recurses once per level, and elements can nest inside a
+            // property or the metadata as well as inside items.
+            using (var reader = Open(data))
+                while (reader.Read())
+                    if (reader.Depth > MaxElementDepth) throw new FormatException($"The model is nested more than {RbxDocument.MaxDepth} levels deep.");
+
             XDocument xml;
-            using (var ms = new MemoryStream(data))
-            using (var reader = XmlReader.Create(ms, new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null, CheckCharacters = false }))
+            using (var reader = Open(data))
                 xml = XDocument.Load(reader);
 
             var root = xml.Root ?? throw new FormatException("Empty XML document.");
@@ -42,7 +47,7 @@ namespace Omnipotent.Services.OmniBlox.Rbx
             var pendingRefs = new List<(RbxInstance Owner, string Property, string Referent)>();
 
             foreach (var item in root.Elements("Item"))
-                doc.AddRoot(ReadItem(item, byReferent, pendingRefs, shared, doc));
+                doc.AddRoot(ReadTree(item, byReferent, pendingRefs, shared, doc));
 
             foreach (var (owner, property, referent) in pendingRefs)
                 owner.Properties[property] = RbxValue.Reference(byReferent.TryGetValue(referent, out var target) ? target : null);
@@ -50,10 +55,41 @@ namespace Omnipotent.Services.OmniBlox.Rbx
             return doc;
         }
 
+        /// <summary>The deepest any element may sit: the deepest item, with room for its properties and what they hold.</summary>
+        private const int MaxElementDepth = RbxDocument.MaxDepth + 16;
+
+        private static XmlReader Open(byte[] data) => XmlReader.Create(new MemoryStream(data),
+            new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null, CheckCharacters = false });
+
+        /// <summary>
+        /// One top-level item and everything under it, in document order, with an explicit stack: recursion one
+        /// frame per level let a deeply nested model overflow the stack and kill the process.
+        /// </summary>
+        private static RbxInstance ReadTree(XElement top, Dictionary<string, RbxInstance> byReferent,
+            List<(RbxInstance, string, string)> pendingRefs, Dictionary<string, byte[]> shared, RbxDocument doc)
+        {
+            RbxInstance? result = null;
+            var stack = new Stack<(XElement Item, RbxInstance? Parent, int Depth)>();
+            stack.Push((top, null, 1));
+            while (stack.Count > 0)
+            {
+                var (item, parent, depth) = stack.Pop();
+                if (depth > RbxDocument.MaxDepth) throw new FormatException($"The model is nested more than {RbxDocument.MaxDepth} levels deep.");
+                var inst = ReadItem(item, byReferent, pendingRefs, shared, doc);
+                if (parent == null) result = inst;
+                else parent.AddChild(inst);
+                var children = item.Elements("Item").ToList();
+                for (int i = children.Count - 1; i >= 0; i--) stack.Push((children[i], inst, depth + 1));
+            }
+            return result!;
+        }
+
         private static RbxInstance ReadItem(XElement item, Dictionary<string, RbxInstance> byReferent,
             List<(RbxInstance, string, string)> pendingRefs, Dictionary<string, byte[]> shared, RbxDocument doc)
         {
             var inst = new RbxInstance((string?)item.Attribute("class") ?? "Folder");
+            if (inst.ClassName.Length > RbxDocument.MaxClassName)
+                throw new FormatException($"A class name is {inst.ClassName.Length} characters long.");
             string? referent = (string?)item.Attribute("referent");
             if (!string.IsNullOrEmpty(referent))
             {
@@ -67,6 +103,8 @@ namespace Omnipotent.Services.OmniBlox.Rbx
                 {
                     string name = (string?)p.Attribute("name") ?? "";
                     if (name.Length == 0) continue;
+                    if (name.Length > RbxDocument.MaxPropertyName)
+                        throw new FormatException($"A property name is {name.Length} characters long.");
                     try
                     {
                         if (p.Name.LocalName == "Ref")
@@ -77,17 +115,17 @@ namespace Omnipotent.Services.OmniBlox.Rbx
                             continue;
                         }
                         var value = ReadValue(p, shared);
+                        if (name == "Source" && value?.Value is string { Length: > RbxDocument.MaxSource } source)
+                            throw new RbxLimitException($"A script's source is {source.Length} characters long.");
                         if (value != null) inst.Properties[name] = value;
                         else doc.UndecodedProperties.Add($"{inst.ClassName}.{name}:{p.Name.LocalName}");
                     }
-                    catch (Exception ex) when (ex is FormatException or OverflowException or InvalidCastException)
+                    catch (Exception ex) when (ex is (FormatException and not RbxLimitException) or OverflowException or InvalidCastException)
                     {
                         doc.UndecodedProperties.Add($"{inst.ClassName}.{name}:{p.Name.LocalName} (malformed)");
                     }
                 }
 
-            foreach (var child in item.Elements("Item"))
-                inst.AddChild(ReadItem(child, byReferent, pendingRefs, shared, doc));
             return inst;
         }
 
@@ -219,8 +257,12 @@ namespace Omnipotent.Services.OmniBlox.Rbx
             F(C(e, "R10")), F(C(e, "R11")), F(C(e, "R12")),
             F(C(e, "R20")), F(C(e, "R21")), F(C(e, "R22")));
 
-        private static List<float> Numbers(string text) =>
-            text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Select(F).ToList();
+        /// <summary>The longest number list read; Roblox's own sequences have at most 20 points. Every number costs a string of its own.</summary>
+        private const int MaxNumbersText = 100_000;
+
+        private static List<float> Numbers(string text) => text.Length > MaxNumbersText
+            ? throw new FormatException($"A number list is {text.Length} characters long.")
+            : text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Select(F).ToList();
     }
 
     /// <summary>Reads either format by sniffing the first bytes.</summary>

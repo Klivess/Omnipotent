@@ -16,11 +16,34 @@ namespace Omnipotent.Services.OmniBlox.Rbx
     /// </summary>
     public static class RbxXmlWriter
     {
-        public static byte[] WriteBytes(RbxDocument doc)
+        /// <summary>
+        /// What the XML of one harvested model may take. The indentation and the property names are repeated for every
+        /// value, so a file of a few kilobytes that passes every limit of the readers can still come out as gigabytes.
+        /// </summary>
+        public const int MaxModelBytes = 256 * 1024 * 1024;
+
+        /// <param name="maxBytes">Refuse the document with a <see cref="FormatException"/> once its XML passes this size.</param>
+        public static byte[] WriteBytes(RbxDocument doc, int maxBytes = int.MaxValue)
         {
-            using var ms = new MemoryStream();
+            using var ms = new LimitedStream(maxBytes);
             Write(doc, ms);
             return ms.ToArray();
+        }
+
+        /// <summary>A memory stream that throws before it grows past its limit.</summary>
+        private sealed class LimitedStream : MemoryStream
+        {
+            private readonly int maxBytes;
+            public LimitedStream(int maxBytes) => this.maxBytes = maxBytes;
+
+            private void Check(int count)
+            {
+                if (Length + count > maxBytes) throw new FormatException($"The model's XML is over {maxBytes / (1024 * 1024)} MB.");
+            }
+
+            public override void Write(byte[] buffer, int offset, int count) { Check(count); base.Write(buffer, offset, count); }
+            public override void Write(ReadOnlySpan<byte> buffer) { Check(buffer.Length); base.Write(buffer); }
+            public override void WriteByte(byte value) { Check(1); base.WriteByte(value); }
         }
 
         public static string WriteString(RbxDocument doc) => Encoding.UTF8.GetString(WriteBytes(doc));
@@ -59,7 +82,7 @@ namespace Omnipotent.Services.OmniBlox.Rbx
             w.WriteElementString("External", "null");
             w.WriteElementString("External", "nil");
 
-            foreach (var root in doc.Roots) WriteItem(w, root, referents, shared);
+            foreach (var root in doc.Roots) WriteTree(w, root, referents, shared);
 
             if (shared.Count > 0)
             {
@@ -77,15 +100,36 @@ namespace Omnipotent.Services.OmniBlox.Rbx
             w.Flush();
         }
 
-        private static void WriteItem(XmlWriter w, RbxInstance inst, Dictionary<RbxInstance, string> referents, Dictionary<string, byte[]> shared)
+        /// <summary>
+        /// An instance and everything under it, with an explicit stack: recursion one frame per level let a deeply
+        /// nested harvested model overflow the stack, which no catch can stop, and take the whole process down.
+        /// </summary>
+        private static void WriteTree(XmlWriter w, RbxInstance root, Dictionary<RbxInstance, string> referents, Dictionary<string, byte[]> shared)
+        {
+            var stack = new Stack<(RbxInstance Inst, int NextChild)>();
+            OpenItem(w, root, referents, shared);
+            stack.Push((root, 0));
+            while (stack.Count > 0)
+            {
+                var (inst, next) = stack.Pop();
+                if (next < inst.Children.Count)
+                {
+                    stack.Push((inst, next + 1));
+                    var child = inst.Children[next];
+                    OpenItem(w, child, referents, shared);
+                    stack.Push((child, 0));
+                }
+                else w.WriteEndElement();
+            }
+        }
+
+        private static void OpenItem(XmlWriter w, RbxInstance inst, Dictionary<RbxInstance, string> referents, Dictionary<string, byte[]> shared)
         {
             w.WriteStartElement("Item");
             w.WriteAttributeString("class", inst.ClassName);
             w.WriteAttributeString("referent", referents[inst]);
             w.WriteStartElement("Properties");
             foreach (var (name, value) in inst.Properties) WriteProperty(w, name, value, referents, shared);
-            w.WriteEndElement();
-            foreach (var child in inst.Children) WriteItem(w, child, referents, shared);
             w.WriteEndElement();
         }
 
