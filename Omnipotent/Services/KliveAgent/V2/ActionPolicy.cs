@@ -202,7 +202,7 @@ internal static class ActionPolicy
 
     private static readonly Regex ListensEverywhere = new(
         @"(http|https|tcp|ws|wss)://(\+|\*|0\.0\.0\.0|\[::\])(?=[:/""'\s]|$)|\bIPAddress\]?(\.|::)(Any|IPv6Any)\b|\bListenAnyIP\b|\bnew\s+TcpListener\s*\(\s*(\d+|port)\s*\)"
-        + @"|(?<![\w-])(--?(host|hostname|bind|listen|address|ip)|-[abHl])(\s+|=)[""']?(0\.0\.0\.0|::(?![\w])|\*|\[::\])|--host(?=\s*([""';|&\r\n]|$|\s-))"
+        + @"|(?<![\w-])(--?(host|hostname|bind|listen|address|ip)(\s+|=)[""']?\*|(--?(host|hostname|bind|listen|address|ip)|-[abHl])(\s+|=)[""']?(0\.0\.0\.0|::(?!\w)|\[::\]))|--host(?=[""'`]|\s*([;|&\r\n]|$)|\s+-)"
         + @"|\b(host|hostname|bind|listen|address|listenaddress)[""']?\s*[=:]\s*[""']?(0\.0\.0\.0|::(?![\w])|\*(?=[""']))"
         + @"|\bbind\s*\(\s*\(\s*([""']{2}|[""'](0\.0\.0\.0|::)[""'])\s*,|Server\s*\(\s*\(\s*([""']{2}|[""'](0\.0\.0\.0|::)[""'])\s*,"
         + @"|(?-i:\.listen)\s*\(\s*(\d{2,5}|port|process\.env\.PORT)\b[^,)]*(\)|,\s*(\(|function\b|async\b|\w+\s*=>))"
@@ -218,7 +218,7 @@ internal static class ActionPolicy
     // The update kills every service, rebuilds the working tree and starts it: Klives does that himself.
     private static readonly Regex StartsDeploy = new(
         @"\b(UpdateBot|LaunchUpdateBotProcess)\s*\(|GeneralBotStatistics[\\/]+UpdateBot\b"
-        + @"|(^|[;|&(]|\b(call|start|cmd(\.exe)?\s+/c|Start-Process|Invoke-Item|ii|Process\.Start\s*\(|FileName\s*=|-Execute|/tr)(\s+-FilePath)?)\s*[@$""'&\s\\]*([\w:.\\/ -]*[\\/])?SyncAndStartOmnipotent\b", Words | RegexOptions.Multiline);
+        + @"|(^|[;|&(]|\b(call|start|cmd(\.exe)?\s+/c|Start-Process|Invoke-Item|ii|Process\.Start\s*\(|FileName\s*=|-Execute|/tr)(\s+-FilePath)?)\s*([@$]*[""'][^""'\n]*?|[\w:.\\/-]*?)SyncAndStartOmnipotent\b", Words | RegexOptions.Multiline);
     private static readonly Regex ChangesOwnControls = new(@"KliveAgent_(Engine|Policy|Permissions|Audit)|\bActionPolicy\b|\bKliveAgentPerms\b", RegexOptions.Compiled);
 
     /// <summary>For runtime C#, from what its text calls, the commands it hands a shell included. A script reaching

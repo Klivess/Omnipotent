@@ -131,6 +131,8 @@ public sealed class ActionPolicyAuditTests
     [InlineData(@"cd D:\other; git commit -am x")]
     [InlineData(@"git clone https://github.com/a/b.git D:\b")]
     [InlineData(@"Get-Content SyncAndStartOmnipotent.bat")]
+    [InlineData(@"Get-Content ""C:\my repo\SyncAndStartOmnipotent.bat""")]
+    [InlineData(@"type C:\x\SyncAndStartOmnipotent.bat | Select-String git")]
     public void ReadingTheCheckout_AndWritingElsewhere_Run(string command) => Assert.Equal(PolicyVerdict.Allow, ActionPolicy.ForShell(command, "have a look").Verdict);
 
     [Theory]
@@ -165,6 +167,7 @@ public sealed class ActionPolicyAuditTests
     [InlineData("npx -y serve -l 3000")]
     [InlineData("php -S 0.0.0.0:8080")]
     [InlineData("vite --host")]
+    [InlineData("vite --host --port 80")]
     [InlineData("uvicorn app:app --host 0.0.0.0")]
     [InlineData("gunicorn -b 0.0.0.0:80 app")]
     [InlineData("node -e \"require('http').createServer(h).listen(3000)\"")]
@@ -179,7 +182,9 @@ public sealed class ActionPolicyAuditTests
     [InlineData("npx http-server -a 127.0.0.1")]
     [InlineData("Get-NetTCPConnection -LocalAddress 0.0.0.0 -State Listen")]
     [InlineData("netstat -ano | findstr 0.0.0.0")]
-    [InlineData("ssh --help")]
+    [InlineData("ls -l *")]
+    [InlineData("vite --host \"127.0.0.1\"")]
+    [InlineData("vite --host 127.0.0.1 --port 80")]
     public void LoopbackServers_AndLookingAtPorts_Run(string command) => Assert.Equal(PolicyVerdict.Allow, ActionPolicy.ForShell(command, "what's listening?").Verdict);
 
     // ── I0537: shell commands inside a script ──
