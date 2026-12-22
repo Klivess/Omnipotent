@@ -56,6 +56,20 @@ class TypedText(unittest.TestCase):
         digest = hashlib.sha256(b"pw").hexdigest()
         self.assertTrue(inspect.typed_landed("", "pw", None, expected_hash=digest, expected_length=2)["landed"])
 
+    def test_a_secret_typed_again_over_itself_lands(self):
+        def verdict(before, after, selection, typed):
+            digest = hashlib.sha256(typed.encode("utf-8")).hexdigest()
+            return inspect.typed_landed(before, after, selection, expected_hash=digest, expected_length=len(typed))
+        for before, after, selection, typed in (
+                ("hunter22", "hunter22", [0, 8], "hunter22"), ("hunter22", "hunter22", [6, 8], "22"),
+                ("hunter22", "pw", [0, 8], "pw"), ("10", "110", [0, 0], "1")):
+            self.assertTrue(verdict(before, after, selection, typed)["landed"])
+            self.assertTrue(verdict(before, after, selection, typed)["exact"])
+        for before, after, selection, typed in (
+                ("10", "10", [2, 2], "1"), ("10", "10", None, "1"), ("hunter22", "hunter22", [0, 8], "hunter23"),
+                ("hunter22", "hunter22", [8, 8], "hunter22"), ("hunter22", "hunter22", [0, 9], "hunter22")):
+            self.assertFalse(verdict(before, after, selection, typed)["landed"])
+
 
 class Keys(unittest.TestCase):
     def events(self, chord):

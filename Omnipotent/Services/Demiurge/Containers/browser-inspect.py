@@ -3560,7 +3560,14 @@ def typed_landed(before, after, selection, expected=None, expected_hash=None, ex
                    if hashlib.sha256(value[i:i + length].encode("utf-8")).hexdigest() == expected_hash)
     found = after != before and (occurrences(after) > occurrences(before) or (
         (selected or len(after) == length) and occurrences(after) > 0))
-    return {"landed": found, "exact": found and len(after) == len(before) + length, "reformatted": False}
+    # A selection replaced by the same text (a password typed again over itself) changes nothing, so
+    # the exact result is checked in place, as it is for plain text.
+    replaced = (isinstance(start, int) and isinstance(end, int) and 0 <= start <= end <= len(before)
+                and len(after) == len(before) - (end - start) + length
+                and after[:start] == before[:start] and after[start + length:] == before[end:]
+                and hashlib.sha256(after[start:start + length].encode("utf-8")).hexdigest() == expected_hash)
+    return {"landed": found or replaced,
+            "exact": replaced or (found and len(after) == len(before) + length), "reformatted": False}
 
 
 def do_receipt(payload):
