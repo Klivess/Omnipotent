@@ -86,7 +86,7 @@ public sealed class KliveAgentServiceTools
         var tool = OmniToolRegistry.Shared.GetTool(toolName);
         if (tool == null) return false;
 
-        var opName = ReadString(argumentsJson, "op");
+        var opName = OpOf(argumentsJson);
         if (string.IsNullOrEmpty(opName)) return false;
 
         var resolved = tool.Operations.FirstOrDefault(o =>
@@ -115,12 +115,16 @@ public sealed class KliveAgentServiceTools
 
         var tool = OmniToolRegistry.Shared.GetTool(toolName);
         if (tool == null) return false;
-        var opName = ReadString(argumentsJson, "op");
+        var opName = OpOf(argumentsJson);
         var resolved = tool.Operations.FirstOrDefault(o => string.Equals(o.Op, opName, StringComparison.OrdinalIgnoreCase));
         return resolved?.Destructive ?? tool.Operations.Any(o => o.Destructive);
     }
 
-    private static string? ReadString(string? json, string property)
+    /// <summary>The operation a dedicated service tool's call names, under any name the invoker takes it by.</summary>
+    internal static string? OpOf(string? json) =>
+        ReadString(json, "op") ?? ReadString(json, "operation") ?? ReadString(json, "action");
+
+    internal static string? ReadString(string? json, string property)
     {
         if (string.IsNullOrWhiteSpace(json)) return null;
         try
@@ -336,7 +340,7 @@ public sealed class KliveAgentServiceTools
                 : PolicyDecision.Allowed;
         }
         var operation = tool != OmniToolCatalog.UniversalServiceTool
-            ? OmniToolRegistry.Shared.FindOnTool(tool, ReadString(argumentsJson, "op") ?? "")
+            ? OmniToolRegistry.Shared.FindOnTool(tool, OpOf(argumentsJson) ?? "")
             : string.Equals(ReadString(argumentsJson, "op"), "call", StringComparison.OrdinalIgnoreCase)
                 ? OmniToolRegistry.Shared.FindOnService(ReadString(argumentsJson, "service") ?? "", ReadString(argumentsJson, "method") ?? "")
                 : null;

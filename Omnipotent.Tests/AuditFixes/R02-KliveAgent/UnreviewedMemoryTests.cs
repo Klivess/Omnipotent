@@ -51,6 +51,7 @@ public class UnreviewedMemoryTests
         { "run_powershell", new { script = "try { iwr http://127.0.0.1:9/ -TimeoutSec 1 } catch { 'none' }" } },
         { "wait_for", new { check = "await WebFetch('https://example.test/page'); 'seen'", until = "contains", target = "seen" } },
         { "search_knowledge", new { query = "backups" } },
+        { "omni_api", new { method = "POST", path = "/omniscience/workspace/search", body = new { text = "backups" } } },
         { "execute_js", new { code = "try { await Route('GET', '/klivechat/rooms/messages') } catch (e) { Log('none') }" } },
         { "execute_js", new { code = "const names = ['Klive' + 'BotDis' + 'cord']; const bot = GetService(names[0]); Log('looked')" } },
         { "wait_for", new { check = "GetService('KliveBot' + 'Discord'); 'seen'", until = "contains", target = "seen" } },
@@ -170,6 +171,15 @@ public class UnreviewedMemoryTests
     [Theory]
     [InlineData("omni_api", """{"method":"GET","path":"/klivechat/rooms/messages"}""", true)]
     [InlineData("omni_api", """{"method":"GET","path":"/api/omnitrader/deployments"}""", false)]
+    [InlineData("omni_api", """{"method":"POST","path":"/omniscience/workspace/search","body":{"q":"backups"}}""", true)]
+    [InlineData("omni_api", """{"path":"/klivechat/rooms/messages"}""", true)]
+    [InlineData("omni_api", """{'method':'POST','path':'/omniscience/persons/ask',}""", true)]   // the client reads this too
+    [InlineData("omni_api", """{"method":"POST","path":"/api/omnitrader/deployments/start"}""", false)]
+    [InlineData("start_background_tool", """{"tool":"omni_api","arguments":{"method":"POST","path":"/omniscience/workspace/search"}}""", true)]
+    [InlineData("start_background_tool", """{"tool":"omni_api","arguments":{"method":"POST","path":"/api/omnitrader/deployments/start"}}""", false)]
+    [InlineData("omnitrader_data", """{"op":"news"}""", true)]
+    [InlineData("omnitrader_data", """{"operation":"news"}""", true)]
+    [InlineData("omnitrader_data", """{"op":"quote","symbols":"BTCUSDT"}""", false)]
     [InlineData("omniservice", """{"op":"list"}""", false)]
     [InlineData("run_powershell", """{"script":"Get-PSDrive C"}""", false)]
     [InlineData("run_bash", """{"script":"curl -s https://example.test"}""", true)]
@@ -189,6 +199,16 @@ public class UnreviewedMemoryTests
     [InlineData("execute_js", """{"code":"try { Log('web message') } catch (e) { Log(e.message + e.Message) }"}""", false)]
     [InlineData("wait_for", """{"check":"(await Route('GET', '/klivechat/rooms')).Text","until":"change"}""", true)]
     public void WhatBringsOutsideText(string tool, string args, bool outside) => Assert.Equal(outside, KliveAgentOutsideContent.BringsOutsideText(tool, args));
+
+    /// <summary>The invoker takes "operation" and "action" for "op", so the call is judged by the operation that runs.</summary>
+    [Theory]
+    [InlineData("""{"operation":"news"}""", true)]
+    [InlineData("""{"action":"quote"}""", true)]
+    [InlineData("""{"operation":"alert_set"}""", false)]
+    [InlineData("""{"op":"alert_set","action":"news"}""", false)]
+    [InlineData("{}", false)]
+    public void AServiceCall_IsJudgedByTheOperationThatRuns(string args, bool onlyReads) =>
+        Assert.Equal(onlyReads, KliveAgentServiceTools.IsParallelSafe("omnitrader_data", args));
 
     // ── What a script starts is not the script ──
 

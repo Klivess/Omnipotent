@@ -978,7 +978,7 @@ namespace Omnipotent.Services.KliveAgent
                 if (bridge == null)
                     return $"'{toolName}' is unavailable: the agent is still starting up. Try again in a moment.";
                 if (globals.ReadOutside && toolName == ServiceTools.OmniToolCatalog.UniversalApiTool
-                    && KliveAgentOutsideContent.IsMemoryAddRoute(KliveAgentOutsideContent.ReadString(argsJson, "method"), KliveAgentOutsideContent.ReadString(argsJson, "path")))
+                    && KliveAgentOutsideContent.IsMemoryAddRoute(KliveAgentServiceTools.ReadString(argsJson, "method"), KliveAgentServiceTools.ReadString(argsJson, "path")))
                     return KliveAgentOutsideContent.SaveItYourself;
                 // Route and service results can carry a decrypted value (/accounts/secret's "value", a settings
                 // getter); the formatter only redacts fields named like credentials.

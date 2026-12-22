@@ -200,14 +200,14 @@ internal static class KliveAgentOutsideContent
         if (tool.StartsWith("computer_", StringComparison.Ordinal)) return IsScreenReadingTool(tool);
         if (tool is "run_powershell" or "run_bash") return FetchesFromTheWeb.IsMatch(ReadString(argsJson, "script") ?? ReadString(argsJson, "command") ?? "");
         if (tool is "execute_js" or "wait_for") return ScriptBringsOutsideText(ReadString(argsJson, tool == "wait_for" ? "check" : "code"));
+        string Arg(string name) => KliveAgentServiceTools.ReadString(argsJson, name) ?? "";
+        // Whatever its method: routes that search or read messages are POST too, and a call without one is a GET.
+        if (tool == OmniToolCatalog.UniversalApiTool) return RouteCarriesOutsideText(Arg("path"));
         if (!KliveAgentServiceTools.IsParallelSafe(tool, argsJson)) return false;   // not a service call, or one that changes something
-        string Arg(string name) => ReadString(argsJson, name) ?? "";
-        if (tool == OmniToolCatalog.UniversalApiTool)
-            return RouteCarriesOutsideText(Arg("path"));
         if (tool == OmniToolCatalog.UniversalServiceTool)
             return string.Equals(Arg("op"), "call", StringComparison.OrdinalIgnoreCase)
                    && ServiceCarriesOutsideText(Arg("service"), Arg("method"));
-        return ServiceCarriesOutsideText(tool, Arg("op"));
+        return ServiceCarriesOutsideText(tool, KliveAgentServiceTools.OpOf(argsJson));
     }
 
     /// <summary>Whether a route, or a service and its member, carries text other people wrote, by the sources v2 goes by.</summary>
