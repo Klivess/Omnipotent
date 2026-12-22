@@ -7,6 +7,8 @@ namespace Omnipotent.Services.KliveMultiTool.Tools
 {
     public class YoutubeViewBot : KliveTool
     {
+        internal const int MaxViewCount = 10_000;
+
         public YoutubeViewBot()
         {
             Name = "YoutubeViewBot";
@@ -30,7 +32,7 @@ namespace Omnipotent.Services.KliveMultiTool.Tools
         [KliveFunction("Run View Bot", "Launches N headless Chrome instances to watch the given YouTube URL for 2 minutes each (muted).")]
         public async Task<KliveToolResult> RunViewBot(
             [KliveParam(Description = "Full YouTube video URL (e.g. https://www.youtube.com/watch?v=xxxxx)", Required = true)] string url,
-            [KliveParam(Description = "Number of views to generate", Type = KliveToolParameterType.Int, Min = 1, Required = true)] int viewCount,
+            [KliveParam(Description = "Number of views to generate", Type = KliveToolParameterType.Int, Min = 1, Max = MaxViewCount, Required = true)] int viewCount,
             [KliveParam(Description = "Max parallel instances running at once", Type = KliveToolParameterType.Slider, Min = 1, Max = 20, Step = 1, Required = false, DefaultValue = "5")] int concurrency = 5)
         {
             if (string.IsNullOrWhiteSpace(url) || (!url.Contains("youtube.com") && !url.Contains("youtu.be")))
@@ -39,37 +41,94 @@ namespace Omnipotent.Services.KliveMultiTool.Tools
             if (viewCount < 1)
                 return KliveToolResult.Fail("viewCount must be at least 1.");
 
-            concurrency = Math.Clamp(concurrency, 1, 20);
+            if (viewCount > MaxViewCount)
+                return KliveToolResult.Fail($"viewCount must be at most {MaxViewCount}.");
 
-            _activeInstances = 0;
-            _completedViews = 0;
-            _failedViews = 0;
-            _totalViews = viewCount;
-            ActiveInstances = 0;
-            CompletedViews = 0;
-            FailedViews = 0;
-            Status = $"Running — 0/{viewCount} complete";
+            concurrency = Math.Clamp(concurrency, 1, 20);
 
             await Log($"YoutubeViewBot starting: {viewCount} views, concurrency={concurrency}, url={url}");
 
             var seleniumManager = await Parent.GetSeleniumManager();
-            var cts = JobCancellationToken;
-            var semaphore = new SemaphoreSlim(concurrency, concurrency);
-            var tasks = Enumerable.Range(0, viewCount).Select(i => RunSingleView(url, i, semaphore, (SeleniumMgr)seleniumManager, cts));
-
-            await Task.WhenAll(tasks);
-
-            Status = $"Done — {CompletedViews} succeeded, {FailedViews} failed";
-            await Log(Status);
-            return KliveToolResult.Ok(Status);
+            var summary = await RunViews(viewCount, concurrency,
+                (index, ct) => WatchVideo(url, index, seleniumManager, ct), JobCancellationToken);
+            await Log(summary);
+            return KliveToolResult.Ok(summary);
         }
 
-        private async Task RunSingleView(string url, int index, SemaphoreSlim semaphore, SeleniumMgr seleniumManager, CancellationToken ct)
+        /// <summary>
+        /// Runs <paramref name="watch"/> once per view on at most <paramref name="concurrency"/> workers. Cancelling
+        /// starts no further views, ends the ones under way (counted as neither completed nor failed) and throws.
+        /// </summary>
+        internal async Task<string> RunViews(int viewCount, int concurrency, Func<int, CancellationToken, Task<bool>> watch, CancellationToken ct)
         {
-            await semaphore.WaitAsync();
-            Interlocked.Increment(ref _activeInstances);
-            ActiveInstances = _activeInstances;
+            int succeeded = 0, failed = 0, started = 0;
 
+            lock (_stateLock)
+            {
+                // The observables cover every run in progress; only a run that starts alone clears the last one's.
+                if (_activeRuns++ == 0)
+                {
+                    CompletedViews = 0;
+                    FailedViews = 0;
+                    _totalViews = 0;
+                }
+                _totalViews += viewCount;
+                Status = RunningStatus();
+            }
+
+            async Task Worker()
+            {
+                while (!ct.IsCancellationRequested)
+                {
+                    int index = Interlocked.Increment(ref started) - 1;
+                    if (index >= viewCount) return;
+
+                    lock (_stateLock) ActiveInstances++;
+                    bool? success = null;
+                    try
+                    {
+                        success = await watch(index, ct);
+                    }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+                    finally
+                    {
+                        lock (_stateLock)
+                        {
+                            ActiveInstances--;
+                            if (success == true) { succeeded++; CompletedViews++; }
+                            else if (success == false) { failed++; FailedViews++; }
+                            Status = RunningStatus();
+                        }
+                    }
+                }
+            }
+
+            try
+            {
+                await Task.WhenAll(Enumerable.Range(0, Math.Min(concurrency, viewCount)).Select(_ => Worker()));
+            }
+            finally
+            {
+                lock (_stateLock)
+                {
+                    _activeRuns--;
+                    // A cancelled run's unwatched views no longer count towards what the other runs have left.
+                    _totalViews -= viewCount - succeeded - failed;
+                    Status = _activeRuns > 0
+                        ? RunningStatus()
+                        : $"{(ct.IsCancellationRequested ? "Cancelled" : "Done")} — {CompletedViews} succeeded, {FailedViews} failed";
+                }
+            }
+
+            if (succeeded + failed < viewCount) ct.ThrowIfCancellationRequested();
+            return $"Done — {succeeded} succeeded, {failed} failed";
+        }
+
+        private string RunningStatus() => $"Running — {CompletedViews + FailedViews}/{_totalViews} complete";
+
+        /// <summary>One view in its own Chrome. False when it failed (already logged); throws when cancelled.</summary>
+        private async Task<bool> WatchVideo(string url, int index, SeleniumMgr seleniumManager, CancellationToken ct)
+        {
             SeleniumMgr.SeleniumObject? seleniumObject = null;
             try
             {
@@ -82,6 +141,7 @@ namespace Omnipotent.Services.KliveMultiTool.Tools
                 seleniumObject.AddArgumentToOptions("--disable-blink-features=AutomationControlled");
 
                 var driver = seleniumObject.UseChromeDriver();
+                ct.ThrowIfCancellationRequested();
                 driver.Navigate().GoToUrl(url);
 
                 // Wait for page load then dismiss consent dialogs (EU region)
@@ -94,25 +154,17 @@ namespace Omnipotent.Services.KliveMultiTool.Tools
 
                 // Watch for 2 minutes
                 await Task.Delay(TimeSpan.FromMinutes(2), ct);
-
-                Interlocked.Increment(ref _completedViews);
-                CompletedViews = _completedViews;
+                return true;
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
             {
-                Interlocked.Increment(ref _failedViews);
-                FailedViews = _failedViews;
                 await LogError(ex, $"View instance {index} failed");
+                return false;
             }
             finally
             {
                 if (seleniumObject != null)
                     seleniumManager.StopUsingSeleniumObject(seleniumObject);
-
-                Interlocked.Decrement(ref _activeInstances);
-                ActiveInstances = _activeInstances;
-                Status = $"Running — {_completedViews + _failedViews}/{_totalViews} complete";
-                semaphore.Release();
             }
         }
 
@@ -136,10 +188,9 @@ namespace Omnipotent.Services.KliveMultiTool.Tools
             catch { /* player not ready */ }
         }
 
-        // Thread-safe backing fields for observable properties
-        private int _activeInstances;
-        private int _completedViews;
-        private int _failedViews;
+        // Guards the observables and the fields below, which concurrent views and runs share
+        private readonly object _stateLock = new();
+        private int _activeRuns;
         private int _totalViews;
     }
 }

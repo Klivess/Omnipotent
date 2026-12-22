@@ -275,7 +275,7 @@ namespace Omnipotent.Services.KliveMultiTool
 
         // ── Invocation ──
 
-        private async Task RunJobAsync(KliveToolJob job, KliveToolFunctionDescriptor descriptor, Dictionary<string, string> inputs)
+        internal async Task RunJobAsync(KliveToolJob job, KliveToolFunctionDescriptor descriptor, Dictionary<string, string> inputs)
         {
             try
             {
@@ -301,7 +301,6 @@ namespace Omnipotent.Services.KliveMultiTool
             {
                 if (!job.EndTime.HasValue)
                     job.EndTime = DateTime.UtcNow;
-                descriptor.OwnerTool.SetCancellationToken(CancellationToken.None);
             }
         }
 
