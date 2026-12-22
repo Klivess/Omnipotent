@@ -70,9 +70,8 @@ namespace Omnipotent.Services.OmniStartupManager
                 //Now, make prereq files
                 foreach (string file in files)
                 {
-                    if (File.Exists(OmniPaths.GetPath(file)) == false)
+                    if (CreateEmptyFileIfMissing(OmniPaths.GetPath(file)))
                     {
-                        File.Create(file);
                         filesCreated++;
                     }
                 }
@@ -99,6 +98,23 @@ namespace Omnipotent.Services.OmniStartupManager
 
             //When ALL startup tasks are done.
             this.TerminateService();
+        }
+
+        /// <summary>Creates the file and closes it again, so the service that owns it can open it straight away.</summary>
+        /// <returns>False if the file was already there; it is then left as it is.</returns>
+        internal static bool CreateEmptyFileIfMissing(string path)
+        {
+            if (File.Exists(path)) return false;
+            try
+            {
+                // CreateNew: boot only waits 30 s for this service, so the owner may write the file first.
+                using var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write);
+                return true;
+            }
+            catch (IOException) when (File.Exists(path))
+            {
+                return false;
+            }
         }
     }
 }
