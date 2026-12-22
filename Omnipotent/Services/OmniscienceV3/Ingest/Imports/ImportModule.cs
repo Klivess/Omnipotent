@@ -5,6 +5,7 @@ using Omnipotent.Services.OmniscienceV3.Ingest.Media;
 using Omnipotent.Services.OmniscienceV3.Kernel;
 using Omnipotent.Services.OmniscienceV3.Kernel.Jobs;
 using Omnipotent.Services.OmniscienceV3.Kernel.Modules;
+using Omnipotent.Services.OmniscienceV3.Storage.Sqlite;
 
 namespace Omnipotent.Services.OmniscienceV3.Ingest.Imports
 {
@@ -113,8 +114,9 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest.Imports
         /// </summary>
         private async Task<object> ScanInboxAsync(CancellationToken ct)
         {
+            int interrupted = await CloseInterruptedCommitsAsync(ct).ConfigureAwait(false);
             var dir = new DirectoryInfo(InboxPath);
-            if (!dir.Exists) return new { queued = 0 };
+            if (!dir.Exists) return new { queued = 0, interrupted };
             long now = Context.Clock.NowMs;
             int queued = 0;
             foreach (var entry in dir.EnumerateFileSystemInfos())
@@ -127,7 +129,20 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest.Imports
                 await EnqueueAsync(PreviewKind, new ImportJobPayload(entry.Name), ct).ConfigureAwait(false);
                 queued++;
             }
-            return new { queued };
+            return new { queued, interrupted };
+        }
+
+        /// <summary>
+        /// A commit cut off by a crash on its last attempt is dead-lettered without running its own failure handling,
+        /// so its ledger row would say "running" for ever. With no commit queued or running, no row can be.
+        /// </summary>
+        private async Task<int> CloseInterruptedCommitsAsync(CancellationToken ct)
+        {
+            foreach (string state in new[] { JobStates.Queued, JobStates.Leased })
+                if (Context.Jobs.Query(new JobQuery { ModuleId = ModuleId, Kind = CommitKind, State = state, Limit = 1 }).Items.Count > 0) return 0;
+            return await Context.Stores.Corpus.WriteAsync((c, tx) => c.Exec(tx,
+                "UPDATE import_ledger SET state='failed', error=$e WHERE state='running'",
+                ("$e", "The import was interrupted before it finished. Commit it again: what was already written is skipped.")), ct).ConfigureAwait(false);
         }
 
         public Task<long> EnqueueAsync(string kind, ImportJobPayload payload, CancellationToken ct)
@@ -135,8 +150,10 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest.Imports
             if (kind is not (PreviewKind or CommitKind)) throw new ArgumentException($"Unknown import job '{kind}'.", nameof(kind));
             ResolveInboxEntry(payload.Name);
             var job = Job(kind, "import", payload.Name, priority: kind == PreviewKind ? 20 : 40, payloadJson: JsonSerializer.Serialize(payload, KernelJson.Options));
-            // A failed import is retried by Klives once he has fixed what it complained about, not by a timer.
-            return Context.Jobs.EnqueueAsync(job with { MaxAttempts = 1 }, ct);
+            // A failed import is retried by Klives once he has fixed what it complained about, not by a timer: every
+            // failure is permanent (ExecuteAsync). The second attempt is only for a run the service was killed during,
+            // which startup recovery requeues once; a commit skips what it already wrote.
+            return Context.Jobs.EnqueueAsync(job with { MaxAttempts = 2 }, ct);
         }
 
         public override async Task<string?> ExecuteAsync(JobContext job)
@@ -171,6 +188,11 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest.Imports
             catch (Exception ex) when (ex is ImportDecisionNeededException or InvalidDataException or FileNotFoundException or JsonException or TimeZoneNotFoundException or ArgumentException)
             {
                 // Wrong input, or a decision only Klives can make: retrying the same job cannot help.
+                throw new JobFailureException(ErrorClass.Permanent, ex.Message, ex);
+            }
+            catch (Exception ex) when (ex is not (OperationCanceledException or JobFailureException))
+            {
+                // Any other failure waits for Klives too (see EnqueueAsync): the spare attempt is for a crash only.
                 throw new JobFailureException(ErrorClass.Permanent, ex.Message, ex);
             }
         }

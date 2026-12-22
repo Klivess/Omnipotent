@@ -24,6 +24,8 @@ namespace Omnipotent.Services.OmniscienceV3.Api
     /// with 1008 and simply reconnects with its cursor.</item>
     /// <item><b>Liveness:</b> a <c>stream.ping</c> frame every 25 s carries the cursor, so a client filtering to rare
     /// topics still advances it.</item>
+    /// <item><b>Access:</b> each topic's permission is asked again every 30 s, and a connection is closed after an
+    /// hour so the client reconnects and is authenticated afresh: a revoked grant or session stops the stream.</item>
     /// </list>
     /// Frames: <c>{"id":N,"at":ms,"topic":"…","payload":{…}}</c>.
     /// </summary>
@@ -32,21 +34,25 @@ namespace Omnipotent.Services.OmniscienceV3.Api
         public const string ResetTopic = "stream.reset";
         public const string PingTopic = "stream.ping";
         private const int ReplayPage = 1000;
+        private const long PermissionRecheckMs = 30_000;
 
         private readonly EventHub events;
         private readonly IClock clock;
         private readonly Action<string, Exception?> logError;
         private readonly TimeSpan heartbeat;
         private readonly int queueCapacity;
+        private readonly TimeSpan maxLifetime;
         private int connections;
 
-        public LiveStreamHub(EventHub events, IClock clock, Action<string, Exception?> logError, TimeSpan? heartbeat = null, int queueCapacity = 2000)
+        public LiveStreamHub(EventHub events, IClock clock, Action<string, Exception?> logError, TimeSpan? heartbeat = null, int queueCapacity = 2000,
+            TimeSpan? maxLifetime = null)
         {
             this.events = events;
             this.clock = clock;
             this.logError = logError;
             this.heartbeat = heartbeat ?? TimeSpan.FromSeconds(25);
             this.queueCapacity = Math.Max(16, queueCapacity);
+            this.maxLifetime = maxLifetime ?? TimeSpan.FromHours(1);
         }
 
         public int Connections => Volatile.Read(ref connections);
@@ -75,7 +81,7 @@ namespace Omnipotent.Services.OmniscienceV3.Api
             return (since, null);
         }
 
-        /// <param name="maySee">The caller's per-topic read permission (evaluated once per topic per connection).</param>
+        /// <param name="maySee">The caller's per-topic read permission, asked again every 30 s so a revoked grant stops the topic.</param>
         public async Task HandleAsync(WebSocket socket, NameValueCollection query, Func<string, bool> maySee, CancellationToken stopping)
         {
             Interlocked.Increment(ref connections);
@@ -86,12 +92,21 @@ namespace Omnipotent.Services.OmniscienceV3.Api
         private async Task RunAsync(WebSocket socket, NameValueCollection query, Func<string, bool> maySee, CancellationToken stopping)
         {
             var prefixes = ParseTopics(query["topics"]);
-            var permitted = new ConcurrentDictionary<string, bool>(StringComparer.Ordinal);
-            bool Wants(string topic) => MatchesPrefixes(topic, prefixes) && permitted.GetOrAdd(topic, maySee);
+            var permitted = new ConcurrentDictionary<string, (bool Allowed, long AtMs)>(StringComparer.Ordinal);
+            bool Wants(string topic)
+            {
+                if (!MatchesPrefixes(topic, prefixes)) return false;
+                long now = clock.NowMs;
+                if (permitted.TryGetValue(topic, out var known) && now - known.AtMs < PermissionRecheckMs) return known.Allowed;
+                bool allowed = maySee(topic);
+                permitted[topic] = (allowed, now);
+                return allowed;
+            }
 
             // Sends (events, pings) stop on sendCts; the receive loop has its own token so a graceful close
             // handshake can still complete after sending has stopped.
             using var sendCts = CancellationTokenSource.CreateLinkedTokenSource(stopping);
+            sendCts.CancelAfter(maxLifetime); // closed normally; the client reconnects with its cursor
             using var receiveCts = new CancellationTokenSource();
             using var sendLock = new SemaphoreSlim(1, 1);
             var cursor = new CursorBox();

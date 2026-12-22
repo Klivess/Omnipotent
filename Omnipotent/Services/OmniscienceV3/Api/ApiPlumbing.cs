@@ -265,6 +265,21 @@ namespace Omnipotent.Services.OmniscienceV3.Api
             this.logError = logError;
         }
 
+        /// <summary>
+        /// The caller's profile as it stands now: null once it is deleted or the session it came in with has ended.
+        /// Profile changes swap in a new object, so a profile captured when a long-lived connection opened keeps its
+        /// old grants.
+        /// </summary>
+        public Omnipotent.Profiles.KMProfileManager.KMProfile? CurrentProfile(Omnipotent.Profiles.KMProfileManager.KMProfile? captured, string? credential)
+        {
+            if (captured == null) return null;
+            var manager = activeServices().OfType<Omnipotent.Profiles.KMProfileManager>().FirstOrDefault();
+            if (manager is not { IsLoaded: true }) return captured;
+            return Omnipotent.Profiles.Credentials.ProfileCredentials.IsSessionToken(Omnipotent.Profiles.Credentials.ProfileCredentials.NormalizeCredential(credential))
+                ? manager.Authenticate(credential, touch: false).Profile
+                : manager.GetProfileByIDFast(captured.UserID);
+        }
+
         /// <summary>"GET /omniscience/v3/status"-style keys of everything registered so far.</summary>
         public IReadOnlyCollection<string> Registered => registered.Keys.OrderBy(k => k, StringComparer.Ordinal).ToList();
 

@@ -38,10 +38,12 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest
         private readonly Dictionary<string, IdentityState> identities = new(StringComparer.Ordinal);
         private readonly Dictionary<string, List<NameInterval>> names = new(StringComparer.Ordinal);
         private readonly Dictionary<string, (string? Hash, long From)> avatars = new(StringComparer.Ordinal);
-        private readonly HashSet<string> conversations = new(StringComparer.Ordinal);
+        // Each conversation met in this batch, with the server it was resolved to the first time.
+        private readonly Dictionary<string, string?> conversations = new(StringComparer.Ordinal);
         private readonly HashSet<string> guilds = new(StringComparer.Ordinal);
         private readonly HashSet<string> members = new(StringComparer.Ordinal);
         private readonly Dictionary<string, long> lastMessage = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, long> lastGuildMessage = new(StringComparer.Ordinal);
         private readonly PreparedStatement findMessage, insertMessage, insertVersion, insertMention, insertEmbed, insertSticker, insertPoll,
             insertAttachment, insertReaction, upsertReactionCount, findIdentity, insertIdentity, findCanonical;
         private IngestStats stats = new();
@@ -188,6 +190,7 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest
             }
 
             if (!lastMessage.TryGetValue(conversationId, out long last) || m.SentAtMs > last) lastMessage[conversationId] = m.SentAtMs;
+            if (guildId != null && (!lastGuildMessage.TryGetValue(guildId, out long lastInGuild) || m.SentAtMs > lastInGuild)) lastGuildMessage[guildId] = m.SentAtMs;
             return true;
         }
 
@@ -204,6 +207,10 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest
             foreach (var (conversation, last) in lastMessage)
                 c.Exec(tx, "UPDATE conversations SET last_message_ms=MAX(COALESCE(last_message_ms,0),$t) WHERE conversation_id=$c", ("$t", last), ("$c", conversation));
             lastMessage.Clear();
+            // A server's last activity is its latest message, not when it was found or renamed.
+            foreach (var (guild, last) in lastGuildMessage)
+                c.Exec(tx, "UPDATE guilds SET last_seen_ms=MAX(COALESCE(last_seen_ms,0),$t) WHERE guild_id=$g", ("$t", last), ("$g", guild));
+            lastGuildMessage.Clear();
             return stats;
         }
 
@@ -619,7 +626,8 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest
             string platform = cv.Platform.Trim().ToLowerInvariant();
             string id = CorpusIds.Conversation(platform, cv.ChannelId);
             string? guildId = string.IsNullOrWhiteSpace(cv.GuildId) ? null : CorpusIds.Guild(platform, cv.GuildId);
-            if (!conversations.Add(id)) return (id, guildId);
+            if (conversations.TryGetValue(id, out string? resolved)) return (id, resolved ?? guildId);
+            conversations[id] = guildId;
 
             if (guildId != null && guilds.Add(guildId)) Guild(guildId, platform, NullIfBlank(cv.GuildName), atMs);
 
@@ -638,8 +646,17 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest
                 stats += new IngestStats { NewConversations = 1 };
                 return (id, guildId);
             }
+            conversations[id] = cur.Guild ?? guildId;
 
-            bool retitled = title != null && title != cur.Title;
+            // The new title holds from when it was seen; an older sighting (an old export) cannot rename the conversation
+            // backwards: it is kept as history only.
+            long renamedAt = cv.ObservedAtMs ?? atMs;
+            bool retitled = false;
+            if (title != null && title != cur.Title)
+            {
+                if (cur.Title == null || renamedAt > (CurrentNameFrom("conversation_names", "conversation_id", id) ?? cur.First)) retitled = true;
+                else OlderName("conversation_names", "conversation_id", id, title, renamedAt);
+            }
             // A vague kind gives way to a specific one, and a DM that gained people is a group (F402).
             bool kindLearned = cv.Kind != cur.Kind && !ConversationKinds.IsVague(cv.Kind)
                                && (ConversationKinds.IsVague(cur.Kind) || (cur.Kind == ConversationKinds.Dm && cv.Kind == ConversationKinds.GroupDm));
@@ -651,16 +668,11 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest
                     UPDATE conversations SET title=COALESCE($t, title), kind=$k, guild_id=COALESCE(guild_id, $g),
                         parent_conversation_id=COALESCE(parent_conversation_id, $par)
                     WHERE conversation_id=$id
-                    """, ("$t", title), ("$k", kindLearned ? cv.Kind : cur.Kind), ("$g", guildId), ("$par", parent), ("$id", id));
+                    """, ("$t", retitled ? title : null), ("$k", kindLearned ? cv.Kind : cur.Kind), ("$g", guildId), ("$par", parent), ("$id", id));
                 if (retitled)
                 {
-                    // The new title holds from when it was seen; an older message cannot rename the conversation backwards.
-                    long renamedAt = cv.ObservedAtMs ?? atMs;
-                    if (cur.Title == null || renamedAt > cur.First)
-                    {
-                        c.Exec(tx, "UPDATE conversation_names SET valid_to_ms=$n WHERE conversation_id=$id AND valid_to_ms IS NULL AND valid_from_ms < $n", ("$n", renamedAt), ("$id", id));
-                        c.Exec(tx, "INSERT OR IGNORE INTO conversation_names(conversation_id, name, valid_from_ms) VALUES($id,$n,$f)", ("$id", id), ("$n", title), ("$f", renamedAt));
-                    }
+                    c.Exec(tx, "UPDATE conversation_names SET valid_to_ms=$n WHERE conversation_id=$id AND valid_to_ms IS NULL AND valid_from_ms < $n", ("$n", renamedAt), ("$id", id));
+                    c.Exec(tx, "INSERT OR IGNORE INTO conversation_names(conversation_id, name, valid_from_ms) VALUES($id,$n,$f)", ("$id", id), ("$n", title), ("$f", renamedAt));
                 }
                 Change(ChangeKinds.ConversationUpsert, id, null, id);
             }
@@ -677,6 +689,11 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest
                 if (name != null) c.Exec(tx, "INSERT OR IGNORE INTO guild_names(guild_id, name, valid_from_ms) VALUES($g,$n,$t)", ("$g", guildId), ("$n", name), ("$t", atMs));
                 Change(ChangeKinds.GuildUpsert, guildId, null, null);
             }
+            else if (name != null && name != cur.Name && cur.Name != null && atMs <= (CurrentNameFrom("guild_names", "guild_id", guildId) ?? long.MinValue))
+            {
+                // Seen under this name before the current one began (an old export): history only, never a rename.
+                OlderName("guild_names", "guild_id", guildId, name, atMs);
+            }
             else if (name != null && name != cur.Name)
             {
                 c.Exec(tx, "UPDATE guilds SET name=$n, last_seen_ms=MAX(last_seen_ms,$t) WHERE guild_id=$g", ("$n", name), ("$t", atMs), ("$g", guildId));
@@ -684,6 +701,29 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest
                 c.Exec(tx, "INSERT OR IGNORE INTO guild_names(guild_id, name, valid_from_ms) VALUES($g,$n,$t)", ("$g", guildId), ("$n", name), ("$t", atMs));
                 Change(ChangeKinds.GuildUpsert, guildId, null, null);
             }
+        }
+
+        /// <summary>When the open (current) name of a conversation or server began; null when none is recorded.</summary>
+        private long? CurrentNameFrom(string table, string key, string id) =>
+            c.Scalar<long?>(tx, $"SELECT MAX(valid_from_ms) FROM {table} WHERE {key}=$id AND valid_to_ms IS NULL", ("$id", id));
+
+        /// <summary>
+        /// A name seen at <paramref name="atMs"/>, before the current name began. Where no known name covers that time it
+        /// is recorded as a closed interval up to the next known name (or that name's start is moved back when it is the
+        /// same); a time some other name already covers is left alone rather than guessed at.
+        /// </summary>
+        private void OlderName(string table, string key, string id, string name, long atMs)
+        {
+            bool covered = c.Scalar<long>(tx, $"SELECT COUNT(*) FROM {table} WHERE {key}=$id AND valid_from_ms <= $t AND (valid_to_ms IS NULL OR valid_to_ms > $t)",
+                ("$id", id), ("$t", atMs)) > 0;
+            if (covered) return;
+            var next = c.Query(tx, $"SELECT name, valid_from_ms FROM {table} WHERE {key}=$id AND valid_from_ms > $t ORDER BY valid_from_ms LIMIT 1",
+                r => (Found: true, Name: r.GetString(0), From: r.GetInt64(1)), ("$id", id), ("$t", atMs)).FirstOrDefault();
+            if (!next.Found) return;
+            if (next.Name == name)
+                c.Exec(tx, $"UPDATE OR IGNORE {table} SET valid_from_ms=$t WHERE {key}=$id AND valid_from_ms=$f", ("$t", atMs), ("$id", id), ("$f", next.From));
+            else
+                c.Exec(tx, $"INSERT OR IGNORE INTO {table}({key}, name, valid_from_ms, valid_to_ms) VALUES($id,$n,$t,$f)", ("$id", id), ("$n", name), ("$t", atMs), ("$f", next.From));
         }
 
         private void Member(string conversationId, string identityId, long atMs)

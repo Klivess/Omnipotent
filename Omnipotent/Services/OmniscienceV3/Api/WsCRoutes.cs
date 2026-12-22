@@ -61,6 +61,10 @@ namespace Omnipotent.Services.OmniscienceV3.Api
     {
         private readonly V3Host host;
         private readonly RouteRegistrar registrar;
+        // "Written in" answers by filter, so the pages of one directory listing do not each re-read every day's rollup.
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (Storage.OmniscienceStores Stores, long AtTick, string Ids, int Count)> wroteIn =
+            new(StringComparer.Ordinal);
+        private const long WroteInTtlMs = 60_000;
 
         public WsCRoutes(V3Host host, RouteRegistrar registrar)
         {
@@ -240,11 +244,11 @@ namespace Omnipotent.Services.OmniscienceV3.Api
             if (guilds.Count > 0 || conversations.Count > 0)
             {
                 // Who has written in any of these places: the daily rollups already name them, so no message is read.
-                var there = WroteIn(rt.Stores, guilds, conversations);
-                if (there.Count == 0) return new DirectoryPageDto(Array.Empty<ProjectionModule.PersonCardDto>(), null, null);
-                var (list, inArgs) = SqlHelpers.InList(there, "$in");
-                where.Add($"person_id IN ({list})");
-                args.AddRange(inArgs);
+                var (ids, count) = WroteInCached(rt.Stores, guilds, conversations);
+                if (count == 0) return new DirectoryPageDto(Array.Empty<ProjectionModule.PersonCardDto>(), null, null);
+                // One JSON parameter rather than up to 20,000 bound ids.
+                where.Add("person_id IN (SELECT value FROM json_each($in))");
+                args.Add(("$in", ids));
             }
             if (search != null)
             {
@@ -280,6 +284,20 @@ namespace Omnipotent.Services.OmniscienceV3.Api
             var cards = page.Select(p => JsonSerializer.Deserialize<ProjectionModule.PersonCardDto>(p.Card, Kernel.Jobs.KernelJson.Options)!).ToList();
             string? next = rows.Count > limit ? page[^1].Sort + "|" + page[^1].Id : null;
             return new DirectoryPageDto(cards, next, page.Count == 0 ? null : page.Max(p => p.AsOf));
+        }
+
+        private (string Ids, int Count) WroteInCached(Storage.OmniscienceStores stores, IReadOnlyList<string> guilds, IReadOnlyList<string> conversations)
+        {
+            string key = string.Join(',', guilds.Order(StringComparer.Ordinal)) + "|" + string.Join(',', conversations.Order(StringComparer.Ordinal));
+            long now = Environment.TickCount64;
+            if (wroteIn.TryGetValue(key, out var hit) && ReferenceEquals(hit.Stores, stores) && now - hit.AtTick < WroteInTtlMs) return (hit.Ids, hit.Count);
+            var there = WroteIn(stores, guilds, conversations);
+            var entry = (stores, now, JsonSerializer.Serialize(there), there.Count);
+            if (wroteIn.Count >= 32)
+                foreach (var stale in wroteIn.Where(kv => now - kv.Value.AtTick >= WroteInTtlMs || !ReferenceEquals(kv.Value.Stores, stores)).Select(kv => kv.Key).ToList())
+                    wroteIn.TryRemove(stale, out _);
+            if (wroteIn.Count < 64) wroteIn[key] = entry;
+            return (entry.Item3, entry.Item4);
         }
 
         /// <summary>How many people a "has written in" filter names at most (the most active there first).</summary>

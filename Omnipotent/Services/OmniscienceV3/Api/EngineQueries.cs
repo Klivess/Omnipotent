@@ -233,27 +233,40 @@ namespace Omnipotent.Services.OmniscienceV3.Api
                 r => (Key: r.GetString(0), Calls: r.GetInt64(1), Ok: r.GetInt64(2), Prompt: r.GetInt64(3), Cached: r.GetInt64(4),
                       Completion: r.GetInt64(5), First: r.GetInt64OrNull(6), Last: r.GetInt64OrNull(7)), p.ToArray());
 
+            // Each group's latencies are counted per value in one unsorted pass: an open window over the never-pruned table
+            // would otherwise hold every latency ever recorded in memory (a sort in SQLite would too, its temp store is memory).
             var latWhere = new List<string>(where) { "latency_ms IS NOT NULL" };
-            var latencies = c.Query(null, $"SELECT {key} AS k, latency_ms FROM llm_calls {Where(latWhere)} ORDER BY k, latency_ms",
-                    r => (Key: r.GetString(0), Ms: r.GetInt64(1)), p.ToArray())
-                .GroupBy(x => x.Key, StringComparer.Ordinal)
-                .ToDictionary(g => g.Key, g => g.Select(x => x.Ms).ToList(), StringComparer.Ordinal);
+            var latencies = new Dictionary<string, Dictionary<long, long>>(StringComparer.Ordinal);
+            c.Scan(null, $"SELECT {key} AS k, latency_ms FROM llm_calls {Where(latWhere)}", r =>
+            {
+                string k = r.GetString(0);
+                if (!latencies.TryGetValue(k, out var counts)) latencies[k] = counts = new Dictionary<long, long>();
+                long ms = r.GetInt64(1);
+                counts[ms] = counts.GetValueOrDefault(ms) + 1;
+                return true;
+            }, p.ToArray());
 
             var rows = totals.Select(t =>
             {
-                latencies.TryGetValue(t.Key, out var lat);
+                var lat = latencies.TryGetValue(t.Key, out var counts) ? counts.OrderBy(x => x.Key).ToList() : null;
                 return new LlmSummaryRowDto(t.Key, t.Calls, t.Ok, t.Calls - t.Ok, t.Prompt, t.Cached, t.Completion,
-                    t.Prompt > 0 ? Math.Round((double)t.Cached / t.Prompt, 4) : 0, Percentile(lat, 0.50), Percentile(lat, 0.95), t.First, t.Last);
+                    t.Prompt > 0 ? Math.Round((double)t.Cached / t.Prompt, 4) : 0, PercentileOfCounts(lat, 0.50), PercentileOfCounts(lat, 0.95), t.First, t.Last);
             }).ToList();
             return new LlmSummaryDto(f.FromMs, f.ToMs, f.GroupBy, rows);
         }
 
         /// <summary>Nearest-rank percentile of an ascending list.</summary>
-        internal static long? Percentile(IReadOnlyList<long>? sorted, double q)
+        internal static long? Percentile(IReadOnlyList<long>? sorted, double q) =>
+            PercentileOfCounts(sorted?.Select(v => KeyValuePair.Create(v, 1L)).ToList(), q);
+
+        /// <summary>Nearest-rank percentile of values given ascending, each with how often it occurs.</summary>
+        internal static long? PercentileOfCounts(IReadOnlyList<KeyValuePair<long, long>>? sorted, double q)
         {
             if (sorted == null || sorted.Count == 0) return null;
-            int rank = (int)Math.Ceiling(q * sorted.Count);
-            return sorted[Math.Clamp(rank - 1, 0, sorted.Count - 1)];
+            long rank = Math.Max(1, (long)Math.Ceiling(q * sorted.Sum(x => x.Value))), seen = 0;
+            foreach (var (value, count) in sorted)
+                if ((seen += count) >= rank) return value;
+            return sorted[^1].Key;
         }
 
         private static (List<string> Where, List<(string, object?)> Params) LlmWhere(long? from, long? to, string? moduleId, string? workClass)

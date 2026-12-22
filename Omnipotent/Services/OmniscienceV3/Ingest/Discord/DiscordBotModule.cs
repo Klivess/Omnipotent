@@ -59,6 +59,9 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest.Discord
 
         private const int InboxCapacity = 20_000;
         private const int RelayedPerChannel = 200;
+        private const int EditsPerChannel = 1000;
+        /// <summary>How long a relayed copy the channel's history did not return waits for the deletion that explains it.</summary>
+        private const long UnseenCopyMs = 10 * 60_000;
         private static readonly TimeSpan RefusalRecheck = TimeSpan.FromHours(24);
 
         private readonly IBotFeed feed;
@@ -73,6 +76,8 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest.Discord
         private readonly ConcurrentDictionary<string, long> lastEnqueued = new(StringComparer.Ordinal);
         private readonly ConcurrentDictionary<string, ConcurrentQueue<string>> edits = new(StringComparer.Ordinal);
         private readonly ConcurrentDictionary<string, ConcurrentQueue<IngestMessage>> relayed = new(StringComparer.Ordinal);
+        // Deletions that found nothing stored yet (the doorbell's pull had not run): tried again after the next complete pull.
+        private readonly ConcurrentDictionary<string, ConcurrentDictionary<string, long>> pendingDeletes = new(StringComparer.Ordinal);
         private readonly ConcurrentDictionary<string, byte> forbidden = new(StringComparer.Ordinal);
         private readonly CancellationTokenSource stop = new();
         private DiscordBotApi? ownedApi;
@@ -197,7 +202,8 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest.Discord
                         if (!open) return;
                         var batch = new List<(BotEvent Event, long AtMs)>();
                         while (batch.Count < 500 && inbox.Reader.TryRead(out var item)) batch.Add(item);
-                        if (batch.Count > 0) await ApplyAsync(batch, ct).ConfigureAwait(false);
+                        // Not the stop token: this batch has left the inbox, so a stop that cancelled its write would lose it.
+                        if (batch.Count > 0) await ApplyAsync(batch, CancellationToken.None).ConfigureAwait(false);
                     }
 
                     long tick = Environment.TickCount64;
@@ -274,7 +280,12 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest.Discord
                         break;
                     case BotMessageSignal signal:
                         doorbells.AddOrUpdate(signal.ChannelId, 1, (_, g) => g + 1);
-                        if (signal.Edited) edits.GetOrAdd(signal.ChannelId, _ => new ConcurrentQueue<string>()).Enqueue(signal.MessageId);
+                        if (signal.Edited)
+                        {
+                            var changed = edits.GetOrAdd(signal.ChannelId, _ => new ConcurrentQueue<string>());
+                            changed.Enqueue(signal.MessageId);
+                            while (changed.Count > EditsPerChannel && changed.TryDequeue(out _)) { }
+                        }
                         if (signal.Relayed != null)
                         {
                             var kept = relayed.GetOrAdd(signal.ChannelId, _ => new ConcurrentQueue<IngestMessage>());
@@ -295,15 +306,28 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest.Discord
             if (direct.Count > 0)
             {
                 long now = Context.Clock.NowMs;
+                var unmatched = new List<(string ChannelId, string MessageId, long AtMs)>();
                 int wrote = await Context.Stores.Corpus.WriteAsync((c, tx) =>
                 {
+                    unmatched.Clear();
                     using var w = new CorpusWriter(c, tx, Source, SourceKinds.Live, now, Forgotten.Load(Context.Stores.Operator));
                     int n = 0;
-                    foreach (var (e, at) in direct) n += Write(w, e, at);
+                    foreach (var (e, at) in direct)
+                    {
+                        if (e is BotMessagesDeleted deleted)
+                        {
+                            foreach (string id in deleted.MessageIds)
+                                if (w.MessageDeleted(DiscordPayload.Platform, id, at)) n++;
+                                else unmatched.Add((deleted.ChannelId, id, at));
+                            continue;
+                        }
+                        n += Write(w, e, at);
+                    }
                     w.Complete();
                     return n;
                 }, ct).ConfigureAwait(false);
                 Interlocked.Add(ref written, wrote);
+                if (unmatched.Count > 0) await KeepDeletedAsync(unmatched, ct).ConfigureAwait(false);
             }
 
             foreach (string channelId in rung) await RingAsync(channelId, ct).ConfigureAwait(false);
@@ -321,8 +345,6 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest.Discord
                 case BotChannelSeen seen:
                     if (!seen.Removed) w.ConversationSeen(seen.Channel.ToConversation(), at);
                     return 0;
-                case BotMessagesDeleted deleted:
-                    return deleted.MessageIds.Count(id => w.MessageDeleted(DiscordPayload.Platform, id, at));
                 case BotReaction { Kind: BotReactionKind.Added, Actor: { } actor, EmojiKey: { } key } r:
                     // Discord does not say when a reaction was given; this is when it was heard, good to the second.
                     return w.ReactionAdded(DiscordPayload.Platform, r.MessageId, r.ChannelId, actor, key, r.EmojiName, at, TimeQuality.Second) ? 1 : 0;
@@ -355,6 +377,72 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest.Discord
         private static bool LegacyPlausible(long ms) => Storage.Legacy.LegacyTime.IsPlausible(ms);
 
         /// <summary>
+        /// Deletions of messages not stored yet: posted and deleted before the doorbell's pull ran, so Discord will
+        /// never return them. The copy the connection relayed is stored, marked deleted; a deletion with no copy is kept
+        /// and tried again after the channel's next complete pull, which may have stored it meanwhile.
+        /// </summary>
+        private async Task KeepDeletedAsync(List<(string ChannelId, string MessageId, long AtMs)> unmatched, CancellationToken ct)
+        {
+            var copies = new List<IngestMessage>();
+            foreach (var (channelId, messageId, at) in unmatched)
+            {
+                var copy = relayed.TryGetValue(channelId, out var kept) ? kept.LastOrDefault(m => m.PlatformMessageId == messageId) : null;
+                if (copy != null)
+                {
+                    copies.Add(copy with { DeletedAtMs = at });
+                    continue;
+                }
+                var waiting = pendingDeletes.GetOrAdd(channelId, _ => new ConcurrentDictionary<string, long>(StringComparer.Ordinal));
+                if (waiting.Count < RelayedPerChannel) waiting[messageId] = at;
+            }
+            if (copies.Count == 0) return;
+            var stats = await History.WriteRelayedAsync(copies, RelaySource, ct).ConfigureAwait(false);
+            Interlocked.Add(ref written, stats.Inserted + stats.Updated);
+        }
+
+        private async Task ApplyPendingDeletesAsync(string channelId, CancellationToken ct)
+        {
+            if (!pendingDeletes.TryRemove(channelId, out var waiting) || waiting.IsEmpty) return;
+            long now = Context.Clock.NowMs;
+            int wrote = await Context.Stores.Corpus.WriteAsync((c, tx) =>
+            {
+                using var w = new CorpusWriter(c, tx, Source, SourceKinds.Live, now, Forgotten.Load(Context.Stores.Operator));
+                int n = waiting.Count(d => w.MessageDeleted(DiscordPayload.Platform, d.Key, d.Value));
+                w.Complete();
+                return n;
+            }, ct).ConfigureAwait(false);
+            Interlocked.Add(ref written, wrote);
+        }
+
+        /// <summary>
+        /// Drops the relayed copies a complete pull made unnecessary. A recent message the pull did not find was most
+        /// likely deleted before it ran, and the event saying so may still be on its way: its copy is kept a while.
+        /// </summary>
+        private void DropPulledCopies(string channelId)
+        {
+            if (!relayed.TryGetValue(channelId, out var kept) || kept.IsEmpty) return;
+            long recent = Context.Clock.NowMs - UnseenCopyMs;
+            var waiting = kept.ToArray();
+            var missing = waiting.Where(m => m.SentAtMs >= recent).Select(m => m.PlatformMessageId).ToHashSet(StringComparer.Ordinal);
+            if (missing.Count > 0)
+            {
+                using var c = Context.Stores.Corpus.OpenRead();
+                missing.RemoveWhere(id => c.Scalar<long>(null, "SELECT COUNT(*) FROM messages WHERE message_id=$m", ("$m", CorpusIds.Message(DiscordPayload.Platform, id))) > 0);
+            }
+            var done = waiting.Select(m => m.PlatformMessageId).Where(id => !missing.Contains(id)).ToHashSet(StringComparer.Ordinal);
+            // One turn of the queue: what stays, and anything relayed meanwhile, goes back in.
+            for (int i = kept.Count; i > 0 && kept.TryDequeue(out var m); i--)
+                if (!done.Contains(m.PlatformMessageId)) kept.Enqueue(m);
+        }
+
+        /// <summary>A channel that will not be pulled again soon: what waits for its pull is dropped.</summary>
+        private void ForgetPullWork(string channelId)
+        {
+            edits.TryRemove(channelId, out _);
+            pendingDeletes.TryRemove(channelId, out _);
+        }
+
+        /// <summary>
         /// A channel has something new. Where history can be read, a pull job fetches it; where it cannot, what the
         /// library relayed is written as it is.
         /// </summary>
@@ -363,6 +451,8 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest.Discord
             if (unauthorised) return;
             if (forbidden.ContainsKey(channelId))
             {
+                // The relayed copy already carries any edit; there is no pull to re-read it.
+                ForgetPullWork(channelId);
                 await WriteRelayedAsync(channelId, ct).ConfigureAwait(false);
                 fetched[channelId] = doorbells.GetValueOrDefault(channelId);
                 return;
@@ -412,6 +502,10 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest.Discord
             if (!Enabled) return JsonSerializer.Serialize(new { skipped = "Discord capture is switched off" }, KernelJson.Options);
             try
             {
+                // Jobs queued before Discord refused the token would each send it again. Only the half-hourly discover
+                // asks, once, whether the token is accepted again; it and the re-rings then queue the work again.
+                if (unauthorised && (job.Job.Kind != DiscoverKind || !await TokenAcceptedAgainAsync(job.Cancellation).ConfigureAwait(false)))
+                    return JsonSerializer.Serialize(new { skipped = "Discord refused KliveBot's token" }, KernelJson.Options);
                 return job.Job.Kind switch
                 {
                     PullKind => JsonSerializer.Serialize(await PullAsync(Subject(job), job.Cancellation).ConfigureAwait(false), KernelJson.Options),
@@ -469,6 +563,7 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest.Discord
                     await WriteRelayedAsync(channelId, ct).ConfigureAwait(false);
                 }
                 else relayed.TryRemove(channelId, out _);
+                ForgetPullWork(channelId);
                 fetched[channelId] = answered;
                 return new { channelId, outcome = refused ?? "not a channel that holds messages" };
             }
@@ -484,6 +579,7 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest.Discord
                 if (pass.Stopped == CursorStates.Forbidden)
                 {
                     forbidden[channelId] = 0;
+                    ForgetPullWork(channelId);
                     await WriteRelayedAsync(channelId, ct).ConfigureAwait(false);
                     fetched[channelId] = generation;
                     break;
@@ -492,6 +588,7 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest.Discord
                 {
                     channels.TryRemove(channelId, out _);
                     relayed.TryRemove(channelId, out _);
+                    ForgetPullWork(channelId);
                     fetched[channelId] = doorbells.GetValueOrDefault(channelId);
                     break;
                 }
@@ -499,8 +596,9 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest.Discord
                 if (!confirmedActive) await MarkActiveAsync(ct).ConfigureAwait(false);
                 if (!pass.Complete) continue;
 
-                // Everything up to this point is stored from Discord's own payload; the relayed copies are not needed.
-                if (relayed.TryGetValue(channelId, out var kept)) while (kept.TryDequeue(out _)) { }
+                // Everything Discord still has up to this point is stored from its own payload.
+                await ApplyPendingDeletesAsync(channelId, ct).ConfigureAwait(false);
+                DropPulledCopies(channelId);
                 if (edits.TryGetValue(channelId, out var changed))
                     while (changed.TryDequeue(out var messageId))
                         if (await History.RefetchAsync(channel, messageId, ct).ConfigureAwait(false)) refetched++;
@@ -625,7 +723,7 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest.Discord
             && meta.TryGetProperty("archive_timestamp", out var at) && at.ValueKind == JsonValueKind.String ? at.GetString() : null;
 
         /// <summary>
-        /// Discord refused the token. Nothing can be read until it is replaced, so reading stops, the source says so,
+        /// Discord refused the token. Nothing can be read until it is accepted, so reading stops, the source says so,
         /// and one event is raised — rather than every channel failing over and over, or being marked finished (F425).
         /// </summary>
         private async Task MarkUnauthorisedAsync(string detail)
@@ -648,7 +746,33 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest.Discord
                 if (!unauthorised) Interlocked.Exchange(ref markingUnauthorised, 0);
             }
             await Context.Events.PublishAsync(Topic, new { kind = "unauthorised", detail }, CancellationToken.None).ConfigureAwait(false);
-            Context.LogError("[OmniscienceV3] Discord refused KliveBot's token; Discord reading is stopped until the service restarts with a working token.", null);
+            Context.LogError("[OmniscienceV3] Discord refused KliveBot's token; Discord reading is stopped until it is accepted again, which is checked every half hour.", null);
+        }
+
+        /// <summary>
+        /// Asks Discord one thing while the token counts as refused: a refusal can be a passing fault on Discord's side,
+        /// and KliveBot's connection lives as long as the process, so nothing else would start reading again. Only an
+        /// answer that judges the token counts; a rate limit, Discord's own error or a network fault is raised.
+        /// </summary>
+        private async Task<bool> TokenAcceptedAgainAsync(CancellationToken ct)
+        {
+            if (attachment == null) return false;
+            var known = feed.Channels().Concat(channels.Values).ToList();
+            if (known.Count == 0) return false;
+            string? guildId = known.FirstOrDefault(c => c.GuildId != null)?.GuildId;
+            try
+            {
+                if (guildId != null) await Api.ActiveThreadsAsync(guildId, ct).ConfigureAwait(false);
+                else await Api.ChannelAsync(known[0].ChannelId, ct).ConfigureAwait(false);
+            }
+            catch (DiscordApiException ex) when (ex.Failure == DiscordApiFailure.Unauthorised) { return false; }
+            catch (DiscordApiException ex) when (ex.Failure is DiscordApiFailure.Forbidden or DiscordApiFailure.NotFound) { /* the token was accepted */ }
+
+            await MarkActiveAsync(ct).ConfigureAwait(false);
+            Interlocked.Exchange(ref markingUnauthorised, 0);
+            unauthorised = false;
+            Context.Log("[OmniscienceV3] Discord accepts KliveBot's token again; reading resumes.");
+            return true;
         }
 
         /// <summary>Discord answered: a source left marked as refused by an earlier run is working again.</summary>
