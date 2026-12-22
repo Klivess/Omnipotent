@@ -21,6 +21,7 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.DataControls
         public const string ForgetKind = "forget";
         public const string RetentionKind = "retention";
         public const string BackupKind = "backup";
+        public const string RestoreKind = "restore";
 
         public override ModuleManifest Manifest { get; } = new()
         {
@@ -81,6 +82,7 @@ CREATE TABLE dc_retention(
             ForgetKind => await RunForgetAsync(job).ConfigureAwait(false),
             RetentionKind => await RunRetentionAsync(job).ConfigureAwait(false),
             BackupKind => await RunBackupAsync(job).ConfigureAwait(false),
+            RestoreKind => await RunRestoreAsync(job).ConfigureAwait(false),
             _ => throw new JobFailureException(ErrorClass.Permanent, $"Unknown data-controls job kind '{job.Job.Kind}'."),
         };
 

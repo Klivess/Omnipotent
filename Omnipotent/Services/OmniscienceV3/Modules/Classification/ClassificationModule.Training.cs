@@ -36,11 +36,23 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Classification
             var encoder = Encoder;
             var gold = ClassificationReader.LoadGold(Context.Stores);
 
-            // 1. Every labelled message (teacher, adjudication, gold) at its current version.
+            // 1. The labelled messages (teacher, adjudication, gold) at their current version. The features of all of them are held
+            // in memory, and adjudications never stop coming, so their number is capped: the teacher's stratified sample first
+            // (it is never cut below its own target), then the newest adjudicated messages. Gold is always read.
             List<(string Item, string Task, string Label, string Version, int ItemVersion)> llmLabels;
+            long llmMessages;
             using (var intel = Context.Stores.Intel.OpenRead())
-                llmLabels = intel.Query(null, "SELECT item_id, task, label, model_version, item_version FROM labels WHERE item_kind='message' AND model_version IN ($a,$b) AND label IS NOT NULL",
+            {
+                llmMessages = intel.Scalar<long>(null, "SELECT COUNT(DISTINCT item_id) FROM labels WHERE item_kind='message' AND model_version IN ($a,$b) AND label IS NOT NULL",
+                    ("$a", TeacherVersion), ("$b", AdjudicationVersion));
+                var chosen = intel.Query(null, """
+                    SELECT item_id FROM labels WHERE item_kind='message' AND model_version IN ($a,$b) AND label IS NOT NULL
+                    GROUP BY item_id ORDER BY MAX(model_version=$a) DESC, MAX(as_of_ms) DESC, item_id LIMIT $n
+                    """, r => r.GetString(0), ("$a", TeacherVersion), ("$b", AdjudicationVersion), ("$n", Math.Max(Setting(TrainMessagesSetting, 20_000), Setting(TeacherTargetSetting, 6000))));
+                llmLabels = intel.QueryInWith("SELECT item_id, task, label, model_version, item_version FROM labels WHERE item_kind='message' AND item_id IN ({keys}) AND model_version IN ($a,$b) AND label IS NOT NULL",
+                    chosen.Concat(gold.Keys.Select(k => k.Message)).Distinct(StringComparer.Ordinal).ToList(),
                     r => (r.GetString(0), r.GetString(1), r.GetString(2), r.GetString(3), r.GetInt32(4)), ("$a", TeacherVersion), ("$b", AdjudicationVersion));
+            }
             var ids = llmLabels.Select(l => l.Item).Concat(gold.Keys.Select(k => k.Message)).Distinct(StringComparer.Ordinal).ToList();
             if (ids.Count == 0) return JsonSerializer.Serialize(new { trained = 0, reason = "no labelled messages yet" });
 
@@ -94,7 +106,7 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Classification
             using (var intel = Context.Stores.Intel.OpenRead())
             {
                 nextVersion = (int)(intel.Scalar<long?>(null, "SELECT MAX(version) FROM classify_heads") ?? 0) + 1;
-                active = intel.Query(null, "SELECT task, kind, version, metrics_json, gold_metrics_json FROM classify_heads WHERE state='active'",
+                active = intel.Query(null, "SELECT task, kind, version, metrics_json, gold_metrics_json FROM classify_heads WHERE state='active' AND kind<>'concept'",
                         r => (r.GetString(0), r.GetString(1), r.GetInt32(2), JsonSerializer.Deserialize<ClassifierMetrics>(r.GetString(3), Kernel.Jobs.KernelJson.Options)!,
                             r.GetStringOrNull(4) is { } g ? JsonSerializer.Deserialize<ClassifierMetrics>(g, Kernel.Jobs.KernelJson.Options) : null))
                     .ToDictionary(x => (x.Item1, x.Item2), x => (x.Item3, x.Item4, x.Item5));
@@ -193,7 +205,7 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Classification
                     published = (int)id;
                 }
             }, ct).ConfigureAwait(false);
-            await SetStateAsync("train.last", new TrainMarker(llmLabels.Select(l => l.Item).Distinct().LongCount(), gold.Count, now), ct).ConfigureAwait(false);
+            await SetStateAsync("train.last", new TrainMarker(llmMessages, gold.Count, now), ct).ConfigureAwait(false);
             if (published is int ls)
                 await Context.Jobs.EnqueueAsync(Job("relabel", "labelset", ls.ToString(CultureInfo.InvariantCulture), priority: 110), ct).ConfigureAwait(false);
             await RefreshHealthAsync(ct).ConfigureAwait(false);
@@ -210,6 +222,12 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Classification
             var ct = job.Cancellation;
             if (!int.TryParse(job.Job.SubjectId, NumberStyles.Integer, CultureInfo.InvariantCulture, out int id)) throw new JobFailureException(ErrorClass.Permanent, "Bad label set id.");
             var set = LoadLabelset(id);
+            // Activated, but stopped before the priors were rebuilt and the changes announced: only that is left.
+            if (set?.State == "active" && State<PendingActivation>(PendingActivationKey) is { } unfinished && unfinished.Labelset == id)
+            {
+                await FinishActivationAsync(unfinished, job).ConfigureAwait(false);
+                return JsonSerializer.Serialize(new { id, finished = true });
+            }
             if (set == null || set.State != "building") return JsonSerializer.Serialize(new { id, skipped = set?.State ?? "missing" });
             if (set.EncoderVersion != Encoder.ModelVersion) throw new JobFailureException(ErrorClass.Permanent, $"Label set {id} was trained for encoder {set.EncoderVersion}, not {Encoder.ModelVersion}.");
             var sw = Stopwatch.StartNew();
@@ -221,7 +239,7 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Classification
             {
                 ct.ThrowIfCancellationRequested();
                 var page = Vectors.Page(VectorSpaces.Message, Encoder.ModelVersion, cursor, 2_000);
-                if (page.Count == 0) { await ActivateAsync(id, ct).ConfigureAwait(false); return JsonSerializer.Serialize(new { id, activated = true, done }); }
+                if (page.Count == 0) { await ActivateAsync(id, job).ConfigureAwait(false); return JsonSerializer.Serialize(new { id, activated = true, done }); }
                 var current = LoadLabelset(id);
                 if (current == null || current.State != "building") return JsonSerializer.Serialize(new { id, superseded = true, done });
                 int written = await LabelAsync(page.Select(p => p.ItemId).ToList(), new[] { current }, dc, ct).ConfigureAwait(false);
@@ -234,28 +252,69 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Classification
             return JsonSerializer.Serialize(new { id, done, more = true });
         }
 
-        private async Task ActivateAsync(int id, CancellationToken ct)
+        private const string PendingActivationKey = "activation.pending";
+
+        /// <summary>A label set that is active while what follows its activation is not done yet. <c>Previous</c>: the set it
+        /// replaced, whose answers its own are compared with; null when there was none (or its changes were never announced).</summary>
+        internal sealed record PendingActivation(int Labelset, int? Previous, long AtMs);
+
+        private async Task ActivateAsync(int id, JobContext job)
         {
+            var ct = job.Cancellation;
             long now = Context.Clock.NowMs;
             var set = LoadLabelset(id)!;
-            await Context.Stores.Intel.WriteAsync((c, tx) =>
+            var pending = await Context.Stores.Intel.WriteAsync((c, tx) =>
             {
+                long? previous = c.Scalar<long?>(tx, "SELECT labelset FROM classify_labelsets WHERE state='active' ORDER BY labelset DESC LIMIT 1");
+                // An earlier activation that never got as far as announcing: compared with it, its changes would be lost.
+                if (c.Scalar<long>(tx, "SELECT COUNT(*) FROM classify_state WHERE key=$k", ("$k", PendingActivationKey)) > 0) previous = null;
+                var mark = new PendingActivation(id, (int?)previous, now);
+                c.Exec(tx, "INSERT OR REPLACE INTO classify_state(key, value_json, updated_at_ms) VALUES($k,$v,$t)",
+                    ("$k", PendingActivationKey), ("$v", JsonSerializer.Serialize(mark, KernelJson.Options)), ("$t", now));
                 c.Exec(tx, "UPDATE classify_labelsets SET state='retired' WHERE state='active'");
                 c.Exec(tx, "UPDATE classify_labelsets SET state='active', completed_at_ms=$t WHERE labelset=$l", ("$t", now), ("$l", id));
-                c.Exec(tx, "UPDATE classify_heads SET state='retired' WHERE state='active'");
+                c.Exec(tx, "UPDATE classify_heads SET state='retired' WHERE state='active' AND kind<>'concept'");
                 foreach (var h in set.Single.Values.Concat(set.ContextHeads.Values))
                     c.Exec(tx, "UPDATE classify_heads SET state='active' WHERE task=$t AND kind=$k AND version=$v",
                         ("$t", h.Task), ("$k", h.Kind.ToString().ToLowerInvariant()), ("$v", h.Version));
+                return mark;
             }, ct).ConfigureAwait(false);
-            await RebuildAuthorLanguagesAsync(id, ct).ConfigureAwait(false);
-            await Context.Events.PublishAsync("classify.labelset", new { labelset = id, activatedAtMs = now }, ct).ConfigureAwait(false);
-            await Context.Jobs.EnqueueAsync(Job("prune", "stream", "labelsets", priority: 50), ct).ConfigureAwait(false);
-            await RefreshHealthAsync(ct).ConfigureAwait(false);
+            await FinishActivationAsync(pending, job).ConfigureAwait(false);
         }
 
-        /// <summary>Recounts every author's answered languages under the newly active label set (the N19 prior).</summary>
-        private async Task RebuildAuthorLanguagesAsync(int labelset, CancellationToken ct)
+        /// <summary>What follows an activation. Repeated from the start when it was cut short; the prune waits for it, since the
+        /// previous set's answers are read here.</summary>
+        private async Task FinishActivationAsync(PendingActivation activation, JobContext job)
         {
+            var ct = job.Cancellation;
+            await AnnounceAsync(activation, job).ConfigureAwait(false);
+            await Context.Events.PublishAsync("classify.labelset", new { labelset = activation.Labelset, activatedAtMs = activation.AtMs }, ct).ConfigureAwait(false);
+            await Context.Jobs.EnqueueAsync(Job("prune", "stream", "labelsets", priority: 50), ct).ConfigureAwait(false);
+            await RefreshHealthAsync(ct).ConfigureAwait(false);
+            await Context.Stores.Intel.WriteAsync((c, tx) => c.Exec(tx, "DELETE FROM classify_state WHERE key=$k", ("$k", PendingActivationKey)), ct).ConfigureAwait(false);
+        }
+
+        /// <summary>Whether two packed label rows answer every task the same way (their probabilities always move a little).</summary>
+        internal static bool SameAnswers(string? a, string? b)
+        {
+            if (a == b) return true;
+            if (a == null || b == null) return false;
+            static Dictionary<string, string> Answers(string codes) => LabelCodec.Decode(codes).Where(l => !l.Abstained).GroupBy(l => l.Task).ToDictionary(g => g.Key, g => g.First().Label, StringComparer.Ordinal);
+            var x = Answers(a);
+            var y = Answers(b);
+            return x.Count == y.Count && x.All(kv => y.TryGetValue(kv.Key, out var other) && other == kv.Value);
+        }
+
+        /// <summary>
+        /// Goes once through the newly active label set: recounts every author's answered languages under it (the N19 prior),
+        /// and puts the messages it answers differently from the set it replaced in the outbox, so that the readers of labels
+        /// look at those again and not at the whole archive.
+        /// </summary>
+        private async Task AnnounceAsync(PendingActivation activation, JobContext job)
+        {
+            var ct = job.Cancellation;
+            int labelset = activation.Labelset;
+            long seen = 0, announced = 0;
             var counts = new Dictionary<(string Author, string Lang), long>();
             string after = "";
             while (true)
@@ -276,6 +335,21 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Classification
                     if (LabelCodec.Answer(codes, ClassificationTasks.Language.Id) is not { } lang || !authors.TryGetValue(mid, out var author)) continue;
                     counts[(author, lang)] = counts.GetValueOrDefault((author, lang)) + 1;
                 }
+                var before = new Dictionary<string, string>(StringComparer.Ordinal);
+                if (activation.Previous is int previous)
+                    using (var intel = Context.Stores.Intel.OpenRead())
+                        before = intel.QueryInWith("SELECT message_id, codes FROM classify_message WHERE labelset=$l AND message_id IN ({keys})", page.Select(p => p.Id).ToList(),
+                            r => (r.GetString(0), r.GetString(1)), ("$l", previous)).ToDictionary(x => x.Item1, x => x.Item2, StringComparer.Ordinal);
+                var changed = page.Where(p => !SameAnswers(before.GetValueOrDefault(p.Id), p.Codes)).Select(p => p.Id).ToList();
+                if (changed.Count > 0)
+                    await Context.Stores.Intel.WriteAsync((c, tx) =>
+                    {
+                        using var outbox = new PreparedStatement(c, tx, "INSERT INTO classify_outbox(message_id, labelset, at_ms) VALUES($m,$l,$t)", "$m", "$l", "$t");
+                        foreach (string mid in changed) outbox.Run(mid, labelset, Context.Clock.NowMs);
+                    }, ct).ConfigureAwait(false);
+                seen += page.Count;
+                announced += changed.Count;
+                await job.ReportProgressAsync(new { labelset, activated = true, compared = seen, changed = announced }).ConfigureAwait(false);
             }
             await Context.Stores.Intel.WriteAsync((c, tx) =>
             {
@@ -287,7 +361,8 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Classification
 
         /// <summary>
         /// Drops the rows of label sets older than the one most recently retired (A3: old labels stay queryable — the previous
-        /// generation is kept for comparison; anything older is re-derivable from the stored heads and embeddings).
+        /// generation is kept for comparison; anything older is re-derivable from the stored heads and embeddings), with their
+        /// detail rows in <c>labels</c>. The LLM's and Klives's own labels belong to no label set and stay.
         /// </summary>
         private async Task<string?> PruneAsync(JobContext job)
         {
@@ -313,7 +388,51 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Classification
                 }
                 await Context.Stores.Intel.WriteAsync((c, tx) => c.Exec(tx, "UPDATE classify_labelsets SET state='pruned' WHERE labelset=$l", ("$l", ls)), ct).ConfigureAwait(false);
             }
-            return JsonSerializer.Serialize(new { pruned = doomed, deleted });
+            long details = await PruneDetailsAsync(job).ConfigureAwait(false);
+            return JsonSerializer.Serialize(new { pruned = doomed, deleted, details });
         }
+
+        private const int PruneSlice = 50_000;
+
+        /// <summary>
+        /// Deletes the detail rows (<c>a2.ls&lt;n&gt;</c>) of every pruned label set, also of those pruned before this existed.
+        /// No index names a row's label set, so the table is read once in slices of its row order, outside the writer; the
+        /// rows found are then deleted by row id.
+        /// </summary>
+        private async Task<long> PruneDetailsAsync(JobContext job)
+        {
+            var ct = job.Cancellation;
+            HashSet<string> doomed;
+            long last;
+            using (var intel = Context.Stores.Intel.OpenRead())
+            {
+                doomed = intel.Query(null, "SELECT labelset FROM classify_labelsets WHERE state='pruned'", r => DetailVersion((int)r.GetInt64(0))).ToHashSet(StringComparer.Ordinal);
+                last = intel.Scalar<long?>(null, "SELECT MAX(rowid) FROM labels") ?? 0;
+            }
+            if (doomed.Count == 0) return 0;
+            long deleted = 0;
+            for (long after = 0; after < last; after += PruneSlice)
+            {
+                ct.ThrowIfCancellationRequested();
+                List<(long Id, string Version)> rows;
+                using (var intel = Context.Stores.Intel.OpenRead())
+                    rows = intel.Query(null, "SELECT rowid, model_version FROM labels WHERE rowid > $a AND rowid <= $b AND +item_kind='message' AND substr(model_version,1,5)='a2.ls'",
+                        r => (Id: r.GetInt64(0), Version: r.GetString(1)), ("$a", after), ("$b", after + PruneSlice)).Where(r => doomed.Contains(r.Version)).ToList();
+                foreach (var part in rows.Chunk(5_000))
+                    deleted += await Context.Stores.Intel.WriteAsync((c, tx) =>
+                    {
+                        int n = 0;
+                        // The version is asked again: a row id freed in between may have been given to another label.
+                        using var delete = new PreparedStatement(c, tx, "DELETE FROM labels WHERE rowid=$r AND model_version=$v", "$r", "$v");
+                        foreach (var (id, version) in part) n += delete.Run(id, version);
+                        return n;
+                    }, ct).ConfigureAwait(false);
+                await job.ReportProgressAsync(new { stage = "details", read = Math.Min(after + PruneSlice, last), rows = last, deleted }).ConfigureAwait(false);
+            }
+            return deleted;
+        }
+
+        /// <summary><c>labels.model_version</c> of the detail rows one label set wrote.</summary>
+        internal static string DetailVersion(int labelset) => "a2.ls" + labelset.ToString(CultureInfo.InvariantCulture);
     }
 }

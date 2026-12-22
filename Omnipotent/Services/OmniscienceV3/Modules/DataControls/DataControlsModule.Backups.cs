@@ -21,9 +21,10 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.DataControls
     [Api.ApiContract]
     public sealed record BackupListDto(IReadOnlyList<BackupDto> Backups, string? KeyId, int Keep, bool Enabled);
 
-    /// <summary>Where a restore put the decrypted, verified database files. They are never swapped in automatically.</summary>
+    /// <summary>Where a restore puts the decrypted, verified database files. They are never swapped in automatically. A restore
+    /// runs as job <c>jobId</c>: while it does, <c>files</c> is empty and <c>jobs/get</c> says how far it is and how it ended.</summary>
     [Api.ApiContract]
-    public sealed record RestoreDto(string BackupId, string Folder, IReadOnlyList<string> Files, string Note);
+    public sealed record RestoreDto(string BackupId, string Folder, IReadOnlyList<string> Files, string Note, long? JobId = null);
 
     /// <summary>How long a stream of events is kept, and what retention has removed so far (disclosed, never silent: F519).</summary>
     [Api.ApiContract]
@@ -158,7 +159,7 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.DataControls
             return (total, output.Length, Convert.ToHexString(sha.GetHashAndReset()).ToLowerInvariant());
         }
 
-        private static async Task<string> DecryptFileAsync(string source, string target, byte[] key, CancellationToken ct)
+        private static async Task<string> DecryptFileAsync(string source, string target, byte[] key, CancellationToken ct, Func<long, Task>? progress = null)
         {
             using var aes = new AesGcm(key, 16);
             using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
@@ -191,6 +192,7 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.DataControls
                 await output.WriteAsync(plain.AsMemory(0, length), ct).ConfigureAwait(false);
                 sawLast = last;
                 index++;
+                if (progress != null && index % 64 == 0) await progress(output.Position).ConfigureAwait(false);
             }
             if (!sawLast) throw new InvalidDataException("The backup file is cut off.");
             await output.FlushAsync(ct).ConfigureAwait(false);
@@ -487,33 +489,96 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.DataControls
         /// <summary>
         /// Decrypts a backup into a folder beside it and checks every file: the hash recorded when it was taken, and SQLite's
         /// own integrity check. The live databases are not touched; putting the restored files in their place is done by hand
-        /// with the service stopped.
+        /// with the service stopped. One restore runs at a time: a second waits for the first, because two of the same backup
+        /// write the same files.
         /// </summary>
-        public async Task<RestoreDto> RestoreAsync(string backupId, CancellationToken ct)
+        public async Task<RestoreDto> RestoreAsync(string backupId, CancellationToken ct, Func<object, Task>? progress = null)
+        {
+            while (!await restoring.WaitAsync(RestorePulse, ct).ConfigureAwait(false))
+                if (progress != null) await progress(new { stage = "waiting for another restore" }).ConfigureAwait(false);
+            try
+            {
+                var (dir, manifest, key) = OpenBackup(backupId);
+                string target = RestoreFolder(dir);
+                Directory.CreateDirectory(target);
+                var restored = new List<string>();
+                foreach (var f in manifest.Files)
+                {
+                    string path = Path.Combine(target, f.Store + ".db");
+                    string sha = await DecryptFileAsync(Path.Combine(dir, f.File), path, key, ct,
+                        progress == null ? null : bytes => progress(new { store = f.Store, stage = "decrypt", bytes, of = f.PlainBytes })).ConfigureAwait(false);
+                    if (!string.Equals(sha, f.Sha256, StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException($"The restored {f.Store} database does not match the hash recorded when the backup was taken.");
+                    string? check = await CheckIntegrityAsync(path, progress == null ? null : () => progress(new { store = f.Store, stage = "check" }), ct).ConfigureAwait(false);
+                    if (check != "ok") throw new InvalidDataException($"The restored {f.Store} database fails SQLite's integrity check: {check}");
+                    restored.Add(path);
+                }
+                CryptographicOperations.ZeroMemory(key);
+                await Kernel.OperatorAudit.WriteAsync(Context.Stores.Operator, Context.Clock, "datacontrols", "backup.restored", backupId, new { files = restored.Count }, ct).ConfigureAwait(false);
+                return new RestoreDto(backupId, target, restored, "Verified copies. To use them, stop the service, move the current database files aside, and put these in their place.");
+            }
+            finally { restoring.Release(); }
+        }
+
+        private readonly SemaphoreSlim restoring = new(1, 1);
+
+        /// <summary>How often a restore says that it is still at work while SQLite checks a file: one statement, many minutes for a corpus.</summary>
+        private static readonly TimeSpan RestorePulse = TimeSpan.FromSeconds(30);
+
+        private static string RestoreFolder(string backupFolder) => Path.Combine(backupFolder, "restored");
+
+        /// <summary>A backup and the key that opens it; says why when it is not there or was made with another key.</summary>
+        private (string Dir, BackupManifest Manifest, byte[] Key) OpenBackup(string backupId)
         {
             var (dir, manifest) = BackupFolders().FirstOrDefault(b => b.Manifest?.BackupId == backupId);
             if (manifest == null) throw new KeyNotFoundException($"No backup '{backupId}'.");
             byte[] key = LoadOrCreateKey();
             if (KeyId(key) != manifest.KeyId) throw new ArgumentException($"This backup was made with key {manifest.KeyId}; the key on this machine is {KeyId(key)}. Import the right key first.");
-            string target = Path.Combine(dir, "restored");
-            Directory.CreateDirectory(target);
-            var restored = new List<string>();
-            foreach (var f in manifest.Files)
+            return (dir, manifest, key);
+        }
+
+        private static async Task<string?> CheckIntegrityAsync(string path, Func<Task>? pulse, CancellationToken ct)
+        {
+            await using var c = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path, Mode = SqliteOpenMode.ReadOnly, Pooling = false }.ToString());
+            await c.OpenAsync(ct).ConfigureAwait(false);
+            // The statement knows nothing of the token: it is interrupted.
+            using var stop = ct.Register(() => SQLitePCL.raw.sqlite3_interrupt(c.Handle));
+            var check = Task.Run(() =>
             {
-                string path = Path.Combine(target, f.Store + ".db");
-                string sha = await DecryptFileAsync(Path.Combine(dir, f.File), path, key, ct).ConfigureAwait(false);
-                if (!string.Equals(sha, f.Sha256, StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException($"The restored {f.Store} database does not match the hash recorded when the backup was taken.");
-                await using (var c = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path, Mode = SqliteOpenMode.ReadOnly, Pooling = false }.ToString()))
-                {
-                    await c.OpenAsync(ct).ConfigureAwait(false);
-                    string? check = c.Scalar<string>(null, "PRAGMA integrity_check");
-                    if (check != "ok") throw new InvalidDataException($"The restored {f.Store} database fails SQLite's integrity check: {check}");
-                }
-                restored.Add(path);
+                ct.ThrowIfCancellationRequested();
+                return c.Scalar<string>(null, "PRAGMA integrity_check");
+            }, CancellationToken.None);
+            try
+            {
+                while (!check.IsCompleted && !ct.IsCancellationRequested)
+                    if (await Task.WhenAny(check, Task.Delay(RestorePulse, ct)).ConfigureAwait(false) != check && !ct.IsCancellationRequested && pulse != null)
+                        await pulse().ConfigureAwait(false);
             }
+            finally { await Task.WhenAny(check).ConfigureAwait(false); /* never closes the connection under the running statement */ }
+            ct.ThrowIfCancellationRequested();
+            return await check.ConfigureAwait(false);
+        }
+
+        /// <summary>Queues a restore and says where its files will be. A backup that is not there, or needs another key, is
+        /// refused here; asking again while it runs gives the same job.</summary>
+        public async Task<RestoreDto> RequestRestoreAsync(string backupId, CancellationToken ct)
+        {
+            var (dir, manifest, key) = OpenBackup(backupId);
             CryptographicOperations.ZeroMemory(key);
-            await Kernel.OperatorAudit.WriteAsync(Context.Stores.Operator, Context.Clock, "datacontrols", "backup.restored", backupId, new { files = restored.Count }, ct).ConfigureAwait(false);
-            return new RestoreDto(backupId, target, restored, "Verified copies. To use them, stop the service, move the current database files aside, and put these in their place.");
+            long jobId = await Context.Jobs.EnqueueAsync(Job(RestoreKind, "backup", manifest.BackupId, priority: 300) with { MaxAttempts = 2 }, ct).ConfigureAwait(false);
+            return new RestoreDto(manifest.BackupId, RestoreFolder(dir), Array.Empty<string>(),
+                "The restore runs in the background. The files are in this folder once it has finished and checked them; do not use them before. To use them, stop the service, move the current database files aside, and put these in their place.", jobId);
+        }
+
+        private async Task<string?> RunRestoreAsync(JobContext job)
+        {
+            string backupId = job.Job.SubjectId ?? throw new JobFailureException(ErrorClass.Permanent, "Restore job without a backup.");
+            try
+            {
+                var done = await RestoreAsync(backupId, job.Cancellation, job.ReportProgressAsync).ConfigureAwait(false);
+                return Json(new { backupId, files = done.Files.Select(Path.GetFileName).ToList(), note = done.Note });
+            }
+            // Damaged, gone or made with another key: that is still so a minute later.
+            catch (Exception ex) when (ex is InvalidDataException or KeyNotFoundException or ArgumentException) { throw new JobFailureException(ErrorClass.Permanent, ex.Message, ex); }
         }
 
         /// <summary>

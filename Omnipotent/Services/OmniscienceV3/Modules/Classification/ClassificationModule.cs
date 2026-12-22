@@ -45,6 +45,7 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Classification
         // Settings (namespaced classify.*). Encoder settings are read once at startup by SharedEncoder.
         public const string TeacherCallsPerDaySetting = "classify.teacher_calls_per_day";
         public const string TeacherTargetSetting = "classify.teacher_target";
+        public const string TrainMessagesSetting = "classify.train_messages";
         public const string TeacherBatchSetting = "classify.teacher_batch";
         public const string PriorityBacklogSetting = "classify.priority_backlog";
         public const string ContextGapMinutesSetting = "classify.context_gap_minutes";
@@ -82,6 +83,7 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Classification
                 new SettingDescriptor(SharedEncoder.CpuPauseSetting, SettingTypes.Number, "0.85", "Background encoding pauses while host CPU load is above this fraction (bounded).", 0.3, 1.0),
                 new SettingDescriptor(TeacherCallsPerDaySetting, SettingTypes.Int, "80", "LLM teacher/adjudication calls per day (Klives's zone day). Each labels a full batch.", 0, 2000),
                 new SettingDescriptor(TeacherTargetSetting, SettingTypes.Int, "6000", "Teacher-labelled sample size the heads are trained on (plan R1: 5–10K).", 500, 50000),
+                new SettingDescriptor(TrainMessagesSetting, SettingTypes.Int, "20000", "Most LLM-labelled messages one training run reads: the teacher sample first, then the newest adjudicated ones. Klives's corrections are always read.", 1000, 200000),
                 new SettingDescriptor(TeacherBatchSetting, SettingTypes.Int, "120", "Most target messages per teacher call (fewer when the window is smaller).", 10, 600),
                 new SettingDescriptor(PriorityBacklogSetting, SettingTypes.Int, "20000", "A backlog above this many changes runs the priority pass first (tracked → Klives's DMs → watch).", 0, 10000000),
                 new SettingDescriptor(ContextGapMinutesSetting, SettingTypes.Int, "360", "A previous message older than this is not context for the context heads.", 1, 10080),
@@ -226,7 +228,10 @@ CREATE INDEX ix_classify_outbox_time ON classify_outbox(at_ms);
                 jobs.Add(Job("train", "stream", "heads", priority: 100));
             else if (context.DueSchedules.Any(s => s.Name == "train-check") && TrainingWanted())
                 jobs.Add(Job("train", "stream", "heads", priority: 100));
-            if (BuildingLabelset() is { } building) jobs.Add(Job("relabel", "labelset", building.ToString(System.Globalization.CultureInfo.InvariantCulture), priority: 110));
+            // A set to fill, and one that became active without its changes being announced.
+            int? unfinished = State<PendingActivation>(PendingActivationKey)?.Labelset is int waiting && waiting == ActiveLabelset() ? waiting : null;
+            foreach (int relabel in new[] { BuildingLabelset(), unfinished }.OfType<int>().Distinct())
+                jobs.Add(Job("relabel", "labelset", relabel.ToString(System.Globalization.CultureInfo.InvariantCulture), priority: 110));
             return jobs;
         }
 
@@ -324,7 +329,8 @@ CREATE INDEX ix_classify_outbox_time ON classify_outbox(at_ms);
         private bool TrainingWanted()
         {
             using var c = Context.Stores.Intel.OpenRead();
-            bool hasHeads = c.Scalar<long>(null, "SELECT COUNT(*) FROM classify_heads WHERE state='active'") > 0;
+            // A taught concept's head (X19) labels nothing but its concept: it does not end the cold start.
+            bool hasHeads = c.Scalar<long>(null, "SELECT COUNT(*) FROM classify_heads WHERE state='active' AND kind<>'concept'") > 0;
             long teacher = c.Scalar<long>(null, "SELECT COUNT(DISTINCT item_id) FROM labels WHERE item_kind='message' AND model_version=$v AND task='sentiment'", ("$v", TeacherVersion));
             var last = State<TrainMarker>("train.last");
             if (!hasHeads) return teacher >= HeadTrainer.MinExamples;
@@ -424,6 +430,20 @@ CREATE INDEX ix_classify_outbox_time ON classify_outbox(at_ms);
             long DrainCursor, long CorpusSeq, long Backlog, long TeacherQueued, long TeacherDone, int TeacherCallsToday, int TeacherCallsPerDay,
             IReadOnlyList<TaskHealthDto> Tasks, object? EncoderStats, object? Ivf, long AsOfMs);
 
+        private const long HealthTtlMs = 5 * 60_000;
+        private long? healthRefreshedMs;
+
+        /// <summary>The health read model, refreshed only when it is older than its time to live: the drain runs every 30 seconds.</summary>
+        private Task RefreshHealthIfStaleAsync(CancellationToken ct) =>
+            healthRefreshedMs is { } at && Context.Clock.NowMs - at is >= 0 and < HealthTtlMs ? Task.CompletedTask : RefreshHealthAsync(ct);
+
+        /// <summary>The two counts of the health model that read whole tables, with what they were counted at. They are counted
+        /// again only when that has moved: labels are written by the drain (its cursor) and by the teacher (its calls).</summary>
+        private sealed record LabelledCount(int Labelset, long Drain, long Count);
+        private sealed record TeacherCount(string Day, int Calls, long Done, Dictionary<string, int> ByTask);
+        private volatile LabelledCount? labelledCount;
+        private volatile TeacherCount? teacherCount;
+
         internal async Task RefreshHealthAsync(CancellationToken ct)
         {
             long now = Context.Clock.NowMs;
@@ -433,15 +453,23 @@ CREATE INDEX ix_classify_outbox_time ON classify_outbox(at_ms);
             int? active = ClassificationReader.ActiveLabelset(c);
             var building = c.Query(null, "SELECT labelset, items_done FROM classify_labelsets WHERE state='building' ORDER BY labelset DESC LIMIT 1",
                 r => ((int)r.GetInt64(0), r.GetInt64(1))).FirstOrDefault();
-            long labelled = active == null ? 0 : c.Scalar<long>(null, "SELECT COUNT(*) FROM classify_message WHERE labelset=$l", ("$l", active.Value));
             long drain = c.Scalar<long?>(null, "SELECT seq FROM classify_cursors WHERE name='drain'") ?? 0;
+            var labelledSeen = labelledCount;
+            if (active != null && (labelledSeen == null || labelledSeen.Labelset != active || labelledSeen.Drain != drain))
+                labelledCount = labelledSeen = new LabelledCount(active.Value, drain, c.Scalar<long>(null, "SELECT COUNT(*) FROM classify_message WHERE labelset=$l", ("$l", active.Value)));
+            long labelled = active == null ? 0 : labelledSeen!.Count;
             var queue = c.Query(null, "SELECT state, COUNT(*) FROM classify_teacher_queue GROUP BY state", r => (r.GetString(0), r.GetInt64(1))).ToDictionary(x => x.Item1, x => x.Item2);
             string today = TeacherDay(now);
             int callsToday = (int)(c.Scalar<long?>(null, "SELECT calls FROM classify_teacher_calls WHERE call_day=$d", ("$d", today)) ?? 0);
-            var teacherCounts = c.Query(null, "SELECT task, COUNT(*) FROM labels WHERE item_kind='message' AND model_version IN ($a,$b) GROUP BY task",
-                r => (r.GetString(0), (int)r.GetInt64(1)), ("$a", TeacherVersion), ("$b", AdjudicationVersion)).ToDictionary(x => x.Item1, x => x.Item2);
+            long teacherDone = queue.GetValueOrDefault("done");
+            var teacherSeen = teacherCount;
+            if (teacherSeen == null || teacherSeen.Day != today || teacherSeen.Calls != callsToday || teacherSeen.Done != teacherDone)
+                teacherCount = teacherSeen = new TeacherCount(today, callsToday, teacherDone,
+                    c.Query(null, "SELECT task, COUNT(*) FROM labels WHERE item_kind='message' AND model_version IN ($a,$b) GROUP BY task",
+                        r => (r.GetString(0), (int)r.GetInt64(1)), ("$a", TeacherVersion), ("$b", AdjudicationVersion)).ToDictionary(x => x.Item1, x => x.Item2));
+            var teacherCounts = teacherSeen.ByTask;
             var gold = ClassificationReader.GoldCounts(Context.Stores);
-            var heads = c.Query(null, "SELECT task, kind, version, metrics_json, gold_metrics_json FROM classify_heads WHERE state='active'",
+            var heads = c.Query(null, "SELECT task, kind, version, metrics_json, gold_metrics_json FROM classify_heads WHERE state='active' AND kind<>'concept'",
                 r => (Task: r.GetString(0), Kind: r.GetString(1), Version: r.GetInt32(2), Metrics: r.GetString(3), Gold: r.GetStringOrNull(4))).ToList();
             var activeSet = active == null ? null : LoadLabelset(active.Value);
             // Drift is measured by the rollups module on daily label counts (its table exists once it is installed).
@@ -465,9 +493,10 @@ CREATE INDEX ix_classify_outbox_time ON classify_outbox(at_ms);
             long embedded = encoder == null || Context.Vectors == null ? 0 : Context.Vectors.Count(VectorSpaces.Message, encoder.ModelVersion);
             var dto = new HealthDto(encoder?.ModelVersion ?? "none", encoder == null ? "missing" : encoder is LazyE5Encoder lazy && !lazy.Loaded ? "not loaded yet" : "ready",
                 embedded, labelled, active, building == default ? null : building.Item1, building == default ? 0 : building.Item2, drain, corpusSeq,
-                Math.Max(0, corpusSeq - drain), queue.GetValueOrDefault("queued"), queue.GetValueOrDefault("done"), callsToday,
+                Math.Max(0, corpusSeq - drain), queue.GetValueOrDefault("queued"), teacherDone, callsToday,
                 Setting(TeacherCallsPerDaySetting, 80), tasks, stats, ivf, now);
             await Context.ReadModels.PutAsync(HealthModel, "global", 1, now, drain, dto, ct).ConfigureAwait(false);
+            healthRefreshedMs = now;
         }
 
         /// <summary>The teacher budget day: Klives's local calendar day (plan T4).</summary>

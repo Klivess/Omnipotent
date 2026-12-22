@@ -2735,6 +2735,7 @@ export interface RestoreDto {
   folder: string;
   files: string[];
   note: string;
+  jobId?: number | null;
 }
 
 export interface RetentionDto {
