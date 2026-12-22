@@ -15,6 +15,7 @@ public partial class KliveLLM
 {
     private static readonly HttpClient probeHttp = new() { Timeout = TimeSpan.FromSeconds(15) };
     private CancellationTokenSource? monitorStop;
+    private readonly object ledgerStart = new();
     private DateTime lastCataloguePricesUtc = DateTime.MinValue;
     private readonly Dictionary<string, DateTime> lastProbeUtc = new(StringComparer.OrdinalIgnoreCase);
 
@@ -46,22 +47,7 @@ public partial class KliveLLM
             string telemetryDir = Path.Combine(dir, "Telemetry");
             int callDays = Math.Clamp(await GetIntOmniSetting("KliveLLM_LedgerCallRetentionDays", 90), 7, 730);
             int contentDays = Math.Clamp(await GetIntOmniSetting("KliveLLM_KeptTextRetentionDays", 3), 1, 14);
-            var content = new LlmContentStore(Path.Combine(telemetryDir, "klivellm-content.db")) { RetentionDays = contentDays };
-            var ledger = new LlmTelemetry(new LlmTelemetryDb(Path.Combine(telemetryDir, "klivellm.db")),
-                new LlmTelemetryOptions { CallRetentionDays = callDays }, () => Prices, content,
-                message => { try { _ = ServiceLog(message); } catch { } })
-            {
-                BillingOf = id => RouterById(id)?.Billing,
-            };
-            await ReadAssumedPriceAsync(ledger);
-            // A restarted service: two ledgers must not write to one file.
-            if (Ledger is { } previous) await previous.DisposeAsync();
-            ledger.Start();
-            Ledger = ledger;
-            // One last write when the process stops. Not when only this service does: other services can still
-            // make calls through it, and their budgets are counted by the ledger.
-            AppDomain.CurrentDomain.ProcessExit += (_, _) => { try { ledger.DisposeAsync().AsTask().Wait(TimeSpan.FromSeconds(12)); } catch { } };
-            Queries = new LlmQueryEngine(ledger.Db, () => Prices, BillingOf, RouterNameOf);
+            var ledger = StartLedger(telemetryDir, callDays, contentDays, await ReadAssumedPriceAsync());
             await ServiceLog($"KliveLLM ledger started ({ledger.Db.FileBytes / 1_048_576.0:0.0} MB, routing revision {Routing.Revision}).");
         }
         catch (Exception ex)
@@ -73,30 +59,68 @@ public partial class KliveLLM
         try { await KliveLLMRoutes.RegisterAsync(this); }
         catch (Exception ex) { try { await ServiceLogError(ex, "KliveLLM: page routes could not be registered."); } catch { } }
 
+        // A restarted service: a second import beside the first would count its turns twice.
+        monitorStop?.Cancel();
         monitorStop = new CancellationTokenSource();
-        _ = Task.Run(() => MonitorLoopAsync(monitorStop.Token));
+        var stopping = monitorStop.Token;
+        _ = Task.Run(() => MonitorLoopAsync(stopping));
         if (Ledger != null)
             _ = Task.Run(async () =>
             {
                 // After start-up has settled: the import reads every Demiurge journal once.
-                try { await Task.Delay(TimeSpan.FromMinutes(2), monitorStop.Token); } catch { return; }
+                try { await Task.Delay(TimeSpan.FromMinutes(2), stopping); } catch { return; }
                 try
                 {
                     string journals = Path.Combine(OmniPaths.GetPath(OmniPaths.GlobalPaths.DemiurgeDirectory), "AnalyticsUsage");
-                    int imported = await LlmDemiurgeImport.RunAsync(Ledger, journals, message => { try { _ = ServiceLog(message); } catch { } }, monitorStop.Token);
+                    int imported = await LlmDemiurgeImport.RunAsync(Ledger, journals, message => { try { _ = ServiceLog(message); } catch { } }, stopping);
                     if (imported > 0) await ServiceLog($"KliveLLM ledger: imported {imported:N0} Demiurge turns from before it started.");
                 }
                 catch (Exception ex) { try { await ServiceLogError(ex, "KliveLLM: Demiurge history import failed (it will be retried at the next start)."); } catch { } }
             });
     }
 
+    /// <summary>
+    /// Starts the ledger, or takes on new settings in the one that is running. Restarting only this service
+    /// keeps its ledger: calls other services have in flight carry on and must end in the ledger they began
+    /// in, once and with their real usage, and two ledgers must not write to one file.
+    /// </summary>
+    internal LlmTelemetry StartLedger(string telemetryDir, int callDays, int contentDays, LlmPriceEntry assumedPrice)
+    {
+        lock (ledgerStart)
+        {
+            if (Ledger is { Running: true } running)
+            {
+                running.Options.CallRetentionDays = callDays;
+                if (running.Content != null) running.Content.RetentionDays = contentDays;
+                running.AssumedPrice = assumedPrice;
+                running.AddMark("restart", "KliveLLM restarted", null);
+                return running;
+            }
+            var content = new LlmContentStore(Path.Combine(telemetryDir, "klivellm-content.db")) { RetentionDays = contentDays };
+            var ledger = new LlmTelemetry(new LlmTelemetryDb(Path.Combine(telemetryDir, "klivellm.db")),
+                new LlmTelemetryOptions { CallRetentionDays = callDays }, () => Prices, content,
+                message => { try { _ = ServiceLog(message); } catch { } })
+            {
+                BillingOf = id => RouterById(id)?.Billing,
+                AssumedPrice = assumedPrice,
+            };
+            ledger.Start();
+            Queries = new LlmQueryEngine(ledger.Db, () => Prices, BillingOf, RouterNameOf);
+            Ledger = ledger;
+            LedgerError = null;
+            // One last write, and a row for each call still running, when the process stops.
+            AppDomain.CurrentDomain.ProcessExit += (_, _) => { try { ledger.DisposeAsync().AsTask().Wait(TimeSpan.FromSeconds(12)); } catch { } };
+            return ledger;
+        }
+    }
+
     /// <summary>What budgets count a token at when no router or price book says what it costs (USD per
     /// million tokens). Zero leaves such tokens out of USD budgets.</summary>
-    private async Task ReadAssumedPriceAsync(LlmTelemetry ledger)
+    private async Task<LlmPriceEntry> ReadAssumedPriceAsync()
     {
         int input = Math.Clamp(await GetIntOmniSetting("KliveLLM_UnpricedInputUsdPerMillion", 3), 0, 1_000);
         int output = Math.Clamp(await GetIntOmniSetting("KliveLLM_UnpricedOutputUsdPerMillion", 15), 0, 1_000);
-        ledger.AssumedPrice = new LlmPriceEntry { InputPerMTok = input, OutputPerMTok = output };
+        return new LlmPriceEntry { InputPerMTok = input, OutputPerMTok = output };
     }
 
     private void OnRoutingChanged(LlmRoutingDocument doc, LlmRoutingHistoryEntry entry)
@@ -129,7 +153,7 @@ public partial class KliveLLM
             try { SampleGauges(); } catch { }
             if (tick % 6 == 0)
             {
-                if (Ledger is { } ledger) try { await ReadAssumedPriceAsync(ledger); } catch { }
+                if (Ledger is { } ledger) try { ledger.AssumedPrice = await ReadAssumedPriceAsync(); } catch { }
                 try { await ProbeRoutersAsync(ct); }
                 catch (Exception ex) when (ex is not OperationCanceledException) { try { _ = ServiceLog($"KliveLLM router probes failed: {ex.Message}"); } catch { } }
             }

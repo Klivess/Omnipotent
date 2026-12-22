@@ -18,14 +18,16 @@ namespace Omnipotent.Services.KliveLLM.Telemetry
         public TimeSpan FlushInterval { get; set; } = TimeSpan.FromSeconds(2);
         public int Capacity { get; set; } = 50_000;
         public int RecentCalls { get; set; } = 500;
+        /// <summary>Calls held in memory while the database will not take them; the rest wait in the spool file.</summary>
+        public int HeldCalls { get; set; } = 20_000;
     }
 
     /// <summary>
     /// The KliveLLM ledger: every model call, kept as a numbers-only row plus minute, hour and day
     /// aggregates, per-subject day aggregates and router health.
     ///
-    /// The request path pays one bounded-channel write per call and never waits: a single writer task
-    /// turns records into rows, updates the open aggregates in memory and writes everything it changed
+    /// The request path counts the call towards its budgets, pays one bounded-channel write and never waits:
+    /// a single writer task turns records into rows, updates the open aggregates in memory and writes everything it changed
     /// in one transaction every couple of seconds. A full channel drops the record and counts the drop
     /// rather than block a model call. Calls the database would not take are kept, in a file beside it too,
     /// until it does, so neither a fault nor a restart during one loses them or the budgets built on them.
@@ -48,19 +50,19 @@ namespace Omnipotent.Services.KliveLLM.Telemetry
         private readonly HashSet<LlmAggKey> dirty = new();
         private readonly Dictionary<LlmSubjectKey, LlmAggregate> subjects = new();
         private readonly HashSet<LlmSubjectKey> dirtySubjects = new();
-        /// <summary>Counted towards budgets and health, not yet in the aggregates.</summary>
+        /// <summary>Counted towards health, not yet in the aggregates.</summary>
         private readonly Queue<LlmCallRecord> unapplied = new();
         /// <summary>In the (dirty) aggregates, not yet written.</summary>
         private readonly List<LlmCallRecord> unwritten = new();
         private readonly List<(string Table, long Ts, string Router, string Json)> unwrittenRouters = new();
         private readonly HashSet<long> spooled = new();
+        /// <summary>In the spool only: above <see cref="LlmTelemetryOptions.HeldCalls"/> they are not kept in memory.</summary>
+        private readonly HashSet<long> onDisk = new();
         private List<LlmCallRecord> recovered = new();
         private bool spoolInUse;
         /// <summary>False when the last run's file could not be read: it is then left as it is for the next start.</summary>
         private bool spoolReadable = true;
 
-        /// <summary>Calls held for the database before the writer leaves new ones in the channel.</summary>
-        private const int MaxBacklog = 20_000;
         private volatile int backlog;
         private volatile bool closing;
 
@@ -87,7 +89,8 @@ namespace Omnipotent.Services.KliveLLM.Telemetry
             {
                 SingleReader = true,
                 SingleWriter = false,
-                FullMode = BoundedChannelFullMode.DropWrite,
+                // TryWrite then says no when the channel is full; DropWrite says yes and discards the call.
+                FullMode = BoundedChannelFullMode.Wait,
             });
         }
 
@@ -121,6 +124,7 @@ namespace Omnipotent.Services.KliveLLM.Telemetry
             }
             FirstLiveMs = firstMs;
             try { LoadUsageTotals(); } catch (Exception ex) { log($"KliveLLM ledger: budget totals could not be loaded ({ex.Message}); they start from zero."); }
+            foreach (var record in recovered) CountUsage(record);
             AddMark("restart", "Omnipotent started", null);
             writer = Task.Run(WriteLoopAsync);
         }
@@ -148,6 +152,8 @@ namespace Omnipotent.Services.KliveLLM.Telemetry
         public void Enqueue(LlmCallRecord record)
         {
             if (record.Id == 0) record.Id = NewId();
+            // Here and not in the writer: a budget must hold however far behind the database is.
+            CountUsage(record);
             if (!record.Has(LlmCallFlags.Imported)) AddRecent(record);
             if (channel.Writer.TryWrite(record)) Interlocked.Increment(ref enqueued);
             else Interlocked.Increment(ref dropped);
@@ -224,7 +230,7 @@ namespace Omnipotent.Services.KliveLLM.Telemetry
                         catch (OperationCanceledException) when (!stop.IsCancellationRequested) { }
                     }
                     batch.Clear();
-                    while (backlog < MaxBacklog && batch.Count < 2000 && reader.TryRead(out var record)) batch.Add(record);
+                    while (batch.Count < 2000 && reader.TryRead(out var record)) batch.Add(record);
                     ok = Process(batch);
                     Interlocked.Add(ref processed, batch.Count);
                     Maintain();
@@ -236,12 +242,14 @@ namespace Omnipotent.Services.KliveLLM.Telemetry
             // Drain what is left so a clean shutdown loses nothing.
             batch.Clear();
             while (reader.TryRead(out var record)) batch.Add(record);
-            Process(batch);
+            bool more = Process(batch);
+            batch.Clear();
+            while (more && backlog > 0) more = Process(batch);
         }
 
         /// <summary>
-        /// Counts new calls and writes everything outstanding. False when the database would not be read or
-        /// written: every call not written yet is then held for the next pass and saved in the spool.
+        /// Takes new calls in and writes what is outstanding. False when the database would not be read or
+        /// written: every call not written yet is then saved in the spool for a later pass.
         /// </summary>
         private bool Process(List<LlmCallRecord> records)
         {
@@ -250,11 +258,8 @@ namespace Omnipotent.Services.KliveLLM.Telemetry
             foreach (var record in records) unapplied.Enqueue(record);
             try
             {
-                var book = prices();
                 foreach (var record in records)
                 {
-                    record.EstimatedCostUsd ??= LlmCosting.CallCost(record, book);
-                    CountUsage(record, now);
                     if (!record.Has(LlmCallFlags.Imported)) Health.NoteAttempts(record);
                     if (record.Has(LlmCallFlags.ContentKept) && Content != null)
                     {
@@ -263,7 +268,7 @@ namespace Omnipotent.Services.KliveLLM.Telemetry
                     }
                 }
 
-                while (unapplied.TryPeek(out var record))
+                while (unwritten.Count < Held && unapplied.TryPeek(out var record))
                 {
                     try { Apply(record, now); }
                     // Not the database but this row's stored aggregate: waiting would hold up every later call.
@@ -285,18 +290,24 @@ namespace Omnipotent.Services.KliveLLM.Telemetry
                 unwrittenRouters.Clear();
                 dirty.Clear();
                 dirtySubjects.Clear();
-                backlog = 0;
-                ClearSpool();
+                bool ok = true;
+                if (unapplied.Count == 0)
+                {
+                    if (onDisk.Count == 0) ClearSpool();
+                    else ok = Reload();
+                }
+                backlog = unapplied.Count + onDisk.Count;
                 Evict(now);
-                return true;
+                return ok;
             }
             catch (Exception ex)
             {
                 Interlocked.Increment(ref writeFailures);
                 foreach (var mark in write.Marks) pendingMarks.Enqueue(mark);
                 if (unwrittenRouters.Count > 10_000) unwrittenRouters.RemoveRange(0, unwrittenRouters.Count - 10_000);
-                backlog = unapplied.Count + unwritten.Count;
                 Spool();
+                Shed();
+                backlog = unapplied.Count + unwritten.Count + onDisk.Count;
                 LogRateLimited($"KliveLLM ledger write failed ({ex.Message}); {backlog} calls kept for the next attempt.");
                 return false;
             }
@@ -305,6 +316,7 @@ namespace Omnipotent.Services.KliveLLM.Telemetry
         // ── calls the database would not take ──
 
         private string SpoolPath => Db.Path + ".unwritten.jsonl";
+        private int Held => Math.Max(1, options.HeldCalls);
 
         /// <summary>Adds the outstanding calls to the spool, which a killed process leaves for its next start.</summary>
         private void Spool()
@@ -320,6 +332,55 @@ namespace Omnipotent.Services.KliveLLM.Telemetry
                 foreach (var record in add) spooled.Add(record.Id);
             }
             catch (Exception ex) { LogRateLimited($"KliveLLM ledger: calls waiting to be written could not be saved to a file either ({ex.Message})."); }
+        }
+
+        /// <summary>Keeps memory bounded during a long fault: calls that are safe in the spool are let go of. Only
+        /// when the spool could not be written either (a full disk) are calls dropped, and counted as dropped.</summary>
+        private void Shed()
+        {
+            while (unapplied.Count > 0 && unapplied.Count + unwritten.Count > Held)
+            {
+                long id = unapplied.Peek().Id;
+                if (spooled.Contains(id)) onDisk.Add(id);
+                else if (unapplied.Count + unwritten.Count > Held + options.Capacity) Interlocked.Increment(ref dropped);
+                else break;
+                unapplied.Dequeue();
+            }
+        }
+
+        /// <summary>Takes the next calls that wait only in the spool back into memory.</summary>
+        private bool Reload()
+        {
+            try
+            {
+                foreach (var record in SpooledCalls())
+                {
+                    if (onDisk.Remove(record.Id)) unapplied.Enqueue(record);
+                    if (unapplied.Count >= Held || onDisk.Count == 0) return true;
+                }
+                Interlocked.Add(ref dropped, onDisk.Count);
+                log($"KliveLLM ledger: {onDisk.Count:N0} calls waiting in {Path.GetFileName(SpoolPath)} are no longer in it.");
+                onDisk.Clear();
+                return true;
+            }
+            catch (Exception ex)
+            {
+                LogRateLimited($"KliveLLM ledger: calls waiting in {Path.GetFileName(SpoolPath)} could not be read back yet ({ex.Message}).");
+                return false;
+            }
+        }
+
+        private IEnumerable<LlmCallRecord> SpooledCalls()
+        {
+            if (!File.Exists(SpoolPath)) yield break;
+            foreach (string line in File.ReadLines(SpoolPath))
+            {
+                if (string.IsNullOrWhiteSpace(line)) continue;
+                LlmCallRecord? record = null;
+                try { record = JsonConvert.DeserializeObject<LlmCallRecord>(line); }
+                catch (JsonException) { /* a line the process was killed in the middle of */ }
+                if (record is { Id: not 0 }) yield return record;
+            }
         }
 
         private void ClearSpool()
@@ -342,12 +403,7 @@ namespace Omnipotent.Services.KliveLLM.Telemetry
                 if (!File.Exists(SpoolPath)) return;
                 spoolInUse = true;
                 var calls = new Dictionary<long, LlmCallRecord>();
-                foreach (string line in File.ReadLines(SpoolPath))
-                {
-                    if (string.IsNullOrWhiteSpace(line)) continue;
-                    try { if (JsonConvert.DeserializeObject<LlmCallRecord>(line) is { Id: not 0 } record) calls[record.Id] = record; }
-                    catch (JsonException) { /* a line the process was killed in the middle of */ }
-                }
+                foreach (var record in SpooledCalls()) calls[record.Id] = record;
                 var writtenAlready = Db.WrittenIds(calls.Keys);
                 recovered = calls.Values.Where(r => !writtenAlready.Contains(r.Id)).ToList();
                 foreach (var record in recovered) spooled.Add(record.Id);
@@ -360,9 +416,11 @@ namespace Omnipotent.Services.KliveLLM.Telemetry
             }
         }
 
-        private void CountUsage(LlmCallRecord record, long now)
+        /// <summary>Prices a call and counts it towards its service's and lane's budgets.</summary>
+        private void CountUsage(LlmCallRecord record)
         {
-            var at = DateTimeOffset.FromUnixTimeMilliseconds(record.EndedMs > 0 ? record.EndedMs : now).UtcDateTime;
+            record.EstimatedCostUsd ??= LlmCosting.CallCost(record, prices());
+            var at = record.EndedMs > 0 ? DateTimeOffset.FromUnixTimeMilliseconds(record.EndedMs).UtcDateTime : DateTime.UtcNow;
             double? cost = record.EstimatedCostUsd ?? record.CostUsd;
             var tokens = (record.PromptTokens, record.CachedTokens, record.CacheWriteTokens, record.CompletionTokens);
             foreach (string key in new[] { record.Service, record.Service + "/" + record.Lane })
@@ -487,7 +545,8 @@ namespace Omnipotent.Services.KliveLLM.Telemetry
             try { log(message); } catch { }
         }
 
-        /// <summary>Records the calls still running and writes everything outstanding. Safe to call twice.</summary>
+        /// <summary>For the end of the process only: records the calls still running as cancelled and writes
+        /// everything outstanding. Safe to call twice.</summary>
         public async ValueTask DisposeAsync()
         {
             closing = true;

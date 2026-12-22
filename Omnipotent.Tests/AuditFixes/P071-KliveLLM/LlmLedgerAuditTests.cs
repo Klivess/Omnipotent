@@ -4,6 +4,7 @@ using Newtonsoft.Json;
 using Omnipotent.Services.Demiurge;
 using Omnipotent.Services.KliveLLM;
 using Omnipotent.Services.KliveLLM.Telemetry;
+using LlmService = Omnipotent.Services.KliveLLM.KliveLLM;
 
 namespace Omnipotent.Tests.AuditFixes.P071KliveLLM
 {
@@ -24,9 +25,9 @@ namespace Omnipotent.Tests.AuditFixes.P071KliveLLM
             try { Directory.Delete(dir, true); } catch { }
         }
 
-        private LlmTelemetry Start()
+        private LlmTelemetry Start(int heldCalls = 20_000)
         {
-            var ledger = new LlmTelemetry(new LlmTelemetryDb(DbPath), new LlmTelemetryOptions { FlushInterval = TimeSpan.FromMilliseconds(40) }, () => book);
+            var ledger = new LlmTelemetry(new LlmTelemetryDb(DbPath), new LlmTelemetryOptions { FlushInterval = TimeSpan.FromMilliseconds(40), HeldCalls = heldCalls }, () => book);
             ledger.Start();
             return ledger;
         }
@@ -107,6 +108,83 @@ namespace Omnipotent.Tests.AuditFixes.P071KliveLLM
             }
             await using var third = Start();
             Assert.Equal(11, third.Usage("Stratum").MonthCostUsd, 6);
+        }
+
+        [Fact]
+        public async Task ALongFault_KeepsCountingEveryCall_AndLosesNoneAboveTheHeldLimit()
+        {
+            var first = Start(heldCalls: 5);
+            Sql("ALTER TABLE calls RENAME TO calls_away;");
+            for (int i = 0; i < 23; i++) first.Enqueue(Call(cost: 2));
+            // Counted as each call ends, not when the writer gets to it.
+            Assert.Equal(46, first.Usage("Stratum").DayCostUsd, 6);
+            await Until(() => first.Backlog == 23);
+            for (int i = 0; i < 4; i++) first.Enqueue(Call(cost: 2));
+            await Until(() => first.Backlog == 27);
+            Assert.Equal(54, first.Usage("Stratum").DayCostUsd, 6);
+            // What a killed process would leave: every call, also those above the limit.
+            Assert.Equal(27, File.ReadAllLines(SpoolPath).Count(l => l.Length > 0));
+
+            // The same ledger writes them all once the database is back.
+            Sql("ALTER TABLE calls_away RENAME TO calls;");
+            await Until(() => first.Backlog == 0);
+            Assert.Equal((27, 27, 27), Totals(first));
+            Assert.False(File.Exists(SpoolPath));
+
+            // And so does the next start, when the process ended during the fault.
+            Sql("ALTER TABLE calls RENAME TO calls_away;");
+            for (int i = 0; i < 12; i++) first.Enqueue(Call(cost: 2));
+            await Until(() => first.Backlog == 12);
+            await first.DisposeAsync();
+            Sql("ALTER TABLE calls_away RENAME TO calls;");
+            await using var second = Start(heldCalls: 5);
+            Assert.Equal(78, second.Usage("Stratum").DayCostUsd, 6);
+            await Until(() => second.Backlog == 0 && !File.Exists(SpoolPath));
+            Assert.Equal((39, 39, 39), Totals(second));
+            Assert.Equal(78, second.Usage("Stratum").DayCostUsd, 6);
+        }
+
+        [Fact]
+        public async Task AFullChannel_CountsItsDrops_AndTheirSpend()
+        {
+            // Not started: nothing empties the channel.
+            var ledger = new LlmTelemetry(new LlmTelemetryDb(DbPath), new LlmTelemetryOptions { Capacity = 100 }, () => book);
+            for (int i = 0; i < 130; i++) ledger.Enqueue(Call(cost: 1));
+            var stats = Newtonsoft.Json.Linq.JObject.FromObject(ledger.Stats());
+            Assert.Equal(100, (int)stats["enqueued"]!);
+            Assert.Equal(30, (int)stats["dropped"]!);
+            Assert.Equal(130, ledger.Usage("Stratum").DayCostUsd, 6);
+            await ledger.DisposeAsync();
+        }
+
+        [Fact]
+        public async Task ACallRunningWhileTheServiceRestarts_IsRecordedOnceWithItsRealUsage()
+        {
+            using var http = new HttpClient();
+            var service = new LlmService(http);
+            var price = new LlmPriceEntry { InputPerMTok = 3, OutputPerMTok = 15 };
+            var before = service.StartLedger(dir, 90, 3, price);
+            try
+            {
+                var across = service.BeginCall(LlmConsumerCatalog.Callers.StratumEngineer, "tool", "s-1", null, false);
+                across.Trace.SetRoute("added", "Added", "mystery-1", "per_token");
+                across.Trace.SetState(LlmCallState.Streaming);
+
+                var after = service.StartLedger(dir, 30, 2, price);
+                Assert.Equal(30, after.Options.CallRetentionDays);
+                Assert.Same(across.Trace, Assert.Single(after.InFlight()));
+                across.Succeed(new HFWrapper.HFLLMInferenceResponse { usage = new() { prompt_tokens = 700, completion_tokens = 50, cost = 0.25 } });
+                await after.FlushAsync();
+                await Until(() => Totals(after).Rows > 0);
+
+                Assert.Empty(after.InFlight());
+                Assert.Equal((1, 1, 0), Totals(after));
+                var row = Assert.Single(after.Db.QueryCalls(new LlmCallFilter { FromMs = 0, ToMs = NowMs + 60_000 }, out _));
+                Assert.Equal((LlmOutcome.Ok, 700L, 50L), (row.Outcome, row.PromptTokens, row.CompletionTokens));
+                Assert.Equal(0.25, after.Usage("Stratum").DayCostUsd, 6);
+                Assert.Equal(750, after.Usage("Stratum").DayTokens);
+            }
+            finally { await before.DisposeAsync(); }
         }
 
         [Fact]
