@@ -302,9 +302,9 @@ namespace Omnipotent.Services.Demiurge
         }
 
         /// <summary>
-        /// An unreadable gate file reads as empty, but writers are refused: persisting that empty list
-        /// would drop every pending approval. The file is re-read each time, so a repaired or restored
-        /// file is picked up without a restart.
+        /// A damaged gate file is restored from its backup (or started again when there is none), so
+        /// approvals and completion never wait for a repair by hand. A file that is only locked reads as
+        /// empty, but writers are refused: persisting that empty list would drop every pending approval.
         /// </summary>
         private List<StewardGate> LoadLocked(string stewardID, bool forWrite = false)
         {
@@ -312,7 +312,14 @@ namespace Omnipotent.Services.Demiurge
             if (!StewardDurableFile.Exists(path)) return new();
             try
             {
-                var gates = StewardDurableFile.ReadJson<List<StewardGate>>(path);
+                var gates = StewardDurableFile.LoadOrRecover(path, "StewardGateManager", log, out string? recovered,
+                    startOver: () => (new List<StewardGate>(), "it was started again empty: approvals that were still waiting must be asked for again if they are still needed, and answers Klives already gave are in the event log"));
+                if (recovered != null)
+                {
+                    pendingCounts[stewardID] = gates.Count(g => !g.Resolved);
+                    CacheDeps.Bump(CacheKey(stewardID));
+                    StewardDurableFile.ReportRecovery(eventLog, stewardID, "This Steward's approvals file " + recovered, log);
+                }
                 foreach (var gate in gates)
                 {
                     gate.DiscussionComments ??= new();
@@ -325,13 +332,10 @@ namespace Omnipotent.Services.Demiurge
             }
             catch (Exception ex)
             {
-                string? kept = StewardDurableFile.PreserveUnreadable(path, log, "StewardGateManager");
-                if (kept != null)
-                    log($"StewardGateManager: failed to load {path} ({ex.Message}). Approval changes are refused until it is " +
-                        $"repaired or restored from its .bak; {kept}.");
+                StewardDurableFile.LogRefusal(path, "StewardGateManager", ex, log);
                 if (forWrite)
                     throw new InvalidOperationException(
-                        $"This Steward's approvals could not be read ({ex.Message}); the file was preserved and no approval was changed.", ex);
+                        $"This Steward's approvals could not be read just now ({ex.Message}); no approval was changed. Try again shortly.", ex);
                 return new();
             }
         }

@@ -520,16 +520,12 @@ namespace Omnipotent.Tests.AuditFixes.P030_Demiurge
                 e => e.Path.StartsWith("work/escape", StringComparison.OrdinalIgnoreCase));
         }
 
-        [Fact]
+        [SymlinkFact]
         public async Task SymbolicLink_InsideTheVolume_IsRefused()
         {
             File.WriteAllText(Path.Combine(outside, "target.txt"), "outside");
             string link = Path.Combine(Volume, "work", "link.txt");
-            try { File.CreateSymbolicLink(link, Path.Combine(outside, "target.txt")); }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                return; // creating symlinks needs Developer Mode or elevation on Windows
-            }
+            File.CreateSymbolicLink(link, Path.Combine(outside, "target.txt"));
             await Assert.ThrowsAsync<StewardFileException>(() => store.ReadTextAsync(StewardID, "work/link.txt"));
             Assert.Throws<StewardFileException>(() => store.Move(StewardID, "work/link.txt", "work/moved.txt", klives));
             // A write replaces the link itself; the file it pointed at is never written through.

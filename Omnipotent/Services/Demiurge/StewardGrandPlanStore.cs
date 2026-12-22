@@ -860,10 +860,15 @@ namespace Omnipotent.Services.Demiurge
         private static GrandPlanVersion Clone(GrandPlanVersion v)
             => JsonConvert.DeserializeObject<GrandPlanVersion>(JsonConvert.SerializeObject(v))!;
 
+        /// <summary>Set by the service: where a restored plan is reported, and what a plan with no readable
+        /// backup is rebuilt from.</summary>
+        public StewardEventLogStore? EventLog { get; set; }
+
         /// <summary>
-        /// An unreadable plan reads as empty, but a writer is refused: saving that empty document
-        /// would erase every approved version and all milestone evidence. The file is re-read on
-        /// every call, so a repaired or restored file is picked up without a restart.
+        /// A damaged plan is restored from its backup, else rebuilt from the approval requests in the event
+        /// log, so Klives is not asked to approve the same plan again. A plan that is only locked reads as
+        /// empty, but a writer is refused: saving that empty document would erase every approved version
+        /// and all milestone evidence.
         /// </summary>
         private GrandPlanDocument LoadLocked(string stewardID, bool forWrite = false)
         {
@@ -872,22 +877,90 @@ namespace Omnipotent.Services.Demiurge
             if (!StewardDurableFile.Exists(path)) return new GrandPlanDocument { StewardID = stewardID };
             try
             {
-                var document = StewardDurableFile.ReadJson<GrandPlanDocument>(path);
+                var document = StewardDurableFile.LoadOrRecover(path, "StewardGrandPlanStore", log, out string? recovered,
+                    startOver: () => RebuildFromEventLog(stewardID));
                 NormalizeDocument(document, stewardID);
+                if (recovered != null)
+                {
+                    CacheDeps.Bump(CacheKey(stewardID));
+                    StewardDurableFile.ReportRecovery(EventLog, stewardID, "This Steward's Grand Plan file " + recovered, log);
+                }
                 return document;
             }
             catch (Exception ex)
             {
-                string? kept = StewardDurableFile.PreserveUnreadable(path, log, "StewardGrandPlanStore");
-                if (kept != null)
-                    log($"StewardGrandPlanStore: failed to load {path} ({ex.Message}). Plan changes are refused until it is " +
-                        $"repaired or restored from its .bak; {kept}.");
+                StewardDurableFile.LogRefusal(path, "StewardGrandPlanStore", ex, log);
                 if (forWrite)
                     throw new InvalidOperationException(
-                        $"The Grand Plan for this Steward could not be read ({ex.Message}); it was preserved and nothing was changed. " +
-                        "Klives must repair or restore it before the plan can change.", ex);
+                        $"The Grand Plan for this Steward could not be read just now ({ex.Message}); nothing was changed. Try again shortly.", ex);
                 return new GrandPlanDocument { StewardID = stewardID };
             }
+        }
+
+        /// <summary>Every plan version that went to Klives, with his answer, from the approval events: the
+        /// request carries the whole plan. Amendments made without approval and progress since are not in
+        /// the log, which the note tells the Commander.</summary>
+        private (GrandPlanDocument Document, string Note) RebuildFromEventLog(string stewardID)
+        {
+            var document = new GrandPlanDocument { StewardID = stewardID };
+            var byGate = new Dictionary<string, GrandPlanVersion>(StringComparer.Ordinal);
+            foreach (var evt in EventLog?.EnumerateRange(stewardID, null, null) ?? [])
+            {
+                if (string.IsNullOrEmpty(evt.GateID)) continue;
+                if (evt.Type == StewardEventTypes.ApprovalRequested && ReadProposedVersion(evt) is { } proposed)
+                {
+                    document.Versions.RemoveAll(v => v.Version == proposed.Version);
+                    document.Versions.Add(byGate[evt.GateID] = proposed);
+                }
+                else if (evt.Type == StewardEventTypes.ApprovalResolved && byGate.TryGetValue(evt.GateID, out var version))
+                {
+                    bool approved = (evt.Text ?? "").StartsWith(nameof(GateDecision.Approve), StringComparison.Ordinal);
+                    if (approved)
+                        foreach (var older in document.Versions.Where(v => v.Status == GrandPlanVersionStatus.Approved))
+                            older.Status = GrandPlanVersionStatus.Superseded;
+                    version.Status = approved ? GrandPlanVersionStatus.Approved : GrandPlanVersionStatus.Rejected;
+                    version.ResolvedAt = evt.Timestamp;
+                }
+            }
+            return (document, document.Versions.FirstOrDefault(v => v.Status == GrandPlanVersionStatus.Approved) is { } live
+                ? $"version {live.Version}, as Klives approved it, was rebuilt from the event log. Later amendments and progress are not in it: apply them again with amend_grand_plan (not material) and update_plan_progress. It needs no new approval"
+                : "it was started again empty, because the event log holds no approved plan");
+        }
+
+        private static GrandPlanVersion? ReadProposedVersion(StewardEvent evt)
+        {
+            int number = 0;
+            string? markdown = null;
+            GrandPlanContent? content = null;
+            try
+            {
+                // Read piece by piece: the log cuts a long payload off, and what comes before the cut still counts.
+                using var reader = new JsonTextReader(new StringReader(evt.PayloadJson ?? "")) { DateParseHandling = DateParseHandling.None };
+                while (reader.Read())
+                {
+                    if (reader.TokenType != JsonToken.PropertyName || reader.Depth != 1) continue;
+                    string name = (string)reader.Value!;
+                    if (!reader.Read()) break;
+                    if (name == "version") number = Convert.ToInt32(reader.Value, System.Globalization.CultureInfo.InvariantCulture);
+                    else if (name == "markdown") markdown = reader.Value as string;
+                    else if (name == "content") content = JsonSerializer.CreateDefault().Deserialize<GrandPlanContent>(reader);
+                    else reader.Skip();
+                }
+            }
+            catch (Exception ex) when (ex is JsonException or FormatException or OverflowException or InvalidCastException) { }
+            if (number <= 0 || (content == null && string.IsNullOrWhiteSpace(markdown))) return null;
+            string text = evt.Text ?? "";
+            int colon = text.IndexOf(": ", StringComparison.Ordinal);
+            return new GrandPlanVersion
+            {
+                Version = number,
+                Content = content,
+                Markdown = markdown ?? RenderMarkdown(content!),
+                Summary = Trim(colon >= 0 ? text[(colon + 2)..] : text, MaxSummaryLength),
+                GateID = evt.GateID,
+                SubmittedByWakeID = evt.WakeID,
+                SubmittedAt = evt.Timestamp,
+            };
         }
 
         /// <summary>Old plan JSON predates several structured collections. Newtonsoft can also

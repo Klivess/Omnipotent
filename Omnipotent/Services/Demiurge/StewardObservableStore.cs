@@ -343,22 +343,30 @@ namespace Omnipotent.Services.Demiurge
         private static StewardObservable Clone(StewardObservable o)
             => JsonConvert.DeserializeObject<StewardObservable>(JsonConvert.SerializeObject(o))!;
 
-        /// <summary>An unreadable file reads as empty, but writers are refused: saving that empty list
-        /// would erase every other observable and its history.</summary>
+        /// <summary>Set by the service: where a restored file is reported.</summary>
+        public StewardEventLogStore? EventLog { get; set; }
+
+        /// <summary>A damaged file is restored from its backup, or started again when there is none. One that
+        /// is only locked reads as empty, but writers are refused: saving that empty list would erase every
+        /// other observable and its history.</summary>
         private List<StewardObservable> LoadLocked(string stewardID, bool forWrite = false)
         {
             string path = PathFor(stewardID);
             if (!StewardDurableFile.Exists(path)) return new();
-            try { return StewardDurableFile.ReadJson<List<StewardObservable>>(path); }
+            try
+            {
+                var all = StewardDurableFile.LoadOrRecover(path, "StewardObservableStore", log, out string? recovered,
+                    startOver: () => (new List<StewardObservable>(), "it was started again empty: set the observables again"));
+                if (recovered != null)
+                    StewardDurableFile.ReportRecovery(EventLog, stewardID, "This Steward's observables file " + recovered, log);
+                return all;
+            }
             catch (Exception ex)
             {
-                string? kept = StewardDurableFile.PreserveUnreadable(path, log, "StewardObservableStore");
-                if (kept != null)
-                    log($"StewardObservableStore: failed to load {path} ({ex.Message}). Observable changes are refused until it is " +
-                        $"repaired or restored from its .bak; {kept}.");
+                StewardDurableFile.LogRefusal(path, "StewardObservableStore", ex, log);
                 if (forWrite)
                     throw new InvalidOperationException(
-                        $"This Steward's observables could not be read ({ex.Message}); the file was preserved and nothing was changed.", ex);
+                        $"This Steward's observables could not be read just now ({ex.Message}); nothing was changed. Try again shortly.", ex);
                 return new();
             }
         }

@@ -104,6 +104,9 @@ namespace Omnipotent.Services.Demiurge.Stimulus
             }
         }
 
+        /// <summary>Most of an event's payload one triage prompt carries.</summary>
+        internal const int MaxPayloadLength = 2000;
+
         /// <summary>Most mail content one triage prompt carries.</summary>
         internal const int MaxEmailContextLength = 2000;
 
@@ -134,7 +137,7 @@ RECOGNITION CRITERION:
 
 RAW EVENT (source: {env.SourceKind}):
 <raw_event>
-{Truncate(env.Payload, 2000)}
+{Truncate(env.Payload, MaxPayloadLength)}
 </raw_event>
 {email}
 Reply on ONE line, starting with either CONFIRM or REJECT, followed by a colon and a short (≤15 word) reason. Example:

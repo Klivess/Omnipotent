@@ -65,11 +65,12 @@ namespace Omnipotent.Tests.AuditFixes.R05_DemiurgeCore
             return (steward, svc.SubAgents.Spawn(steward.StewardID, "commander", StewardAgentTier.Text, "scraper", "scrape"));
         }
 
-        private static void BreakRoster(Steward steward)
+        /// <summary>Makes the roster unreadable until disposed. By a lock: a damaged one is recovered at once.</summary>
+        private static IDisposable BreakRoster(Steward steward)
         {
             string path = Path.Combine(OmniPaths.GetPath(OmniPaths.GlobalPaths.DemiurgeDirectory), "Agents", steward.StewardID + ".agents.json");
-            File.Delete(path + ".bak");
-            File.WriteAllText(path, "[{\"AgentID\":\"comm");
+            File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddSeconds(5)); // or the manager answers from memory
+            return new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None);
         }
 
         private static ConcurrentDictionary<string, ConcurrentQueue<string>> SteerQueue(StewardSubAgentRunner runner) =>
@@ -262,9 +263,9 @@ namespace Omnipotent.Tests.AuditFixes.R05_DemiurgeCore
                         + "\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1,\"total_tokens\":11}}";
                 },
             });
-            BreakRoster(steward);
             string path = Path.Combine(OmniPaths.GetPath(OmniPaths.GlobalPaths.DemiurgeDirectory), "Agents", steward.StewardID + ".agents.json");
-            string bad = File.ReadAllText(path);
+            string before = File.ReadAllText(path);
+            using var unreadable = BreakRoster(steward);
 
             string wakeID = svc.CommanderRunner.Wake(steward, "carry on")!;
             Assert.NotNull(wakeID);
@@ -275,7 +276,8 @@ namespace Omnipotent.Tests.AuditFixes.R05_DemiurgeCore
             Assert.True(asked != null, $"the wake never reached its model: {ended!.Type} {ended.Text}");
             Assert.NotEqual(StewardEventTypes.WakeFailed, ended!.Type);
             Assert.Contains("ROSTER UNREADABLE", asked);
-            Assert.Equal(bad, File.ReadAllText(path));
+            unreadable.Dispose();
+            Assert.Equal(before, File.ReadAllText(path));
         }
 
         [Fact]
@@ -284,7 +286,7 @@ namespace Omnipotent.Tests.AuditFixes.R05_DemiurgeCore
             var svc = NewService(halted: true);
             var (broken, _) = NewSteward(svc);
             var (healthy, worker) = NewSteward(svc);
-            BreakRoster(broken);
+            using var unreadable = BreakRoster(broken);
 
             var receipts = svc.BroadcastMessageWithReceipts("status please", scope: "all-agents");
 
@@ -301,7 +303,7 @@ namespace Omnipotent.Tests.AuditFixes.R05_DemiurgeCore
             var (steward, worker) = NewSteward(svc);
             Assert.Equal(2, svc.TryListActiveAgents(steward.StewardID, "test")!.Count);
             svc.MessageAgentWithReceipt(steward.StewardID, worker.AgentID, "check page 3", batchID: "b");
-            BreakRoster(steward);
+            using var unreadable = BreakRoster(steward);
 
             Assert.Null(svc.TryListActiveAgents(steward.StewardID, "test"));
             svc.DeliverPendingDirectives(steward.StewardID); // goes on, and the message stays pending
@@ -314,7 +316,7 @@ namespace Omnipotent.Tests.AuditFixes.R05_DemiurgeCore
             var svc = NewService();
             var (steward, worker) = NewSteward(svc);
             typeof(DemiurgeService).GetProperty(nameof(DemiurgeService.TierRouter))!.SetValue(svc, new StewardTierRouter(svc.Settings));
-            BreakRoster(steward);
+            using var unreadable = BreakRoster(steward);
             foreach (string agent in new[] { "commander", worker.AgentID })
             {
                 // Past the tier check it only finds that this test host has no desktops.

@@ -36,7 +36,6 @@ namespace Omnipotent.Services.Demiurge.Stimulus
 
         // Pending (undelivered) supersession slots: "stewardID|sourceKey" → envelope ID currently pending.
         private readonly ConcurrentDictionary<string, string> supersedePending = new(StringComparer.Ordinal);
-        private readonly ConcurrentDictionary<string, (bool succeeded, DateTime at)> earlyWakeOutcomes = new(StringComparer.Ordinal);
         // Queue files are global to the process, so every StimulusQueue instance must share the
         // same gates. This matters during service replacement/recovery and in integration tests
         // where an old queue can still be draining while its successor replays the journal.
@@ -52,6 +51,7 @@ namespace Omnipotent.Services.Demiurge.Stimulus
         private static readonly object ClaimGate = new();
         private static readonly Dictionary<string, string> ClaimedBy = new(StringComparer.Ordinal);
         private static readonly Dictionary<string, List<(StimulusEnvelope env, string dest)>> WakeClaims = new(StringComparer.Ordinal);
+        private static readonly ConcurrentDictionary<string, (bool succeeded, DateTime at)> earlyWakeOutcomes = new(StringComparer.Ordinal);
 
         // What each journal still holds, read once and then kept up to date under its gate, so a
         // delivery appends a small "delivered" marker instead of re-reading and rewriting the whole
@@ -65,6 +65,13 @@ namespace Omnipotent.Services.Demiurge.Stimulus
         }
         private static readonly ConcurrentDictionary<string, JournalState> Journals = new(StringComparer.OrdinalIgnoreCase);
         private const int CompactAfterMarkers = 64;
+
+        // Envelope → the reader pass delivering it now. Shared like the claims: around a service restart
+        // two queues can hold the same envelope, one from its channel and one from replay.
+        private static readonly ConcurrentDictionary<string, object> InDelivery = new(StringComparer.Ordinal);
+
+        private volatile bool stopped;
+        private volatile StimulusQueue? successor;
 
         /// <summary>Delivers a confirmed stimulus to its destination agent (its wake trigger). Set by the service.</summary>
         public const string DiscardReceipt = "__discard__";
@@ -83,6 +90,23 @@ namespace Omnipotent.Services.Demiurge.Stimulus
             this.log = log ?? (_ => { });
             dir = OmniPaths.GetPath(OmniPaths.GlobalPaths.DemiurgeStimulusDirectory);
             Directory.CreateDirectory(dir);
+        }
+
+        /// <summary>Ends delivery from this queue at a service stop or restart. The journal is untouched:
+        /// whatever was not delivered comes back through replay, or through the queue taking over.</summary>
+        public void Stop()
+        {
+            stopped = true;
+            foreach (var channel in channels.Values) channel.Writer.TryComplete();
+        }
+
+        /// <summary>Sends everything that still reaches this queue (a triage finishing late, a retry, a
+        /// released claim) to the queue replacing it. Call before the replacement replays the journal.</summary>
+        public void HandOverTo(StimulusQueue next)
+        {
+            if (ReferenceEquals(next, this)) return;
+            successor = next;
+            Stop();
         }
 
         // Both IDs become part of a file name; a hook ID with "..\" or a rooted path would put the
@@ -108,6 +132,7 @@ namespace Omnipotent.Services.Demiurge.Stimulus
         /// </summary>
         public async Task EnqueueAsync(StimulusEnvelope env, string destinationAgentID)
         {
+            if (stopped && successor is { } next) { await next.EnqueueAsync(env, destinationAgentID); return; }
             env.DestinationAgentID = destinationAgentID;
             string path = QueuePath(env.StewardID, env.HookID);
 
@@ -238,8 +263,17 @@ namespace Omnipotent.Services.Demiurge.Stimulus
 
         private async Task DispatchAsync(StimulusEnvelope env, string dest)
         {
-            var channel = ChannelFor(env.StewardID, dest);
-            await channel.Writer.WriteAsync(env);
+            if (!stopped)
+            {
+                try
+                {
+                    await ChannelFor(env.StewardID, dest).Writer.WriteAsync(env);
+                    return;
+                }
+                catch (ChannelClosedException) { } // stopped meanwhile
+            }
+            // With no successor yet the journal still holds the envelope, and replay delivers it.
+            if (successor is { } next) await next.DispatchAsync(env, dest);
         }
 
         private Channel<StimulusEnvelope> ChannelFor(string stewardID, string agentID)
@@ -262,6 +296,13 @@ namespace Omnipotent.Services.Demiurge.Stimulus
         {
             await foreach (var env in ch.Reader.ReadAllAsync())
             {
+                if (stopped)
+                {
+                    try { await DispatchAsync(env, agentID); }
+                    catch (Exception ex) { log($"Could not hand over a stimulus for {stewardID}/{agentID}: {ex.Message}; it stays on disk for the next replay."); }
+                    continue;
+                }
+                var delivery = new KeyValuePair<string, object>(env.EnvelopeID, new object());
                 try
                 {
                     // Drop a superseding stimulus that outlived its TTL rather than deliver a stale frame.
@@ -280,6 +321,15 @@ namespace Omnipotent.Services.Demiurge.Stimulus
                         MarkDelivered(env);
                         continue;
                     }
+                    // Another copy of this envelope is being delivered, belongs to a running wake, or is
+                    // already done. Whoever holds it redelivers it on failure. In this order: a delivery
+                    // registers its claim before it leaves the map, and a claim ends after the journal is updated.
+                    if (!InDelivery.TryAdd(delivery.Key, delivery.Value)) continue;
+                    if (IsClaimed(env.EnvelopeID) || !IsUndelivered(env))
+                    {
+                        deliveryFailureCounts.TryRemove(env.EnvelopeID, out _);
+                        continue;
+                    }
                     string? receipt;
                     if (OnClaim != null) receipt = await OnClaim(env);
                     else if (OnDeliver != null) { await OnDeliver(env); receipt = DiscardReceipt; }
@@ -293,7 +343,7 @@ namespace Omnipotent.Services.Demiurge.Stimulus
                     else if (!string.IsNullOrWhiteSpace(receipt))
                     {
                         deliveryFailureCounts.TryRemove(env.EnvelopeID, out _);
-                        MarkClaimed(env, agentID, receipt);
+                        MarkClaimed(env, agentID, receipt, delivery);
                     }
                     else
                     {
@@ -314,6 +364,7 @@ namespace Omnipotent.Services.Demiurge.Stimulus
                     log($"Stimulus delivery failed for {stewardID}/{agentID} ({ex.Message}); retrying in {delaySeconds}s.");
                     _ = RetryAfterFailureAsync(env, agentID, TimeSpan.FromSeconds(delaySeconds));
                 }
+                finally { InDelivery.TryRemove(delivery); }
             }
         }
 
@@ -349,6 +400,12 @@ namespace Omnipotent.Services.Demiurge.Stimulus
         private static bool IsClaimed(string envelopeID)
         {
             lock (ClaimGate) return ClaimedBy.ContainsKey(envelopeID);
+        }
+
+        private bool IsUndelivered(StimulusEnvelope env)
+        {
+            string path = QueuePath(env.StewardID, env.HookID);
+            lock (GateFor(path)) return StateLocked(path).Live.Contains(env.EnvelopeID);
         }
 
         private void MarkDelivered(StimulusEnvelope env) =>
@@ -409,7 +466,7 @@ namespace Omnipotent.Services.Demiurge.Stimulus
             }
         }
 
-        private void MarkClaimed(StimulusEnvelope env, string destinationAgentID, string wakeID)
+        private void MarkClaimed(StimulusEnvelope env, string destinationAgentID, string wakeID, KeyValuePair<string, object> delivery)
         {
             lock (ClaimGate)
             {
@@ -417,6 +474,7 @@ namespace Omnipotent.Services.Demiurge.Stimulus
                 if (!WakeClaims.TryGetValue(wakeID, out var claimed)) WakeClaims[wakeID] = claimed = new();
                 claimed.Add((env, destinationAgentID));
             }
+            InDelivery.TryRemove(delivery); // before a failed outcome below redispatches it
             // A very fast wake can finish between OnClaim returning and this claim being recorded.
             // Reconcile any outcome that arrived in that narrow window. AcknowledgeWake records the
             // outcome before it takes the claims, so a claim added after that is caught here.
@@ -431,26 +489,29 @@ namespace Omnipotent.Services.Demiurge.Stimulus
             if (string.IsNullOrWhiteSpace(wakeID)) return;
             earlyWakeOutcomes[wakeID] = (succeeded, DateTime.UtcNow);
             List<(StimulusEnvelope env, string dest)>? claimed;
-            lock (ClaimGate)
-            {
-                if (WakeClaims.Remove(wakeID, out claimed))
-                    foreach (var item in claimed)
-                        if (ClaimedBy.TryGetValue(item.env.EnvelopeID, out var by) && by == wakeID)
-                            ClaimedBy.Remove(item.env.EnvelopeID);
-            }
+            lock (ClaimGate) WakeClaims.Remove(wakeID, out claimed);
 
             if (claimed != null)
             {
-                if (succeeded)
+                try
                 {
-                    foreach (var journal in claimed.GroupBy(c => QueuePath(c.env.StewardID, c.env.HookID), StringComparer.OrdinalIgnoreCase))
-                        RemoveDelivered(journal.Key, journal.Select(c => c.env.EnvelopeID).ToHashSet(StringComparer.Ordinal));
-                    foreach (var item in claimed) ClearSupersedePending(item.env);
+                    if (succeeded)
+                    {
+                        foreach (var journal in claimed.GroupBy(c => QueuePath(c.env.StewardID, c.env.HookID), StringComparer.OrdinalIgnoreCase))
+                            RemoveDelivered(journal.Key, journal.Select(c => c.env.EnvelopeID).ToHashSet(StringComparer.Ordinal));
+                        foreach (var item in claimed) ClearSupersedePending(item.env);
+                    }
                 }
-                else
+                finally
                 {
+                    // After the journal: a replayed copy must see the claim or the finished journal entry.
+                    lock (ClaimGate)
+                        foreach (var item in claimed)
+                            if (ClaimedBy.TryGetValue(item.env.EnvelopeID, out var by) && by == wakeID)
+                                ClaimedBy.Remove(item.env.EnvelopeID);
+                }
+                if (!succeeded)
                     foreach (var item in claimed) _ = DispatchAsync(item.env, item.dest);
-                }
             }
             // Keep the outcome briefly even after a match. More than one directed message can be
             // accepted by the same live wake, and a second MarkClaimed can land just after that

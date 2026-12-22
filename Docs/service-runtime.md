@@ -187,6 +187,13 @@ The polled routes take a window so a poll does not carry the whole history:
 `/System/UptimeStatistics?days=N` (periods overlapping the last N days) or `?periods=0` (totals
 only), and `/KliveAPI/Statistics?days=N`.
 
+## Rolling back
+
+Before starting a build from before December 2026 (`61031d9` or older) on data a newer build has used,
+stop the server and run [`Docs/rollback/demiurge-rollback.ps1`](rollback/demiurge-rollback.ps1)
+`-DataFolder <server folder>\SavedData\Demiurge`. Without it the old build has black Steward desktops (it
+does not know their VNC password), no artifact records, and delivers finished stimuli again.
+
 ## Known limitations
 
 - One process means one blast radius. Critical-tier restart and the external watchdog reduce the

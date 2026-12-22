@@ -177,7 +177,8 @@ namespace Omnipotent.Services.Demiurge
             string? directives = null;
             if (DescribeDirectives != null)
             {
-                try { directives = DescribeDirectives(steward.StewardID, triggerDescription); } catch { directives = null; }
+                try { directives = DescribeDirectives(steward.StewardID, triggerDescription); }
+                catch { directives = StewardDirectiveStore.UnreadableNotice; }
             }
 
             string? approvals = null;

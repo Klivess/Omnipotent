@@ -132,6 +132,40 @@ public sealed class DesktopRemountTests : IDisposable
     }
 
     [Fact]
+    public async Task AnOldDesktopSomeoneElseWokeDuringItsRebuildIsNotReplaced()
+    {
+        host.OldWakesWhenTheReplacementStops = true;
+
+        Assert.False(await manager.CoverOneSleepingDesktopAsync(CancellationToken.None));
+
+        Assert.Equal(FakeHost.OldID, Assert.Single(registry.All()).ContainerID);
+        Assert.Equal(new[] { FakeHost.OldID }, host.Containers.Keys);
+        Assert.True(host.Containers[FakeHost.OldID].Running);
+    }
+
+    [Fact]
+    public async Task AStoppedSupervisorCancelsItsTickAndNeverTouchesADesktopAgain()
+    {
+        host.HoldCommit = true;
+        var tick = manager.SuperviseOnceAsync();
+        await host.CommitStarted.Task.WaitAsync(TimeSpan.FromSeconds(30));
+
+        manager.StopSupervision();
+
+        Assert.True(await manager.WaitForSupervisionTickAsync(TimeSpan.FromSeconds(10)));
+        await tick;
+        Assert.Equal(FakeHost.OldID, Assert.Single(registry.All()).ContainerID);
+        Assert.DoesNotContain("POST /containers/create", host.Requests);
+
+        host.HoldCommit = false;
+        lock (host.Requests) host.Requests.Clear();
+        manager.StartSupervision(TimeSpan.Zero); // the start-up task of the old service instance, finishing late
+        await manager.SuperviseOnceAsync();
+        await Task.Delay(300);
+        lock (host.Requests) Assert.Empty(host.Requests);
+    }
+
+    [Fact]
     public async Task ADesktopIsNotRebuiltWhileEverySlotIsTaken()
     {
         host.MemoryTotal = 2L << 30; // one slot
@@ -195,6 +229,7 @@ public sealed class DesktopRemountTests : IDisposable
         public string CreateBody = "";
         public string? Fail;
         public bool HoldCommit;
+        public bool OldWakesWhenTheReplacementStops;
         public long MemoryTotal = 8L << 30;
         private readonly string steward;
         private readonly TcpListener vnc = new(IPAddress.Loopback, 0);
@@ -274,6 +309,7 @@ public sealed class DesktopRemountTests : IDisposable
             if (route.EndsWith("/archive") && Fail == "credentials") return Reply("{\"message\":\"refused\"}", HttpStatusCode.InternalServerError);
             if (route.EndsWith("/start")) container.Running = true;
             if (route.EndsWith("/stop")) container.Running = false;
+            if (route.EndsWith("/stop") && id == NewID && OldWakesWhenTheReplacementStops) Containers[OldID].Running = true;
             if (!route.EndsWith("/json")) return Reply("{}");
 
             var binds = new List<string> { "C:\\v:/project", "C:\\v\\.klive\\agent-runtime\\commander:/agent-runtime" };

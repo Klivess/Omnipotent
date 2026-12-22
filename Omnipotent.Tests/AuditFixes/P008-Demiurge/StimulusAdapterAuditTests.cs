@@ -412,7 +412,7 @@ namespace Omnipotent.Tests.AuditFixes.P008_Demiurge
         }
 
         [Fact]
-        public async Task DiscordBotMessages_NeverReachTriage()
+        public async Task OnlyKliveBotsOwnDiscordMessages_NeverReachTriage()
         {
             string channel = "chan-" + Guid.NewGuid().ToString("N");
             string criterion = "discord-criterion-" + Guid.NewGuid().ToString("N");
@@ -424,9 +424,9 @@ namespace Omnipotent.Tests.AuditFixes.P008_Demiurge
             {
                 hook = hooks.Create(new StimulusHookRecord { StewardID = sid, SourceKind = "discord", SourceSpecJson = "{\"channelId\":\"" + channel + "\"}", RecognitionCriterion = criterion });
                 mgr.ArmAll();
-                await handler!(new InboundDiscordStimulus { ChannelId = channel, AuthorId = "bot", AuthorName = "KliveBot", Content = "progress", IsBot = true });
+                await handler!(new InboundDiscordStimulus { ChannelId = channel, AuthorId = "bot", AuthorName = "KliveBot", Content = "progress", IsOwnMessage = true });
                 Assert.Equal(0, triageCalls());
-                await handler!(new InboundDiscordStimulus { ChannelId = channel, AuthorId = "u1", AuthorName = "person", Content = "progress" });
+                await handler!(new InboundDiscordStimulus { ChannelId = channel, AuthorId = "b2", AuthorName = "StatusBot", Content = "deploy finished" });
                 Assert.Equal(1, triageCalls());
             }
             finally { mgr.Dispose(); if (hook != null) hooks.Delete(sid, hook.HookID); }

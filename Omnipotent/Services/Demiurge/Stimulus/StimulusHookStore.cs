@@ -47,7 +47,7 @@ namespace Omnipotent.Services.Demiurge.Stimulus
             EnsureIngressToken(hook);
             lock (LockFor(hook.StewardID))
             {
-                var hooks = LoadLocked(hook.StewardID);
+                var hooks = LoadLocked(hook.StewardID, mustRead: true);
                 hooks.Add(hook);
                 SaveLocked(hook.StewardID, hooks);
             }
@@ -60,7 +60,7 @@ namespace Omnipotent.Services.Demiurge.Stimulus
             Validate(hook);
             lock (LockFor(hook.StewardID))
             {
-                var hooks = LoadLocked(hook.StewardID);
+                var hooks = LoadLocked(hook.StewardID, mustRead: true);
                 int i = hooks.FindIndex(h => h.HookID == hook.HookID);
                 if (i < 0) return false;
                 hooks[i] = hook;
@@ -105,7 +105,7 @@ namespace Omnipotent.Services.Demiurge.Stimulus
             bool removed;
             lock (LockFor(stewardID))
             {
-                var hooks = LoadLocked(stewardID);
+                var hooks = LoadLocked(stewardID, mustRead: true);
                 removed = hooks.RemoveAll(h => h.HookID == hookID) > 0;
                 if (removed) SaveLocked(stewardID, hooks);
             }
@@ -119,6 +119,13 @@ namespace Omnipotent.Services.Demiurge.Stimulus
             lock (LockFor(stewardID)) return LoadLocked(stewardID);
         }
 
+        /// <summary>As <see cref="Get"/>, but throws when the hooks file cannot be read, so null always means the hook is gone.</summary>
+        internal StimulusHookRecord? GetReadable(string stewardID, string hookID)
+        {
+            if (!HasHooksFile(stewardID)) return null;
+            lock (LockFor(stewardID)) return LoadLocked(stewardID, mustRead: true).FirstOrDefault(h => h.HookID == hookID);
+        }
+
         public StimulusHookRecord? Get(string stewardID, string hookID)
         {
             if (!HasHooksFile(stewardID)) return null;
@@ -127,31 +134,37 @@ namespace Omnipotent.Services.Demiurge.Stimulus
 
         // Read paths take a raw ID (the webhook route is public): refuse an unsafe ID before it
         // touches the disk, and don't add a lock for a Steward that has no hooks file.
-        private bool HasHooksFile(string stewardID) => IsSafeID(stewardID) && File.Exists(HooksPath(stewardID));
+        private bool HasHooksFile(string stewardID) => IsSafeID(stewardID) && StewardDurableFile.Exists(HooksPath(stewardID));
 
         /// <summary>All hooks across all Stewards (for the adapters to arm on boot).</summary>
         public List<StimulusHookRecord> AllHooks()
         {
             var all = new List<StimulusHookRecord>();
             if (!Directory.Exists(dir)) return all;
-            foreach (var f in Directory.EnumerateFiles(dir, "*.hooks.json"))
-            {
-                try { all.AddRange(JsonConvert.DeserializeObject<List<StimulusHookRecord>>(File.ReadAllText(f)) ?? new()); }
-                catch { }
-            }
+            // A Steward whose live file is gone still has its hooks in the backup.
+            var stewardIDs = new[] { ".hooks.json", StewardDurableFile.BackupPath(".hooks.json") }
+                .SelectMany(suffix => Directory.EnumerateFiles(dir, "*" + suffix).Select(f => Path.GetFileName(f)[..^suffix.Length]))
+                .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            foreach (string stewardID in stewardIDs) all.AddRange(List(stewardID));
             return all;
         }
 
         private void LogChange(string stewardID, string text) =>
             eventLog.Append(new StewardEvent { StewardID = stewardID, Type = StewardEventTypes.HookChanged, Author = "commander", Text = text });
 
-        private List<StimulusHookRecord> LoadLocked(string stewardID)
+        /// <summary>A damaged file is restored from its backup, or started again when there is none. One that is
+        /// only locked reads as empty, but with <paramref name="mustRead"/> it throws: a change saved over
+        /// that empty list would drop every other hook of the Steward.</summary>
+        private List<StimulusHookRecord> LoadLocked(string stewardID, bool mustRead = false)
         {
             string path = HooksPath(stewardID);
-            if (!File.Exists(path)) return new();
+            if (!StewardDurableFile.Exists(path)) return new();
             try
             {
-                var hooks = JsonConvert.DeserializeObject<List<StimulusHookRecord>>(File.ReadAllText(path)) ?? new();
+                var hooks = StewardDurableFile.LoadOrRecover(path, "StimulusHookStore", _ => { }, out string? recovered,
+                    startOver: () => (new List<StimulusHookRecord>(), "it was started again empty: create the stimulus hooks you still need again"));
+                if (recovered != null)
+                    StewardDurableFile.ReportRecovery(eventLog, stewardID, "This Steward's stimulus hooks file " + recovered, _ => { });
                 bool changed = false;
                 foreach (var hook in hooks)
                     if (hook.SourceKind == "webhook" && string.IsNullOrWhiteSpace(hook.IngressToken))
@@ -162,14 +175,20 @@ namespace Omnipotent.Services.Demiurge.Stimulus
                 if (changed) SaveLocked(stewardID, hooks);
                 return hooks;
             }
-            catch { return new(); }
+            catch (Exception ex)
+            {
+                if (mustRead)
+                    throw new InvalidOperationException(
+                        $"This Steward's stimulus hooks could not be read just now ({ex.Message}); nothing was changed. Try again shortly.", ex);
+                return new();
+            }
         }
 
         public string RotateIngressToken(string stewardID, string hookID)
         {
             lock (LockFor(stewardID))
             {
-                var hooks = LoadLocked(stewardID);
+                var hooks = LoadLocked(stewardID, mustRead: true);
                 var hook = hooks.FirstOrDefault(h => h.HookID == hookID && h.SourceKind == "webhook")
                     ?? throw new InvalidOperationException("webhook hook not found");
                 hook.IngressToken = NewIngressToken();
@@ -187,12 +206,7 @@ namespace Omnipotent.Services.Demiurge.Stimulus
         private static string NewIngressToken() =>
             Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
 
-        private void SaveLocked(string stewardID, List<StimulusHookRecord> hooks)
-        {
-            string path = HooksPath(stewardID);
-            string tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-            File.WriteAllText(tmp, JsonConvert.SerializeObject(hooks, Formatting.Indented));
-            File.Move(tmp, path, overwrite: true);
-        }
+        private void SaveLocked(string stewardID, List<StimulusHookRecord> hooks) =>
+            StewardDurableFile.WriteAllText(HooksPath(stewardID), JsonConvert.SerializeObject(hooks, Formatting.Indented), keepBackup: true);
     }
 }

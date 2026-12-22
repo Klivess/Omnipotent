@@ -37,18 +37,19 @@ namespace Omnipotent.Services.Demiurge
             if (!StewardDurableFile.Exists(indexPath)) { stewards = new List<Steward>(); loadError = null; return; }
             try
             {
-                stewards = StewardDurableFile.ReadJson<List<Steward>>(indexPath);
+                stewards = StewardDurableFile.LoadOrRecover<List<Steward>>(indexPath, "StewardStore", log, out string? recovered);
                 loadError = null;
+                if (recovered != null) CacheDeps.Bump(CacheKey);
             }
             catch (Exception ex)
             {
-                // Fail closed: saving anything now would replace every Steward record with this
-                // empty list. Writes are refused until the index loads again.
+                // Neither the index nor its backup reads. Fail closed: saving anything now would replace
+                // every Steward record with this empty list. Writes are refused until the index loads again.
                 loadError = ex.Message;
                 stewards = new List<Steward>();
                 string? kept = StewardDurableFile.PreserveUnreadable(indexPath, log, "StewardStore");
                 log($"StewardStore: failed to load index ({ex.Message}). No Stewards are loaded and Steward changes are " +
-                    $"refused until {Path.GetFileName(indexPath)} is repaired or restored from its .bak" +
+                    $"refused until {Path.GetFileName(indexPath)} reads again" +
                     (kept == null ? "." : $"; {kept}."));
             }
         }

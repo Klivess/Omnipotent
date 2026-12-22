@@ -2,22 +2,20 @@ using System.Diagnostics;
 
 namespace Omnipotent.Tests.AuditFixes.P060_Demiurge
 {
-    /// <summary>Runs the script tests of the in-container browser helpers. Like the other tests that
-    /// need Python, they pass without running where the interpreter is not installed.</summary>
+    /// <summary>Runs the script tests of the in-container browser helpers. Each reports Skipped where
+    /// its interpreter is not installed.</summary>
     public class BrowserHelperScriptTests
     {
-        [Fact]
+        [PythonFact]
         public void BrowserInspectAndServiceHelpers()
-            => RunScript(new[] { "python3", "python" }, "-I", "browser_helpers_test.py");
+            => RunScript(PythonFactAttribute.Interpreter, "-I", "browser_helpers_test.py");
 
-        [Fact]
+        [NodeFact]
         public void FingerprintPatch_ExportsAreStableAndLeaveTheCanvasAlone()
-            => RunScript(new[] { "node" }, null, "fp-patch.test.cjs");
+            => RunScript(NodeFactAttribute.Interpreter, null, "fp-patch.test.cjs");
 
-        private static void RunScript(string[] interpreters, string? option, string script)
+        private static void RunScript(string interpreter, string? option, string script)
         {
-            string? interpreter = interpreters.FirstOrDefault(candidate => Run(candidate, "--version").exit == 0);
-            if (interpreter == null) return;
             string path = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory,
                 "..", "..", "..", "AuditFixes", "P060-Demiurge", script));
             Assert.True(File.Exists(path), path);

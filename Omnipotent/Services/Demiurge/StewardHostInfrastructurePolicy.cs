@@ -94,7 +94,8 @@ public static class StewardHostInfrastructurePolicy
         bool inProcess = toolName is "execute_csharp" or "run_script";
         try
         {
-            foreach (var source in Sources(script, inProcess, ExtractWorkingDirectory(argumentsJson), stewardRoot))
+            var language = toolName switch { "run_bash" => Language.Bash, "run_powershell" => Language.PowerShell, _ => Language.Unknown };
+            foreach (var source in Sources(script, inProcess, language, ExtractWorkingDirectory(argumentsJson), stewardRoot))
                 if (CheckSource(source) is { } violation) return violation;
             return null;
         }
@@ -107,7 +108,9 @@ public static class StewardHostInfrastructurePolicy
     }
 
     /// <summary>One text to check: the inline script, a script file it runs, or a payload decoded from either.</summary>
-    private readonly record struct Source(string Text, bool InProcess, bool Shell, int Depth);
+    private readonly record struct Source(string Text, bool InProcess, bool Shell, int Depth, Language Language = Language.Unknown);
+
+    private enum Language { Unknown, Bash, PowerShell }
 
     private static string? CheckSource(Source source)
     {
@@ -169,14 +172,15 @@ public static class StewardHostInfrastructurePolicy
                "(wsl --update, a WSL package the host could not run, and a Docker Desktop reset) took every Steward's " +
                "computer offline for five days. Read-only diagnostics (docker ps/info/logs, wsl --status, wsl -l -v, " +
                "Get-Process) remain allowed in run_powershell/run_bash. Use ensure_desktop_ready to run the supervised " +
-               "recovery, and report anything it cannot fix to Klives.";
+               "recovery, and report anything it cannot fix to Klives. If this was meant for another machine, such as a server " +
+               "you rent, nothing is wrong with it: run it from your own desktop with computer_terminal.";
     }
 
-    private static IEnumerable<Source> Sources(string script, bool inProcess, string? workingDirectory, string? stewardRoot)
+    private static IEnumerable<Source> Sources(string script, bool inProcess, Language language, string? workingDirectory, string? stewardRoot)
     {
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var queue = new Queue<Source>();
-        queue.Enqueue(new Source(script, inProcess, Shell: true, Depth: 0));
+        queue.Enqueue(new Source(script, inProcess, Shell: true, Depth: 0, language));
         int filesRead = 0, tokensTried = 0;
         while (queue.Count > 0)
         {
@@ -184,12 +188,14 @@ public static class StewardHostInfrastructurePolicy
             yield return source;
             if (source.Depth > 2) continue;
             foreach (string decoded in DecodeBase64(source.Text))
-                queue.Enqueue(source with { Text = decoded, Shell = true, Depth = source.Depth + 1 });
+                queue.Enqueue(source with { Text = decoded, Shell = true, Depth = source.Depth + 1, Language = Language.Unknown });
             if (source.Depth == 2) continue;
+            ShellReading[]? readings = null;
             for (var token = ScriptFileToken.Match(source.Text);
                  token.Success && filesRead < MaxScriptFiles && tokensTried < MaxScriptTokens; token = token.NextMatch())
             {
                 tokensTried++;
+                if (source.Shell && Array.TrueForAll(readings ??= ShellReading.Of(source.Text, source.Language), r => r.OnlyNamesFile(token))) continue;
                 foreach (string candidate in CandidatePaths(token.Groups["path"].Value, workingDirectory, stewardRoot))
                 {
                     if (filesRead >= MaxScriptFiles) break;
@@ -205,9 +211,262 @@ public static class StewardHostInfrastructurePolicy
                     catch { continue; /* unreadable or invalid path: the inline text is still checked */ }
                     filesRead++;
                     queue.Enqueue(new Source(content, InProcess: extension == ".csx",
-                        Shell: extension is ".ps1" or ".psm1" or ".sh" or ".bash" or ".bat" or ".cmd", source.Depth + 1));
+                        Shell: extension is ".ps1" or ".psm1" or ".sh" or ".bash" or ".bat" or ".cmd", source.Depth + 1,
+                        extension is ".sh" or ".bash" ? Language.Bash : extension is ".ps1" or ".psm1" ? Language.PowerShell : Language.Unknown));
                 }
             }
+        }
+    }
+
+    // Words that may stand in front of a command in a bash conditional or loop.
+    private const string Leading = @"^\s*(?:(?:if|then|elif|else|do|while|until|!)\s+)*";
+    // Programs whose file arguments are committed, copied or run on another machine, not run here...
+    private static readonly Regex RemoteProgram = Lookaround(Leading + @"(?<program>git|scp|sftp|rsync|ssh)(?:\.exe)?\s");
+    // ...unless an option makes them start a local program, or the other machine is this one.
+    private static readonly Regex RunsLocally = Lookaround(@"\w+command\b|--(?:upload|receive)-pack\b|\blocalhost\b|\b127\.|::1");
+    private static readonly Regex GitRunsLocally = Lookaround(
+        @"--exec\b|--extcmd\b|(?<!\S)-x\b|\b(?:bisect|hook)\s+run\b|\bforeach\b|\bfilter-branch\b|\bconfig\s|(?-i:(?<!\S)-c\s)");
+    private static readonly Regex RsyncRunsLocally = Lookaround(@"(?:(?<!\S)-\w*e|--rsh)(?>[\s=]+)(?![""']?ssh\b)");
+    // Asks whether the file is there; the answer is yes or no, never its content.
+    private static readonly Regex ExistenceTest = Lookaround(Leading + @"(?:Test-Path|test\s+(?:!\s+)?-[a-z]|\[\[?\s+(?:!\s+)?-[a-z])\s");
+
+    // A pipeline stage that only shows what it is given, or writes it to a file...
+    private static readonly Regex OutputStage = Lookaround(
+        @"^\s*(?:head|tail|grep|egrep|fgrep|wc|sort|uniq|cat|tee|Out-String|Out-Null|Out-Host|Write-Host|Select-Object|select|Select-String|sls|Sort-Object|Tee-Object|Measure-Object|measure|Format-\w+)(?:\.exe)?(?!\S)");
+    // ...unless it names something that could run it, or keeps it in a variable.
+    private static readonly Regex StageMayRun = Lookaround(
+        @"(?<![\w.-])(?:(?:ba|z|da|k)?sh|pwsh|powershell|cmd|python[\d.]*|py|node|perl|ruby|php|iex|invoke-\w+|eval|exec|source|xargs)(?![\w-])" +
+        @"|\s-(?:(?:out|pipeline)?variable|(?:out|pipeline)v\w*|ov|pv)\b|^\s*tee(?:-object)?\s(?:.*\s)?-v|^\s*(?:select|sort|measure|format-).*\$");
+
+    // `if (...)`, `foreach (...)`: what stands in the brackets decides, and is not itself run as text.
+    private static readonly Regex ConditionHeader = Lookaround(@"^(?:(?:else\s+)?if|elseif|foreach|for|while|until)$");
+    // `try {`, `else {`: a body whose commands are the script's own.
+    private static readonly Regex BodyHeader = Lookaround(@"^(?:try|finally|else|do|catch(?:\s*\[[^\]]*\](?:\s*,\s*\[[^\]]*\])*)?)$");
+    private static readonly Regex SubshellHeader = Lookaround(@"^(?:then|else|do|!)$");
+    private static readonly Regex CompoundOpen = Lookaround(@"^(?:(?:then|else|do|!)\s+)*(?:if|for|while|until|case|select)\b");
+    private static readonly Regex CompoundClose = Lookaround(@"^(?:fi|done|esac)\b");
+    private static readonly Regex OnlyRedirects = Lookaround(@"^(?:\d?>>?\s*(?:&\d|[^\s<>|&;()]+)\s*)+$");
+
+    /// <summary>
+    /// Splits a shell text once into its commands and knows, for each script file it names, which command
+    /// that name belongs to. A name that is only an argument of git, scp, sftp, rsync or ssh is not followed,
+    /// because the file does not run on this host: committing or uploading a server's own docker script is
+    /// ordinary work. It is followed again when the command's output could be run here: piped into anything
+    /// but a display command, substituted, or inside a block other than a plain subshell or the body of
+    /// try, if or a loop.
+    /// Bash and PowerShell quote differently, and a misread quote could hide a command, so the text is read
+    /// in every way it may be meant and any reading in which the file could run here keeps it followed.
+    /// </summary>
+    private sealed class ShellReading
+    {
+        // How a command ends: the separator itself, or one of these.
+        private const char TextEnd = '\0', And = 'A', Or = 'O';
+        private const int MaxCommand = 8000;
+
+        private sealed class Block
+        {
+            public Block? Parent;
+            public bool Condition, Plain, Safe;
+            /// <summary>The command right after the closing bracket; -1 while the block is open.</summary>
+            public int After = -1;
+            public readonly Stack<int> Compounds = new();
+        }
+
+        private sealed class Command
+        {
+            public int Start, Length;
+            public char End;
+            public Block Within = null!;
+            public Block? Opens;
+            public bool Blank, Substituted, Shown, Captured;
+            public bool? OnlyNames;
+        }
+
+        private readonly string text;
+        private readonly List<Command> commands = new();
+        private readonly List<Block> blocks = new() { new Block { Plain = true } };
+        private readonly List<(int Open, int Close)> compounds = new();
+        private int cursor;
+
+        private ShellReading(string text, char escape, bool quotesEndWithLine)
+        {
+            this.text = text;
+            Split(escape, quotesEndWithLine);
+            Judge();
+        }
+
+        public static ShellReading[] Of(string text, Language language) => language switch
+        {
+            Language.Bash => new ShellReading[] { new(text, '\\', false), new(text, '\\', true) },
+            Language.PowerShell => new ShellReading[] { new(text, '`', false), new(text, '`', true) },
+            _ => new ShellReading[] { new(text, '\\', false), new(text, '\\', true), new(text, '`', false), new(text, '`', true) },
+        };
+
+        /// <summary>True when the command that holds the token only names the file. Tokens are asked for in order.</summary>
+        public bool OnlyNamesFile(Match token)
+        {
+            while (cursor < commands.Count - 1 && commands[cursor + 1].Start <= token.Index) cursor++;
+            var command = commands[cursor];
+            return command.OnlyNames ??= Judge(command);
+        }
+
+        private bool Judge(Command command)
+        {
+            if (command.Substituted || command.Length > MaxCommand) return false;
+            string line = text.Substring(command.Start, command.Length);
+            if (ExistenceTest.IsMatch(line)) return true;
+            if (!command.Shown || command.Captured || !command.Within.Safe) return false;
+            if (RemoteProgram.Match(line) is not { Success: true } remote || RunsLocally.IsMatch(line)) return false;
+            return remote.Groups["program"].Value.ToLowerInvariant() switch
+            {
+                "git" => !GitRunsLocally.IsMatch(line),
+                "rsync" => !RsyncRunsLocally.IsMatch(line),
+                _ => true,
+            };
+        }
+
+        private void Split(char escape, bool quotesEndWithLine)
+        {
+            Block block = blocks[0];
+            int position = 0, start = 0;
+            char quote = '\0', previous = TextEnd;
+            bool substituted = false, expectBody = false;
+
+            void End(int at, char end)
+            {
+                var span = text.AsSpan(start, at - start).Trim();
+                var command = new Command
+                {
+                    Start = start, Length = at - start, End = end, Within = block, Substituted = substituted,
+                    Blank = span.IsEmpty || span[0] == '#',
+                };
+                int index = commands.Count;
+                commands.Add(command);
+                // Headers are short; a long command is none.
+                var header = span.Length <= 200 ? span : default;
+                bool named = !command.Blank && header.Length > 0;
+                bool bodyNext = false;
+
+                if (named && CompoundOpen.IsMatch(header)) block.Compounds.Push(index);
+                else if (named && CompoundClose.IsMatch(header) && block.Compounds.TryPop(out int open)) compounds.Add((open, index));
+
+                if (end is '(' or '{')
+                {
+                    var opened = new Block { Parent = block };
+                    if (end == '{') opened.Plain = command.Blank ? expectBody : named && BodyHeader.IsMatch(header);
+                    else if (command.Blank) opened.Plain = previous is TextEnd or ';' or '\n' or And or Or or '(' or '{';
+                    else if (named)
+                    {
+                        opened.Condition = previous != '|' && ConditionHeader.IsMatch(header);
+                        opened.Plain = opened.Condition || SubshellHeader.IsMatch(header);
+                    }
+                    command.Opens = opened;
+                    blocks.Add(opened);
+                    block = opened;
+                }
+                else if (end is ')' or '}')
+                {
+                    if (block.Parent != null)
+                    {
+                        block.After = index + 1;
+                        bodyNext = block.Condition;
+                        block = block.Parent;
+                    }
+                }
+                else if (end == '\n') bodyNext = command.Blank ? expectBody : named && BodyHeader.IsMatch(header);
+
+                expectBody = bodyNext;
+                previous = end;
+                substituted = false;
+            }
+
+            while (position < text.Length)
+            {
+                char c = text[position++];
+                if (quotesEndWithLine && c == '\n') quote = '\0';
+                if (c == escape && quote != '\'')
+                {
+                    if (position < text.Length && text[position] == '\r') position++;
+                    position++;
+                }
+                else if (quote == '\'') { if (c == '\'') quote = '\0'; }
+                else if (c == '`' || (c == '$' && quote == '"' && position < text.Length && text[position] == '(')) substituted = true;
+                else if (quote == '"') { if (c == '"') quote = '\0'; }
+                else if (c is '"' or '\'') quote = c;
+                else if (c == '#' && (position == 1 || char.IsWhiteSpace(text[position - 2])))
+                    while (position < text.Length && text[position] != '\n') position++;
+                else if (c is ';' or '|' or '\n' or '(' or ')' or '{' or '}' or '&')
+                {
+                    char next = position < text.Length ? text[position] : '\0';
+                    // 2>&1 and &> are redirections.
+                    if (c == '&' && (next == '>' || (position > 1 && text[position - 2] == '>'))) continue;
+                    int at = position - 1;
+                    if (c is '&' or '|' && next == c) { position++; c = c == '&' ? And : Or; }
+                    End(at, c);
+                    start = position;
+                }
+            }
+            start = Math.Min(start, text.Length);
+            End(text.Length, TextEnd);
+        }
+
+        /// <summary>Works out, from the last command to the first, whose output is only shown.</summary>
+        private void Judge()
+        {
+            int count = commands.Count;
+            // For each position the first command from there on that is not an empty or comment line.
+            var filled = new int[count + 1];
+            filled[count] = count;
+            for (int i = count - 1; i >= 0; i--)
+            {
+                var command = commands[i];
+                filled[i] = command.Blank && command.End == '\n' ? filled[i + 1] : i;
+                command.Shown = command.End switch
+                {
+                    '(' or '{' => false,
+                    '|' => OnlyShows(i + 1),
+                    // PowerShell lets the next line begin with the pipe.
+                    '\n' when filled[i + 1] < count && commands[filled[i + 1]] is { Blank: true, End: '|' } => OnlyShows(filled[i + 1] + 1),
+                    _ => true,
+                };
+            }
+
+            bool OnlyShows(int from)
+            {
+                int stage = filled[from];
+                // Bash writes |& to pipe the error output too.
+                if (stage < count && commands[stage] is { Length: 0, End: '&' }) stage = filled[stage + 1];
+                if (stage >= count) return false;
+                var command = commands[stage];
+                if (command.Blank || command.Substituted || !command.Shown || command.Length > MaxCommand) return false;
+                var line = text.AsSpan(command.Start, command.Length);
+                return OutputStage.IsMatch(line) && !StageMayRun.IsMatch(line);
+            }
+
+            // A block opened later is judged first: `try { }` depends on what follows the `catch { }`.
+            for (int i = blocks.Count - 1; i > 0; i--)
+            {
+                var block = blocks[i];
+                if (!block.Plain || block.After < 0) continue;
+                var after = commands[block.After];
+                block.Safe = after.Opens is { } following ? following.Safe
+                    : after.Shown && !after.Substituted && after.Length <= MaxCommand
+                        && (after.Blank || OnlyRedirects.IsMatch(text.AsSpan(after.Start, after.Length).Trim()));
+            }
+            blocks[0].Safe = true;
+            for (int i = 1; i < blocks.Count; i++) blocks[i].Safe &= blocks[i].Parent!.Safe;
+
+            // `for ...; do ...; done | bash` runs what every command of the loop prints.
+            var captured = new int[count + 1];
+            foreach (var (open, close) in compounds)
+            {
+                var closing = commands[close];
+                bool runs = closing.End is '(' or '{'
+                    ? text.AsSpan(closing.Start, closing.Length).TrimEnd().EndsWith(">")
+                    : !closing.Shown;
+                if (runs) { captured[open]++; captured[close]--; }
+            }
+            for (int i = 0, inside = 0; i < count; i++) commands[i].Captured = (inside += captured[i]) > 0;
         }
     }
 
