@@ -63,6 +63,9 @@ namespace Omnipotent.Services.Demiurge.Containers
         // Every keysym sent down and not yet up (key_down, or a chord/keystroke cut off by
         // cancellation), so wake cleanup can release it and not just the modifiers.
         private readonly HashSet<uint> heldKeysyms = new();
+        // The same for buttons, as an RFB mask. Unlike buttonMask both outlive the connection: closing it
+        // releases nothing on the display. Guarded by heldKeysyms.
+        private byte heldButtons;
         private string clipboardText = string.Empty;
 
         /// <summary>Last pointer position the transport sent, so a humanised movement layer can plan
@@ -425,7 +428,7 @@ namespace Omnipotent.Services.Demiurge.Containers
                 for (int i = 0; i < count; i++)
                 {
                     await SendPointerAsync(x, y, (byte)(buttonMask | bit), ct);
-                    await SendPointerAsync(x, y, buttonMask, ct);
+                    await SendPointerAsync(x, y, (byte)(buttonMask & ~bit), ct);
                     await Task.Delay(25, ct);
                 }
             }
@@ -498,14 +501,50 @@ namespace Omnipotent.Services.Demiurge.Containers
         /// and the modifiers — the container analog of computer_release_all.</summary>
         public async Task ReleaseAllAsync(CancellationToken ct = default)
         {
-            // A disconnected RFB session cannot retain input, and reconnecting solely to release
-            // keys would make terminal-only wakes depend on a healthy framebuffer server.
+            // Reconnecting solely to release keys would make terminal-only wakes depend on a healthy
+            // framebuffer server. The display still holds what a dropped connection pressed: it stays
+            // recorded for ReleaseHeldThroughAsync, or for the next release over VNC.
             if (!Connected) { buttonMask = 0; return; }
             await SendPointerAsync(pointerX, pointerY, 0, ct);
             uint[] held;
             lock (heldKeysyms) held = heldKeysyms.ToArray();
             foreach (var keysym in held.Concat(new[] { VncKeysyms.ShiftL, VncKeysyms.ControlL, VncKeysyms.AltL, VncKeysyms.SuperL }).Distinct())
                 await SendKeyAsync(keysym, false, ct);
+        }
+
+        /// <summary>True while something this transport pressed is not known to be released.</summary>
+        internal bool HoldsInput { get { lock (heldKeysyms) return heldButtons != 0 || heldKeysyms.Count > 0; } }
+
+        /// <summary>Releases through the control daemon, which drives the same display, what VNC pressed and
+        /// could not release because its connection dropped. Sends nothing when nothing is held, is bounded in
+        /// time, and keeps whatever the daemon did not confirm for the next release.</summary>
+        internal async Task ReleaseHeldThroughAsync(ComputerDaemonClient daemon)
+        {
+            byte buttons;
+            uint[] keys;
+            lock (heldKeysyms) { buttons = heldButtons; keys = heldKeysyms.ToArray(); }
+            if (buttons == 0 && keys.Length == 0) return;
+
+            var releases = new List<(DesktopInputEvent Event, Action Forget)>();
+            for (int bit = 0; bit < 8; bit++)
+            {
+                byte mask = (byte)(1 << bit);
+                if ((buttons & mask) != 0) releases.Add((DesktopInputEvent.Up(bit + 1), () => heldButtons &= (byte)~mask));
+            }
+            foreach (uint keysym in keys)
+                if (VncKeysyms.ToName(keysym) is { } name) releases.Add((DesktopInputEvent.KeyUp(name), () => heldKeysyms.Remove(keysym)));
+
+            using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            try
+            {
+                // One request each, so an input the daemon refuses does not keep the others down.
+                foreach (var (release, forget) in releases)
+                {
+                    if (await daemon.InputAsync(new[] { release }, budget.Token) is not { Unconfirmed: false } outcome) return;
+                    if (outcome.Ok) lock (heldKeysyms) forget();
+                }
+            }
+            catch (OperationCanceledException) { }
         }
 
         /// <summary>RFB ClientCutText. The VNC server mirrors it into the container X selection;
@@ -547,7 +586,12 @@ namespace Omnipotent.Services.Demiurge.Containers
             msg[1] = mask;
             BinaryPrimitives.WriteUInt16BigEndian(msg.AsSpan(2), (ushort)Math.Clamp(x, 0, Math.Max(0, Width - 1)));
             BinaryPrimitives.WriteUInt16BigEndian(msg.AsSpan(4), (ushort)Math.Clamp(y, 0, Math.Max(0, Height - 1)));
+            // Recorded before the send, like keys below.
+            lock (heldKeysyms) heldButtons |= mask;
             await SendAsync(msg, ct);
+            // A button an earlier connection left down is not this mask's to release: the server may take a
+            // new connection's 0 for no change. It stays recorded until the daemon has released it.
+            lock (heldKeysyms) heldButtons &= (byte)~(buttonMask & ~mask);
             buttonMask = mask;
             pointerX = x; pointerY = y;
         }

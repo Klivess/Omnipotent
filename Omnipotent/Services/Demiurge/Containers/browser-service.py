@@ -808,7 +808,10 @@ def xdo_key(name):
     if re.match(r"^f([1-9]|1[0-2])$", lowered):
         return lowered.upper()
     if len(key) == 1:
-        return CHAR_KEYSYMS.get(key, key)
+        if key.isascii() and key.isalnum():
+            return key
+        # xdotool knows no symbol by its character, but takes any as its code point.
+        return CHAR_KEYSYMS.get(key) or "U%04X" % ord(key)
     raise ValueError("unknown key '%s'" % key[:40])
 
 

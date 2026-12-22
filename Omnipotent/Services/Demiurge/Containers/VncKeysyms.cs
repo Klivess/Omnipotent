@@ -75,5 +75,36 @@ namespace Omnipotent.Services.Demiurge.Containers
                 _ => null,
             };
         }
+
+        /// <summary>The name <see cref="FromName"/> and the control daemon know a keysym by; null for one
+        /// that is no key or character.</summary>
+        public static string? ToName(uint keysym)
+        {
+            if (keysym is >= F1 and <= F1 + 11) return "f" + (keysym - F1 + 1);
+            switch (keysym)
+            {
+                case Return: return "enter";
+                case Tab: return "tab";
+                case Escape: return "escape";
+                case BackSpace: return "backspace";
+                case Delete: return "delete";
+                case Insert: return "insert";
+                case Home: return "home";
+                case End: return "end";
+                case PageUp: return "pageup";
+                case PageDown: return "pagedown";
+                case Left: return "left";
+                case Right: return "right";
+                case Up: return "up";
+                case Down: return "down";
+                case ShiftL: return "shift";
+                case ControlL: return "ctrl";
+                case AltL: return "alt";
+                case SuperL: return "super";
+                case ' ': return "space";
+            }
+            uint scalar = keysym >= 0x01000000u ? keysym - 0x01000000u : keysym;
+            return System.Text.Rune.IsValid(scalar) ? new System.Text.Rune(scalar).ToString() : null;
+        }
     }
 }

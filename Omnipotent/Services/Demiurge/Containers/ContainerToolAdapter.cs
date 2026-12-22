@@ -469,7 +469,9 @@ namespace Omnipotent.Services.Demiurge.Containers
                     return await MutateAsync($"Released {Str(a, "key")}.", () => input.KeyUpAsync(Str(a, "key") ?? throw new ArgumentException("Provide 'key'."), ct), ct);
                 case "computer_release_all":
                     await ReleaseWakeInputsAsync();
-                    return await ScreenshotAsync("Released all held inputs and the desktop lease.", ct);
+                    return await ScreenshotAsync(transport is { HoldsInput: true, Connected: false }
+                        ? "Released the desktop lease, but the desktop did not confirm that every held key and button is up. Call computer_release_all again once it answers."
+                        : "Released all held inputs and the desktop lease.", ct);
                 case "computer_wait": return await WaitAsync(a, ct);
                 case "computer_open_browser":
                     return await OpenBrowserAsync(Str(a, "url"), ct);
@@ -2650,6 +2652,7 @@ namespace Omnipotent.Services.Demiurge.Containers
             if (ReferenceEquals(input, transport)) await ReleaseDaemonInputsAsync(containerID);
             else if (transport.Connected)
                 try { await transport.ReleaseAllAsync(CancellationToken.None); } catch { }
+            await transport.ReleaseHeldThroughAsync(daemon);
         }
 
         // This predicate controls the shared *input* lease. Terminal execution is independently

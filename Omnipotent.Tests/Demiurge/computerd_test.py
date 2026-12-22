@@ -278,6 +278,11 @@ class InputPlanTests(unittest.TestCase):
         self.assertEqual(["xdotool", "type", "--delay", "12", "--", "-not an option"], commands[2])
         self.assertEqual(["xdotool", "mousemove", "3", "4"], commands[3])
 
+    def test_keys_get_names_xdotool_knows(self):
+        for key, name in (("w", "w"), ("7", "7"), ("W", "W"), ("/", "slash"), ("pagedown", "Next"),
+                          ("!", "U0021"), ("\u00e9", "U00E9"), ("\u20ac", "U20AC")):
+            self.assertEqual([["xdotool", "keyup", name]], self.m.build_input_commands([{"t": "keyup", "k": key}]))
+
     def test_scroll_maps_to_wheel_buttons(self):
         commands = self.m.build_input_commands([{"t": "scroll", "dy": -3}, {"t": "scroll", "dy": 2, "dx": 1}])
         flat = commands[0]

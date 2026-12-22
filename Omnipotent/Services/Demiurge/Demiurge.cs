@@ -4554,7 +4554,7 @@ namespace Omnipotent.Services.Demiurge
             finally
             {
                 // Never leave a human's half-finished drag or held modifier pinned on the desktop.
-                try { await transport.ReleaseAllAsync(CancellationToken.None); } catch { }
+                await Desktops!.ReleaseTransportInputsAsync(record.ContainerID, transport);
                 try { if (socket.State == WebSocketState.Open) await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, "bye", CancellationToken.None); } catch { }
                 ServiceLog($"Demiurge: remote-control session on container {shortID} ended ({applied} input event(s) applied).");
                 if (applied > 0)

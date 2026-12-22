@@ -1541,11 +1541,19 @@ namespace Omnipotent.Services.Demiurge.Containers
                 try
                 {
                     await ContainerToolAdapter.ReleaseDaemonInputsAsync(record.ContainerID);
-                    if (transports.TryGetValue(record.ContainerID, out var transport) && transport.Connected)
-                        try { await transport.ReleaseAllAsync(CancellationToken.None); } catch { }
+                    if (transports.TryGetValue(record.ContainerID, out var transport))
+                        await ReleaseTransportInputsAsync(record.ContainerID, transport);
                 }
                 finally { if (gated) try { actionGate.Release(); } catch (ObjectDisposedException) { } }
             }
+        }
+
+        /// <summary>Releases what a desktop's VNC transport holds down, through the control daemon when the
+        /// connection dropped with it still pressed. Best effort.</summary>
+        internal async Task ReleaseTransportInputsAsync(string containerID, VncTransport transport)
+        {
+            try { await transport.ReleaseAllAsync(CancellationToken.None); } catch { }
+            try { await transport.ReleaseHeldThroughAsync(DaemonFor(containerID)); } catch { }
         }
     }
 

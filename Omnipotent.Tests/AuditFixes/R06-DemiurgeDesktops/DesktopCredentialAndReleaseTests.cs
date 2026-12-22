@@ -107,7 +107,99 @@ namespace Omnipotent.Tests.AuditFixes.R06_DemiurgeDesktops
             await server;
         }
 
-        private static async Task ServeVncAsync(TcpListener listener)
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task WhatVncPressedBeforeItDropped_IsReleasedThroughTheDaemon(bool endOfWake)
+        {
+            using var daemon = new ComputerDaemonTests.FakeDaemon();
+            using var vnc = new TcpListener(IPAddress.Loopback, 0);
+            vnc.Start();
+            var drop = new TaskCompletionSource();
+            var server = ServeVncAsync(vnc, drop.Task);
+            string id = steward + "drop" + endOfWake;
+            var registry = Registry(new DesktopContainerRecord
+            {
+                ContainerID = id, StewardID = steward, AgentID = "commander", BrowserServiceHostPort = daemon.Port,
+                VncHostPort = ((IPEndPoint)vnc.LocalEndpoint).Port,
+            });
+            var manager = new ContainerDesktopManager(registry, Orchestrator(registry));
+            using var transport = manager.GetTransportByContainerID(id)!;
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+            await transport.KeyDownAsync("w", timeout.Token);
+            await transport.KeyDownAsync("pagedown", timeout.Token);
+            await transport.MouseDownAsync(10, 10, 3, timeout.Token);
+            Assert.True(transport.HoldsInput);
+
+            vnc.Stop(); // nothing answers a reconnect
+            drop.SetResult();
+            await server;
+            while (transport.Connected) await Task.Delay(20, timeout.Token);
+
+            var adapter = new ContainerToolAdapter(transport, id, "commander", new SemaphoreSlim(1, 1),
+                browserServiceHostPort: daemon.Port, desktopWidth: 1280, desktopHeight: 800);
+            async Task<string> Release()
+            {
+                if (endOfWake) { await manager.ReleaseAgentInputsAsync(steward, "commander"); return ""; }
+                var result = await adapter.ExecuteAsync("computer_release_all", "{}");
+                Assert.True(result.Success, result.Text);
+                return result.Text;
+            }
+
+            // Unconfirmed: kept for the next release, and the agent is not told it is up.
+            daemon.DropInput = true;
+            string text = await Release();
+            Assert.True(transport.HoldsInput);
+            if (!endOfWake) Assert.Contains("did not confirm", text);
+            daemon.DropInput = false;
+            lock (daemon.InputEvents) daemon.InputEvents.Clear();
+
+            text = await Release();
+            Assert.False(transport.HoldsInput);
+            if (!endOfWake) Assert.Contains("Released all held inputs", text);
+            Assert.Equal(1, Releases(daemon));
+            lock (daemon.InputEvents)
+            {
+                Assert.Single(daemon.InputEvents, e => e.Contains("\"keyup\"") && e.Contains("\"pagedown\""));
+                Assert.Single(daemon.InputEvents, e => e.Contains("\"up\"") && e.Contains("\"b\":3"));
+            }
+
+            if (!endOfWake) return;
+            int calls = daemon.InputCalls;
+            await Release();
+            Assert.Equal(calls, daemon.InputCalls); // nothing is held any more
+        }
+
+        [Fact]
+        public async Task ScrollingOverVnc_PressesAndReleasesTheWheelForEveryNotch()
+        {
+            using var vnc = new TcpListener(IPAddress.Loopback, 0);
+            vnc.Start();
+            var received = new MemoryStream();
+            var server = ServeVncAsync(vnc, received: received);
+            using (var transport = new VncTransport("127.0.0.1", ((IPEndPoint)vnc.LocalEndpoint).Port, _ => { }))
+            {
+                await transport.ScrollAsync(10, 10, -2, 0);
+                Assert.False(transport.HoldsInput);
+            }
+            await server;
+            // After SetPixelFormat (20 bytes) and SetEncodings (8), four 6-byte pointer events; byte 1 is the mask.
+            byte[] bytes = received.ToArray();
+            Assert.Equal(28 + 4 * 6, bytes.Length);
+            Assert.Equal(new byte[] { 16, 0, 16, 0 }, Enumerable.Range(0, 4).Select(i => bytes[28 + i * 6 + 1]));
+        }
+
+        [Fact]
+        public void EveryKeyVncCanHold_HasANameThatMeansTheSameKey()
+        {
+            foreach (string key in new[] { "enter", "tab", "escape", "backspace", "delete", "insert", "home", "end", "pageup", "pagedown",
+                "left", "right", "up", "down", "shift", "ctrl", "alt", "super", "space", "f1", "f12", "a", "7", "/", "!", "\u00e9", "\u20ac" })
+                Assert.Equal(key, VncKeysyms.ToName(VncKeysyms.FromName(key)!.Value));
+            Assert.Equal("W", VncKeysyms.ToName('W'));
+            Assert.Null(VncKeysyms.ToName(0x0100D83D)); // half a surrogate pair is no key
+        }
+
+        private static async Task ServeVncAsync(TcpListener listener, Task? drop = null, MemoryStream? received = null)
         {
             using var client = await listener.AcceptTcpClientAsync();
             await using var stream = client.GetStream();
@@ -122,7 +214,18 @@ namespace Omnipotent.Tests.AuditFixes.R06_DemiurgeDesktops
             (init[0], init[1], init[2], init[3], init[4], init[5], init[7]) = (5, 0, 3, 32, 32, 24, 1);
             await stream.WriteAsync(init);
             var sink = new byte[256];
-            try { while (await stream.ReadAsync(sink) > 0) { } } catch (IOException) { }
+            try
+            {
+                while (true)
+                {
+                    var read = stream.ReadAsync(sink).AsTask();
+                    if (drop != null && await Task.WhenAny(read, drop) == drop) { _ = read.ContinueWith(t => t.Exception); return; }
+                    int count = await read;
+                    if (count == 0) return;
+                    received?.Write(sink, 0, count);
+                }
+            }
+            catch (IOException) { }
         }
 
         [Fact]
