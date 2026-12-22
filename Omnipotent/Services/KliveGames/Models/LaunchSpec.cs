@@ -18,7 +18,9 @@ namespace Omnipotent.Services.KliveGames.Models
         /// <summary>Extra environment variables to set on the child process.</summary>
         public Dictionary<string, string> Environment { get; set; } = new();
 
-        /// <summary>Console command that triggers a clean shutdown (e.g. "stop" for Minecraft).</summary>
+        /// <summary>Never read: stops use <see cref="Omnipotent.Services.KliveGames.Games.IGameProvider.GetGracefulStopCommand"/>.
+        /// Kept only until the providers stop setting it.</summary>
+        [Obsolete("Not read. The stop command comes from IGameProvider.GetGracefulStopCommand(); change it there.")]
         public string GracefulStopCommand { get; set; } = "stop";
     }
 }
