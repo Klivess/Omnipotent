@@ -179,7 +179,7 @@ namespace Omnipotent.Services.Stratum
                             design = new
                             {
                                 type = "object",
-                                description = "{ Summary, Modules:[{InstanceId,ModuleId,Role}], Wires:[{FromInstance,FromPin,ToInstance,ToPin,Signal}], Assumptions[], OpenQuestions[] }",
+                                description = "{ Summary, Modules:[{InstanceId,ModuleId,Role}], Wires:[{FromInstance,FromPin,ToInstance,ToPin,Signal}], Assumptions[], OpenQuestions[] } — InstanceId uses only letters, digits, _ and -.",
                             }
                         },
                         required = new[] { "design" }
@@ -298,6 +298,11 @@ namespace Omnipotent.Services.Stratum
                 if (!string.IsNullOrEmpty(primary)) args[primary] = argsJson;
             }
 
+            if (HostCodeTools.Contains(toolName) && !CanRunHostCode(tc))
+                return new StratumEngineerToolOutcome { ResultText = HostCodeRefusal(toolName) };
+
+            var workDirs = new List<string>();
+            dispatchWorkDirs.Value = workDirs;
             try
             {
                 var outcome = toolName switch
@@ -333,7 +338,34 @@ namespace Omnipotent.Services.Stratum
             {
                 return new StratumEngineerToolOutcome { ResultText = $"Tool '{toolName}' failed: {ex.Message}" };
             }
+            finally
+            {
+                // Everything a tool keeps is copied into artifact storage before it returns.
+                dispatchWorkDirs.Value = null;
+                DeleteWorkDirs(workDirs);
+            }
         }
+
+        // ───────────────────────── host code permission ─────────────────────────
+
+        /// <summary>Tools that run code or build files the model wrote on the host, unsandboxed.</summary>
+        internal static readonly HashSet<string> HostCodeTools = new(StringComparer.Ordinal)
+        {
+            "generate_part", "compile_firmware", "run_fea",
+        };
+
+        /// <summary>Whether the profile that started this turn may have the engineer run its own code on the server.</summary>
+        private static bool CanRunHostCode(StratumEngineerTurnContext tc) =>
+            CanRunHostCode(tc.Parent.GetProfile(tc.Ctx.Run.OwnerUserID));
+
+        internal static bool CanRunHostCode(Omnipotent.Profiles.KMProfileManager.KMProfile? profile) =>
+            Omnipotent.Profiles.Permissions.AccessEvaluator.Can(profile, Omnipotent.Profiles.Permissions.StratumPerms.HostCode);
+
+        internal static string HostCodeRefusal(string toolName) =>
+            $"'{toolName}' is not available: it runs code on the server, and the user who started this turn does not hold "
+            + $"the '{Omnipotent.Profiles.Permissions.StratumPerms.HostCode.Title}' permission. Do not retry it this turn. Continue with the work "
+            + "that runs no code (plan, blueprint, dimensions, electronics design and layout, BOM, firmware source) and tell the user "
+            + "that building, compiling and simulating need that permission from the server owner.";
 
         // ───────────────────────── state + plan + registry ─────────────────────────
 
@@ -349,6 +381,8 @@ namespace Omnipotent.Services.Stratum
             var project = tc.Project;
             var sb = new StringBuilder();
             sb.AppendLine($"PROJECT: {project.Name} — {project.Description}");
+            if (!CanRunHostCode(tc))
+                sb.AppendLine($"SERVER CODE: not permitted for this user — {string.Join(", ", HostCodeTools)} will refuse. Work without them and tell the user they need the '{Omnipotent.Profiles.Permissions.StratumPerms.HostCode.Title}' permission.");
 
             var plan = LoadPlan(tc);
             if (plan == null) sb.AppendLine("PLAN: none yet (call update_device_plan).");
@@ -395,7 +429,8 @@ namespace Omnipotent.Services.Stratum
                 {
                     a.Metadata.TryGetValue("measuredBBoxMm", out var bbox);
                     a.Metadata.TryGetValue("verifyPassed", out var vp);
-                    sb.AppendLine($"  - {a.SubtaskTitle}: {a.FileName} (artifact {a.ArtifactID}{(bbox != null ? $", bbox {bbox} mm" : "")}{(vp != null ? $", verified={vp}" : "")})");
+                    a.Metadata.TryGetValue("collisionCheck", out var cc);
+                    sb.AppendLine($"  - {a.SubtaskTitle}: {a.FileName} (artifact {a.ArtifactID}{(bbox != null ? $", bbox {bbox} mm" : "")}{(vp != null ? $", verified={vp}" : "")}{(cc != null ? $", collisions={cc}" : "")})");
                 }
             }
             else sb.AppendLine("PARTS: none generated yet.");
@@ -421,7 +456,10 @@ namespace Omnipotent.Services.Stratum
             sb.AppendLine(fw != null
                 ? $"FIRMWARE: {fw.FileName} (artifact {fw.ArtifactID}{(fw.Metadata.TryGetValue("compileSummary", out var cs) ? $"; {Truncate(cs, 120)}" : "")})"
                 : "FIRMWARE: none yet.");
-            var sim = CurrentArtifacts(project).FirstOrDefault(a => a.Kind == StratumArtifactKind.SimulationResult);
+            var sim = CurrentArtifacts(project).Where(a => a.Kind == StratumArtifactKind.SimulationResult)
+                .OrderByDescending(a => a.FileName.EndsWith(".frd", StringComparison.OrdinalIgnoreCase))
+                .ThenByDescending(a => a.CreatedAt)
+                .FirstOrDefault();
             sb.AppendLine(sim != null ? $"SIMULATION: latest result {sim.FileName} (artifact {sim.ArtifactID})" : "SIMULATION: none yet.");
 
             if (project.Attachments.Count > 0)
@@ -554,7 +592,7 @@ namespace Omnipotent.Services.Stratum
 
             var report = StratumGeometryVerifier.ParseReport(result.Stdout);
             string? bboxFailure = StratumGeometryVerifier.CheckBBox(slot, report?.Bbox);
-            bool verifyPassed = report != null && report.GeometryPassed && bboxFailure == null;
+            bool geometryPassed = report != null && report.GeometryPassed && bboxFailure == null;
 
             var stepFile = result.ProducedFiles.FirstOrDefault(f => f.Extension.Equals(".step", StringComparison.OrdinalIgnoreCase) || f.Extension.Equals(".stp", StringComparison.OrdinalIgnoreCase));
             var glbFile = result.ProducedFiles.FirstOrDefault(f => f.Extension.Equals(".glb", StringComparison.OrdinalIgnoreCase) || f.Extension.Equals(".gltf", StringComparison.OrdinalIgnoreCase));
@@ -578,22 +616,30 @@ namespace Omnipotent.Services.Stratum
                 if (resolved == null || !File.Exists(resolved.Value.blobPath)) continue;
                 string staged = $"neighbor_{ni++:D3}.step";
                 File.Copy(resolved.Value.blobPath, Path.Combine(collideDir, staged), overwrite: true);
-                neighbors.Add(new StratumCompositionEntry { StagedFileName = staged, SubtaskTitle = kv.Key, Slot = nslot });
+                neighbors.Add(PlacedPart(staged, kv.Key, nslot));
             }
-            if (verifyPassed && (neighbors.Count > 0 || (slot.Instances?.Count ?? slot.Quantity) > 1))
+            string collisionCheck = "not-run";
+            if (geometryPassed && (neighbors.Count > 0 || (slot.Instances?.Count ?? slot.Quantity) > 1))
             {
-                var candidate = new StratumCompositionEntry { StagedFileName = "candidate.step", SubtaskTitle = subtaskTitle, Slot = slot };
+                var candidate = PlacedPart("candidate.step", subtaskTitle, slot);
                 var colScript = StratumGeometryOps.BuildCollisionScript(candidate, neighbors);
                 var colResult = await tc.Parent.PythonRunner.RunScriptAsync(colScript, collideDir, ScriptTimeout, _ => { }, tc.Ctx.Cancellation);
                 if (colResult.Success)
                 {
                     var pairs = StratumGeometryOps.ParseCollisionReport(colResult.Stdout);
                     collisionFailures = StratumGeometryOps.EvaluateCollisions(pairs, bp, tc.Registry);
+                    collisionCheck = collisionFailures.Count > 0 ? "failed" : "clean";
                     foreach (var p in pairs)
                         collisionInfo.Add($"{p.A} ↔ {p.B}: intersection {p.IntersectionMm3:0.#} mm³, clearance {p.MinClearanceMm:0.##} mm ({p.Method})");
                 }
-                else collisionInfo.Add($"collision check failed to run (exit {colResult.ExitCode}) — treat as unknown");
+                else
+                {
+                    collisionCheck = "unknown";
+                    collisionInfo.Add($"collision check failed to run (exit {colResult.ExitCode}) — treat as unknown");
+                }
             }
+            // A part that interpenetrates its neighbours is not verified, however good its own geometry.
+            bool verifyPassed = geometryPassed && collisionFailures.Count == 0;
 
             // Persist artifacts (STEP + GLB + script + render).
             var outcome = new StratumEngineerToolOutcome();
@@ -604,6 +650,7 @@ namespace Omnipotent.Services.Stratum
                 ["subtask"] = subtaskTitle,
                 ["runID"] = tc.Ctx.Run.RunID,
                 ["verifyPassed"] = verifyPassed.ToString(),
+                ["collisionCheck"] = collisionCheck,
             };
             if (report?.Bbox != null) meta["measuredBBoxMm"] = $"{report.Bbox.Dx:0.###},{report.Bbox.Dy:0.###},{report.Bbox.Dz:0.###}";
             if (slot.PrincipalAxis != null) meta["principalAxis"] = slot.PrincipalAxis;
@@ -628,7 +675,7 @@ namespace Omnipotent.Services.Stratum
             EmitArtifact(tc, scriptArt);
 
             // Render (counts against the per-turn budget; verified-only to save tokens).
-            if (verifyPassed && tc.RendersThisTurn < StratumEngineerTurnContext.MaxRendersPerTurn)
+            if (geometryPassed && tc.RendersThisTurn < StratumEngineerTurnContext.MaxRendersPerTurn)
             {
                 var (renderArt, png) = await RenderStepAsync(tc, stepFile.FullName, $"{subtaskTitle} (v{iterV}) — local frame, mm", $"{baseName}_views.png", subtaskTitle);
                 if (renderArt != null) outcome.ArtifactIDs.Add(renderArt.ArtifactID);
@@ -639,7 +686,9 @@ namespace Omnipotent.Services.Stratum
             var sb = new StringBuilder();
             sb.AppendLine(verifyPassed
                 ? $"✓ '{subtaskTitle}' VERIFIED (v{iterV})."
-                : $"✗ '{subtaskTitle}' FAILED verification (v{iterV}) — fix and call generate_part again.");
+                : geometryPassed
+                    ? $"✗ '{subtaskTitle}' FAILED verification (v{iterV}): its geometry passed but it collides with other parts — fix and call generate_part again."
+                    : $"✗ '{subtaskTitle}' FAILED verification (v{iterV}) — fix and call generate_part again.");
             if (report != null)
             {
                 sb.AppendLine($"valid={report.Valid}, watertight={report.Watertight}, volume={report.VolumeMm3:0.#} mm³, "
@@ -694,8 +743,8 @@ namespace Omnipotent.Services.Stratum
             File.Copy(resolved.blobPath, Path.Combine(workDir, "a.step"), overwrite: true);
             File.Copy(otherResolved.blobPath, Path.Combine(workDir, "b.step"), overwrite: true);
             var distScript = StratumGeometryOps.BuildMeasureDistanceScript(
-                new StratumCompositionEntry { StagedFileName = "a.step", SubtaskTitle = resolved.artifact.SubtaskTitle ?? "a", Slot = aSlot },
-                new StratumCompositionEntry { StagedFileName = "b.step", SubtaskTitle = otherSubtask, Slot = bSlot });
+                PlacedPart("a.step", resolved.artifact.SubtaskTitle ?? "a", aSlot),
+                PlacedPart("b.step", otherSubtask, bSlot));
             var dr = await tc.Parent.PythonRunner.RunScriptAsync(distScript, workDir, ScriptTimeout, _ => { }, tc.Ctx.Cancellation);
             string dline = FindLine(dr.Stdout, "STRATUM_MEASURE:");
             return new StratumEngineerToolOutcome { ResultText = dline ?? $"Measure failed (exit {dr.ExitCode}): {Tail(dr.Stderr, 800)}" };
@@ -719,11 +768,11 @@ namespace Omnipotent.Services.Stratum
                 if (resolved == null || !File.Exists(resolved.Value.blobPath)) continue;
                 string staged = $"part_{i++:D3}.step";
                 File.Copy(resolved.Value.blobPath, Path.Combine(workDir, staged), overwrite: true);
-                entries.Add(new StratumCompositionEntry { StagedFileName = staged, SubtaskTitle = kv.Key, Slot = slot });
+                entries.Add(PlacedPart(staged, kv.Key, slot));
             }
             if (entries.Count == 0) throw new InvalidOperationException("No placeable parts (all virtual or blobs missing).");
 
-            var layout = LoadElectronicsLayout(tc);
+            var layout = ScriptSafeLayout(LoadElectronicsLayout(tc));
             EmitStatus(tc, $"Composing assembly from {entries.Count} part(s)…");
             string script = StratumGeometryOps.BuildCompositionScript(entries, bp, layout);
             var result = await tc.Parent.PythonRunner.RunScriptAsync(script, workDir, ScriptTimeout, _ => { }, tc.Ctx.Cancellation);
@@ -1031,13 +1080,10 @@ namespace Omnipotent.Services.Stratum
                 return new StratumEngineerToolOutcome { ResultText = $"✗ Solve FAILED. Fix the deck and call run_fea again.\nCCX LOG (tail):\n{Tail(log, 3000)}" };
 
             var outcome = new StratumEngineerToolOutcome();
-            foreach (var f in outputs)
+            var stored = StoreSolveOutputs(tc.Parent.Storage, tc.ProjectID, tc.RevisionID, outputs,
+                () => new Dictionary<string, string> { ["runID"] = tc.Ctx.Run.RunID, ["sourceStep"] = stepArt.ArtifactID, ["loadCase"] = Truncate(description, 200) });
+            foreach (var art in stored)
             {
-                string ct = f.Extension.ToLowerInvariant() == ".frd" ? "application/octet-stream" : "text/plain";
-                var art = tc.Parent.Storage.AddArtifact(tc.ProjectID, tc.RevisionID, StratumArtifactKind.SimulationResult,
-                    f.Name, ct, File.ReadAllBytes(f.FullName),
-                    new Dictionary<string, string> { ["runID"] = tc.Ctx.Run.RunID, ["sourceStep"] = stepArt.ArtifactID, ["loadCase"] = Truncate(description, 200) },
-                    role: StratumArtifactRoles.SimulationResult, subtaskTitle: null);
                 outcome.ArtifactIDs.Add(art.ArtifactID);
                 EmitArtifact(tc, art);
             }
@@ -1048,6 +1094,41 @@ namespace Omnipotent.Services.Stratum
             outcome.ArtifactIDs.Add(deckArt.ArtifactID);
             outcome.ResultText = $"✓ FEA solved on {stepArt.FileName}.\n{summary}";
             return outcome;
+        }
+
+        /// <summary>
+        /// Stores one solve's files, the .frd first. Each file type has its own subtask bucket, so
+        /// siblings stay current together, also after a restart, when StratumStorage rebuilds the
+        /// supersede chain of every (role, subtask, kind) bucket by date. For the same reason the
+        /// previous solves' files are moved into the .frd bucket: there they stay behind the new
+        /// .frd even when the new solve has no file of their type.
+        /// </summary>
+        public static List<StratumArtifact> StoreSolveOutputs(
+            StratumStorage storage, string projectID, string revisionID, IEnumerable<FileInfo> outputs, Func<Dictionary<string, string>> metadata)
+        {
+            var previous = (storage.GetProject(projectID)?.Revisions ?? new List<StratumRevision>()).SelectMany(r => r.Artifacts)
+                .Where(a => a.Kind == StratumArtifactKind.SimulationResult
+                            && string.Equals(a.Role, StratumArtifactRoles.SimulationResult, StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            var stored = new List<StratumArtifact>();
+            foreach (var f in outputs.OrderByDescending(IsFrd).ThenBy(f => f.Name, StringComparer.OrdinalIgnoreCase))
+            {
+                string bucket = "FEA " + f.Extension.ToLowerInvariant();
+                var art = storage.AddArtifact(projectID, revisionID, StratumArtifactKind.SimulationResult,
+                    f.Name, IsFrd(f) ? "application/octet-stream" : "text/plain", File.ReadAllBytes(f.FullName), metadata(),
+                    role: StratumArtifactRoles.SimulationResult, subtaskTitle: bucket);
+                if (stored.Count == 0)
+                {
+                    // Saved with the next AddArtifact: a sibling, or the deck.
+                    foreach (var old in previous)
+                    {
+                        old.SubtaskTitle = bucket;
+                        if (string.IsNullOrEmpty(old.SupersededByArtifactID)) old.SupersededByArtifactID = art.ArtifactID;
+                    }
+                }
+                stored.Add(art);
+            }
+            return stored;
         }
 
         // ───────────────────────── artifacts + gate ─────────────────────────
@@ -1108,10 +1189,14 @@ namespace Omnipotent.Services.Stratum
 
         private static async Task EnsureCadQueryAsync(StratumEngineerTurnContext tc)
         {
-            if (!tc.Parent.PythonRunner.Status().cadqueryInstalled)
+            var runner = tc.Parent.PythonRunner;
+            // Status() spawns two Python processes and blocks on them; once CadQuery has been seen
+            // installed in this process there is nothing to check.
+            if (runner.IsBootstrapped) return;
+            if (!(await Task.Run(() => runner.Status(), tc.Ctx.Cancellation)).cadqueryInstalled)
             {
                 EmitStatus(tc, "Bootstrapping Python + CadQuery (one-time)…");
-                await tc.Parent.PythonRunner.EnsureBootstrappedAsync(msg => EmitStatus(tc, msg), tc.Ctx.Cancellation);
+                await runner.EnsureBootstrappedAsync(msg => EmitStatus(tc, msg), tc.Ctx.Cancellation);
             }
         }
 
@@ -1122,7 +1207,7 @@ namespace Omnipotent.Services.Stratum
             {
                 string workDir = NewWorkDir(tc, "render");
                 File.Copy(stepPath, Path.Combine(workDir, "part.step"), overwrite: true);
-                var entry = new StratumCompositionEntry { StagedFileName = "part.step", SubtaskTitle = subtaskTitle ?? "part", Slot = null };
+                var entry = PlacedPart("part.step", subtaskTitle ?? "part", null);
                 string script = StratumGeometryOps.BuildRenderScript(new List<StratumCompositionEntry> { entry }, "render.png", title);
                 var result = await tc.Parent.PythonRunner.RunScriptAsync(script, workDir, ScriptTimeout, _ => { }, tc.Ctx.Cancellation);
                 var png = result.ProducedFiles.FirstOrDefault(f => f.Name.Equals("render.png", StringComparison.OrdinalIgnoreCase));
@@ -1138,6 +1223,22 @@ namespace Omnipotent.Services.Stratum
             }
             catch (OperationCanceledException) { throw; }
             catch { return (null, null); }
+        }
+
+        /// <summary>
+        /// The only way a part enters a generated geometry script. Those scripts also run for profiles
+        /// without the host-code permission, and a title can come from an uploaded file's name, so it
+        /// must not be able to leave its Python literal.
+        /// </summary>
+        public static StratumCompositionEntry PlacedPart(string stagedFileName, string title, MechanicalBlueprintSlot? slot) =>
+            new() { StagedFileName = stagedFileName, SubtaskTitle = StratumContractEngine.ScriptText(title), Slot = slot };
+
+        /// <summary>Same for the instance ids of a layout, which may have been saved before ids were validated.</summary>
+        public static StratumElectronicsLayout? ScriptSafeLayout(StratumElectronicsLayout? layout)
+        {
+            foreach (var p in layout?.Placements ?? new List<ElectronicsModulePlacement>())
+                p.InstanceId = StratumContractEngine.ScriptText(p.InstanceId);
+            return layout;
         }
 
         /// <summary>Latest non-superseded Part STEP per subtask title.</summary>
@@ -1219,12 +1320,59 @@ namespace Omnipotent.Services.Stratum
             return next;
         }
 
+        // Work folders made during the current DispatchAsync call; deleted when it returns.
+        private static readonly AsyncLocal<List<string>?> dispatchWorkDirs = new();
+
+        private static string WorkRoot =>
+            Path.GetFullPath(Omnipotent.Data_Handling.OmniPaths.GetPath(Omnipotent.Data_Handling.OmniPaths.GlobalPaths.StratumWorkDirectory));
+
         private static string NewWorkDir(StratumEngineerTurnContext tc, string label)
         {
-            string dir = Path.GetFullPath(Path.Combine(Omnipotent.Data_Handling.OmniPaths.GlobalPaths.StratumWorkDirectory,
-                tc.Ctx.Run.RunID, $"{label}_{Guid.NewGuid():N}"));
+            string dir = Path.Combine(WorkRoot, tc.Ctx.Run.RunID, $"{label}_{Guid.NewGuid():N}");
             Directory.CreateDirectory(dir);
+            dispatchWorkDirs.Value?.Add(dir);
             return dir;
+        }
+
+        private static void DeleteWorkDirs(List<string> dirs)
+        {
+            foreach (var dir in dirs)
+            {
+                try { if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true); }
+                catch { /* a process still holding a file; the startup sweep gets it */ }
+                try
+                {
+                    string? runDir = Path.GetDirectoryName(dir);
+                    if (runDir != null && Directory.Exists(runDir) && !Directory.EnumerateFileSystemEntries(runDir).Any())
+                        Directory.Delete(runDir);
+                }
+                catch { }
+            }
+        }
+
+        /// <summary>Deletes work folders not written to within <paramref name="olderThan"/>. Returns how many went.</summary>
+        public static int SweepStaleWorkDirs(TimeSpan olderThan)
+        {
+            string root = WorkRoot;
+            if (!Directory.Exists(root)) return 0;
+            var cutoff = DateTime.UtcNow - olderThan;
+            int removed = 0;
+            foreach (var runDir in Directory.GetDirectories(root))
+            {
+                foreach (var dir in Directory.GetDirectories(runDir))
+                {
+                    try
+                    {
+                        if (Directory.GetLastWriteTimeUtc(dir) > cutoff) continue;
+                        Directory.Delete(dir, recursive: true);
+                        removed++;
+                    }
+                    catch { }
+                }
+                try { if (!Directory.EnumerateFileSystemEntries(runDir).Any()) Directory.Delete(runDir); }
+                catch { }
+            }
+            return removed;
         }
 
         private static void EmitStatus(StratumEngineerTurnContext tc, string message) => tc.Ctx.EmitThought(message);
@@ -1248,6 +1396,8 @@ namespace Omnipotent.Services.Stratum
             var clean = new string(s.Select(c => invalid.Contains(c) ? '_' : c).ToArray());
             return clean.Length > 80 ? clean.Substring(0, 80) : clean;
         }
+
+        private static bool IsFrd(FileInfo f) => f.Extension.Equals(".frd", StringComparison.OrdinalIgnoreCase);
 
         private static double V(double[]? a, int i) => a != null && a.Length > i ? a[i] : 0;
         private static string Truncate(string? s, int max) =>

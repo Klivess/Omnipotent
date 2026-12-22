@@ -1,3 +1,4 @@
+using Omnipotent.Profiles;
 using Omnipotent.Service_Manager;
 
 namespace Omnipotent.Services.Stratum
@@ -45,6 +46,21 @@ namespace Omnipotent.Services.Stratum
             finally { partsCatalogLock.Release(); }
         }
 
+        private KMProfileManager? profileManager;
+
+        /// <summary>The live profile of a user, for permission checks made outside a request (engineer tools).</summary>
+        public KMProfileManager.KMProfile? GetProfile(string? userID)
+        {
+            if (string.IsNullOrEmpty(userID)) return null;
+            if (profileManager == null)
+            {
+                // No manager (tests, start-up) means no profile, which refuses host code.
+                try { profileManager = GetActiveServices().ToArray().OfType<KMProfileManager>().FirstOrDefault(); }
+                catch { }
+            }
+            return profileManager?.GetProfileByIDFast(userID);
+        }
+
         public Stratum()
         {
             name = "Stratum";
@@ -72,6 +88,17 @@ namespace Omnipotent.Services.Stratum
                 EngineerTurnRunner.RecoverInterruptedTurns();
             }
             catch (Exception ex) { _ = ServiceLogError(ex, "Stratum: failed to recover interrupted runs"); }
+
+            // Tool work folders left by turns cut short by a restart.
+            _ = Task.Run(() =>
+            {
+                try
+                {
+                    int removed = StratumEngineerTools.SweepStaleWorkDirs(TimeSpan.FromHours(1));
+                    if (removed > 0) _ = ServiceLog($"Stratum: removed {removed} leftover work folder(s).");
+                }
+                catch (Exception ex) { _ = ServiceLogError(ex, "Stratum: failed to sweep work folders"); }
+            });
 
             routes = new StratumRoutes(this);
             await routes.RegisterRoutes();
