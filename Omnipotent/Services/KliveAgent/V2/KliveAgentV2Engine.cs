@@ -46,20 +46,22 @@ internal sealed class KliveAgentV2Engine
     {
         private readonly KliveLLM.KliveLLM llm;
         private readonly string sessionId;
+        private readonly List<HFWrapper.HFTool> offered;
         private readonly bool background;
         private readonly Action<KliveLLM.KliveLLM.KliveLLMResponse>? onResponse;
 
-        public SessionModel(KliveLLM.KliveLLM llm, string sessionId, bool background, Action<KliveLLM.KliveLLM.KliveLLMResponse>? onResponse = null)
+        public SessionModel(KliveLLM.KliveLLM llm, string sessionId, List<HFWrapper.HFTool> offered, bool background, Action<KliveLLM.KliveLLM.KliveLLMResponse>? onResponse = null)
         {
             this.llm = llm;
             this.sessionId = sessionId;
+            this.offered = offered;
             this.background = background;
             this.onResponse = onResponse;
         }
 
         public async Task<V2ModelTurn> NextAsync(CancellationToken cancellationToken)
         {
-            var response = await QueryWithRetryAsync(llm, sessionId, background, cancellationToken);
+            var response = await QueryWithRetryAsync(llm, sessionId, offered, background, cancellationToken);
             if (response is { Success: true })
                 try { onResponse?.Invoke(response); } catch { /* the cache journal never stops a run */ }
             if (response == null || !response.Success)
@@ -83,7 +85,8 @@ internal sealed class KliveAgentV2Engine
         AgentChatRunControl? runControl = null,
         Action<AgentSteeringMessage>? onSteeringApplied = null,
         IReadOnlyList<AgentAttachment>? messageAttachments = null,
-        bool background = false)
+        bool background = false,
+        KliveAgentToolProfile toolProfile = KliveAgentToolProfile.Full)
     {
         var started = Stopwatch.StartNew();
         var budgets = await LoadBudgetsAsync();
@@ -100,12 +103,12 @@ internal sealed class KliveAgentV2Engine
         var results = new AgentResultStore();
         var catalogTask = runtime.GetCatalogAsync(cancellationToken);   // built in the background; tools await it
 
-        // Policy reads what Klives asked for in this run; a "yes" to what the last run held approves that call.
+        // What Klives asked for in this run, or what the task it fires was given; a "yes" to what the last run held approves that call.
         var authority = new V2RunAuthority(conversation, userMessage, senderName, background, IsKlives,
-            held => runtime.RecordHeld(conversation.ConversationId, held));
+            held => runtime.RecordHeld(conversation.ConversationId, held), runControl?.FiredTask, toolProfile == KliveAgentToolProfile.Research);
         string? approval = HearKlives(senderName, userMessage, first: true);
         string? HearKlives(string? sender, string text, bool first = false) =>
-            IsKlives(sender) ? authority.Hear(sender, text, runtime.TakeHeld(conversation.ConversationId), first) : null;
+            IsKlives(sender) ? authority.Hear(sender, text, runtime.TakeHeld(conversation.ConversationId)?.For(v2: true), first) : null;
 
         ScriptGlobals globals;
         KliveAgentScriptEngine.ScriptExecutionSession? scripts = null;
@@ -122,14 +125,14 @@ internal sealed class KliveAgentV2Engine
             globals = new ScriptGlobals(agent, cancellationToken) { ConversationId = conversation.ConversationId };
         }
         globals.CancellationToken = cancellationToken;
-        globals.PolicyGoal = authority.Goal;
+        globals.Authority = authority;
         globals.RunLedger = runControl?.Ledger;
-        var tools = new V2ToolRunner(agent, runtime, globals, scripts, results, () => authority.Goal, conversation.ConversationId, cancellationToken);
-        async Task<ToolOutcome> RunTool(string name, string? args)
-        {
-            try { return await authority.RunAsync(name, args, tools.RunAsync); }
-            finally { globals.PolicyGoal = authority.Goal; }   // an approved script's own approval ends with it
-        }
+        // Attached files, and a request that isn't Klives's own words, are outside content before the first call.
+        bool startsOutside = messageAttachments is { Count: > 0 } || !IsKlives(senderName);
+        var tools = new V2ToolRunner(agent, runtime, globals, scripts, results, () => authority.AllowedNow, conversation.ConversationId, cancellationToken)
+            { StartsWithOutsideContent = startsOutside };
+        var offered = V2Tools.Definitions.Where(t => authority.Offers(t.function.name)).ToList();
+        Task<ToolOutcome> RunTool(string name, string? args) => authority.RunAsync(name, args, tools.RunAsync);
 
         // Progress: every report goes to the run record, and the heartbeat repeats the current one while a step waits.
         V2RunState? live = null;
@@ -193,6 +196,7 @@ internal sealed class KliveAgentV2Engine
         var preparedAttachments = await agent.Attachments.PrepareForModelAsync(messageAttachments ?? Array.Empty<AgentAttachment>(), cancellationToken);
         if (!string.IsNullOrEmpty(preparedAttachments.text)) firstTurn += "\n[Files attached to this message]\n" + preparedAttachments.text;
         if (approval != null) firstTurn += "\n\n" + approval;
+        if (authority.ResearchOnly) firstTurn += "\n\n" + V2RunAuthority.ResearchNote;
 
         string previous = (conversation.Messages ?? new List<AgentMessage>()).LastOrDefault(m => m.Role == AgentMessageRole.User && m.Content?.Trim() != userMessage.Trim())?.Content ?? "";
         var intakeTask = V2Judge.ClassifyAsync(llm, userMessage, previous, background, cancellationToken);
@@ -209,9 +213,10 @@ internal sealed class KliveAgentV2Engine
             else llm.AppendUserMessageToToolSession(sessionId, firstTurn);
             state = await V2Loop.RunAsync(new V2LoopContext
             {
-                Model = new SessionModel(llm, sessionId, background,
+                Model = new SessionModel(llm, sessionId, offered, background,
                     response => agent.PromptCache.Record(conversation.ConversationId, ++modelCalls, response)),
                 RunTool = RunTool,
+                StartsWithOutsideContent = startsOutside,
                 Intake = Intake,
                 Verify = async (summary, plan, views) =>
                     await V2Judge.VerifyAsync(llm, userMessage, (await Intake()).DoneWhen, summary, plan, views, cancellationToken),
@@ -219,13 +224,15 @@ internal sealed class KliveAgentV2Engine
                 Budgets = budgets,
                 Background = background,
                 RunControl = runControl,
+                IsKlives = IsKlives,
                 OnSteeringApplied = steer =>
                 {
+                    if (!IsKlives(steer.SenderName)) tools.NoteOutsideContent();
                     // What Klives says while it works widens what was asked; a "yes" after a held action approves it.
                     if (HearKlives(steer.SenderName, steer.Message) is { } yes) llm.AppendUserMessageToToolSession(sessionId, yes);
-                    globals.PolicyGoal = authority.Goal;
                     onSteeringApplied?.Invoke(steer);
                 },
+                AnswerForKlives = authority.AnswerForKlives,
                 OnAsked = reason => runtime.RecordHeld(conversation.ConversationId, new HeldAction(null, "", reason)),
                 Report = Report,
             }, cancellationToken);
@@ -233,10 +240,12 @@ internal sealed class KliveAgentV2Engine
         finally
         {
             llm.ResetSession(sessionId);
+            try { runtime.Scripts.TouchConversationSession(conversation.ConversationId); } catch { }
+            await agent.ReportSkippedAsync(authority);
         }
 
         runControl?.Seal();
-        await SaveKnowledgeAsync(globals, userMessage, state, named);
+        if (!authority.ResearchOnly) await SaveKnowledgeAsync(globals, userMessage, state, named);
         try
         {
             var intake = await Intake();
@@ -296,7 +305,7 @@ internal sealed class KliveAgentV2Engine
 
     /// <summary>Whether a message's sender is Klives: the owner's profile on the website, or his own name as Discord,
     /// talk mode and the goal suite send it. Another person's profile is not, nor is a service.</summary>
-    private bool IsKlives(string? sender) =>
+    internal bool IsKlives(string? sender) =>
         IsKlives(sender, agent.GetActiveServices().OfType<Profiles.KMProfileManager>().FirstOrDefault()?.Profiles
             .Select(p => (p.Name, p.IsOwner)));
 
@@ -334,14 +343,14 @@ internal sealed class KliveAgentV2Engine
         }
     }
 
-    private static async Task<KliveLLM.KliveLLM.KliveLLMResponse?> QueryWithRetryAsync(KliveLLM.KliveLLM llm, string sessionId, bool background, CancellationToken cancellationToken)
+    private static async Task<KliveLLM.KliveLLM.KliveLLMResponse?> QueryWithRetryAsync(KliveLLM.KliveLLM llm, string sessionId, List<HFWrapper.HFTool> offered, bool background, CancellationToken cancellationToken)
     {
         KliveLLM.KliveLLM.KliveLLMResponse? last = null;
         for (int attempt = 1; attempt <= 4; attempt++)
         {
             try
             {
-                last = await llm.QueryToolSessionAsync(sessionId, V2Tools.Definitions, maxTokensOverride: 16_000,
+                last = await llm.QueryToolSessionAsync(sessionId, offered, maxTokensOverride: 16_000,
                     cancellationToken: cancellationToken, thinkingOverride: "medium",
                     compactAboveTokensOverride: 0, compactProtectPrefixMessages: 1,
                     workClass: background ? AIRouterWorkClass.Agent : AIRouterWorkClass.Interactive,

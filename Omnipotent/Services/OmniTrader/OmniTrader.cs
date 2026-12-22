@@ -126,9 +126,10 @@ namespace Omnipotent.Services.OmniTrader
             if (agent == null) return null;
             // A real run: watched for stalls, visible on the KliveAgent page while it works, and its
             // conversation is closed properly if the server restarts under it. It queues for a model
-            // slot as background work, behind anything Klives is waiting on.
+            // slot as background work, behind anything Klives is waiting on. Its brief quotes papers anyone
+            // can publish, so it has the research tools only.
             var reply = await agent.RunDurableAsync(message, conversationId, "OmniTrader Alpha Lab",
-                background: true, cancellationToken: ct);
+                background: true, cancellationToken: ct, toolProfile: Omnipotent.Services.KliveAgent.KliveAgentToolProfile.Research);
             if (!reply.Success) throw new InvalidOperationException(reply.ErrorMessage ?? reply.Response ?? "KliveAgent failed");
             return reply.Response ?? "";
         }

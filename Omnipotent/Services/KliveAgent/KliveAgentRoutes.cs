@@ -81,7 +81,7 @@ namespace Omnipotent.Services.KliveAgent
                     if (string.IsNullOrWhiteSpace(credential)) credential = query["authorization"];
                     using var stopWatch = new CancellationTokenSource();
                     var watch = WatchVoiceAccessAsync(socket, credential, stopWatch.Token);
-                    try { await service.RunVoiceSessionAsync(socket, query); }
+                    try { await service.RunVoiceSessionAsync(socket, query, user.Name); }
                     finally
                     {
                         stopWatch.Cancel();

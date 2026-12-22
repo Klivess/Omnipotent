@@ -42,14 +42,20 @@ internal interface ITalkVoice
 internal sealed class KliveAgentTalkBackend : ITalkBackend
 {
     private readonly KliveAgent agent;
+    private readonly string speaker;
 
-    internal KliveAgentTalkBackend(KliveAgent agent) => this.agent = agent;
+    /// <param name="speaker">The profile the voice session was opened with. Its spoken turns count as that person's.</param>
+    internal KliveAgentTalkBackend(KliveAgent agent, string? speaker)
+    {
+        this.agent = agent;
+        this.speaker = string.IsNullOrWhiteSpace(speaker) ? "API" : speaker;
+    }
 
     public KliveAgentTalkHub Hub => agent.Talk;
 
     public async Task<TalkTurnReceipt> QueueTurnAsync(string conversationId, string text, string clientMessageId)
     {
-        var response = await agent.QueueIncomingApiMessageAsync(text, conversationId, "Klives", clientMessageId);
+        var response = await agent.QueueIncomingApiMessageAsync(text, conversationId, speaker, clientMessageId);
         bool accepted = response.Success || response.IsPending;
         return new TalkTurnReceipt(response.PendingRequestId, response.WasSteering, accepted,
             accepted ? null : response.ErrorMessage ?? response.Response);

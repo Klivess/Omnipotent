@@ -80,8 +80,12 @@ internal sealed class V2LoopContext
     public bool StartsWithOutsideContent { get; init; }
     public AgentChatRunControl? RunControl { get; init; }
     public Action<AgentSteeringMessage>? OnSteeringApplied { get; init; }
+    /// <summary>Whether a steering message's sender is Klives. What anyone else sends is outside text, shown under their name.</summary>
+    public Func<string?, bool>? IsKlives { get; init; }
     public Action<string>? OnSteeringText { get; init; }
     public Action<string>? OnHeld { get; init; }
+    /// <summary>The answer to ask_klives (its reason, the question) when nobody is waiting on the run, which then goes on; null to ask him.</summary>
+    public Func<string, string, string?>? AnswerForKlives { get; init; }
     /// <summary>ask_klives ended the run with a question; the argument is its reason.</summary>
     public Action<string>? OnAsked { get; init; }
     public Action<V2RunState, string, string?, AgentActivityEvent?, byte[]?>? Report { get; init; }
@@ -120,7 +124,11 @@ internal static class V2Loop
         {
             foreach (var steer in messages)
             {
-                ctx.Model.AppendUser($"[Klives, while you work] {steer.Message}");
+                bool his = ctx.IsKlives?.Invoke(steer.SenderName) ?? true;
+                if (!his) state.ReadOutsideContent = true;
+                string who = his ? "Klives" : string.IsNullOrWhiteSpace(steer.SenderName) || steer.SenderName.Trim().Equals("Klives", StringComparison.OrdinalIgnoreCase)
+                    ? "Someone else" : steer.SenderName.Trim();
+                ctx.Model.AppendUser($"[{who}, while you work] {steer.Message}");
                 ctx.OnSteeringText?.Invoke(steer.Message);
                 try { ctx.OnSteeringApplied?.Invoke(steer); } catch { }
             }
@@ -226,14 +234,16 @@ internal static class V2Loop
                         case V2Tools.AskKlives:
                         {
                             var a = Args(args);
-                            string reason = (string?)a["reason"] ?? "";
+                            string reason = ((string?)a["reason"] ?? "").Trim().ToLowerInvariant();
                             string question = ((string?)a["question"] ?? "").Trim();
-                            if (ActionPolicy.MayAsk(reason) && question.Length > 0)
+                            if (ActionPolicy.MayAsk(reason) && question.Length > 0 && ctx.AnswerForKlives?.Invoke(reason, question) is { } answer)
+                                ctx.Model.AppendToolResult(callId, name, answer);
+                            else if (ActionPolicy.MayAsk(reason) && question.Length > 0)
                             {
                                 ctx.Model.AppendToolResult(callId, name, "Asked. The run waits for his answer.");
                                 state.Outcome = "needs_you";
                                 state.Reply = state.WithProgress(question);
-                                ctx.OnAsked?.Invoke(reason.Trim().ToLowerInvariant());
+                                ctx.OnAsked?.Invoke(reason);
                                 ended = true;
                             }
                             else ctx.Model.AppendToolResult(callId, name,

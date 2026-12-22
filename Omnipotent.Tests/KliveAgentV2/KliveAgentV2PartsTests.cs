@@ -206,27 +206,27 @@ public sealed class KliveAgentV2PartsTests
     public void TheRequestIsTheApproval_ExceptForDeletesMoneyAndUnnamedMessages()
     {
         var delete = Route("POST", "/klivecloud/item/delete", "KliveCloud", "Delete", ActionSafety.Destructive);
-        Assert.Equal(PolicyVerdict.Hold, ActionPolicy.ForRoute(delete, "how full is my cloud?").Verdict);
-        Assert.Equal(PolicyVerdict.Allow, ActionPolicy.ForRoute(delete, "delete the old backups").Verdict);
+        Assert.Equal(PolicyVerdict.Hold, ActionPolicy.ForRoute(delete, ActionWords.Typed("how full is my cloud?")).Verdict);
+        Assert.Equal(PolicyVerdict.Allow, ActionPolicy.ForRoute(delete, ActionWords.Typed("delete the old backups")).Verdict);
 
         var send = Route("POST", "/klivechat/send", "KliveChat", "Send", ActionSafety.Messaging);
-        Assert.Equal(PolicyVerdict.Hold, ActionPolicy.ForRoute(send, "how is omnitrader doing").Verdict);
-        Assert.Equal(PolicyVerdict.Allow, ActionPolicy.ForRoute(send, "reply to that message with Me.").Verdict);
+        Assert.Equal(PolicyVerdict.Hold, ActionPolicy.ForRoute(send, ActionWords.Typed("how is omnitrader doing")).Verdict);
+        Assert.Equal(PolicyVerdict.Allow, ActionPolicy.ForRoute(send, ActionWords.Typed("reply to that message with Me.")).Verdict);
 
         var read = Route("GET", "/api/omnitrader/deployments", "OmniTrader", "View");
-        Assert.Equal(PolicyVerdict.Allow, ActionPolicy.ForRoute(read, "anything").Verdict);
+        Assert.Equal(PolicyVerdict.Allow, ActionPolicy.ForRoute(read, ActionWords.Typed("anything")).Verdict);
     }
 
     [Fact]
     public void Scripts_AreHeldOnlyForWhatTheRequestDidntAskFor_AndNeverEditSource()
     {
-        Assert.Equal(PolicyVerdict.Allow, ActionPolicy.ForScript("var c = Service<KliveBotDiscord>().Client; await ch.ConnectAsync();", "join the voice channel").Verdict);
-        Assert.Equal(PolicyVerdict.Hold, ActionPolicy.ForScript("File.Delete(path);", "why is the C drive full?").Verdict);
-        Assert.Equal(PolicyVerdict.Allow, ActionPolicy.ForScript("File.Delete(path);", "clear the temp files").Verdict);
-        Assert.Equal(PolicyVerdict.Refuse, ActionPolicy.ForScript(@"File.WriteAllText(@""C:\Projects\Software\Omnipotent\Omnipotent\Services\KliveBot\Bot.cs"", code);", "add voice to the bot").Verdict);
-        Assert.Equal(PolicyVerdict.Refuse, ActionPolicy.ForScript("var l = new HttpListener(); l.Prefixes.Add(\"http://+:18443/\");", "share the file").Verdict);
-        Assert.Equal(PolicyVerdict.Hold, ActionPolicy.ForShell("Remove-Item C:\\Windows\\Temp\\* -Recurse", "what's using the disk").Verdict);
-        Assert.Equal(PolicyVerdict.Allow, ActionPolicy.ForShell("Get-ChildItem C:\\ -Force", "what's using the disk").Verdict);
+        Assert.Equal(PolicyVerdict.Allow, ActionPolicy.ForScript("var c = Service<KliveBotDiscord>().Client; await ch.ConnectAsync();", ActionWords.Typed("join the voice channel")).Verdict);
+        Assert.Equal(PolicyVerdict.Hold, ActionPolicy.ForScript("File.Delete(path);", ActionWords.Typed("why is the C drive full?")).Verdict);
+        Assert.Equal(PolicyVerdict.Allow, ActionPolicy.ForScript("File.Delete(path);", ActionWords.Typed("clear the temp files")).Verdict);
+        Assert.Equal(PolicyVerdict.Refuse, ActionPolicy.ForScript(@"File.WriteAllText(@""C:\Projects\Software\Omnipotent\Omnipotent\Services\KliveBot\Bot.cs"", code);", ActionWords.Typed("add voice to the bot")).Verdict);
+        Assert.Equal(PolicyVerdict.Refuse, ActionPolicy.ForScript("var l = new HttpListener(); l.Prefixes.Add(\"http://+:18443/\");", ActionWords.Typed("share the file")).Verdict);
+        Assert.Equal(PolicyVerdict.Hold, ActionPolicy.ForShell("Remove-Item C:\\Windows\\Temp\\* -Recurse", ActionWords.Typed("what's using the disk")).Verdict);
+        Assert.Equal(PolicyVerdict.Allow, ActionPolicy.ForShell("Get-ChildItem C:\\ -Force", ActionWords.Typed("what's using the disk")).Verdict);
     }
 
     [Fact]

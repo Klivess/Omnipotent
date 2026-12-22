@@ -76,8 +76,29 @@ namespace Omnipotent.Services.KliveAgent
             throw new MissingMemberException($"{target.GetType().Name} has no field or property \"{member}\".");
         }
 
-        /// <summary>What the current request asked for, which the action policy reads (set by the v2 engine).</summary>
-        internal string? PolicyGoal { get; set; }
+        /// <summary>What the current run may do, which the action policy and the tasks it schedules go by (set by the
+        /// engines). Null in a script no agent run started: nothing was asked for.</summary>
+        internal V2.V2RunAuthority? Authority { get; set; }
+
+        /// <summary>Set for a run nobody is waiting on: a route that deletes, spends or messages is called only when the
+        /// run was given that.</summary>
+        internal bool SkipsUnasked { get; set; }
+
+        /// <summary>Set by v1's brain once text other people may have written has reached the run (it read some, files came
+        /// with it, or the request isn't Klives's own): what it saves from then on is marked unreviewed, as v2 does.</summary>
+        internal bool ReadOutside { get; set; }
+
+        /// <summary>Set for v1's scripts: a service or route they reach that carries other people's text sets
+        /// <see cref="ReadOutside"/>, whatever way its name was put together. v2 and Stewards judge their scripts themselves.</summary>
+        internal bool MarksOutsideReads { get; set; }
+
+        private void NoteReached(string? service, string? member = null)
+        {
+            if (MarksOutsideReads && KliveAgentOutsideContent.ServiceCarriesOutsideText(service, member)) ReadOutside = true;
+        }
+
+        internal const string SavedUnreviewed = "Saved as unreviewed: this run read outside content or wasn't Klives's own request, so it isn't put in later "
+            + "prompts unless Klives adds it to memory himself. recall_memories still finds it.";
 
         /// <summary>
         /// Calls an Omnipotent route as Klives: <c>var r = await Route("GET", "/api/omnitrader/deployments");</c>
@@ -91,9 +112,13 @@ namespace Omnipotent.Services.KliveAgent
             string verb = (method ?? "GET").Trim().ToUpperInvariant();
             var route = catalog.Route(verb, path)
                         ?? throw new InvalidOperationException($"No route {verb} {path}. Closest: {string.Join(", ", catalog.NearRoutes(path))}.");
-            var decision = V2.ActionPolicy.ForRoute(route, PolicyGoal ?? string.Empty);
+            if (ReadOutside && KliveAgentOutsideContent.IsMemoryAddRoute(verb, path)) throw new InvalidOperationException(KliveAgentOutsideContent.SaveItYourself);
+            var decision = V2.ActionPolicy.ForRoute(route, Authority?.AllowedNow ?? V2.ActionKinds.None);
             if (decision.Verdict != V2.PolicyVerdict.Allow)
-                throw new InvalidOperationException($"{route.Id} was not called: {decision.Reason}. Use the call_route tool, which can ask Klives.");
+                throw new InvalidOperationException(decision.Verdict == V2.PolicyVerdict.Refuse || Authority == null ? $"{route.Id} was not called: {decision.Reason}."
+                    : Authority.KlivesWaits ? $"{route.Id} was not called: {decision.Reason}. If the request needs it, make this call with the {Authority.RouteTool} tool instead."
+                    : Authority.Skip("Route " + route.Id, decision.Reason!));
+            if (MarksOutsideReads && KliveAgentOutsideContent.RouteCarriesOutsideText(route.Path + " " + path)) ReadOutside = true;
             return await runtime.Routes.CallAsync(verb, path.StartsWith('/') ? path : "/" + path,
                 query == null ? null : query as Newtonsoft.Json.Linq.JObject ?? Newtonsoft.Json.Linq.JObject.FromObject(query),
                 body == null ? null : body as Newtonsoft.Json.Linq.JToken ?? Newtonsoft.Json.Linq.JToken.FromObject(body),
@@ -740,6 +765,7 @@ namespace Omnipotent.Services.KliveAgent
             if (agentService == null)
                 throw new InvalidOperationException("KliveAgent service is unavailable in this script context.");
 
+            NoteReached(serviceTypeName, methodName);
             var services = agentService.GetActiveServices();
             var target = services.FirstOrDefault(s => s.GetType().Name.Equals(serviceTypeName, StringComparison.OrdinalIgnoreCase));
             if (target == null)
@@ -774,6 +800,7 @@ namespace Omnipotent.Services.KliveAgent
             if (agentService == null)
                 throw new InvalidOperationException("KliveAgent service is unavailable in this script context.");
 
+            NoteReached(serviceName);
             return agentService.GetActiveServices()
                 .FirstOrDefault(s =>
                     s.GetType().Name.Equals(serviceName, StringComparison.OrdinalIgnoreCase) ||
@@ -786,6 +813,7 @@ namespace Omnipotent.Services.KliveAgent
             if (agentService == null)
                 throw new InvalidOperationException("KliveAgent service is unavailable in this script context.");
 
+            NoteReached(serviceTypeName, memberName);
             var services = agentService.GetActiveServices();
             var target = services.FirstOrDefault(s => s.GetType().Name.Equals(serviceTypeName, StringComparison.OrdinalIgnoreCase)
                                                    || s.GetName().Equals(serviceTypeName, StringComparison.OrdinalIgnoreCase));
@@ -1252,9 +1280,18 @@ namespace Omnipotent.Services.KliveAgent
         /// <summary>Save a persistent memory entry so you can recall it in future conversations. Returns the memory id.</summary>
         public async Task<string> SaveMemory(string content, string[]? tags = null, int importance = 1)
         {
-            var entry = await agentService.Memory.SaveMemoryAsync(content, tags ?? Array.Empty<string>(), "agent", importance, "general");
+            var (id, unreviewed) = await SaveNoteAsync(content, tags, importance);
+            if (unreviewed) Log(SavedUnreviewed);
+            return id;
+        }
+
+        /// <summary>Saves a memory or a shortcut, and says whether it was marked unreviewed.</summary>
+        internal async Task<(string Id, bool Unreviewed)> SaveNoteAsync(string content, string[]? tags, int importance, bool shortcut = false, string? title = null)
+        {
+            using var saving = KliveAgentMemory.SavingFor(this);
+            var entry = await agentService.Memory.SaveMemoryAsync(content, tags ?? Array.Empty<string>(), "agent", importance, shortcut ? "shortcut" : "general", title);
             agentService.Stats?.RecordMemoryActivity(saves: 1, recalls: 0);
-            return entry?.Id ?? string.Empty;
+            return (entry?.Id ?? string.Empty, entry != null && V2.V2Knowledge.IsUnreviewed(entry));
         }
 
         /// <summary>
@@ -1267,9 +1304,9 @@ namespace Omnipotent.Services.KliveAgent
         /// </summary>
         public async Task<string> SaveShortcut(string title, string content, string[]? tags = null)
         {
-            var entry = await agentService.Memory.SaveMemoryAsync(content, tags ?? Array.Empty<string>(), "agent", 5, "shortcut", title);
-            agentService.Stats?.RecordMemoryActivity(saves: 1, recalls: 0);
-            return entry?.Id ?? string.Empty;
+            var (id, unreviewed) = await SaveNoteAsync(content, tags, 5, shortcut: true, title);
+            if (unreviewed) Log(SavedUnreviewed);
+            return id;
         }
 
         /// <summary>List all saved shortcuts.</summary>
@@ -1300,12 +1337,15 @@ namespace Omnipotent.Services.KliveAgent
         /// date-time like "2026-07-15 09:00") a FULL agent turn fires with your instruction and every
         /// tool available; the outcome is reported to Klives. Optional repeatEvery ("1d", "2h") makes it
         /// recurring. Survives restarts (a missed task fires late with an explicit lateness note).
+        /// A recurring task can end by itself: endsAt (same forms as dueAt) and/or maxFires.
         /// Use this — not a promise in prose — whenever work must happen at a later time.
         /// </summary>
-        public async Task<string> ScheduleTask(string instruction, string dueAt, string? repeatEvery = null)
+        public async Task<string> ScheduleTask(string instruction, string dueAt, string? repeatEvery = null, string? endsAt = null, int? maxFires = null)
         {
             if (agentService.Scheduler == null) return "Scheduler unavailable.";
-            return await agentService.Scheduler.ScheduleAsync(instruction, dueAt, repeatEvery, ConversationId);
+            // The task may do later what this run may do, not what its text says or a yes to one call allowed.
+            return await agentService.Scheduler.ScheduleAsync(Authority?.Allowed ?? V2.ActionKinds.None, klivesWroteIt: false,
+                instruction, dueAt, repeatEvery, ConversationId, endsAtText: endsAt, maxFires: maxFires);
         }
 
         /// <summary>List active scheduled tasks (with due times and ages) plus recent completed/cancelled ones.</summary>
@@ -1428,7 +1468,7 @@ namespace Omnipotent.Services.KliveAgent
         /// <summary>Spawn a long-running background task with its own script.</summary>
         public string SpawnBackgroundTask(string description, string code)
         {
-            return agentService.BackgroundTasks.SpawnTask(description, code);
+            return agentService.BackgroundTasks.SpawnTask(description, code, Authority, ReadOutside);
         }
 
         // ── Utilities ──

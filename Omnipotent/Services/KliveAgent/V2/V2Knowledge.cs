@@ -31,6 +31,12 @@ internal static class V2Knowledge
         string.Equals(m.MemoryType, UnreviewedTag, StringComparison.OrdinalIgnoreCase)
         || m.Tags?.Any(t => string.Equals(t?.Trim(), UnreviewedTag, StringComparison.OrdinalIgnoreCase)) == true;
 
+    /// <summary>A note as v1 saves it once outside content reached the run: labelled, tagged and of its own type. A
+    /// shortcut's title goes into the text, behind the label, because some readers show a title on its own.</summary>
+    internal static (string Content, string[] Tags) Unreviewed(string content, IEnumerable<string>? tags, string? title = null) =>
+        (UnreviewedLabel + (string.IsNullOrWhiteSpace(title) ? "" : title.Trim() + ": ") + content.Replace(UnreviewedLabel, ""),
+         (tags ?? Array.Empty<string>()).Where(t => !string.Equals(t?.Trim(), UnreviewedTag, StringComparison.OrdinalIgnoreCase)).Append(UnreviewedTag).ToArray());
+
     private static readonly HashSet<string> Stop = new(StringComparer.Ordinal)
     {
         "the", "and", "for", "you", "your", "with", "this", "that", "what", "when", "where", "which", "who", "how", "why",

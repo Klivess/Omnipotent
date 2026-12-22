@@ -136,7 +136,7 @@ namespace Omnipotent.Services.KliveAgent
                 currentFiring = task;
                 string message = ComposeFireMessage(task, now);
                 string conversationId = string.IsNullOrWhiteSpace(task.ConversationId)
-                    ? $"scheduled-{task.Id}"
+                    ? OwnConversationPrefix(task.Id)
                     : task.ConversationId;
 
                 AgentChatResponse response;
@@ -144,7 +144,11 @@ namespace Omnipotent.Services.KliveAgent
                 {
                     // A real run (stall watchdog, live view, a closed conversation if the server restarts
                     // under it), queued for a model slot as background work.
-                    response = await service.RunDurableAsync(message, conversationId, "Scheduler", background: true);
+                    // It keeps to what the task may do (TaskGrants), so while its conversation has a run
+                    // working it gets a conversation of its own instead of steering that run.
+                    response = await service.RunDurableAsync(message, conversationId, "Scheduler", background: true, firedTask: task);
+                    if (response.ConversationBusy)
+                        response = await service.RunDurableAsync(message, OwnConversationPrefix(task.Id) + "-" + (task.FiredCount + 1), "Scheduler", background: true, firedTask: task);
                 }
                 catch (Exception ex)
                 {
@@ -179,6 +183,15 @@ namespace Omnipotent.Services.KliveAgent
                 lock (firingLock) firing.Remove(task.Id);
             }
         }
+
+        private static string OwnConversationPrefix(string taskId) => "scheduled-" + taskId;
+
+        /// <summary>Whether a conversation is one the task fires in or was made from.</summary>
+        internal static bool IsConversationOf(AgentScheduledTask task, string? conversationId) =>
+            !string.IsNullOrWhiteSpace(conversationId)
+            && (string.Equals(task.ConversationId, conversationId, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(conversationId, OwnConversationPrefix(task.Id), StringComparison.OrdinalIgnoreCase)
+                || conversationId.StartsWith(OwnConversationPrefix(task.Id) + "-", StringComparison.OrdinalIgnoreCase));
 
         private async Task ReportToKlivesAsync(string text)
         {
@@ -319,8 +332,16 @@ namespace Omnipotent.Services.KliveAgent
         /// <param name="requestedBy">Who asked for it; by default the sender of the conversation's current run.</param>
         /// <param name="endsAtText">Recurring only: when to stop (a UTC date-time or a delay such as "30d").</param>
         /// <param name="maxFires">Recurring only: stop after this many firings.</param>
-        public async Task<string> ScheduleAsync(string instruction, string dueAtText, string repeatEveryText = null, string conversationId = null,
-            string? requestedBy = null, string? endsAtText = null, int? maxFires = null)
+        public Task<string> ScheduleAsync(string instruction, string dueAtText, string repeatEveryText = null, string conversationId = null,
+            string? requestedBy = null, string? endsAtText = null, int? maxFires = null) =>
+            ScheduleAsync(V2.ActionKinds.None, klivesWroteIt: false, instruction, dueAtText, repeatEveryText, conversationId, requestedBy, endsAtText, maxFires);
+
+        /// <summary>Schedules a task that may do <paramref name="allowed"/> when it fires. What the instruction says never
+        /// stops it being scheduled: an action it has no permission for is skipped, and reported, when it is tried.</summary>
+        /// <param name="allowed">What the run that schedules it may do itself.</param>
+        /// <param name="klivesWroteIt">Klives made it himself (his own page or route): its words are his request too.</param>
+        internal async Task<string> ScheduleAsync(V2.ActionKinds allowed, bool klivesWroteIt, string instruction, string dueAtText, string repeatEveryText = null,
+            string conversationId = null, string? requestedBy = null, string? endsAtText = null, int? maxFires = null)
         {
             if (string.IsNullOrWhiteSpace(instruction))
                 return "Error: 'instruction' is required — tell your future self exactly what to do.";
@@ -372,6 +393,7 @@ namespace Omnipotent.Services.KliveAgent
                 EndsAtUtc = endsAt,
                 MaxFires = repeat.HasValue ? maxFires : null,
             };
+            V2.TaskGrants.Give(task, allowed, klivesWroteIt);
             tasks[task.Id] = task;
             await PersistAsync(task);
             string budgetNote = "";
@@ -386,14 +408,13 @@ namespace Omnipotent.Services.KliveAgent
                    (repeat.HasValue ? $", repeating every {TemporalFormat.Span(repeat.Value)}" : " (one-shot)") +
                    (task.MaxFires is int max ? $", at most {max} times" : "") +
                    (endsAt.HasValue ? $", until {TemporalFormat.Stamp(endsAt.Value)}" : "") +
-                   ". It runs as a full agent turn (all tools) and the outcome is reported to Klives." + budgetNote;
+                   ". It runs as a full agent turn (all tools) and the outcome is reported to Klives." + V2.TaskGrants.Describe(task) + budgetNote;
         }
 
         /// <summary>
         /// Who a new task acts for: the given sender, else the sender of the conversation's current run. A
         /// task scheduled from inside a scheduled turn keeps that task's creator. A sender that is a
         /// profile's name (unique) is recorded with the profile's id so fire time can check it.
-        /// Known gap: a talk-mode turn is queued as "Klives" whoever is speaking (KliveAgentTalkBackend).
         /// </summary>
         private (string? Name, string? ProfileId) ResolveCreator(string? requestedBy, string? conversationId)
         {

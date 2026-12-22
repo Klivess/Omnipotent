@@ -57,9 +57,9 @@ public sealed class OmniApiClient
     /// <summary>Response body budget, in tokens.</summary>
     public int ResultTokenBudget { get; set; } = 1200;
 
-    /// <param name="goal">What the run was asked to do. When given, a route that deletes, spends or messages
-    /// is called only if the goal asks for that; it is refused, never held for approval.</param>
-    public async Task<OmniToolInvocation> ExecuteAsync(string? argumentsJson, CancellationToken ct, string? goal = null)
+    /// <param name="allowed">The kinds of action the run was asked for. When given, a route that deletes, spends or
+    /// messages is called only if its kind is among them; it is refused, never held for approval.</param>
+    public async Task<OmniToolInvocation> ExecuteAsync(string? argumentsJson, CancellationToken ct, ActionKinds? allowed = null)
     {
         var stopwatch = Stopwatch.StartNew();
 
@@ -91,7 +91,7 @@ public sealed class OmniApiClient
         var api = resolveServices()?.OfType<Services.KliveAPI.KliveAPI>().FirstOrDefault();
         if (api?.ControllerLookup == null)
             return new OmniToolInvocation(false, "KliveAPI is not running yet, so omni_api has no routes to call. Try again shortly.");
-        var refusal = RouteRefusal(api.DescribeRoutes(), method, path, goal);
+        var refusal = RouteRefusal(api.DescribeRoutes(), method, path, allowed);
         if (refusal != null)
         {
             audit.Record(new OmniToolAuditEntry(DateTime.UtcNow, OmniToolCatalog.UniversalApiTool,
@@ -175,7 +175,7 @@ public sealed class OmniApiClient
     /// Only a path registered exactly as given is called, so no other spelling of a route gets past this.
     /// </summary>
     internal static string? RouteRefusal(IReadOnlyList<Services.KliveAPI.KliveAPI.RouteDescriptor> routes,
-        string method, string path, string? goal = null)
+        string method, string path, ActionKinds? allowed = null)
     {
         var asked = path.Split('?')[0];
         if (asked.Length > 1) asked = asked.TrimEnd('/');
@@ -198,9 +198,9 @@ public sealed class OmniApiClient
                 reason = "it returns a stored secret in plaintext. Use the reference {account:service/field} where the secret is needed; it is filled in without you seeing it";
             else
             {
-                // With no goal given, only the lines no goal unlocks (Refuse) apply.
-                var decision = ActionPolicy.ForRoute(route, goal ?? string.Empty);
-                if (decision.Verdict == PolicyVerdict.Refuse || (decision.Verdict == PolicyVerdict.Hold && goal != null))
+                // With none given, only the lines no request unlocks (Refuse) apply.
+                var decision = ActionPolicy.ForRoute(route, allowed ?? ActionKinds.All);
+                if (decision.Verdict != PolicyVerdict.Allow)
                     reason = decision.Reason;
             }
             if (reason != null) return $"{method} {asked} was not called: {reason}.";

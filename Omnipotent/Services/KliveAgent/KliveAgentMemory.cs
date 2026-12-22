@@ -52,8 +52,31 @@ namespace Omnipotent.Services.KliveAgent
             }
         }
 
+        /// <summary>The run whose tool or script is saving, so that everything it saves is marked once it holds outside
+        /// text, a script's call to this store included. Work a script starts inherits this and can outlive it (a Steward's
+        /// wakes, one after another), so it counts only until the script or save it was set for is over.</summary>
+        internal sealed class SavingRun(ScriptGlobals run) : IDisposable
+        {
+            private volatile bool over;
+            internal bool Marks => !over && run.ReadOutside;
+            public void Dispose() => over = true;
+        }
+
+        private static readonly AsyncLocal<SavingRun?> saving = new();
+
+        /// <summary>Set in an async method, which it ends with; dispose it there.</summary>
+        internal static SavingRun SavingFor(ScriptGlobals run) => saving.Value = new SavingRun(run);
+
+        /// <summary>What the calling async method saves is not the script's that may have started it.</summary>
+        internal static void SavingForNoRun() => saving.Value = null;
+
         public async Task<AgentMemoryEntry> SaveMemoryAsync(string content, string[] tags = null, string source = "agent", int importance = 1, string memoryType = "general", string title = null)
         {
+            if (saving.Value is { Marks: true } && !string.IsNullOrWhiteSpace(content))
+            {
+                (content, tags) = V2.V2Knowledge.Unreviewed(content, tags, title);
+                (memoryType, title) = (V2.V2Knowledge.UnreviewedTag, null);
+            }
             if (!cacheLoaded) await LoadCacheAsync();
             int clampedImportance = Math.Clamp(importance, 1, 5);
             var newTags = tags?.ToList() ?? new List<string>();
@@ -319,8 +342,10 @@ namespace Omnipotent.Services.KliveAgent
             int maxShortcuts = 4,
             int maxTokens = KliveAgentContextBudget.MemoryBudget)
         {
-            var shortcuts = await GetShortcutsAsync(conversationContext, maxShortcuts);
-            var relevant = await RecallMemoriesAsync(conversationContext, maxMemories);
+            // What a run that read outside content noted is not put in front of the model unasked; recall still finds it, labelled.
+            var shortcuts = (await GetShortcutsAsync(conversationContext)).Where(m => !V2.V2Knowledge.IsUnreviewed(m)).Take(maxShortcuts);
+            var relevant = (await RecallMemoriesAsync(conversationContext, int.MaxValue))
+                .Where(m => !V2.V2Knowledge.IsUnreviewed(m)).Take(maxMemories);
             var regularMemories = relevant.Where(m => m.MemoryType != "shortcut").ToList();
 
             // Budget-aware formatting: fit as many items as possible within the token limit

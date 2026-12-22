@@ -737,6 +737,16 @@ namespace Omnipotent.Services.KliveAgent.Models
         /// <summary>A recurring task stops after this many firings (null = no limit).</summary>
         [JsonProperty("maxFires")]
         public int? MaxFires { get; set; }
+
+        /// <summary>The kinds of action (delete, money, message, cancel) it may take when it fires, given when it was
+        /// made by whoever made it; its text is never read for permission. Null only on tasks saved before this was
+        /// recorded, which keep what their words allowed then.</summary>
+        [JsonProperty("allowedActions")]
+        public List<string>? AllowedActions { get; set; }
+
+        /// <summary>Whether Klives wrote the instruction himself, rather than an agent run putting it in its own words.</summary>
+        [JsonProperty("writtenByKlives")]
+        public bool WrittenByKlives { get; set; }
     }
 
     public class AgentMemoryEntry
@@ -845,6 +855,10 @@ namespace Omnipotent.Services.KliveAgent.Models
         [JsonProperty("wasSteering")]
         public bool WasSteering { get; set; }
 
+        /// <summary>A scheduled task or a research run was not started because its conversation has a run working in it.</summary>
+        [JsonIgnore]
+        public bool ConversationBusy { get; set; }
+
         [JsonProperty("acceptedMessageId")]
         public string? AcceptedMessageId { get; set; }
 
@@ -949,6 +963,10 @@ namespace Omnipotent.Services.KliveAgent.Models
 
         [JsonProperty("senderName")]
         public string? SenderName { get; set; }
+
+        /// <summary>Which tools the run may use. Kept with the run, so its continuation after a restart gets no more.</summary>
+        [JsonProperty("toolProfile", DefaultValueHandling = DefaultValueHandling.Ignore)]
+        public KliveAgentToolProfile ToolProfile { get; set; }
 
         [JsonProperty("response")]
         public string Response { get; set; }
@@ -1115,6 +1133,9 @@ namespace Omnipotent.Services.KliveAgent.Models
         /// <summary>The run's working notes (plan, done steps, facts). A continuation starts with the
         /// notes of the run it continues.</summary>
         public AgentRunLedger Ledger { get; init; } = new();
+
+        /// <summary>The scheduled task this run carries out; what it may do is stored there.</summary>
+        internal AgentScheduledTask? FiredTask { get; init; }
 
         /// <summary>Why the run's token was cancelled (user | stall | shutdown), recorded BEFORE the
         /// cancellation so the brain's closing message can say what actually happened.</summary>

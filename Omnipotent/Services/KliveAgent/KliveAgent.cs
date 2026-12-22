@@ -243,8 +243,9 @@ namespace Omnipotent.Services.KliveAgent
         /// <summary>
         /// Serves one voice WebSocket (talk mode on GPT-Live) for as long as it stays open. Authorization
         /// has already been checked by the route; this validates the conversation and starts the session.
+        /// <paramref name="speaker"/> is the signed-in profile's name: spoken turns are queued under it.
         /// </summary>
-        internal async Task RunVoiceSessionAsync(WebSocket socket, NameValueCollection query)
+        internal async Task RunVoiceSessionAsync(WebSocket socket, NameValueCollection query, string? speaker)
         {
             async Task Refuse(int code, string reason)
             {
@@ -261,7 +262,7 @@ namespace Omnipotent.Services.KliveAgent
             if (llm == null) { await Refuse(4503, "KliveLLM is not running."); return; }
 
             if (conversations.TryGetValue(conversationId, out var canonical)) conversationId = canonical.ConversationId;
-            var session = new KliveAgentVoiceSession(new KliveAgentTalkBackend(this), new KliveLLMTalkVoice(llm), socket,
+            var session = new KliveAgentVoiceSession(new KliveAgentTalkBackend(this, speaker), new KliveLLMTalkVoice(llm), socket,
                 conversationId, settings);
             await session.RunAsync();
 
@@ -653,8 +654,10 @@ namespace Omnipotent.Services.KliveAgent
             Action<AgentSteeringMessage> onSteeringApplied = null,
             long? expectedServiceGeneration = null,
             IReadOnlyList<AgentAttachment>? messageAttachments = null,
-            bool background = false)
+            bool background = false,
+            KliveAgentToolProfile toolProfile = KliveAgentToolProfile.Full)
         {
+            toolProfile = KliveAgentToolProfiles.For(senderName, toolProfile);
             if (!TryGetApiAvailability(out _, out var availabilityMessage))
             {
                 return new AgentChatResponse
@@ -721,9 +724,9 @@ namespace Omnipotent.Services.KliveAgent
             bool useV2 = await UsesV2EngineAsync(conversation.ConversationId);
             var response = SecretGuard.MaskResponse(await (useV2
                 ? V2Engine.ProcessMessageAsync(message, conversation, senderName,
-                    SecretGuard.Wrap(onProgress), cancellationToken, runControl, onSteeringApplied, messageAttachments, background)
+                    SecretGuard.Wrap(onProgress), cancellationToken, runControl, onSteeringApplied, messageAttachments, background, toolProfile)
                 : brain.ProcessMessageAsync(message, conversation, senderName,
-                    SecretGuard.Wrap(onProgress), cancellationToken, runControl, onSteeringApplied, messageAttachments, background)))!;
+                    SecretGuard.Wrap(onProgress), cancellationToken, runControl, onSteeringApplied, messageAttachments, background, toolProfile)))!;
 
             if (expectedServiceGeneration.HasValue
                 && expectedServiceGeneration.Value != Volatile.Read(ref serviceGeneration))
@@ -768,8 +771,12 @@ namespace Omnipotent.Services.KliveAgent
             AgentPendingChatResponse? resumedFrom = null,
             bool background = false,
             bool allowAutoResume = true,
-            AgentSourceChannel sourceChannel = AgentSourceChannel.API)
+            AgentSourceChannel sourceChannel = AgentSourceChannel.API,
+            AgentScheduledTask? firedTask = null,
+            KliveAgentToolProfile toolProfile = KliveAgentToolProfile.Full)
         {
+            toolProfile = resumedFrom == null ? KliveAgentToolProfiles.For(senderName, toolProfile)
+                : KliveAgentToolProfiles.For(resumedFrom.SenderName, resumedFrom.ToolProfile);
             if (!TryGetApiAvailability(out _, out var availabilityMessage))
                 return new AgentChatResponse { Success = false, Response = availabilityMessage, ErrorMessage = availabilityMessage };
 
@@ -880,6 +887,14 @@ namespace Omnipotent.Services.KliveAgent
                 // concurrent brain that shares and resets the same provider session.
                 if (activeRunByConversation.TryGetValue(conversationId, out var activeRequestId))
                 {
+                    // A fired task has its own permission, and a research run its own tools, so neither is ever
+                    // mixed into someone else's run.
+                    if (firedTask != null || toolProfile != KliveAgentToolProfile.Full)
+                        return new AgentChatResponse
+                        {
+                            Success = false, ConversationId = conversationId, ConversationBusy = true,
+                            Response = "Another run is working in this conversation.", ErrorMessage = "Conversation busy."
+                        };
                     if (messageAttachments?.Count > 0)
                         return new AgentChatResponse
                         {
@@ -904,6 +919,7 @@ namespace Omnipotent.Services.KliveAgent
                     UserMessage = message,
                     Attachments = messageAttachments?.ToList() ?? new(),
                     SenderName = senderName ?? "API",
+                    ToolProfile = toolProfile,
                     Response = string.Empty,
                     CancellationSource = CancellationTokenSource.CreateLinkedTokenSource(serviceToken),
                     Control = new AgentChatRunControl
@@ -911,6 +927,7 @@ namespace Omnipotent.Services.KliveAgent
                         ServiceToken = serviceToken, ResumesAfterShutdown = resumesAfterShutdown,
                         // A continuation keeps the notes of the run it continues.
                         Ledger = resumedFrom?.Ledger?.Copy() ?? new AgentRunLedger(),
+                        FiredTask = firedTask,
                     },
                     Ledger = resumedFrom?.Ledger?.Copy(),
                     ResumedFromRequestId = resumedFrom?.RequestId,
@@ -1006,6 +1023,7 @@ namespace Omnipotent.Services.KliveAgent
                             expectedServiceGeneration: runGeneration,
                             messageAttachments: pending.Attachments,
                             background: background,
+                            toolProfile: toolProfile,
                             onSteeringApplied: steering =>
                             {
                                 lock (pending)
@@ -1183,10 +1201,12 @@ namespace Omnipotent.Services.KliveAgent
         /// </summary>
         public async Task<AgentChatResponse> RunDurableAsync(string message, string conversationId, string senderName,
             bool background = true, CancellationToken cancellationToken = default,
-            AgentSourceChannel sourceChannel = AgentSourceChannel.API, bool allowAutoResume = false)
+            AgentSourceChannel sourceChannel = AgentSourceChannel.API, bool allowAutoResume = false,
+            AgentScheduledTask? firedTask = null, KliveAgentToolProfile toolProfile = KliveAgentToolProfile.Full)
         {
             var receipt = await QueueIncomingApiMessageAsync(message, conversationId, senderName,
-                background: background, allowAutoResume: allowAutoResume, sourceChannel: sourceChannel);
+                background: background, allowAutoResume: allowAutoResume, sourceChannel: sourceChannel, firedTask: firedTask,
+                toolProfile: toolProfile);
             if (!receipt.IsPending || string.IsNullOrEmpty(receipt.PendingRequestId)) return receipt;
             // A message sent while a run is already working in the conversation steers that run, whose own
             // caller gets its answer. Waiting here too would send the same answer twice (two Discord DMs).
@@ -1782,6 +1802,7 @@ namespace Omnipotent.Services.KliveAgent
                     UserMessage = source.UserMessage,
                     Attachments = source.Attachments?.ToList() ?? new(),
                     SenderName = source.SenderName,
+                    ToolProfile = source.ToolProfile,
                     Response = source.Response,
                     ScriptsExecuted = source.ScriptsExecuted == null
                         ? new List<AgentScriptResult>()
@@ -2615,8 +2636,8 @@ namespace Omnipotent.Services.KliveAgent
             if (steering.Count > 0)
             {
                 sb.AppendLine();
-                sb.AppendLine("Guidance he added while you worked:");
-                foreach (var s in steering) sb.AppendLine("- " + Clip(s.Message, 600));
+                sb.AppendLine("Guidance added while you worked:");
+                foreach (var s in steering) sb.AppendLine("- " + (string.IsNullOrWhiteSpace(s.SenderName) ? "" : OneLine(s.SenderName) + ": ") + Clip(s.Message, 600));
             }
             if (run.Ledger is { IsEmpty: false } ledger)
             {
@@ -2837,6 +2858,22 @@ namespace Omnipotent.Services.KliveAgent
             catch (Exception ex)
             {
                 try { await ServiceLogError(ex, "[KliveAgent] Could not send the run-finished Discord message.", false); } catch { }
+            }
+        }
+
+        /// <summary>Tells Klives once, after the run, which actions it left out because its request had no permission for them.</summary>
+        internal async Task ReportSkippedAsync(V2.V2RunAuthority? authority)
+        {
+            if (authority?.TakeSkippedNotice() is not { } notice) return;
+            try
+            {
+                notice = SecretGuard.MaskText(notice) ?? notice;
+                await ServiceLog("[KliveAgent] " + notice);
+                await SendDiscordToKlivesAsync(notice);
+            }
+            catch (Exception ex)
+            {
+                try { await ServiceLogError(ex, "[KliveAgent] Could not tell Klives what a run skipped.", false); } catch { }
             }
         }
 

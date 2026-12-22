@@ -73,6 +73,15 @@ internal static class RouteCatalog
         return Regex.Split(spaced.ToLowerInvariant(), "[^a-z0-9]+").Where(w => w.Length > 0);
     }
 
+    // What is done to messages already there; "messages" in such a path is what it works on, not a message sent.
+    private static readonly HashSet<string> SendsNothing = new(StringComparer.Ordinal) { "mark-read", "mark-unread", "bulk-read", "translate", "search" };
+
+    private static bool OnlyReadsMessages(string path)
+    {
+        string p = path.TrimEnd('/').Replace('_', '-').ToLowerInvariant();
+        return p == "/translate/messages" || SendsNothing.Contains(p[(p.LastIndexOf('/') + 1)..]);
+    }
+
     internal static ActionSafety Classify(string method, string path, PermissionTier tier, string permissionKey)
     {
         var words = Words(path).ToHashSet(StringComparer.Ordinal);
@@ -86,6 +95,7 @@ internal static class RouteCatalog
         if (!reads && tier == PermissionTier.Critical && !words.Contains("preview")
             && (permissionKey.StartsWith("omnitrader", StringComparison.OrdinalIgnoreCase) || permissionKey.StartsWith("cs2", StringComparison.OrdinalIgnoreCase)))
             return ActionSafety.Money;
+        if (OnlyReadsMessages(path)) words.ExceptWith(new[] { "message", "messages" });
         if (!reads && MessagingWords.Any(words.Contains)) return ActionSafety.Messaging;
         if (reads)
         {

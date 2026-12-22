@@ -292,6 +292,15 @@ later one; three Alpha Lab runs were cut by a restart and never answered; a run 
   was interrupted (a scheduled task is still due and fires late; Alpha Lab puts the papers back in
   its queue and, since Nov 2026, hands back the attempt the restart used up), so continuing as well
   would do the work twice. A run started from the website is continued.
+- **What a run may do comes from where its request came from.** Deleting, spending and messaging anyone
+  but Klives (`ActionPolicy`) go by `V2RunAuthority`: what Klives typed in this run counts, other
+  senders, services and fetched text do not. `schedule_task` stores the run's permission on the task
+  (`AgentScheduledTask.AllowedActions`), and that is what the task has when it fires; its text is never
+  read for permission and never stops it being scheduled. Tasks saved before this keep what their words
+  allowed. An unattended run that tries something it was not given has that one call refused, carries on,
+  and Klives gets one notice at the end (`ReportSkippedAsync`). Nothing waits for him: `ask_klives` about such an
+  action, and `Route` inside a script, are answered the same way. Tidying named files in the temp folder is no delete
+  (`ScratchFiles`).
 - **The ledger.** `task_ledger` (plan, done marks, facts) is the run's own working memory
   (`AgentRunLedger`). It is restated to the model after every compaction, carried into a continuation,
   kept on the run record and shown on the website with the run. A task run that reaches step 8
