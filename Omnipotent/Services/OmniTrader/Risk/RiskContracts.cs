@@ -184,6 +184,10 @@ namespace Omnipotent.Services.OmniTrader.Risk
     public sealed class RiskAccountState
     {
         public Dictionary<string, decimal> FreeInventory { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+        /// <summary>The balances and what resting orders reserve of them, which <see cref="FreeInventory"/> is
+        /// made of. Null when the state was not built from a venue's account.</summary>
+        public Dictionary<string, decimal>? Inventory { get; init; }
+        public Dictionary<string, decimal>? Reserved { get; init; }
         /// <summary>Null when the venue does not report it; a reported 0 is 0.</summary>
         public decimal? AvailableFunds { get; init; }
         public string Currency { get; init; } = "USD";

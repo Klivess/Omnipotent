@@ -205,7 +205,23 @@ namespace Omnipotent.Services.OmniTrader.Risk
             reason = null;
             if (reducesExposure) return false;
             if (SafeModeActive) { reason = SafeModeReason ?? "safe mode active"; return true; }
+            return IsSwitchedOff(venue, accountId, strategyId, out reason);
+        }
 
+        /// <summary>
+        /// Whether someone stopped this scope on purpose: a kill switch that covers it, or safe mode set by
+        /// hand. Safe mode a check tripped does not count: it comes and goes with its condition, so it
+        /// holds back new exposure while it lasts and switches nothing off.
+        /// </summary>
+        public bool IsStoppedByHand(VenueId venue, string? accountId, string? strategyId, out string? reason)
+        {
+            if (SafeModeActive && SafeModeTrigger == null) { reason = SafeModeReason ?? "safe mode active"; return true; }
+            return IsSwitchedOff(venue, accountId, strategyId, out reason);
+        }
+
+        private bool IsSwitchedOff(VenueId venue, string? accountId, string? strategyId, out string? reason)
+        {
+            reason = null;
             if (switches.TryGetValue($"{KillScopeKind.Firm}:".ToLowerInvariant(), out var firm))
             { reason = firm.Reason; return true; }
 

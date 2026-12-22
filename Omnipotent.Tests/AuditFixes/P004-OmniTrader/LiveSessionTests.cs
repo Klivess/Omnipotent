@@ -115,6 +115,7 @@ namespace Omnipotent.Tests.AuditFixes.P004OmniTrader
     }
 
     /// <summary>I0370, I0371, I0369, I0367, I0373, I0401, I0414, I0415: live order handling.</summary>
+    [Collection("LiveOrderGate")] // the gate is one per process, and SessionLimitsTests attaches to it too
     public class LiveSessionTests : IDisposable
     {
         private readonly string dbPath;

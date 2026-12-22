@@ -14,6 +14,7 @@ namespace Omnipotent.Services.OmniTrader.Venues
     {
         private readonly KrakenOrderRouter router;
         private readonly MarketDataRouter marketData;
+        private readonly KrakenCallPacer pacer;
         private readonly ChannelHealth restHealth = new() { Channel = "kraken-rest" };
         private readonly ChannelHealth privateHealth = new() { Channel = "kraken-private-rest" };
         private readonly ChannelHealth publicStreamHealth = new() { Channel = "kraken-public-stream" };
@@ -50,8 +51,11 @@ namespace Omnipotent.Services.OmniTrader.Venues
             }
         };
 
-        public KrakenVenueAdapter(KrakenOrderRouter router, MarketDataRouter marketData)
+        public KrakenVenueAdapter(KrakenOrderRouter router, MarketDataRouter marketData) : this(router, marketData, new KrakenCallPacer()) { }
+
+        internal KrakenVenueAdapter(KrakenOrderRouter router, MarketDataRouter marketData, KrakenCallPacer pacer)
         {
+            this.pacer = pacer;
             this.router = router;
             this.marketData = marketData;
             IsConfigured = true;
@@ -69,7 +73,7 @@ namespace Omnipotent.Services.OmniTrader.Venues
         {
             try
             {
-                var resp = await router.QueryPrivateAsync("/0/private/Balance", null, ct);
+                var resp = await ReadAsync("/0/private/Balance", null, ct);
                 bool ok = (resp["error"] as JArray)?.Count is null or 0;
                 MarkChannel(privateHealth, ok, ok ? null : string.Join(", ", (JArray?)resp["error"] ?? new JArray()));
                 IsConfigured = ok;
@@ -155,42 +159,14 @@ namespace Omnipotent.Services.OmniTrader.Venues
 
         public async Task<VenueAccountSnapshot> GetAccountAsync(CancellationToken ct = default)
         {
-            var inventory = new Dictionary<string, decimal>(StringComparer.OrdinalIgnoreCase);
+            var inventory = await ReadBalancesAsync(ct);
             var reserved = new Dictionary<string, decimal>(StringComparer.OrdinalIgnoreCase);
-
-            try
-            {
-                var balances = await router.QueryPrivateAsync("/0/private/Balance", null, ct);
-                // An error answer carries no balances. Reporting it as an empty account would tell
-                // reconciliation every holding had vanished.
-                if (balances["error"] is JArray { Count: > 0 } errors)
-                    throw new InvalidOperationException("Kraken Balance: " + string.Join(", ", errors));
-                if (balances["result"] is JObject result)
-                {
-                    foreach (var p in result.Properties())
-                    {
-                        decimal amount = ParseDec(p.Value);
-                        if (amount == 0m) continue;
-                        string asset = NormalizeAsset(p.Name);
-                        inventory[asset] = amount;
-                    }
-                }
-                MarkChannel(privateHealth, true, null);
-                // A good private read proves the key works, so the order path follows it back up
-                // after a failed start-up connect.
-                IsConfigured = true;
-            }
-            catch (Exception ex)
-            {
-                MarkChannel(privateHealth, false, ex.Message);
-                throw;
-            }
 
             // What resting orders have already committed is not free to spend again: the base asset
             // of a sell, and the quote currency of a buy at its limit price.
             try
             {
-                var open = await router.QueryPrivateAsync("/0/private/OpenOrders", null, ct);
+                var open = await ReadAsync("/0/private/OpenOrders", null, ct);
                 if (open["result"]?["open"] is JObject orders)
                 {
                     foreach (var p in orders.Properties())
@@ -255,13 +231,49 @@ namespace Omnipotent.Services.OmniTrader.Venues
             };
         }
 
+        private Task<JObject> ReadAsync(string path, Dictionary<string, string>? parameters, CancellationToken ct)
+            => pacer.ReadAsync(() => router.QueryPrivateAsync(path, parameters, ct), ct);
+
+        /// <summary>What the account holds of each asset, cash included.</summary>
+        private async Task<Dictionary<string, decimal>> ReadBalancesAsync(CancellationToken ct)
+        {
+            var inventory = new Dictionary<string, decimal>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                var balances = await ReadAsync("/0/private/Balance", null, ct);
+                // An error answer carries no balances. Reporting it as an empty account would tell
+                // reconciliation every holding had vanished.
+                if (balances["error"] is JArray { Count: > 0 } errors)
+                    throw new InvalidOperationException("Kraken Balance: " + string.Join(", ", errors));
+                if (balances["result"] is JObject result)
+                {
+                    foreach (var p in result.Properties())
+                    {
+                        decimal amount = ParseDec(p.Value);
+                        if (amount == 0m) continue;
+                        string asset = NormalizeAsset(p.Name);
+                        inventory[asset] = amount;
+                    }
+                }
+                MarkChannel(privateHealth, true, null);
+                // A good private read proves the key works, so the order path follows it back up
+                // after a failed start-up connect.
+                IsConfigured = true;
+                return inventory;
+            }
+            catch (Exception ex)
+            {
+                MarkChannel(privateHealth, false, ex.Message);
+                throw;
+            }
+        }
+
         /// <summary>Spot "positions" are owned inventory marked to the current price. They are reported
         /// as <see cref="ExposureKind.Inventory"/> so the portfolio never mixes them with CFD notional.</summary>
         public async Task<IReadOnlyList<VenuePositionSnapshot>> GetPositionsAsync(CancellationToken ct = default)
         {
-            var account = await GetAccountAsync(ct);
             var list = new List<VenuePositionSnapshot>();
-            foreach (var (asset, qty) in account.Inventory)
+            foreach (var (asset, qty) in await ReadBalancesAsync(ct))
             {
                 if (IsCashAsset(asset) || qty == 0m) continue;
                 decimal mark = 0m;
@@ -284,7 +296,11 @@ namespace Omnipotent.Services.OmniTrader.Venues
             var list = new List<VenueOrderSnapshot>();
             try
             {
-                var open = await router.QueryPrivateAsync("/0/private/OpenOrders", null, ct);
+                var open = await ReadAsync("/0/private/OpenOrders", null, ct);
+                // An error answer lists no orders. Reported as an empty book, everything resting would be
+                // taken for filled or gone.
+                if (open["error"] is JArray { Count: > 0 } errors)
+                    throw new InvalidOperationException("Kraken OpenOrders: " + string.Join(", ", errors));
                 if (open["result"]?["open"] is JObject orders)
                     foreach (var p in orders.Properties())
                         if (p.Value is JObject o) list.Add(ToSnapshot(p.Name, o));
@@ -293,6 +309,43 @@ namespace Omnipotent.Services.OmniTrader.Venues
             catch (Exception ex) { MarkChannel(privateHealth, false, ex.Message); throw; }
             return list;
         }
+
+        /// <summary>The account's open margin positions, which only leveraged live sessions open. They are no part
+        /// of the balances, so <see cref="GetPositionsAsync"/> does not have them.</summary>
+        public async Task<IReadOnlyList<VenueMarginPosition>> GetMarginPositionsAsync(CancellationToken ct = default)
+            => ParseMarginPositions(await ReadAsync("/0/private/OpenPositions",
+                new Dictionary<string, string> { ["docalcs"] = "true" }, ct));
+
+        /// <summary>An OpenPositions answer. Pure, for tests. Throws when it is an error.</summary>
+        internal static IReadOnlyList<VenueMarginPosition> ParseMarginPositions(JObject response)
+        {
+            if (response["error"] is JArray { Count: > 0 } errors)
+                throw new InvalidOperationException("Kraken OpenPositions: " + string.Join(", ", errors));
+            // An account with none may answer with an empty list instead of an object.
+            if (response["result"] is JArray { Count: 0 }) return Array.Empty<VenueMarginPosition>();
+            if (response["result"] is not JObject result) throw new InvalidOperationException("Kraken OpenPositions: the answer has no result");
+            var list = new List<VenueMarginPosition>();
+            foreach (var o in result.Properties().Select(p => p.Value).OfType<JObject>())
+            {
+                decimal volume = ParseDec(o["vol"]), left = volume - ParseDec(o["vol_closed"]);
+                if (left <= 0m) continue;
+                var (asset, quote) = SplitPair((string?)o["pair"] ?? "");
+                decimal value = Math.Abs(ParseDec(o["value"]));
+                list.Add(new VenueMarginPosition
+                {
+                    BaseAsset = asset,
+                    QuoteCurrency = quote,
+                    Quantity = string.Equals((string?)o["type"], "sell", StringComparison.OrdinalIgnoreCase) ? -left : left,
+                    // Without a current value, what it was opened at.
+                    Notional = value > 0m ? value : ParseDec(o["cost"]) * left / volume
+                });
+            }
+            return list;
+        }
+
+        /// <summary>A pair in any of Kraken's spellings (XBTUSD, XXBTZUSD) as base asset and quote currency.</summary>
+        internal static (string BaseAsset, string Quote) SplitPair(string pair)
+            => (NormalizeAsset(GuessBaseAsset(pair)), NormalizeAsset(GuessQuoteAsset(pair) ?? "USD"));
 
         /// <summary>
         /// Orders by Kraken txid, or — for a submission whose outcome is unknown and so has no txid —
@@ -309,7 +362,7 @@ namespace Omnipotent.Services.OmniTrader.Venues
             {
                 if (txids.Count > 0)
                 {
-                    var resp = await router.QueryOrdersAsync(txids, ct);
+                    var resp = await pacer.ReadAsync(() => router.QueryOrdersAsync(txids, ct)!, ct);
                     if (resp?["result"] is JObject result)
                         foreach (var p in result.Properties())
                             if (p.Value is JObject o) list.Add(ToSnapshot(p.Name, o));
@@ -319,7 +372,7 @@ namespace Omnipotent.Services.OmniTrader.Venues
                 {
                     foreach (var (path, key) in new[] { ("/0/private/OpenOrders", "open"), ("/0/private/ClosedOrders", "closed") })
                     {
-                        var resp = await router.QueryPrivateAsync(path, new Dictionary<string, string> { ["cl_ord_id"] = reference }, ct);
+                        var resp = await ReadAsync(path, new Dictionary<string, string> { ["cl_ord_id"] = reference }, ct);
                         if (resp["result"]?[key] is not JObject found) continue;
                         var match = found.Properties()
                             .Where(p => p.Value is JObject o && string.Equals((string?)o["cl_ord_id"], reference, StringComparison.Ordinal))
@@ -358,7 +411,9 @@ namespace Omnipotent.Services.OmniTrader.Venues
 
             try
             {
-                var intent = await router.PlaceOrderAsync("firm", withRef, ct);
+                // A refusal for the call rate proves nothing was placed, so the same order may go again.
+                var intent = await pacer.OrderAsync(() => router.PlaceOrderAsync("firm", withRef, ct),
+                    i => i.Status == OrderStatus.Rejected && KrakenCallPacer.IsRateLimit(i.Error));
                 if (intent.Status == OrderStatus.Rejected)
                 {
                     // The router reports a timeout, a 5xx or a dropped connection as Rejected too,
@@ -388,8 +443,8 @@ namespace Omnipotent.Services.OmniTrader.Venues
         {
             try
             {
-                var resp = await router.QueryPrivateAsync("/0/private/CancelOrder",
-                    new Dictionary<string, string> { ["txid"] = venueOrderId }, ct);
+                var resp = await pacer.OrderAsync(() => router.QueryPrivateAsync("/0/private/CancelOrder",
+                    new Dictionary<string, string> { ["txid"] = venueOrderId }, ct), KrakenCallPacer.IsRateLimit);
                 bool ok = (resp["error"] as JArray)?.Count is null or 0;
                 MarkChannel(privateHealth, ok, ok ? null : "cancel rejected");
                 return ok;
@@ -444,7 +499,9 @@ namespace Omnipotent.Services.OmniTrader.Venues
                 ClientReference = (string?)o["cl_ord_id"] ?? (string?)o["userref"],
                 ParentVenueOrderId = (string?)o["refid"],
                 CreatedUtc = ParseKrakenTime(o["opentm"]),
-                Reason = (string?)o["reason"]
+                Reason = (string?)o["reason"],
+                Price = ParseDec(descr?["price"]) is > 0m and var price ? price : null,
+                OnMargin = (string?)descr?["leverage"] is { Length: > 0 } leverage && leverage != "none"
             };
         }
 

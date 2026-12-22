@@ -9,6 +9,7 @@ using Omnipotent.Services.OmniTrader.Persistence;
 using Omnipotent.Services.OmniTrader.Portfolio;
 using Omnipotent.Services.OmniTrader.Research;
 using Omnipotent.Services.OmniTrader.Risk;
+using Omnipotent.Services.OmniTrader.Sessions;
 using Omnipotent.Services.OmniTrader.Venues;
 
 namespace Omnipotent.Services.OmniTrader
@@ -48,6 +49,7 @@ namespace Omnipotent.Services.OmniTrader
         public InstrumentMaster Instruments { get; }
         public AlertService Alerts { get; }
         public EmergencyControls Emergency { get; }
+        private readonly EmergencyStateStore emergencyStore;
         public RiskEngine Risk { get; }
         public FirmLedger Ledger { get; }
         public PortfolioService Portfolio { get; }
@@ -58,6 +60,7 @@ namespace Omnipotent.Services.OmniTrader
         public ExperimentRegistry Research { get; }
         public PerformanceService PerformanceService { get; }
         public HealthMonitor Health { get; }
+        public SessionExposureGuard SessionLimits { get; }
 
         public RiskLimits Limits => limits;
 
@@ -100,12 +103,21 @@ namespace Omnipotent.Services.OmniTrader
                         recoveryHint: "Resolve the underlying condition, then clear safe mode on the Risk page."), "safe-mode alert failed");
                 else if (action == "safe_mode_cleared")
                     LogIfFaulted(Alerts.ResolveByDedupeAsync("safe-mode"), "safe-mode alert resolve failed");
+                else if (action == "emergency_state_persist_failed")
+                    LogIfFaulted(Alerts.HighAsync("risk", "Kill switch change not stored", $"It holds now but a restart would undo it: {detail}",
+                        dedupeKey: "emergency-not-stored"), "emergency-state alert failed");
             });
+            emergencyStore = new EmergencyStateStore(Emergency, Settings);
 
             Risk = new RiskEngine(() => limits);
             Ledger = new FirmLedger(LedgerRepo, ReconRepo, Instruments);
             Portfolio = new PortfolioService(Ledger, Instruments, Venues, parent.MarketData, LedgerRepo,
                 Accounts, FirmValueRepo);
+
+            SessionLimits = new SessionExposureGuard(() => limits, Instruments,
+                (symbol, ct) => parent.MarketData.GetLatestPriceAsync(symbol, ct), ReadSessionLimitsAsync,
+                what => Alerts.HighAsync("risk", "Live session order over a firm limit", what, dedupeKey: "session-over-limit",
+                    recoveryHint: "Raise the limit on the Risk page if the session should go on adding, or set OmniTrader.FirmLimitsCoverLiveSessions to false."));
 
             Orders = new OrderService(Venues, Instruments, Risk, Emergency, OrderRepo, RiskRepo, Ledger,
                 Alerts, Audit, () => Portfolio.BuildRiskStateAsync(), m => _ = parent.ServiceLog($"[orders] {m}"));
@@ -128,6 +140,10 @@ namespace Omnipotent.Services.OmniTrader
         /// </summary>
         public async Task StartAsync(CancellationToken ct = default)
         {
+            // First, so that nothing else in the start can go wrong with trading left on. Armed live
+            // sessions ask these controls before every order.
+            LiveOrderGate.Attach(Emergency, Alerts);
+            await emergencyStore.RestoreAsync(ct);
             await LoadSettingsAsync(ct);
             await RegisterVenuesAsync(ct);
             await Instruments.LoadAsync(ct);
@@ -141,18 +157,40 @@ namespace Omnipotent.Services.OmniTrader
             catch (Exception ex) { await parent.ServiceLogError(ex, "collapsing duplicate breaks failed"); }
 
             // Startup is one of the mandated reconciliation triggers.
-            try { await Reconciliation.ReconcileAllAsync("startup", ct); }
+            var runs = new List<ReconciliationRun>();
+            try { runs = await Reconciliation.ReconcileAllAsync("startup", ct); }
             catch (Exception ex) { await parent.ServiceLogError(ex, "startup reconciliation failed"); }
 
             // Open the value history with a point as soon as the book is trustworthy, so the chart is
             // not blank until the first scheduled sweep.
-            try { await Portfolio.RecordValuePointAsync(await Portfolio.BuildAsync(ct), ct); }
+            try
+            {
+                var view = await Portfolio.BuildAsync(ct);
+                await Portfolio.RecordValuePointAsync(view, ct);
+                await ObserveSessionLimitsAsync(await Portfolio.BuildRiskStateAsync(view, ct), runs, ct);
+            }
             catch (Exception ex) { await parent.ServiceLogError(ex, "recording startup firm value failed"); }
 
             await Audit.AppendAsync("system", "firm.started", "firm",
                 $"{Venues.All.Count} venue(s), {Instruments.Count} instrument(s)", ct: ct);
 
             StartBackgroundLoops();
+        }
+
+        /// <summary>Hand the live sessions' limits a new reading: the valuation, the Kraken run its book comes
+        /// from, and the margin positions, read last so that a fill in between is counted twice, not missed.</summary>
+        private async Task ObserveSessionLimitsAsync(RiskPortfolioState state, IEnumerable<ReconciliationRun> runs, CancellationToken ct)
+        {
+            if (Venues.Resolve(VenueId.Kraken, TradingEnvironment.Live) is not KrakenVenueAdapter kraken) return;
+            var margin = await kraken.GetMarginPositionsAsync(ct);
+            SessionLimits.Observe(state, runs.FirstOrDefault(r => r.Venue == VenueId.Kraken && r.Environment == TradingEnvironment.Live), margin);
+        }
+
+        private async Task ReadSessionLimitsAsync(CancellationToken ct)
+        {
+            if (Venues.Resolve(VenueId.Kraken, TradingEnvironment.Live) is not { } kraken) return;
+            var run = await Reconciliation.ReconcileVenueAsync(kraken, "session-limits", ct);
+            await ObserveSessionLimitsAsync(await Portfolio.BuildRiskStateAsync(ct), new[] { run }, ct);
         }
 
         private async Task LoadSettingsAsync(CancellationToken ct)
@@ -365,7 +403,7 @@ namespace Omnipotent.Services.OmniTrader
                         await Task.Delay(TimeSpan.FromMinutes(5), ct);
                         if (Superseded()) return;
                         await Orders.ReconcileOutstandingAsync(ct);
-                        await Reconciliation.ReconcileAllAsync("scheduled", ct);
+                        var runs = await Reconciliation.ReconcileAllAsync("scheduled", ct);
 
                         // One valuation serves both jobs: it is what risk measures against, and it is
                         // the point that goes into firm value history.
@@ -374,6 +412,7 @@ namespace Omnipotent.Services.OmniTrader
                         var state = await Portfolio.BuildRiskStateAsync(view, ct);
                         var operations = await Orders.BuildOperationalStateAsync(null, ct);
                         Emergency.EvaluateAutomaticTriggers(state, operations, limits);
+                        await ObserveSessionLimitsAsync(state, runs, ct);
                     }
                     catch (OperationCanceledException) { return; }
                     catch (Exception ex) { await parent.ServiceLogError(ex, "scheduled reconciliation loop"); }
@@ -396,9 +435,12 @@ namespace Omnipotent.Services.OmniTrader
             }, ct);
 
             // Journal completed orders so the decision record exists without anyone remembering to
-            // write it.
+            // write it, and close the records of trades that have finished.
             _ = Task.Run(async () =>
             {
+                var journaled = new HashSet<string>(StringComparer.Ordinal);
+                long settled = -1;
+                bool pending = false;
                 while (!ct.IsCancellationRequested)
                 {
                     try
@@ -406,7 +448,25 @@ namespace Omnipotent.Services.OmniTrader
                         await Task.Delay(TimeSpan.FromMinutes(2), ct);
                         if (Superseded()) return;
                         var recent = await OrderRepo.ListFilledSinceAsync(DateTime.UtcNow.AddHours(-6), ct);
-                        foreach (var order in recent) await Journal.RecordOrderAsync(order, ct);
+                        bool fresh = false;
+                        foreach (var order in recent)
+                        {
+                            await Journal.RecordOrderAsync(order, ct);
+                            fresh |= !journaled.Contains(order.Id);
+                        }
+                        // The whole entry log is read for this, so only when something may have finished.
+                        long finished = Ledger.TradesFinished;
+                        if (fresh || pending || finished != settled)
+                        {
+                            (_, pending) = await Journal.CloseFinishedAsync(await Ledger.FinishedTradesAsync(ct),
+                                Portfolio.ReportingCurrency, async (currency, token) =>
+                                {
+                                    var fx = await Portfolio.ResolveRateAsync(currency, token);
+                                    return fx.Resolved ? fx.Rate : null;
+                                }, ct);
+                            settled = finished;
+                            foreach (var order in recent) journaled.Add(order.Id);
+                        }
                     }
                     catch (OperationCanceledException) { return; }
                     catch (Exception ex) { await parent.ServiceLogError(ex, "journal writer loop"); }

@@ -36,14 +36,17 @@ namespace Omnipotent.Services.OmniTrader.Persistence
             CacheDeps.Bump(CacheKey);
         }, ct);
 
-        public Task UpdateStatusAsync(string id, OrderStatus status, string? exchangeOrderId = null, string? error = null, CancellationToken ct = default)
+        /// <param name="sentQty">The quantity that went out, when it may differ from the one the row was written with.</param>
+        public Task UpdateStatusAsync(string id, OrderStatus status, string? exchangeOrderId = null, string? error = null, CancellationToken ct = default,
+            decimal? sentQty = null)
             => db.WithWriteLockAsync(async conn =>
         {
             await using var cmd = conn.CreateCommand();
-            cmd.CommandText = "UPDATE orders SET status=$s, exchange_order_id=COALESCE($eo, exchange_order_id), error=COALESCE($err, error) WHERE id=$id";
+            cmd.CommandText = "UPDATE orders SET status=$s, exchange_order_id=COALESCE($eo, exchange_order_id), error=COALESCE($err, error), qty=COALESCE($q, qty) WHERE id=$id";
             cmd.Parameters.AddWithValue("$s", status.ToString());
             cmd.Parameters.AddWithValue("$eo", (object?)exchangeOrderId ?? DBNull.Value);
             cmd.Parameters.AddWithValue("$err", (object?)error ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$q", (object?)(double?)sentQty ?? DBNull.Value);
             cmd.Parameters.AddWithValue("$id", id);
             await cmd.ExecuteNonQueryAsync(ct);
             CacheDeps.Bump(CacheKey);

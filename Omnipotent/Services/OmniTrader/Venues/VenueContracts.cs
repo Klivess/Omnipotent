@@ -171,6 +171,21 @@ namespace Omnipotent.Services.OmniTrader.Venues
         public string? ParentVenueOrderId { get; init; }
         public DateTime? CreatedUtc { get; init; }
         public string? Reason { get; init; }
+        /// <summary>The limit, or the trigger of a stop, when the venue gives one.</summary>
+        public decimal? Price { get; init; }
+        /// <summary>It borrows: what it fills is a margin position, not part of the balances.</summary>
+        public bool OnMargin { get; init; }
+    }
+
+    /// <summary>An open margin position at a venue whose balances do not show it.</summary>
+    public sealed class VenueMarginPosition
+    {
+        public required string BaseAsset { get; init; }
+        public required string QuoteCurrency { get; init; }
+        /// <summary>Signed; negative is short.</summary>
+        public required decimal Quantity { get; init; }
+        /// <summary>What it is worth now, in <see cref="QuoteCurrency"/>; always positive.</summary>
+        public required decimal Notional { get; init; }
     }
 
     /// <summary>The resolved outcome of a submission. <see cref="Unknown"/> is a first-class result:

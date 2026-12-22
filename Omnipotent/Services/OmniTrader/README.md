@@ -733,11 +733,36 @@ proves which controls ran.
 
 `EmergencyControls` owns **safe mode** (firm-wide stop on new automated proposals) and scoped
 **kill switches** (`Firm | Venue | Account | Strategy`). `EvaluateAutomaticTriggers` trips safe mode on
-daily loss, drawdown, unknown orders, unresolved breaks or repeated rejections.
+daily loss, drawdown, unknown orders, unresolved breaks or repeated rejections. Both are stored
+(`Risk/EmergencyStateStore.cs`) and put back as the first step of a start; when they cannot be read, the
+firm starts in safe mode.
+
+They stop new exposure only. An order that does no more than close what is held (less every close already
+sent, and with no stop or target attached) passes them, and is measured again when it is approved and
+when it is sent. For live sessions:
+
+- **Safe mode a check tripped** leaves a session armed. Entries are refused, exits and stops go out, and
+  entries resume when safe mode clears (`Execution/FirmGatedOrderRouter.cs`).
+- **A kill switch, or safe mode set by hand,** disarms the sessions it covers; they stay disarmed until
+  armed again. Stops resting at Kraken stay, but the strategy's own exits no longer go out, so a session that
+  still holds something raises an alert naming the deployment and what it holds.
+- **An order that turns a position over** sends only the part that closes it when a limit, or a safe mode a
+  check tripped, refuses the rest. A close already sent and not booked yet is not closed again.
+- **Firm gross and Kraken exposure limits** cover session orders that add exposure, by the net increase
+  (`Risk/SessionExposureGuard.cs`; setting `OmniTrader.FirmLimitsCoverLiveSessions`, on by default). Kraken
+  margin positions and session orders resting at Kraken are counted too. While Kraken cannot be read, what
+  sessions sent keeps counting, and after 20 minutes entries are refused until it can be.
 
 It deliberately **does not close positions**. Killing automation and unwinding a book are different
 decisions with different blast radii; exposure reduction is a separate, preview-then-confirm action
 (section 28).
+
+That reduction closes the smaller of what the book and the venue say is held. The firm's own resting closes, and
+the stop or target legs Kraken opened for its entries, are treated as gone when the close is decided but are
+cancelled only just before it is sent: a close the risk engine refuses leaves them alone, and one that needs
+approval leaves them until it is approved. If the close then fails, an alert names the exits that are gone.
+Each decision asks the venue once for its working orders and once for its account, and once an exit is off, a
+failed read is tried again for up to 47 seconds before the close is given up.
 
 ---
 
@@ -845,7 +870,8 @@ distorting the total.
 carries the whole decision trail: signal time, data snapshot, risk verdict and rule failures, approval
 and its delay, intended-versus-actual size and price, slippage, protection, fees, realized P&L,
 maximum favourable and adverse excursion (computed from candles, so a restart cannot lose it), holding
-period, and every manual intervention with the state either side of it.
+period, and every manual intervention with the state either side of it. The outcome is filled in when the
+position goes flat, on the record of each order that opened it, in the reporting currency (`PnLCurrency`).
 
 **Research** — `ExperimentRegistry` records a hypothesis *before* the test, attaches backtest jobs and
 folds their headline metrics in, and owns immutable `StrategyVersionRecord`s.
@@ -912,7 +938,8 @@ backtests.
 | POST | `reconciliation/run`, `reconciliation/resolve` | reconcile now; explain a break |
 | GET | `risk` | limits, utilisation, portfolio and operational state, recent decisions |
 | POST | `risk/limits`, `risk/safe-mode`, `risk/killswitch` | change the risk budget and controls |
-| POST | `risk/reduce/preview` then `risk/reduce/execute` | **two-step** exposure reduction |
+| POST | `risk/peak/reset` | measure drawdown from the firm's value now, after money moved where the ledger cannot see it |
+| POST | `risk/reduce/preview` then `risk/reduce/execute` | **two-step** exposure reduction; what already closes a position (`Cancels` in the preview) is cancelled just before its close is sent |
 | GET | `orders`, `order`, `ticket` | blotter; order with decision and lifecycle; capability-driven ticket |
 | GET | `ticket/accounts` | the venue's accounts with live spending power, for sizing an order as a share of buying power |
 | POST | `order/propose`, `order/approve`, `order/reject`, `order/cancel` | the order lifecycle |
@@ -1088,6 +1115,10 @@ orders is one call per five seconds; placing a market order is fifty a minute), 
 classified individually: throttling execution to the speed of a report would be a self-inflicted
 delay on every trade.
 
+Kraken counts private reads per key, and the live sessions trade on the same key. The adapter lets ten reads
+through at once, then one a second, and one every three seconds for a minute after Kraken has refused one for
+the rate; a refused read, order or cancel is sent again up to twice. Orders and cancels never wait for a turn.
+
 ### Channel health is four states, not two
 
 `ChannelState` is `Unknown · Up · Down · Unsupported`. A channel nobody has called has not failed,
@@ -1258,7 +1289,8 @@ Presets ship in code; saved screens live in a `DocumentStore` (`screens.manage` 
 `Screening/MarketAlerts.cs` watches a formula on one symbol's closed bars. Modes: `Once` (fire then
 disable), `OnChange` (false → true), `EveryBar`. Alerts have an optional expiry and message, push to
 Discord when `Notify` is set, and log every firing as an `AlertEvent`. `terminal/alert/test` evaluates a
-condition over recent bars without saving it.
+condition over recent bars without saving it. That and `terminal/screener/run` are limited to 10 a minute
+for a caller without `screens.manage`, and a caller's screens run one at a time.
 
 ## 35. Strategy Studio
 

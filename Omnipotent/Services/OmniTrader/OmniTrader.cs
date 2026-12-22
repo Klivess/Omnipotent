@@ -11,6 +11,7 @@ using Omnipotent.Services.OmniTrader.Ledger;
 using Omnipotent.Services.OmniTrader.MarketData;
 using Omnipotent.Services.OmniTrader.Persistence;
 using Omnipotent.Services.OmniTrader.Research.Alpha;
+using Omnipotent.Services.OmniTrader.Risk;
 using Omnipotent.Services.OmniTrader.Screening;
 using Omnipotent.Services.OmniTrader.Sessions;
 using Omnipotent.Services.OmniTrader.Strategy;
@@ -213,7 +214,7 @@ namespace Omnipotent.Services.OmniTrader
 
                 sessionRouter = krakenRouter == null ? null
                     : new FirmGatedOrderRouter(krakenRouter, () => firmReady ? Firm?.Emergency : null,
-                        LivePositionsOf, Log);
+                        LivePositionsOf, Log, SessionLimitsAsync);
                 SessionManager = new SessionManager(
                     MarketData, StrategyRegistry,
                     DeploymentRepo, OrderRepo, FillRepo, EquityRepo,
@@ -304,6 +305,15 @@ namespace Omnipotent.Services.OmniTrader
             {
                 await ServiceLogError(ex, "OmniTrader startup failed");
             }
+        }
+
+        /// <summary>The firm's exposure limits for live sessions, or null when Klives has taken sessions out of them.</summary>
+        private async Task<SessionExposureGuard?> SessionLimitsAsync(CancellationToken ct)
+        {
+            bool covered = true;
+            try { covered = await GetBoolOmniSetting("OmniTrader.FirmLimitsCoverLiveSessions", true); }
+            catch (Exception ex) { await ServiceLogError(ex, "OmniTrader.FirmLimitsCoverLiveSessions could not be read; the firm limits apply"); }
+            return covered ? Firm?.SessionLimits : null;
         }
 
         /// <summary>How to read what a running live deployment holds, by symbol; null when it has no session.</summary>

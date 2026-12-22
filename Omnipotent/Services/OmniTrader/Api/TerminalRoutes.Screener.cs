@@ -11,8 +11,49 @@ namespace Omnipotent.Services.OmniTrader.Api
     {
         /// <summary>Symbols a caller may list in one screen; larger sets go through a catalog universe.</summary>
         internal const int MaxScreenSymbols = 200;
-        private const int ScreenRunsPerUser = 2;
+        /// <summary>One run at a time per caller; the engine refuses a second, so it waits here first.</summary>
         private readonly ConcurrentDictionary<string, SemaphoreSlim> screenRuns = new(StringComparer.Ordinal);
+        /// <summary>Screens and alert tests a caller who may only read the terminal can start in a minute.</summary>
+        internal const int ReaderCallsPerMinute = 10;
+        private readonly CallBudget screenCalls = new(ReaderCallsPerMinute), alertTests = new(ReaderCallsPerMinute);
+
+        /// <summary>How many calls each caller has made in the last minute.</summary>
+        internal sealed class CallBudget
+        {
+            private readonly int perMinute;
+            private readonly Dictionary<string, Queue<DateTime>> calls = new(StringComparer.Ordinal);
+            public CallBudget(int perMinute) => this.perMinute = perMinute;
+
+            public bool TryTake(string caller, DateTime nowUtc)
+            {
+                lock (calls)
+                {
+                    foreach (var (key, made) in calls.ToList())
+                    {
+                        while (made.Count > 0 && nowUtc - made.Peek() >= TimeSpan.FromMinutes(1)) made.Dequeue();
+                        if (made.Count == 0) calls.Remove(key);
+                    }
+                    if (!calls.TryGetValue(caller, out var mine)) calls[caller] = mine = new();
+                    if (mine.Count >= perMinute) return false;
+                    mine.Enqueue(nowUtc);
+                    return true;
+                }
+            }
+        }
+
+        private static string Caller(UserRequest req) => req.user?.UserID ?? "";
+
+        /// <summary>The limit protects the shared market-data allowance from callers who can only look;
+        /// whoever may save screens is not held to it.</summary>
+        private static async Task<bool> OverBudgetAsync(UserRequest req, CallBudget budget)
+        {
+            if (req.Can(OmniTraderPerms.ScreensManage) || budget.TryTake(Caller(req), DateTime.UtcNow)) return false;
+            await TooManyAsync(req, $"At most {ReaderCallsPerMinute} of these a minute; try again shortly.");
+            return true;
+        }
+
+        private static Task TooManyAsync(UserRequest req, string message)
+            => req.ReturnResponse(JsonConvert.SerializeObject(new { Error = message }), "application/json", code: HttpStatusCode.TooManyRequests);
 
         internal static List<string> ScreenErrors(ScreenDefinition def)
             => def.Symbols.Count > MaxScreenSymbols
@@ -47,21 +88,22 @@ namespace Omnipotent.Services.OmniTrader.Api
                 var errors = ScreenErrors(def);
                 if (errors.Count > 0) { await Json(req, new { Ok = false, Errors = errors }); return; }
                 Live();
+                if (await OverBudgetAsync(req, screenCalls)) return;
                 // One caller's runs queue behind each other, so repeating the request cannot take every
                 // market-data slot the live pages and sessions share.
-                var gate = screenRuns.GetOrAdd(req.user?.UserID ?? "", _ => new SemaphoreSlim(ScreenRunsPerUser, ScreenRunsPerUser));
+                var gate = screenRuns.GetOrAdd(Caller(req), _ => new SemaphoreSlim(1, 1));
                 if (!await gate.WaitAsync(TimeSpan.FromSeconds(30)))
                 {
-                    await req.ReturnResponse(JsonConvert.SerializeObject(new { Error = $"You already have {ScreenRunsPerUser} screens running; try again when one finishes." }),
-                        "application/json", code: HttpStatusCode.TooManyRequests);
+                    await TooManyAsync(req, "A screen of yours is already running; try again when it finishes.");
                     return;
                 }
                 ScreenResult result;
                 try
                 {
                     using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(3));
-                    result = await parent.Screener.RunAsync(def, timeout.Token);
+                    result = await parent.Screener.RunAsync(def, timeout.Token, Caller(req));
                 }
+                catch (ScreenerBusyException ex) { await TooManyAsync(req, ex.Message); return; }
                 finally { gate.Release(); }
                 await Json(req, result);
             });
@@ -111,6 +153,7 @@ namespace Omnipotent.Services.OmniTrader.Api
                 var alert = Body<MarketAlert>(req);
                 if (alert == null) { await Bad(req, "Body must be an alert"); return; }
                 Live();
+                if (await OverBudgetAsync(req, alertTests)) return;
                 var (value, bar, close, trueBars, bars, error) = await parent.MarketAlerts.TestAsync(alert);
                 await Json(req, new { Ok = error == null, Value = value, BarUtc = bar, Close = close, TrueBars = trueBars, Bars = bars, Error = error });
             });

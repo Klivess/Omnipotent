@@ -785,6 +785,19 @@ namespace Omnipotent.Services.OmniTrader.Api
                 await Json(req, new { Engaged = true, Active = Firm.Emergency.Active });
             });
 
+            // For money moved where the ledger cannot see it, such as a withdrawal from an IG account.
+            await Post("/api/omnitrader/firm/risk/peak/reset", OmniTraderPerms.RiskManage, async req =>
+            {
+                decimal before = Firm.Portfolio.PeakEquity, peak;
+                try { peak = await Firm.Portfolio.ResetPeakAsync(); }
+                catch (InvalidOperationException ex) { await Bad(req, ex.Message); return; }
+                string currency = Firm.Portfolio.ReportingCurrency;
+                await Firm.Audit.AppendAsync(Actor(req), "risk.peak_reset", "firm",
+                    $"drawdown is measured from {peak:F2} {currency} (was {before:F2})");
+                NotifyRiskMutation();
+                await Json(req, new { PeakEquity = peak, PreviousPeakEquity = before, Currency = currency });
+            });
+
             // Reducing exposure is deliberately separate from disabling automation, and previews what
             // it will do before it does it.
             await Post("/api/omnitrader/firm/risk/reduce/preview", OmniTraderPerms.RiskManage, async req =>
@@ -792,6 +805,17 @@ namespace Omnipotent.Services.OmniTrader.Api
                 string? venueFilter = req.userParameters.Get("venue");
                 var plan = await BuildReducePlanAsync(venueFilter);
                 var affected = plan.Where(l => l.Skip == null).ToList();
+                if (affected.Count > 0)
+                {
+                    // One valuation serves every line.
+                    try
+                    {
+                        var book = await Firm.Portfolio.BuildRiskStateAsync();
+                        foreach (var line in affected)
+                            line.Decision = await Firm.Orders.AssessReductionAsync(ReduceProposal(line, Math.Abs(line.Quantity)), line.Cancels, book);
+                    }
+                    catch (Exception ex) { await parent.ServiceLogError(ex, "the reduce preview could not ask the risk engine"); }
+                }
                 string token = ReduceToken(venueFilter, affected);
                 IssueReduceToken(token);
 
@@ -834,31 +858,16 @@ namespace Omnipotent.Services.OmniTrader.Api
                 var results = new List<object>();
                 foreach (var line in affected)
                 {
-                    var proposal = new TradeProposal
-                    {
-                        Id = Guid.NewGuid().ToString("N"),
-                        InstrumentId = line.Position.InstrumentId,
-                        Venue = line.Position.Venue,
-                        Environment = line.Position.Environment,
-                        // The account the position is booked under, so the closing fill nets it off.
-                        AccountId = line.Position.AccountId,
-                        Side = line.Quantity > 0 ? OrderSide.Sell : OrderSide.Buy,
-                        Type = OrderType.Market,
-                        Quantity = Math.Abs(line.Quantity),
-                        Authority = ExecutionAuthority.Automated,
-                        DecisionPrice = line.Price,
-                        Rationale = "Emergency exposure reduction",
-                        ExpiresUtc = DateTime.UtcNow.AddMinutes(2)
-                    };
-                    var result = await Firm.Orders.SubmitProposalAsync(proposal, Actor(req));
+                    var (result, refusal) = await Firm.Orders.ReduceAsync(line.Position, Math.Abs(line.Quantity),
+                        quantity => ReduceProposal(line, quantity), Actor(req));
                     results.Add(new
                     {
                         line.Position.InstrumentId,
                         line.Position.AccountId,
-                        Submitted = result.Submitted,
-                        State = result.Order?.State.ToString(),
-                        Verdict = result.Decision.Verdict.ToString(),
-                        result.Message
+                        Submitted = result?.Submitted ?? false,
+                        State = result?.Order?.State.ToString(),
+                        Verdict = result?.Decision.Verdict.ToString(),
+                        Message = refusal ?? result?.Message
                     });
                 }
                 await Firm.Audit.AppendAsync(Actor(req), "risk.exposure_reduced", venueFilter ?? "firm",
@@ -907,7 +916,7 @@ namespace Omnipotent.Services.OmniTrader.Api
 
         /// <summary>Why a firm sell would dip into coins live engine sessions hold on Kraken, or null.</summary>
         private async Task<string?> SessionHoldingRefusalAsync(OrderSide side, VenueId venue,
-            TradingEnvironment environment, string instrumentId, decimal sellQuantity)
+            TradingEnvironment environment, string instrumentId, decimal sellQuantity, bool replacesOwnSells = false)
         {
             if (side != OrderSide.Sell || venue != VenueId.Kraken || environment != TradingEnvironment.Live) return null;
             var instrument = Firm.Instruments.Resolve(instrumentId, venue);
@@ -928,7 +937,7 @@ namespace Omnipotent.Services.OmniTrader.Api
             }
 
             // An order with an unproven outcome may be resting, so it counts as open.
-            decimal firmOpenSells = (await Firm.OrderRepo.ListOpenAsync())
+            decimal firmOpenSells = (replacesOwnSells ? new List<FirmOrder>() : await Firm.OrderRepo.ListOpenAsync())
                 .Concat(await Firm.OrderRepo.ListUnknownAsync())
                 .DistinctBy(o => o.Id)
                 .Where(o => o.Side == OrderSide.Sell && o.Venue == venue && o.Environment == environment
@@ -967,17 +976,43 @@ namespace Omnipotent.Services.OmniTrader.Api
             reduceTokens[token] = now.Add(ReduceTokenLifetime);
         }
 
+        private static TradeProposal ReduceProposal(ReducePlanLine line, decimal quantity) => new()
+        {
+            Id = Guid.NewGuid().ToString("N"),
+            InstrumentId = line.Position.InstrumentId,
+            Venue = line.Position.Venue,
+            Environment = line.Position.Environment,
+            // The account the position is booked under, so the closing fill nets it off.
+            AccountId = line.Position.AccountId,
+            Side = line.Quantity > 0 ? OrderSide.Sell : OrderSide.Buy,
+            Type = OrderType.Market,
+            Quantity = quantity,
+            Authority = ExecutionAuthority.Automated,
+            DecisionPrice = line.Price,
+            Rationale = "Emergency exposure reduction",
+            ExpiresUtc = DateTime.UtcNow.AddMinutes(2)
+        };
+
         internal sealed class ReducePlanLine
         {
             public required FirmPosition Position { get; init; }
             public required string DisplayName { get; init; }
-            /// <summary>Signed quantity to close: the position less anything a live engine session holds.</summary>
+            /// <summary>Signed quantity to close: what the book and the venue agree is held, less anything a
+            /// live engine session holds.</summary>
             public required decimal Quantity { get; init; }
             public required decimal Price { get; init; }
             public decimal? MarkPrice { get; init; }
             public decimal Notional { get; init; }
             public decimal UnrealizedPnL { get; init; }
             public decimal SessionHeld { get; init; }
+            /// <summary>The firm's own orders already closing this, and the venue's close legs of its entries. They
+            /// are cancelled just before the close is sent.</summary>
+            public IReadOnlyList<RestingClose> Cancels { get; init; } = Array.Empty<RestingClose>();
+            /// <summary>What the risk engine says to the close now. Only a preview asks.</summary>
+            public RiskDecision? Decision { get; set; }
+            /// <summary>Why less is closed than the book holds, when the venue holds less.</summary>
+            public string? Shortfall => !Position.Disagrees || Position.Closable == Position.Quantity ? null
+                : $"{Position.Venue} holds {Number(Position.VenueQuantity ?? 0m)}, the book says {Number(Position.Quantity)}";
             /// <summary>Why this line is left open, or null when it will be closed.</summary>
             public string? Skip { get; init; }
         }
@@ -996,8 +1031,16 @@ namespace Omnipotent.Services.OmniTrader.Api
             l.Notional,
             l.UnrealizedPnL,
             l.SessionHeld,
+            BookQuantity = l.Position.Quantity,
+            l.Position.VenueQuantity,
+            l.Shortfall,
+            Cancels = l.Cancels.Select(o => new { o.Id, o.ClientReference, Side = o.Side.ToString(), Type = o.Type.ToString(), o.Quantity, o.LimitPrice, o.StopPrice }),
+            Verdict = l.Decision?.Verdict.ToString(),
+            VerdictDetail = l.Decision is { Verdict: not RiskVerdict.Approved } ? l.Decision.Summary : null,
             l.Skip
         };
+
+        private static string Number(decimal value) => value.ToString("0.########", CultureInfo.InvariantCulture);
 
         /// <summary>
         /// The preview's banner. It names everything the reduction leaves open and why, so an
@@ -1014,6 +1057,23 @@ namespace Omnipotent.Services.OmniTrader.Api
             if (partial.Count > 0)
                 parts.Add("Held by live engine sessions and left open: " + string.Join("; ",
                     partial.Select(l => $"{l.SessionHeld.ToString(CultureInfo.InvariantCulture)} of {l.DisplayName} on {l.Position.AccountId}")) + ".");
+            var closing = plan.Where(l => l.Skip == null).ToList();
+            var less = closing.Where(l => l.Shortfall != null).ToList();
+            if (less.Count > 0)
+                parts.Add("Only what the venue holds is closed: " + string.Join("; ",
+                    less.Select(l => $"{l.DisplayName} on {l.Position.AccountId} - {l.Shortfall}")) + ".");
+            var refused = closing.Where(l => l.Decision?.Verdict == RiskVerdict.Rejected).ToList();
+            if (refused.Count > 0)
+                parts.Add("Would be refused now, leaving the position and its orders as they are: " + string.Join("; ",
+                    refused.Select(l => $"{l.DisplayName} on {l.Position.AccountId} - {l.Decision!.Summary.TrimEnd('.')}")) + ".");
+            var waiting = closing.Where(l => l.Decision?.Verdict == RiskVerdict.RequiresApproval).ToList();
+            if (waiting.Count > 0)
+                parts.Add("Will wait for approval on the Execution page, open and with their orders in place until then: " + string.Join("; ",
+                    waiting.Select(l => $"{l.DisplayName} on {l.Position.AccountId}")) + ".");
+            var cancels = closing.Where(l => l.Cancels.Count > 0).ToList();
+            if (cancels.Count > 0)
+                parts.Add("Just before a close is sent, the orders already closing it are cancelled first: " + string.Join("; ", cancels.Select(l =>
+                    $"{l.Cancels.Count} for {Number(l.Cancels.Sum(o => o.Quantity))} of {l.DisplayName} on {l.Position.AccountId}")) + ".");
             parts.Add(plan.Count > 0 && skipped.Count == plan.Count
                 ? "Nothing can be closed from here."
                 : "This submits real closing orders through the risk engine. Review each line before confirming.");
@@ -1039,7 +1099,12 @@ namespace Omnipotent.Services.OmniTrader.Api
                 .OrderBy(p => p.AccountId, StringComparer.OrdinalIgnoreCase)
                 .ThenBy(p => p.InstrumentId, StringComparer.OrdinalIgnoreCase)
                 .ToList();
-            foreach (var position in positions)
+            // A close is measured against what the venue holds too, and that was last read up to five minutes
+            // ago: before a buy booked since, or a sale made at the broker.
+            await Task.WhenAll(positions.Select(p => (p.Venue, p.Environment)).Distinct()
+                .Select(v => Firm.Orders.ReadVenueQuantitiesAsync(v.Venue, v.Environment)));
+            var closes = await Firm.Orders.ListRestingClosesAsync(positions);
+            foreach (var (position, (exits, unknown, unreadable)) in positions.Zip(closes))
             {
                 var instrument = Firm.Instruments.Get(position.InstrumentId);
                 string markKey = $"{position.Venue}|{position.InstrumentId}";
@@ -1048,7 +1113,8 @@ namespace Omnipotent.Services.OmniTrader.Api
                 decimal price = mark > 0m ? mark : position.MarkPrice ?? position.AveragePrice;
                 decimal rate = await Firm.Portfolio.GetRateAsync(instrument?.QuoteCurrency ?? "USD");
 
-                decimal quantity = position.Quantity;
+                decimal quantity = position.Closable;
+                bool noneAtVenue = quantity == 0m;
                 decimal held = 0m;
                 if (quantity > 0m && position.Venue == VenueId.Kraken && position.Environment == TradingEnvironment.Live
                     && position.Exposure == ExposureKind.Inventory && instrument != null
@@ -1059,8 +1125,18 @@ namespace Omnipotent.Services.OmniTrader.Api
                     quantity -= held;
                 }
 
+                // What a close of unknown outcome may have sold already is not sold again.
+                bool sessionHoldsAll = quantity == 0m;
+                decimal free = Math.Max(0m, Math.Abs(position.Closable) - unknown);
+                bool unproven = !sessionHoldsAll && free == 0m;
+                quantity = Math.Sign(quantity) * Firm.Orders.ToStep(position.InstrumentId, position.Venue, Math.Min(Math.Abs(quantity), free));
+
                 accounts.TryGetValue(position.AccountId, out var account);
-                string? skip = quantity == 0m ? "Held by a live engine session."
+                string? skip = noneAtVenue ? $"{position.Venue} holds {Number(position.VenueQuantity ?? 0m)}, the book says {Number(position.Quantity)}."
+                    : sessionHoldsAll ? "Held by a live engine session."
+                    : unreadable != null ? unreadable
+                    : unproven ? OrderService.UnknownCloseReason
+                    : quantity == 0m ? "Too small to trade at the venue."
                     : TradingRefusal(account, position.AccountId, position.Venue, position.Environment);
 
                 plan.Add(new ReducePlanLine
@@ -1073,6 +1149,7 @@ namespace Omnipotent.Services.OmniTrader.Api
                     Notional = Math.Abs(quantity) * price * rate,
                     UnrealizedPnL = price > 0m ? (price - position.AveragePrice) * quantity * rate : 0m,
                     SessionHeld = held,
+                    Cancels = exits,
                     Skip = skip
                 });
             }
@@ -1378,8 +1455,12 @@ namespace Omnipotent.Services.OmniTrader.Api
                 // The account may have been moved to Observe or disabled since the order was queued.
                 var account = (await Firm.Accounts.ListAsync())
                     .FirstOrDefault(a => string.Equals(a.Id, held.AccountId, StringComparison.OrdinalIgnoreCase));
+                // A reduction closes what is left when it is sent, after taking the firm's own closes back.
+                bool reduction = held.ReducesHolding.HasValue;
+                decimal selling = !reduction ? held.Quantity
+                    : OrderService.LeftToClose(held, Firm.Ledger.GetPosition(held.AccountId, held.InstrumentId)?.Closable ?? 0m);
                 string? refusal = TradingRefusal(account, held.AccountId, held.Venue, held.Environment)
-                    ?? await SessionHoldingRefusalAsync(held.Side, held.Venue, held.Environment, held.InstrumentId, held.Quantity);
+                    ?? await SessionHoldingRefusalAsync(held.Side, held.Venue, held.Environment, held.InstrumentId, selling, reduction);
                 if (refusal != null) { await Bad(req, refusal); return; }
                 var order = await Firm.Orders.ApproveAsync(id, Actor(req));
                 if (order == null) { await NotFound(req); return; }
@@ -1568,7 +1649,7 @@ namespace Omnipotent.Services.OmniTrader.Api
                 {
                     "wins" => filtered.Where(r => (r.RealizedPnL ?? 0m) > 0m),
                     "losses" => filtered.Where(r => r.RealizedPnL.HasValue && r.RealizedPnL.Value <= 0m),
-                    "open" => filtered.Where(r => !r.RealizedPnL.HasValue),
+                    "open" => filtered.Where(r => !r.RealizedPnL.HasValue && r.ExitTimeUtc == null && !r.ClosesPosition),
                     "intervened" => filtered.Where(r => r.Interventions.Count > 0),
                     _ => filtered
                 };
@@ -1999,13 +2080,14 @@ namespace Omnipotent.Services.OmniTrader.Api
             };
         }
 
-        /// <summary>Deterministic token over the accounts, instruments and quantities in the preview, so
-        /// confirming after the book changed fails while a price tick alone does not.</summary>
+        /// <summary>Deterministic token over the accounts, instruments and quantities in the preview and the
+        /// orders it cancels, so confirming after those changed fails while a price tick alone does not.</summary>
         internal static string ReduceToken(string? venueFilter, IReadOnlyList<ReducePlanLine> lines)
         {
             string material = string.Join(";", lines
                 .Select(l => $"{l.Position.AccountId.ToLowerInvariant()}|{l.Position.InstrumentId.ToLowerInvariant()}|"
-                           + l.Quantity.ToString("0.############################", CultureInfo.InvariantCulture))
+                           + l.Quantity.ToString("0.############################", CultureInfo.InvariantCulture)
+                           + string.Concat(l.Cancels.Select(o => $"|{o.Id}").OrderBy(id => id, StringComparer.Ordinal)))
                 .OrderBy(s => s, StringComparer.Ordinal));
             byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes($"{venueFilter?.Trim().ToLowerInvariant()}#{material}"));
             return $"REDUCE-{lines.Count}-{Convert.ToHexString(hash)[..6]}";

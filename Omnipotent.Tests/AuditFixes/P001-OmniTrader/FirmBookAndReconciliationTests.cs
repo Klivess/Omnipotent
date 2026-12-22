@@ -492,22 +492,37 @@ namespace Omnipotent.Tests.OmniTrader.AuditFixes
             decimal held = 0.5m;
             var gate = new FirmGatedOrderRouter(inner, () => controls, id => symbol => id == "dep" && symbol == "BTCUSDT" ? held : 0m);
 
-            async Task AssertOnlyReductionsPass(string why)
+            async Task AssertOnlyReductionsPass(string why, bool staysArmed = false)
             {
+                held = 0.5m;
                 int before = inner.Placed.Count;
                 var buy = await gate.PlaceOrderAsync("dep", Request(OrderSide.Buy, 0.01m));
                 Assert.Equal(OrderStatus.Rejected, buy.Status);
                 Assert.Contains(why, buy.Error);
-                Assert.Equal(OrderStatus.Rejected, (await gate.PlaceOrderAsync("dep", Request(OrderSide.Sell, 0.51m))).Status);
                 // Its attached close would be a buy, resting after the position is gone.
-                Assert.Equal(OrderStatus.Rejected, (await gate.PlaceOrderAsync("dep", Request(OrderSide.Sell, 0.5m, stopLoss: 1m))).Status);
+                foreach (var tooMuch in new[] { Request(OrderSide.Sell, 0.51m), Request(OrderSide.Sell, 0.5m, stopLoss: 1m) })
+                {
+                    var answer = await gate.PlaceOrderAsync("dep", tooMuch);
+                    if (!staysArmed) { Assert.Equal(OrderStatus.Rejected, answer.Status); continue; }
+                    // The session goes on, so the part that closes is sent without the rest.
+                    Assert.Equal(OrderStatus.Open, answer.Status);
+                    Assert.Contains(why, answer.Error);
+                    var sent = inner.Placed[before++];
+                    Assert.Equal((0.5m, (decimal?)null), (sent.Qty, sent.StopLossPrice));
+                    held = 0m;
+                    await gate.PlaceOrderAsync("dep", Request(OrderSide.Buy, 0.01m)); // sees it booked
+                    held = 0.5m;
+                }
                 // The id is no pass: another deployment holds nothing here.
                 Assert.Equal(OrderStatus.Rejected, (await gate.PlaceOrderAsync("other", Request(OrderSide.Sell, 0.5m, "flatten-x"))).Status);
                 Assert.Equal(before, inner.Placed.Count);
 
                 Assert.Equal(OrderStatus.Open, (await gate.PlaceOrderAsync("dep", Request(OrderSide.Sell, 0.2m))).Status);
-                Assert.Equal(OrderStatus.Open, (await gate.PlaceOrderAsync("dep", Request(OrderSide.Sell, 0.5m))).Status);
+                // Not booked yet, so 0.3 is left.
+                Assert.Equal(OrderStatus.Open, (await gate.PlaceOrderAsync("dep", Request(OrderSide.Sell, 0.3m))).Status);
                 Assert.Equal(before + 2, inner.Placed.Count);
+                held = 0m;
+                await gate.PlaceOrderAsync("dep", Request(OrderSide.Sell, 0.01m));
             }
 
             await AssertOnlyReductionsPass("firm layer is not running");
@@ -516,7 +531,7 @@ namespace Omnipotent.Tests.OmniTrader.AuditFixes
             Assert.Equal(OrderStatus.Open, (await gate.PlaceOrderAsync("dep", Request(OrderSide.Buy, 0.01m))).Status);
 
             controls.EnterSafeMode("reconciliation break", "reconciliation", automatic: true);
-            await AssertOnlyReductionsPass("reconciliation break");
+            await AssertOnlyReductionsPass("reconciliation break", staysArmed: true);
             controls.ExitSafeMode("klives");
 
             controls.Engage(new KillSwitch { Kind = KillScopeKind.Strategy, Scope = "dep", Reason = "stop it", TriggeredBy = "klives" });

@@ -82,7 +82,7 @@ namespace Omnipotent.Services.OmniTrader.Portfolio
         /// <summary>The real-money holdings these totals were built from.</summary>
         internal FirmBookMark Book { get; } = new();
         /// <summary>True when money the stored peak was measured with has not been read since the start, so
-        /// the gap between the two is not a loss.</summary>
+        /// the gap between the two is not a loss; or when an amount had to be counted without a rate.</summary>
         internal bool DrawdownUnmeasured { get; set; }
         /// <summary>True when all that is missing is holdings at a venue that is no longer registered.</summary>
         internal bool MissingOnlyRemovedVenues { get; set; }
@@ -119,7 +119,6 @@ namespace Omnipotent.Services.OmniTrader.Portfolio
         private readonly FirmLedger ledger;
         private readonly InstrumentMaster instruments;
         private readonly VenueRegistry venues;
-        private readonly MarketDataRouter marketData;
         private readonly LedgerRepository ledgerRepo;
         private readonly AccountRepository accountRepo;
         private readonly FirmValueRepository valueRepo;
@@ -150,13 +149,17 @@ namespace Omnipotent.Services.OmniTrader.Portfolio
         /// peak is measured from the book as it stands.</summary>
         internal TimeSpan BookSettleLimit { get; set; } = TimeSpan.FromMinutes(30);
         /// <summary>What a venue last answered about holdings missing after a start; null when it did not.</summary>
-        private readonly Dictionary<VenueId, (DateTime AtUtc, IReadOnlyList<VenuePositionSnapshot>? Positions)> venueAnswers = new();
+        private readonly ConcurrentDictionary<VenueId, (DateTime AtUtc, IReadOnlyList<VenuePositionSnapshot>? Positions)> venueAnswers = new();
+        /// <summary>What each derivative account last reported, standing in while its broker does not answer.</summary>
+        private readonly ConcurrentDictionary<IVenueAdapter, (decimal Equity, string Currency)> lastEquity = new();
         /// <summary>Valuations run every few seconds; a venue is not asked that often.</summary>
         internal TimeSpan VenueAskEvery { get; set; } = TimeSpan.FromMinutes(1);
         private static readonly TimeSpan PeakStoreEvery = TimeSpan.FromHours(1);
 
         /// <summary>Prices the pairs a currency rate is built from.</summary>
         internal Func<string, CancellationToken, Task<decimal>> FxPrice { get; set; }
+        /// <summary>Prices an engine symbol from the shared feeds when its venue cannot.</summary>
+        internal Func<string, CancellationToken, Task<decimal>> FeedPrice { get; set; }
 
         public PortfolioService(FirmLedger ledger, InstrumentMaster instruments, VenueRegistry venues,
             MarketDataRouter marketData, LedgerRepository ledgerRepo, AccountRepository accountRepo,
@@ -165,8 +168,8 @@ namespace Omnipotent.Services.OmniTrader.Portfolio
             this.ledger = ledger;
             this.instruments = instruments;
             this.venues = venues;
-            this.marketData = marketData;
             FxPrice = (symbol, ct) => marketData.GetLatestPriceAsync(symbol, ct);
+            FeedPrice = (symbol, ct) => marketData.GetLatestPriceAsync(symbol, ct);
             this.ledgerRepo = ledgerRepo;
             this.accountRepo = accountRepo;
             this.valueRepo = valueRepo;
@@ -192,6 +195,7 @@ namespace Omnipotent.Services.OmniTrader.Portfolio
             foreach (var (instrumentId, mark) in markedByVenue.SelectMany(m => m))
                 if (mark > 0m) marks[instrumentId] = mark;
             ledger.ApplyMarks(marks);
+            var lastBook = await LoadPeakAsync(view, ct);
 
             view.Book.PositionsUtc = DateTime.UtcNow;
             foreach (var position in ledger.Positions)
@@ -199,6 +203,8 @@ namespace Omnipotent.Services.OmniTrader.Portfolio
                 var instrument = instruments.Get(position.InstrumentId);
                 string native = instrument?.QuoteCurrency ?? "USD";
                 decimal rate = await RateForAsync(view, native, IsRealMoney(position.Environment), ct);
+                if (position.MarkReplayed && IsRealMoney(position.Environment) && position.Exposure == ExposureKind.Inventory)
+                    await StandInMarkAsync(view, position, lastBook, rate, ct);
 
                 decimal notionalNative = position.Notional;
                 decimal notionalReporting = notionalNative * rate;
@@ -285,16 +291,22 @@ namespace Omnipotent.Services.OmniTrader.Portfolio
                 }));
             foreach (var (adapter, account, error) in derivativeAccounts)
             {
+                (decimal Equity, string Currency) equity;
                 if (account == null)
                 {
-                    view.Warnings.Add($"{adapter.Venue} account unavailable: {error?.Message}");
+                    bool known = lastEquity.TryGetValue(adapter, out equity);
+                    view.Warnings.Add($"{adapter.Venue} account unavailable: {error?.Message}" + (known ? " Its last known equity is used." : ""));
                     if (IsRealMoney(adapter.Environment)) view.ValuationComplete = false;
-                    continue;
+                    // Left out, an outage would read as a loss of the whole account and trip safe mode.
+                    if (!known) continue;
                 }
-                view.AccountSnapshots[adapter] = account;
-                decimal rate = await RateForAsync(view, account.BaseCurrency, IsRealMoney(adapter.Environment), ct);
-                (IsRealMoney(adapter.Environment) ? view.Real : view.Simulated).DerivativeEquity
-                    += (account.Equity ?? account.Balance ?? 0m) * rate;
+                else
+                {
+                    view.AccountSnapshots[adapter] = account;
+                    lastEquity[adapter] = equity = (account.Equity ?? account.Balance ?? 0m, account.BaseCurrency);
+                }
+                decimal rate = await RateForAsync(view, equity.Currency, IsRealMoney(adapter.Environment), ct);
+                (IsRealMoney(adapter.Environment) ? view.Real : view.Simulated).DerivativeEquity += equity.Equity * rate;
             }
 
             view.HasRealAccounts = venues.All.Any(a => IsRealMoney(a.Environment) && a.IsConfigured);
@@ -310,13 +322,26 @@ namespace Omnipotent.Services.OmniTrader.Portfolio
         }
 
         /// <summary>
-        /// Keeps the peak that drawdown is measured from. A complete valuation raises it, and money moved
-        /// in or out from outside the platform moves it with the firm, so neither a withdrawal nor a
-        /// deposit reads as a loss or a gain; trading profit and loss never moves it down. It is stored
-        /// with the book it was measured against and read back on the first valuation after a start. A
-        /// partial valuation is missing money (or was converted at a fallback rate), so it changes nothing.
+        /// After a start the book remembers every holding, but the only price it has for one is that of its
+        /// last booked entry, which can be months old and would read as a gain or a loss. Until a price is
+        /// read the holding keeps the value it had in the last stored valuation. While its venue does not
+        /// answer, the valuation is incomplete as well: neither the quantity nor the price is confirmed.
         /// </summary>
-        private async Task TrackPeakAsync(FirmPortfolioView view, CancellationToken ct)
+        private async Task StandInMarkAsync(FirmPortfolioView view, FirmPosition position, FirmBookMark? lastBook, decimal rate, CancellationToken ct)
+        {
+            if (rate > 0m && lastBook?.Holdings.GetValueOrDefault(FirmBookMark.Key(position.Venue, position.InstrumentId)) is { UnitValue: > 0m } last)
+                position.MarkPrice = last.UnitValue / rate;
+
+            bool connected = venues.Resolve(position.Venue, TradingEnvironment.Live) != null;
+            bool answered = connected && await VenuePositionsAsync(position.Venue, ct) != null;
+            if (connected && !answered) view.ValuationComplete = false;
+            view.Warnings.Add($"{position.InstrumentId}: no price has been read since the last start"
+                + (answered ? "" : connected ? $" and {position.Venue} does not answer" : $" and {position.Venue} is not connected")
+                + ", so its last known value is used.");
+        }
+
+        /// <summary>Reads the stored peak once and returns the book the firm was last valued with.</summary>
+        private async Task<FirmBookMark?> LoadPeakAsync(FirmPortfolioView view, CancellationToken ct)
         {
             await peakGate.WaitAsync(ct);
             try
@@ -337,10 +362,26 @@ namespace Omnipotent.Services.OmniTrader.Portfolio
                     // Unread, the stored peak is retried on the next valuation and is never overwritten meanwhile.
                     catch (Exception ex) when (ex is not OperationCanceledException) { view.Warnings.Add($"stored peak equity unreadable: {ex.Message}"); }
                 }
+                return trackedBook;
+            }
+            finally { peakGate.Release(); }
+        }
 
+        /// <summary>
+        /// Keeps the peak that drawdown is measured from. A complete valuation raises it, and money moved
+        /// in or out from outside the platform moves it with the firm, so neither a withdrawal nor a
+        /// deposit reads as a loss or a gain; trading profit and loss never moves it down. It is stored
+        /// with the book it was measured against and read back on the first valuation after a start. A
+        /// partial valuation is missing money (or was converted at a fallback rate), so it changes nothing.
+        /// </summary>
+        private async Task TrackPeakAsync(FirmPortfolioView view, CancellationToken ct)
+        {
+            await peakGate.WaitAsync(ct);
+            try
+            {
                 if (!view.ValuationComplete)
                 {
-                    view.DrawdownUnmeasured = !bookTrackedThisRun;
+                    view.DrawdownUnmeasured |= !bookTrackedThisRun;
                     return;
                 }
                 if (!peakLoaded)
@@ -500,17 +541,24 @@ namespace Omnipotent.Services.OmniTrader.Portfolio
         /// <summary>What the holding's venue says it holds now; null when it is not connected or did not answer.</summary>
         private async Task<decimal?> VenueQuantityAsync(FirmHolding holding, CancellationToken ct)
         {
-            if (venues.Resolve(holding.Venue, TradingEnvironment.Live) is not { } adapter) return null;
-            if (!venueAnswers.TryGetValue(holding.Venue, out var answer) || DateTime.UtcNow - answer.AtUtc >= VenueAskEvery)
+            return (await VenuePositionsAsync(holding.Venue, ct))?
+                .Where(p => string.Equals(instruments.Resolve(p.VenueSymbol, holding.Venue)?.Id ?? p.VenueSymbol, holding.InstrumentId, StringComparison.OrdinalIgnoreCase))
+                .Sum(p => p.Quantity);
+        }
+
+        /// <summary>What a live venue last said it holds, asked at most every <see cref="VenueAskEvery"/>;
+        /// null when it is not connected or did not answer.</summary>
+        private async Task<IReadOnlyList<VenuePositionSnapshot>?> VenuePositionsAsync(VenueId venue, CancellationToken ct)
+        {
+            if (venues.Resolve(venue, TradingEnvironment.Live) is not { } adapter) return null;
+            if (!venueAnswers.TryGetValue(venue, out var answer) || DateTime.UtcNow - answer.AtUtc >= VenueAskEvery)
             {
                 IReadOnlyList<VenuePositionSnapshot>? positions = null;
                 try { positions = await adapter.GetPositionsAsync(ct); }
                 catch (Exception) when (!ct.IsCancellationRequested) { }
-                venueAnswers[holding.Venue] = answer = (DateTime.UtcNow, positions);
+                venueAnswers[venue] = answer = (DateTime.UtcNow, positions);
             }
-            return answer.Positions?
-                .Where(p => string.Equals(instruments.Resolve(p.VenueSymbol, holding.Venue)?.Id ?? p.VenueSymbol, holding.InstrumentId, StringComparison.OrdinalIgnoreCase))
-                .Sum(p => p.Quantity);
+            return answer.Positions;
         }
 
         /// <summary>The same test reconciliation leaves a remainder unadopted by; waiting for one would never end.</summary>
@@ -564,14 +612,10 @@ namespace Omnipotent.Services.OmniTrader.Portfolio
             foreach (var line in view.Lines)
                 byVenue[line.Venue] = (byVenue.TryGetValue(line.Venue, out var v) ? v : 0m) + line.Notional;
 
-            // What an order closes is measured against the smaller of the book's and the venue's
-            // quantity, so a disagreement never lets a "reduce" open the other way.
             var held = new Dictionary<string, decimal>(StringComparer.OrdinalIgnoreCase);
             foreach (var line in view.Lines)
             {
-                decimal qty = line.Quantity;
-                if (line.VenueQuantity is { } venueQty)
-                    qty = Math.Sign(venueQty) != Math.Sign(qty) ? 0m : Math.Sign(qty) * Math.Min(Math.Abs(qty), Math.Abs(venueQty));
+                decimal qty = FirmPosition.ClosableOf(line.Quantity, line.VenueQuantity);
                 string key = RiskPortfolioState.PositionKey(line.InstrumentId, line.Venue, line.Environment);
                 held[key] = (held.TryGetValue(key, out var h) ? h : 0m) + qty;
             }
@@ -603,6 +647,8 @@ namespace Omnipotent.Services.OmniTrader.Portfolio
                 accounts[RiskPortfolioState.AccountKey(adapter.Venue, adapter.Environment)] = new RiskAccountState
                 {
                     FreeInventory = free,
+                    Inventory = account.Inventory,
+                    Reserved = account.Reserved,
                     AvailableFunds = account.AvailableFunds,
                     Currency = account.BaseCurrency
                 };
@@ -741,7 +787,7 @@ namespace Omnipotent.Services.OmniTrader.Portfolio
             }
             try
             {
-                decimal price = await marketData.GetLatestPriceAsync(instruments.EngineSymbolFor(instrumentId));
+                decimal price = await FeedPrice(instruments.EngineSymbolFor(instrumentId), ct);
                 if (price > 0m) instruments.NoteDataUpdate(instrumentId, "market-data-router");
                 return price;
             }
@@ -824,6 +870,7 @@ namespace Omnipotent.Services.OmniTrader.Portfolio
             if (!fx.Resolved && realMoney)
             {
                 view.ValuationComplete = false;
+                view.DrawdownUnmeasured = true;
                 string warning = $"No {Normalise(currency)}->{Normalise(ReportingCurrency)} rate: {Normalise(currency)} amounts are counted 1:1.";
                 if (!view.Warnings.Contains(warning)) view.Warnings.Add(warning);
             }

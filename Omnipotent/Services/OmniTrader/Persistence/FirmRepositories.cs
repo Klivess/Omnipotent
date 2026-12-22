@@ -448,7 +448,7 @@ namespace Omnipotent.Services.OmniTrader.Persistence
                  venue_symbol, side, type, qty, state, venue_order_id, filled_qty, avg_price, fees, strategy_id,
                  deployment_id, created_utc, completed_utc, json)
                 VALUES ($id,$cr,$p,$rd,$v,$e,$a,$i,$vs,$s,$t,$q,$st,$vo,$fq,$ap,$f,$sid,$d,$c,$comp,$j)
-                ON CONFLICT(id) DO UPDATE SET state=$st, venue_order_id=$vo, filled_qty=$fq, avg_price=$ap,
+                ON CONFLICT(id) DO UPDATE SET state=$st, qty=$q, venue_order_id=$vo, filled_qty=$fq, avg_price=$ap,
                     fees=$f, completed_utc=$comp, json=$j";
             cmd.Parameters.AddWithValue("$id", order.Id);
             cmd.Parameters.AddWithValue("$cr", order.ClientReference);
@@ -1146,6 +1146,16 @@ namespace Omnipotent.Services.OmniTrader.Persistence
             cmd.Parameters.AddWithValue("$u", DateTime.UtcNow.ToString("o"));
             await cmd.ExecuteNonQueryAsync(ct);
             CacheDeps.Bump(CacheKey);
+        }, ct);
+
+        /// <summary>Keep a value that cannot be parsed under "{key}.unreadable" before it is replaced.</summary>
+        public Task SetAsideAsync(string key, CancellationToken ct = default) => db.WithWriteLockAsync(async conn =>
+        {
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = @"INSERT OR REPLACE INTO firm_settings (key, value, updated_utc)
+                                SELECT key || '.unreadable', value, updated_utc FROM firm_settings WHERE key=$k";
+            cmd.Parameters.AddWithValue("$k", key);
+            await cmd.ExecuteNonQueryAsync(ct);
         }, ct);
 
         public async Task<T?> GetAsync<T>(string key, CancellationToken ct = default) where T : class

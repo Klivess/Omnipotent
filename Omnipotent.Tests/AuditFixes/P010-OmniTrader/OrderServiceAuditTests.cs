@@ -18,7 +18,8 @@ namespace Omnipotent.Tests.AuditFixes.P010_OmniTrader
         public VenueCapabilities Capabilities => new()
         {
             Venue = Venue, DisplayName = Venue.ToString(), Exposure = ExposureKind.Inventory,
-            AssetClasses = new[] { AssetClass.Equity }, OrderTypes = new[] { OrderType.Market, OrderType.Limit }
+            AssetClasses = new[] { AssetClass.Equity, AssetClass.Crypto }, OrderTypes = new[] { OrderType.Market, OrderType.Limit },
+            SupportsAttachedProtection = Venue == VenueId.Kraken
         };
         public bool IsConfigured => true;
         public VenueHealthSnapshot Health => new() { Venue = Venue, Environment = Environment, Configured = true };
@@ -28,16 +29,21 @@ namespace Omnipotent.Tests.AuditFixes.P010_OmniTrader
         public ConcurrentQueue<string> Queried { get; } = new();
         public Func<string, VenueOrderSnapshot?> Snapshot { get; set; } = _ => null;
         public Func<IReadOnlyList<VenuePositionSnapshot>> Holdings { get; set; } = () => Array.Empty<VenuePositionSnapshot>();
+        public Func<IReadOnlyList<VenueOrderSnapshot>> Working { get; set; } = () => Array.Empty<VenueOrderSnapshot>();
+        public Func<VenueAccountSnapshot, VenueAccountSnapshot> Account { get; set; } = account => account;
+        public Func<string, VenueSubmissionResult> Answer { get; set; } = reference => VenueSubmissionResult.Accepted("venue-1", reference);
+        public ConcurrentQueue<string> Cancelled { get; } = new();
+        public ConcurrentQueue<OrderRequest> Sent { get; } = new();
 
         public Task<bool> ConnectAsync(CancellationToken ct = default) => Task.FromResult(true);
         public Task<IReadOnlyList<VenueInstrumentDescriptor>> GetInstrumentsAsync(string? search = null, CancellationToken ct = default)
             => Task.FromResult<IReadOnlyList<VenueInstrumentDescriptor>>(Array.Empty<VenueInstrumentDescriptor>());
         public Task<VenueAccountSnapshot> GetAccountAsync(CancellationToken ct = default)
-            => Task.FromResult(new VenueAccountSnapshot { Venue = Venue, AccountId = "a", Environment = Environment, AsOfUtc = DateTime.UtcNow });
+            => Task.FromResult(Account(new VenueAccountSnapshot { Venue = Venue, AccountId = "a", Environment = Environment, AsOfUtc = DateTime.UtcNow }));
         public Task<IReadOnlyList<VenuePositionSnapshot>> GetPositionsAsync(CancellationToken ct = default)
             => Task.FromResult(Holdings());
         public Task<IReadOnlyList<VenueOrderSnapshot>> GetWorkingOrdersAsync(CancellationToken ct = default)
-            => Task.FromResult<IReadOnlyList<VenueOrderSnapshot>>(Array.Empty<VenueOrderSnapshot>());
+            => Task.FromResult(Working());
 
         public async Task<IReadOnlyList<VenueOrderSnapshot>> QueryOrdersAsync(IEnumerable<string> venueOrderIds, CancellationToken ct = default)
         {
@@ -55,11 +61,16 @@ namespace Omnipotent.Tests.AuditFixes.P010_OmniTrader
         public async Task<VenueSubmissionResult> SubmitOrderAsync(OrderRequest request, string clientReference, CancellationToken ct = default)
         {
             Interlocked.Increment(ref Submissions);
+            Sent.Enqueue(request);
             if (SubmitDelay > TimeSpan.Zero) await Task.Delay(SubmitDelay, ct);
-            return VenueSubmissionResult.Accepted("venue-1", clientReference);
+            return Answer(clientReference);
         }
 
-        public Task<bool> CancelOrderAsync(string venueOrderId, CancellationToken ct = default) => Task.FromResult(true);
+        public Task<bool> CancelOrderAsync(string venueOrderId, CancellationToken ct = default)
+        {
+            Cancelled.Enqueue(venueOrderId);
+            return Task.FromResult(true);
+        }
         public Task<decimal> GetLatestPriceAsync(string venueSymbol, CancellationToken ct = default) => Task.FromResult(0m);
         public Task<IReadOnlyList<OHLCCandle>> GetHistoricalCandlesAsync(string venueSymbol, TimeInterval interval, int count, CancellationToken ct = default)
             => Task.FromResult<IReadOnlyList<OHLCCandle>>(Array.Empty<OHLCCandle>());

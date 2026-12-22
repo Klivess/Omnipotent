@@ -123,6 +123,9 @@ namespace Omnipotent.Services.OmniTrader.Ledger
         public decimal Quantity { get; set; }
         public decimal AveragePrice { get; set; }
         public decimal? MarkPrice { get; set; }
+        /// <summary>True while the mark is only the price of the last entry replayed at a start, which can
+        /// be months old, and no price has been read since.</summary>
+        internal bool MarkReplayed { get; set; }
         public decimal RealizedPnL { get; set; }
         public decimal Fees { get; set; }
         public string? StrategyId { get; set; }
@@ -134,7 +137,55 @@ namespace Omnipotent.Services.OmniTrader.Ledger
         public decimal Notional => Math.Abs(Quantity) * (MarkPrice ?? AveragePrice);
         public decimal SignedNotional => Quantity * (MarkPrice ?? AveragePrice);
         public decimal UnrealizedPnL => MarkPrice is > 0m ? (MarkPrice.Value - AveragePrice) * Quantity : 0m;
+        /// <summary>Signed quantity an order may close. See <see cref="ClosableOf"/>.</summary>
+        internal decimal Closable => ClosableOf(Quantity, VenueQuantity);
+
+        /// <summary>The smaller of the book's and the venue's quantity, and nothing when they are on opposite
+        /// sides, so that a disagreement never lets a close open the other way.</summary>
+        internal static decimal ClosableOf(decimal book, decimal? atVenue)
+            => atVenue is not { } venue ? book
+             : Math.Sign(venue) != Math.Sign(book) ? 0m
+             : Math.Sign(book) * Math.Min(Math.Abs(book), Math.Abs(venue));
+
         public bool Disagrees => VenueQuantity.HasValue && Math.Abs(VenueQuantity.Value - Quantity) > 0.00000001m;
+    }
+
+    /// <summary>One position from the moment it left flat until it went flat again, or turned over.</summary>
+    public sealed class FinishedTrade
+    {
+        /// <summary>The platform's fills that opened or added to it. Units adopted from the venue are not here.</summary>
+        public List<(string OrderId, decimal Quantity, decimal Price)> Entries { get; } = new();
+        /// <summary>The platform's orders that closed any of it.</summary>
+        public HashSet<string> ExitOrderIds { get; } = new(StringComparer.Ordinal);
+        public DateTime ClosedUtc { get; private set; }
+        /// <summary>True when the platform's own fill took it flat, false when the venue's quantity did.</summary>
+        public bool ClosedByPlatform { get; private set; }
+        /// <summary>Average price it was closed at; null when part of it was closed at an unknown price.</summary>
+        public decimal? ExitPrice => exitUnpriced || exitQuantity == 0m ? null : exitNotional / exitQuantity;
+        public bool Long { get; private set; }
+
+        /// <summary>Signed quantity still open.</summary>
+        internal decimal Quantity { get; private set; }
+        private decimal exitQuantity, exitNotional;
+        private bool exitUnpriced;
+
+        internal void Open(LedgerEntry e, decimal signedQuantity, bool fill)
+        {
+            Quantity += signedQuantity;
+            Long = Quantity > 0m;
+            if (fill && e.SourceId != null) Entries.Add((e.SourceId, Math.Abs(signedQuantity), e.Price ?? 0m));
+        }
+
+        internal void Close(LedgerEntry e, decimal quantity, bool fill)
+        {
+            Quantity -= Math.Sign(Quantity) * quantity;
+            exitQuantity += quantity;
+            if (e.Price is > 0m) exitNotional += quantity * e.Price.Value;
+            else exitUnpriced = true;
+            if (fill && e.SourceId != null) ExitOrderIds.Add(e.SourceId);
+            ClosedByPlatform = fill;
+            ClosedUtc = e.Ts;
+        }
     }
 
     // ── reconciliation ────────────────────────────────────────────────────────────
@@ -213,6 +264,18 @@ namespace Omnipotent.Services.OmniTrader.Ledger
         /// that failed to answer must never have its breaks cleared on the strength of not looking.
         /// </summary>
         public HashSet<BreakKind> CheckedKinds { get; init; } = new();
+
+        /// <summary>Every order the venue had working, read before its positions: one that is not here had
+        /// filled or gone by then. Filled only when <see cref="CheckedKinds"/> has Order.</summary>
+        [Newtonsoft.Json.JsonIgnore]
+        public List<VenueOrderSnapshot> Working { get; } = new();
+        /// <summary>Those of <see cref="Working"/> that live engine sessions placed.</summary>
+        [Newtonsoft.Json.JsonIgnore]
+        public List<VenueOrderSnapshot> EngineWorking { get; } = new();
+        /// <summary>What the venue holds beyond a book quantity this run left as it was, by instrument, at
+        /// the current price in the instrument's quote currency.</summary>
+        [Newtonsoft.Json.JsonIgnore]
+        public Dictionary<string, decimal> UnbookedValue { get; } = new(StringComparer.OrdinalIgnoreCase);
 
         public int MaterialBreaks => Breaks.Count(b => b.Material) + CarriedMaterialBreaks;
     }

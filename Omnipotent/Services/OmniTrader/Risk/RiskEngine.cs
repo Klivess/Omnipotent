@@ -81,6 +81,8 @@ namespace Omnipotent.Services.OmniTrader.Risk
         internal static bool ReducesHeldPosition(TradeProposal proposal, Instrument? instrument, RiskPortfolioState portfolio)
         {
             if (proposal.Quantity <= 0m) return false;
+            // An attached stop or target rests on the opening side once the close has filled.
+            if (proposal.StopLossPrice.HasValue || proposal.TakeProfitPrice.HasValue) return false;
             string key = RiskPortfolioState.PositionKey(instrument?.Id ?? proposal.InstrumentId, proposal.Venue, proposal.Environment);
             if (!portfolio.HeldQuantity.TryGetValue(key, out var held) || held == 0m) return false;
             bool opposite = held > 0m ? proposal.Side == OrderSide.Sell : proposal.Side == OrderSide.Buy;
@@ -435,15 +437,18 @@ namespace Omnipotent.Services.OmniTrader.Risk
             else
                 rules.Add(RiskRuleResult.Pass(RiskLayer.OperationalRisk, "safemode.clear"));
 
-            Add(rules, ops.UnknownOrders > limits.MaxUnresolvedUnknownOrders, RiskLayer.OperationalRisk, "orders.unknown_outstanding",
+            // These three stop new exposure too. A close is measured against what is held less every close
+            // already sent, an unproven one included, and against the smaller of the book's and the venue's
+            // quantity, so none of them can turn it into a new position.
+            Add(rules, !reducing && ops.UnknownOrders > limits.MaxUnresolvedUnknownOrders, RiskLayer.OperationalRisk, "orders.unknown_outstanding",
                 $"{ops.UnknownOrders} order(s) have an unproven outcome; new exposure is blocked until they reconcile.",
                 ops.UnknownOrders, limits.MaxUnresolvedUnknownOrders);
 
-            Add(rules, ops.UnreconciledBreaks > limits.MaxUnreconciledBreaks, RiskLayer.OperationalRisk, "reconciliation.breaks",
+            Add(rules, !reducing && ops.UnreconciledBreaks > limits.MaxUnreconciledBreaks, RiskLayer.OperationalRisk, "reconciliation.breaks",
                 $"{ops.UnreconciledBreaks} unresolved reconciliation break(s).",
                 ops.UnreconciledBreaks, limits.MaxUnreconciledBreaks);
 
-            Add(rules, ops.RecentRejections >= limits.RepeatedRejectionThreshold, RiskLayer.OperationalRisk, "orders.repeated_rejection",
+            Add(rules, !reducing && ops.RecentRejections >= limits.RepeatedRejectionThreshold, RiskLayer.OperationalRisk, "orders.repeated_rejection",
                 $"{ops.RecentRejections} recent broker rejections at or past the {limits.RepeatedRejectionThreshold} threshold.",
                 ops.RecentRejections, limits.RepeatedRejectionThreshold);
 

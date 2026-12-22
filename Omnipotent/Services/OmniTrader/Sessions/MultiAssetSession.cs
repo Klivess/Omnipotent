@@ -425,7 +425,7 @@ namespace Omnipotent.Services.OmniTrader.Sessions
             }
         }
 
-        // The firm's safe mode or a covering kill switch stops this deployment: disarm, say so and record the
+        // A covering kill switch or safe mode set by hand stops this deployment: disarm, say so and record the
         // pause. Asked before every live order and on every step; returns the reason when it blocks.
         private async Task<string?> HonourFirmBlockAsync()
         {
@@ -434,6 +434,7 @@ namespace Omnipotent.Services.OmniTrader.Sessions
             Disarm();
             err($"[{DeploymentId}] disarmed: {reason}", null);
             try { await deploymentRepo.SetPausedAsync(DeploymentId, DateTime.UtcNow, CancellationToken.None); } catch (Exception ex) { err($"[{DeploymentId}] could not record the pause", ex); }
+            await LiveOrderGate.ReportDisarmedAsync(DeploymentId, Config.StrategyClass, reason, PortfolioPositions(), desk?.HasWork == true);
             return reason;
         }
 

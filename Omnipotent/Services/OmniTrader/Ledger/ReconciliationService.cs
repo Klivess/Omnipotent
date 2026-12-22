@@ -210,6 +210,7 @@ namespace Omnipotent.Services.OmniTrader.Ledger
             catch { return; }
 
             run.CheckedKinds.Add(BreakKind.Order);
+            run.Working.AddRange(working);
 
             foreach (var snapshot in working)
             {
@@ -222,7 +223,11 @@ namespace Omnipotent.Services.OmniTrader.Ledger
                 if (!string.IsNullOrWhiteSpace(snapshot.ParentVenueOrderId)
                     && await orderRepo.GetByVenueOrderIdAsync(snapshot.ParentVenueOrderId!, ct) != null) continue;
                 // Live engine sessions keep their orders in their own table, not firm_orders.
-                if (Engine != null && await Engine.OwnsOrderAsync(snapshot, ct)) continue;
+                if (Engine != null && await Engine.OwnsOrderAsync(snapshot, ct))
+                {
+                    run.EngineWorking.Add(snapshot);
+                    continue;
+                }
 
                 run.Breaks.Add(new ReconciliationBreak
                 {
@@ -281,6 +286,9 @@ namespace Omnipotent.Services.OmniTrader.Ledger
                     continue;
                 }
 
+                if (Math.Abs(venueQty) > Math.Abs(position.Quantity))
+                    run.UnbookedValue[position.InstrumentId] = (Math.Abs(venueQty) - Math.Abs(position.Quantity))
+                        * (await MarkForAsync(adapter, position, venueMarks, ct) ?? position.AveragePrice);
                 run.Breaks.Add(new ReconciliationBreak
                 {
                     Id = Guid.NewGuid().ToString("N"),
