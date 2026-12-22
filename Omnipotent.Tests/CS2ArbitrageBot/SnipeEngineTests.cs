@@ -45,6 +45,8 @@ internal sealed class FakeSnipeHost : ISnipeHost
     public ConversionModelSnapshot? Model { get; private set; }
     public LiquidityPlan? Plan { get; private set; }
 
+    public PendingPurchaseStore PendingPurchases { get; set; } = new(null);
+
     public Task RefreshBalanceAsync(bool force, CancellationToken ct) => Task.CompletedTask;
     public void DebitBalance(int cents) => BalanceCents -= cents;
     public int OpenPositionsFor(string marketHashName) => Holdings.TryGetValue(marketHashName, out int n) ? n : 0;

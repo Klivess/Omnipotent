@@ -60,8 +60,6 @@
 		<PackageReference Include="Jint" Version="4.18.0" />
 		<PackageReference Include="MimeKit" Version="4.17.0" />
 		<PackageReference Include="KrakenExchange.Net" Version="7.9.0" />
-		<PackageReference Include="LangChain" Version="0.17.1-dev.94" />
-		<PackageReference Include="LangChain.Providers.HuggingFace" Version="0.17.1-dev.65" />
 		<PackageReference Include="LLamaSharp" Version="0.26.0" />
 		<PackageReference Include="LLamaSharp.Backend.Cpu" Version="0.26.0" />
 		<PackageReference Include="Microsoft.CodeAnalysis.CSharp.Scripting" Version="5.3.0" />

@@ -100,18 +100,39 @@ namespace Omnipotent.Tests.AuditFixes.P070KliveLLM
             }
         }
 
+        // A stream that ended early is asked for again as a whole (it never reaches the refusal), so the half-written
+        // call cannot run and the model need not spend a turn repeating it. [DONE] alone ends the reply but does not
+        // say the model stopped by itself, so there the unclosed call is refused.
         [Theory]
-        [InlineData(null, false, false)]
-        [InlineData(null, true, false)]
-        [InlineData("stop", false, true)]
-        public async Task AStreamedToolCall_IsRefusedWhenTheStreamEndsWithoutAFinishReason(string? finish, bool drops, bool runs)
+        [InlineData(false)] // the body ends
+        [InlineData(true)]  // the connection is reset
+        public async Task AStreamedToolCall_CutOffByTheStreamIsAskedForAgainAndNeverRuns(bool drops)
         {
-            string call = runs ? "<|tool_call>call:execute_csharp{code:files.Count()}" : CutOffCall;
-            string Chunk(string? text, string? reason) => "data: " + new JObject { ["id"] = "gen-1", ["model"] = "m",
-                ["choices"] = new JArray(new JObject { ["index"] = 0, ["finish_reason"] = reason, ["delta"] = new JObject { ["content"] = text } }) }
+            string sse = "data: " + new JObject { ["choices"] = new JArray(new JObject { ["index"] = 0, ["delta"] = new JObject { ["content"] = CutOffCall } }) }
                 .ToString(Newtonsoft.Json.Formatting.None) + "\n\n";
-            string sse = Chunk(call[..30], null) + Chunk(call[30..], null) + (finish == null ? "" : Chunk(null, finish) + "data: [DONE]\n\n");
-            var handler = new StreamingHandler(() => new StreamedBody(sse, drops));
+            int requests = 0;
+            var handler = new StreamOrReplyHandler(body => JObject.Parse(body).Value<bool?>("stream") == true
+                ? new StreamContent(new StreamedBody(sse, drops))
+                : new StringContent(Reply("<|tool_call>call:execute_csharp{code:files.Count()}<tool_call|>", "stop"), Encoding.UTF8, "application/json"), () => requests++);
+            var llm = StreamingService(handler);
+            var result = await llm.QueryToolSessionAsync("s", Tools, maxTokensOverride: 50, onToken: _ => { });
+
+            Assert.Equal(2, requests);
+            Assert.True(result.Success, result.ErrorMessage);
+            Assert.Contains("files.Count()", Assert.Single(result.ToolCalls!).function.arguments);
+        }
+
+        private sealed class StreamOrReplyHandler(Func<string, HttpContent> answer, Action onRequest) : HttpMessageHandler
+        {
+            protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            {
+                onRequest();
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = answer(await request.Content!.ReadAsStringAsync(cancellationToken)) };
+            }
+        }
+
+        private static Llm StreamingService(HttpMessageHandler handler)
+        {
             var llm = new Llm(new HttpClient(handler))
             {
                 Routing = LlmRoutingStore.InMemory(new LlmRoutingDocument()),
@@ -120,6 +141,21 @@ namespace Omnipotent.Tests.AuditFixes.P070KliveLLM
             };
             llm.StartToolSession("s", "system");
             llm.AppendUserMessageToToolSession("s", "go");
+            return llm;
+        }
+
+        [Theory]
+        [InlineData(null, false)]
+        [InlineData("stop", true)]
+        public async Task AStreamedToolCallWithoutItsClosingToken_IsRefusedWhenDoneCameWithoutAFinishReason(string? finish, bool runs)
+        {
+            string call = runs ? "<|tool_call>call:execute_csharp{code:files.Count()}" : CutOffCall;
+            string Chunk(string? text, string? reason) => "data: " + new JObject { ["id"] = "gen-1", ["model"] = "m",
+                ["choices"] = new JArray(new JObject { ["index"] = 0, ["finish_reason"] = reason, ["delta"] = new JObject { ["content"] = text } }) }
+                .ToString(Newtonsoft.Json.Formatting.None) + "\n\n";
+            string sse = Chunk(call[..30], null) + Chunk(call[30..], null) + (finish == null ? "" : Chunk(null, finish)) + "data: [DONE]\n\n";
+            var handler = new StreamingHandler(() => new StreamedBody(sse, drops: false));
+            var llm = StreamingService(handler);
             var streamed = new StringBuilder();
             var result = await llm.QueryToolSessionAsync("s", Tools, maxTokensOverride: 50, onToken: t => streamed.Append(t));
 

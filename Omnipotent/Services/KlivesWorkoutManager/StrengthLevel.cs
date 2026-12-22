@@ -6,7 +6,7 @@ namespace Omnipotent.Services.KlivesWorkoutManager
 {
     public class StrengthLevel
     {
-        private static readonly HttpClient httpClient = new HttpClient();
+        internal static HttpClient httpClient = new HttpClient(); // replaced in tests
 
         public static double CalculateOneRepMax(double weightKg, int reps)
         {
@@ -184,7 +184,7 @@ namespace Omnipotent.Services.KlivesWorkoutManager
 
             // Parse stars count
             var starsMatch = Regex.Match(html,
-                @"<div class=""subtitle is-1"">\s*<span class=""stars""><span class=""star__full"">(★+)</span>",
+                @"<div class=""subtitle is-1"">\s*<span class=""stars""[^>]*><span class=""star__full"">(★+)</span>",
                 RegexOptions.Singleline);
             if (starsMatch.Success)
                 result.Stars = starsMatch.Groups[1].Value.Length;

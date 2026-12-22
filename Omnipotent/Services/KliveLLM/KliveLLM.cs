@@ -14,7 +14,6 @@ using System.Reflection;
 using System.Security.Permissions;
 using System.IO;
 using System.Linq;
-using LangChain.Providers;
 using System.Drawing;
 using System.Text;
 using Newtonsoft.Json;
@@ -22,7 +21,6 @@ using Newtonsoft.Json.Linq;
 using System.Security.Policy;
 using System.IO.Compression;
 using System.Net.Http.Headers;
-using HuggingFace;
 using Omnipotent.Services.KliveLLM;
 using System.ServiceModel;
 
@@ -1504,6 +1502,8 @@ namespace Omnipotent.Services.KliveLLM
         // most recent exchanges verbatim — so the window stays sharp while the thread of work is preserved.
         private const int InTaskCompactAboveTokens = 70000;
         private const int InTaskKeepRecentMessages = 28;
+        // A wake seed and its carried turns are at most 4 messages; anything past this is a caller's mistake.
+        private const int MaxProtectedPrefixMessages = 8;
 
         private static int EstimateMessageTokens(HFWrapper.HFMessage m)
         {
@@ -1604,6 +1604,7 @@ namespace Omnipotent.Services.KliveLLM
 
             // Protected brief sits directly after the system block and is never summarised. Bounded so a
             // caller can never protect the whole conversation and defeat compaction entirely.
+            protectPrefixMessages = Math.Min(protectPrefixMessages, MaxProtectedPrefixMessages);
             int protectedEnd = Math.Clamp(headStart + Math.Max(0, protectPrefixMessages), headStart, Math.Max(headStart, msgs.Count - 1));
 
             // Compaction rewrites the middle of a transcript every request behind it has already

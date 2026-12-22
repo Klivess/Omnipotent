@@ -208,18 +208,25 @@ public class BriefContinuityTests(ITestOutputHelper output)
             $"Input cost at 10% cached-read price: {1 - (current.Uncached + .1 * (current.Total - current.Uncached)) / (legacy.Uncached + .1 * (legacy.Total - legacy.Uncached)):P2} lower.");
         Assert.True(current.Uncached < legacy.Uncached * .55);
         Assert.True(current.Hit > .95);
-        double BeforeCost(double readRate) => legacy.Uncached + readRate * (legacy.Total - legacy.Uncached);
-        double AfterCost(double readRate) => current.Uncached + readRate * (current.Total - current.Uncached);
-        Assert.True(AfterCost(.1) < BeforeCost(.1) * .80);
-        Assert.True(AfterCost(.25) < BeforeCost(.25) * .85);
+        // The doctrine and tool schemas are re-read from cache on every turn either way, and are most of the input.
+        // Counted in, they pull the ratio towards 1 with every tool added, whatever continuity saves.
+        double Cost((double Hit, double Uncached, double Total, int Rotations, double FixedReads) run, double readRate) =>
+            run.Uncached + readRate * (run.Total - run.Uncached - run.FixedReads);
+        void Cheaper(double readRate, double atMost)
+        {
+            double ratio = Cost(current, readRate) / Cost(legacy, readRate);
+            Assert.True(ratio < atMost, $"at a cached-read price of {readRate:P0}, continuity costs {ratio:P1} of a fresh seed per wake");
+        }
+        Cheaper(.1, .65);
+        Cheaper(.25, .75);
         Assert.True(current.Rotations > 0); // the benchmark must exercise bounded rebasing
     }
 
-    private static (double Hit, double Uncached, double Total, int Rotations) Replay(bool continuity)
+    private static (double Hit, double Uncached, double Total, int Rotations, double FixedReads) Replay(bool continuity)
     {
         var llm = new Llm();
         string previous = "";
-        double total = 0, reused = 0;
+        double total = 0, reused = 0, fixedReads = 0;
         int rotations = 0;
         var steward = new Steward { StewardID = "replay", Name = "Replay", Goal = "Execute the plan" };
         string doctrine = StewardCommanderAgent.BuildSystemPrompt(steward, visionEnabled: false);
@@ -256,11 +263,13 @@ public class BriefContinuityTests(ITestOutputHelper output)
                 while (prefix < Math.Min(previous.Length, current.Length) && previous[prefix] == current[prefix]) prefix++;
                 total += current.Length / 4.0;
                 reused += prefix / 4.0;
+                int fixedLength = toolPrefix.Length + JsonConvert.SerializeObject(payload.messages[0]).Length;
+                fixedReads += Math.Min(prefix, fixedLength) / 4.0;
                 previous = current;
                 CompleteBatch(Session(llm), wake * 8 + turn);
             }
         }
-        return (reused / total, total - reused, total, rotations);
+        return (reused / total, total - reused, total, rotations, fixedReads);
     }
 
     // ── The dead zone: past what the provider kept, short of what used to make us rotate ──

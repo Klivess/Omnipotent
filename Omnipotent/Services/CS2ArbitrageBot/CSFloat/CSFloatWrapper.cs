@@ -450,9 +450,9 @@ namespace Omnipotent.Services.CS2ArbitrageBot.CSFloat
         /// ("seller" / "buyer"). On the live account the newest 100 trades were all purchases, so a relist's sale could
         /// sit outside them; the trade monitor also reads the seller side while a relist is open.
         /// </summary>
-        public async Task<JArray> GetTradesAsync(int limit = 100, CancellationToken ct = default, string? role = null)
+        public async Task<JArray> GetTradesAsync(int limit = 100, CancellationToken ct = default, string? role = null, int page = 0)
         {
-            string url = BaseUrl + "/me/trades?page=0&limit=" + Math.Clamp(limit, 1, 1000).ToString(CultureInfo.InvariantCulture);
+            string url = BaseUrl + "/me/trades?page=" + page.ToString(CultureInfo.InvariantCulture) + "&limit=" + Math.Clamp(limit, 1, 1000).ToString(CultureInfo.InvariantCulture);
             if (!string.IsNullOrEmpty(role)) url += "&role=" + Uri.EscapeDataString(role);
             string body = await SendAsync(TradesBucket, HttpMethod.Get, url, null, ct);
             JToken root = JToken.Parse(body);
