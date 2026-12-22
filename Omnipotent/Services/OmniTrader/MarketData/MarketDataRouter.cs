@@ -22,15 +22,17 @@ namespace Omnipotent.Services.OmniTrader.MarketData
         private readonly KrakenMarketDataProvider kraken = new();
         private readonly YahooMarketDataProvider yahoo;
         private readonly CandleCacheRepository cache;
+        private readonly Func<DateTime> clock;
         private readonly ConcurrentDictionary<string, StreamSubscription> activeStreams = new();
         private readonly ConcurrentDictionary<string, DateTime> lastRefreshUtc = new(StringComparer.Ordinal);
         private readonly ConcurrentDictionary<string, string> lastSource = new(StringComparer.Ordinal);
         private readonly SingleFlight<CandleFetch> fetches = new();
         private readonly SemaphoreSlim yahooGate = new(6, 6);
 
-        public MarketDataRouter(CandleCacheRepository cache, YahooSession? yahooSession = null)
+        public MarketDataRouter(CandleCacheRepository cache, YahooSession? yahooSession = null, Func<DateTime>? clock = null)
         {
             this.cache = cache;
+            this.clock = clock ?? (() => DateTime.UtcNow);
             yahoo = new YahooMarketDataProvider(yahooSession);
         }
 
@@ -63,7 +65,7 @@ namespace Omnipotent.Services.OmniTrader.MarketData
             // A long-enough crypto series that has merely gone stale only needs its tail.
             if (!equity && cached.Count >= count && cached.Count > 0)
             {
-                var expected = CandleClock.LastClosedOpen(DateTime.UtcNow, interval);
+                var expected = CandleClock.LastClosedOpen(clock(), interval);
                 long missing = (long)Math.Ceiling((expected - cached[^1].Timestamp).TotalSeconds / CandleClock.Seconds(interval));
                 if (missing is >= 0 and < 1000)
                 {
@@ -131,7 +133,7 @@ namespace Omnipotent.Services.OmniTrader.MarketData
             if (!equity)
             {
                 var cached = await cache.GetRangeAsync(symbol, interval, fromUtc, toUtc, ct);
-                var lastClosed = CandleClock.LastClosedOpen(DateTime.UtcNow, interval);
+                var lastClosed = CandleClock.LastClosedOpen(clock(), interval);
                 var end = toUtc < lastClosed ? toUtc : lastClosed;
                 double expected = Math.Max(1, (end - CandleClock.BarOpen(fromUtc, interval)).TotalSeconds / CandleClock.Seconds(interval));
                 if (cached.Count > 0 && cached.Count >= expected * 0.995
@@ -161,10 +163,10 @@ namespace Omnipotent.Services.OmniTrader.MarketData
         {
             if (cached.Count < count || cached.Count == 0) return false;
             if (!equity)
-                return cached[^1].Timestamp >= CandleClock.LastClosedOpen(DateTime.UtcNow, interval);
+                return cached[^1].Timestamp >= CandleClock.LastClosedOpen(clock(), interval);
             // Session markets have no clock to compare against, so recency of the last refresh decides.
             return lastRefreshUtc.TryGetValue(Key(symbol, interval), out var at)
-                && DateTime.UtcNow - at < EquityRefreshTtl(interval);
+                && clock() - at < EquityRefreshTtl(interval);
         }
 
         private static TimeSpan EquityRefreshTtl(TimeInterval interval) => interval switch
@@ -176,7 +178,7 @@ namespace Omnipotent.Services.OmniTrader.MarketData
             _ => TimeSpan.FromMinutes(15)
         };
 
-        private void MarkRefreshed(string symbol, TimeInterval interval) => lastRefreshUtc[Key(symbol, interval)] = DateTime.UtcNow;
+        private void MarkRefreshed(string symbol, TimeInterval interval) => lastRefreshUtc[Key(symbol, interval)] = clock();
 
         /// <summary>Latest-N bars from the first source that answers. Concurrent identical calls share one request.</summary>
         private Task<CandleFetch> FetchAsync(string symbol, TimeInterval interval, int count, bool equity, CancellationToken ct)

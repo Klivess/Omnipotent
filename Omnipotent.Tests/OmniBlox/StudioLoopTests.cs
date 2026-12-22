@@ -175,8 +175,16 @@ namespace Omnipotent.Tests.OmniBlox
             Assert.True(map.InWater(60, 60));
             Assert.Equal("Grass", map.MaterialAt(-40, -40));
             Assert.Equal("Grass", map.MaterialAt(0, 0));
-            string shore = map.MaterialAt(60 + 26, 60);
-            Assert.True(shore is "Sand" or "Grass", shore);
+            // Walking out of the water in any direction, the first dry ground is beach, and the meadow is back a little further on.
+            for (int angle = 0; angle < 360; angle += 30)
+            {
+                var (dx, dz) = (MathF.Cos(angle * MathF.PI / 180), MathF.Sin(angle * MathF.PI / 180));
+                float shore = 0;
+                while (map.InWater(60 + dx * shore, 60 + dz * shore)) shore++;
+                Assert.InRange(shore, 5, 24);
+                Assert.True(map.MaterialAt(60 + dx * (shore + 2), 60 + dz * (shore + 2)) == "Sand", $"no beach at {angle}°, {shore + 2} studs out");
+                Assert.Equal("Grass", map.MaterialAt(60 + dx * (shore + 24), 60 + dz * (shore + 24)));
+            }
         }
     }
 }

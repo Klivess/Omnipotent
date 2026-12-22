@@ -26,29 +26,31 @@ namespace Omnipotent.Tests.OmniTrader
             MaxPriceAge = TimeSpan.FromMinutes(15)
         };
 
-        private static Instrument SpotInstrument() => new()
+        private static Instrument SpotInstrument(VenueId venue = VenueId.Kraken, ExposureKind exposure = ExposureKind.Inventory,
+            decimal? maxQuantity = null, decimal? marginFactor = null, bool tradeable = true) => new()
         {
             Id = "crypto:BTC/USD",
             DisplayName = "BTC/USD",
             AssetClass = AssetClass.Crypto,
             BaseAsset = "BTC",
             QuoteCurrency = "USD",
-            Exposure = ExposureKind.Inventory,
+            Exposure = exposure,
             Venues =
             {
                 new VenueMapping
                 {
-                    Venue = VenueId.Kraken, VenueSymbol = "XBTUSD",
-                    TickSize = 0.1m, QuantityStep = 0.00001m, MinQuantity = 0.0001m, Tradeable = true
+                    Venue = venue, VenueSymbol = "XBTUSD",
+                    TickSize = 0.1m, QuantityStep = 0.00001m, MinQuantity = 0.0001m, Tradeable = tradeable,
+                    MaxQuantity = maxQuantity, MarginFactor = marginFactor
                 }
             }
         };
 
-        private static VenueCapabilities SpotCapabilities(bool supportsShort = false) => new()
+        private static VenueCapabilities SpotCapabilities(bool supportsShort = false, ExposureKind exposure = ExposureKind.Inventory) => new()
         {
             Venue = VenueId.Kraken,
             DisplayName = "Kraken (Spot)",
-            Exposure = ExposureKind.Inventory,
+            Exposure = exposure,
             AssetClasses = new[] { AssetClass.Crypto },
             SupportsShort = supportsShort,
             SupportsAttachedProtection = true,
@@ -75,7 +77,8 @@ namespace Omnipotent.Tests.OmniTrader
         private static TradeProposal Proposal(
             OrderSide side = OrderSide.Buy, decimal qty = 0.001m, decimal price = 100_000m,
             ExecutionAuthority authority = ExecutionAuthority.Automated,
-            OrderType type = OrderType.Market, decimal? stopLoss = null, DateTime? dataTs = null) => new()
+            OrderType type = OrderType.Market, decimal? stopLoss = null, DateTime? dataTs = null,
+            decimal? takeProfit = null) => new()
             {
                 Id = Guid.NewGuid().ToString("N"),
                 InstrumentId = "crypto:BTC/USD",
@@ -87,6 +90,7 @@ namespace Omnipotent.Tests.OmniTrader
                 Quantity = qty,
                 DecisionPrice = price,
                 StopLossPrice = stopLoss,
+                TakeProfitPrice = takeProfit,
                 Authority = authority,
                 DataTimestampUtc = dataTs ?? DateTime.UtcNow,
                 StrategyId = "strategy-a"
@@ -317,6 +321,161 @@ namespace Omnipotent.Tests.OmniTrader
             var decision = Evaluate(Proposal());
             Assert.Equal(RiskVerdict.RequiresApproval, decision.Verdict);
             Assert.Contains(decision.Rules, r => r.Rule == "trade.no_protection" && r.Severity == RiskSeverity.Soft);
+        }
+
+        // ── the remaining hard stops, each just past its limit and (where there is one) just inside it ──
+
+        private static void AssertBlockedBy(string rule, RiskDecision decision)
+        {
+            Assert.Equal(RiskVerdict.Rejected, decision.Verdict);
+            Assert.Contains(decision.Rules, r => r.Rule == rule && r.Severity == RiskSeverity.Hard);
+        }
+
+        /// <summary>A clean $100 buy with its stop, so only the rule under test can reject it.</summary>
+        private static TradeProposal Buy() => Proposal(stopLoss: 95_000m);
+
+        private static TradeProposal Sell() => Proposal(side: OrderSide.Sell, stopLoss: 105_000m);
+
+        private static RiskPortfolioState Holding(decimal net = 0m, decimal funds = 10_000m, decimal? dailyPnL = null,
+            int? openPositions = null, decimal instrument = 0m, decimal venue = 0m)
+        {
+            var state = new RiskPortfolioState
+            {
+                Equity = 10_000m, PeakEquity = 10_000m, NetExposure = net, AvailableFunds = funds, FreeInventory = { ["BTC"] = 10m },
+                ExposureByInstrument = { ["crypto:BTC/USD"] = instrument }, ExposureByVenue = { [VenueId.Kraken] = venue }
+            };
+            if (dailyPnL is { } pnl) state.DailyPnLByStrategy["strategy-a"] = pnl;
+            if (openPositions is { } open) state.OpenPositionsByStrategy["strategy-a"] = open;
+            return state;
+        }
+
+        [Fact]
+        public void AStrategyAtItsDailyLossBudgetIsStopped()
+        {
+            AssertBlockedBy("strategy.daily_loss", Evaluate(Buy(), Holding(dailyPnL: -100m)));
+            AssertBlockedBy("strategy.daily_loss", Evaluate(Buy(), Holding(dailyPnL: -250m)));
+            Assert.Equal(RiskVerdict.Approved, Evaluate(Buy(), Holding(dailyPnL: -99.99m)).Verdict);
+            Assert.Equal(RiskVerdict.Approved, Evaluate(Buy(), Holding(dailyPnL: 250m)).Verdict); // a good day is not a loss
+        }
+
+        [Fact]
+        public void AnotherStrategysLossesAndPositionsDoNotStopThisOne()
+        {
+            var state = Holding();
+            state.DailyPnLByStrategy["strategy-b"] = -1_000m;
+            state.OpenPositionsByStrategy["strategy-b"] = 50;
+            Assert.Equal(RiskVerdict.Approved, Evaluate(Buy(), state).Verdict);
+        }
+
+        [Fact]
+        public void AStrategyHoldingItsMaximumPositionsCannotOpenAnother()
+        {
+            AssertBlockedBy("strategy.position_count", Evaluate(Buy(), Holding(openPositions: 5)));
+            Assert.Equal(RiskVerdict.Approved, Evaluate(Buy(), Holding(openPositions: 4)).Verdict);
+        }
+
+        [Fact]
+        public void ASpotBuyCannotSpendMoreThanTheCash()
+        {
+            AssertBlockedBy("cash.insufficient", Evaluate(Buy(), Holding(funds: 99.99m)));
+            Assert.Equal(RiskVerdict.Approved, Evaluate(Buy(), Holding(funds: 100m)).Verdict);
+        }
+
+        [Fact]
+        public void ADerivativeBuyNeedsItsMarginFree()
+        {
+            RiskDecision Decide(decimal funds, decimal? marginFactor) => Evaluate(Buy(), Holding(funds: funds),
+                capabilities: SpotCapabilities(supportsShort: true, exposure: ExposureKind.Derivative),
+                instrument: SpotInstrument(exposure: ExposureKind.Derivative, marginFactor: marginFactor));
+
+            // $100 at a 20% margin factor needs $20; with no factor published it needs the whole $100.
+            AssertBlockedBy("margin.insufficient", Decide(19.99m, 20m));
+            Assert.Equal(RiskVerdict.Approved, Decide(20m, 20m).Verdict);
+            AssertBlockedBy("margin.insufficient", Decide(99.99m, null));
+        }
+
+        [Fact]
+        public void ADerivativeCannotBeSoldWhereTheVenueHasNoShorts()
+        {
+            var derivative = SpotInstrument(exposure: ExposureKind.Derivative);
+            var decision = Evaluate(Sell(), instrument: derivative,
+                capabilities: SpotCapabilities(supportsShort: false, exposure: ExposureKind.Derivative));
+            AssertBlockedBy("short.unsupported", decision);
+            Assert.Contains(decision.Rules, r => r.Rule == "short.unsupported" && r.Detail == "spot cannot short");
+            Assert.Equal(RiskVerdict.Approved, Evaluate(Sell(), instrument: derivative,
+                capabilities: SpotCapabilities(supportsShort: true, exposure: ExposureKind.Derivative)).Verdict);
+        }
+
+        [Fact]
+        public void NetExposureIsLimitedBothWays()
+        {
+            AssertBlockedBy("portfolio.net_exposure", Evaluate(Buy(), Holding(net: 2_900.01m)));
+            Assert.Equal(RiskVerdict.Approved, Evaluate(Buy(), Holding(net: 2_900m)).Verdict);
+            AssertBlockedBy("portfolio.net_exposure", Evaluate(Sell(), Holding(net: -2_900.01m)));
+            Assert.Equal(RiskVerdict.Approved, Evaluate(Sell(), Holding(net: 3_050m)).Verdict); // selling down an excess
+        }
+
+        [Fact]
+        public void ConcentrationInOneInstrumentAndAtOneVenueIsLimited()
+        {
+            AssertBlockedBy("portfolio.concentration", Evaluate(Buy(), Holding(instrument: 900.01m)));
+            Assert.Equal(RiskVerdict.Approved, Evaluate(Buy(), Holding(instrument: 900m)).Verdict);
+            AssertBlockedBy("portfolio.venue_exposure", Evaluate(Buy(), Holding(venue: 3_900.01m)));
+            Assert.Equal(RiskVerdict.Approved, Evaluate(Buy(), Holding(venue: 3_900m)).Verdict);
+        }
+
+        [Fact]
+        public void AQuantityOffTheVenueStepIsRejected()
+        {
+            AssertBlockedBy("qty.precision", Evaluate(Proposal(qty: 0.001005m, stopLoss: 95_000m)));
+            Assert.Equal(RiskVerdict.Approved, Evaluate(Proposal(qty: 0.00101m, stopLoss: 95_000m)).Verdict);
+        }
+
+        [Fact]
+        public void AQuantityMustBePositiveAndWithinTheVenueMaximum()
+        {
+            AssertBlockedBy("qty.positive", Evaluate(Proposal(qty: 0m, stopLoss: 95_000m)));
+            AssertBlockedBy("qty.positive", Evaluate(Proposal(qty: -0.001m, stopLoss: 95_000m)));
+            AssertBlockedBy("qty.above_maximum", Evaluate(Buy(), instrument: SpotInstrument(maxQuantity: 0.00099m)));
+            Assert.Equal(RiskVerdict.Approved, Evaluate(Buy(), instrument: SpotInstrument(maxQuantity: 0.001m)).Verdict);
+        }
+
+        [Fact]
+        public void LimitAndStopOrdersNeedTheirPrice()
+        {
+            AssertBlockedBy("limit.price_required", Evaluate(Proposal(type: OrderType.Limit, stopLoss: 95_000m)));
+            AssertBlockedBy("stop.price_required", Evaluate(Proposal(type: OrderType.StopLoss, stopLoss: 95_000m)));
+        }
+
+        [Fact]
+        public void ATargetOnTheWrongSideOfEntryIsRejected()
+        {
+            AssertBlockedBy("takeprofit.wrong_side", Evaluate(Proposal(stopLoss: 95_000m, takeProfit: 99_000m)));
+            AssertBlockedBy("takeprofit.wrong_side", Evaluate(Proposal(side: OrderSide.Sell, stopLoss: 105_000m, takeProfit: 101_000m)));
+            Assert.Equal(RiskVerdict.Approved, Evaluate(Proposal(stopLoss: 95_000m, takeProfit: 110_000m)).Verdict);
+            Assert.Equal(RiskVerdict.Approved, Evaluate(Proposal(side: OrderSide.Sell, stopLoss: 105_000m, takeProfit: 90_000m)).Verdict);
+        }
+
+        [Fact]
+        public void AnInstrumentTheVenueCannotTradeIsRejected()
+        {
+            AssertBlockedBy("market.not_tradeable", Evaluate(Buy(), instrument: SpotInstrument(tradeable: false)));
+            AssertBlockedBy("venue.no_mapping", Evaluate(Buy(), instrument: SpotInstrument(venue: VenueId.Binance)));
+            var unknown = new RiskEngine(Limits).Evaluate(Buy(), null, SpotCapabilities(), Fresh(), Portfolio(), Clean());
+            AssertBlockedBy("instrument.unknown", unknown);
+        }
+
+        [Fact]
+        public void AnOrderWithNoUsablePriceIsRejected() =>
+            AssertBlockedBy("price.unusable", Evaluate(Proposal(price: 0m)));
+
+        [Fact]
+        public void RepeatedBrokerRejectionsStopNewOrders()
+        {
+            RiskDecision After(int rejections) => Evaluate(Buy(), ops: new RiskOperationalState { RecentRejections = rejections });
+            int threshold = Limits().RepeatedRejectionThreshold;
+            AssertBlockedBy("orders.repeated_rejection", After(threshold));
+            Assert.Equal(RiskVerdict.Approved, After(threshold - 1).Verdict);
         }
     }
 }

@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Text;
 using Omnipotent.Services.OmniBlox.Rbx;
 using Xunit.Abstractions;
@@ -25,11 +26,69 @@ namespace Omnipotent.Tests.OmniBlox
         internal static string? FindInstalled(string fileName) =>
             InstalledRobloxFiles().FirstOrDefault(f => Path.GetFileName(f).Equals(fileName, StringComparison.OrdinalIgnoreCase));
 
+        /// <summary>A small binary model of our own, so the binary reader is tested on every machine (Samples/make_cart_rbxm.py writes it and says what is in it).</summary>
+        private static byte[] CartFile([CallerFilePath] string source = "") => File.ReadAllBytes(Path.Combine(Path.GetDirectoryName(source)!, "Samples", "cart.rbxm"));
+
         [Fact]
+        public void TheBinarySample_ReadsWithEveryValueInItsPlace()
+        {
+            byte[] file = CartFile();
+            Assert.True(RbxBinaryReader.LooksBinary(file));
+            var doc = RbxFile.Read(file);
+            Assert.Equal("true", doc.Metadata["ExplicitAutoJoints"]);
+            Assert.Equal(new[] { "Part.Someday:0x7F" }, doc.UndecodedProperties); // the unknown type is skipped, the rest loads
+
+            var cart = Assert.Single(doc.Roots);
+            Assert.Equal(("Model", "Cart"), (cart.ClassName, cart.Name));
+            Assert.Equal(new[] { "Body", "Wheel", "Lamp" }, cart.Children.Select(c => c.Name));
+            var (body, wheel, lamp) = (cart.Children[0], cart.Children[1], cart.Children[2]);
+            Assert.All(cart.Children, c => Assert.Equal("Part", c.ClassName));
+            Assert.Equal(new[] { "Drive", "Axle" }, body.Children.Select(c => c.Name));
+            Assert.Equal("Loose", Assert.Single(lamp.Children).Name);
+            Assert.Empty(wheel.Children);
+
+            Assert.Same(body, cart.Get("PrimaryPart")!.Value);
+            Assert.Null(cart.Get("WorldPivotData")!.Value);
+            Assert.Equal(new RbxVector3(6, 1.5f, 3), body.Size);
+            Assert.Equal(new RbxVector3(2, 2, 0.4f), wheel.Size);
+            Assert.Equal(new RbxVector3(0.5f, 1, 0.5f), lamp.Size);
+            Assert.Equal(new RbxCFrame(new RbxVector3(10, 4.25f, -3)), body.CFrame);
+            Assert.Equal(RbxCFrame.FromRotation(new RbxVector3(8, 3, -4.75f), new[] { 0, 0, 1, 0.6f, 0.8f, 0, -0.8f, 0.6f, 0 }), wheel.CFrame);
+            Assert.Equal(RbxCFrame.FromRotation(new RbxVector3(13, 5, -3), new float[] { -1, 0, 0, 0, 1, 0, 0, 0, -1 }), lamp.CFrame);
+            Assert.Equal(new RbxColor3uint8(163, 75, 12), body.Color);
+            Assert.Equal(new RbxColor3uint8(27, 42, 53), wheel.Color);
+            Assert.Equal(new RbxColor3uint8(255, 244, 0), lamp.Color);
+            Assert.Equal(new bool?[] { true, false, true }, cart.Children.Select(c => c.GetBool("Anchored")));
+            Assert.Equal(new uint?[] { RbxMaterials.Wood, RbxMaterials.Metal, RbxMaterials.Neon }, cart.Children.Select(c => c.GetAs<uint>("Material")));
+            Assert.Equal(0.35f, lamp.Transparency);
+            Assert.Equal(new int?[] { 0, -7, 300 }, cart.Children.Select(c => c.GetAs<int>("CollisionGroupId")));
+            Assert.Equal(new long?[] { -1, 9_000_000_000, 5_392_132_809 }, cart.Children.Select(c => c.GetAs<long>("SourceAssetId")));
+            Assert.All(cart.Children, c => Assert.StartsWith("made-up collision bytes", Encoding.UTF8.GetString((byte[])c.Get("PhysicalConfigData")!.Value!)));
+            Assert.Equal(new RbxPhysicalProperties(false), body.Get("CustomPhysicalProperties")!.Value);
+            Assert.Equal(new RbxPhysicalProperties(true, 2, 0.5f, 0.25f, 1, 1), wheel.Get("CustomPhysicalProperties")!.Value);
+            Assert.Equal(5, body.Children[0].GetString("Source")!.Trim().Split('\n').Length);
+
+            var (axle, loose) = (body.Children[1], lamp.Children[0]);
+            Assert.Same(body, axle.Get("Part0")!.Value);
+            Assert.Same(wheel, axle.Get("Part1")!.Value);
+            Assert.Same(lamp, loose.Get("Part0")!.Value);
+            Assert.Null(loose.Get("Part1")!.Value);
+        }
+
+        [Fact]
+        public void ATruncatedBinaryModel_IsRefused()
+        {
+            byte[] file = CartFile();
+            Assert.Throws<FormatException>(() => RbxFile.Read(file[..300]));
+        }
+
+        [Fact]
+        public void TheBinarySample_SurvivesXmlRoundTrip() => AssertSurvivesXmlRoundTrip(CartFile());
+
+        [InstalledRobloxFact]
         public void EveryInstalledRobloxModelFile_Parses()
         {
             var files = InstalledRobloxFiles();
-            if (files.Count == 0) { output.WriteLine("No local Roblox install; skipped."); return; }
 
             int binary = 0, xml = 0, instances = 0;
             var undecoded = new HashSet<string>();
@@ -47,13 +106,10 @@ namespace Omnipotent.Tests.OmniBlox
             Assert.True(binary > 0);
         }
 
-        [Fact]
+        [InstalledRobloxFact("characterR15.rbxm")]
         public void CharacterR15_HasTheRigWithRealSizes()
         {
-            string? path = FindInstalled("characterR15.rbxm");
-            if (path == null) { output.WriteLine("characterR15.rbxm not installed; skipped."); return; }
-
-            var doc = RbxFile.Read(File.ReadAllBytes(path));
+            var doc = RbxFile.Read(File.ReadAllBytes(FindInstalled("characterR15.rbxm")!));
             var all = doc.AllInstances().ToList();
             var root = all.First(i => i.Name == "HumanoidRootPart");
             Assert.Equal("Part", root.ClassName);
@@ -69,13 +125,13 @@ namespace Omnipotent.Tests.OmniBlox
             Assert.IsType<RbxInstance>(joint.Get("Part0")?.Value);
         }
 
-        [Fact]
-        public void BinaryModel_SurvivesXmlRoundTrip()
-        {
-            string? path = FindInstalled("characterR15.rbxm") ?? InstalledRobloxFiles().FirstOrDefault(f => f.EndsWith(".rbxm", StringComparison.OrdinalIgnoreCase));
-            if (path == null) { output.WriteLine("No binary fixture; skipped."); return; }
+        [InstalledRobloxFact]
+        public void BinaryModel_SurvivesXmlRoundTrip() =>
+            AssertSurvivesXmlRoundTrip(File.ReadAllBytes(FindInstalled("characterR15.rbxm") ?? InstalledRobloxFiles().First(f => f.EndsWith(".rbxm", StringComparison.OrdinalIgnoreCase))));
 
-            var original = RbxFile.Read(File.ReadAllBytes(path));
+        private static void AssertSurvivesXmlRoundTrip(byte[] model)
+        {
+            var original = RbxFile.Read(model);
             byte[] xml = RbxXmlWriter.WriteBytes(original);
             Assert.True(RbxXmlReader.LooksXml(xml));
             var reread = RbxFile.Read(xml);

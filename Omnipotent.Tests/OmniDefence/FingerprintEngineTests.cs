@@ -1,7 +1,6 @@
 using Microsoft.Data.Sqlite;
 using Omnipotent.Services.OmniDefence;
 using Omnipotent.Services.OmniDefence.Fingerprint;
-using System.Diagnostics;
 using static Omnipotent.Tests.OmniDefence.FingerprintTestKit;
 
 namespace Omnipotent.Tests.OmniDefence
@@ -43,13 +42,14 @@ namespace Omnipotent.Tests.OmniDefence
         }
 
         [Fact]
-        public void Offer_NeverBlocks_EvenWithNoConsumer()
+        public async Task Offer_NeverBlocks_EvenWithNoConsumer()
         {
             var engine = new FingerprintEngine(null);
-            var sw = Stopwatch.StartNew();
-            for (int i = 0; i < FingerprintEngine.SignalCapacity + 10_000; i++) engine.Offer(Script("1.1.1." + (i % 250), i));
-            sw.Stop();
-            Assert.True(sw.ElapsedMilliseconds < 2_000, $"Offer took {sw.ElapsedMilliseconds}ms");
+            // On its own thread with a limit: an Offer that waited for room would otherwise hang the run, not fail it.
+            await Task.Factory.StartNew(() =>
+            {
+                for (int i = 0; i < FingerprintEngine.SignalCapacity + 10_000; i++) engine.Offer(Script("1.1.1." + (i % 250), i));
+            }, TaskCreationOptions.LongRunning).WaitAsync(TimeSpan.FromSeconds(30));
             Assert.True(engine.Backlog <= FingerprintEngine.SignalCapacity);
         }
 

@@ -43,11 +43,10 @@ namespace Omnipotent.Tests.MemeScraper
         private static readonly DateTime OutageStart = new(2026, 8, 14, 0, 0, 0, DateTimeKind.Utc);
         private static readonly DateTime OutageEnd = new(2026, 8, 18, 0, 0, 0, DateTimeKind.Utc);
 
-        [Fact]
+        [FixtureExportFact("MEMESCRAPER_FIXTURES", "memescraper")]
         public void ExportWebsiteFixtures()
         {
-            string? output = Environment.GetEnvironmentVariable("MEMESCRAPER_FIXTURES");
-            if (string.IsNullOrWhiteSpace(output)) return;
+            string output = Environment.GetEnvironmentVariable("MEMESCRAPER_FIXTURES")!;
             Directory.CreateDirectory(output);
 
             var (sources, reels, history) = Build();
@@ -205,7 +204,7 @@ namespace Omnipotent.Tests.MemeScraper
                 var start = Now.Date.AddDays(-spec.StartDaysAgo);
                 var source = new Source
                 {
-                    SourceID = Guid.NewGuid().ToString(),
+                    SourceID = new Guid(i + 1, 0, 0, new byte[8]).ToString(), // the same on every export
                     Username = spec.User,
                     AccountID = (1_000_000 + i * 7919).ToString(),
                     FullName = spec.Name,

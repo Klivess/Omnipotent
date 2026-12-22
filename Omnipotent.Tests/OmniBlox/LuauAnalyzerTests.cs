@@ -14,13 +14,8 @@ namespace Omnipotent.Tests.OmniBlox
         private readonly ITestOutputHelper output;
         public LuauAnalyzerTests(ITestOutputHelper output) => this.output = output;
 
-        private static LuauToolchain? Tools()
-        {
-            string? exe = Environment.GetEnvironmentVariable("OMNIBLOX_LUAU_LSP");
-            string? defs = Environment.GetEnvironmentVariable("OMNIBLOX_LUAU_DEFS");
-            if (string.IsNullOrEmpty(exe) || !File.Exists(exe) || string.IsNullOrEmpty(defs) || !File.Exists(defs)) return null;
-            return LuauToolchain.At(exe, defs);
-        }
+        private static LuauToolchain Tools() =>
+            LuauToolchain.At(Environment.GetEnvironmentVariable("OMNIBLOX_LUAU_LSP")!, Environment.GetEnvironmentVariable("OMNIBLOX_LUAU_DEFS")!);
 
         private static CompileResult Compile(GameWorkspace ws)
         {
@@ -30,14 +25,13 @@ namespace Omnipotent.Tests.OmniBlox
             return result;
         }
 
-        [Theory]
+        [LuauLspTheory]
         [InlineData("obby")]
         [InlineData("tycoon")]
         [InlineData("simulator")]
         public async Task TheGameKit_TypeChecksCleanInStrictMode(string template)
         {
             var tools = Tools();
-            if (tools == null) { output.WriteLine("OMNIBLOX_LUAU_LSP / OMNIBLOX_LUAU_DEFS not set; skipped."); return; }
             using var dir = new TempDir();
             var ws = BuildTests.ObbyWorkspace(dir.Path);
             var manifest = ws.LoadManifest();
@@ -53,11 +47,10 @@ namespace Omnipotent.Tests.OmniBlox
             Assert.True(kitErrors.Count == 0, string.Join("\n", kitErrors));
         }
 
-        [Fact]
+        [LuauLspFact]
         public async Task AGamesMistakes_AreCaughtWithTheirFileAndLine()
         {
             var tools = Tools();
-            if (tools == null) { output.WriteLine("OMNIBLOX_LUAU_LSP / OMNIBLOX_LUAU_DEFS not set; skipped."); return; }
             using var dir = new TempDir();
             var ws = BuildTests.ObbyWorkspace(dir.Path);
             ws.WriteFile("src/server/systems/Forest.luau",

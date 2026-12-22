@@ -84,15 +84,12 @@ namespace Omnipotent.Tests.OmniBlox
             Assert.DoesNotContain(lints, l => l.Line == 5);
         }
 
-        [Fact]
+        [InstalledRobloxFact]
         public void EveryScriptRobloxShips_Parses()
         {
             // Every installed version, not just the newest: more (and older) real Luau.
             string versions = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Roblox", "Versions");
-            var files = Directory.Exists(versions)
-                ? Directory.EnumerateFiles(versions, "*.rbxm*", SearchOption.AllDirectories).ToList()
-                : new List<string>();
-            if (files.Count == 0) { output.WriteLine("No local Roblox install; skipped."); return; }
+            var files = Directory.EnumerateFiles(versions, "*.rbxm*", SearchOption.AllDirectories).ToList();
             int scripts = 0, lines = 0;
             var failures = new List<string>();
             var seen = new HashSet<string>();

@@ -22,11 +22,10 @@ namespace Omnipotent.Tests.OmniBlox
         /// The live studio's "Chop the Forest" map — a flat 140×398 strip of grass floating in the sky with a few
         /// bushes, which the old report scored 100/100 — must now be blocked and score low.
         /// </summary>
-        [Fact]
+        [LiveExportFact("chop_r28_scene.json")]
         public void TheLiveChopMap_IsBlockedAndScoresLow()
         {
-            string? live = Environment.GetEnvironmentVariable("OMNIBLOX_LIVE_DIR");
-            if (string.IsNullOrEmpty(live) || !File.Exists(Path.Combine(live, "chop_r28_scene.json"))) return;
+            string live = Environment.GetEnvironmentVariable("OMNIBLOX_LIVE_DIR")!;
             using var temp = new TempDir();
             var library = LiveLibrary.Import(live, Path.Combine(temp.Path, "assets"));
             var catalog = AssetCatalog.FromRecords(library.Recent(AssetStatus.Labeled, 200));
@@ -75,12 +74,12 @@ namespace Omnipotent.Tests.OmniBlox
         /// The map the builder's tools make (<see cref="WorldToolTests.MapSteps"/>) from the live studio's real models,
         /// compiled into the place file that is published and written out to open in Roblox Studio and play.
         /// </summary>
-        [Fact]
+        [LiveExportFact]
         public async Task AMapFromTheMapTools_WithRealModels_IsACompletePlaceToPlay()
         {
-            string? live = Environment.GetEnvironmentVariable("OMNIBLOX_LIVE_DIR");
-            if (string.IsNullOrEmpty(live) || !Directory.Exists(live)) return;
-            string outDir = Environment.GetEnvironmentVariable("OMNIBLOX_RENDER_OUT") is { Length: > 0 } o ? o : Path.Combine(Path.GetTempPath(), "omniblox-live-maps");
+            string live = Environment.GetEnvironmentVariable("OMNIBLOX_LIVE_DIR")!;
+            using var temp = new TempDir();
+            string outDir = Environment.GetEnvironmentVariable("OMNIBLOX_RENDER_OUT") is { Length: > 0 } o ? o : temp.Path;
             Directory.CreateDirectory(outDir);
             using var h = new StudioHarness(apiKey: false);
             LiveLibrary.ImportInto(h.Ctx.Library, live);
