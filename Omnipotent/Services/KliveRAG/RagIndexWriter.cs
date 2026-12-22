@@ -22,7 +22,8 @@ namespace Omnipotent.Services.KliveRAG
             this.db = db;
         }
 
-        /// <summary>Upserts one document. Returns true if anything changed (doc was new or content differed).</summary>
+        /// <summary>Upserts one document. Returns true if anything changed (doc was new or content differed).
+        /// Unchanged content still takes the new expiry, so a page fetched again lives as long as its cache row.</summary>
         public async Task<bool> UpsertAsync(RagDocument doc, CancellationToken ct = default)
         {
             if (string.IsNullOrEmpty(doc.DocId) || string.IsNullOrEmpty(doc.Content)) return false;
@@ -40,7 +41,15 @@ namespace Omnipotent.Services.KliveRAG
                     check.CommandText = "SELECT content_hash FROM rag_documents WHERE doc_id=$id";
                     check.Parameters.AddWithValue("$id", doc.DocId);
                     var existing = check.ExecuteScalar() as string;
-                    if (existing == doc.ContentHash) return false;
+                    if (existing == doc.ContentHash)
+                    {
+                        using var renew = conn.CreateCommand();
+                        renew.CommandText = "UPDATE rag_documents SET expires_at=$e WHERE doc_id=$id AND expires_at IS NOT $e";
+                        renew.Parameters.AddWithValue("$id", doc.DocId);
+                        renew.Parameters.AddWithValue("$e", (object?)doc.ExpiresAtUnixMs ?? DBNull.Value);
+                        renew.ExecuteNonQuery();
+                        return false;
+                    }
                 }
 
                 long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();

@@ -56,7 +56,12 @@ namespace Omnipotent.Services.KliveRAG.Web
                 }
                 body = await httpResp.Content.ReadAsStringAsync(timeout.Token);
             }
-            catch (Exception ex) { resp.Error = $"SearXNG request failed: {ex.Message}"; return resp; }
+            catch (Exception ex)
+            {
+                if (!ct.IsCancellationRequested) container.MarkUnreachable();
+                resp.Error = $"SearXNG request failed: {ex.Message} Its container is checked, and recreated if it is gone, on the next search, so search again.";
+                return resp;
+            }
 
             try
             {

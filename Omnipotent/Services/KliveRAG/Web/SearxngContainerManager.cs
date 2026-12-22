@@ -53,6 +53,10 @@ namespace Omnipotent.Services.KliveRAG.Web
         public string BaseUrl => $"http://127.0.0.1:{hostPort}";
         public bool IsReady => ready;
 
+        /// <summary>Called when a request to a ready container could not be made (removed, stopped, Docker reset):
+        /// the next <see cref="EnsureRunningAsync"/> checks it again and recreates it if it is gone.</summary>
+        public void MarkUnreachable() => ready = false;
+
         /// <summary>Ensures the container is running and healthy. Returns (ok, baseUrl-or-error). Single-flight.</summary>
         public async Task<(bool Ok, string Message)> EnsureRunningAsync(CancellationToken ct)
         {
