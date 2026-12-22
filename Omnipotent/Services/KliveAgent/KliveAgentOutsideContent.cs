@@ -192,14 +192,20 @@ internal static class KliveAgentOutsideContent
     /// <summary>
     /// Whether a call can bring in text other people wrote, so that what the run saves afterwards is unreviewed. Wider
     /// than <see cref="IsOutsideSource"/>, whose results are fenced: also a command that fetches from the web, the
-    /// knowledge search (it covers messages and cached pages), and a service or route that reads such text, judged as v2 does.
+    /// knowledge search (it covers messages and cached pages), a stored file of such text, and a service or route that reads it, judged as v2 does.
     /// </summary>
     internal static bool BringsOutsideText(string tool, string? argsJson)
     {
         if (tool == "start_background_tool") return InnerTool(argsJson) is { } inner && BringsOutsideText(inner.Name, inner.Args);
         if (IsOutsideSource(tool, argsJson) || tool is "search_knowledge" or "read_knowledge_doc" or "request_human") return true;
         if (tool.StartsWith("computer_", StringComparison.Ordinal)) return IsScreenReadingTool(tool);
-        if (tool is "run_powershell" or "run_bash") return FetchesFromTheWeb.IsMatch(ReadString(argsJson, "script") ?? ReadString(argsJson, "command") ?? "");
+        if (tool == "read_data_file") return DataPathCarriesOutsideText(ReadString(argsJson, "path") ?? ReadString(argsJson, "key"));
+        if (tool is "run_powershell" or "run_bash")
+        {
+            string command = ReadString(argsJson, "script") ?? ReadString(argsJson, "command") ?? "";
+            return FetchesFromTheWeb.IsMatch(command)
+                || ReadsOutsideDataFile(command + "\n" + (ReadString(argsJson, "workingDirectory") ?? ReadString(argsJson, "cwd")));
+        }
         if (tool is "execute_js" or "wait_for") return ScriptBringsOutsideText(ReadString(argsJson, tool == "wait_for" ? "check" : "code"));
         string Arg(string name) => KliveAgentServiceTools.ReadString(argsJson, name) ?? "";
         // Whatever its method: routes that search or read messages are POST too, and a call without one is a GET.
@@ -218,8 +224,40 @@ internal static class KliveAgentOutsideContent
     internal static bool ServiceCarriesOutsideText(string? service, string? member = null) =>
         V2.V2ToolRunner.ReadsOutside(V2.V2Tools.ServiceOp, new JObject { ["service"] = service ?? "", ["op"] = member ?? "" });
 
+    /// <summary>Whether a path under the app's data holds text other people wrote (scraped posts, conversations, mail), by the
+    /// same sources. What stands before SavedData is only where Omnipotent is installed, and the agent's own logs and state
+    /// are not outside text whatever a file is called.</summary>
+    internal static bool DataPathCarriesOutsideText(string? path)
+    {
+        string inData = BeforeSavedData.Replace(path ?? "", "");
+        return !OwnState.IsMatch(inData) && ServiceCarriesOutsideText(inData);
+    }
+
     // A quote may be escaped: a script that starts a background task carries that task's script as a string.
     private const string Quote = @"\\?[""'`]", Quoted = Quote + @"([^""'`\\]+)" + Quote;
+    private static readonly Regex BeforeSavedData = new(@"^.*\bSavedData[\\/]+", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    // KliveAgent's folder, by key or by path, except where it keeps what others wrote to it.
+    private static readonly Regex OwnState = new(
+        @"^KliveAgent(?!(?:Directory)?[\\/]*(?:Conversations|ChatRuns|Attachments))(?:\w*Directory)?[\\/](?!.*\.\.)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    // A data path written out in a command or script: GetGlobalPath('<key>'), a quoted "<Name>Directory" key, or SavedData/<path>
+    // (also joined to it: 'SavedData', '<path>').
+    private static readonly Regex DataPath = new(
+        @"\bGetGlobalPath\s*\(\s*(?!" + Quote + "SavedDataDirectory" + Quote + ")" + Quoted
+        + "|" + Quote + @"(?!SavedDataDirectory\\?[""'`])(\w+Directory\b[^""'`]*)" + Quote
+        + @"|\bSavedData(?:Directory)?(?:[\\/]+|" + Quote + @"\s*\)?\s*[+,]\s*" + Quote + @"[\\/]*)([^\s""'`|;<>(){}]+)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    // head, tail and the like read a file only where nothing is piped into them; "type" is also an ordinary word.
+    private static readonly Regex ReadsAFile = new(
+        @"\b(?:Get-Content|gc|cat|Select-String|sls|findstr|Import-Csv|ReadFile|ReadAll\w*|ReadLines|StreamReader|OpenText|OpenRead)\b|\bopen\s*\("
+        + @"|(?<![\w.$])type\s+(?![\s=:|&)])|(?<!\|\s*)\b(?:head|tail|grep|jq|sed|awk)\s",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    /// <summary>Whether a command or script reads files and names a data path that holds other people's text. Only its paths
+    /// are judged, never its other words.</summary>
+    private static bool ReadsOutsideDataFile(string text) => ReadsAFile.IsMatch(text)
+        && DataPath.Matches(text).Any(m => DataPathCarriesOutsideText(m.Groups[1].Value + m.Groups[2].Value + m.Groups[3].Value));
+
     private static readonly Regex ScriptRoute = new(@"\bRoute\s*\(\s*" + Quote + @"\w+" + Quote + @"\s*,\s*" + Quote + @"([^""'`\\]+)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
     private static readonly Regex ScriptService = new(
@@ -228,12 +266,12 @@ internal static class KliveAgentOutsideContent
     // A method called on any object, or a .NET member (they start with a capital). An exception's Message is neither.
     private static readonly Regex ScriptMember = new(@"\.(?!Message\b(?!\s*\())([A-Z]\w*|\w+(?=\s*\())", RegexOptions.Compiled);
 
-    /// <summary>The same for a script's text: also the routes, services and members it names, judged as native calls to
-    /// them are. Its other words and strings are not judged.</summary>
+    /// <summary>The same for a script's text: also the routes, services, members and data files it names, judged as native
+    /// calls to them are. Its other words and strings are not judged.</summary>
     internal static bool ScriptBringsOutsideText(string? code)
     {
         code ??= "";
-        return ScriptMayReadOutside(code) || FetchesFromTheWeb.IsMatch(code) || ScriptSearchesKnowledge.IsMatch(code)
+        return ScriptMayReadOutside(code) || FetchesFromTheWeb.IsMatch(code) || ScriptSearchesKnowledge.IsMatch(code) || ReadsOutsideDataFile(code)
             || ScriptRoute.Matches(code).Any(m => RouteCarriesOutsideText(m.Groups[1].Value))
             || ScriptService.Matches(code).Any(m => ServiceCarriesOutsideText(m.Groups[1].Value, m.Groups[2].Value))
             || ScriptMember.Matches(code).Any(m => ServiceCarriesOutsideText(m.Groups[1].Value));

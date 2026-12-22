@@ -89,6 +89,12 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
         /// <summary>An outage that has held a sale up this long is reported once; the bot keeps retrying.</summary>
         public static readonly TimeSpan OutageAlertAfter = TimeSpan.FromDays(3);
 
+        /// <summary>
+        /// Tries an outage stops are <see cref="OutageRetry"/> apart. After a gap this long the sale was held by something else
+        /// (account away, Steam login, trade lock, server off), so the next failure starts a new outage.
+        /// </summary>
+        public static readonly TimeSpan OutageGap = TimeSpan.FromHours(24);
+
         private readonly IExitHost host;
         private readonly Func<DateTime> utcNow;
         private (string? ListingId, DateTime AtUtc, RelistFacts? Facts) lastInspection;
@@ -491,7 +497,12 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
         /// </summary>
         private async Task<string> WaitOutOutageAsync(PurchasedListing p, DateTime now, string failure)
         {
-            if (p.SaleOutageSinceUtc == default) p.SaleOutageSinceUtc = now;
+            if (p.SaleOutageSinceUtc == default || now - p.SaleOutageLastUtc > OutageGap)
+            {
+                p.SaleOutageSinceUtc = now;
+                p.SaleOutageAlertedUtc = default;
+            }
+            p.SaleOutageLastUtc = now;
             p.SaleDeferredUntilUtc = now + OutageRetry;
             p.LastSaleFailure = failure;
             bool tell = now - p.SaleOutageSinceUtc >= OutageAlertAfter && p.SaleOutageAlertedUtc == default;
@@ -508,6 +519,7 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
         private static void EndOutage(PurchasedListing p)
         {
             p.SaleOutageSinceUtc = default;
+            p.SaleOutageLastUtc = default;
             p.SaleOutageAlertedUtc = default;
         }
 

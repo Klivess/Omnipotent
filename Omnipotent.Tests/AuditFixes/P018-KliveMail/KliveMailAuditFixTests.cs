@@ -787,7 +787,8 @@ namespace Omnipotent.Tests.AuditFixes.P018_KliveMail
                 var cert = relay == "wrong certificate"
                     ? new System.Security.Cryptography.X509Certificates.X509Certificate2(made.Export(System.Security.Cryptography.X509Certificates.X509ContentType.Pfx)) : null;
 #pragma warning restore SYSLIB0057
-                running = KliveMailService.CreateSmtpServer(port, cert, new CountingStore(), IPAddress.Loopback).StartAsync(cts.Token);
+                running = KliveMailService.CreateSmtpServer(port,
+                    cert == null ? null : new global::Omnipotent.Services.KliveMail.Smtp.KliveMailCertificate(cert, () => throw new InvalidOperationException("not read again")), new CountingStore(), IPAddress.Loopback).StartAsync(cts.Token);
             }
             try
             {

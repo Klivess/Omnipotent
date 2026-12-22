@@ -24,6 +24,7 @@ namespace Omnipotent.Services.OmniTrader.Ledger
         private readonly ConcurrentDictionary<string, FirmPosition> positions = new(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentDictionary<string, decimal> cash = new(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentDictionary<string, bool> tradedPositions = new(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<string, bool> addedPositions = new(StringComparer.OrdinalIgnoreCase);
         private readonly object bookLock = new();
         private long tradesFinished;
 
@@ -59,6 +60,11 @@ namespace Omnipotent.Services.OmniTrader.Ledger
         public bool HasPlatformFills(string accountId, string instrumentId)
             => tradedPositions.ContainsKey(PositionKey(accountId, instrumentId));
 
+        /// <summary>Whether one of those fills opened the holding, added to it or turned it over. One that only sold
+        /// part of what was adopted did not put anything there.</summary>
+        public bool HasPlatformAdditions(string accountId, string instrumentId)
+            => addedPositions.ContainsKey(PositionKey(accountId, instrumentId));
+
         /// <summary>Moves each time a position the platform traded goes flat or turns over, so the journal
         /// knows when <see cref="FinishedTradesAsync"/> has something new.</summary>
         public long TradesFinished => Interlocked.Read(ref tradesFinished);
@@ -75,6 +81,7 @@ namespace Omnipotent.Services.OmniTrader.Ledger
                 positions.Clear();
                 cash.Clear();
                 tradedPositions.Clear();
+                addedPositions.Clear();
                 foreach (var e in entries) ReplayEntry(e);
                 foreach (var p in positions.Values) p.MarkReplayed = true;
             }
@@ -458,6 +465,7 @@ namespace Omnipotent.Services.OmniTrader.Ledger
             if (quantity == 0m)
             {
                 position.OpenedUtc = null;
+                addedPositions.TryRemove(key, out _);
                 if (tradedPositions.TryRemove(key, out _)) Interlocked.Increment(ref tradesFinished);
             }
             else
@@ -500,6 +508,8 @@ namespace Omnipotent.Services.OmniTrader.Ledger
             });
 
             decimal existing = position.Quantity;
+            if (existing == 0m || Math.Sign(signedQty) == Math.Sign(existing) || Math.Abs(signedQty) > Math.Abs(existing))
+                addedPositions[key] = true;
             position.Fees += Math.Abs(fee);
             position.MarkPrice = price;
             position.MarkReplayed = false;
@@ -528,6 +538,7 @@ namespace Omnipotent.Services.OmniTrader.Ledger
             {
                 position.Quantity = 0m;
                 position.OpenedUtc = null;
+                addedPositions.TryRemove(key, out _);
                 if (tradedPositions.TryRemove(key, out _)) Interlocked.Increment(ref tradesFinished);
                 return;
             }
