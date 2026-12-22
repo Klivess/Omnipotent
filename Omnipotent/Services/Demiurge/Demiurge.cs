@@ -4047,14 +4047,7 @@ namespace Omnipotent.Services.Demiurge
                 {
                     Action<KliveMail.Models.StoredMessage> h = m =>
                     {
-                        _ = handler(new InboundMailStimulus
-                        {
-                            To = m.ToAddress,
-                            From = m.FromAddress,
-                            Subject = m.Subject ?? "",
-                            BodyPreview = m.BodyText ?? StripHtml(m.BodyHtml),
-                            Mailbox = StimulusAdapterManager.MailboxOf(m.ToAddress),
-                        });
+                        _ = handler(ToMailStimulus(m));
                     };
                     mail.MailStored += h;
                     return new ActionDisposable(() => { try { mail.MailStored -= h; } catch { } });
@@ -4081,8 +4074,15 @@ namespace Omnipotent.Services.Demiurge
             }, null, TimeSpan.FromMinutes(2), TimeSpan.FromMinutes(2));
         }
 
-        private static string StripHtml(string? html)
-            => string.IsNullOrEmpty(html) ? "" : System.Text.RegularExpressions.Regex.Replace(html, "<[^>]+>", " ").Trim();
+        internal static InboundMailStimulus ToMailStimulus(KliveMail.Models.StoredMessage m) => new()
+        {
+            To = m.ToAddress,
+            From = m.FromAddress,
+            Subject = m.Subject ?? "",
+            BodyPreview = !string.IsNullOrWhiteSpace(m.BodyText)
+                ? m.BodyText : KliveMail.Persistence.KliveMailRepository.HtmlToText(m.BodyHtml),
+            Mailbox = StimulusAdapterManager.MailboxOf(m.ToAddress),
+        };
 
         /// <summary>
         /// Brings up the desktop-container subsystem (P2). Whether a given STEWARD uses containers

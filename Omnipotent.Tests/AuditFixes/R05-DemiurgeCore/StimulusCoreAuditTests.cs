@@ -71,6 +71,65 @@ namespace Omnipotent.Tests.AuditFixes.R05_DemiurgeCore
         }
 
         [Fact]
+        public async Task Triage_ReadsTheText_OfAnHtmlOnlyMail()
+        {
+            string box = "r05-" + Guid.NewGuid().ToString("N"), criterion = "criterion-" + box;
+            var (mgr, hooks, _, sid, delivered, prompts) = NewManager(criterion);
+            Func<InboundMailStimulus, Task>? handler = null;
+            mgr.MailSource = h => { handler = h; return new ActionDisposable(() => { }); };
+            StimulusHookRecord? hook = null;
+            string css = string.Concat(Enumerable.Repeat(".btn-primary { color: #ff6600; padding: 12px }\n", 200));
+            Assert.True(css.Length > 4000);
+            try
+            {
+                hook = hooks.Create(new StimulusHookRecord { StewardID = sid, SourceKind = "email", SourceSpecJson = "{\"mailbox\":\"" + box + "\"}", RecognitionCriterion = criterion });
+                mgr.ArmAll();
+                await handler!(Omnipotent.Services.Demiurge.Demiurge.ToMailStimulus(new Omnipotent.Services.KliveMail.Models.StoredMessage
+                {
+                    ToAddress = box + "@klive.dev", FromAddress = "sales@supplier.example", Subject = "Your request", BodyText = null,
+                    BodyHtml = "<html><head><title>Template</title><style>" + css + "</style></head><body><style>" + css + "</style>"
+                        + "<div>" + string.Concat(Enumerable.Repeat("&zwnj;&nbsp;", 300)) + "</div>"
+                        + "<p>We can deliver the <b>steel beams</b> for &pound;5400.</p></body></html>",
+                }));
+                Assert.True(SpinWait.SpinUntil(() => { lock (delivered) return delivered.Count == 1; }, TimeSpan.FromSeconds(10)));
+
+                string prompt = Assert.Single(prompts);
+                Assert.Contains("| Body: We can deliver the steel beams for £5400.", prompt);
+                Assert.DoesNotContain("btn-primary", prompt);
+                Assert.DoesNotContain("padding", prompt);
+                Assert.DoesNotContain("Template", prompt);
+            }
+            finally { mgr.Dispose(); if (hook != null) hooks.Delete(sid, hook.HookID); }
+        }
+
+        [Theory]
+        [InlineData(null, "<style>p{}</style><img src='offer.png'>")]
+        [InlineData("  \r\n", null)]
+        [InlineData(null, "<p>&zwnj;&nbsp;&#847;</p>")]
+        public void MailExcerpt_SaysWhenThereIsNoText(string? text, string? html)
+        {
+            var mail = Omnipotent.Services.Demiurge.Demiurge.ToMailStimulus(new Omnipotent.Services.KliveMail.Models.StoredMessage
+                { ToAddress = "a@klive.dev", FromAddress = "b@c.d", Subject = "s", BodyText = text, BodyHtml = html });
+            Assert.EndsWith("| Body: " + StimulusAdapterManager.NoTextMark, StimulusAdapterManager.MailExcerpt(mail));
+        }
+
+        [Fact]
+        public void MailExcerpt_SaysWhenTheBodyIsCut()
+        {
+            string Context(string body)
+            {
+                var now = DateTime.UtcNow;
+                string excerpt = StimulusAdapterManager.MailExcerpt(new InboundMailStimulus { From = "a@b.c", Subject = "s", BodyPreview = body });
+                return StimulusAdapterManager.MailTriageContext(new CoalescedBatch(new[] { "one" }, 1, 0, now, now, now) { Contexts = new[] { excerpt } })!;
+            }
+            Assert.EndsWith(StimulusAdapterManager.CutMark, Context(new string('x', 1900))); // only over the batch's room
+            Assert.EndsWith(StimulusAdapterManager.CutMark, Context(new string('x', 5000)));
+            // Short once its link is masked, but text after the first 4,000 characters was never read.
+            Assert.EndsWith(StimulusAdapterManager.CutMark, Context("https://a.example/" + new string('x', 5000) + " the quote"));
+            Assert.DoesNotContain(StimulusAdapterManager.CutMark, Context("a short mail"));
+        }
+
+        [Fact]
         public void EveryMailOfABatch_GetsItsShareOfTheContext()
         {
             var now = DateTime.UtcNow;

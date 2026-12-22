@@ -628,16 +628,30 @@ namespace Omnipotent.Services.Demiurge.Stimulus
         private static readonly Regex CodeLike = new(@"(?<![\p{Sc}\w.,-])(?:\d{2,4}(?:[ -]\d{2,4})+|(?=[\w-]*\d)\w[\w-]{3,})(?!\w)",
             RegexOptions.CultureInvariant | RegexOptions.Compiled);
 
+        // Newsletter-style mail pads its first line with these; they would use up the excerpt, or split a code.
+        private static readonly Regex Invisible = new(@"[\p{Cf}\u034F]+", RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
+        // The triage prompt explains both marks, so missing text is never read as "does not match".
+        internal const string CutMark = "… [cut]";
+        internal const string NoTextMark = "[no readable text]";
+
+        private static string Cut(string s, int max) => s.Length <= max ? s : s[..(max - CutMark.Length)] + CutMark;
+
         /// <summary>One mail as triage sees it: one line, with anything that could be a code or a sign-in link masked.</summary>
         internal static string MailExcerpt(InboundMailStimulus mail)
         {
             static string Masked(string? text, int max)
             {
-                text = Regex.Replace(Truncate(text ?? "", 4000), @"\s+", " ").Trim();
-                text = LinkPath.Replace(text, "${host}/[link]");
-                return Truncate(CodeLike.Replace(text, "[code]"), max);
+                const int most = 4000;
+                text ??= "";
+                bool partial = text.Length > most;
+                if (partial) text = text[..most];
+                text = Regex.Replace(Invisible.Replace(text, ""), @"\s+", " ").Trim();
+                text = CodeLike.Replace(LinkPath.Replace(text, "${host}/[link]"), "[code]");
+                return Cut(partial ? text + CutMark : text, max);
             }
-            return $"Subject: {Masked(mail.Subject, 200)} | From: {Truncate(mail.From ?? "", 100)} | Body: {Masked(mail.BodyPreview, StimulusAgent.MaxEmailContextLength)}";
+            string body = Masked(mail.BodyPreview, StimulusAgent.MaxEmailContextLength);
+            return $"Subject: {Masked(mail.Subject, 200)} | From: {Truncate(mail.From ?? "", 100)} | Body: {(body.Length > 0 ? body : NoTextMark)}";
         }
 
         /// <summary>The batch's mails share the room evenly, so one late in a burst is judged on its content too.</summary>
@@ -649,7 +663,7 @@ namespace Omnipotent.Services.Demiurge.Stimulus
             int unshown = batch.Total - shown.Count;
             // First, so the cap can never cut it off.
             string note = unshown > 0 ? $"({unshown} more mails are not shown here; confirm if the criterion could apply to them)\n" : "";
-            return note + string.Join("\n", shown.Select(c => Truncate(c, room / shown.Count - 2)));
+            return note + string.Join("\n", shown.Select(c => Cut(c, room / shown.Count - 2)));
         }
 
         internal static string MailPayload(CoalescedBatch batch)
