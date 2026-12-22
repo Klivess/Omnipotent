@@ -62,6 +62,16 @@ public static class ToolArgumentContract
     public const string TypeMismatch = "type_mismatch";
     public const string EnumMismatch = "enum_mismatch";
 
+    /// <summary>JToken.Parse, except that date-shaped strings stay the text the model sent. The default turns
+    /// them into Date tokens, which lose their offset and print in the server's culture.</summary>
+    internal static JToken ParseJson(string json)
+    {
+        using var reader = new JsonTextReader(new StringReader(json)) { DateParseHandling = DateParseHandling.None };
+        var token = JToken.ReadFrom(reader);
+        while (reader.Read()) { /* anything but a comment after the value throws */ }
+        return token;
+    }
+
     /// <summary>Validates and normalizes arguments against an operation's schema. Coerces the scalar
     /// shapes providers habitually get wrong ("5" for an integer, "true" for a boolean, 3 for a number)
     /// and records each coercion as a warning rather than failing the call.</summary>
@@ -77,7 +87,7 @@ public static class ToolArgumentContract
             JToken parsed;
             try
             {
-                parsed = JToken.Parse(argumentsJson);
+                parsed = ParseJson(argumentsJson);
             }
             catch (JsonException ex)
             {
@@ -90,7 +100,7 @@ public static class ToolArgumentContract
             // JSON string. Unwrap that once before giving up on it.
             if (parsed.Type == JTokenType.String)
             {
-                try { parsed = JToken.Parse(parsed.Value<string>() ?? ""); }
+                try { parsed = ParseJson(parsed.Value<string>() ?? ""); }
                 catch { /* genuinely a string - the object check below reports it */ }
             }
 
@@ -184,10 +194,10 @@ public static class ToolArgumentContract
         {
             case "string":
                 if (value.Type == JTokenType.String) return value;
-                if (value.Type is JTokenType.Integer or JTokenType.Float or JTokenType.Boolean or JTokenType.Date)
+                if (value.Type is JTokenType.Integer or JTokenType.Float or JTokenType.Boolean)
                 {
                     warnings.Add($"{path} read as text.");
-                    return JValue.CreateString(value.ToString());
+                    return JValue.CreateString(value.ToString(Formatting.None));
                 }
                 error = TypeError(path, "a string", value);
                 return value;
@@ -237,6 +247,19 @@ public static class ToolArgumentContract
 
             case "array":
                 if (value.Type == JTokenType.Array) return value;
+                if (value.Type == JTokenType.String
+                    && (value.Value<string>() ?? "").TrimStart().StartsWith('['))
+                {
+                    try
+                    {
+                        if (ParseJson(value.Value<string>()!) is JArray decoded)
+                        {
+                            warnings.Add($"{path} decoded from a JSON string.");
+                            return decoded;
+                        }
+                    }
+                    catch (JsonException) { /* text that happens to start with '[' - one item, below */ }
+                }
                 // A single value where a list was wanted is a near-universal provider habit.
                 warnings.Add($"{path} wrapped into a single-item list.");
                 return new JArray(value);
@@ -247,7 +270,7 @@ public static class ToolArgumentContract
                 {
                     try
                     {
-                        var reparsed = JToken.Parse(value.Value<string>() ?? "");
+                        var reparsed = ParseJson(value.Value<string>() ?? "");
                         if (reparsed.Type == JTokenType.Object)
                         {
                             warnings.Add($"{path} decoded from a JSON string.");

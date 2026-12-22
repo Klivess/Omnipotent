@@ -1,5 +1,6 @@
 using System.Reflection;
 using System.Text;
+using System.Text.RegularExpressions;
 using Omnipotent.Service_Manager;
 
 namespace Omnipotent.Services.ServiceTools;
@@ -62,7 +63,17 @@ public sealed class OmniToolRegistry
         "GetServiceObject", "GetServiceMonitor", "GetLoggerService", "GetTimeManagerService",
         "GetDataHandler", "GetSeleniumManager", "GetOmniGlobalSettingsManager", "GetThread",
         "GetServiceUptime", "GetManagerUptime", "GetName", "GetThreadAnteriority",
+        // The typed settings getters return a stored secret in plaintext and create the setting they are
+        // asked for. FindExistingSetting stays: it only reads, and masks sensitive values.
+        "GetBoolOmniSetting", "GetIntOmniSetting", "GetStringOmniSetting", "GetDropdownOmniSetting",
+        "GetStringListOmniSetting",
+        // Any file on the host by path (read_data_file covers the data folder), the server's certificate,
+        // and a password check.
+        "ReadDataFromFile", "ReadBytesFromFile", "GetServerCertificate", "GetProfileByPassword",
     };
+
+    /// <summary>A read-prefixed name that goes on to act: FindAndPurchase…, GetOrCreate….</summary>
+    private static readonly Regex ReadsThenActs = new("And[A-Z]|Or(Create|Add)", RegexOptions.CultureInvariant);
 
     private readonly Dictionary<string, OmniToolGroup> toolsByName = new(StringComparer.Ordinal);
     private readonly Dictionary<string, OmniServiceSurface> servicesByKey = new(StringComparer.OrdinalIgnoreCase);
@@ -290,6 +301,7 @@ public sealed class OmniToolRegistry
             if (m.IsSpecialName || m.IsGenericMethod) continue;
             if (ReflectiveDenyList.Contains(m.Name)) continue;
             if (!ReadPrefixes.Any(pfx => m.Name.StartsWith(pfx, StringComparison.Ordinal))) continue;
+            if (ReadsThenActs.IsMatch(m.Name)) continue;
 
             // A read that returns nothing tells the agent nothing.
             if (m.ReturnType == typeof(void) || m.ReturnType == typeof(Task)) continue;

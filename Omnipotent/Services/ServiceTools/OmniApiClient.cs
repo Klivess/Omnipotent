@@ -3,8 +3,10 @@ using System.Net;
 using System.Text;
 using Newtonsoft.Json.Linq;
 using Omnipotent.Profiles;
+using Omnipotent.Profiles.Permissions;
 using Omnipotent.Service_Manager;
 using Omnipotent.Services.KliveAgent;
+using Omnipotent.Services.KliveAgent.V2;
 
 namespace Omnipotent.Services.ServiceTools;
 
@@ -55,14 +57,16 @@ public sealed class OmniApiClient
     /// <summary>Response body budget, in tokens.</summary>
     public int ResultTokenBudget { get; set; } = 1200;
 
-    public async Task<OmniToolInvocation> ExecuteAsync(string? argumentsJson, CancellationToken ct)
+    /// <param name="goal">What the run was asked to do. When given, a route that deletes, spends or messages
+    /// is called only if the goal asks for that; it is refused, never held for approval.</param>
+    public async Task<OmniToolInvocation> ExecuteAsync(string? argumentsJson, CancellationToken ct, string? goal = null)
     {
         var stopwatch = Stopwatch.StartNew();
 
         JObject args;
         try
         {
-            args = string.IsNullOrWhiteSpace(argumentsJson) ? new JObject() : JObject.Parse(argumentsJson);
+            args = string.IsNullOrWhiteSpace(argumentsJson) ? new JObject() : ParseArguments(argumentsJson);
         }
         catch (Exception ex)
         {
@@ -81,6 +85,20 @@ public sealed class OmniApiClient
         if (pathError != null)
             return new OmniToolInvocation(false, pathError);
 
+        bool mutating = method != "GET";
+        var redacted = OmniToolResultFormatter.RedactArguments(args);
+
+        var api = resolveServices()?.OfType<Services.KliveAPI.KliveAPI>().FirstOrDefault();
+        if (api?.ControllerLookup == null)
+            return new OmniToolInvocation(false, "KliveAPI is not running yet, so omni_api has no routes to call. Try again shortly.");
+        var refusal = RouteRefusal(api.DescribeRoutes(), method, path, goal);
+        if (refusal != null)
+        {
+            audit.Record(new OmniToolAuditEntry(DateTime.UtcNow, OmniToolCatalog.UniversalApiTool,
+                $"{method} {path}", "KliveAPI", mutating, false, stopwatch.ElapsedMilliseconds, redacted, refusal));
+            return new OmniToolInvocation(false, refusal, false, stopwatch.ElapsedMilliseconds);
+        }
+
         var url = BuildUrl(path, args["query"] as JObject);
 
         var (password, authError) = ResolveKlivesCredential();
@@ -98,9 +116,6 @@ public sealed class OmniApiClient
             request.Content = new StringContent(payload, Encoding.UTF8, "application/json");
         }
 
-        bool mutating = method != "GET";
-        var redacted = OmniToolResultFormatter.RedactArguments(args);
-
         try
         {
             using var response = await Http.SendAsync(request, HttpCompletionOption.ResponseContentRead, ct);
@@ -109,10 +124,6 @@ public sealed class OmniApiClient
 
             bool ok = response.IsSuccessStatusCode;
             var rendered = Render(response.StatusCode, text, response);
-            // A guessed path: name the routes that do exist near it, so the next call is not another guess
-            // (three 404s in a row for /omnitrader/… when the routes live under /api/omnitrader/…).
-            if (response.StatusCode == HttpStatusCode.NotFound && SuggestRoutes(path) is { } suggestion)
-                rendered += "\n" + suggestion;
 
             audit.Record(new OmniToolAuditEntry(DateTime.UtcNow, OmniToolCatalog.UniversalApiTool,
                 $"{method} {path}", "KliveAPI", mutating, ok, stopwatch.ElapsedMilliseconds, redacted,
@@ -153,7 +164,51 @@ public sealed class OmniApiClient
         return null;
     }
 
-    private static string BuildUrl(string path, JObject? query)
+    private static JObject ParseArguments(string argumentsJson)
+        => ToolArgumentContract.ParseJson(argumentsJson) as JObject
+           ?? throw new Newtonsoft.Json.JsonException("expected a JSON object.");
+
+    /// <summary>
+    /// Why this call is not made, or null to make it. The calls carry an owner token and there is no approval
+    /// step, so what an agent steered by a page or a mail must never reach is refused here: answering
+    /// approvals, reading stored secrets in plaintext, starting its own runs and changing its own controls.
+    /// Only a path registered exactly as given is called, so no other spelling of a route gets past this.
+    /// </summary>
+    internal static string? RouteRefusal(IReadOnlyList<Services.KliveAPI.KliveAPI.RouteDescriptor> routes,
+        string method, string path, string? goal = null)
+    {
+        var asked = path.Split('?')[0];
+        if (asked.Length > 1) asked = asked.TrimEnd('/');
+
+        var onPath = routes.Where(r => string.Equals(r.Path, asked, StringComparison.OrdinalIgnoreCase)).ToList();
+        // A guessed path: name the routes that do exist near it, so the next call is not another guess
+        // (three 404s in a row for /omnitrader/… when the routes live under /api/omnitrader/…).
+        if (onPath.Count == 0) return SuggestRoutes(asked, routes);
+
+        var sameMethod = onPath.Where(r => string.Equals(r.Method, method, StringComparison.OrdinalIgnoreCase)).ToList();
+        foreach (var route in RouteCatalog.Build(sameMethod.Count > 0 ? sameMethod : onPath, source: null))
+        {
+            string? reason = null;
+            var words = RouteCatalog.Words(route.Path).ToHashSet(StringComparer.Ordinal);
+            if (route.Path.Equals("/batch", StringComparison.OrdinalIgnoreCase))
+                reason = "it wraps other routes. Call each route directly instead";
+            else if (words.Contains("approve") || (words.Contains("resolve") && (words.Contains("gates") || words.Contains("handoff"))))
+                reason = "it answers an approval that only Klives may answer. Carry on with work that does not depend on it, and tell him it is waiting";
+            else if (route.PermissionKey == AccountsPerms.SecretsReveal.Key)
+                reason = "it returns a stored secret in plaintext. Use the reference {account:service/field} where the secret is needed; it is filled in without you seeing it";
+            else
+            {
+                // With no goal given, only the lines no goal unlocks (Refuse) apply.
+                var decision = ActionPolicy.ForRoute(route, goal ?? string.Empty);
+                if (decision.Verdict == PolicyVerdict.Refuse || (decision.Verdict == PolicyVerdict.Hold && goal != null))
+                    reason = decision.Reason;
+            }
+            if (reason != null) return $"{method} {asked} was not called: {reason}.";
+        }
+        return null;
+    }
+
+    internal static string BuildUrl(string path, JObject? query)
     {
         var sb = new StringBuilder();
         sb.Append("http://127.0.0.1:").Append(Services.KliveAPI.KliveAPI.apiHTTPPORT).Append(path);
@@ -200,20 +255,14 @@ public sealed class OmniApiClient
             : (token, null);
     }
 
-    /// <summary>The registered routes closest to a path that returned 404, or null when none is close.</summary>
-    private string? SuggestRoutes(string path)
+    /// <summary>The answer for a path no route is registered at, naming the closest that are.</summary>
+    private static string SuggestRoutes(string path, IReadOnlyList<Services.KliveAPI.KliveAPI.RouteDescriptor> routes)
     {
-        try
-        {
-            var api = resolveServices()?.OfType<Services.KliveAPI.KliveAPI>().FirstOrDefault();
-            if (api?.ControllerLookup == null) return null;
-            var routes = api.ControllerLookup.ToDictionary(kv => kv.Key, kv => kv.Value.normalizedMethod, StringComparer.OrdinalIgnoreCase);
-            var close = ClosestRoutes(path, routes.Keys);
-            return close.Count == 0 ? null
-                : "No route is registered at that path. Closest registered routes: "
-                  + string.Join(", ", close.Select(route => $"{routes[route]} {route}"));
-        }
-        catch { return null; }
+        var methods = routes.ToLookup(r => r.Path, r => r.Method, StringComparer.OrdinalIgnoreCase);
+        var close = ClosestRoutes(path, routes.Select(r => r.Path));
+        return $"No route is registered at {path}."
+             + (close.Count == 0 ? "" : " Closest registered routes: "
+                + string.Join(", ", close.Select(route => $"{string.Join("|", methods[route])} {route}")));
     }
 
     /// <summary>Routes that contain the asked-for path (a missing prefix such as /api), then routes that
