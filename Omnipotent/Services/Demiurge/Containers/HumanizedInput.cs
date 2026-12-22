@@ -138,13 +138,18 @@ namespace Omnipotent.Services.Demiurge.Containers
 
         // ── typing ───────────────────────────────────────────────────────────────────────────────
 
-        public async Task TypeTextAsync(string text, CancellationToken ct)
+        /// <param name="onRemaining">Called before every keystroke with the time the rest should take,
+        /// so whoever holds the desktop for it can keep saying how long that will be.</param>
+        public async Task TypeTextAsync(string text, CancellationToken ct, Action<TimeSpan>? onRemaining = null)
         {
             if (string.IsNullOrEmpty(text)) return;
             if (!Enabled) { await transport.TypeTextAsync(text, 18, ct); return; }
             var plan = Plan(r => HumanInputPlanner.PlanTyping(text, profile, r));
+            long remainingMs = plan.Sum(HumanInputPlanner.ExpectedMs);
             foreach (var step in plan)
             {
+                onRemaining?.Invoke(TimeSpan.FromMilliseconds(remainingMs));
+                remainingMs -= HumanInputPlanner.ExpectedMs(step);
                 if (step.PreDelayMs > 0) await Task.Delay(step.PreDelayMs, ct);
                 await transport.TypeCharAsync(step.Char, step.HoldMs, ct);
                 if (step.ThenBackspace)

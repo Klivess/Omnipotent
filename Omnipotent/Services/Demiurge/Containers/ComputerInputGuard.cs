@@ -487,6 +487,12 @@ namespace Omnipotent.Services.Demiurge.Containers
             return text;
         }
 
+        /// <summary>A desktop rebuilt under a new container still shows what was typed into the old one.</summary>
+        internal static void CarryOver(string fromContainerID, string toContainerID)
+        {
+            if (Desktops.TryGetValue(fromContainerID, out var known)) Desktops[toContainerID] = known;
+        }
+
         internal static void ForgetForTests(string containerID) => Desktops.TryRemove(containerID, out _);
     }
 }

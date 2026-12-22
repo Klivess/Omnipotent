@@ -339,8 +339,9 @@ namespace Omnipotent.Services.Demiurge.Containers
                 {
                     // The token has not reached this container yet (or it was rebuilt). The next helper
                     // sync delivers it; until then the old path keeps working.
-                    MarkUnusable("exec", TimeSpan.FromMinutes(2), $"token not accepted ({(int)response.StatusCode})");
+                    // Forget first: it clears every back-off for this endpoint, the one just set included.
                     Forget();
+                    MarkUnusable("exec", TimeSpan.FromMinutes(2), $"token not accepted ({(int)response.StatusCode})");
                     return ComputerDaemonExec.NotReached("computerd did not accept the token");
                 }
                 if (response.StatusCode == HttpStatusCode.NotFound)
@@ -441,9 +442,9 @@ namespace Omnipotent.Services.Demiurge.Containers
         {
             if (events.Count == 0) return new InputOutcome(true, null, null);
             if (Skipping("input", out _) || await ControlPlaneAsync("input", ct) == null) return null;
-            double sleepSeconds = events.Sum(e => e.T == "sleep" ? (e.Ms ?? 0) / 1000.0 : 0);
+            events = SplitLongTyping(events);
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeout.CancelAfter(TimeSpan.FromSeconds(30 + sleepSeconds));
+            timeout.CancelAfter(InputDeadline(events));
             try
             {
                 using var response = await Http.SendAsync(Request(HttpMethod.Post, "/input", JsonContent(new { events })), timeout.Token);
@@ -469,6 +470,51 @@ namespace Omnipotent.Services.Demiurge.Containers
                 return new InputOutcome(false, null, $"The desktop's control daemon did not confirm the input ({ex.GetType().Name}); it may have been applied.");
             }
         }
+
+        /// <summary>
+        /// How long the daemon can take to play <paramref name="events"/>: sleeps, plus typed text and
+        /// repeated keys at their per-keystroke delay. Counting only sleeps reported a long type as
+        /// failed while xdotool kept typing, and the agent typed it again.
+        /// </summary>
+        internal static TimeSpan InputDeadline(IReadOnlyList<DesktopInputEvent> events)
+        {
+            double seconds = 0;
+            foreach (var e in events)
+            {
+                seconds += e.T switch
+                {
+                    "sleep" => (e.Ms ?? 0) / 1000.0,
+                    "type" => (e.Text?.Length ?? 0) * (Math.Clamp(e.Delay ?? 12, 0, 500) + 3) / 1000.0,
+                    "key" => Math.Clamp(e.Repeat ?? 1, 1, 50) * (Math.Clamp(e.Delay ?? 55, 1, 1000) + 3) / 1000.0,
+                    _ => 0,
+                };
+            }
+            return TimeSpan.FromSeconds(30 + seconds * 1.5);
+        }
+
+        /// <summary>The daemon gives each xdotool command 150 s, so typed text is sent as several
+        /// type events of at most about a minute each.</summary>
+        internal static IReadOnlyList<DesktopInputEvent> SplitLongTyping(IReadOnlyList<DesktopInputEvent> events)
+        {
+            if (!events.Any(e => e.T == "type" && e.Text != null && e.Text.Length > TypeChunkChars(e.Delay))) return events;
+            var split = new List<DesktopInputEvent>(events.Count + 4);
+            foreach (var e in events)
+            {
+                int chunk = TypeChunkChars(e.Delay);
+                if (e.T != "type" || e.Text == null || e.Text.Length <= chunk) { split.Add(e); continue; }
+                for (int start = 0; start < e.Text.Length;)
+                {
+                    int length = Math.Min(chunk, e.Text.Length - start);
+                    // Never cut a surrogate pair in two.
+                    if (start + length < e.Text.Length && char.IsHighSurrogate(e.Text[start + length - 1])) length--;
+                    split.Add(DesktopInputEvent.Type(e.Text.Substring(start, length), e.Delay ?? 12));
+                    start += length;
+                }
+            }
+            return split;
+        }
+
+        private static int TypeChunkChars(int? delayMs) => Math.Max(50, 60_000 / (Math.Clamp(delayMs ?? 12, 0, 500) + 3));
 
         public async Task<string?> ClipboardGetAsync(CancellationToken ct)
         {

@@ -24,16 +24,20 @@ namespace Omnipotent.Services.Demiurge.Containers
         }
 
         /// <summary>Desktop width in pixels, overridable via DEMIURGE_DESKTOP_WIDTH (clamped 640–3840).</summary>
-        public static int ResolveDesktopWidth() => ResolveDimension("DESKTOP_WIDTH", DefaultDesktopWidth);
+        public static int ResolveDesktopWidth() => ResolveDimension("DESKTOP_WIDTH", DefaultDesktopWidth, 640, 3840);
 
         /// <summary>Desktop height in pixels, overridable via DEMIURGE_DESKTOP_HEIGHT (clamped 480–2160).</summary>
-        public static int ResolveDesktopHeight() => ResolveDimension("DESKTOP_HEIGHT", DefaultDesktopHeight);
+        public static int ResolveDesktopHeight() => ResolveDimension("DESKTOP_HEIGHT", DefaultDesktopHeight, 480, 2160);
 
-        /// <summary>DEMIURGE_<paramref name="suffix"/>, else the PROJECTS_ name it had before the rename.</summary>
-        private static int ResolveDimension(string suffix, int fallback)
+        /// <summary>DEMIURGE_<paramref name="suffix"/>, else the PROJECTS_ name it had before the rename,
+        /// clamped to this axis's bounds; unset or unparsable falls back to the default.</summary>
+        private static int ResolveDimension(string suffix, int fallback, int min, int max)
         {
             string? fromEnv = DemiurgeLegacyNames.Environment(suffix);
-            return int.TryParse(fromEnv, out int px) && px >= 480 && px <= 3840 ? px : fallback;
+            return ClampDimension(fromEnv, fallback, min, max);
         }
+
+        internal static int ClampDimension(string? value, int fallback, int min, int max) =>
+            int.TryParse(value, out int px) ? Math.Clamp(px, min, max) : fallback;
     }
 }

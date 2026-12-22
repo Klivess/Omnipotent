@@ -34,14 +34,30 @@ namespace Omnipotent.Services.Demiurge.Containers
                 try { records = JsonConvert.DeserializeObject<List<DesktopContainerRecord>>(File.ReadAllText(path)) ?? new(); }
                 catch (Exception ex)
                 {
-                    log($"ContainerRegistry: failed to load ({ex.Message}) — starting empty, file preserved.");
                     records = new();
+                    // Reconcile rebuilds the map from Docker, and its first write replaces this file,
+                    // so the unreadable original is copied aside first. If even that fails, nothing
+                    // is written this run rather than overwrite the only copy.
+                    string preserved = $"{path}.corrupt-{DateTime.UtcNow:yyyyMMddHHmmss}";
+                    try
+                    {
+                        File.Copy(path, preserved, overwrite: false);
+                        log($"ContainerRegistry: failed to load ({ex.Message}) — starting empty, original kept as {Path.GetFileName(preserved)}.");
+                    }
+                    catch (Exception copyEx)
+                    {
+                        saveBlocked = true;
+                        log($"ContainerRegistry: failed to load ({ex.Message}) and could not copy it aside ({copyEx.Message}) — starting empty and not saving over it this run.");
+                    }
                 }
             }
         }
 
+        private bool saveBlocked;
+
         private void SaveLocked()
         {
+            if (saveBlocked) return;
             string tmp = path + ".tmp";
             File.WriteAllText(tmp, JsonConvert.SerializeObject(records, Formatting.Indented));
             File.Move(tmp, path, overwrite: true);
@@ -76,6 +92,22 @@ namespace Omnipotent.Services.Demiurge.Containers
                 records.RemoveAll(r => r.ContainerID == record.ContainerID);
                 records.Add(record);
                 SaveLocked();
+            }
+        }
+
+        /// <summary>Puts <paramref name="replacement"/> in the place of a known desktop in one saved
+        /// step. False, with nothing changed, when that desktop is no longer known.</summary>
+        public bool Replace(string containerID, DesktopContainerRecord replacement)
+        {
+            lock (gate)
+            {
+                if (!records.Any(r => r.ContainerID == containerID && !r.Lost)) return false;
+                var previous = records;
+                records = records.Where(r => r.ContainerID != containerID && r.ContainerID != replacement.ContainerID)
+                    .Append(replacement).ToList();
+                try { SaveLocked(); }
+                catch { records = previous; throw; }
+                return true;
             }
         }
 

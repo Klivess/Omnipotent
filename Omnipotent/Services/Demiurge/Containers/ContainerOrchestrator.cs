@@ -15,6 +15,8 @@ namespace Omnipotent.Services.Demiurge.Containers
     ///
     /// VNC ports are bound to 127.0.0.1 only: the RFB connection carries no auth (security type
     /// None), so network isolation IS the auth boundary — nothing off-box can reach a desktop.
+    /// Desktops sit on <see cref="DesktopNetworkName"/> with inter-container traffic off, so one
+    /// desktop cannot reach another's VNC or browser service over the Docker bridge either.
     /// </summary>
     public class ContainerOrchestrator
     {
@@ -114,7 +116,13 @@ namespace Omnipotent.Services.Demiurge.Containers
         public (long Daemon, long DockerExec) ExecRouteCounts => (Interlocked.Read(ref daemonExecs), Interlocked.Read(ref dockerExecFallbacks));
 
         internal ContainerOrchestrator(ContainerRegistry registry, DockerClient client)
-            : this(registry, _ => { }, _ => "test-desktop", "http://localhost") => this.client = client;
+            : this(registry, _ => { }, _ => "test-desktop", "http://localhost")
+        {
+            this.client = client;
+            clientInjected = true;
+        }
+
+        private readonly bool clientInjected;
 
         /// <summary>
         /// Budget for one desktop-control exec (launch/focus a window). Generous against commands
@@ -849,13 +857,17 @@ namespace Omnipotent.Services.Demiurge.Containers
         /// stable across container recreation and matches the aged browser profile it drives. When the
         /// fingerprint kill switch is off, the var is simply omitted and the launcher skips the
         /// extension — the browser is then byte-for-byte the previous behaviour.</summary>
+        internal const string ContainerManagedDirectory = "/project/.klive";
+        internal static string ContainerProfilePath(string profileSegment) =>
+            $"{ContainerManagedDirectory}/browser-profiles/{profileSegment}";
+
         internal static List<string> BuildContainerEnv(int width, int height, string profileSegment, string stewardID)
         {
             var env = new List<string>
             {
                 $"DISPLAY_WIDTH={width}",
                 $"DISPLAY_HEIGHT={height}",
-                $"OMNIPOTENT_BROWSER_PROFILE=/project/.klive/browser-profiles/{profileSegment}",
+                $"OMNIPOTENT_BROWSER_PROFILE={ContainerProfilePath(profileSegment)}",
                 "KLIVE_AGENT_RUNTIME=/agent-runtime",
             };
             if (BrowserPersona.GloballyEnabled)
@@ -1073,6 +1085,132 @@ namespace Omnipotent.Services.Demiurge.Containers
         }
 
         /// <summary>
+        /// The network every desktop joins instead of Docker's default bridge. Inter-container
+        /// traffic is off on it, so one desktop (whose agent has a sudo shell) cannot open another
+        /// desktop's passwordless VNC or its browser service over the bridge; outbound internet and
+        /// the loopback-published ports still work.
+        /// </summary>
+        internal const string DesktopNetworkName = "demiurge-desktops";
+        private const string IccOption = "com.docker.network.bridge.enable_icc";
+        private volatile bool desktopNetworkReady;
+        private readonly SemaphoreSlim desktopNetworkGate = new(1, 1);
+
+        private async Task EnsureDesktopNetworkAsync(DockerClient docker, CancellationToken ct)
+        {
+            if (desktopNetworkReady) return;
+            await desktopNetworkGate.WaitAsync(ct);
+            try
+            {
+                if (desktopNetworkReady) return;
+                var existing = (await docker.Networks.ListNetworksAsync(new NetworksListParameters
+                {
+                    Filters = new Dictionary<string, IDictionary<string, bool>>
+                    {
+                        ["name"] = new Dictionary<string, bool> { [DesktopNetworkName] = true },
+                    },
+                }, ct)).FirstOrDefault(n => string.Equals(n.Name, DesktopNetworkName, StringComparison.Ordinal));
+                if (existing == null)
+                {
+                    await docker.Networks.CreateNetworkAsync(new NetworksCreateParameters
+                    {
+                        Name = DesktopNetworkName,
+                        Driver = "bridge",
+                        Options = new Dictionary<string, string> { [IccOption] = "false" },
+                        Labels = new Dictionary<string, string> { [ContainerLabels.Owner] = ContainerLabels.OwnerValue },
+                    }, ct);
+                    log($"Created the isolated desktop network '{DesktopNetworkName}' (inter-container traffic off).");
+                }
+                else if (existing.Options == null || !existing.Options.TryGetValue(IccOption, out string? icc)
+                         || !string.Equals(icc, "false", StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidOperationException(
+                        $"Docker network '{DesktopNetworkName}' exists without {IccOption}=false, so desktops on it could reach each other. " +
+                        $"Remove it (docker network rm {DesktopNetworkName}) and it is recreated isolated.");
+                }
+                desktopNetworkReady = true;
+            }
+            finally { desktopNetworkGate.Release(); }
+        }
+
+        /// <summary>
+        /// Moves a STOPPED desktop created before <see cref="DesktopNetworkName"/> existed off the
+        /// default bridge, so it starts isolated. Running containers are left alone (detaching the
+        /// network that carries their published ports would cut the harness off); they move the
+        /// next time they are suspended and resumed or restarted by reconcile.
+        /// </summary>
+        private async Task MoveToDesktopNetworkAsync(DockerClient docker, string containerID, CancellationToken ct)
+        {
+            await EnsureDesktopNetworkAsync(docker, ct);
+            var inspect = await docker.Containers.InspectContainerAsync(containerID, ct);
+            if (inspect.State?.Running == true) return;
+            var networks = inspect.NetworkSettings?.Networks;
+            if (networks != null && networks.Count == 1 && networks.ContainsKey(DesktopNetworkName)) return;
+            if (networks == null || !networks.ContainsKey(DesktopNetworkName))
+                await docker.Networks.ConnectNetworkAsync(DesktopNetworkName, new NetworkConnectParameters { Container = containerID }, ct);
+            foreach (string other in (networks?.Keys ?? Enumerable.Empty<string>()).Where(n => n != DesktopNetworkName).ToList())
+                await docker.Networks.DisconnectNetworkAsync(other, new NetworkDisconnectParameters { Container = containerID, Force = true }, ct);
+            log($"Moved desktop {containerID[..Math.Min(12, containerID.Length)]} onto the isolated network '{DesktopNetworkName}'.");
+        }
+
+        /// <summary>A failed move is logged and the desktop starts where it was, as it always has.</summary>
+        private async Task TryMoveToDesktopNetworkAsync(DockerClient docker, string containerID, CancellationToken ct)
+        {
+            try { await MoveToDesktopNetworkAsync(docker, containerID, ct); }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception ex) { log($"Could not move desktop {containerID[..Math.Min(12, containerID.Length)]} onto '{DesktopNetworkName}': {ex.Message}"); }
+        }
+
+        /// <summary>Limits, network, loopback ports and mounts of a desktop, the same for a new one and
+        /// for one rebuilt from its saved filesystem. Creates the host folders it mounts.</summary>
+        private static HostConfig BuildDesktopHostConfig(string stewardID, string? agentID)
+        {
+            string volumeHostDir = StewardWorkspaceLocator.HostRoot(stewardID);
+            Directory.CreateDirectory(volumeHostDir);
+            string profileSegment = BrowserProfileHandoff.ProfileSegment(agentID);
+            string profileHostDir = BrowserProfileHandoff.ProfilePath(stewardID, agentID);
+            Directory.CreateDirectory(profileHostDir);
+            // Package environments contain platform-specific launchers and native binaries. Keep
+            // them in an owner-specific Linux runtime mount rather than the cross-OS /project tree;
+            // this persists across image/container replacement without allowing one agent's venv
+            // or node_modules to corrupt another's.
+            string runtimeHostDir = Path.Combine(volumeHostDir, ".klive", "agent-runtime", profileSegment);
+            Directory.CreateDirectory(runtimeHostDir);
+            return new HostConfig
+            {
+                // Ceilings, not reservations: an idle desktop costs only what it touches, and
+                // the sum of these ceilings is what DesktopCapacityPolicy admits against.
+                Memory = DesktopCapacityPolicy.DesktopMemoryLimitBytes,
+                MemoryReservation = DesktopCapacityPolicy.DesktopMemoryReservationBytes,
+                MemorySwap = DesktopCapacityPolicy.DesktopMemoryLimitBytes + DesktopCapacityPolicy.DesktopSwapAllowanceBytes,
+                // Under memory pressure the kernel must pick a desktop process, never dockerd.
+                OomScoreAdj = DesktopCapacityPolicy.DesktopOomScoreAdj,
+                PidsLimit = DesktopCapacityPolicy.DesktopPidsLimit,
+                NetworkMode = DesktopNetworkName,
+                // Ephemeral host port, loopback only — see class remarks on the auth boundary.
+                PortBindings = new Dictionary<string, IList<PortBinding>>
+                {
+                    [$"{VncContainerPort}/tcp"] = new List<PortBinding> { new() { HostIP = "127.0.0.1", HostPort = "" } },
+                    // Loopback-only on the host, same as VNC: inside the container the service
+                    // binds every interface (a published port arrives over the bridge), so the
+                    // host binding is the confinement.
+                    [$"{BrowserServiceContainerPort}/tcp"] = new List<PortBinding> { new() { HostIP = "127.0.0.1", HostPort = "" } },
+                },
+                // /project/.klive holds every agent's runtime and browser profile (cookies, saved
+                // logins), so it is covered by an empty tmpfs and only this owner's profile is
+                // bound back in; its runtime is already mounted alone at /agent-runtime.
+                Binds = new List<string>
+                {
+                    $"{volumeHostDir}:/project",
+                    $"{runtimeHostDir}:/agent-runtime",
+                    $"{profileHostDir}:{ContainerProfilePath(profileSegment)}",
+                },
+                Tmpfs = new Dictionary<string, string> { [ContainerManagedDirectory] = "size=1m,mode=0755" },
+                RestartPolicy = new RestartPolicy { Name = RestartPolicyKind.UnlessStopped },
+                ShmSize = 256 * 1024 * 1024, // browsers crash with the 64MB default /dev/shm
+            };
+        }
+
+        /// <summary>
         /// Creates and starts a desktop container. <paramref name="agentID"/> null = the
         /// Steward's shared desktop; non-null = a per-agent container. The Steward volume is
         /// mounted at /project in every container of the Steward (shared directories, §4).
@@ -1088,17 +1226,8 @@ namespace Omnipotent.Services.Demiurge.Containers
             // (new baked tools) makes this container detectably stale and recreatable.
             string imageContextHash = await GetImageContextHashAsync(image, ct) ?? "";
 
-            string volumeHostDir = StewardWorkspaceLocator.HostRoot(stewardID);
-            Directory.CreateDirectory(volumeHostDir);
             string profileSegment = BrowserProfileHandoff.ProfileSegment(agentID);
-            string profileHostDir = BrowserProfileHandoff.ProfilePath(stewardID, agentID);
-            Directory.CreateDirectory(profileHostDir);
-            // Package environments contain platform-specific launchers and native binaries. Keep
-            // them in an owner-specific Linux runtime mount rather than the cross-OS /project tree;
-            // this persists across image/container replacement without allowing one agent's venv
-            // or node_modules to corrupt another's.
-            string runtimeHostDir = Path.Combine(volumeHostDir, ".klive", "agent-runtime", profileSegment);
-            Directory.CreateDirectory(runtimeHostDir);
+            await EnsureDesktopNetworkAsync(docker, ct);
 
             var create = await docker.Containers.CreateContainerAsync(new CreateContainerParameters
             {
@@ -1119,29 +1248,7 @@ namespace Omnipotent.Services.Demiurge.Containers
                     [$"{VncContainerPort}/tcp"] = default,
                     [$"{BrowserServiceContainerPort}/tcp"] = default,
                 },
-                HostConfig = new HostConfig
-                {
-                    // Ceilings, not reservations: an idle desktop costs only what it touches, and
-                    // the sum of these ceilings is what DesktopCapacityPolicy admits against.
-                    Memory = DesktopCapacityPolicy.DesktopMemoryLimitBytes,
-                    MemoryReservation = DesktopCapacityPolicy.DesktopMemoryReservationBytes,
-                    MemorySwap = DesktopCapacityPolicy.DesktopMemoryLimitBytes + DesktopCapacityPolicy.DesktopSwapAllowanceBytes,
-                    // Under memory pressure the kernel must pick a desktop process, never dockerd.
-                    OomScoreAdj = DesktopCapacityPolicy.DesktopOomScoreAdj,
-                    PidsLimit = DesktopCapacityPolicy.DesktopPidsLimit,
-                    // Ephemeral host port, loopback only — see class remarks on the auth boundary.
-                    PortBindings = new Dictionary<string, IList<PortBinding>>
-                    {
-                        [$"{VncContainerPort}/tcp"] = new List<PortBinding> { new() { HostIP = "127.0.0.1", HostPort = "" } },
-                        // Loopback-only on the host, same as VNC: inside the container the service
-                        // binds every interface (a published port arrives over the bridge), so the
-                        // host binding is the confinement.
-                        [$"{BrowserServiceContainerPort}/tcp"] = new List<PortBinding> { new() { HostIP = "127.0.0.1", HostPort = "" } },
-                    },
-                    Binds = new List<string> { $"{volumeHostDir}:/project", $"{runtimeHostDir}:/agent-runtime" },
-                    RestartPolicy = new RestartPolicy { Name = RestartPolicyKind.UnlessStopped },
-                    ShmSize = 256 * 1024 * 1024, // browsers crash with the 64MB default /dev/shm
-                },
+                HostConfig = BuildDesktopHostConfig(stewardID, agentID),
             }, ct);
 
             DesktopContainerRecord record;
@@ -1219,8 +1326,11 @@ namespace Omnipotent.Services.Demiurge.Containers
                     return true;
                 }, TimeSpan.FromSeconds(30), "desktop suspension", ct);
             }
-            catch
+            catch (Exception ex) when (ex is not ContainerDaemonTimeoutException and not OperationCanceledException)
             {
+                // The daemon refused the stop, so the desktop is still running. A timed-out or
+                // cancelled stop is different: the daemon may still finish it, so the record stays
+                // Suspended and the next use goes through resume, which starts it only if needed.
                 record.Suspended = false;
                 registry.Update(record);
                 throw;
@@ -1234,7 +1344,10 @@ namespace Omnipotent.Services.Demiurge.Containers
                 var docker = await GetClientAsync(token);
                 var inspect = await docker.Containers.InspectContainerAsync(record.ContainerID, token);
                 if (!inspect.State.Running)
+                {
+                    await TryMoveToDesktopNetworkAsync(docker, record.ContainerID, token);
                     await docker.Containers.StartContainerAsync(record.ContainerID, new ContainerStartParameters(), token);
+                }
                 record.VncHostPort = await WaitForHostPortAsync(docker, record.ContainerID, token)
                     ?? throw new InvalidOperationException("Resumed desktop has no VNC port.");
                 inspect = await docker.Containers.InspectContainerAsync(record.ContainerID, token);
@@ -1245,6 +1358,221 @@ namespace Omnipotent.Services.Demiurge.Containers
                 registry.Update(record);
                 return true;
             }, TimeSpan.FromSeconds(45), "desktop resume", ct);
+        }
+
+        // ── moving an existing desktop onto its own mounts ───────────────────────────────────────
+
+        /// <summary>Repository of the images that carry a desktop's own filesystem (installed apps, home
+        /// files) from a container with the old mounts to its replacement; the tag is the old container.</summary>
+        internal const string KeptImageRepository = "demiurge-desktop-kept";
+        private static readonly TimeSpan SaveDesktopBudget = TimeSpan.FromMinutes(8);
+        /// <summary>How long a replacement may take to answer VNC before the old desktop is kept.</summary>
+        internal TimeSpan ReplacementReadyBudget { get; set; } = TimeSpan.FromSeconds(60);
+
+        private static string ShortID(string containerID) => containerID[..Math.Min(12, containerID.Length)];
+
+        /// <summary>True for a desktop created before /project/.klive was covered: it still sees every
+        /// peer's browser profile and runtime. One with an unfamiliar layout is left alone.</summary>
+        internal static bool HasUncoveredMounts(ContainerInspectResponse inspect, string? agentID)
+        {
+            string profilePath = ContainerProfilePath(BrowserProfileHandoff.ProfileSegment(agentID));
+            var binds = inspect.HostConfig?.Binds;
+            bool Mounted(string path) => binds!.Any(b => b.EndsWith(":" + path, StringComparison.Ordinal));
+            return binds != null && Mounted("/project") && Mounted("/agent-runtime") && !Mounted(profilePath)
+                && inspect.Config?.Env?.Contains("OMNIPOTENT_BROWSER_PROFILE=" + profilePath) == true;
+        }
+
+        public Task<bool> HasUncoveredMountsAsync(DesktopContainerRecord record, CancellationToken ct = default) =>
+            WithDeadlineAsync(async token =>
+            {
+                var docker = await GetClientAsync(token);
+                return HasUncoveredMounts(await docker.Containers.InspectContainerAsync(record.ContainerID, token), record.AgentID);
+            }, TimeSpan.FromSeconds(15), "a desktop mount check", ct);
+
+        /// <summary>Saves a stopped desktop's own filesystem as an image and returns its tag. The desktop
+        /// itself is not changed; a large one takes minutes.</summary>
+        public async Task<string> SaveDesktopImageAsync(DesktopContainerRecord record, CancellationToken ct = default)
+        {
+            string image = $"{KeptImageRepository}:{ShortID(record.ContainerID)}";
+            await DeleteKeptImageAsync(image); // left by an attempt that was given up on
+            await WithDeadlineAsync(async token =>
+            {
+                // Its own client: the shared one gives up on any call after the library's 100 seconds.
+                var docker = clientInjected ? client! : new DockerClientConfiguration(new Uri(dockerUri), defaultTimeout: SaveDesktopBudget).CreateClient();
+                try
+                {
+                    await docker.Images.CommitContainerChangesAsync(new CommitContainerChangesParameters
+                    {
+                        ContainerID = record.ContainerID,
+                        RepositoryName = KeptImageRepository,
+                        Tag = ShortID(record.ContainerID),
+                    }, token);
+                }
+                finally { if (!clientInjected) docker.Dispose(); }
+                return true;
+            }, SaveDesktopBudget, "saving a desktop's filesystem", ct);
+            return image;
+        }
+
+        /// <summary>
+        /// Rebuilds a stopped desktop from its saved filesystem with today's mounts, proves the rebuilt
+        /// one serves its screen, puts it to sleep and hands it the old one's place in the registry. Only
+        /// then is the old container removed. On any failure the old desktop is untouched and still the
+        /// registered one. The caller keeps reconcile and other users of this desktop out meanwhile.
+        /// </summary>
+        public async Task<DesktopContainerRecord> ReplaceWithCoveredMountsAsync(DesktopContainerRecord record, string keptImage,
+            CancellationToken ct = default)
+        {
+            var docker = await GetClientAsync(ct);
+            string? replacementID = null;
+            DesktopContainerRecord replacement;
+            try
+            {
+                replacementID = await WithDeadlineAsync(async token =>
+                {
+                    await EnsureDesktopNetworkAsync(docker, token);
+                    var old = await docker.Containers.InspectContainerAsync(record.ContainerID, token);
+                    if (old.State?.Running == true) throw new InvalidOperationException("it is running again");
+                    // The old configuration as a whole: environment, labels and host name stay the same.
+                    var parameters = new CreateContainerParameters(old.Config)
+                    {
+                        Image = keptImage,
+                        Name = $"demiurge-{record.StewardID[..Math.Min(8, record.StewardID.Length)]}-{(record.AgentID == null ? "shared" : record.AgentID[..Math.Min(8, record.AgentID.Length)])}-{Guid.NewGuid().ToString("N")[..6]}",
+                        HostConfig = BuildDesktopHostConfig(record.StewardID, record.AgentID),
+                        Labels = new Dictionary<string, string>(old.Config.Labels ?? new Dictionary<string, string>())
+                        {
+                            [ContainerLabels.Replaces] = record.ContainerID,
+                        },
+                    };
+                    return (await docker.Containers.CreateContainerAsync(parameters, token)).ID;
+                }, TimeSpan.FromSeconds(45), "creating a replacement desktop", ct);
+
+                await WithDeadlineAsync(async token =>
+                {
+                    await docker.Containers.StartContainerAsync(replacementID, new ContainerStartParameters(), token);
+                    int port = await WaitForHostPortAsync(docker, replacementID, token)
+                        ?? throw new InvalidOperationException($"the replacement exited ({await DescribeStateAsync(docker, replacementID, token)})");
+                    while (!await AnswersVncAsync(port, token)) await Task.Delay(500, token);
+                    return true;
+                }, ReplacementReadyBudget, "bringing up a replacement desktop", ct);
+                await WithDeadlineAsync(async token =>
+                {
+                    await docker.Containers.StopContainerAsync(replacementID, new ContainerStopParameters { WaitBeforeKillSeconds = 15 }, token);
+                    return true;
+                }, TimeSpan.FromSeconds(30), "putting a replacement desktop to sleep", ct);
+
+                replacement = new DesktopContainerRecord
+                {
+                    ContainerID = replacementID,
+                    StewardID = record.StewardID,
+                    AgentID = record.AgentID,
+                    Width = record.Width,
+                    Height = record.Height,
+                    CreatedAt = record.CreatedAt,
+                    LastUsedAt = record.LastUsedAt,
+                    ImageContextHash = record.ImageContextHash,
+                    Suspended = true,
+                };
+                ct.ThrowIfCancellationRequested();
+                SecretEchoScrubber.CarryOver(record.ContainerID, replacementID);
+                if (!registry.Replace(record.ContainerID, replacement))
+                    throw new InvalidOperationException("the desktop was retired meanwhile");
+            }
+            catch
+            {
+                // Reconcile removes what this cannot: the replacement is labelled and not registered.
+                if (replacementID != null)
+                    try { await docker.Containers.RemoveContainerAsync(replacementID, new ContainerRemoveParameters { Force = true }, CancellationToken.None); }
+                    catch (Exception ex) { log($"Could not remove the unused replacement desktop {ShortID(replacementID)}: {ex.Message}"); }
+                throw;
+            }
+
+            log($"Desktop {ShortID(record.ContainerID)} ({record.StewardID}/{record.AgentID ?? "shared"}) was rebuilt as {ShortID(replacement.ContainerID)} with its own files and apps; it no longer sees other agents' browser profiles.");
+            try { await DeliverComputerTokenAsync(replacement.ContainerID, CancellationToken.None); }
+            catch (Exception ex) { log($"Could not deliver the computer-daemon token to {ShortID(replacement.ContainerID)} yet: {ex.Message}"); }
+            try { await StopContainerAsync(record.ContainerID, CancellationToken.None); }
+            catch (Exception ex) { log($"Could not remove the replaced desktop {ShortID(record.ContainerID)} yet; the next reconcile does: {ex.Message}"); }
+            return replacement;
+        }
+
+        /// <summary>Whether a VNC server greets on the port. A bare connect proves nothing: Docker's port
+        /// proxy accepts before anything listens inside.</summary>
+        private async Task<bool> AnswersVncAsync(int port, CancellationToken ct)
+        {
+            using var attempt = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            attempt.CancelAfter(TimeSpan.FromSeconds(5));
+            try
+            {
+                using var tcp = new System.Net.Sockets.TcpClient();
+                await tcp.ConnectAsync(daemonHost, port, attempt.Token);
+                byte[] greeting = new byte[4];
+                await tcp.GetStream().ReadExactlyAsync(greeting, attempt.Token);
+                return greeting.AsSpan().SequenceEqual("RFB "u8);
+            }
+            catch (Exception) when (!ct.IsCancellationRequested) { return false; }
+        }
+
+        /// <summary>Best effort, never forced: Docker refuses while a container still uses the image, and
+        /// <see cref="ReapOrphansAsync"/> comes back for one that stayed.</summary>
+        public async Task DeleteKeptImageAsync(string image)
+        {
+            if (!image.StartsWith(KeptImageRepository + ":", StringComparison.Ordinal)) return;
+            try
+            {
+                await WithDeadlineAsync(async token =>
+                {
+                    var docker = await GetClientAsync(token);
+                    await docker.Images.DeleteImageAsync(image, new ImageDeleteParameters(), token);
+                    return true;
+                }, TimeSpan.FromSeconds(30), "removing a saved desktop image", CancellationToken.None);
+            }
+            catch (DockerImageNotFoundException) { }
+            catch (Exception ex) { log($"Saved desktop image {image} was not removed: {ex.Message}"); }
+        }
+
+        /// <summary>Saved images whose desktop is gone: nothing else would ever free their disk.</summary>
+        private async Task ReapKeptImagesAsync(IEnumerable<ContainerListResponse> containers, DateTime cutoff, CancellationToken ct)
+        {
+            try
+            {
+                var used = containers.Select(c => c.Image).ToHashSet(StringComparer.Ordinal);
+                var docker = await GetClientAsync(ct);
+                foreach (var image in await docker.Images.ListImagesAsync(new ImagesListParameters(), ct))
+                    foreach (string tag in image.RepoTags ?? new List<string>())
+                        if (tag.StartsWith(KeptImageRepository + ":", StringComparison.Ordinal) && !used.Contains(tag) && image.Created < cutoff)
+                            await DeleteKeptImageAsync(tag);
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested) { log($"Saved desktop images could not be checked: {ex.Message}"); }
+        }
+
+        /// <summary>
+        /// A crash or a failed removal in <see cref="ReplaceWithCoveredMountsAsync"/> can leave both the
+        /// old desktop and its replacement. The registered one is the one in use; with neither registered
+        /// it is the one that ran last. The other is a stale copy: it is removed, and never adopted even
+        /// if that fails, because adoption would let it displace the desktop with the newer files.
+        /// </summary>
+        private async Task<IList<ContainerListResponse>> SettleReplacementsAsync(DockerClient docker, IList<ContainerListResponse> live, CancellationToken ct)
+        {
+            var stale = new HashSet<string>(StringComparer.Ordinal);
+            var tracked = registry.All().Select(r => r.ContainerID).ToHashSet(StringComparer.Ordinal);
+            foreach (var replacement in live)
+            {
+                if (replacement.Labels == null || !replacement.Labels.TryGetValue(ContainerLabels.Replaces, out string? oldID)
+                    || !live.Any(c => c.ID == oldID)) continue;
+                string loser;
+                if (tracked.Contains(replacement.ID)) loser = oldID;
+                else if (tracked.Contains(oldID)) loser = replacement.ID;
+                else
+                {
+                    string replacementRan = (await docker.Containers.InspectContainerAsync(replacement.ID, ct)).State?.StartedAt ?? "";
+                    string oldRan = (await docker.Containers.InspectContainerAsync(oldID, ct)).State?.StartedAt ?? "";
+                    loser = string.CompareOrdinal(replacementRan, oldRan) > 0 ? oldID : replacement.ID;
+                }
+                stale.Add(loser);
+                try { await StopContainerAsync(loser, ct); }
+                catch (Exception ex) when (!ct.IsCancellationRequested) { log($"Reconcile: failed to remove the stale desktop copy {ShortID(loser)}: {ex.Message}"); }
+            }
+            return stale.Count == 0 ? live : live.Where(c => !stale.Contains(c.ID)).ToList();
         }
 
         /// <summary>Stops and removes a container and forgets it in the registry.</summary>
@@ -1293,6 +1621,7 @@ namespace Omnipotent.Services.Demiurge.Containers
                 }
                 catch (Exception ex) { log($"Failed to reap orphaned container {c.ID[..Math.Min(12, c.ID.Length)]}: {ex.Message}"); }
             }
+            await ReapKeptImagesAsync(live, cutoff, ct);
             return reaped;
         }
 
@@ -1358,6 +1687,7 @@ namespace Omnipotent.Services.Demiurge.Containers
                     live = live.Where(c => !removed.Contains(c.ID)).ToList();
                 }
             }
+            live = await SettleReplacementsAsync(docker, live, ct);
             var liveByID = live.ToDictionary(c => c.ID, c => c);
 
             // The registry is a cache of discoverability, not the authority for whether a desktop
@@ -1375,20 +1705,15 @@ namespace Omnipotent.Services.Demiurge.Containers
                     continue;
                 }
 
-                if (!string.Equals(summary.State, "running", StringComparison.OrdinalIgnoreCase))
-                {
-                    try { await docker.Containers.StartContainerAsync(summary.ID, new ContainerStartParameters(), ct); }
-                    catch (Exception ex)
-                    {
-                        log($"Reconcile: failed to restart untracked desktop {summary.ID[..Math.Min(12, summary.ID.Length)]}: {ex.Message}");
-                        continue;
-                    }
-                }
+                // A stopped untracked desktop is adopted asleep, not started: its record (and with it
+                // whether it was idle-suspended) is what went missing, and starting every one at once
+                // would bypass admission. The normal resume path wakes it when an agent needs it.
+                bool stopped = !string.Equals(summary.State, "running", StringComparison.OrdinalIgnoreCase);
 
                 try
                 {
                     var inspect = await docker.Containers.InspectContainerAsync(summary.ID, ct);
-                    int? port = ResolveHostPort(inspect);
+                    int? port = stopped ? 0 : ResolveHostPort(inspect);
                     if (!port.HasValue)
                     {
                         log($"Reconcile: surviving desktop {summary.ID[..Math.Min(12, summary.ID.Length)]} has no VNC host port yet; adoption deferred.");
@@ -1405,16 +1730,17 @@ namespace Omnipotent.Services.Demiurge.Containers
                         StewardID = stewardID,
                         AgentID = string.IsNullOrWhiteSpace(agentID) ? null : agentID,
                         VncHostPort = port.Value,
-                        BrowserServiceHostPort = ResolvePublishedPort(inspect, BrowserServiceContainerPort) ?? 0,
+                        BrowserServiceHostPort = stopped ? 0 : ResolvePublishedPort(inspect, BrowserServiceContainerPort) ?? 0,
                         Width = width,
                         Height = height,
                         CreatedAt = summary.Created,
                         LastUsedAt = DateTime.UtcNow,
                         ImageContextHash = contextHash ?? "",
+                        Suspended = stopped,
                     };
                     registry.Add(adopted);
                     trackedIDs.Add(summary.ID);
-                    log($"Reconcile: adopted surviving desktop {summary.ID[..Math.Min(12, summary.ID.Length)]} for Steward {stewardID}{(adopted.AgentID == null ? " (shared)" : $" agent {adopted.AgentID}")}.");
+                    log($"Reconcile: adopted surviving desktop {summary.ID[..Math.Min(12, summary.ID.Length)]} for Steward {stewardID}{(adopted.AgentID == null ? " (shared)" : $" agent {adopted.AgentID}")}{(stopped ? " (stopped, kept asleep)" : "")}.");
                 }
                 catch (Exception ex) { log($"Reconcile: failed to adopt surviving desktop {summary.ID[..Math.Min(12, summary.ID.Length)]}: {ex.Message}"); }
             }
@@ -1435,6 +1761,7 @@ namespace Omnipotent.Services.Demiurge.Containers
                 if (record.Suspended) continue;
                 if (!string.Equals(summary.State, "running", StringComparison.OrdinalIgnoreCase))
                 {
+                    await TryMoveToDesktopNetworkAsync(docker, record.ContainerID, ct);
                     try { await docker.Containers.StartContainerAsync(record.ContainerID, new ContainerStartParameters(), ct); }
                     catch (Exception ex) { log($"Reconcile: failed to restart {record.ContainerID[..12]}: {ex.Message}"); continue; }
                 }
