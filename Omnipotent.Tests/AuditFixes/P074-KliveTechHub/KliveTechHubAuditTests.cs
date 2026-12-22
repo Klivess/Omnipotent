@@ -12,6 +12,7 @@ using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Threading.Channels;
+using ApiService = Omnipotent.Services.KliveAPI.KliveAPI;
 using HubService = Omnipotent.Services.KliveTechHub.KliveTechHub;
 using KMProfile = Omnipotent.Profiles.KMProfileManager.KMProfile;
 
@@ -85,7 +86,7 @@ namespace Omnipotent.Tests.AuditFixes.KliveTechHubPackage
                 new KliveTechActions.KliveTechAction { name = "Say", parameters = KliveTechActions.ActionParameterType.String }
             };
 
-            await Assert.ThrowsAsync<InvalidDataException>(
+            await Assert.ThrowsAsync<UnsendableCommandException>(
                 () => hub.ExecuteActionByName(gadget, "Say", new string('x', 9000)));
 
             Assert.True(gadget.isOnline);
@@ -96,6 +97,49 @@ namespace Omnipotent.Tests.AuditFixes.KliveTechHubPackage
 
             // A response is not worth a line in the log every service shares.
             Assert.DoesNotContain(Log(hub), line => line.message.StartsWith("Received response", StringComparison.Ordinal));
+            socket.Hangup();
+            await connection.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+
+        [Fact]
+        public async Task TheActionRoute_TellsAnUnsendableAction_FromOneThatFailedAfterItWasSent()
+        {
+            HubService hub = StartHub();
+            (TestSocket socket, Task connection) = Connect(hub, HubAddress);
+            HubService.KliveTechGadget gadget = await OnlineGadget(hub, HubAddress);
+            gadget.actions = new()
+            {
+                new KliveTechActions.KliveTechAction { name = "Say", parameters = KliveTechActions.ActionParameterType.String }
+            };
+
+            Assert.Equal(400, await RunActionRoute(hub, gadget, new string('x', 9000)));
+            HubService.HubEvent unsent = hub.BuildHubStatus().events.First(e => e.kind == "action-failed");
+            Assert.Contains("was not sent", unsent.text);
+
+            // The gadget has the action; then the receiving side fails the request.
+            foreach (string failure in new[] { "wrong gadget", "garbage" })
+            {
+                Task<int> route = RunActionRoute(hub, gadget, failure);
+                JObject sent = await socket.WaitForCommand(failure);
+                if (failure == "garbage")
+                {
+                    MarkOffline(hub, gadget, new InvalidDataException("KliveTech frame exceeded 65536 characters."));
+                }
+                else
+                {
+                    socket.HubSays(new { Type = "presence", HubId = HubAddress, DeviceId = LampAddress, Name = "Lamp", Connected = true });
+                    await OnlineGadget(hub, LampAddress);
+                    socket.HubSays(Response(LampAddress, sent["Payload"]!["ID"]!.Value<int>()));
+                }
+
+                Assert.Equal(503, await route.WaitAsync(TimeSpan.FromSeconds(5)));
+                HubService.HubEvent failed = hub.BuildHubStatus().events.First(
+                    e => e.kind == "action-failed" && e.text.Contains(failure));
+                Assert.Equal("crit", failed.tone);
+                Assert.Contains("the gadget is unavailable", failed.text);
+                Assert.DoesNotContain("not sent", failed.text);
+            }
+
             socket.Hangup();
             await connection.WaitAsync(TimeSpan.FromSeconds(5));
         }
@@ -241,6 +285,71 @@ namespace Omnipotent.Tests.AuditFixes.KliveTechHubPackage
             socket.HubSays(new { Type = "presence", HubId = HubAddress, DeviceId = LampAddress, Name = "Desk lamp", Connected = true });
             await Until(() => hub.GetKliveTechGadgetByName("Desk lamp") != null);
             Assert.False(back.isOnline);
+
+            socket.Hangup();
+            await connection.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+
+        [Fact]
+        public async Task ASilentHub_ThatGoesOfflineTwiceInsideTheBackOff_StillComesBack()
+        {
+            HubService hub = StartHub();
+            hub.MinimumHubRecoveryDelay = TimeSpan.FromMilliseconds(500);
+            (TestSocket socket, Task connection) = Connect(hub, HubAddress);
+            HubService.KliveTechGadget gadget = await OnlineGadget(hub, HubAddress);
+
+            MarkOffline(hub, gadget, new IOException("stopped responding"));
+            socket.HubSays(new { Type = "inventory", HubId = HubAddress, Gadgets = Array.Empty<object>() });
+            await Until(() => gadget.isOnline); // stall 1: its late answer brings it back
+
+            MarkOffline(hub, gadget, new IOException("stopped responding"));
+            socket.HubSays(new { Type = "inventory", HubId = HubAddress, Gadgets = Array.Empty<object>() });
+            await Task.Delay(100);
+            Assert.False(gadget.isOnline); // stall 2: its late answer is inside the back-off
+
+            await Until(() => gadget.isOnline); // and nothing more is ever said
+            Assert.Same(socket, gadget.RelayConnection!.Socket);
+
+            // A retry that is pending when the connection closes does nothing.
+            MarkOffline(hub, gadget, new IOException("stopped responding"));
+            socket.Hangup();
+            await connection.WaitAsync(TimeSpan.FromSeconds(5));
+            await Task.Delay(2500); // the back-off has grown to 2 s
+            Assert.False(gadget.isOnline);
+        }
+
+        [Fact]
+        public async Task AHubWhoseActionDiscoveryFailed_IsAskedAgain_WithoutSayingAnything()
+        {
+            HubService hub = StartHub();
+            hub.MinimumHubRecoveryDelay = TimeSpan.FromMilliseconds(100);
+            (TestSocket socket, Task connection) = Connect(hub, HubAddress);
+            HubService.KliveTechGadget gadget = await OnlineGadget(hub, HubAddress);
+            await socket.WaitForCommand("GetActions"); // the first discovery is not counted
+            int gets = 0;
+            socket.OnCommand = command =>
+            {
+                JToken payload = command["Payload"]!;
+                if (payload["OP"]!.Value<int>() != (int)KliveTechActions.OperationNumber.GetActions) return;
+                bool ready = Interlocked.Increment(ref gets) > 3;
+                socket.HubSays(new
+                {
+                    Type = "response",
+                    HubId = HubAddress,
+                    DeviceId = HubAddress,
+                    RequestId = payload["ID"]!.Value<int>(),
+                    Payload = new
+                    {
+                        ID = payload["ID"]!.Value<int>(),
+                        STATUS = ready ? 200 : 503,
+                        DATA = new { Actions = new[] { new { Name = "Blink", ParamDescription = "", Type = 0 } } }
+                    }
+                });
+            };
+            MarkOffline(hub, gadget, new IOException("restart discovery with answers"));
+
+            await Until(() => gadget.isOnline && gadget.actions.Any(a => a.name == "Blink"));
+            Assert.Equal(4, gets);
 
             socket.Hangup();
             await connection.WaitAsync(TimeSpan.FromSeconds(5));
@@ -465,6 +574,27 @@ namespace Omnipotent.Tests.AuditFixes.KliveTechHubPackage
             return hub;
         }
 
+        /// <summary>What failed pings, a failed discovery and a failed receive loop do.</summary>
+        private static void MarkOffline(HubService hub, HubService.KliveTechGadget gadget, Exception reason) =>
+            typeof(HubService).GetMethod("MarkGadgetOffline", Private)!.Invoke(hub, new object[] { gadget, reason });
+
+        private static async Task<int> RunActionRoute(HubService hub, HubService.KliveTechGadget gadget, string parameter)
+        {
+            ApiService.UserRequest request = new()
+            {
+                userParameters = new()
+                {
+                    ["gadgetID"] = gadget.gadgetID,
+                    ["actionName"] = "Say",
+                    ["actionParam"] = parameter
+                },
+                capture = new ApiService.CapturedResponse()
+            };
+            await (Task)typeof(KliveTechRoutes).GetMethod("ExecuteGadgetAction", Private)!
+                .Invoke(new KliveTechRoutes(hub), new object[] { request })!;
+            return request.capture!.StatusCode;
+        }
+
         private static ConcurrentQueue<OmniLogging.LoggedMessage> Log(HubService hub) =>
             hub.GetLoggerService().messagesToLog;
 
@@ -552,6 +682,7 @@ namespace Omnipotent.Tests.AuditFixes.KliveTechHubPackage
             public ConcurrentQueue<string> Sent { get; } = new();
             public volatile bool NeverAnswersClose;
             public Action? OnAbort { get; set; }
+            public Action<JObject>? OnCommand { get; set; }
 
             public override WebSocketCloseStatus? CloseStatus => closeStatus;
             public override string? CloseStatusDescription => null;
@@ -591,7 +722,9 @@ namespace Omnipotent.Tests.AuditFixes.KliveTechHubPackage
 
             public override Task SendAsync(ArraySegment<byte> buffer, WebSocketMessageType messageType, bool endOfMessage, CancellationToken cancellationToken)
             {
-                Sent.Enqueue(Encoding.UTF8.GetString(buffer.Array!, buffer.Offset, buffer.Count));
+                string text = Encoding.UTF8.GetString(buffer.Array!, buffer.Offset, buffer.Count);
+                Sent.Enqueue(text);
+                OnCommand?.Invoke(JObject.Parse(text));
                 return Task.CompletedTask;
             }
 

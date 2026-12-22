@@ -414,7 +414,7 @@ namespace Omnipotent.Services.KliveTechHub
             {
                 await ReturnJsonError(request, ex.Message, HttpStatusCode.BadRequest);
             }
-            catch (InvalidDataException ex)
+            catch (Exception ex) when (ex is InvalidDataException or UnsendableCommandException)
             {
                 await ReturnJsonError(request, ex.Message, HttpStatusCode.BadRequest);
             }
@@ -713,7 +713,8 @@ namespace Omnipotent.Services.KliveTechHub
                 {
                     executed = await parent.ExecuteActionByName(gadget, action.name, actionParameter);
                 }
-                catch (Exception ex) when (ex is TimeoutException or IOException or OperationCanceledException)
+                catch (Exception ex) when (ex is TimeoutException or IOException or OperationCanceledException or
+                    InvalidDataException)
                 {
                     parent.RecordHubEvent(
                         "action-failed",
@@ -724,7 +725,7 @@ namespace Omnipotent.Services.KliveTechHub
                         by);
                     throw;
                 }
-                catch (InvalidDataException ex)
+                catch (UnsendableCommandException ex)
                 {
                     parent.RecordHubEvent(
                         "action-failed",
@@ -762,7 +763,7 @@ namespace Omnipotent.Services.KliveTechHub
                 await parent.ServiceLogError(ex, "KliveTech action timed out.");
                 await ReturnJsonError(request, "The gadget timed out.", HttpStatusCode.GatewayTimeout);
             }
-            catch (IOException ex)
+            catch (Exception ex) when (ex is IOException or InvalidDataException)
             {
                 await parent.ServiceLogError(ex, "KliveTech gadget became unavailable.");
                 await ReturnJsonError(request, "The gadget is unavailable.", HttpStatusCode.ServiceUnavailable);

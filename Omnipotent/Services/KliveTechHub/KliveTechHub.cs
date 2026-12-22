@@ -1084,7 +1084,7 @@ namespace Omnipotent.Services.KliveTechHub
                     {
                         // The command itself cannot be framed or is too large. Nothing was sent, so
                         // only this command fails and the connection stays up.
-                        command.Sent.TrySetException(ex);
+                        command.Sent.TrySetException(new UnsendableCommandException(ex));
                     }
                     catch (Exception ex)
                     {
@@ -1292,6 +1292,12 @@ namespace Omnipotent.Services.KliveTechHub
                 {
                     removed.Completion.TrySetException(reason);
                 }
+            }
+            if (relayHubConnections.TryGetValue(
+                    NormalizeAddress(gadget.IPAddress),
+                    out RelayHubConnection? ownRelay))
+            {
+                ScheduleHubRecovery(ownRelay);
             }
         }
 

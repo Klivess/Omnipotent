@@ -17,8 +17,8 @@ namespace Omnipotent.Services.KliveTechHub
         private readonly ConcurrentDictionary<string, RelayHubConnection> relayHubConnections =
             new(StringComparer.OrdinalIgnoreCase);
         private static readonly TimeSpan RelayCloseTimeout = TimeSpan.FromSeconds(2);
-        private static readonly TimeSpan MinimumHubRecoveryDelay = TimeSpan.FromSeconds(30);
         private static readonly TimeSpan MaximumHubRecoveryDelay = TimeSpan.FromMinutes(10);
+        internal TimeSpan MinimumHubRecoveryDelay { get; set; } = TimeSpan.FromSeconds(30);
         private readonly KliveTechRelayGate relayGate = new();
         private string relayAccessToken = string.Empty;
 
@@ -40,8 +40,11 @@ namespace Omnipotent.Services.KliveTechHub
             internal string HubName { get; }
             internal WebSocket Socket { get; }
             internal DateTime LastMessageReceived { get; set; }
+            /// <summary>Held while reading or changing the three recovery members below.</summary>
+            internal object HubRecoveryLock { get; } = new();
             internal DateTime LastHubRecoveryUtc { get; set; } = DateTime.MinValue;
-            internal TimeSpan HubRecoveryDelay { get; set; } = MinimumHubRecoveryDelay;
+            internal TimeSpan HubRecoveryDelay { get; set; }
+            internal bool HubRecoveryScheduled { get; set; }
             internal ConcurrentDictionary<string, byte> DeviceIds { get; } =
                 new(StringComparer.OrdinalIgnoreCase);
 
@@ -189,7 +192,10 @@ namespace Omnipotent.Services.KliveTechHub
                 }
 
                 EndHandshake();
-                connection = new RelayHubConnection(hello.HubId, hello.HubName, socket);
+                connection = new RelayHubConnection(hello.HubId, hello.HubName, socket)
+                {
+                    HubRecoveryDelay = MinimumHubRecoveryDelay
+                };
                 if (relayHubConnections.TryGetValue(hello.HubId, out RelayHubConnection? previous))
                 {
                     relayHubConnections[hello.HubId] = connection;
@@ -285,7 +291,11 @@ namespace Omnipotent.Services.KliveTechHub
 
                 if (connection != null && !replaced)
                 {
-                    relayHubConnections.TryRemove(connection.HubId, out _);
+                    // Under the lock, so a recovery cannot put the hub online after it is marked offline.
+                    lock (gadgetRegistrationLock)
+                    {
+                        relayHubConnections.TryRemove(KeyValuePair.Create(connection.HubId, connection));
+                    }
                     MarkRelayConnectionOffline(
                         connection,
                         new IOException($"KliveTech relay hub '{connection.HubName}' disconnected."));
@@ -361,37 +371,103 @@ namespace Omnipotent.Services.KliveTechHub
         /// <summary>
         /// Brings the hub's own gadget back while its socket is open. Presence and inventory only ever
         /// name the gadgets behind the hub, so after a Wi-Fi stall failed its pings it used to stay
-        /// offline until the hub reconnected. Any message proves the hub is there again. A hub that
-        /// talks but never answers its pings is tried less and less often.
+        /// offline until the hub reconnected. Any message proves the hub is there again, and a hub with
+        /// no gadgets behind it may never send another one, so a retry is also scheduled. A hub that
+        /// never answers its pings is tried less and less often.
         /// </summary>
         private async Task RecoverHubGadgetAsync(RelayHubConnection connection)
         {
-            gadgetsByAddress.TryGetValue(connection.HubId, out KliveTechGadget? hub);
-            if (hub?.isOnline == true ||
-                (hub == null && !rememberedDevices.ContainsKey(connection.HubId)))
+            if (!HubNeedsRecovery(connection, out KliveTechGadget? hub))
             {
                 return;
             }
 
-            DateTime now = DateTime.UtcNow;
-            TimeSpan sinceLast = now - connection.LastHubRecoveryUtc;
-            if (sinceLast > MaximumHubRecoveryDelay * 2)
+            bool tooSoon;
+            lock (connection.HubRecoveryLock)
             {
-                connection.HubRecoveryDelay = MinimumHubRecoveryDelay;
+                DateTime now = DateTime.UtcNow;
+                TimeSpan sinceLast = now - connection.LastHubRecoveryUtc;
+                if (sinceLast > MaximumHubRecoveryDelay * 2)
+                {
+                    connection.HubRecoveryDelay = MinimumHubRecoveryDelay;
+                }
+                tooSoon = sinceLast < connection.HubRecoveryDelay;
+                if (!tooSoon)
+                {
+                    connection.LastHubRecoveryUtc = now;
+                    TimeSpan next = connection.HubRecoveryDelay * 2;
+                    connection.HubRecoveryDelay = next < MaximumHubRecoveryDelay ? next : MaximumHubRecoveryDelay;
+                }
             }
-            if (sinceLast < connection.HubRecoveryDelay)
+            if (tooSoon)
             {
+                ScheduleHubRecovery(connection);
                 return;
             }
-            connection.LastHubRecoveryUtc = now;
-            TimeSpan next = connection.HubRecoveryDelay * 2;
-            connection.HubRecoveryDelay = next < MaximumHubRecoveryDelay ? next : MaximumHubRecoveryDelay;
             await UpsertRelayedGadgetAsync(
                 connection,
                 connection.HubId,
                 hub?.name ?? connection.HubName,
                 isHub: true,
                 announce: false);
+        }
+
+        private bool HubNeedsRecovery(RelayHubConnection connection, out KliveTechGadget? hub)
+        {
+            gadgetsByAddress.TryGetValue(connection.HubId, out hub);
+            return connection.IsOpen &&
+                IsCurrentRelayConnection(connection) &&
+                !cancellationToken.IsCancellationRequested &&
+                (hub == null ? rememberedDevices.ContainsKey(connection.HubId) : !hub.isOnline);
+        }
+
+        /// <summary>
+        /// Tries the hub's own gadget again when its back-off ends, without waiting for a message. At
+        /// most one retry is pending per connection; whether it is still needed is decided when it is due.
+        /// </summary>
+        private void ScheduleHubRecovery(RelayHubConnection connection)
+        {
+            if (!HubNeedsRecovery(connection, out _))
+            {
+                return;
+            }
+
+            TimeSpan wait;
+            lock (connection.HubRecoveryLock)
+            {
+                if (connection.HubRecoveryScheduled)
+                {
+                    return;
+                }
+                connection.HubRecoveryScheduled = true;
+                wait = connection.LastHubRecoveryUtc + connection.HubRecoveryDelay - DateTime.UtcNow;
+                if (wait < MinimumHubRecoveryDelay)
+                {
+                    wait = MinimumHubRecoveryDelay;
+                }
+            }
+
+            CancellationToken serviceToken = cancellationToken.Token;
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await Task.Delay(wait, serviceToken);
+                    lock (connection.HubRecoveryLock)
+                    {
+                        connection.HubRecoveryScheduled = false;
+                    }
+                    await RecoverHubGadgetAsync(connection);
+                }
+                catch (OperationCanceledException) when (serviceToken.IsCancellationRequested)
+                {
+                    // Normal service shutdown.
+                }
+                catch (Exception ex)
+                {
+                    await ServiceLogError(ex, $"Could not bring back KliveTech hub gadget {connection.HubName}.");
+                }
+            });
         }
 
         internal async Task ProcessRelayHubMessageAsync(RelayHubConnection connection, string message)
@@ -542,7 +618,7 @@ namespace Omnipotent.Services.KliveTechHub
             await ProcessReceivedFrame(gadget, payload.ToString(Newtonsoft.Json.Formatting.None));
         }
 
-        private async Task<KliveTechGadget> UpsertRelayedGadgetAsync(
+        private async Task UpsertRelayedGadgetAsync(
             RelayHubConnection connection,
             string deviceId,
             string gadgetName,
@@ -552,6 +628,12 @@ namespace Omnipotent.Services.KliveTechHub
             KliveTechGadget gadget;
             lock (gadgetRegistrationLock)
             {
+                if (!IsCurrentRelayConnection(connection))
+                {
+                    // Replaced or closed meanwhile: it must not take gadgets from its successor.
+                    return;
+                }
+
                 if (gadgetsByAddress.TryGetValue(deviceId, out KliveTechGadget? current) &&
                     current.isOnline && ReferenceEquals(current.RelayConnection, connection))
                 {
@@ -562,7 +644,7 @@ namespace Omnipotent.Services.KliveTechHub
                     {
                         current.connectedGadgetCount = Math.Max(0, connection.DeviceIds.Count - 1);
                     }
-                    return current;
+                    return;
                 }
 
                 if (gadgetsByAddress.TryGetValue(deviceId, out KliveTechGadget? existing) &&
@@ -570,7 +652,7 @@ namespace Omnipotent.Services.KliveTechHub
                 {
                     // A local Bluetooth path is already active and has lower latency. The relay
                     // remains inventoried and will take over if that direct path disappears.
-                    return existing;
+                    return;
                 }
 
                 existing?.DisconnectDevice();
@@ -646,7 +728,6 @@ namespace Omnipotent.Services.KliveTechHub
             {
                 _ = NotifyGadgetConnected(gadget.name);
             }
-            return gadget;
         }
 
         private void UpdateRelayHubCount(RelayHubConnection connection)
