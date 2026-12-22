@@ -80,16 +80,33 @@ INSERT INTO conversations(conversation_id,platform,kind,channel_id,title) VALUES
     }
 
     [Fact]
-    public void DateOnlySearch_ReadsMessagesThroughAnIndex()
+    public void DateOnlySearch_ReadsOnlyTheNewestStretch_HoweverWideTheDatesAre()
     {
+        // 20,000 messages, one an hour, over 800 days and ten conversations.
+        Run($@"WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<9) INSERT INTO conversations(conversation_id,platform,kind,channel_id) SELECT 'h'||i,'test','dm','h'||i FROM n;
+WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<20000)
+INSERT INTO messages(message_id,platform,platform_message_id,conversation_id,author_identity_id,sent_at,content,captured_at)
+SELECT 'b'||i,'test','b'||i,'h'||(i%10),'i1',{now}-i*3600000,'text',0 FROM n;");
+
+        long narrow = Steps(new JObject { ["from"] = now - 2 * Day, ["to"] = now }, 10);
+        Assert.InRange(narrow, 100, 20_000); // the counter works, and a page is far less than the table
+        foreach (var wide in new[] { new JObject { ["from"] = 0 }, new JObject { ["to"] = now }, new JObject { ["from"] = 0, ["to"] = now } })
+            Assert.InRange(Steps(wide, 10), 1, narrow * 2);
+
+        // Words too stop at the stretch that fills the page.
+        long words = Steps(new JObject { ["q"] = "text", ["from"] = now - 90 * Day, ["to"] = now }, 10);
+        Assert.InRange(words, 1, narrow * 2);
+    }
+
+    /// <summary>SQLite's own count of the work a search does, over every statement it runs.</summary>
+    private long Steps(JObject filters, int limit)
+    {
+        long steps = 0;
         using var conn = db.Open();
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText = @"EXPLAIN QUERY PLAN SELECT m.message_id FROM conversations c CROSS JOIN messages m ON m.conversation_id=c.conversation_id
-            WHERE 1=1 AND m.sent_at >= 1 AND m.sent_at < 5 ORDER BY m.sent_at DESC LIMIT 5";
-        var plan = new List<string>();
-        using var r = cmd.ExecuteReader();
-        while (r.Read()) plan.Add(r.GetString(3));
-        Assert.Contains(plan, step => step.Contains("idx_msg_conv_time") && step.Contains("sent_at>"));
+        SQLitePCL.raw.sqlite3_progress_handler(conn.Handle, 1, _ => { steps++; return 0; }, null);
+        try { Assert.Equal(limit, ((JArray)WorkspaceExplorer.SearchMessages(conn, filters, limit, 0)["items"]!).Count); }
+        finally { SQLitePCL.raw.sqlite3_progress_handler(conn.Handle, 0, null, null); }
+        return steps;
     }
 
     // ── Export, activity, history, health ──

@@ -262,6 +262,12 @@ namespace Omnipotent.Services.Omniscience.Workspace
 
         public JObject SearchMessages(JObject filters, int limit, int offset)
         {
+            using var conn = db.Open();
+            return SearchMessages(conn, filters, limit, offset);
+        }
+
+        internal static JObject SearchMessages(SqliteConnection conn, JObject filters, int limit, int offset)
+        {
             limit = Math.Clamp(limit, 1, 200);
             offset = Math.Clamp(offset, 0, 10000);
             string? q = Clean(filters.Value<string>("q"), 200);
@@ -276,7 +282,6 @@ namespace Omnipotent.Services.Omniscience.Workspace
             long newestAsked = Math.Min(to ?? long.MaxValue, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
             if (datesOnly && !string.IsNullOrEmpty(q) && (from == null || from < newestAsked - MaxUnscopedWordDays * DayMs))
                 throw new ArgumentException($"Looking for words in every conversation covers at most {MaxUnscopedWordDays} days at a time: choose closer dates, name a person or conversation, or search by meaning.");
-            using var conn = db.Open();
             using var cmd = conn.CreateCommand();
             var where = new List<string> { "1=1" };
             if (!string.IsNullOrEmpty(q)) { where.Add("m.content LIKE $q"); cmd.Parameters.AddWithValue("$q", "%" + q + "%"); }
@@ -286,8 +291,10 @@ namespace Omnipotent.Services.Omniscience.Workspace
                 cmd.Parameters.AddWithValue("$person", personId);
             }
             if (!string.IsNullOrEmpty(conversationId)) { where.Add("m.conversation_id=$conversation"); cmd.Parameters.AddWithValue("$conversation", conversationId); }
-            if (from != null) { where.Add("m.sent_at >= $from"); cmd.Parameters.AddWithValue("$from", from.Value); }
-            if (to != null) { where.Add("m.sent_at < $to"); cmd.Parameters.AddWithValue("$to", to.Value); }
+            // By dates alone, $since and $before below stay inside from..to and must be the only bounds on sent_at:
+            // SQLite seeks with the first pair it finds, so these would make every stretch read the whole range.
+            if (from != null && !datesOnly) { where.Add("m.sent_at >= $from"); cmd.Parameters.AddWithValue("$from", from.Value); }
+            if (to != null && !datesOnly) { where.Add("m.sent_at < $to"); cmd.Parameters.AddWithValue("$to", to.Value); }
             string? context = Clean(filters.Value<string>("contextKind"), 40);
             if (!string.IsNullOrEmpty(context) && context != "all") { where.Add("c.kind=$kind"); cmd.Parameters.AddWithValue("$kind", context); }
             string? platform = Clean(filters.Value<string>("platform"), 40);
