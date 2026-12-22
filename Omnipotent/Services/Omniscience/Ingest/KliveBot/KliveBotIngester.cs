@@ -3,6 +3,7 @@ using DSharpPlus.Entities;
 using DSharpPlus.EventArgs;
 using Newtonsoft.Json.Linq;
 using Omnipotent.Services.KliveBot_Discord;
+using Omnipotent.Services.Omniscience.Domain;
 using Omnipotent.Services.Omniscience.Ingest.Discord;
 using System;
 using System.Collections.Generic;
@@ -302,22 +303,29 @@ namespace Omnipotent.Services.Omniscience.Ingest.KliveBot
                     return;
                 }
 
-                foreach (var m in page)
-                {
-                    try
-                    {
-                        var json = ToDiscordJson(m);
-                        var hm = DiscordNormaliser.MessageFromJson(json, guildId, guildName, kind, channel.Name);
-                        await pipeline.IngestAsync(hm, ct);
-                    }
-                    catch (Exception ex) { _ = service.ServiceLogError(ex, "[Omniscience] KliveBot backfill ingest failed"); }
-                }
-
                 before = page.Min(m => m.Id);
-                await SaveCursor(conversationId, before.ToString(), fully: page.Count < 100);
+                await StorePageAsync(conversationId, page,
+                    m => DiscordNormaliser.MessageFromJson(ToDiscordJson(m), guildId, guildName, kind, channel.Name),
+                    before.Value.ToString(), fully: page.Count < 100, ct);
                 if (page.Count < 100) return;
                 await Task.Delay(1200, ct); // stay polite with the REST API
             }
+        }
+
+        /// <summary>
+        /// Stores a page, then moves the cursor past it. Cancelled part way, it throws with the cursor where it was,
+        /// so the next start reads the page again; the message in hand is finished first.
+        /// </summary>
+        internal async Task StorePageAsync<T>(string conversationId, IReadOnlyList<T> page, Func<T, HarvestedMessage> normalise,
+            string earliest, bool fully, CancellationToken ct)
+        {
+            foreach (var m in page)
+            {
+                ct.ThrowIfCancellationRequested();
+                try { await pipeline.IngestAsync(normalise(m), CancellationToken.None); }
+                catch (Exception ex) { _ = service.ServiceLogError(ex, "[Omniscience] KliveBot backfill ingest failed"); }
+            }
+            await SaveCursor(conversationId, earliest, fully);
         }
 
         private (string? earliest, bool fullyBackfilled) LoadCursor(string conversationId)

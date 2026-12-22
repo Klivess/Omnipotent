@@ -418,7 +418,7 @@ namespace Omnipotent.Services.Omniscience
                         await req.ReturnResponse("sourceId required", code: HttpStatusCode.BadRequest);
                         return;
                     }
-                    await service.Discord.RequestBackfillAsync(sourceId, CancellationToken.None);
+                    await service.Discord.RequestBackfillAsync(sourceId, service.LifetimeToken);
                     await req.ReturnResponse("{\"ok\":true}");
                 }
                 catch (Exception ex) { await Err(req, ex); }

@@ -114,6 +114,61 @@ public sealed class IngestTests : OmniscienceDbTest
         Assert.Null(feed.AttachedClient);
     }
 
+    [Fact]
+    public async Task ABackfillStoppedMidPage_LeavesTheCursor_AndFinishesTheMessageInHand()
+    {
+        using var stop = new CancellationTokenSource();
+        // The stop comes while message 2's file is being fetched; the reply is over the cap, so nothing is written to disk.
+        using var http = new HttpClient(new Stub(() =>
+        {
+            stop.Cancel();
+            var body = new ByteArrayContent(Array.Empty<byte>());
+            body.Headers.ContentLength = 400_000_000;
+            return body;
+        }));
+        var feed = new KliveBotIngester(new OmniscienceService(), Db, new IngestPipeline(new OmniscienceService(), Db, http), null!);
+        static HarvestedMessage Read(int id)
+        {
+            var m = new HarvestedMessage
+            {
+                Platform = "discord", PlatformMessageId = id.ToString(), SentAt = DateTime.UtcNow, Content = "hi", ConversationKind = "guild_channel", ChannelId = "9",
+                Author = new HarvestedIdentity { Platform = "discord", PlatformUserId = "u", Username = "u" },
+            };
+            if (id == 2) m.Attachments.Add(new HarvestedAttachment { OriginalUrl = "http://test/2.png", Kind = "image", Filename = "2.png" });
+            return m;
+        }
+        Task Store(CancellationToken ct) => feed.StorePageAsync("discord:9", new[] { 3, 2, 1 }, Read, "1", fully: true, ct);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Store(stop.Token));
+        Assert.Equal("2,3", Scalar("SELECT group_concat(id) FROM (SELECT platform_message_id id FROM messages ORDER BY 1)"));
+        Assert.Equal("discord:2", Scalar("SELECT group_concat(message_id) FROM attachments"));
+        Assert.Equal(0L, Scalar("SELECT COUNT(*) FROM ingest_cursors"));
+
+        await Store(CancellationToken.None); // the next start
+        Assert.Equal(3L, Scalar("SELECT COUNT(*) FROM messages"));
+        Assert.Equal("1|1", Scalar("SELECT earliest_message_id || '|' || fully_backfilled FROM ingest_cursors WHERE source_id='klivebot' AND conversation_id='discord:9'"));
+    }
+
+    [Fact]
+    public async Task ACallerStoppedMidDownload_StillGetsTheAttachment()
+    {
+        using var stop = new CancellationTokenSource();
+        using var http = new HttpClient(new Stub(() =>
+        {
+            stop.Cancel();
+            var body = new ByteArrayContent(Array.Empty<byte>());
+            body.Headers.ContentLength = 400_000_000;
+            return body;
+        }));
+        await new IngestPipeline(new OmniscienceService(), Db, http).IngestAsync(new HarvestedMessage
+        {
+            Platform = "test", PlatformMessageId = "1", SentAt = DateTime.UtcNow, ConversationKind = "dm", ChannelId = "c",
+            Author = new HarvestedIdentity { Platform = "test", PlatformUserId = "u", Username = "u" },
+            Attachments = { new HarvestedAttachment { OriginalUrl = "http://test/a.png", Kind = "image", Filename = "a.png" } },
+        }, stop.Token);
+        Assert.Equal(1L, Scalar("SELECT COUNT(*) FROM attachments"));
+    }
+
     private static (string ChannelId, string Title, string? LegacyChannel) Identify(string file, params string[] lines) =>
         WhatsAppExportImporter.IdentifyChat(file, WhatsAppExportImporter.Parse(lines, CancellationToken.None));
 

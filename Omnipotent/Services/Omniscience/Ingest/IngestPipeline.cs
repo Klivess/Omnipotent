@@ -108,10 +108,11 @@ namespace Omnipotent.Services.Omniscience.Ingest
                 db.WriteLock.Release();
             }
 
-            // 6. Attachments (downloaded outside the write lock; their DB rows are written under it).
+            // 6. Attachments (downloaded outside the write lock; their DB rows are written under it). Not cancelled:
+            // the message is stored, so it is never ingested again and a file skipped now would be lost.
             foreach (var att in msg.Attachments)
             {
-                try { await PersistAttachmentAsync(compositeId, att, ct); }
+                try { await PersistAttachmentAsync(compositeId, att, CancellationToken.None); }
                 catch (Exception ex) { _ = service.ServiceLogError(ex, $"Attachment download failed: {att.OriginalUrl}"); }
             }
 

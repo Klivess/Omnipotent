@@ -69,6 +69,23 @@ public sealed class ReplicaVectorCacheTests : OmniscienceDbTest
     }
 
     [Fact]
+    public async Task AMessageEmbeddedAgain_IsOneHit_WithItsLatestVector()
+    {
+        Person("p", "i1");
+        Embedded("m1", "i1", 10);
+        Embedded("m2", "i1", 20);
+        var cache = new ReplicaVectorCache(Db);
+        var query = Vector();
+        Assert.Equal(new[] { "m1", "m2" }, await Ids(cache, "p", query));
+
+        // REPLACE on the text key: the same message under a new rowid, past the cache's high-water mark.
+        Exec("INSERT OR REPLACE INTO message_embeddings(message_id,embedding,embedded_at) VALUES('m1',$e,1)", ("$e", ReplicaEmbedder.PackEmbedding(query)));
+        var hits = await cache.SearchAsync("p", query, long.MaxValue, -1f, null, null, CancellationToken.None);
+        Assert.Equal(2, hits!.Count);
+        Assert.InRange(Assert.Single(hits, h => h.MessageId == "m1").Cosine, 0.99f, 1.01f);
+    }
+
+    [Fact]
     public async Task OverItsMemoryCap_TheOldestPersonGoes_AndIsReadAgain()
     {
         Person("p", "i1");

@@ -88,7 +88,9 @@ internal sealed class ReplicaVectorCache
                 hits.Add(new Hit(block.Ids[i], block.Conversations[i], block.Kinds[i], block.SentAt[i], cosine));
             }
         }
-        return hits;
+        // Embedding a message again gives its row a new rowid, so it is read a second time: the later copy counts.
+        hits.Reverse();
+        return hits.DistinctBy(h => h.MessageId).ToList();
     }
 
     /// <summary>Brings the person's vectors up to date, sharing a load that is already running.</summary>
