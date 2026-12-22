@@ -154,7 +154,8 @@ namespace Omnipotent.Tests.AuditFixes.P004OmniTrader
             string id = await InsertRowAsync(config);
             var venue = new FakeVenue();
             var strategy = new HostProbe();
-            var session = new LiveSession(id, config, strategy, router, venue, orders, fills, equity, deployments, Log, Err);
+            // No bars are loaded here, and the risk gate refuses an order it has no price to size.
+            var session = new LiveSession(id, config, strategy, router, venue, orders, fills, equity, deployments, Log, Err) { PriceSource = (_, _) => Task.FromResult(100m) };
             return (session, strategy, venue, id);
         }
 
@@ -691,7 +692,7 @@ namespace Omnipotent.Tests.AuditFixes.P004OmniTrader
             var venue = new FakeVenue();
             var strategy = new HostProbe();
             var session = new MultiAssetSession(id, config, strategy, SessionMode.Live, router, new BinanceUniverseProvider(), venue,
-                orders, fills, equity, deployments, Log, Err, basket: new[] { "ETHUSDT", "BTCUSDT" });
+                orders, fills, equity, deployments, Log, Err, basket: new[] { "ETHUSDT", "BTCUSDT" }) { PriceSource = (_, _) => Task.FromResult(100m) };
             return (session, strategy, venue, id);
         }
 

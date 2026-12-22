@@ -77,7 +77,7 @@ namespace Omnipotent.Tests.AuditFixes.P080OmniTrader
                 return Task.FromResult(new OrderIntent
                 {
                     Id = Guid.NewGuid().ToString("N"), IntentId = request.IntentId, DeploymentId = deploymentId, Request = request,
-                    Status = OrderStatus.Open, PlacedUtc = DateTime.UtcNow,
+                    Status = OrderStatus.Open, PlacedUtc = DateTime.UtcNow, ExchangeOrderId = "O" + Placed.Count,   // no id would mean the outcome is unknown
                 });
             }
             public Task CancelOrderAsync(OrderIntent intent, CancellationToken ct = default) => Task.CompletedTask;

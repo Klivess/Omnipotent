@@ -2,6 +2,7 @@ using Newtonsoft.Json.Linq;
 using Omnipotent.Services.OmniTrader.Contracts;
 using Omnipotent.Services.OmniTrader.Execution;
 using Omnipotent.Services.OmniTrader.Persistence;
+using Bracket = Omnipotent.Services.OmniTrader.Sessions.LiveBracketState;
 
 namespace Omnipotent.Services.OmniTrader.Sessions
 {
@@ -10,6 +11,9 @@ namespace Omnipotent.Services.OmniTrader.Sessions
     {
         public required FillEvent Fill { get; init; }
         public required OrderSide Side { get; init; }
+        /// <summary>Tells the desk the ledger holds this fill. Called in the same <see cref="LiveOrderDesk.BookLock"/>
+        /// section that applies it, so a saved book never shows one without the other.</summary>
+        internal Action Booked { get; init; } = () => { };
     }
 
     /// <summary>A flatten that could not show the deployment flat with nothing resting at the venue.</summary>
@@ -29,11 +33,20 @@ namespace Omnipotent.Services.OmniTrader.Sessions
         Task<string?> FindByClientIdAsync(string clientOrderId, CancellationToken ct);
     }
 
+    /// <summary>What the venue account itself holds.</summary>
+    public interface IVenueHoldings
+    {
+        /// <summary>Reads the account once and returns the signed quantity held by symbol: the balance of the
+        /// symbol's base asset, or for a margin deployment its open margin positions. Throws when the venue
+        /// could not be asked.</summary>
+        Task<Func<string, decimal>> ReadHoldingsAsync(bool margin, CancellationToken ct);
+    }
+
     /// <summary>
     /// Kraken opens an entry's attached close (close[ordertype]) as an order of its own once the entry
     /// executes, with its own txid and refid = the entry's txid.
     /// </summary>
-    public sealed class KrakenCloseLegs : ICloseLegLookup
+    public sealed class KrakenCloseLegs : ICloseLegLookup, IVenueHoldings
     {
         private readonly KrakenOrderRouter router;
 
@@ -58,6 +71,59 @@ namespace Omnipotent.Services.OmniTrader.Sessions
                 if (id != null) return id;
             }
             return null;
+        }
+
+        public async Task<Func<string, decimal>> ReadHoldingsAsync(bool margin, CancellationToken ct)
+            => margin
+                ? ParseMarginPositions(await router.QueryPrivateAsync("/0/private/OpenPositions", null, ct))
+                : ParseBalances(await router.QueryPrivateAsync("/0/private/Balance", null, ct));
+
+        private static string BaseOf(string symbol)
+        {
+            string asset = Instruments.InstrumentMaster.SplitEnginePair(symbol).BaseAsset;
+            return Venues.KrakenVenueAdapter.NormalizeAsset(asset.Length > 0 ? asset : symbol);
+        }
+
+        private static decimal Number(JToken? t)
+            => decimal.TryParse((string?)t, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out var d) ? d : 0m;
+
+        private static void ThrowOnError(JObject response)
+        {
+            if (response["error"] is JArray { Count: > 0 } errors) throw new InvalidOperationException("Kraken: " + string.Join(", ", errors));
+            if (response["result"] is not JObject) throw new InvalidOperationException("Kraken: the answer has no result");
+        }
+
+        /// <summary>A Balance response as quantity by symbol. Pure, for tests.</summary>
+        public static Func<string, decimal> ParseBalances(JObject response)
+        {
+            ThrowOnError(response);
+            var held = new Dictionary<string, decimal>(StringComparer.OrdinalIgnoreCase);
+            foreach (var p in ((JObject)response["result"]!).Properties())
+            {
+                // "XBT.F" is the same coin earning rewards, and can be sold like the rest.
+                string name = p.Name.EndsWith(".F", StringComparison.OrdinalIgnoreCase) ? p.Name[..^2] : p.Name;
+                string asset = Venues.KrakenVenueAdapter.NormalizeAsset(name);
+                held[asset] = held.GetValueOrDefault(asset) + Number(p.Value);
+            }
+            return symbol => held.GetValueOrDefault(BaseOf(symbol));
+        }
+
+        private static readonly string[] PairQuotes = { "USDT", "USDC", "USD", "ZUSD", "EUR", "ZEUR", "GBP", "ZGBP", "XBT", "XXBT", "BTC" };
+
+        /// <summary>An OpenPositions response as signed quantity by symbol. Pure, for tests.</summary>
+        public static Func<string, decimal> ParseMarginPositions(JObject response)
+        {
+            ThrowOnError(response);
+            var open = ((JObject)response["result"]!).Properties().Select(p => p.Value).OfType<JObject>().Select(o => (
+                Pair: ((string?)o["pair"] ?? "").ToUpperInvariant(),
+                Qty: (Number(o["vol"]) - Number(o["vol_closed"])) * ((string?)o["type"] == "sell" ? -1m : 1m))).ToList();
+            return symbol =>
+            {
+                string asset = BaseOf(symbol);
+                bool Matches(string pair) => PairQuotes.Any(q => pair.EndsWith(q, StringComparison.Ordinal)
+                    && Venues.KrakenVenueAdapter.NormalizeAsset(pair[..^q.Length]) == asset);
+                return open.Where(o => Matches(o.Pair)).Sum(o => o.Qty);
+            };
         }
 
         /// <summary>Txids in an OpenOrders/ClosedOrders response whose refid is the parent. Pure, for tests.</summary>
@@ -96,63 +162,34 @@ namespace Omnipotent.Services.OmniTrader.Sessions
     {
         private sealed class Tracked
         {
+            public required string ExchangeOrderId { get; init; }
             public required string InternalId { get; init; }
-            public required string IntentId { get; init; }
-            public required string Symbol { get; init; }
-            public required OrderSide Side { get; init; }
-            public OrderType Type { get; init; }
+            public required OrderRequest Request { get; init; }
+            public required DateTime PlacedUtc { get; init; }
+            public string IntentId => Request.IntentId;
+            public string Symbol => Request.Symbol;
+            public OrderSide Side => Request.Side;
+            public OrderType Type => Request.Type;
             public decimal SeenQty { get; set; }
             public decimal SeenFee { get; set; }
+            /// <summary>What the session's ledger has of <see cref="SeenQty"/>: behind it only while a fill is being booked.</summary>
+            public decimal BookedQty { get; set; }
+            public decimal BookedFee { get; set; }
+            /// <summary>The venue confirmed the cancel; its last fills may still have to be read.</summary>
+            public bool Cancelled { get; set; }
+            public bool Closed { get; set; }
+            /// <summary>Restored from a saved book: its next fill may already be in the fills table.</summary>
+            public bool Restored { get; set; }
             public Bracket? Bracket { get; init; }
             public bool IsCloseLeg { get; init; }
-        }
-
-        private sealed class Bracket
-        {
-            public required string ParentId { get; init; }
-            public required string ParentIntentId { get; init; }
-            public required string Symbol { get; init; }
-            public required OrderSide EntrySide { get; init; }
-            /// <summary>The leg the venue holds: the stop when both were asked for.</summary>
-            public required OrderType LegType { get; init; }
-            public decimal? StopLoss { get; init; }
-            public decimal? TakeProfit { get; init; }
-            public required DateTime PlacedUtc { get; init; }
-            /// <summary>When the entry went on: a market order when it was placed, any other when its first
-            /// fill was seen. Prices printed before it say nothing about the take-profit.</summary>
-            public DateTime? EnteredUtc { get; set; }
-            public decimal FilledQty { get; set; }
-            /// <summary>Closed by this bracket's own orders: venue legs, replaced stops, take-profit exits.</summary>
-            public decimal LegFilledQty { get; set; }
-            /// <summary>Closed by other orders (a strategy exit, a rebalance), so no longer this bracket's to close.</summary>
-            public decimal ReducedBy { get; set; }
-            /// <summary>The <see cref="ReducedBy"/> the resting legs were sized for.</summary>
-            public decimal LegReducedBy { get; set; }
-            public decimal Remaining => Math.Max(0m, FilledQty - LegFilledQty - ReducedBy);
-            /// <summary>The take-profit was reached: the stop comes off and the rest is closed, however many passes it takes.</summary>
-            public bool ExitPending { get; set; }
-            public string? ExitId { get; set; }
-            /// <summary>The exit is being carried out right now (stop coming off, market order going out).</summary>
-            public bool ExitUnderWay { get; set; }
-            /// <summary>The leg came off to be cut down and its smaller replacement has not been accepted yet.</summary>
-            public bool StopPending { get; set; }
-            /// <summary>Passes in a row whose replacement was refused; from the third on, retries are spaced out
-            /// (a rest below the venue's minimum size is refused every time).</summary>
-            public int Refusals { get; set; }
-            public DateTime RetryUtc { get; set; }
-            public bool ParentClosed { get; set; }
-            public bool CheckedAfterClose { get; set; }
-            public List<string> LegIds { get; } = new();
-            public int Lookups { get; set; }
-            public bool LegMissing { get; set; }
-            public bool Done { get; set; }
-            public OrderSide ExitSide => EntrySide == OrderSide.Buy ? OrderSide.Sell : OrderSide.Buy;
+            /// <summary>What may still change the ledger.</summary>
+            public decimal Working => Math.Max(0m, (Closed ? SeenQty : Request.Qty) - BookedQty);
         }
 
         /// <summary>An order sent whose outcome is unknown: the venue gave neither a refusal nor an id.</summary>
         private sealed class Unresolved
         {
-            public required OrderIntent Order { get; init; }
+            public required OrderIntent Order { get; set; }
             public Bracket? Closes { get; init; }
             public int Misses { get; set; }
         }
@@ -169,13 +206,17 @@ namespace Omnipotent.Services.OmniTrader.Sessions
         private readonly Action<string> log;
         private readonly Action<string, Exception?> err;
         private readonly ICloseLegLookup? legLookup;
+        private readonly IVenueHoldings? holdings;
 
         private readonly object sync = new();
         private readonly Dictionary<string, Tracked> tracked = new(StringComparer.Ordinal);
         private readonly List<Bracket> brackets = new();
         private readonly List<Unresolved> unresolved = new();
-        // The strategy's market orders between the check that let them through and the venue's answer.
-        private readonly List<OrderRequest> sending = new();
+        // Orders between the check that let them through and the venue's answer.
+        private readonly List<Unresolved> outgoing = new();
+        // Closed orders whose last fill is on its way into the ledger.
+        private readonly List<Tracked> inBooking = new();
+
         private readonly HashSet<string> unanswered = new(StringComparer.Ordinal);
         private readonly SemaphoreSlim gate = new(1, 1);
 
@@ -188,8 +229,27 @@ namespace Omnipotent.Services.OmniTrader.Sessions
             this.fillRepo = fillRepo;
             this.log = log;
             this.err = err;
-            this.legLookup = legLookup ?? exchange as ICloseLegLookup ?? (exchange is KrakenOrderRouter kraken ? new KrakenCloseLegs(kraken) : null);
+            this.legLookup = legLookup ?? LookupFor(exchange);
+            holdings = HoldingsFor(exchange);
         }
+
+        /// <summary>Set by the session: saves its live book. Called after every change to what is followed.</summary>
+        internal Func<Task>? Persist { get; set; }
+
+        /// <summary>Held while the session applies a fill to its ledger or takes a picture of both. Always taken before the desk's own lock.</summary>
+        internal object BookLock { get; } = new();
+
+        private Task SaveAsync() => Persist?.Invoke() ?? Task.CompletedTask;
+
+        // Live sessions reach Kraken through the firm's gate, which only guards placing.
+        private static IOrderRouter Unwrap(IOrderRouter router) => router is FirmGatedOrderRouter gated ? Unwrap(gated.Inner) : router;
+
+        private static ICloseLegLookup? LookupFor(IOrderRouter router)
+            => Unwrap(router) switch { ICloseLegLookup own => own, KrakenOrderRouter kraken => new KrakenCloseLegs(kraken), _ => null };
+
+        /// <summary>How to read what the account behind a router holds; null when it cannot say.</summary>
+        internal static IVenueHoldings? HoldingsFor(IOrderRouter router)
+            => Unwrap(router) switch { IVenueHoldings own => own, KrakenOrderRouter kraken => new KrakenCloseLegs(kraken), _ => null };
 
         /// <summary>Orders or brackets still being followed at the venue.</summary>
         public bool HasWork { get { lock (sync) return tracked.Count > 0 || brackets.Count > 0 || unresolved.Count > 0; } }
@@ -203,29 +263,174 @@ namespace Omnipotent.Services.OmniTrader.Sessions
 
         public int TrackedCount { get { lock (sync) return tracked.Count; } }
 
-        // ── placing ──────────────────────────────────────────────────────────────
+        /// <summary>Orders whose outcome the venue has not been able to tell yet.</summary>
+        public int UnknownCount { get { lock (sync) return unresolved.Count; } }
 
-        /// <summary>Place a strategy's order. Refused while an order on that side of the symbol is unsettled in a
-        /// way the strategy cannot see (see <see cref="UnsettledOnSide"/>); no row is written, so it may be sent again.</summary>
-        public async Task<OrderIntent> PlaceAsync(OrderRequest req, CancellationToken ct)
+        /// <summary>
+        /// What the deployment has working, as the backtester reports it: market orders not filled yet and
+        /// orders of unknown outcome as Pending, resting limits and stops (the venue-held leg of a bracket
+        /// included) as Open or PartiallyFilled.
+        /// </summary>
+        public IReadOnlyList<OrderIntent> WorkingOrders()
         {
-            string? unsettled;
             lock (sync)
             {
-                unsettled = UnsettledOnSide(req);
-                if (unsettled == null && req.Type == OrderType.Market) sending.Add(req);
+                var list = new List<OrderIntent>();
+                OrderIntent View(string id, OrderRequest req, DateTime placed, OrderStatus status, string? exchangeId) => new()
+                {
+                    Id = id, IntentId = req.IntentId, DeploymentId = deploymentId, Request = req, Status = status, PlacedUtc = placed, ExchangeOrderId = exchangeId,
+                };
+                foreach (var u in outgoing.Concat(unresolved))
+                    list.Add(View(u.Order.Id, u.Order.Request, u.Order.PlacedUtc, OrderStatus.Pending, null));
+                foreach (var t in tracked.Values.Where(t => !t.Cancelled).OrderBy(t => t.PlacedUtc))
+                    list.Add(View(t.InternalId, t.Request, t.PlacedUtc,
+                        t.Type == OrderType.Market ? OrderStatus.Pending : t.SeenQty > 0m ? OrderStatus.PartiallyFilled : OrderStatus.Open, t.ExchangeOrderId));
+                return list;
             }
+        }
+
+        // The position an order is judged against. The ledger moves only when fills are booked, which is after
+        // the strategy has acted, so orders already sent count: market orders as executed, and resting orders
+        // on the same side when this one would add to the position. Call under both locks.
+        private decimal Exposure(OrderRequest req, decimal held)
+        {
+            bool Same(string symbol) => string.Equals(symbol, req.Symbol, StringComparison.OrdinalIgnoreCase);
+            static decimal Signed(OrderSide side, decimal qty) => side == OrderSide.Buy ? qty : -qty;
+            var sent = outgoing.Concat(unresolved).Select(u => (u.Order.Request, u.Closes)).Where(o => Same(o.Request.Symbol) && o.Request.Side == req.Side).ToList();
+            decimal resting = 0m;
+            foreach (var t in tracked.Values.Concat(inBooking).Where(t => !t.Cancelled && Same(t.Symbol)))
+            {
+                if (t.Type == OrderType.Market || t.Closed) held += Signed(t.Side, t.Working);
+                else if (t.Side == req.Side && !t.IsCloseLeg) resting += Signed(t.Side, t.Working);
+            }
+            held += sent.Where(o => o.Request.Type == OrderType.Market).Sum(o => Signed(o.Request.Side, o.Request.Qty));
+            resting += sent.Where(o => o.Request.Type != OrderType.Market && o.Closes == null).Sum(o => Signed(o.Request.Side, o.Request.Qty));
+            bool reduces = Math.Sign(held) * Math.Sign(Signed(req.Side, req.Qty)) < 0 && req.Qty <= Math.Abs(held);
+            return reduces ? held : held + resting;
+        }
+
+        // ── saving and restoring ─────────────────────────────────────────────────
+
+        /// <summary>What is followed, as of what the ledger has booked. Call under <see cref="BookLock"/>.</summary>
+        public LiveDeskState Capture()
+        {
+            lock (sync)
+            {
+                var all = tracked.Values.Concat(inBooking).ToList();
+                var state = new LiveDeskState();
+                foreach (var t in all)
+                    state.Orders.Add(new LiveOrderState
+                    {
+                        Id = t.InternalId, ExchangeOrderId = t.ExchangeOrderId, PlacedUtc = t.PlacedUtc, Request = t.Request,
+                        BookedQty = t.BookedQty, BookedFee = t.BookedFee, Cancelled = t.Cancelled, Closes = t.IsCloseLeg ? t.Bracket?.ParentId : null,
+                    });
+                foreach (var u in outgoing.Concat(unresolved))
+                    state.Unknown.Add(new LiveOrderState { Id = u.Order.Id, PlacedUtc = u.Order.PlacedUtc, Request = u.Order.Request, Closes = u.Closes?.ParentId });
+                foreach (var b in brackets.Where(b => !b.Done))
+                {
+                    var copy = b.Clone();
+                    // A fill seen but not booked is read again after a restart, so it is not counted here either.
+                    copy.LegFilledQty -= all.Where(t => t.IsCloseLeg && t.Bracket == b).Sum(t => t.SeenQty - t.BookedQty);
+                    copy.FilledQty -= all.Where(t => !t.IsCloseLeg && t.Bracket == b).Sum(t => t.SeenQty - t.BookedQty);
+                    state.Brackets.Add(copy);
+                }
+                return state;
+            }
+        }
+
+        /// <summary>Follow what a saved book had working. Only on a new desk, before the session runs.</summary>
+        internal void Restore(LiveDeskState state)
+        {
+            lock (sync)
+            {
+                foreach (var b in state.Brackets ?? new()) brackets.Add(b.Clone());
+
+                Bracket? Of(string? parent) => parent == null ? null : brackets.FirstOrDefault(b => b.ParentId == parent);
+                foreach (var o in state.Orders ?? new())
+                {
+                    if (string.IsNullOrEmpty(o.ExchangeOrderId)) continue;
+                    tracked[o.ExchangeOrderId] = new Tracked
+                    {
+                        ExchangeOrderId = o.ExchangeOrderId, InternalId = o.Id, Request = o.Request, PlacedUtc = o.PlacedUtc,
+                        SeenQty = o.BookedQty, SeenFee = o.BookedFee, BookedQty = o.BookedQty, BookedFee = o.BookedFee, Cancelled = o.Cancelled,
+                        Restored = true, IsCloseLeg = o.Closes != null, Bracket = Of(o.Closes ?? o.ExchangeOrderId),
+                    };
+                }
+                foreach (var o in state.Unknown ?? new())
+                    unresolved.Add(new Unresolved { Order = RowFor(o.Id, o.Request, o.PlacedUtc, OrderStatus.Pending), Closes = Of(o.Closes) });
+            }
+        }
+
+        /// <summary>
+        /// Follow orders the table shows as sent after the book was last saved (it could not be saved again before
+        /// the restart). An older one the book does not have is settled: every save holds all that is
+        /// followed. A venue close leg is left to the usual lookup, which ties it to its bracket. Returns how many
+        /// were taken on.
+        /// </summary>
+        internal int AdoptUnknownRows(IEnumerable<OrderRecord> rows, DateTime savedUtc)
+        {
+            int adopted = 0;
+            lock (sync)
+            {
+                var known = tracked.Values.Select(t => t.InternalId).Concat(unresolved.Select(u => u.Order.Id)).ToHashSet(StringComparer.Ordinal);
+                foreach (var row in rows)
+                {
+                    bool sent = row.Status is not (nameof(OrderStatus.Rejected) or nameof(OrderStatus.Cancelled));
+                    if (!sent || row.PlacedUtc <= savedUtc || known.Contains(row.Id) || row.IntentId.EndsWith(":close", StringComparison.Ordinal)) continue;
+                    var req = new OrderRequest
+                    {
+                        IntentId = row.IntentId, Side = row.Side == "buy" ? OrderSide.Buy : OrderSide.Sell,
+                        Type = Enum.TryParse<OrderType>(row.Type, out var type) ? type : OrderType.Market,
+                        Symbol = row.Symbol, Qty = row.Qty, LimitPrice = row.LimitPrice, StopPrice = row.StopPrice,
+                    };
+                    if (string.IsNullOrEmpty(row.ExchangeOrderId)) unresolved.Add(new Unresolved { Order = RowFor(row.Id, req, row.PlacedUtc, OrderStatus.Pending) });
+                    else tracked[row.ExchangeOrderId] = new Tracked { ExchangeOrderId = row.ExchangeOrderId, InternalId = row.Id, Request = req, PlacedUtc = row.PlacedUtc, Restored = true };
+                    adopted++;
+                }
+            }
+            return adopted;
+        }
+
+        private OrderIntent RowFor(string id, OrderRequest req, DateTime placedUtc, OrderStatus status, string? error = null) => new()
+        {
+            Id = id, IntentId = req.IntentId, DeploymentId = deploymentId, Request = req, Status = status, PlacedUtc = placedUtc, Error = error,
+        };
+
+        private OrderIntent NewRow(OrderRequest req, OrderStatus status = OrderStatus.Pending, string? error = null)
+            => RowFor(Guid.NewGuid().ToString("N"), req, DateTime.UtcNow, status, error);
+
+        // ── placing ──────────────────────────────────────────────────────────────
+
+        /// <summary>
+        /// Place a strategy's order. Refused while an order on that side of the symbol is unsettled in a way the
+        /// strategy cannot see (see <see cref="UnsettledOnSide"/>); no row is written, so it may be sent again.
+        /// <paramref name="admit"/> is the risk check: given the position this order would act on
+        /// (<paramref name="held"/> plus what is already on its way) it returns why not, or null.
+        /// </summary>
+        public async Task<OrderIntent> PlaceAsync(OrderRequest req, CancellationToken ct, Func<decimal>? held = null, Func<decimal, string?>? admit = null)
+        {
+            Unresolved going;
+            string? unsettled, refused = null;
+            lock (BookLock)
+                lock (sync)
+                {
+                    going = new Unresolved { Order = NewRow(req) };   // stamped under the lock: a saved book has every order placed before it
+                    unsettled = UnsettledOnSide(req);
+                    if (unsettled == null && admit != null) refused = admit(Exposure(req, held?.Invoke() ?? 0m));
+                    if (unsettled == null && refused == null) outgoing.Add(going);
+                }
             if (unsettled != null)
             {
                 err($"[{deploymentId}] order {req.IntentId} ({req.Side} {req.Qty} {req.Symbol}) not sent: {unsettled}", null);
-                return new OrderIntent
-                {
-                    Id = Guid.NewGuid().ToString("N"), IntentId = req.IntentId, DeploymentId = deploymentId, Request = req,
-                    Status = OrderStatus.Rejected, PlacedUtc = DateTime.UtcNow, Error = "Not sent: " + unsettled,
-                };
+                return NewRow(req, OrderStatus.Rejected, "Not sent: " + unsettled);
             }
-            try { return await PlaceAsync(req, null, ct); }
-            finally { lock (sync) sending.Remove(req); }
+            if (refused != null)
+            {
+                var row = NewRow(req, OrderStatus.Rejected, "Blocked by RiskGate: " + refused);
+                try { await orderRepo.InsertAsync(row, ct); } catch { }
+                return row;
+            }
+            return await SendAsync(going, ct);
         }
 
         // Why an order on this side would act on a position that is about to change; null when none would.
@@ -241,45 +446,58 @@ namespace Omnipotent.Services.OmniTrader.Sessions
             return null;
         }
 
-        private async Task<OrderIntent> PlaceAsync(OrderRequest req, Bracket? closes, CancellationToken ct)
+        // One of the desk's own orders.
+        private Task<OrderIntent> PlaceAsync(OrderRequest req, Bracket? closes, CancellationToken ct)
         {
-            var row = new OrderIntent
+            Unresolved going;
+            lock (sync) outgoing.Add(going = new Unresolved { Order = NewRow(req), Closes = closes });
+            return SendAsync(going, ct);
+        }
+
+        private async Task<OrderIntent> SendAsync(Unresolved going, CancellationToken ct)
+        {
+            var row = going.Order;
+            var req = row.Request;
+            try
             {
-                Id = Guid.NewGuid().ToString("N"), IntentId = req.IntentId, DeploymentId = deploymentId,
-                Request = req, Status = OrderStatus.Pending, PlacedUtc = DateTime.UtcNow,
-            };
-            try { await orderRepo.InsertAsync(row, ct); }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-            catch (Exception ex)
-            {
-                err($"[{deploymentId}] order {req.IntentId} could not be recorded, so it was not sent", ex);
-                return new OrderIntent
+                try { await orderRepo.InsertAsync(row, ct); }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+                catch (Exception ex)
+                {
+                    err($"[{deploymentId}] order {req.IntentId} could not be recorded, so it was not sent", ex);
+                    return RowFor(row.Id, req, row.PlacedUtc, OrderStatus.Rejected, "Not sent: the order could not be recorded (" + ex.Message + ")");
+                }
+                // Saved before it is sent, with its stop and target: a restart in between looks it up at the venue.
+                await SaveAsync();
+
+                // Once the row exists the venue call is not cancelled by the caller: an abandoned request has an
+                // unknown outcome, and a strategy's 10 s budget running out is no reason to create one.
+                OrderIntent placed;
+                try { placed = await exchange.PlaceOrderAsync(deploymentId, req, CancellationToken.None); }
+                catch (Exception ex) { placed = RowFor(row.Id, req, row.PlacedUtc, OrderStatus.Pending, ex.Message); }
+                var result = new OrderIntent
                 {
                     Id = row.Id, IntentId = req.IntentId, DeploymentId = deploymentId, Request = req,
-                    Status = OrderStatus.Rejected, PlacedUtc = row.PlacedUtc, Error = "Not sent: the order could not be recorded (" + ex.Message + ")",
+                    Status = placed.Status, PlacedUtc = row.PlacedUtc, ExchangeOrderId = placed.ExchangeOrderId, Error = placed.Error,
                 };
-            }
-
-            // Once the row exists the venue call is not cancelled by the caller: an abandoned request has an
-            // unknown outcome, and a strategy's 10 s budget running out is no reason to create one.
-            var placed = await exchange.PlaceOrderAsync(deploymentId, req, CancellationToken.None);
-            var result = new OrderIntent
-            {
-                Id = row.Id, IntentId = req.IntentId, DeploymentId = deploymentId, Request = req,
-                Status = placed.Status, PlacedUtc = row.PlacedUtc, ExchangeOrderId = placed.ExchangeOrderId, Error = placed.Error,
-            };
-            if (result.Status != OrderStatus.Rejected)
-            {
-                if (string.IsNullOrEmpty(result.ExchangeOrderId))
+                if (result.Status != OrderStatus.Rejected)
                 {
-                    lock (sync) unresolved.Add(new Unresolved { Order = result, Closes = closes });
-                    err($"[{deploymentId}] the outcome of order {req.IntentId} ({req.Side} {req.Qty} {req.Symbol}) is unknown: {result.Error ?? "no exchange id"}; looking it up by its client id", null);
+                    if (string.IsNullOrEmpty(result.ExchangeOrderId))
+                    {
+                        lock (sync) { outgoing.Remove(going); going.Order = result; unresolved.Add(going); }
+                        err($"[{deploymentId}] the outcome of order {req.IntentId} ({req.Side} {req.Qty} {req.Symbol}) is unknown: {result.Error ?? "no exchange id"}; looking it up by its client id", null);
+                    }
+                    else Track(result, req, going.Closes);
                 }
-                else Track(result, req, closes);
+                try { await orderRepo.UpdateStatusAsync(row.Id, result.Status, result.ExchangeOrderId, result.Error, CancellationToken.None); }
+                catch (Exception ex) { err($"[{deploymentId}] order {req.IntentId} ({result.ExchangeOrderId}) was sent but its row could not be updated; the session still follows it", ex); }
+                return result;
             }
-            try { await orderRepo.UpdateStatusAsync(row.Id, result.Status, result.ExchangeOrderId, result.Error, CancellationToken.None); }
-            catch (Exception ex) { err($"[{deploymentId}] order {req.IntentId} ({result.ExchangeOrderId}) was sent but its row could not be updated; the session still follows it", ex); }
-            return result;
+            finally
+            {
+                lock (sync) outgoing.Remove(going);
+                await SaveAsync();
+            }
         }
 
         private void Track(OrderIntent placed, OrderRequest req, Bracket? closes)
@@ -297,9 +515,10 @@ namespace Omnipotent.Services.OmniTrader.Sessions
             }
             lock (sync)
             {
+                outgoing.RemoveAll(o => o.Order.Id == placed.Id);
                 tracked[placed.ExchangeOrderId!] = new Tracked
                 {
-                    InternalId = placed.Id, IntentId = req.IntentId, Symbol = req.Symbol, Side = req.Side, Type = req.Type,
+                    ExchangeOrderId = placed.ExchangeOrderId!, InternalId = placed.Id, Request = req, PlacedUtc = placed.PlacedUtc,
                     Bracket = bracket, IsCloseLeg = closes != null,
                 };
                 if (closes != null)
@@ -318,6 +537,7 @@ namespace Omnipotent.Services.OmniTrader.Sessions
             lock (sync) id = tracked.FirstOrDefault(kv => kv.Value.IntentId == intentId && !kv.Value.IsCloseLeg).Key;
             if (id == null) return false;
             await CancelTrackedAsync(id);
+            await SaveAsync();
             return true;
         }
 
@@ -333,7 +553,18 @@ namespace Omnipotent.Services.OmniTrader.Sessions
                 await ProcessFillsAsync(null, book, ct);
                 if (await DiscoverLegsAsync(ct)) await ProcessFillsAsync(null, book, ct);
             }
-            finally { gate.Release(); }
+            finally { gate.Release(); await SaveAsync(); }
+        }
+
+        /// <summary>Reconcile, and again for a few seconds while an order is unsettled: a market order's fill can take a moment to show.</summary>
+        public async Task SettleAsync(Func<LiveFill, Task> book, CancellationToken ct)
+        {
+            await ReconcileAsync(book, ct);
+            for (int i = 0; i < 3 && HasUnsettledOrder; i++)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(1), ct);
+                await ReconcileAsync(book, ct);
+            }
         }
 
         /// <summary>Look up orders whose outcome is unknown. One the venue holds is followed from here on; one it
@@ -417,7 +648,12 @@ namespace Omnipotent.Services.OmniTrader.Sessions
                             if (ef.Closed) b.ParentClosed = true;
                         }
                     }
-                    if (ef.Closed) tracked.Remove(ef.ExchangeOrderId);
+                    if (ef.Closed)
+                    {
+                        order.Closed = true;
+                        tracked.Remove(ef.ExchangeOrderId);
+                        if (incQty > 1e-12m) inBooking.Add(order);
+                    }
                 }
 
                 if (incQty > 1e-12m)
@@ -427,10 +663,23 @@ namespace Omnipotent.Services.OmniTrader.Sessions
                         OrderId = order.InternalId, IntentId = order.IntentId, Qty = incQty, Price = ef.AvgPrice, Fee = incFee,
                         FeeCurrency = "USD", FilledUtc = DateTime.UtcNow, Symbol = order.Symbol,
                     };
-                    try { await fillRepo.InsertAsync(fill, CancellationToken.None); }
-                    catch (Exception ex) { err($"[{deploymentId}] fill for {order.IntentId} could not be recorded", ex); }
-                    try { await book(new LiveFill { Fill = fill, Side = ef.Side }); }
+                    void Booked()
+                    {
+                        lock (sync)
+                        {
+                            order.BookedQty = order.SeenQty;
+                            order.BookedFee = order.SeenFee;
+                            inBooking.Remove(order);
+                        }
+                    }
+                    if (!await AlreadyRecordedAsync(order))
+                    {
+                        try { await fillRepo.InsertAsync(fill, CancellationToken.None); }
+                        catch (Exception ex) { err($"[{deploymentId}] fill for {order.IntentId} could not be recorded", ex); }
+                    }
+                    try { await book(new LiveFill { Fill = fill, Side = ef.Side, Booked = Booked }); }
                     catch (Exception ex) { err($"[{deploymentId}] booking the fill for {order.IntentId} failed", ex); }
+                    Booked();
                 }
                 if (incQty > 1e-12m || ef.Closed)
                 {
@@ -439,6 +688,16 @@ namespace Omnipotent.Services.OmniTrader.Sessions
                     catch (Exception ex) { err($"[{deploymentId}] status of {order.IntentId} could not be recorded", ex); }
                 }
             }
+        }
+
+        // A restart between writing a fill's row and saving the book brings the same fill here again: the ledger
+        // needs it, the fills table already has it.
+        private async Task<bool> AlreadyRecordedAsync(Tracked order)
+        {
+            if (!order.Restored) return false;
+            order.Restored = false;
+            try { return (await fillRepo.ListByOrderAsync(order.InternalId)).Sum(f => f.Qty) >= order.SeenQty * 0.999999m; }
+            catch (Exception ex) { err($"[{deploymentId}] fills of {order.IntentId} could not be read", ex); return false; }
         }
 
         /// <summary>Follow the close orders the venue opened for executed entries. True when one was found.</summary>
@@ -507,10 +766,7 @@ namespace Omnipotent.Services.OmniTrader.Sessions
             lock (sync)
             {
                 b.LegIds.Add(legId);
-                tracked[legId] = new Tracked
-                {
-                    InternalId = row.Id, IntentId = req.IntentId, Symbol = b.Symbol, Side = req.Side, Type = req.Type, Bracket = b, IsCloseLeg = true,
-                };
+                tracked[legId] = new Tracked { ExchangeOrderId = legId, InternalId = row.Id, Request = req, PlacedUtc = row.PlacedUtc, Bracket = b, IsCloseLeg = true };
             }
             log($"[{deploymentId}] following the venue's {req.Type} close order {legId} for {b.ParentIntentId}");
         }
@@ -539,7 +795,7 @@ namespace Omnipotent.Services.OmniTrader.Sessions
                     finally { lock (sync) b.ExitUnderWay = false; }
                 }
             }
-            finally { gate.Release(); }
+            finally { gate.Release(); await SaveAsync(); }
         }
 
         /// <summary>What is held in the direction of an entry on that side.</summary>
@@ -662,7 +918,7 @@ namespace Omnipotent.Services.OmniTrader.Sessions
         {
             bool Closes(OrderSide side, string symbol) => side == b.ExitSide && string.Equals(symbol, b.Symbol, StringComparison.OrdinalIgnoreCase);
             return tracked.Values.Any(t => !t.IsCloseLeg && t.Type == OrderType.Market && Closes(t.Side, t.Symbol))
-                || sending.Any(r => Closes(r.Side, r.Symbol))
+                || outgoing.Any(o => o.Closes == null && o.Order.Request.Type == OrderType.Market && Closes(o.Order.Request.Side, o.Order.Request.Symbol))
                 || unresolved.Any(u => u.Closes == null && u.Order.Request.Type == OrderType.Market && Closes(u.Order.Request.Side, u.Order.Request.Symbol));
         }
 
@@ -726,6 +982,7 @@ namespace Omnipotent.Services.OmniTrader.Sessions
             };
             try { await exchange.CancelOrderAsync(stub, CancellationToken.None); }
             catch (Exception ex) { stub.Error = ex.Message; }
+            if (stub.Status == OrderStatus.Cancelled) lock (sync) t.Cancelled = true;
             if (stub.Status is OrderStatus.Cancelled or OrderStatus.Filled) return true;
             err($"[{deploymentId}] cancel of {t.IntentId} ({exchangeOrderId}) was not confirmed: {stub.Error}", null);
             return false;
@@ -738,9 +995,11 @@ namespace Omnipotent.Services.OmniTrader.Sessions
         /// cancel every open order (entries and close legs alike, or a resting stop sells again after the
         /// position is gone), book again, then close what is held at market. Throws
         /// <see cref="LiveFlattenException"/> naming everything that could not be shown done.
+        /// When a close is refused and the account holds less than the ledger says (it was sold by hand), what is
+        /// there is closed and the rest is reported to <paramref name="writeOff"/>: nothing is left to close it with.
         /// </summary>
         public async Task FlattenAsync(Func<IReadOnlyDictionary<string, decimal>> positions, Func<OrderRequest, OrderRequest> prepare,
-            Func<LiveFill, Task> book, CancellationToken ct)
+            Func<LiveFill, Task> book, CancellationToken ct, Action<string, decimal>? writeOff = null)
         {
             await gate.WaitAsync(ct);
             try
@@ -775,11 +1034,23 @@ namespace Omnipotent.Services.OmniTrader.Sessions
                         problems.Add($"{Math.Abs(qty)} {symbol} was not closed, because an earlier closing order may already have executed");
                         continue;
                     }
-                    var req = prepare(new OrderRequest
+                    OrderRequest Close(decimal amount) => prepare(new OrderRequest
                     {
-                        IntentId = Guid.NewGuid().ToString("N"), Side = side, Type = OrderType.Market, Symbol = symbol, Qty = Math.Abs(qty),
+                        IntentId = Guid.NewGuid().ToString("N"), Side = side, Type = OrderType.Market, Symbol = symbol, Qty = amount,
                     });
-                    var placed = await PlaceAsync(req, null, CancellationToken.None);
+                    var placed = await PlaceAsync(Close(Math.Abs(qty)), null, CancellationToken.None);
+                    if (placed.Status == OrderStatus.Rejected && writeOff != null && await AtVenueAsync(symbol, qty, placed.Request.Leverage > 1m, ct) is { } there)
+                    {
+                        if (there > Dust) placed = await PlaceAsync(Close(there), null, CancellationToken.None);
+                        if (there <= Dust || placed.Status != OrderStatus.Rejected)
+                        {
+                            string msg = $"The account holds {there} {symbol} of the {Math.Abs(qty)} this deployment had, so the rest was closed elsewhere and is written off.";
+                            err($"[{deploymentId}] {msg}", null);
+                            await LiveOrderGate.AlertAsync("Live holding was not at the venue", $"{deploymentId}: {msg}", $"written-off:{deploymentId}:{symbol}");
+                            writeOff(symbol, Math.Sign(qty) * (Math.Abs(qty) - there));
+                        }
+                        if (there <= Dust) continue;
+                    }
                     if (placed.Status == OrderStatus.Rejected)
                         problems.Add($"closing {Math.Abs(qty)} {symbol} was refused: {placed.Error}");
                     else if (string.IsNullOrEmpty(placed.ExchangeOrderId))
@@ -787,7 +1058,20 @@ namespace Omnipotent.Services.OmniTrader.Sessions
                 }
                 if (problems.Count > 0) throw new LiveFlattenException(string.Join("; ", problems));
             }
-            finally { gate.Release(); }
+            finally { gate.Release(); await SaveAsync(); }
+        }
+
+        // How much of a holding the account really has when that is less than the holding; null when it is all there or the account could not be read.
+        private async Task<decimal?> AtVenueAsync(string symbol, decimal qty, bool margin, CancellationToken ct)
+        {
+            if (holdings == null) return null;
+            try
+            {
+                decimal there = Math.Max(0m, (await holdings.ReadHoldingsAsync(margin, ct))(symbol) * Math.Sign(qty));
+                return there < Math.Abs(qty) ? there : null;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception ex) { err($"[{deploymentId}] what the account holds of {symbol} could not be read", ex); return null; }
         }
     }
 }

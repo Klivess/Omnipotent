@@ -44,6 +44,9 @@ namespace Omnipotent.Services.OmniTrader.Execution
             this.log = log;
         }
 
+        /// <summary>The router behind the gate, for lookups that only read.</summary>
+        internal IOrderRouter Inner => inner;
+
         public async Task<OrderIntent> PlaceOrderAsync(string deploymentId, OrderRequest request, CancellationToken ct = default)
         {
             if (positionsOf(deploymentId) is { } running) knownPositions[deploymentId] = running;

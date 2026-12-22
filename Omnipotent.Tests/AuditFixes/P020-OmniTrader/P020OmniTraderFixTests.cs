@@ -50,16 +50,6 @@ namespace Omnipotent.Tests.AuditFixes.P020OmniTrader
         }
 
         [Fact]
-        public void CallerThatDoesNotSayWhatItHolds_KeepsItsProtectiveStops()
-        {
-#pragma warning disable CS0618 // the overload under test
-            // A long worth more than the cap after a rally: its StopSell must not be refused.
-            Assert.Equal(RiskCheckOutcome.Allow, Gate().Check(Req(OrderSide.Sell, OrderType.StopLoss, 1.1m, stop: 95m), 100m, out _));
-            Assert.Equal(RiskCheckOutcome.Block, Gate().Check(Req(OrderSide.Buy, OrderType.Market, 1.1m), 100m, out _));
-#pragma warning restore CS0618
-        }
-
-        [Fact]
         public void OpeningOrderWithNoPriceIsBlocked()
         {
             Assert.Equal(RiskCheckOutcome.Block, Gate().Check(Req(OrderSide.Buy, OrderType.Market, 1m), 0m, 0m, out var reason));

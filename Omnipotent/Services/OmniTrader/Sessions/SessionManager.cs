@@ -36,18 +36,21 @@ namespace Omnipotent.Services.OmniTrader.Sessions
         private readonly Action<string> log;
         private readonly Action<string, Exception?> err;
         private readonly PaperBookStore? books;
+        private readonly LiveBookStore? liveBooks;
 
         private readonly ConcurrentDictionary<string, PaperSession> paperSessions = new();
         private readonly ConcurrentDictionary<string, LiveSession> liveSessions = new();
         private readonly ConcurrentDictionary<string, MultiAssetSession> multiSessions = new();
         private readonly MarketData.BinanceUniverseProvider universeProvider = new();
 
-        // Live deployments brought back after a restart whose last saved state shows coins held or orders
-        // still open. The recovered session starts with no position and tracks no orders, so once armed
-        // its strategy would buy again on top of what it already holds, and a pause or kill could not
-        // sell it. Arming them is refused (the reason is kept here) until the holding is dealt with on
-        // Kraken and the deployment is stopped and created again.
+        // Live deployments brought back after a restart with coins or open orders but no readable live book
+        // (last run before books were saved, or a damaged one). The recovered session cannot see what it
+        // holds, so once armed its strategy would buy again on top of it. Arming them is refused (the reason
+        // is kept here) until the holding is dealt with on Kraken and the deployment is stopped and created again.
         private readonly ConcurrentDictionary<string, string> recoveryHolds = new();
+
+        // Why the last attempt to arm was refused because the book and Kraken disagree; asked again each time.
+        private readonly ConcurrentDictionary<string, string> disagreements = new();
 
         /// <summary>Prices for the holdings check of a recovery; null uses the market data router (tests replace it).</summary>
         internal Func<string, CancellationToken, Task<decimal>>? HoldingPriceSource { get; set; }
@@ -62,7 +65,8 @@ namespace Omnipotent.Services.OmniTrader.Sessions
             Func<IOrderRouter?> krakenFactory,
             Action<string> log,
             Action<string, Exception?> err,
-            PaperBookStore? books = null)
+            PaperBookStore? books = null,
+            LiveBookStore? liveBooks = null)
         {
             this.marketData = marketData;
             this.registry = registry;
@@ -74,6 +78,7 @@ namespace Omnipotent.Services.OmniTrader.Sessions
             this.log = log;
             this.err = err;
             this.books = books;
+            this.liveBooks = liveBooks;
         }
 
         public PaperBookStore? Books => books;
@@ -199,7 +204,7 @@ namespace Omnipotent.Services.OmniTrader.Sessions
                     : null;
                 var session = new MultiAssetSession(id, config, strategy, config.Mode, marketData, universeProvider,
                     exchange, orderRepo, fillRepo, equityRepo, deploymentRepo, log, err,
-                    basket: kind == SessionKind.Basket ? declaration.Fixed : null, books: books);
+                    basket: kind == SessionKind.Basket ? declaration.Fixed : null, books: books, liveBooks: liveBooks);
                 if (multiSessions.TryAdd(id, session))
                     await session.StartAsync(ct);
             }
@@ -215,7 +220,7 @@ namespace Omnipotent.Services.OmniTrader.Sessions
                 var exchange = krakenFactory()
                     ?? throw new InvalidOperationException("Kraken credentials not configured");
                 var session = new LiveSession(id, config, strategy, marketData, exchange,
-                    orderRepo, fillRepo, equityRepo, deploymentRepo, log, err);
+                    orderRepo, fillRepo, equityRepo, deploymentRepo, log, err, books: liveBooks);
                 if (liveSessions.TryAdd(id, session))
                     await session.StartAsync(ct);
             }
@@ -224,8 +229,14 @@ namespace Omnipotent.Services.OmniTrader.Sessions
             return id;
         }
 
-        /// <summary>Why a recovered live deployment may not be armed; null when nothing holds it.</summary>
-        public string? RecoveryHoldOf(string id) => recoveryHolds.TryGetValue(id, out var reason) ? reason : null;
+        /// <summary>Why a live deployment may not be armed; null when nothing holds it.</summary>
+        public string? RecoveryHoldOf(string id)
+            => recoveryHolds.TryGetValue(id, out var reason) || disagreements.TryGetValue(id, out reason) ? reason : null;
+
+        /// <summary>The running live session of a deployment, single- or multi-asset.</summary>
+        internal ILiveSession? LiveOf(string id)
+            => liveSessions.TryGetValue(id, out var live) ? live
+             : multiSessions.TryGetValue(id, out var multi) && multi.Mode == SessionMode.Live ? multi : null;
 
         public async Task<bool> ArmLiveAsync(string id, CancellationToken ct = default)
         {
@@ -234,28 +245,110 @@ namespace Omnipotent.Services.OmniTrader.Sessions
                 err($"Refused to arm live deployment {id}: {hold}", null);
                 return false;
             }
-            if (liveSessions.TryGetValue(id, out var session)) session.Arm();
-            else if (multiSessions.TryGetValue(id, out var multi) && multi.Mode == SessionMode.Live) multi.Arm();
-            else return false;
+            if (LiveOf(id) is not { } session) return false;
+            if (await CheckAgainstVenueAsync(id, session, ct) is { } reason)
+            {
+                err($"Refused to arm live deployment {id}: {reason}", null);
+                return false;
+            }
+            session.MarkVerified();
+            session.Arm();
             await deploymentRepo.SetArmedLiveAsync(id, DateTime.UtcNow, ct);
             CacheDeps.Bump(CacheKey);
             return true;
         }
 
+        /// <summary>
+        /// Book what Kraken did in the meantime, then compare what the live deployments hold with what the
+        /// account has. Returns why they disagree (kept for <see cref="RecoveryHoldOf"/>), or null. A deployment
+        /// that holds nothing and follows no order is not asked about.
+        /// </summary>
+        private async Task<string?> CheckAgainstVenueAsync(string id, ILiveSession session, CancellationToken ct)
+        {
+            string? reason = await VenueDisagreementAsync(session, ct);
+            if (reason == null) disagreements.TryRemove(id, out _);
+            else disagreements[id] = reason;
+            return reason;
+        }
+
+        private async Task<string?> VenueDisagreementAsync(ILiveSession session, CancellationToken ct)
+        {
+            if (session.HasOpenOrders) await session.ReconcileFillsAsync(ct);
+            for (int i = 0; i < 2 && session.UnknownOrders > 0; i++)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(1), ct);
+                await session.ReconcileFillsAsync(ct);
+            }
+            if (session.UnknownOrders > 0)
+                return $"The outcome of {session.UnknownOrders} order(s) sent to Kraken is still unknown. They are being looked up; try again in a couple of minutes.";
+
+            var held = session.Holdings;
+            if (held.Count == 0) return null;
+            if (krakenFactory() is not { } exchange || LiveOrderDesk.HoldingsFor(exchange) is not { } venue) return null;
+            bool margin = session.Leverage > 1m;
+            Func<string, decimal> atVenue;
+            try { atVenue = await venue.ReadHoldingsAsync(margin, ct); }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception ex) { return $"What the Kraken account holds could not be read ({ex.Message}), so this deployment's position could not be checked. Try again."; }
+
+            // The account is shared: every live deployment's holding of a coin has to be in it.
+            static string Asset(string symbol) => Instruments.InstrumentMaster.SplitEnginePair(symbol).BaseAsset is { Length: > 0 } a ? a : symbol.ToUpperInvariant();
+            var all = liveSessions.Values.Cast<ILiveSession>().Concat(multiSessions.Values.Where(m => m.Mode == SessionMode.Live))
+                .Where(s => s.Leverage > 1m == margin).Append(session).Distinct().SelectMany(s => s.Holdings).ToList();
+            var wrong = new List<string>();
+            foreach (var (symbol, qty) in held)
+            {
+                decimal expected = all.Where(h => Asset(h.Key) == Asset(symbol)).Sum(h => h.Value);
+                decimal actual = atVenue(symbol);
+                // Holding more than expected is Klives's own coins. 1% allows for fees taken in the coin.
+                bool covered = expected == 0m || actual * Math.Sign(expected) >= Math.Abs(expected) * 0.99m;
+                if (!covered) wrong.Add($"{actual:0.########} {Asset(symbol)} where the live deployments hold {expected:0.########} ({qty:0.########} of it this one's)");
+            }
+            return wrong.Count == 0 ? null
+                : "Kraken has " + string.Join("; ", wrong) + ". Something was closed outside this deployment. Stop it (it sells what is left of its own and writes off the rest) and create it again.";
+        }
+
+        /// <summary>
+        /// Close everything a live session holds and wait briefly for the fills. When that cannot be shown done
+        /// the deployment is marked errored, its session stays (disarmed) so it can be tried again, and this throws
+        /// <see cref="LiveFlattenException"/>.
+        /// </summary>
+        private async Task FlattenOrRecordAsync(string id, ILiveSession live, bool mustBeFlat, CancellationToken ct)
+        {
+            try
+            {
+                await live.FlattenAsync(ct);
+                await live.SettleOrdersAsync(ct);
+                if (mustBeFlat && live.Holdings.Count > 0)
+                    throw new LiveFlattenException("the closing order was accepted but Kraken has not shown it filled yet ("
+                        + string.Join(", ", live.Holdings.Select(h => $"{h.Value:0.########} {h.Key}")) + "); try again in a moment");
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception ex)
+            {
+                string message = $"The position may still be open on Kraken: {ex.Message}";
+                err($"[{id}] disarmed, but not closed. {message}", ex is LiveFlattenException ? null : ex);
+                await deploymentRepo.UpdateStatusAsync(id, DeploymentStatus.Errored, message, CancellationToken.None);
+                CacheDeps.Bump(CacheKey);
+                throw new LiveFlattenException(message);
+            }
+        }
+
+        /// <summary>Pause a deployment; a live one is disarmed and its positions closed. Throws
+        /// <see cref="LiveFlattenException"/> when they could not be, and it is then marked errored, not paused.</summary>
         public async Task<bool> PauseAsync(string id, CancellationToken ct = default)
         {
-            if (liveSessions.TryGetValue(id, out var live))
+            if (LiveOf(id) is { } live)
             {
                 live.Disarm();
-                try { await live.FlattenAsync(ct); } catch { }
+                await FlattenOrRecordAsync(id, live, mustBeFlat: false, ct);
                 await deploymentRepo.SetPausedAsync(id, DateTime.UtcNow, ct);
                 CacheDeps.Bump(CacheKey);
                 return true;
             }
-            if (multiSessions.TryGetValue(id, out var multi))
+            if (multiSessions.TryRemove(id, out var multi))
             {
-                if (multi.Mode == SessionMode.Live) multi.Disarm();
-                else { multiSessions.TryRemove(id, out _); await multi.StopAsync(); }
+                await multi.StopAsync();
                 await deploymentRepo.SetPausedAsync(id, DateTime.UtcNow, ct);
                 CacheDeps.Bump(CacheKey);
                 return true;
@@ -304,22 +397,36 @@ namespace Omnipotent.Services.OmniTrader.Sessions
             return true;
         }
 
-        public async Task<bool> KillAsync(string id, CancellationToken ct = default)
+        /// <summary>
+        /// Stop a deployment for good; a live one is disarmed and its positions closed first. Throws
+        /// <see cref="LiveFlattenException"/> when they could not be: the session is kept and the deployment marked
+        /// errored, so it can be stopped again. With <paramref name="closePositions"/> false it is stopped as it
+        /// stands and whatever it holds stays on Kraken.
+        /// </summary>
+        public async Task<bool> KillAsync(string id, CancellationToken ct = default, bool closePositions = true)
         {
             bool killed = false;
-            recoveryHolds.TryRemove(id, out _);
-            if (liveSessions.TryRemove(id, out var live))
+            // What stays behind on Kraken, for the row: a stopped deployment is not watched any more.
+            string? note = null;
+            if (LiveOf(id) is { } running)
             {
-                live.Disarm();
-                try { await live.FlattenAsync(ct); } catch { }
-                await live.StopAsync();
-                await live.DisposeAsync();
-                killed = true;
+                running.Disarm();
+                if (closePositions) await FlattenOrRecordAsync(id, running, mustBeFlat: true, ct);
+                if (recoveryHolds.TryGetValue(id, out var hold)) note = "Stopped without closing what it may have held: " + hold;
+                else if (Leftover(running) is { } left) note = "Stopped with this left on Kraken: " + left;
+                if (liveSessions.TryRemove(id, out var live)) { await live.DisposeAsync(); killed = true; }
+            }
+            else if (await SavedLeftoverAsync(id, ct) is { } saved) note = "Stopped with no session to close it, so this is left on Kraken: " + saved;
+            recoveryHolds.TryRemove(id, out _);
+            disagreements.TryRemove(id, out _);
+            if (note != null)
+            {
+                err($"[{id}] {note}", null);
+                await LiveOrderGate.AlertAsync("Live deployment stopped without closing", $"{id}: {note}", $"stopped-holding:{id}");
             }
             if (multiSessions.TryRemove(id, out var multi))
             {
                 multi.Disarm();
-                await multi.StopAsync();
                 await multi.DisposeAsync();
                 killed = true;
             }
@@ -338,16 +445,35 @@ namespace Omnipotent.Services.OmniTrader.Sessions
                 if (row == null) return false;
                 if (row.Status == DeploymentStatus.Stopped) return true;
             }
-            await deploymentRepo.UpdateStatusAsync(id, DeploymentStatus.Stopped, ct: ct);
+            await deploymentRepo.UpdateStatusAsync(id, DeploymentStatus.Stopped, note, ct);
             CacheDeps.Bump(CacheKey);
             return true;
         }
 
-        public async Task<bool> DeleteAsync(string id, CancellationToken ct = default)
+        private static string? Leftover(ILiveSession live)
         {
-            await KillAsync(id, ct);
+            var parts = live.Holdings.Select(h => $"{h.Value:0.########} {h.Key} held").ToList();
+            if (live.HasOpenOrders) parts.Add("orders still working");
+            return parts.Count == 0 ? null : string.Join(", ", parts);
+        }
+
+        // A live deployment with no session in this process (Kraken not configured, or it failed to recover)
+        // cannot close anything; its saved book says what it leaves behind.
+        private async Task<string?> SavedLeftoverAsync(string id, CancellationToken ct)
+        {
+            if (liveBooks == null) return null;
+            if (await deploymentRepo.GetAsync(id, ct) is not { Mode: SessionMode.Live, Status: not DeploymentStatus.Stopped }) return null;
+            try { return await liveBooks.GetAsync(id, ct) is { HasExposure: true } book ? book.Describe() : null; }
+            catch (Exception ex) when (!ct.IsCancellationRequested) { return "unknown: " + ex.Message; }
+        }
+
+        /// <summary>Stop and remove. Throws like <see cref="KillAsync"/>, and then nothing is removed.</summary>
+        public async Task<bool> DeleteAsync(string id, CancellationToken ct = default, bool closePositions = true)
+        {
+            await KillAsync(id, ct, closePositions);
             await deploymentRepo.DeleteAsync(id, ct);
             if (books != null) { try { await books.DeleteAsync(id, ct); } catch { } }
+            if (liveBooks != null) { try { await liveBooks.DeleteAsync(id, ct); } catch { } }
             return true;
         }
 
@@ -361,6 +487,10 @@ namespace Omnipotent.Services.OmniTrader.Sessions
         public async Task RecoverAsync(CancellationToken ct = default)
         {
             var runnable = await deploymentRepo.ListRunnableAsync(ct);
+            // A live one that errored (a flatten that failed, a loop that crashed) with something still open needs
+            // its session back, or nothing can close it.
+            foreach (var row in await deploymentRepo.ListAllAsync(ct))
+                if (row is { Mode: SessionMode.Live, Status: DeploymentStatus.Errored } && await SavedLeftoverAsync(row.Id, ct) != null) runnable.Add(row);
             foreach (var row in runnable)
             {
                 try
@@ -401,41 +531,7 @@ namespace Omnipotent.Services.OmniTrader.Sessions
                             err($"Cannot recover live deployment {row.Id} — Kraken not configured", null);
                             continue;
                         }
-                        if (kind != SessionKind.Single)
-                        {
-                            var session = new MultiAssetSession(row.Id, row.Config, strategy, SessionMode.Live, marketData,
-                                universeProvider, exchange, orderRepo, fillRepo, equityRepo, deploymentRepo, log, err,
-                                startingQuote: row.EquityCurrent, basket: basket);
-                            // Hold and paused status come before the session is reachable: from then on it can be armed.
-                            string? holding = await MultiAssetHoldingAsync(row.Id, ct);
-                            if (!await StillToRecoverAsync(row.Id, ct)) continue;
-                            await deploymentRepo.SetPausedAsync(row.Id, DateTime.UtcNow, ct);
-                            HoldIfHolding(row.Id, holding);
-                            if (multiSessions.TryAdd(row.Id, session))
-                            {
-                                await session.StartAsync(ct);
-                                log($"Recovered live multi-asset deployment {row.Id} as paused — requires re-arm.");
-                            }
-                        }
-                        else
-                        {
-                            // Cash and coins as of the last bar it booked, where it used to restart with its
-                            // whole equity as cash and no coins.
-                            var last = await equityRepo.GetLatestAsync(row.Id, ct);
-                            var session = new LiveSession(row.Id, row.Config, strategy, marketData, exchange,
-                                orderRepo, fillRepo, equityRepo, deploymentRepo, log, err,
-                                startingQuote: last?.QuoteBalance ?? row.EquityCurrent,
-                                startingBase: last?.BaseBalance ?? row.Config.InitialBaseBalance);
-                            string? holding = await SingleAssetHoldingAsync(row, last, ct);
-                            if (!await StillToRecoverAsync(row.Id, ct)) continue;
-                            await deploymentRepo.SetPausedAsync(row.Id, DateTime.UtcNow, ct);
-                            HoldIfHolding(row.Id, holding);
-                            if (liveSessions.TryAdd(row.Id, session))
-                            {
-                                await session.StartAsync(ct);
-                                log($"Recovered live deployment {row.Id} as paused — requires re-arm.");
-                            }
-                        }
+                        await RecoverLiveAsync(row, strategy, kind, basket, exchange, ct);
                     }
                 }
                 catch (Exception ex)
@@ -445,6 +541,76 @@ namespace Omnipotent.Services.OmniTrader.Sessions
                 }
             }
             CacheDeps.Bump(CacheKey);
+
+            // Once all are back: a stop that filled while the process was down is booked, and a book Kraken bears
+            // out has its exits looked after again. One that cannot be checked now is tried again on its next bar.
+            using var checkCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            checkCts.CancelAfter(TimeSpan.FromMinutes(1));
+            foreach (string id in liveSessions.Keys.Concat(multiSessions.Keys).ToList())
+            {
+                if (LiveOf(id) is not { Unverified: true } session) continue;
+                try
+                {
+                    if (await CheckAgainstVenueAsync(id, session, checkCts.Token) is not { } reason) { session.MarkVerified(); continue; }
+                    err($"Live deployment {id} recovered, but its book does not match Kraken: {reason}", null);
+                    await LiveOrderGate.AlertAsync("Recovered live deployment needs a look", $"{id}: {reason}", $"recovery-mismatch:{id}");
+                }
+                catch (Exception ex) when (!ct.IsCancellationRequested) { err($"Live deployment {id} could not be checked against Kraken yet", ex); }
+            }
+        }
+
+        /// <summary>Bring one live deployment back, disarmed, with the position and orders its saved book has.</summary>
+        private async Task RecoverLiveAsync(DeploymentRow row, TradingStrategy strategy, SessionKind kind,
+            IReadOnlyList<string>? basket, IOrderRouter exchange, CancellationToken ct)
+        {
+            LiveBook? saved = null;
+            string? hold = null;
+            try { if (liveBooks != null) saved = await liveBooks.GetAsync(row.Id, ct); }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                hold = $"Its saved book could not be read ({ex.Message}), so what it holds is not known. "
+                    + "Check Kraken, then stop this deployment and create it again.";
+            }
+
+            // Cash and coins as of the last bar it booked, where it used to restart with its whole equity as cash.
+            var last = kind == SessionKind.Single ? await equityRepo.GetLatestAsync(row.Id, ct) : null;
+            if (saved == null && hold == null)
+            {
+                string? holding = kind == SessionKind.Single ? await SingleAssetHoldingAsync(row, last, ct) : await MultiAssetHoldingAsync(row.Id, ct);
+                if (holding != null)
+                    hold = $"{holding} from before the restart, which the recovered session cannot see. "
+                        + "Settle it on Kraken, then stop this deployment and create it again.";
+            }
+            // A held session does not save: its empty book must not pass for the real one at the next restart.
+            var store = hold == null ? liveBooks : null;
+
+            ILiveSession session = kind == SessionKind.Single
+                ? new LiveSession(row.Id, row.Config, strategy, marketData, exchange,
+                    orderRepo, fillRepo, equityRepo, deploymentRepo, log, err,
+                    startingQuote: last?.QuoteBalance ?? row.EquityCurrent,
+                    startingBase: last?.BaseBalance ?? row.Config.InitialBaseBalance, books: store, restore: saved)
+                : new MultiAssetSession(row.Id, row.Config, strategy, SessionMode.Live, marketData,
+                    universeProvider, exchange, orderRepo, fillRepo, equityRepo, deploymentRepo, log, err,
+                    startingQuote: row.EquityCurrent, basket: basket, liveBooks: store, restoreLive: saved);
+            if (saved != null)
+            {
+                int adopted = session.AdoptUnknownRows(await orderRepo.ListByDeploymentAsync(row.Id, int.MaxValue, ct), saved.UpdatedUtc);
+                if (adopted > 0) err($"[{row.Id}] {adopted} order(s) were missing from the saved book and are being looked up on Kraken", null);
+            }
+            session.Verify = token => CheckAgainstVenueAsync(row.Id, session, token);
+
+            // Hold and paused status come before the session is reachable: from then on it can be armed.
+            if (!await StillToRecoverAsync(row.Id, ct)) return;
+            if (row.Status != DeploymentStatus.Errored) await deploymentRepo.SetPausedAsync(row.Id, DateTime.UtcNow, ct);
+            if (hold != null)
+            {
+                recoveryHolds[row.Id] = hold;
+                err($"Live deployment {row.Id} recovered but held from arming: {hold}", null);
+            }
+            bool added = session is LiveSession single ? liveSessions.TryAdd(row.Id, single) : multiSessions.TryAdd(row.Id, (MultiAssetSession)session);
+            if (!added) return;
+            await session.StartAsync(ct);
+            log($"Recovered live deployment {row.Id} as paused{(saved?.HasExposure == true ? $" with {saved.Describe()}" : "")}; it requires re-arming.");
         }
 
         /// <summary>
@@ -455,16 +621,7 @@ namespace Omnipotent.Services.OmniTrader.Sessions
         {
             if (liveSessions.ContainsKey(id) || multiSessions.ContainsKey(id)) return false;
             var now = await deploymentRepo.GetAsync(id, ct);
-            return now?.Status is DeploymentStatus.Running or DeploymentStatus.Paused;
-        }
-
-        private void HoldIfHolding(string id, string? holding)
-        {
-            if (holding == null) return;
-            string reason = $"{holding} from before the restart, which the recovered session cannot see. "
-                + "Settle it on Kraken, then stop this deployment and create it again.";
-            recoveryHolds[id] = reason;
-            err($"Live deployment {id} recovered but held from arming: {reason}", null);
+            return now?.Status is DeploymentStatus.Running or DeploymentStatus.Paused or DeploymentStatus.Errored;
         }
 
         /// <summary>What a recovered single-symbol live deployment still holds or has working; null when flat.</summary>

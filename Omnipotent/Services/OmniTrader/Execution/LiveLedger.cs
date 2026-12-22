@@ -19,10 +19,21 @@ namespace Omnipotent.Services.OmniTrader.Execution
         public decimal RealizedPnL { get; private set; }
         public decimal Fees { get; private set; }
 
-        public LiveLedger(decimal quoteBalance, decimal baseBalance)
+        public LiveLedger(decimal quoteBalance, decimal baseBalance, Position? position = null)
         {
             QuoteBalance = quoteBalance;
             BaseBalance = baseBalance;
+            Position = position;
+        }
+
+        /// <summary>Take off a held quantity (signed) the venue no longer has: it was closed outside this
+        /// deployment, so there is no price or cash to book.</summary>
+        public void WriteOff(decimal signedQty)
+        {
+            BaseBalance -= signedQty;
+            if (Position == null) return;
+            Position.Qty -= signedQty;
+            if (Position.Qty == 0m) Position = null;
         }
 
         /// <summary>Book a fill. Returns the realized PnL it produced (negative = loss).</summary>

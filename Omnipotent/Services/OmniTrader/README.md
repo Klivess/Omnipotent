@@ -400,10 +400,14 @@ When a request carries advanced universe settings (`Config.Momentum`), the unive
 Live deployments **start disarmed** (`DeploymentStatus.Paused`); no orders are placed until armed via `arm-live`. Pipeline in [`LiveSession`](Sessions/LiveSession.cs):
 
 1. **Preload** history, run the strategy each closed bar.
-2. **RiskGate** ([`RiskGate.cs`](Execution/RiskGate.cs)) checks every order against `RiskCaps`: `MaxPositionQuoteUsd`, `MaxDailyLossUsd`, `MaxOrdersPerHour`, `AllowedSymbols`. If realized daily loss breaches the cap the gate **trips**, the session flattens and disarms.
+2. **RiskGate** ([`RiskGate.cs`](Execution/RiskGate.cs)) checks every order against `RiskCaps`: `MaxPositionQuoteUsd`, `MaxDailyLossUsd`, `MaxOrdersPerHour`, `AllowedSymbols`. The position cap covers every order type and the whole position the order would leave, orders already sent but not yet filled included; an order that only reduces the position is never blocked by it, and one that cannot be priced is refused. If realized daily loss breaches the cap the gate **trips**, the session flattens and disarms.
 3. **Fill reconciliation:** each bar `ReconcileFillsAsync` polls `KrakenOrderRouter.QueryFillsAsync` for tracked orders, diffs cumulative executed qty/fee, and books increments into the **`LiveLedger`** ([`LiveLedger.cs`](Execution/LiveLedger.cs)) — which updates position, cash, and realized PnL (net of fees). Realized PnL feeds the RiskGate; fills are persisted (so the live chart shows trade markers).
 
 `RiskCaps` defaults: `MaxPositionQuoteUsd = 100`, `MaxDailyLossUsd = 50`, `MaxOrdersPerHour = 30`, `AllowedSymbols = {deployment symbol}`.
+
+**Live book.** What a live deployment holds (cash, positions, followed orders, stops and targets) is saved as a JSON document (collection `live-books`, [`LiveBook.cs`](Sessions/LiveBook.cs)) before each order is sent and after each fill. A restart brings the session back disarmed with all of it, books what filled in the meantime and compares the holding with the Kraken account. `arm-live` answers 409 with an `Error` while they disagree, an order's outcome is unknown, or the saved book cannot be read.
+
+**Pause, kill and delete** close the position first. When that cannot be shown done they answer 409 with an `Error`: the deployment is disarmed and marked `Errored`, and its session is kept so the same call can be made again. `kill` and `delete` accept `keepposition=true` to stop a deployment as it stands, leaving its Kraken position and orders alone. A holding the account no longer has (sold by hand) is written off.
 
 > Kraken credentials must be configured (`status.KrakenConfigured`). Arming requires a confirm token equal to the deployment id.
 
