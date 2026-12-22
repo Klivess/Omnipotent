@@ -51,7 +51,17 @@ namespace Omnipotent.Services.OmniBlox.Build
     public sealed class CompileResult
     {
         public RbxDocument Document { get; init; } = new();
-        public byte[] PlaceXml { get; set; } = Array.Empty<byte>();
+        /// <summary>
+        /// The place file (empty when the build failed), written the first time it is asked for: most compiles are for the
+        /// parts, the scripts or a picture, and a dressed map is megabytes of XML.
+        /// </summary>
+        public byte[] PlaceXml => placeXml.Value;
+        /// <summary>Whether the place file has been written yet.</summary>
+        public bool PlaceWritten => placeXml.IsValueCreated;
+        /// <summary>Writes the place file now, so that a later <see cref="PlaceXml"/> only hands it over.</summary>
+        public void WritePlace() => _ = placeXml.Value;
+        private readonly Lazy<byte[]> placeXml;
+        public CompileResult() => placeXml = new Lazy<byte[]>(() => Ok ? RbxXmlWriter.WriteBytes(Document) : Array.Empty<byte>());
         public List<string> Errors { get; } = new();
         public List<string> Warnings { get; } = new();
         public List<WorldPart> Parts { get; } = new();
@@ -85,6 +95,32 @@ namespace Omnipotent.Services.OmniBlox.Build
             ["controllers"] = "Controllers",
         };
 
+        /// <summary>Syntax errors in the kit's own files (it is embedded in the assembly, so one check per process says it all).</summary>
+        private static readonly Lazy<ILookup<string, string>> KitErrors = new(() => GameKit.Files
+            .SelectMany(k => LuauSyntax.Check(k.Source).Where(i => i.IsError).Select(i => (k.Path, Error: $"GameKit/{k.Path}:{i.Line}:{i.Column}: {i.Message}")))
+            .ToLookup(e => e.Path, e => e.Error, StringComparer.Ordinal));
+
+        /// <summary>The library models of one compile: each read and looked up once, however many times it is placed.</summary>
+        private sealed class AssetSource
+        {
+            private readonly CompileInput input;
+            private readonly Dictionary<long, (AssetPlacement Placement, RbxInstance Model)> known = new();
+
+            public AssetSource(CompileInput input) => this.input = input;
+
+            /// <summary>How the asset stands and a copy of its model to place (the compiler moves its parts).</summary>
+            public (AssetPlacement Placement, RbxInstance Model) Take(long assetId)
+            {
+                if (!known.TryGetValue(assetId, out var asset))
+                {
+                    var placement = input.AssetInfo(assetId) ?? throw new InvalidOperationException($"asset {assetId} is not in the library (or not measured yet)");
+                    var model = input.LoadAsset(assetId) ?? throw new InvalidOperationException($"asset {assetId} has no cleaned model file");
+                    known[assetId] = asset = (placement, model);
+                }
+                return (asset.Placement, asset.Model.Clone());
+            }
+        }
+
         public static CompileResult Compile(CompileInput input)
         {
             var result = new CompileResult();
@@ -107,16 +143,14 @@ namespace Omnipotent.Services.OmniBlox.Build
                     result.Warnings.Add($"{s.RelativePath}: a module in src/server only runs when something requires it; put game systems in src/server/systems/ with a Start() function so the kit starts them (and the engine tests can).");
             }
             var kitFiles = GameKit.FilesFor(manifest.Template).ToList();
-            foreach (var k in kitFiles)
-                foreach (var issue in LuauSyntax.Check(k.Source).Where(i => i.IsError))
-                    result.Errors.Add($"GameKit/{k.Path}:{issue.Line}:{issue.Column}: {issue.Message}");
+            foreach (var k in kitFiles) result.Errors.AddRange(KitErrors.Value[k.Path]);
 
             // Only a game made from one of the old templates still runs it; every other game runs its own systems.
             string templateModule = GameKit.TemplateModule(manifest.Template);
 
             if (scene.Land != null)
             {
-                try { result.Terrain = TerrainBuilder.Build(scene.Land); }
+                try { result.Terrain = TerrainBuilder.BuildCached(scene.Land); }
                 catch (Exception ex) when (ex is ArgumentException or InvalidOperationException) { result.Errors.Add("the terrain could not be built: " + ex.Message); }
             }
 
@@ -208,7 +242,8 @@ namespace Omnipotent.Services.OmniBlox.Build
                 var script = ScriptFor(s.ClassName, s.Name, s.Source, wrap);
                 if (existing != null)
                 {
-                    // init.luau: the folder becomes the script; its other files become the script's children.
+                    // init.luau: the folder becomes the script; its other files become the script's children
+                    // (those placed after it join them in EnsureFolders).
                     foreach (var child in existing.Children.ToList()) script.AddChild(child);
                     existing.RemoveFromParent();
                 }
@@ -242,12 +277,13 @@ namespace Omnipotent.Services.OmniBlox.Build
             foreach (var (path, spec) in scene.Folders)
                 if (spec.Tags.Count > 0 || spec.Config.Count > 0) FolderFor(path);
 
+            var assets = new AssetSource(input);
             bool hasSpawn = false;
             foreach (var obj in scene.Objects)
             {
                 try
                 {
-                    var built = BuildObject(obj, input, result);
+                    var built = BuildObject(obj, assets, result);
                     if (built == null) continue;
                     if (obj.Kind == SceneKinds.Spawn) hasSpawn = true;
                     FolderFor(obj.Folder).AddChild(built);
@@ -262,12 +298,11 @@ namespace Omnipotent.Services.OmniBlox.Build
                 result.Warnings.Add("scene.json has no spawn; a default SpawnLocation was added at the origin.");
                 float ground = result.Terrain?.HeightAt(0, 0) ?? 0;
                 var spawn = new SceneObject { Id = "default-spawn", Kind = SceneKinds.Spawn, Name = "Spawn", Position = new float[] { 0, ground + 0.5f, 0 } };
-                workspace.AddChild(BuildObject(spawn, input, result)!);
+                workspace.AddChild(BuildObject(spawn, assets, result)!);
             }
 
             result.InstanceCount = doc.AllInstances().Count();
             result.ScriptCount = doc.AllInstances().Count(i => i.ClassName is "Script" or "LocalScript" or "ModuleScript");
-            if (result.Ok) result.PlaceXml = RbxXmlWriter.WriteBytes(doc);
             return result;
         }
 
@@ -386,14 +421,14 @@ namespace Omnipotent.Services.OmniBlox.Build
 
         // ─────────────── objects ───────────────
 
-        private static RbxInstance? BuildObject(SceneObject obj, CompileInput input, CompileResult result)
+        private static RbxInstance? BuildObject(SceneObject obj, AssetSource assets, CompileResult result)
         {
             string name = string.IsNullOrWhiteSpace(obj.Name) ? obj.Id : obj.Name;
             RbxInstance inst;
             switch (obj.Kind)
             {
                 case SceneKinds.Asset:
-                    return BuildAsset(obj, name, input, result);
+                    return BuildAsset(obj, name, assets, result);
                 case SceneKinds.Spawn:
                     {
                         inst = new RbxInstance("SpawnLocation", name);
@@ -480,11 +515,10 @@ namespace Omnipotent.Services.OmniBlox.Build
             inst.Set("BottomSurface", RbxValue.Token(RbxSurfaces.Smooth));
         }
 
-        private static RbxInstance? BuildAsset(SceneObject obj, string name, CompileInput input, CompileResult result)
+        private static RbxInstance? BuildAsset(SceneObject obj, string name, AssetSource assets, CompileResult result)
         {
             if (obj.AssetId is not long assetId) throw new ArgumentException("an asset object needs assetId");
-            var placement = input.AssetInfo(assetId) ?? throw new InvalidOperationException($"asset {assetId} is not in the library (or not measured yet)");
-            var model = input.LoadAsset(assetId) ?? throw new InvalidOperationException($"asset {assetId} has no cleaned model file");
+            var (placement, model) = assets.Take(assetId);
             float scale = obj.Scale <= 0 ? 1 : Math.Clamp(obj.Scale, 0.05f, 20f);
             float yaw = (obj.Yaw + placement.FrontYaw) * MathF.PI / 180f;
             var rotation = RbxCFrame.FromYaw(RbxVector3.Zero, yaw);
@@ -624,12 +658,16 @@ namespace Omnipotent.Services.OmniBlox.Build
             return stem;
         }
 
+        /// <summary>
+        /// The folder at a path, made where it is missing. A script standing under a folder's name is that folder
+        /// (Inventory/init.luau is the ModuleScript Inventory), so the files beside it become its children.
+        /// </summary>
         private static RbxInstance EnsureFolders(RbxInstance root, IEnumerable<string> path, string folderClass = "Folder")
         {
             var at = root;
             foreach (string segment in path)
             {
-                var next = at.Children.FirstOrDefault(c => c.Name == segment && c.ClassName is "Folder" or "Model");
+                var next = at.Children.FirstOrDefault(c => c.Name == segment && c.ClassName is "Folder" or "Model" or "ModuleScript" or "Script" or "LocalScript");
                 if (next == null)
                 {
                     next = at.AddChild(new RbxInstance(folderClass, segment));

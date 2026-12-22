@@ -339,6 +339,25 @@ namespace Omnipotent.Services.OmniBlox.Rbx
             }
         }
 
+        /// <summary>
+        /// A deep copy without a parent. Property values are shared (they never change); references between instances of
+        /// the tree point to their copies.
+        /// </summary>
+        public RbxInstance Clone()
+        {
+            var copies = new Dictionary<RbxInstance, RbxInstance>(ReferenceEqualityComparer.Instance);
+            foreach (var from in SelfAndDescendants())
+            {
+                var copy = new RbxInstance(from.ClassName) { Referent = from.Referent };
+                if (from.Parent != null && copies.TryGetValue(from.Parent, out var parent)) parent.AddChild(copy);
+                copies[from] = copy;
+            }
+            foreach (var (from, copy) in copies)
+                foreach (var (name, value) in from.Properties)
+                    copy.Properties[name] = value.Value is RbxInstance target && copies.TryGetValue(target, out var moved) ? new RbxValue(value.Type, moved) : value;
+            return copies[this];
+        }
+
         // ── typed access (serialized-name aware) ──
 
         public RbxValue? Get(string name) => Properties.TryGetValue(name, out var v) ? v : null;
