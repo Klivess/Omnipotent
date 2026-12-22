@@ -32,7 +32,7 @@ public sealed class TripwireRuntimeTests : IDisposable
             if (verdict.Count == TripwireCount.Trip && index.TryReserve(tripwire)) trips++;
             else
             {
-                Assert.Equal("limit", verdict.ClosedReason ?? "limit");
+                Assert.Equal("limit", verdict.ClosedReason);
                 closed++;
             }
         }
