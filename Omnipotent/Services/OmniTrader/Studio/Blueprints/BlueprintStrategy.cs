@@ -24,6 +24,9 @@ namespace Omnipotent.Services.OmniTrader.Studio.Blueprints
         /// <summary>Fetches another symbol's bars (for ext()) when they are not part of the run's own series.</summary>
         public Func<string, TimeInterval, int, IReadOnlyList<OHLCCandle>>? ExternalBars { get; set; }
 
+        /// <summary>The same fetch, awaited once per bar in paper/live before the formulas run.</summary>
+        public Func<string, TimeInterval, int, CancellationToken, Task<IReadOnlyList<OHLCCandle>>>? ExternalBarsAsync { get; set; }
+
         private sealed class Signals
         {
             public double[]? EntryLong, ExitLong, EntryShort, ExitShort, Filter, Score, Atr, Vol, DollarVol;
@@ -31,6 +34,7 @@ namespace Omnipotent.Services.OmniTrader.Studio.Blueprints
             public int Count;
         }
 
+        // EntryIndex and CooldownUntil are bar clocks (see SignalsAt), not indices into a history list.
         private sealed class TradeState
         {
             public int EntryIndex = -1;
@@ -40,6 +44,10 @@ namespace Omnipotent.Services.OmniTrader.Studio.Blueprints
 
         private readonly Dictionary<string, Signals> primed = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, TradeState> states = new(StringComparer.OrdinalIgnoreCase);
+        // Paper/live: each symbol's running bar count, and the signals last computed for its newest bar.
+        private readonly Dictionary<string, (DateTime Last, int Clock)> clocks = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, (DateTime Last, int Count, Signals Signals)> latest = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, IReadOnlyList<OHLCCandle>> prefetched = new(StringComparer.OrdinalIgnoreCase);
         private TimeInterval interval = TimeInterval.OneDay;
         private int universeBars;
 
@@ -103,15 +111,26 @@ namespace Omnipotent.Services.OmniTrader.Studio.Blueprints
         {
             bool continuous = !MarketDataRouter.UsesEquityFeed(symbol, Venues.AssetClass.Unknown);
             var bars = BarSeries.From(candles, CandleClock.BarsPerYear(interval, continuous));
+            // Each formula evaluates on its own, so without this every one of them fetched each ext() symbol again.
+            var external = new Dictionary<string, BarSeries?>(StringComparer.OrdinalIgnoreCase);
             var ctx = new FormulaContext
             {
                 Bars = bars,
                 Inputs = inputs,
                 External = sym =>
                 {
-                    if (universe != null && universe.TryGetValue(sym, out var other)) return BarSeries.From(other, bars.BarsPerYear);
-                    var fetched = ExternalBars?.Invoke(sym, interval, Math.Max(candles.Count + 5, 50));
-                    return fetched is { Count: > 0 } ? BarSeries.From(fetched, bars.BarsPerYear) : null;
+                    if (external.TryGetValue(sym, out var known)) return known;
+                    BarSeries? series;
+                    if (universe != null && universe.TryGetValue(sym, out var other)) series = BarSeries.From(other, bars.BarsPerYear);
+                    else
+                    {
+                        var fetched = prefetched.TryGetValue(sym, out var ready)
+                            ? ready
+                            : ExternalBars?.Invoke(sym, interval, Math.Max(candles.Count + 5, 50));
+                        series = fetched is { Count: > 0 } ? BarSeries.From(fetched, bars.BarsPerYear) : null;
+                    }
+                    external[sym] = series;
+                    return series;
                 }
             };
             var s = new Signals { Count = candles.Count };
@@ -129,15 +148,56 @@ namespace Omnipotent.Services.OmniTrader.Studio.Blueprints
             return s;
         }
 
-        private (Signals Signals, int Index)? SignalsAt(string symbol, IReadOnlyList<OHLCCandle> history,
+        /// <summary>
+        /// The signals for a symbol's newest bar: Index into the signal arrays, and Clock, the bar count that
+        /// trade state (holding time, cooldown) is kept in. In a backtest both are the primed index. Paper and
+        /// live keep a capped history (oldest bars dropped past 5,000), so its last index stops growing; the
+        /// clock there counts bars as they arrive instead.
+        /// </summary>
+        private (Signals Signals, int Index, int Clock)? SignalsAt(string symbol, IReadOnlyList<OHLCCandle> history,
             IReadOnlyDictionary<string, IReadOnlyList<OHLCCandle>>? universe)
         {
             if (history.Count == 0) return null;
             var t = history[^1].Timestamp;
-            if (primed.TryGetValue(symbol, out var p) && p.Index.TryGetValue(t, out var idx)) return (p, idx);
-            // Live/paper (or an unprimed symbol): compute over the history we have.
-            var fresh = Compute(symbol, history, universe);
-            return (fresh, history.Count - 1);
+            if (primed.TryGetValue(symbol, out var p) && p.Index.TryGetValue(t, out var idx)) return (p, idx, idx);
+            // Live/paper (or an unprimed symbol): compute over the history we have, once per bar.
+            int clock = AdvanceClock(symbol, history);
+            if (!latest.TryGetValue(symbol, out var hit) || hit.Last != t || hit.Count != history.Count)
+                latest[symbol] = hit = (t, history.Count, Compute(symbol, history, universe));
+            return (hit.Signals, history.Count - 1, clock);
+        }
+
+        private int AdvanceClock(string symbol, IReadOnlyList<OHLCCandle> history)
+        {
+            var t = history[^1].Timestamp;
+            if (!clocks.TryGetValue(symbol, out var c)) c = (t, history.Count - 1);
+            else if (c.Last != t)
+            {
+                int seen = -1;
+                for (int k = history.Count - 1; k >= 0; k--)
+                    if (history[k].Timestamp <= c.Last) { seen = k; break; }
+                c = (t, c.Clock + (seen >= 0 ? history.Count - 1 - seen : 1));
+            }
+            clocks[symbol] = c;
+            return c.Clock;
+        }
+
+        /// <summary>Fetch this bar's ext() symbols asynchronously, so the formulas do not block on them.</summary>
+        private async Task PrefetchExternalAsync(int bars, IReadOnlyDictionary<string, IReadOnlyList<OHLCCandle>>? universe, CancellationToken ct)
+        {
+            prefetched.Clear();
+            if (ExternalBarsAsync == null || primed.Count > 0) return;
+            foreach (var sym in compiled.ExternalSymbols)
+            {
+                if (universe != null && universe.ContainsKey(sym)) continue;
+                try
+                {
+                    var got = await ExternalBarsAsync(sym, interval, Math.Max(bars + 5, 50), ct);
+                    if (got.Count > 0) prefetched[sym] = got;
+                }
+                catch (OperationCanceledException) { throw; }
+                catch { }
+            }
         }
 
         private static bool On(double[]? s, int i) => s != null && i >= 0 && i < s.Length && TA.IsNum(s[i]) && s[i] != 0;
@@ -149,10 +209,11 @@ namespace Omnipotent.Services.OmniTrader.Studio.Blueprints
         {
             if (bp.Universe.Mode != "single") return;
             interval = Ctx.Host.Interval;
+            await PrefetchExternalAsync(History.Count, null, ct);
             var hit = SignalsAt(tradeSymbol, History, null);
             if (hit == null) return;
-            var (sig, i) = hit.Value;
-            await ManageSymbolAsync(tradeSymbol, candle, sig, i, PositionQty(tradeSymbol), filterOn: sig.Filter == null || On(sig.Filter, i),
+            var (sig, i, clock) = hit.Value;
+            await ManageSymbolAsync(tradeSymbol, candle, sig, i, clock, PositionQty(tradeSymbol), filterOn: sig.Filter == null || On(sig.Filter, i),
                 maxNewPositions: 1, ct);
         }
 
@@ -167,8 +228,8 @@ namespace Omnipotent.Services.OmniTrader.Studio.Blueprints
             string.Equals(o.Request.Symbol, symbol, StringComparison.OrdinalIgnoreCase)
             && o.Request.Type == OrderType.Market && o.Status == OrderStatus.Pending);
 
-        /// <summary>One symbol's per-bar decision. Returns true when a new position was opened.</summary>
-        private async Task<bool> ManageSymbolAsync(string symbol, OHLCCandle candle, Signals sig, int i, decimal qty, bool filterOn,
+        /// <summary>One symbol's per-bar decision (signals read at <paramref name="i"/>, trade state kept in <paramref name="clock"/>). Returns true when a new position was opened.</summary>
+        private async Task<bool> ManageSymbolAsync(string symbol, OHLCCandle candle, Signals sig, int i, int clock, decimal qty, bool filterOn,
             int maxNewPositions, CancellationToken ct)
         {
             if (HasPending(symbol)) return false;
@@ -179,9 +240,9 @@ namespace Omnipotent.Services.OmniTrader.Studio.Blueprints
             if (qty != 0)
             {
                 bool isLong = qty > 0;
-                if (st.EntryIndex < 0) { st.EntryIndex = i; st.Extreme = isLong ? (double)candle.High : (double)candle.Low; }
+                if (st.EntryIndex < 0) { st.EntryIndex = clock; st.Extreme = isLong ? (double)candle.High : (double)candle.Low; }
                 st.Extreme = isLong ? Math.Max(st.Extreme, (double)candle.High) : Math.Min(st.Extreme, (double)candle.Low);
-                int held = i - st.EntryIndex;
+                int held = clock - st.EntryIndex;
 
                 bool exit = isLong ? On(sig.ExitLong, i) : On(sig.ExitShort, i);
                 if (!exit && bp.Risk.MaxBarsInTrade > 0 && held >= bp.Risk.MaxBarsInTrade) exit = true;
@@ -203,14 +264,14 @@ namespace Omnipotent.Services.OmniTrader.Studio.Blueprints
                         Qty = Math.Abs(qty),
                     }, ct);
                     st.EntryIndex = -1;
-                    st.CooldownUntil = i + Math.Max(0, bp.Risk.CooldownBars);
+                    st.CooldownUntil = clock + Math.Max(0, bp.Risk.CooldownBars);
                 }
                 return false;
             }
 
             // Flat: the position closed (signal, bracket or liquidation) — reset trade state.
-            if (st.EntryIndex >= 0) { st.EntryIndex = -1; st.CooldownUntil = i + Math.Max(0, bp.Risk.CooldownBars); }
-            if (maxNewPositions <= 0 || i < st.CooldownUntil || !filterOn) return false;
+            if (st.EntryIndex >= 0) { st.EntryIndex = -1; st.CooldownUntil = clock + Math.Max(0, bp.Risk.CooldownBars); }
+            if (maxNewPositions <= 0 || clock < st.CooldownUntil || !filterOn) return false;
 
             bool goLong = compiled.AllowsLong && On(sig.EntryLong, i);
             bool goShort = !goLong && compiled.AllowsShort && Leverage > 1m && On(sig.EntryShort, i);
@@ -252,7 +313,7 @@ namespace Omnipotent.Services.OmniTrader.Studio.Blueprints
                 TakeProfitPrice = tp,
             }, ct);
             if (intent.Status is OrderStatus.Rejected) return false;
-            st.EntryIndex = i;
+            st.EntryIndex = clock;
             st.Extreme = goLong ? (double)candle.High : (double)candle.Low;
             return true;
         }
@@ -290,6 +351,7 @@ namespace Omnipotent.Services.OmniTrader.Studio.Blueprints
             interval = Ctx.Host.Interval;
             universeBars++;
             var histories = bar.Histories;
+            await PrefetchExternalAsync(histories.Values.Select(h => h.Count).DefaultIfEmpty(0).Max(), histories, ct);
             string regime = bp.Universe.RegimeSymbol.ToUpperInvariant();
 
             bool filterOn = true;
@@ -320,7 +382,7 @@ namespace Omnipotent.Services.OmniTrader.Studio.Blueprints
                 if (h.Count == 0 || SignalsAt(symbol, h, histories) is not { } hit) continue;
                 decimal qty = PositionQty(symbol);
                 if (qty == 0 && slots <= 0) continue;
-                bool opened = await ManageSymbolAsync(symbol, h[^1], hit.Signals, hit.Index, qty, filterOn, slots, ct);
+                bool opened = await ManageSymbolAsync(symbol, h[^1], hit.Signals, hit.Index, hit.Clock, qty, filterOn, slots, ct);
                 if (opened) slots--;
             }
         }

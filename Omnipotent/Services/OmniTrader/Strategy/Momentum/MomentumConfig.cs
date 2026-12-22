@@ -38,6 +38,8 @@ namespace Omnipotent.Services.OmniTrader.Strategy.Momentum
 
         // ── Risk controls ───────────────────────────────────────────────────────
         public double DdKillswitch { get; set; } = 0.30;
+        /// <summary>Days the killswitch keeps the book in cash before trading resumes from the equity then held.</summary>
+        public int KillswitchCooldownDays { get; set; } = 28;
 
         // ── Universe construction (Section 3) ───────────────────────────────────
         public int UniverseCap { get; set; } = 100;

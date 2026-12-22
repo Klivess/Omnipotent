@@ -55,6 +55,11 @@ namespace Omnipotent.Services.OmniTrader.Sessions
 
         // Gate so the websocket and the REST fallback never process a closed candle concurrently.
         private readonly SemaphoreSlim candleGate = new(1, 1);
+        // Set in a flow that holds the candle gate. Orders placed from outside a bar (a webhook signal,
+        // OnStart) take the gate first, so they never touch the book or the next-open queue while a bar is
+        // processed. Orders placed under it, by the strategy handling a bar or by OnOrderFilled for an order
+        // that filled at once, go straight through: the gate is not re-entrant.
+        private static readonly AsyncLocal<PaperSession?> gateHolder = new();
 
         public PaperSession(
             string deploymentId,
@@ -112,7 +117,8 @@ namespace Omnipotent.Services.OmniTrader.Sessions
                 () => simState.Position, () => simState.QuoteBalance, () => simState.BaseBalance,
                 m => log($"[{deploymentId}] {m}"), (m, e) => this.err($"[{deploymentId}] {m}", e),
                 config.Margin.ClampedLeverage,
-                equityFunc: GetEquity);
+                equityFunc: GetEquity,
+                workingOrdersFunc: WorkingOrders);
             context = new StrategyContext { Host = host };
             strategy.Attach(context);
         }
@@ -260,6 +266,7 @@ namespace Omnipotent.Services.OmniTrader.Sessions
             await candleGate.WaitAsync(ct);
             try
             {
+                gateHolder.Value = this;
                 // Dedup: skip candles already processed (preload, websocket, and REST may overlap).
                 if (lastCandleTs.HasValue && candle.Timestamp <= lastCandleTs.Value) return;
 
@@ -315,7 +322,41 @@ namespace Omnipotent.Services.OmniTrader.Sessions
             catch (Exception ex) { err($"[{DeploymentId}] paper book save failed", ex); }
         }
 
+        /// <summary>
+        /// What the strategy has working, as the backtester reports it: market orders waiting for the next
+        /// open (Pending), then resting limit, stop and bracket orders.
+        /// </summary>
+        private IReadOnlyList<OrderIntent> WorkingOrders()
+        {
+            var list = new List<OrderIntent>();
+            foreach (var req in atNextOpen)
+                list.Add(new OrderIntent
+                {
+                    Id = req.IntentId,
+                    IntentId = req.IntentId,
+                    DeploymentId = DeploymentId,
+                    Request = req,
+                    Status = OrderStatus.Pending,
+                    PlacedUtc = lastCandleTs ?? DateTime.UtcNow,
+                });
+            list.AddRange(simState.PendingMarket);
+            list.AddRange(simState.OpenOrders);
+            return list;
+        }
+
         private async Task<OrderIntent> SubmitOrderAsync(OrderRequest req, CancellationToken ct)
+        {
+            if (gateHolder.Value == this) return await SubmitCoreAsync(req, ct);
+            await candleGate.WaitAsync(ct);
+            try
+            {
+                gateHolder.Value = this;
+                return await SubmitCoreAsync(req, ct);
+            }
+            finally { candleGate.Release(); }
+        }
+
+        private async Task<OrderIntent> SubmitCoreAsync(OrderRequest req, CancellationToken ct)
         {
             if (await orderRepo.ExistsByIntentAsync(DeploymentId, req.IntentId, ct))
             {
@@ -360,6 +401,18 @@ namespace Omnipotent.Services.OmniTrader.Sessions
         }
 
         private async Task CancelByIntentAsync(string intentId, CancellationToken ct)
+        {
+            if (gateHolder.Value == this) { await CancelCoreAsync(intentId, ct); return; }
+            await candleGate.WaitAsync(ct);
+            try
+            {
+                gateHolder.Value = this;
+                await CancelCoreAsync(intentId, ct);
+            }
+            finally { candleGate.Release(); }
+        }
+
+        private async Task CancelCoreAsync(string intentId, CancellationToken ct)
         {
             var match = simState.OpenOrders.FirstOrDefault(o => o.IntentId == intentId);
             if (match == null) return;

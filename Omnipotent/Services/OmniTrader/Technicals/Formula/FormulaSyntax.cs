@@ -117,19 +117,58 @@ namespace Omnipotent.Services.OmniTrader.Technicals.Formula
     /// <summary>Pratt parser. Precedence low→high: ?:  or  and  not  comparison  + −  * / %  ^  unary −  postfix.</summary>
     internal sealed class FormulaParser
     {
+        // Parsing, binding and evaluation all recurse through the tree, and a stack overflow cannot be
+        // caught: it ends the whole process. These bounds keep any formula (the terminal takes them from
+        // low-rank accounts) far inside the stack, and are far beyond what a real formula needs.
+        public const int MaxLength = 20_000;
+        public const int MaxNesting = 100;
+        public const int MaxDepth = 250;
+        public const int MaxNodes = 4_000;
+
         private readonly List<Token> tokens;
         private int index;
+        private int nesting;
 
         private FormulaParser(List<Token> tokens) { this.tokens = tokens; }
 
         public static Node Parse(string text)
         {
             if (string.IsNullOrWhiteSpace(text)) throw new FormulaException("Empty formula", 0);
+            if (text.Length > MaxLength) throw new FormulaException($"Formula is too long (at most {MaxLength:N0} characters)", MaxLength);
             var parser = new FormulaParser(FormulaLexer.Tokenize(text));
             var node = parser.ParseTernary();
             if (parser.Peek.Kind != TokenKind.End)
                 throw new FormulaException($"Unexpected '{parser.Peek.Text}'", parser.Peek.Pos, parser.Peek.Text.Length);
+            CheckShape(node);
             return node;
+        }
+
+        private void Enter(int pos)
+        {
+            if (++nesting > MaxNesting) throw new FormulaException($"Formula is nested too deeply (at most {MaxNesting} levels)", pos);
+        }
+
+        /// <summary>Count nodes and depth without recursing, so a long flat chain (a + b + c …) is bounded too.</summary>
+        private static void CheckShape(Node root)
+        {
+            int count = 0;
+            var stack = new Stack<(Node Node, int Depth)>();
+            stack.Push((root, 1));
+            while (stack.Count > 0)
+            {
+                var (node, depth) = stack.Pop();
+                if (++count > MaxNodes) throw new FormulaException($"Formula is too large (at most {MaxNodes:N0} terms)", node.Pos, node.Len);
+                if (depth > MaxDepth) throw new FormulaException($"Formula is nested too deeply (at most {MaxDepth} levels)", node.Pos, node.Len);
+                switch (node)
+                {
+                    case UnaryNode u: stack.Push((u.Operand, depth + 1)); break;
+                    case BinaryNode b: stack.Push((b.Left, depth + 1)); stack.Push((b.Right, depth + 1)); break;
+                    case TernaryNode t: stack.Push((t.Condition, depth + 1)); stack.Push((t.WhenTrue, depth + 1)); stack.Push((t.WhenFalse, depth + 1)); break;
+                    case IndexNode ix: stack.Push((ix.Target, depth + 1)); stack.Push((ix.Offset, depth + 1)); break;
+                    case MemberNode m: stack.Push((m.Target, depth + 1)); break;
+                    case CallNode c: foreach (var a in c.Args) stack.Push((a.Value, depth + 1)); break;
+                }
+            }
         }
 
         private Token Peek => tokens[index];
@@ -140,14 +179,19 @@ namespace Omnipotent.Services.OmniTrader.Technicals.Formula
 
         private Node ParseTernary()
         {
-            var cond = ParseOr();
-            if (Peek.Kind != TokenKind.Question) return cond;
-            Next();
-            var a = ParseTernary();
-            if (Peek.Kind != TokenKind.Colon) throw new FormulaException("Expected ':' in conditional", Peek.Pos);
-            Next();
-            var b = ParseTernary();
-            return new TernaryNode(cond, a, b, cond.Pos, b.Pos + b.Len - cond.Pos);
+            Enter(Peek.Pos);
+            try
+            {
+                var cond = ParseOr();
+                if (Peek.Kind != TokenKind.Question) return cond;
+                Next();
+                var a = ParseTernary();
+                if (Peek.Kind != TokenKind.Colon) throw new FormulaException("Expected ':' in conditional", Peek.Pos);
+                Next();
+                var b = ParseTernary();
+                return new TernaryNode(cond, a, b, cond.Pos, b.Pos + b.Len - cond.Pos);
+            }
+            finally { nesting--; }
         }
 
         private Node ParseOr()
@@ -179,8 +223,13 @@ namespace Omnipotent.Services.OmniTrader.Technicals.Formula
             if (IsOp("!", "not"))
             {
                 var t = Next();
-                var operand = ParseNot();
-                return new UnaryNode("not", operand, t.Pos, operand.Pos + operand.Len - t.Pos);
+                Enter(t.Pos);
+                try
+                {
+                    var operand = ParseNot();
+                    return new UnaryNode("not", operand, t.Pos, operand.Pos + operand.Len - t.Pos);
+                }
+                finally { nesting--; }
             }
             return ParseComparison();
         }
@@ -226,9 +275,13 @@ namespace Omnipotent.Services.OmniTrader.Technicals.Formula
             var left = ParseUnary();
             if (Peek.Kind == TokenKind.Op && Peek.Text == "^")
             {
-                Next();
-                var right = ParsePower(); // right-associative
-                return new BinaryNode("^", left, right, left.Pos, right.Pos + right.Len - left.Pos);
+                Enter(Next().Pos);
+                try
+                {
+                    var right = ParsePower(); // right-associative
+                    return new BinaryNode("^", left, right, left.Pos, right.Pos + right.Len - left.Pos);
+                }
+                finally { nesting--; }
             }
             return left;
         }
@@ -238,8 +291,13 @@ namespace Omnipotent.Services.OmniTrader.Technicals.Formula
             if (Peek.Kind == TokenKind.Op && Peek.Text is "-" or "+")
             {
                 var t = Next();
-                var operand = ParseUnary();
-                return t.Text == "-" ? new UnaryNode("neg", operand, t.Pos, operand.Pos + operand.Len - t.Pos) : operand;
+                Enter(t.Pos);
+                try
+                {
+                    var operand = ParseUnary();
+                    return t.Text == "-" ? new UnaryNode("neg", operand, t.Pos, operand.Pos + operand.Len - t.Pos) : operand;
+                }
+                finally { nesting--; }
             }
             return ParsePostfix(ParsePrimary());
         }

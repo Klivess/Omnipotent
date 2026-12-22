@@ -28,6 +28,25 @@ namespace Omnipotent.Services.OmniTrader.Persistence
             CacheDeps.Bump(CacheKey(deploymentId));
         }, ct);
 
+        /// <summary>A deployment's newest equity tick (its cash and base at that bar), or null when it has none.</summary>
+        public async Task<EquityPoint?> GetLatestAsync(string deploymentId, CancellationToken ct = default)
+        {
+            await using var conn = await db.OpenAsync(ct);
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT ts, mark_price, quote_balance, base_balance, equity FROM equity_ticks WHERE deployment_id=$d ORDER BY ts DESC LIMIT 1";
+            cmd.Parameters.AddWithValue("$d", deploymentId);
+            await using var reader = await cmd.ExecuteReaderAsync(ct);
+            if (!await reader.ReadAsync(ct)) return null;
+            return new EquityPoint
+            {
+                Ts = DateTime.Parse(reader.GetString(0)).ToUniversalTime(),
+                MarkPrice = (decimal)reader.GetDouble(1),
+                QuoteBalance = (decimal)reader.GetDouble(2),
+                BaseBalance = (decimal)reader.GetDouble(3),
+                Equity = (decimal)reader.GetDouble(4)
+            };
+        }
+
         /// <summary>
         /// One deployment's equity series, oldest first. Every row is read (the v8 covering index keeps a
         /// deployment's rows together, where the table interleaves every deployment's ticks), then thinned to

@@ -43,6 +43,7 @@ namespace Omnipotent.Services.OmniTrader.Strategy.Strategies
         [Param("Max Gross Leverage", Group = "Sizing", Min = 1, Max = 3, Step = 0.5)] public double MaxGrossLeverage { get => Config.MaxGrossLeverage; set => Config.MaxGrossLeverage = value; }
         [Param("Regime MA Days", Group = "Regime", Min = 10, Max = 250)] public int RegimeMaDays { get => Config.RegimeMaDays; set => Config.RegimeMaDays = value; }
         [Param("Drawdown Killswitch", Group = "Risk", Min = 0.05, Max = 1, Step = 0.05)] public double DdKillswitch { get => Config.DdKillswitch; set => Config.DdKillswitch = value; }
+        [Param("Killswitch Cooldown Days", Group = "Risk", Min = 1, Max = 365, Help = "Days in cash after the killswitch trips before trading resumes")] public int KillswitchCooldownDays { get => Config.KillswitchCooldownDays; set => Config.KillswitchCooldownDays = value; }
         [Param("Stop Loss %", Group = "Risk", Min = 0, Max = 0.9, Step = 0.05, Help = "0 = exit only at re-rank")] public double StopLossPct { get => Config.StopLossPct; set => Config.StopLossPct = value; }
         [Param("Take Profit %", Group = "Risk", Min = 0, Max = 2, Step = 0.05)] public double TakeProfitPct { get => Config.TakeProfitPct; set => Config.TakeProfitPct = value; }
 
@@ -69,12 +70,20 @@ namespace Omnipotent.Services.OmniTrader.Strategy.Strategies
         {
             var cfg = Config;
 
-            // Drawdown killswitch (Section 9): if tripped, flatten the book and pause new entries.
-            bool paused = _killswitch.Update(Equity, cfg);
+            // Drawdown killswitch (Section 9): if tripped, flatten the book and pause new entries. A flat book
+            // cannot earn its way back to the reset level, so the pause also ends after the cooldown.
+            bool wasPaused = _killswitch.Paused;
+            bool paused = _killswitch.Update(Equity, cfg, bar.T);
             if (paused)
             {
+                if (!wasPaused) Log($"Drawdown killswitch tripped at equity {Equity:F2} (peak {_killswitch.Peak:F2}); going to cash for up to {cfg.KillswitchCooldownDays} days.");
                 await FlattenAllAsync(bar, ct);
                 return;
+            }
+            if (wasPaused)
+            {
+                Log($"Drawdown killswitch reset at equity {Equity:F2}; trading resumes.");
+                _lastRebalance = null;
             }
 
             // Rebalance only on schedule (every RebalanceDays). Aligned to the data's day grid.

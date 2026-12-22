@@ -118,6 +118,17 @@ namespace Omnipotent.Services.OmniTrader.Technicals.Formula
     {
         public static readonly string[] SeriesNames = { "open", "high", "low", "close", "volume", "hl2", "hlc3", "ohlc4", "hlcc4", "bar_index", "time" };
 
+        /// <summary>Longest window a built-in takes (rising, highest, sum, corr, …); runtime values are clamped to it.</summary>
+        public const int MaxWindow = 5000;
+
+        /// <summary>Which argument of a built-in is its bar window, or -1.</summary>
+        internal static int WindowArg(string name) => name switch
+        {
+            "rising" or "falling" or "highest" or "lowest" or "highestbars" or "lowestbars" or "sum" or "avg" or "change" or "pctchange" => 1,
+            "corr" or "beta" => 2,
+            _ => -1
+        };
+
         private static ArgKind S(int _) => ArgKind.Series;
 
         public static readonly Dictionary<string, Builtin> Builtins = new(StringComparer.OrdinalIgnoreCase)
@@ -269,6 +280,10 @@ namespace Omnipotent.Services.OmniTrader.Technicals.Formula
                     Bind(arg);
                     if (kind == ArgKind.Scalar && !IsConstant(arg))
                         throw new FormulaException($"{builtin.Signature}: argument {i + 1} must be a number or input", arg.Pos, arg.Len);
+                    if (i == WindowArg(c.Name) && TryFold(arg, out var window) && window > MaxWindow)
+                        throw new FormulaException($"{builtin.Signature}: a window of at most {MaxWindow} bars", arg.Pos, arg.Len);
+                    if (c.Name == "valuewhen" && i == 2 && TryFold(arg, out var occurrence) && (occurrence < 0 || occurrence != Math.Floor(occurrence)))
+                        throw new FormulaException("valuewhen(): the occurrence must be a whole number ≥ 0", arg.Pos, arg.Len);
                 }
                 return;
             }
@@ -648,7 +663,14 @@ namespace Omnipotent.Services.OmniTrader.Technicals.Formula
         {
             var args = c.Args.Select(a => a.Value).ToList();
             double[] A(int i) => Series(args[i]);
-            int N(int i, int fallback = 1) => i < args.Count ? Math.Max(1, (int)Math.Round(ScalarOf(args[i]))) : fallback;
+            // A window longer than the series gives no values either way, so the clamp to n + 1 changes nothing;
+            // MaxWindow bounds the work (several built-ins cost bars × window).
+            int N(int i, int fallback = 1)
+            {
+                if (i >= args.Count) return fallback;
+                double v = Math.Round(ScalarOf(args[i]));
+                return double.IsNaN(v) ? 1 : (int)Math.Clamp(v, 1, Math.Min(FormulaBinder.MaxWindow, n + 1));
+            }
             var bars = ctx.Bars;
 
             switch (c.Name)
@@ -657,8 +679,11 @@ namespace Omnipotent.Services.OmniTrader.Technicals.Formula
                 case "crossunder": return Value.Of(TA.CrossUnder(A(0), A(1)));
                 case "cross":
                 {
-                    var up = TA.CrossOver(A(0), A(1));
-                    var dn = TA.CrossUnder(A(0), A(1));
+                    // Each argument once: evaluating them for both directions doubled the work per nesting level.
+                    var a = A(0);
+                    var b = A(1);
+                    var up = TA.CrossOver(a, b);
+                    var dn = TA.CrossUnder(a, b);
                     return Value.Of(TA.Zip(up, dn, (x, y) => x == 1 || y == 1 ? 1 : 0));
                 }
                 case "rising": return Value.Of(TA.Rising(A(0), N(1)));
@@ -678,7 +703,17 @@ namespace Omnipotent.Services.OmniTrader.Technicals.Formula
                     return Value.Of(TA.Shift(A(0), offset));
                 }
                 case "barssince": return Value.Of(TA.BarsSince(A(0)));
-                case "valuewhen": return Value.Of(TA.ValueWhen(A(0), A(1), args.Count > 2 ? (int)Math.Round(ScalarOf(args[2])) : 0));
+                case "valuewhen":
+                {
+                    int occurrence = 0;
+                    if (args.Count > 2)
+                    {
+                        double v = Math.Round(ScalarOf(args[2]));
+                        if (!(v >= 0)) throw new FormulaException("valuewhen(): the occurrence must be a whole number ≥ 0", args[2].Pos, args[2].Len);
+                        occurrence = (int)Math.Min(v, n);
+                    }
+                    return Value.Of(TA.ValueWhen(A(0), A(1), occurrence));
+                }
                 case "streak": return Value.Of(TA.Streak(A(0)));
                 case "corr": return Value.Of(TA.Correlation(A(0), A(1), N(2)));
                 case "beta": return Value.Of(TA.Beta(A(0), A(1), N(2)));

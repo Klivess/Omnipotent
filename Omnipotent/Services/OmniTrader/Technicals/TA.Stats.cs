@@ -38,24 +38,12 @@ namespace Omnipotent.Services.OmniTrader.Technicals
         public static double[] Correlation(double[] a, double[] b, int n)
         {
             var r = NaNs(Math.Min(a.Length, b.Length));
-            for (int i = n - 1; i < r.Length; i++)
+            var m = Comoments(a, b, n, r.Length);
+            for (int i = 0; i < r.Length; i++)
             {
-                double sa = 0, sb = 0;
-                bool ok = true;
-                for (int j = i - n + 1; j <= i; j++)
-                {
-                    if (!IsNum(a[j]) || !IsNum(b[j])) { ok = false; break; }
-                    sa += a[j]; sb += b[j];
-                }
-                if (!ok) continue;
-                double ma = sa / n, mb = sb / n, cov = 0, va = 0, vb = 0;
-                for (int j = i - n + 1; j <= i; j++)
-                {
-                    cov += (a[j] - ma) * (b[j] - mb);
-                    va += (a[j] - ma) * (a[j] - ma);
-                    vb += (b[j] - mb) * (b[j] - mb);
-                }
-                r[i] = va == 0 || vb == 0 ? 0 : cov / Math.Sqrt(va * vb);
+                if (!m.Full[i]) continue;
+                r[i] = m.FlatX[i] || m.FlatY[i] || m.Cxx[i] <= 0 || m.Cyy[i] <= 0
+                    ? 0 : Math.Clamp(m.Cxy[i] / Math.Sqrt(m.Cxx[i] * m.Cyy[i]), -1, 1);
             }
             return r;
         }
@@ -66,25 +54,71 @@ namespace Omnipotent.Services.OmniTrader.Technicals
             var ra = Roc(a, 1);
             var rb = Roc(b, 1);
             var r = NaNs(Math.Min(a.Length, b.Length));
-            for (int i = n; i < r.Length; i++)
+            var m = Comoments(ra, rb, n, r.Length);
+            for (int i = 0; i < r.Length; i++)
             {
-                double sa = 0, sb = 0;
-                bool ok = true;
-                for (int j = i - n + 1; j <= i; j++)
-                {
-                    if (!IsNum(ra[j]) || !IsNum(rb[j])) { ok = false; break; }
-                    sa += ra[j]; sb += rb[j];
-                }
-                if (!ok) continue;
-                double ma = sa / n, mb = sb / n, cov = 0, vb = 0;
-                for (int j = i - n + 1; j <= i; j++)
-                {
-                    cov += (ra[j] - ma) * (rb[j] - mb);
-                    vb += (rb[j] - mb) * (rb[j] - mb);
-                }
-                r[i] = vb == 0 ? 0 : cov / vb;
+                if (!m.Full[i]) continue;
+                r[i] = m.FlatY[i] || m.Cyy[i] <= 0 ? 0 : m.Cxy[i] / m.Cyy[i];
             }
             return r;
+        }
+
+        /// <summary>
+        /// Rolling co-moments over the last n bars, where both series have a value on every one: the sums of
+        /// squared and crossed deviations from the window mean (n × variance / covariance), and whether either
+        /// series is constant across the window. O(length): the sums slide, taken about a value from the
+        /// window so they stay well conditioned and recomputed every n bars so rounding cannot build up
+        /// (summing each window afresh was O(length × n)).
+        /// </summary>
+        private static (bool[] Full, double[] Cxy, double[] Cxx, double[] Cyy, bool[] FlatX, bool[] FlatY) Comoments(double[] x, double[] y, int n, int len)
+        {
+            var full = new bool[len];
+            var cxy = new double[len]; var cxx = new double[len]; var cyy = new double[len];
+            var flatX = new bool[len]; var flatY = new bool[len];
+            if (n < 1) return (full, cxy, cxx, cyy, flatX, flatY);
+            int lastNaN = -1, eqX = 0, eqY = 0, sinceSum = 0;
+            double kx = 0, ky = 0, sx = 0, sy = 0, sxx = 0, syy = 0, sxy = 0;
+            for (int i = 0; i < len; i++)
+            {
+                if (!IsNum(x[i]) || !IsNum(y[i])) { lastNaN = i; continue; }
+                if (i - 1 == lastNaN)
+                {
+                    kx = x[i]; ky = y[i];
+                    sx = sy = sxx = syy = sxy = 0;
+                    eqX = eqY = sinceSum = 0;
+                }
+                else
+                {
+                    eqX = x[i] == x[i - 1] ? eqX + 1 : 0;
+                    eqY = y[i] == y[i - 1] ? eqY + 1 : 0;
+                }
+                double dx = x[i] - kx, dy = y[i] - ky;
+                sx += dx; sy += dy; sxx += dx * dx; syy += dy * dy; sxy += dx * dy;
+                if (i - n > lastNaN)
+                {
+                    double ox = x[i - n] - kx, oy = y[i - n] - ky;
+                    sx -= ox; sy -= oy; sxx -= ox * ox; syy -= oy * oy; sxy -= ox * oy;
+                }
+                if (i - lastNaN < n) continue;
+                if (++sinceSum >= n)
+                {
+                    sinceSum = 0;
+                    kx = x[i - n + 1]; ky = y[i - n + 1];
+                    sx = sy = sxx = syy = sxy = 0;
+                    for (int j = i - n + 1; j <= i; j++)
+                    {
+                        double ex = x[j] - kx, ey = y[j] - ky;
+                        sx += ex; sy += ey; sxx += ex * ex; syy += ey * ey; sxy += ex * ey;
+                    }
+                }
+                full[i] = true;
+                cxx[i] = sxx - sx * sx / n;
+                cyy[i] = syy - sy * sy / n;
+                cxy[i] = sxy - sx * sy / n;
+                flatX[i] = eqX >= n - 1;
+                flatY[i] = eqY >= n - 1;
+            }
+            return (full, cxy, cxx, cyy, flatX, flatY);
         }
 
         public static double[] Skew(double[] src, int n) => Moment(src, n, 3);
@@ -212,34 +246,23 @@ namespace Omnipotent.Services.OmniTrader.Technicals
         }
 
         /// <summary>1 when src has risen on each of the last n bars.</summary>
-        public static double[] Rising(double[] src, int n)
-        {
-            var r = NaNs(src.Length);
-            for (int i = n; i < src.Length; i++)
-            {
-                bool ok = true, rising = true;
-                for (int j = i - n + 1; j <= i; j++)
-                {
-                    if (!IsNum(src[j]) || !IsNum(src[j - 1])) { ok = false; break; }
-                    if (src[j] <= src[j - 1]) rising = false;
-                }
-                if (ok) r[i] = rising ? 1 : 0;
-            }
-            return r;
-        }
+        public static double[] Rising(double[] src, int n) => Monotone(src, n, rising: true);
 
-        public static double[] Falling(double[] src, int n)
+        public static double[] Falling(double[] src, int n) => Monotone(src, n, rising: false);
+
+        // O(length): counts the run of numeric steps and of rising (falling) steps ending at each bar, where
+        // re-checking every step of the window was O(length × n).
+        private static double[] Monotone(double[] src, int n, bool rising)
         {
             var r = NaNs(src.Length);
-            for (int i = n; i < src.Length; i++)
+            n = Math.Max(1, n);
+            int valid = 0, run = 0;
+            for (int i = 1; i < src.Length; i++)
             {
-                bool ok = true, falling = true;
-                for (int j = i - n + 1; j <= i; j++)
-                {
-                    if (!IsNum(src[j]) || !IsNum(src[j - 1])) { ok = false; break; }
-                    if (src[j] >= src[j - 1]) falling = false;
-                }
-                if (ok) r[i] = falling ? 1 : 0;
+                bool num = IsNum(src[i]) && IsNum(src[i - 1]);
+                valid = num ? valid + 1 : 0;
+                run = num && (rising ? src[i] > src[i - 1] : src[i] < src[i - 1]) ? run + 1 : 0;
+                if (valid >= n) r[i] = run >= n ? 1 : 0;
             }
             return r;
         }
@@ -261,6 +284,7 @@ namespace Omnipotent.Services.OmniTrader.Technicals
         public static double[] ValueWhen(double[] cond, double[] src, int occurrence = 0)
         {
             var r = NaNs(cond.Length);
+            occurrence = Math.Max(0, occurrence);
             var hits = new List<int>();
             for (int i = 0; i < cond.Length; i++)
             {
