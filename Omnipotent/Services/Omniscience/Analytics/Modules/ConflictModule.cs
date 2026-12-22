@@ -27,6 +27,8 @@ namespace Omnipotent.Services.Omniscience.Analytics.Modules
         {
             "fuck","shit","bitch","cunt","ass","damn","bastard","crap","prick","dick"
         };
+        private static readonly (string Token, Regex Pattern)[] ProfanityPatterns = Profanity
+            .Select(p => (p, new Regex("\\b" + Regex.Escape(p) + "\\b", RegexOptions.Compiled))).ToArray();
 
         public Task<JObject> ComputeAsync(string personId, OmniscienceDb db, CancellationToken ct)
         {
@@ -51,9 +53,9 @@ namespace Omnipotent.Services.Omniscience.Analytics.Modules
 
                 int localScore = 0;
                 bool wasProfane = false;
-                foreach (var p in Profanity)
+                foreach (var (p, pattern) in ProfanityPatterns)
                 {
-                    if (Regex.IsMatch(low, "\\b" + Regex.Escape(p) + "\\b"))
+                    if (pattern.IsMatch(low))
                     {
                         profanityCounts.TryGetValue(p, out int pc);
                         profanityCounts[p] = pc + 1;
