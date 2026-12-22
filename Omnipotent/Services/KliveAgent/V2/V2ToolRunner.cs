@@ -31,6 +31,13 @@ internal sealed class V2ToolRunner
     private readonly CancellationToken cancellationToken;
     private bool readOutside;
 
+    private void MarkOutside()
+    {
+        readOutside = true;
+        if (globals?.Authority is { } authority) authority.ReadOutside = true;   // what a task it schedules may do goes by this
+        if (globals?.RunControl is { } run) run.ReadOutside = true;   // and so does the run that continues it after a restart
+    }
+
     public V2ToolRunner(KliveAgent agent, KliveAgentV2Runtime runtime, ScriptGlobals globals, KliveAgentScriptEngine.ScriptExecutionSession? scripts,
         AgentResultStore results, Func<ActionKinds> allowed, string conversationId, CancellationToken cancellationToken)
     {
@@ -47,11 +54,11 @@ internal sealed class V2ToolRunner
     }
 
     /// <summary>Whether outside text came with the request itself (files attached to it, a brief that quotes scraped
-    /// text), so the run counts as having read outside content before its first call.</summary>
+    /// text), so what the run saves is unreviewed from its first call.</summary>
     public bool StartsWithOutsideContent { init => readOutside |= value; }
 
     /// <summary>Outside text reached the run without a call of its own (someone else wrote to it while it works).</summary>
-    internal void NoteOutsideContent() => readOutside = true;
+    internal void NoteOutsideContent() => MarkOutside();
 
     private static JObject Args(string? json)
     {
@@ -90,7 +97,7 @@ internal sealed class V2ToolRunner
             bool outside = outcome.HeldReason == null && (ReadsOutside(tool, a)
                            || outcome.Text.Contains(V2Knowledge.UnreviewedLabel, StringComparison.Ordinal)
                            || (tool is V2Tools.Find or V2Tools.Memory && outcome.Text.Contains("#" + V2Knowledge.UnreviewedTag, StringComparison.OrdinalIgnoreCase)));
-            if (outside) readOutside = true;
+            if (outside) MarkOutside();
             outcome = outcome with { Text = Masked(outcome.Text) };
             return outside ? outcome with { OutsideContent = true } : outcome;
         }
@@ -101,7 +108,7 @@ internal sealed class V2ToolRunner
         catch (Exception ex)
         {
             bool outside = ReadsOutside(tool, a);
-            if (outside) readOutside = true;
+            if (outside) MarkOutside();
             return new ToolOutcome(false, Masked($"{tool} failed: {ex.GetType().Name}: {ex.Message}"), timer.ElapsedMilliseconds, OutsideContent: outside);
         }
     }
@@ -262,6 +269,8 @@ internal sealed class V2ToolRunner
                 : "Does not compile:\n" + string.Join("\n", errors);
             return new ToolOutcome(errors.Count == 0, report, timer.ElapsedMilliseconds);
         }
+        // Before it runs: the same script can read a page and schedule a task from it.
+        if (ReadsOutside(V2Tools.RunCSharp, a)) MarkOutside();
         int seconds = Math.Clamp(I(a, "timeoutSeconds", 60), 1, 900);
         var result = await scripts.ExecuteAsync(code, TimeSpan.FromSeconds(seconds));
         string text = result.Success
@@ -377,9 +386,14 @@ internal sealed class V2ToolRunner
             return await ComputerCallAsync("computer_terminal", new JObject { ["command"] = command, ["timeoutSeconds"] = seconds }, timer);
         string text = await KliveAgentBrain.DispatchNativeToolAsync(globals, "run_powershell",
             new JObject { ["command"] = command, ["timeoutSeconds"] = seconds }.ToString(Formatting.None));
-        bool failed = text.StartsWith("[ERROR", StringComparison.Ordinal) || text.Contains("exit code", StringComparison.OrdinalIgnoreCase) && !text.Contains("exit code 0", StringComparison.OrdinalIgnoreCase);
-        return new ToolOutcome(!failed, text, timer.ElapsedMilliseconds);
+        return new ToolOutcome(!ShellFailed(text), text, timer.ElapsedMilliseconds);
     }
+
+    /// <summary>Whether a host command failed or never ran, by how its result starts (<see cref="KliveAgentBrain.FormatShellResult"/>).
+    /// Only the start: what the command printed can say anything.</summary>
+    internal static bool ShellFailed(string text) =>
+        text.StartsWith("exit ", StringComparison.Ordinal) ? !text.StartsWith("exit 0 ", StringComparison.Ordinal)
+        : new[] { "[ERROR", "Error:", "Not run:", "timed out" }.Any(start => text.StartsWith(start, StringComparison.Ordinal));
 
     private Task<ToolOutcome> ComputerAsync(JObject a, Stopwatch timer)
     {

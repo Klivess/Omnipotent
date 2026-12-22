@@ -79,8 +79,9 @@ namespace Omnipotent.Services.KliveAgent
         public string SpawnTask(string description, string code) => SpawnTask(description, code, null);
 
         /// <param name="startedBy">The run whose script starts this one, which may do and schedule what that run may.</param>
-        /// <param name="readOutside">Whether that run had read outside content, so what this script saves is unreviewed too.</param>
-        internal string SpawnTask(string description, string code, V2.V2RunAuthority? startedBy, bool readOutside = false)
+        /// <param name="readOutside">Whether that run had read outside content, which what this script schedules goes by.</param>
+        /// <param name="earlierOutside">Whether what that run saves is unreviewed, so that what this script saves is too.</param>
+        internal string SpawnTask(string description, string code, V2.V2RunAuthority? startedBy, bool readOutside = false, bool earlierOutside = false)
         {
             var authority = startedBy?.ForSpawnedScript(description);
             // The record (a file, and GET /kliveagent/tasks) keeps the script with any secret in it masked;
@@ -104,7 +105,7 @@ namespace Omnipotent.Services.KliveAgent
             {
                 try
                 {
-                    var globals = new ScriptGlobals(agentService, cts.Token) { Authority = authority, ReadOutside = readOutside || KliveAgentOutsideContent.ScriptBringsOutsideText(code) };
+                    var globals = new ScriptGlobals(agentService, cts.Token) { Authority = authority, ReadOutside = readOutside || KliveAgentOutsideContent.ScriptBringsOutsideText(code), EarlierOutside = earlierOutside };
                     // JavaScript, like every script KliveAgent writes (C# scripts were retired on 22 Nov 2026).
                     var result = await KliveAgentJsEngine.RunOnceAsync(code, globals, TimeSpan.FromHours(24));
 

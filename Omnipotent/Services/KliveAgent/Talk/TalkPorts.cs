@@ -110,7 +110,7 @@ internal sealed class KliveLLMTalkVoice : ITalkVoice
         double running = limits.RunningCostUsd(DateTime.UtcNow);
         var decision = LlmRouteResolver.Resolve(llm.Routing.Peek, llm.Routers(), llm.DefaultRouterIdNow(), caller, false, DateTime.UtcNow, key =>
         {
-            var spent = llm.Ledger?.Usage(key) ?? LlmUsageSnapshot.Zero;
+            var spent = llm.UsageNow(key) ?? LlmUsageSnapshot.Zero;
             return spent with { DayCostUsd = spent.DayCostUsd + running, MonthCostUsd = spent.MonthCostUsd + running };
         });
         if (decision.IsBlocked) return decision.BlockReason ?? "The voice is blocked on the KliveLLM page.";

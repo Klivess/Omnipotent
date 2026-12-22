@@ -58,7 +58,10 @@ public partial class KliveLLM
             string telemetryDir = Path.Combine(dir, "Telemetry");
             int callDays = Math.Clamp(await GetIntOmniSetting("KliveLLM_LedgerCallRetentionDays", 90), 7, 730);
             int contentDays = Math.Clamp(await GetIntOmniSetting("KliveLLM_KeptTextRetentionDays", 3), 1, 14);
-            var ledger = StartLedger(telemetryDir, callDays, contentDays, await ReadAssumedPriceAsync());
+            var assumedPrice = await ReadAssumedPriceAsync();
+            // Before the ledger is opened: when that fails, the standby is what counts the budgets.
+            if (Standby is { } standby) standby.AssumedPrice = assumedPrice;
+            var ledger = StartLedger(telemetryDir, callDays, contentDays, assumedPrice);
             await ServiceLog($"KliveLLM ledger started ({ledger.Db.FileBytes / 1_048_576.0:0.0} MB, routing revision {Routing.Revision}).");
         }
         catch (Exception ex)

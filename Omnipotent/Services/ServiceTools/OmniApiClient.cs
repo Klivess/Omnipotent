@@ -168,10 +168,13 @@ public sealed class OmniApiClient
         => ToolArgumentContract.ParseJson(argumentsJson) as JObject
            ?? throw new Newtonsoft.Json.JsonException("expected a JSON object.");
 
+    internal const string NotCalled = " was not called: ";
+
     /// <summary>
     /// Why this call is not made, or null to make it. The calls carry an owner token and there is no approval
-    /// step, so what an agent steered by a page or a mail must never reach is refused here: answering
-    /// approvals, reading stored secrets in plaintext, starting its own runs and changing its own controls.
+    /// step, so what an agent steered by a page or a mail must never reach is refused here: approving its own
+    /// orders and pending actions, reading stored secrets in plaintext, starting its own runs and changing its own
+    /// controls. Another service's approval is answered only by a run that may (<see cref="ActionKinds.Approve"/>).
     /// Only a path registered exactly as given is called, so no other spelling of a route gets past this.
     /// </summary>
     internal static string? RouteRefusal(IReadOnlyList<Services.KliveAPI.KliveAPI.RouteDescriptor> routes,
@@ -189,11 +192,8 @@ public sealed class OmniApiClient
         foreach (var route in RouteCatalog.Build(sameMethod.Count > 0 ? sameMethod : onPath, source: null))
         {
             string? reason = null;
-            var words = RouteCatalog.Words(route.Path).ToHashSet(StringComparer.Ordinal);
             if (route.Path.Equals("/batch", StringComparison.OrdinalIgnoreCase))
                 reason = "it wraps other routes. Call each route directly instead";
-            else if (words.Contains("approve") || (words.Contains("resolve") && (words.Contains("gates") || words.Contains("handoff"))))
-                reason = "it answers an approval that only Klives may answer. Carry on with work that does not depend on it, and tell him it is waiting";
             else if (route.PermissionKey == AccountsPerms.SecretsReveal.Key)
                 reason = "it returns a stored secret in plaintext. Use the reference {account:service/field} where the secret is needed; it is filled in without you seeing it";
             else
@@ -203,7 +203,7 @@ public sealed class OmniApiClient
                 if (decision.Verdict != PolicyVerdict.Allow)
                     reason = decision.Reason;
             }
-            if (reason != null) return $"{method} {asked} was not called: {reason}.";
+            if (reason != null) return $"{method} {asked}{NotCalled}{reason}.";
         }
         return null;
     }

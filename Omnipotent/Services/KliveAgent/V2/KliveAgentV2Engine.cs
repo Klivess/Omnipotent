@@ -127,9 +127,12 @@ internal sealed class KliveAgentV2Engine
         globals.CancellationToken = cancellationToken;
         globals.Authority = authority;
         globals.RunLedger = runControl?.Ledger;
+        globals.RunControl = runControl;
+        // What a task it schedules may do goes by what the run read, or the run it continues; not by who sent the message.
+        authority.ReadOutside = messageAttachments is { Count: > 0 } || runControl?.ReadOutside == true;
         // Attached files, and a request that isn't Klives's own words, are outside content before the first call.
         bool startsOutside = messageAttachments is { Count: > 0 } || !IsKlives(senderName);
-        var tools = new V2ToolRunner(agent, runtime, globals, scripts, results, () => authority.AllowedNow, conversation.ConversationId, cancellationToken)
+        var tools = new V2ToolRunner(agent, runtime, globals, scripts, results, () => authority.PolicyKinds, conversation.ConversationId, cancellationToken)
             { StartsWithOutsideContent = startsOutside };
         var offered = V2Tools.Definitions.Where(t => authority.Offers(t.function.name)).ToList();
         Task<ToolOutcome> RunTool(string name, string? args) => authority.RunAsync(name, args, tools.RunAsync);

@@ -286,6 +286,10 @@ namespace Omnipotent.Services.KliveAgent.Models
         [JsonProperty("executionTimeMs")]
         public long ExecutionTimeMs { get; set; }
 
+        /// <summary>Whether the result may hold text other people wrote (<see cref="KliveAgentOutsideContent.ShowedOutsideText"/>).</summary>
+        [JsonProperty("outsideText", DefaultValueHandling = DefaultValueHandling.Ignore)]
+        public bool OutsideText { get; set; }
+
         /// <summary>How long compiling took, repairs included. Null on records from before 2026-11-11.</summary>
         [JsonProperty("compileMs", NullValueHandling = NullValueHandling.Ignore)]
         public long? CompileMs { get; set; }
@@ -1099,6 +1103,12 @@ namespace Omnipotent.Services.KliveAgent.Models
         [JsonProperty("ledger", NullValueHandling = NullValueHandling.Ignore)]
         public AgentRunLedger? Ledger { get; set; }
 
+        /// <summary>Whether text other people may have written had reached the run, which its continuation goes by
+        /// (<see cref="AgentChatRunControl.ReadOutside"/>). Null on runs saved before it existed.</summary>
+        [JsonProperty("readOutside", NullValueHandling = NullValueHandling.Ignore)]
+        public bool? ReadOutside { get => Control?.ReadOutside ?? savedReadOutside; set => savedReadOutside = value; }
+        private bool? savedReadOutside;
+
         /// <summary>Last time a client polled this run. A run that finishes while someone is watching
         /// does not need an unread "finished" notification.</summary>
         [JsonIgnore]
@@ -1133,6 +1143,10 @@ namespace Omnipotent.Services.KliveAgent.Models
         /// <summary>The run's working notes (plan, done steps, facts). A continuation starts with the
         /// notes of the run it continues.</summary>
         public AgentRunLedger Ledger { get; init; } = new();
+
+        /// <summary>Whether text other people may have written has reached the run, or the run it continues.</summary>
+        internal bool ReadOutside { get => readOutside; set => readOutside = value; }
+        private volatile bool readOutside;
 
         /// <summary>The scheduled task this run carries out; what it may do is stored there.</summary>
         internal AgentScheduledTask? FiredTask { get; init; }

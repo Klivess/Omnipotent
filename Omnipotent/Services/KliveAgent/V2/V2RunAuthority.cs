@@ -26,7 +26,7 @@ internal sealed record HeldAction(string? Tool, string Args, string Reason)
 ///
 /// It goes by where the request came from. What Klives types in this run counts (<see cref="ActionWords.Typed"/>), older
 /// messages, other people, services and anything fetched do not. A fired scheduled task may do what was stored on it when
-/// it was made (<see cref="TaskGrants"/>), and its text is not read. A task a run schedules may do what that run may.
+/// it was made (<see cref="TaskGrants"/>), and its text is not read. A task a run schedules gets <see cref="TaskGrant"/>.
 ///
 /// A yes to a held action allows that one call once, not its whole category for the rest of the run. In a run
 /// nobody is waiting on, an action that was not asked for is skipped, the run carries on, and Klives gets one
@@ -45,7 +45,9 @@ internal sealed class V2RunAuthority
     private readonly List<string> skipped = new();
     private readonly string about;
     private ActionKinds allowed;
-    private bool klivesIsHere;
+    private bool klivesIsHere, klivesStarted, signsOff;
+    private volatile bool readOutside;
+    private ActionKinds recentWords;
     private HeldAction? approvedCall;
     private bool pointedAtApproval;
     private string? approvedQuestion, approvedKind;
@@ -64,6 +66,9 @@ internal sealed class V2RunAuthority
         if (task != null) allowed = TaskGrants.Of(task);
         else foreach (var (_, text) in asked.Where(m => isKlives(m.Sender))) allowed |= ActionWords.Typed(text);
         klivesIsHere = task == null && isKlives(sender);
+        klivesStarted = task == null && asked.Count > 0 && isKlives(asked[0].Sender);
+        if (klivesStarted) recentWords = RecentWords(conversation, klivesIsHere ? message ?? "" : null);
+        signsOff = task != null ? TaskGrants.Predates(task) : klivesStarted && !background;
         ResearchOnly = researchOnly || asked.Count > 0 && asked.All(m => string.Equals(m.Sender, AlphaLab, StringComparison.OrdinalIgnoreCase));
     }
 
@@ -71,8 +76,47 @@ internal sealed class V2RunAuthority
     /// reaches the host, code, Klives's own routes, memory or another service.</summary>
     public bool ResearchOnly { get; }
 
-    /// <summary>What the run may do, and a task it schedules may do later.</summary>
+    /// <summary>What the run may do.</summary>
     public ActionKinds Allowed { get { lock (gate) return allowed; } }
+
+    /// <summary>Set once text other people may have written has reached the run (v2; a v1 run's globals know it).</summary>
+    public bool ReadOutside { get => readOutside; set => readOutside = value; }
+
+    /// <summary>
+    /// What a task this run schedules may do later. Klives started the run and nothing but his words had reached it: he
+    /// asked for the task, so everything. Once it has read outside text, the kinds his own recent messages name, because
+    /// that text could have worded the task. A run someone else started passes on what it was given itself.
+    /// </summary>
+    public ActionKinds TaskGrant(bool readOutside) =>
+        !klivesStarted ? Allowed : readOutside || ReadOutside ? Allowed | recentWords : ActionKinds.All;
+
+    /// <summary>The kinds Klives's last three messages in the conversation name, with those of the question a plain yes
+    /// of his answered. A later "don't" takes back what an earlier one named.</summary>
+    /// <param name="now">His message this run answers, where the conversation may not hold it yet.</param>
+    private ActionKinds RecentWords(AgentConversation? conversation, string? now)
+    {
+        var said = new List<(string Text, string? Before)>();
+        string? reply = null;
+        if (conversation != null)
+            lock (conversation.SyncRoot)
+                foreach (var m in conversation.Messages ?? new List<AgentMessage>())
+                {
+                    if (m.Role == AgentMessageRole.Agent) reply = m.Content;
+                    else if (isKlives(m.SenderName) && !string.Equals(m.DeliveryStatus, "rejected", StringComparison.OrdinalIgnoreCase)) said.Add((m.Content ?? "", reply));
+                }
+        if (now != null && (said.Count == 0 || said[^1].Text != now)) said.Add((now, reply));
+        var words = ActionKinds.None;
+        foreach (var (text, before) in said.TakeLast(3))
+            words = words & ~ActionWords.Banning(text) | ActionWords.Typed(text) | (ReadYes(text).Approves ? ActionWords.Proposed(before) : ActionKinds.None);
+        return words;
+    }
+
+    /// <summary>Whether the run may answer what another service holds for Klives: he is in the run, or was in the one
+    /// it continues after a restart, it was asked to, or it is a task saved before tasks stored this.</summary>
+    public bool MaySignOff => signsOff || KlivesWaits || Allowed.HasFlag(ActionKinds.Approve);
+
+    /// <summary>What a route is judged by: <see cref="AllowedNow"/>, and signing off where the run may.</summary>
+    public ActionKinds PolicyKinds => MaySignOff ? AllowedNow | ActionKinds.Approve : AllowedNow;
 
     /// <summary>Whether Klives is waiting on this run, so that he can be asked. Otherwise what it was not given is skipped.</summary>
     public bool KlivesWaits { get { lock (gate) return klivesIsHere && !background; } }
@@ -83,7 +127,10 @@ internal sealed class V2RunAuthority
     /// <summary>For a script this run starts that outlives it: it may do what the run may, nobody waits on it, and what
     /// it skips is reported when it ends.</summary>
     public V2RunAuthority ForSpawnedScript(string description) =>
-        new(null, description, null, background: true, isKlives, hold) { allowed = Allowed, RouteTool = RouteTool };
+        new(null, description, null, background: true, isKlives, hold)
+        {
+            allowed = Allowed, klivesStarted = klivesStarted, recentWords = recentWords, signsOff = MaySignOff, readOutside = readOutside, RouteTool = RouteTool,
+        };
 
     /// <summary>What the policy goes by: the same, and inside a call he said yes to, what that yes allows.</summary>
     public ActionKinds AllowedNow => Allowed | granted.Value;
@@ -92,15 +139,18 @@ internal sealed class V2RunAuthority
     private static List<(string? Sender, string Text)> AskedBy(AgentConversation? conversation, string message, string? sender)
     {
         if (!string.Equals(sender, Continuation, StringComparison.OrdinalIgnoreCase)) return new() { (sender, message ?? "") };
-        List<AgentMessage> earlier;
+        List<AgentMessage> said;
         if (conversation == null) return new();
         lock (conversation.SyncRoot)
-            earlier = (conversation.Messages ?? new List<AgentMessage>())
-                .Where(m => m.Role == AgentMessageRole.User && !string.Equals(m.SenderName, Continuation, StringComparison.OrdinalIgnoreCase)).ToList();
+            said = (conversation.Messages ?? new List<AgentMessage>()).Where(m => m.Role == AgentMessageRole.User).ToList();
+        bool Continues(AgentMessage m) => string.Equals(m.SenderName, Continuation, StringComparison.OrdinalIgnoreCase);
+        var continuations = said.Where(Continues).Select(m => m.RequestId).ToHashSet();
+        var earlier = said.Where(m => !Continues(m)).ToList();
         if (earlier.Count == 0) return new();
-        var last = earlier[^1];
-        return (string.IsNullOrEmpty(last.RequestId) ? new List<AgentMessage> { last } : earlier.Where(m => m.RequestId == last.RequestId))
-            .Select(m => ((string?)m.SenderName, m.Content ?? "")).ToList();
+        // What was said to a continuation that was cut off too belongs with the request before it.
+        int from = earlier.Count - 1;
+        while (from > 0 && earlier[from].RequestId is { Length: > 0 } id && (continuations.Contains(id) || earlier[from - 1].RequestId == id)) from--;
+        return earlier.Skip(from).Select(m => ((string?)m.SenderName, m.Content ?? "")).ToList();
     }
 
     // ── A yes ──

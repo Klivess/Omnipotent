@@ -139,7 +139,7 @@ public sealed class KliveAgentServiceTools
 
     // -- Dispatch --
 
-    /// <param name="allowed">What a run nobody is waiting on was given; null for one Klives started.</param>
+    /// <param name="allowed">What the run may do, for one nobody is waiting on or someone else started; null for one Klives started.</param>
     public async Task<string> DispatchAsync(string toolName, string? argumentsJson, CancellationToken ct, ActionKinds? allowed = null)
     {
         if (!await IsEnabledAsync())
@@ -230,11 +230,14 @@ public sealed class KliveAgentServiceTools
         return p.Length > 1 ? p.TrimEnd('/') : p;
     }
 
-    /// <summary>Routes that are Klives' own sign-off on something held for him (an order, a launch, a post,
-    /// this agent's own pending action). Any casing: the router ignores it, so the words of a camelCase path
+    private static readonly System.Text.RegularExpressions.Regex ResolvesGate = new(@"/(?:gates?|handoffs?)/(?:.*/)?resolve\b",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    /// <summary>Routes that are Klives' own sign-off on something held for him (an order, a launch, a post, a
+    /// gate, this agent's own pending action). Any casing: the router ignores it, so the words of a camelCase path
     /// ("aPprove") are not what decides.</summary>
-    private static bool IsSignOffRoute(string method, string path)
-        => method is not ("GET" or "HEAD") && path.Contains("approv", StringComparison.OrdinalIgnoreCase);
+    internal static bool IsSignOffRoute(string method, string path)
+        => method is not ("GET" or "HEAD") && (path.Contains("approv", StringComparison.OrdinalIgnoreCase) || ResolvesGate.IsMatch(path));
 
     /// <summary>Sign-offs that stay with Klives entirely: OmniTrader's human order approval (the agent could
     /// propose and then approve its own order) and KliveAgent's own pending-action approval.</summary>
@@ -295,7 +298,8 @@ public sealed class KliveAgentServiceTools
         string head = result.Text.Split('\n')[0].Trim();
         if (result.Success) report($"{what}: {head}");
         // A call the server turned down (4xx) or that never left changed nothing; a 5xx or a dropped one may have.
-        else if (head.StartsWith("HTTP 5", StringComparison.Ordinal) || head.StartsWith(method + " ", StringComparison.Ordinal))
+        else if (head.StartsWith("HTTP 5", StringComparison.Ordinal)
+                 || head.StartsWith(method + " ", StringComparison.Ordinal) && !head.Contains(OmniApiClient.NotCalled, StringComparison.Ordinal))
             report($"{what}: outcome unknown, {head}");
         return result.Text;
     }
@@ -335,7 +339,8 @@ public sealed class KliveAgentServiceTools
             string method = (ReadString(argumentsJson, "method") ?? "GET").Trim().ToUpperInvariant();
             string path = RoutePathOf(ReadString(argumentsJson, "path"));
             return path.Length > 0 && findRoute(method, path) is { } route
-                ? ActionPolicy.ForSafety(RouteCatalog.Classify(method, route.Path, route.Permission?.Tier ?? PermissionTier.Critical, route.Permission?.Key ?? ""),
+                ? ActionPolicy.ForSignOff(method, route.Path, allowed)
+                  ?? ActionPolicy.ForSafety(RouteCatalog.Classify(method, route.Path, route.Permission?.Tier ?? PermissionTier.Critical, route.Permission?.Key ?? ""),
                     $"{method} {route.Path}", "deletes or resets data", allowed)
                 : PolicyDecision.Allowed;
         }

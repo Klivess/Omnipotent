@@ -63,9 +63,9 @@ internal static class RouteCatalog
         return null;
     }
 
-    private static readonly string[] DestructiveWords = { "delete", "remove", "purge", "wipe", "destroy", "drop", "erase", "reset", "clear", "uninstall", "revoke" };
-    private static readonly string[] MessagingWords = { "send", "message", "messages", "dm", "reply", "post", "notify", "broadcast", "email", "mail", "announce", "ping", "tweet", "publish" };
-    private static readonly string[] MoneyWords = { "buy", "sell", "order", "orders", "trade", "trades", "deposit", "withdraw", "transfer", "pay", "payment", "purchase", "checkout", "fund", "listing", "list-item", "relist" };
+    internal static readonly string[] DestructiveWords = { "delete", "remove", "purge", "wipe", "destroy", "drop", "erase", "reset", "clear", "uninstall", "revoke" };
+    internal static readonly string[] MessagingWords = { "send", "message", "messages", "dm", "reply", "post", "notify", "broadcast", "email", "mail", "announce", "ping", "tweet", "publish" };
+    internal static readonly string[] MoneyWords = { "buy", "sell", "order", "orders", "trade", "trades", "deposit", "withdraw", "transfer", "pay", "payment", "purchase", "checkout", "fund", "listing", "list-item", "relist" };
 
     internal static IEnumerable<string> Words(string text)
     {

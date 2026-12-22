@@ -165,13 +165,20 @@ public class ServiceToolsAuditTests
     [InlineData("POST", "/kliveagent/chat")]
     [InlineData("POST", "/kliveagent/chat/approve")]
     [InlineData("POST", "/kliveagent/chat/handoff/resolve")]
-    [InlineData("POST", "/demiurge/gates/resolve")]
     [InlineData("POST", "/api/omnitrader/firm/order/approve?id=1")]
     [InlineData("GET", "/kmprofiles/permissions/x")]
     public void RoutesTheAgentMustNotReachAreRefusedWhateverTheGoal(string method, string path)
     {
         Assert.Contains("was not called", OmniApiClient.RouteRefusal(Routes, method, path));
         Assert.Contains("was not called", OmniApiClient.RouteRefusal(Routes, method, path, ActionKinds.All));
+    }
+
+    [Fact]
+    public void AnotherServicesApprovalIsAnsweredOnlyByARunThatMay()
+    {
+        Assert.Null(OmniApiClient.RouteRefusal(Routes, "POST", "/demiurge/gates/resolve"));   // a run Klives started
+        Assert.Null(OmniApiClient.RouteRefusal(Routes, "POST", "/demiurge/gates/resolve", ActionKinds.Approve));
+        Assert.Contains("ask for it in chat", OmniApiClient.RouteRefusal(Routes, "POST", "/demiurge/gates/resolve", ActionKinds.All & ~ActionKinds.Approve));
     }
 
     [Theory]

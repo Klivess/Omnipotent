@@ -235,7 +235,7 @@ namespace Omnipotent.Services.KliveLLM
                 {
                     var caller = new LlmCaller(lane.Service, lane.Lane);
                     var before = llm.ResolveRouteNow(caller);
-                    var after = LlmRouteResolver.Resolve(next, nextRouters, llm.DefaultRouterIdNow(), caller, false, DateTime.UtcNow, key => llm.Ledger?.Usage(key));
+                    var after = LlmRouteResolver.Resolve(next, nextRouters, llm.DefaultRouterIdNow(), caller, false, DateTime.UtcNow, llm.UsageNow);
                     bool routerChanged = !string.Equals(before.Primary?.Id, after.Primary?.Id, StringComparison.OrdinalIgnoreCase);
                     bool changed = routerChanged || !string.Equals(before.Model, after.Model, StringComparison.Ordinal) || before.Pin != after.Pin
                                    || before.IsBlocked != after.IsBlocked || before.Spending != after.Spending
