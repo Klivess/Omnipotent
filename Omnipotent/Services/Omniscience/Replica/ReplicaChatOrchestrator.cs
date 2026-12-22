@@ -15,12 +15,14 @@ namespace Omnipotent.Services.Omniscience.Replica
         private const int RetrievedExemplarCount = 7;
         private const int StimulusMatchedCount = 6;
         private const string PipelineVersion = "temporal-v2";
+        private static readonly TimeSpan FirstVectorLoadWait = TimeSpan.FromSeconds(20);
         public const string SimulationLabel = "AI simulation based on archived messages; not the real person";
 
         private readonly Omniscience service;
         private readonly OmniscienceDb db;
         private readonly ReplicaStylePostProcessor stylePostProcessor;
         private readonly ReplicaChatMemory memory;
+        private readonly ReplicaVectorCache vectors;
 
         public ReplicaChatOrchestrator(Omniscience service, OmniscienceDb db, HttpClient http)
         {
@@ -28,6 +30,7 @@ namespace Omnipotent.Services.Omniscience.Replica
             this.db = db;
             stylePostProcessor = new ReplicaStylePostProcessor(db);
             memory = new ReplicaChatMemory(db);
+            vectors = new ReplicaVectorCache(db, ex => _ = service.ServiceLogError(ex, "[Omniscience] Loading a replica's embeddings failed"));
         }
 
         public class ReplicaChatResult
@@ -71,13 +74,12 @@ namespace Omnipotent.Services.Omniscience.Replica
 
             options = MergeScope(chat, options);
             var interaction = await memory.LoadAsync(chatId, ct);
-            await PersistChatMessageAsync(chatId, "user", userMessage, null, options.EffectiveAsOfAt(), options.NormalisedContext(), ct);
+            long askedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 
             var result = await GenerateCoreAsync(personId, userMessage, interaction.History, interaction.Summary,
                 options, useSelfCritique, null, ct);
-            result.AssistantMessageId = await PersistChatMessageAsync(chatId, "assistant", result.Polished ?? result.Draft,
-                result, result.AsOfAt, result.ContextKind, ct);
-            await TouchChatAsync(chatId, ct);
+            result.AssistantMessageId = await PersistTurnAsync(chatId, userMessage, askedAt, options.EffectiveAsOfAt(),
+                options.NormalisedContext(), result, ct);
 
             // Memory compaction is off the response path. It is isolated from archival
             // person knowledge and never becomes training evidence.
@@ -132,8 +134,10 @@ namespace Omnipotent.Services.Omniscience.Replica
             float[] queryVector = await service.SearchIndex.EmbedQueryAsync(retrievalQuery, ct);
             var stimulusMatched = await RetrieveStimulusMatchedAsync(personId, queryVector, StimulusMatchedCount,
                 asOf, context, exclusions, ct);
-            var retrieved = await RetrieveTopicalExemplarsAsync(personId, queryVector, RetrievedExemplarCount,
-                asOf, context, exclusions, ct);
+            // An evaluation (the runs that exclude messages) needs the whole archive; a reply does not wait minutes for it.
+            var topical = await RetrieveTopicalExemplarsAsync(personId, queryVector, RetrievedExemplarCount,
+                asOf, context, exclusions, exclusions == null ? FirstVectorLoadWait : null, ct);
+            var retrieved = topical ?? new();
             var stylistic = lifetimeStylistic.Where(ex => Visible(ex, asOf, exclusions))
                 .OrderByDescending(ex => ex.Score * (0.45 + 0.55 * ReplicaTemporalAnalyzer.EraAffinity(ex.SentAt, asOf))).Take(10).ToList();
             string factGrounding = LoadFactGrounding(personId, asOf, exclusions);
@@ -186,7 +190,7 @@ namespace Omnipotent.Services.Omniscience.Replica
             }
 
             result.Evidence = options.IncludeEvidence ? BuildEvidence(stimulusMatched, retrieved) : new();
-            result.LowCoverage = style.SampleSize < 30 || (stimulusMatched.Count + retrieved.Count < 2);
+            result.LowCoverage = topical == null || style.SampleSize < 30 || (stimulusMatched.Count + retrieved.Count < 2);
             return result;
         }
 
@@ -319,38 +323,18 @@ namespace Omnipotent.Services.Omniscience.Replica
             return result;
         }
 
-        private async Task<List<ReplicaExemplar>> RetrieveTopicalExemplarsAsync(string personId, float[] queryVec, int k,
-            long asOf, string context, IReadOnlySet<string>? exclusions, CancellationToken ct)
+        /// <summary>Null when this person's embeddings are still being loaded for the first time and <paramref name="wait"/> ran out.</summary>
+        private async Task<List<ReplicaExemplar>?> RetrieveTopicalExemplarsAsync(string personId, float[] queryVec, int k,
+            long asOf, string context, IReadOnlySet<string>? exclusions, TimeSpan? wait, CancellationToken ct)
         {
-            var candidates = new List<(string MessageId, string Conversation, string? Kind, long At, float Cosine, float Score)>();
-            using (var conn = db.Open())
+            var hits = await vectors.SearchAsync(personId, queryVec, asOf, 0.16f, exclusions, wait, ct);
+            if (hits == null)
             {
-                var idents = Analytics.AnalyticHelpers.GetPersonIdentityIds(conn, personId);
-                if (idents.Count == 0) return new();
-                using var cmd = conn.CreateCommand();
-                string inC = Analytics.AnalyticHelpers.BindInClause(cmd, "i", idents);
-                cmd.CommandText = $@"SELECT e.message_id, e.embedding, m.sent_at, m.conversation_id, c.kind
-                    FROM message_embeddings e JOIN messages m ON m.message_id=e.message_id
-                    LEFT JOIN conversations c ON c.conversation_id=m.conversation_id
-                    WHERE m.author_identity_id IN ({inC}) AND m.sent_at <= $asOf";
-                cmd.Parameters.AddWithValue("$asOf", asOf);
-                using var r = cmd.ExecuteReader();
-                while (r.Read())
-                {
-                    ct.ThrowIfCancellationRequested();
-                    string mid = r.GetString(0);
-                    if (Excluded(exclusions, mid)) continue;
-                    var v = ReplicaEmbedder.UnpackEmbedding((byte[])r.GetValue(1));
-                    if (v.Length != queryVec.Length) continue;
-                    float cosine = ReplicaEmbedder.CosineSimilarity(queryVec, v);
-                    if (cosine < 0.16) continue;
-                    long at = r.GetInt64(2);
-                    string conversation = r.GetString(3);
-                    string? kind = r.IsDBNull(4) ? null : r.GetString(4);
-                    candidates.Add((mid, conversation, kind, at, cosine,
-                        ReplicaTemporalAnalyzer.RetrievalScore(cosine, at, asOf, kind, context)));
-                }
+                _ = service.ServiceLog("[Omniscience] Replica answered without topic-matched messages: this person's embeddings are still loading for the first time since start.");
+                return null;
             }
+            var candidates = hits.Select(h => (h.MessageId, h.Conversation, h.Kind, At: h.SentAt, h.Cosine,
+                Score: ReplicaTemporalAnalyzer.RetrievalScore(h.Cosine, h.SentAt, asOf, h.Kind, context))).ToList();
             if (candidates.Count == 0) return new();
             var top = Diverse(candidates.OrderByDescending(x => x.Score), x => x.Conversation, Math.Max(k * 2, k)).ToList();
             var result = new List<ReplicaExemplar>();
@@ -565,51 +549,61 @@ namespace Omnipotent.Services.Omniscience.Replica
             return (r.IsDBNull(1) ? null : r.GetString(1), r.IsDBNull(2) ? null : r.GetString(2));
         }
 
-        private async Task<long> PersistChatMessageAsync(long chatId, string role, string content, ReplicaChatResult? meta,
-            long asOf, string context, CancellationToken ct)
+        /// <summary>
+        /// Stores the user's message and the reply together, once there is a reply: a failed generation used to leave
+        /// the message behind unanswered, and a retry put it in the chat (and every later prompt) twice.
+        /// </summary>
+        private async Task<long> PersistTurnAsync(long chatId, string userMessage, long askedAt, long asOf, string context,
+            ReplicaChatResult result, CancellationToken ct)
         {
             await db.WriteLock.WaitAsync(ct);
             try
             {
                 using var conn = db.Open();
-                using var cmd = conn.CreateCommand();
-                cmd.CommandText = @"INSERT INTO replica_chat_messages
-                    (chat_id, role, content, sent_at, prompt_token_count, completion_token_count, latency_ms,
-                     used_self_critique, model_used, as_of_at, context_kind, evidence_json, style_json, generation_version)
-                    VALUES($c,$r,$t,$s,$pt,$ct,$lat,$crit,$mu,$asOf,$context,$evidence,$style,$version);
-                    SELECT last_insert_rowid();";
-                cmd.Parameters.AddWithValue("$c", chatId);
-                cmd.Parameters.AddWithValue("$r", role);
-                cmd.Parameters.AddWithValue("$t", content);
-                cmd.Parameters.AddWithValue("$s", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-                cmd.Parameters.AddWithValue("$pt", meta == null ? (object)DBNull.Value : meta.DraftPromptTokens + meta.PolishPromptTokens);
-                cmd.Parameters.AddWithValue("$ct", meta == null ? (object)DBNull.Value : meta.DraftCompletionTokens + meta.PolishCompletionTokens);
-                cmd.Parameters.AddWithValue("$lat", meta == null ? (object)DBNull.Value : meta.DraftLatencyMs + meta.PolishLatencyMs);
-                cmd.Parameters.AddWithValue("$crit", meta != null && meta.UsedSelfCritique ? 1 : 0);
-                cmd.Parameters.AddWithValue("$mu", (object?)meta?.ModelUsed ?? DBNull.Value);
-                cmd.Parameters.AddWithValue("$asOf", asOf);
-                cmd.Parameters.AddWithValue("$context", context);
-                cmd.Parameters.AddWithValue("$evidence", meta == null ? (object)DBNull.Value : JsonConvert.SerializeObject(meta.Evidence));
-                cmd.Parameters.AddWithValue("$style", meta == null ? (object)DBNull.Value : JsonConvert.SerializeObject(meta.Style));
-                cmd.Parameters.AddWithValue("$version", (object?)meta?.GenerationVersion ?? DBNull.Value);
-                return Convert.ToInt64(await cmd.ExecuteScalarAsync(ct));
+                using var tx = conn.BeginTransaction();
+                InsertChatMessage(conn, tx, chatId, "user", userMessage, askedAt, null, asOf, context);
+                long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                long assistantId = InsertChatMessage(conn, tx, chatId, "assistant", result.Polished ?? result.Draft, now,
+                    result, result.AsOfAt, result.ContextKind);
+                using (var touch = conn.CreateCommand())
+                {
+                    touch.Transaction = tx;
+                    touch.CommandText = "UPDATE replica_chats SET updated_at=$t WHERE chat_id=$c";
+                    touch.Parameters.AddWithValue("$t", now);
+                    touch.Parameters.AddWithValue("$c", chatId);
+                    touch.ExecuteNonQuery();
+                }
+                tx.Commit();
+                return assistantId;
             }
             finally { db.WriteLock.Release(); }
         }
 
-        private async Task TouchChatAsync(long chatId, CancellationToken ct)
+        private static long InsertChatMessage(SqliteConnection conn, SqliteTransaction tx, long chatId, string role, string content,
+            long sentAt, ReplicaChatResult? meta, long asOf, string context)
         {
-            await db.WriteLock.WaitAsync(ct);
-            try
-            {
-                using var conn = db.Open();
-                using var cmd = conn.CreateCommand();
-                cmd.CommandText = "UPDATE replica_chats SET updated_at=$t WHERE chat_id=$c";
-                cmd.Parameters.AddWithValue("$t", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-                cmd.Parameters.AddWithValue("$c", chatId);
-                await cmd.ExecuteNonQueryAsync(ct);
-            }
-            finally { db.WriteLock.Release(); }
+            using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = @"INSERT INTO replica_chat_messages
+                (chat_id, role, content, sent_at, prompt_token_count, completion_token_count, latency_ms,
+                 used_self_critique, model_used, as_of_at, context_kind, evidence_json, style_json, generation_version)
+                VALUES($c,$r,$t,$s,$pt,$ct,$lat,$crit,$mu,$asOf,$context,$evidence,$style,$version);
+                SELECT last_insert_rowid();";
+            cmd.Parameters.AddWithValue("$c", chatId);
+            cmd.Parameters.AddWithValue("$r", role);
+            cmd.Parameters.AddWithValue("$t", content);
+            cmd.Parameters.AddWithValue("$s", sentAt);
+            cmd.Parameters.AddWithValue("$pt", meta == null ? (object)DBNull.Value : meta.DraftPromptTokens + meta.PolishPromptTokens);
+            cmd.Parameters.AddWithValue("$ct", meta == null ? (object)DBNull.Value : meta.DraftCompletionTokens + meta.PolishCompletionTokens);
+            cmd.Parameters.AddWithValue("$lat", meta == null ? (object)DBNull.Value : meta.DraftLatencyMs + meta.PolishLatencyMs);
+            cmd.Parameters.AddWithValue("$crit", meta != null && meta.UsedSelfCritique ? 1 : 0);
+            cmd.Parameters.AddWithValue("$mu", (object?)meta?.ModelUsed ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$asOf", asOf);
+            cmd.Parameters.AddWithValue("$context", context);
+            cmd.Parameters.AddWithValue("$evidence", meta == null ? (object)DBNull.Value : JsonConvert.SerializeObject(meta.Evidence));
+            cmd.Parameters.AddWithValue("$style", meta == null ? (object)DBNull.Value : JsonConvert.SerializeObject(meta.Style));
+            cmd.Parameters.AddWithValue("$version", (object?)meta?.GenerationVersion ?? DBNull.Value);
+            return Convert.ToInt64(cmd.ExecuteScalar());
         }
 
         private async Task<KliveLLM.KliveLLM> GetLlmAsync()
@@ -637,7 +631,7 @@ namespace Omnipotent.Services.Omniscience.Replica
             if (history.Count > 0)
             {
                 sb.AppendLine("Recent simulation chat (oldest first):");
-                foreach (var turn in history.TakeLast(12))
+                foreach (var turn in history) // already bounded by ReplicaChatMemory
                     sb.AppendLine($"{(turn.Role == "assistant" ? "Replica" : "User")}: {Truncate(turn.Content, 650)}");
                 sb.AppendLine();
             }

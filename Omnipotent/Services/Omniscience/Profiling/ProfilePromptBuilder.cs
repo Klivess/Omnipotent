@@ -15,6 +15,12 @@ namespace Omnipotent.Services.Omniscience.Profiling
     {
         public const string TraitsSentinel = "---TRAITS_JSON---";
 
+        /// <summary>
+        /// The largest sample a prompt takes; the profiler's setting is clamped to it. Samples come oldest first,
+        /// so a smaller cap here than there cut off the recent messages the prompt says dominate.
+        /// </summary>
+        public const int MaxSampleMessages = 500;
+
         public static string SystemPrompt =>
 @"You are an analyst constructing a personality dossier from the messaging history of a single person.
 You are given (1) computed analytic statistics, (2) a sample of their actual messages, (3) social-graph context.
@@ -91,7 +97,7 @@ Do NOT fabricate. If a field has zero evidence, write 'no evidence'. Do not incl
                 string clean = m.Replace("\r", " ").Replace("\n", " ");
                 if (clean.Length > 400) clean = clean[..400] + "\u2026";
                 sb.AppendLine($"{i++}. {clean}");
-                if (i > 200) break;
+                if (i > MaxSampleMessages) break;
             }
             sb.AppendLine();
             sb.AppendLine("Now produce the biographical dossier as instructed.");
@@ -125,7 +131,7 @@ Do NOT fabricate. If a field has zero evidence, write 'no evidence'. Do not incl
                 string clean = m.Replace("\r", " ").Replace("\n", " ");
                 if (clean.Length > 400) clean = clean[..400] + "\u2026";
                 sb.AppendLine($"{i++}. {clean}");
-                if (i > 200) break;
+                if (i > MaxSampleMessages) break;
             }
             sb.AppendLine();
             sb.AppendLine("Now produce the dossier as instructed.");

@@ -45,7 +45,15 @@ namespace Omnipotent.Services.Omniscience.Ingest
         public void Dispose()
         {
             cts.Cancel();
-            engine?.Dispose();
+            // The engine is native: freeing it under a page still being read would take the process down.
+            // If that page outlasts the wait, the engine is left to its finaliser.
+            if (!engineGate.Wait(TimeSpan.FromSeconds(5))) return;
+            try
+            {
+                engine?.Dispose();
+                engine = null;
+            }
+            finally { engineGate.Release(); }
         }
 
         public async Task ConfigureAsync()
@@ -63,7 +71,8 @@ namespace Omnipotent.Services.Omniscience.Ingest
         /// <summary>Processes a batch of historical image attachments lacking ocr_text. Returns rows processed.</summary>
         public async Task<int> BackfillBatchAsync(int batchSize, CancellationToken ct)
         {
-            if (!enabled || initFailed) return 0;
+            if (!enabled) return 0;
+            initFailed = false; // once per daily pass: a failed download must not switch OCR off until a restart
             var pendingRows = new System.Collections.Generic.List<(string Id, string Path)>();
             using (var conn = db.Open())
             {
@@ -80,7 +89,8 @@ namespace Omnipotent.Services.Omniscience.Ingest
             foreach (var (id, path) in pendingRows)
             {
                 ct.ThrowIfCancellationRequested();
-                string text = await OcrFileAsync(path) ?? "";
+                string? text = await OcrFileAsync(path);
+                if (text == null) break; // no engine: the rest of the batch stays unprocessed for the next pass
                 await SaveOcrText(id, text, ct);
                 done++;
             }
@@ -98,7 +108,8 @@ namespace Omnipotent.Services.Omniscience.Ingest
                 }
                 try
                 {
-                    string text = await OcrFileAsync(item.Path) ?? "";
+                    string? text = await OcrFileAsync(item.Path);
+                    if (text == null) continue; // stays NULL, so the daily backfill picks it up
                     await SaveOcrText(item.AttachmentId, text, cts.Token);
                 }
                 catch (Exception ex)
@@ -108,15 +119,19 @@ namespace Omnipotent.Services.Omniscience.Ingest
             }
         }
 
+        /// <summary>The text found, '' when there is none to find, or null when OCR could not be attempted.</summary>
         private async Task<string?> OcrFileAsync(string path)
         {
-            if (!File.Exists(path)) return "";
-            if (!await EnsureEngineAsync()) return "";
+            if (!await EnsureEngineAsync()) return null;
+            // One missing file will not come back and must not be reselected every pass; a missing store might.
+            if (!File.Exists(path))
+                return Directory.Exists(OmniPaths.GetPath(OmniPaths.GlobalPaths.OmniscienceAttachmentsDirectory)) ? "" : null;
             await engineGate.WaitAsync();
             try
             {
+                if (engine == null) return null; // disposed while waiting
                 using var pix = Pix.LoadFromFile(path);
-                using var page = engine!.Process(pix);
+                using var page = engine.Process(pix);
                 string text = (page.GetText() ?? "").Trim();
                 // Drop OCR noise: keep only if there's a plausible amount of real text.
                 if (text.Length < 4 || !text.Any(char.IsLetter)) return "";
@@ -137,7 +152,7 @@ namespace Omnipotent.Services.Omniscience.Ingest
             try
             {
                 if (engine != null) return true;
-                if (initFailed) return false;
+                if (initFailed || cts.IsCancellationRequested) return false;
 
                 string ocrDir = Path.Combine(OmniPaths.GetPath(OmniPaths.GlobalPaths.OmniscienceDirectory), "ocr", "tessdata");
                 Directory.CreateDirectory(ocrDir);
@@ -146,7 +161,9 @@ namespace Omnipotent.Services.Omniscience.Ingest
                 {
                     await service.ServiceLog("[Omniscience] Downloading Tesseract eng.traineddata (~10 MB, one-time)...");
                     byte[] data = await http.GetByteArrayAsync(TrainedDataUrl);
-                    await File.WriteAllBytesAsync(trainedData, data);
+                    string partial = trainedData + ".part";
+                    await File.WriteAllBytesAsync(partial, data);
+                    File.Move(partial, trainedData, overwrite: true);
                 }
                 engine = new TesseractEngine(Path.GetDirectoryName(trainedData), "eng", EngineMode.Default);
                 await service.ServiceLog("[Omniscience] OCR engine ready.");
@@ -155,7 +172,7 @@ namespace Omnipotent.Services.Omniscience.Ingest
             catch (Exception ex)
             {
                 initFailed = true;
-                _ = service.ServiceLogError(ex, "[Omniscience] OCR init failed; image text extraction disabled for this run.");
+                _ = service.ServiceLogError(ex, "[Omniscience] OCR init failed; image text extraction waits for the next daily pass.");
                 return false;
             }
             finally { engineGate.Release(); }

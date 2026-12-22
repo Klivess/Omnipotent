@@ -1,7 +1,9 @@
 using DSharpPlus;
 using DSharpPlus.Entities;
+using DSharpPlus.EventArgs;
 using Newtonsoft.Json.Linq;
 using Omnipotent.Services.KliveBot_Discord;
+using Omnipotent.Services.Omniscience.Domain;
 using Omnipotent.Services.Omniscience.Ingest.Discord;
 using System;
 using System.Collections.Generic;
@@ -27,7 +29,9 @@ namespace Omnipotent.Services.Omniscience.Ingest.KliveBot
         private readonly OmniscienceDb db;
         private readonly IngestPipeline pipeline;
         private readonly DiscordEventRecorder recorder;
+        private static readonly TimeSpan ClientCheckInterval = TimeSpan.FromSeconds(2);
         private DiscordClient? client;
+        private CancellationTokenSource? clientCts; // ends with the client it was made for
 
         public KliveBotIngester(Omniscience service, OmniscienceDb db, IngestPipeline pipeline, DiscordEventRecorder recorder)
         {
@@ -53,75 +57,140 @@ namespace Omnipotent.Services.Omniscience.Ingest.KliveBot
                 await Task.Delay(1000, ct);
                 waited += 1000;
             }
-            client = bot.Client;
-            if (client == null)
-            {
-                await service.ServiceLog("[Omniscience] KliveBot client never initialised; bot feed disabled.");
-                return;
-            }
+            if (bot.Client == null)
+                await service.ServiceLog("[Omniscience] KliveBot client not up after 2 minutes; the bot feed attaches as soon as it is.");
 
-            client.MessageCreated += async (s, e) =>
+            await FollowAsync(() => bot.Client, ClientCheckInterval, ct);
+        }
+
+        internal DiscordClient? AttachedClient => Volatile.Read(ref client);
+
+        /// <summary>Stays on whichever client is current until cancelled: KliveBot builds a new one every time it starts.</summary>
+        internal async Task FollowAsync(Func<DiscordClient?> currentClient, TimeSpan checkEvery, CancellationToken ct)
+        {
+            try
             {
-                try { await IngestBotMessage(e.Message, e.Guild); }
-                catch (Exception ex) { _ = service.ServiceLogError(ex, "[Omniscience] KliveBot message ingest failed"); }
-            };
-            client.MessageUpdated += async (s, e) =>
+                while (!ct.IsCancellationRequested)
+                {
+                    var current = currentClient();
+                    if (current != null && !ReferenceEquals(current, AttachedClient)) Attach(current, ct);
+                    await Task.Delay(checkEvery, ct);
+                }
+            }
+            finally { Stop(); }
+        }
+
+        /// <summary>Lets go of the client and stops its backfill. Safe to call more than once.</summary>
+        public void Stop()
+        {
+            var old = Interlocked.Exchange(ref client, null);
+            if (old != null) Unsubscribe(old);
+            try { Interlocked.Exchange(ref clientCts, null)?.Cancel(); } catch (ObjectDisposedException) { }
+        }
+
+        private void Attach(DiscordClient next, CancellationToken ct)
+        {
+            Stop();
+            ct.ThrowIfCancellationRequested();
+            var lifetime = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            clientCts = lifetime;
+            Volatile.Write(ref client, next);
+            Subscribe(next);
+
+            _ = service.ServiceLog("[Omniscience] KliveBot feed online: live events bridged into the pipeline.");
+
+            _ = Task.Run(async () =>
             {
                 try
                 {
-                    if (e.Message == null) return;
-                    string compositeId = DiscordNormaliser.Platform + ":" + e.Message.Id;
-                    recorder.RecordEdit(compositeId, e.Message.Content, e.Message.EditedTimestamp?.UtcDateTime);
-                    await IngestBotMessage(e.Message, e.Guild); // no-op when already stored
+                    if (await service.GetBoolOmniSetting("OmniscienceKliveBotBackfill", true))
+                        await BackfillAsync(next, lifetime.Token);
                 }
-                catch (Exception ex) { _ = service.ServiceLogError(ex, "[Omniscience] KliveBot edit capture failed"); }
-            };
-            client.MessageDeleted += (s, e) =>
-            {
-                recorder.OnGatewayEvent("MESSAGE_DELETE", new JObject(
-                    new JProperty("id", e.Message?.Id.ToString() ?? ""),
-                    new JProperty("channel_id", e.Channel?.Id.ToString())));
-                return Task.CompletedTask;
-            };
-            client.MessageReactionAdded += (s, e) =>
-            {
-                recorder.OnGatewayEvent("MESSAGE_REACTION_ADD", ReactionJson(e.User, e.Channel, e.Message, e.Emoji));
-                return Task.CompletedTask;
-            };
-            client.MessageReactionRemoved += (s, e) =>
-            {
-                recorder.OnGatewayEvent("MESSAGE_REACTION_REMOVE", ReactionJson(e.User, e.Channel, e.Message, e.Emoji));
-                return Task.CompletedTask;
-            };
-            client.TypingStarted += (s, e) =>
-            {
-                recorder.OnGatewayEvent("TYPING_START", new JObject(
-                    new JProperty("user_id", e.User?.Id.ToString()),
-                    new JProperty("channel_id", e.Channel?.Id.ToString()),
-                    new JProperty("timestamp", e.StartedAt.ToUnixTimeSeconds())));
-                return Task.CompletedTask;
-            };
-            client.VoiceStateUpdated += (s, e) =>
-            {
-                recorder.OnGatewayEvent("VOICE_STATE_UPDATE", new JObject(
-                    new JProperty("user_id", e.User?.Id.ToString()),
-                    new JProperty("channel_id", e.After?.Channel?.Id.ToString()),
-                    new JProperty("guild_id", e.Guild?.Id.ToString())));
-                return Task.CompletedTask;
-            };
+                catch (OperationCanceledException) { }
+                catch (Exception ex) { _ = service.ServiceLogError(ex, "[Omniscience] KliveBot backfill crashed"); }
+            }, lifetime.Token);
+        }
 
-            await service.ServiceLog("[Omniscience] KliveBot feed online: live events bridged into the pipeline.");
+        private void Subscribe(DiscordClient c)
+        {
+            c.MessageCreated += OnMessageCreated;
+            c.MessageUpdated += OnMessageUpdated;
+            c.MessageDeleted += OnMessageDeleted;
+            c.MessageReactionAdded += OnReactionAdded;
+            c.MessageReactionRemoved += OnReactionRemoved;
+            c.TypingStarted += OnTypingStarted;
+            c.VoiceStateUpdated += OnVoiceStateUpdated;
+        }
 
-            bool backfill = await service.GetBoolOmniSetting("OmniscienceKliveBotBackfill", true);
-            if (backfill)
+        private void Unsubscribe(DiscordClient c)
+        {
+            try
             {
-                _ = Task.Run(async () =>
-                {
-                    try { await BackfillAsync(ct); }
-                    catch (OperationCanceledException) { }
-                    catch (Exception ex) { _ = service.ServiceLogError(ex, "[Omniscience] KliveBot backfill crashed"); }
-                }, ct);
+                c.MessageCreated -= OnMessageCreated;
+                c.MessageUpdated -= OnMessageUpdated;
+                c.MessageDeleted -= OnMessageDeleted;
+                c.MessageReactionAdded -= OnReactionAdded;
+                c.MessageReactionRemoved -= OnReactionRemoved;
+                c.TypingStarted -= OnTypingStarted;
+                c.VoiceStateUpdated -= OnVoiceStateUpdated;
             }
+            catch (Exception ex) { _ = service.ServiceLogError(ex, "[Omniscience] Could not detach from the old KliveBot client", false); }
+        }
+
+        private async Task OnMessageCreated(DiscordClient s, MessageCreateEventArgs e)
+        {
+            try { await IngestBotMessage(e.Message, e.Guild); }
+            catch (Exception ex) { _ = service.ServiceLogError(ex, "[Omniscience] KliveBot message ingest failed"); }
+        }
+
+        private async Task OnMessageUpdated(DiscordClient s, MessageUpdateEventArgs e)
+        {
+            try
+            {
+                if (e.Message == null) return;
+                string compositeId = DiscordNormaliser.Platform + ":" + e.Message.Id;
+                recorder.RecordEdit(compositeId, e.Message.Content, e.Message.EditedTimestamp?.UtcDateTime);
+                await IngestBotMessage(e.Message, e.Guild); // no-op when already stored
+            }
+            catch (Exception ex) { _ = service.ServiceLogError(ex, "[Omniscience] KliveBot edit capture failed"); }
+        }
+
+        private Task OnMessageDeleted(DiscordClient s, MessageDeleteEventArgs e)
+        {
+            recorder.OnGatewayEvent("MESSAGE_DELETE", new JObject(
+                new JProperty("id", e.Message?.Id.ToString() ?? ""),
+                new JProperty("channel_id", e.Channel?.Id.ToString())));
+            return Task.CompletedTask;
+        }
+
+        private Task OnReactionAdded(DiscordClient s, MessageReactionAddEventArgs e)
+        {
+            recorder.OnGatewayEvent("MESSAGE_REACTION_ADD", ReactionJson(e.User, e.Channel, e.Message, e.Emoji));
+            return Task.CompletedTask;
+        }
+
+        private Task OnReactionRemoved(DiscordClient s, MessageReactionRemoveEventArgs e)
+        {
+            recorder.OnGatewayEvent("MESSAGE_REACTION_REMOVE", ReactionJson(e.User, e.Channel, e.Message, e.Emoji));
+            return Task.CompletedTask;
+        }
+
+        private Task OnTypingStarted(DiscordClient s, TypingStartEventArgs e)
+        {
+            recorder.OnGatewayEvent("TYPING_START", new JObject(
+                new JProperty("user_id", e.User?.Id.ToString()),
+                new JProperty("channel_id", e.Channel?.Id.ToString()),
+                new JProperty("timestamp", e.StartedAt.ToUnixTimeSeconds())));
+            return Task.CompletedTask;
+        }
+
+        private Task OnVoiceStateUpdated(DiscordClient s, VoiceStateUpdateEventArgs e)
+        {
+            recorder.OnGatewayEvent("VOICE_STATE_UPDATE", new JObject(
+                new JProperty("user_id", e.User?.Id.ToString()),
+                new JProperty("channel_id", e.After?.Channel?.Id.ToString()),
+                new JProperty("guild_id", e.Guild?.Id.ToString())));
+            return Task.CompletedTask;
         }
 
         private static JObject ReactionJson(DiscordUser? user, DiscordChannel? channel, DiscordMessage? message, DiscordEmoji? emoji)
@@ -180,9 +249,8 @@ namespace Omnipotent.Services.Omniscience.Ingest.KliveBot
 
         // ── Backfill: page every readable channel backwards through history ──
 
-        private async Task BackfillAsync(CancellationToken ct)
+        private async Task BackfillAsync(DiscordClient client, CancellationToken ct)
         {
-            if (client == null) return;
             await Task.Delay(TimeSpan.FromSeconds(30), ct); // let live traffic settle first
 
             var channels = new List<DiscordChannel>();
@@ -235,22 +303,29 @@ namespace Omnipotent.Services.Omniscience.Ingest.KliveBot
                     return;
                 }
 
-                foreach (var m in page)
-                {
-                    try
-                    {
-                        var json = ToDiscordJson(m);
-                        var hm = DiscordNormaliser.MessageFromJson(json, guildId, guildName, kind, channel.Name);
-                        await pipeline.IngestAsync(hm, ct);
-                    }
-                    catch (Exception ex) { _ = service.ServiceLogError(ex, "[Omniscience] KliveBot backfill ingest failed"); }
-                }
-
                 before = page.Min(m => m.Id);
-                await SaveCursor(conversationId, before.ToString(), fully: page.Count < 100);
+                await StorePageAsync(conversationId, page,
+                    m => DiscordNormaliser.MessageFromJson(ToDiscordJson(m), guildId, guildName, kind, channel.Name),
+                    before.Value.ToString(), fully: page.Count < 100, ct);
                 if (page.Count < 100) return;
                 await Task.Delay(1200, ct); // stay polite with the REST API
             }
+        }
+
+        /// <summary>
+        /// Stores a page, then moves the cursor past it. Cancelled part way, it throws with the cursor where it was,
+        /// so the next start reads the page again; the message in hand is finished first.
+        /// </summary>
+        internal async Task StorePageAsync<T>(string conversationId, IReadOnlyList<T> page, Func<T, HarvestedMessage> normalise,
+            string earliest, bool fully, CancellationToken ct)
+        {
+            foreach (var m in page)
+            {
+                ct.ThrowIfCancellationRequested();
+                try { await pipeline.IngestAsync(normalise(m), CancellationToken.None); }
+                catch (Exception ex) { _ = service.ServiceLogError(ex, "[Omniscience] KliveBot backfill ingest failed"); }
+            }
+            await SaveCursor(conversationId, earliest, fully);
         }
 
         private (string? earliest, bool fullyBackfilled) LoadCursor(string conversationId)

@@ -85,11 +85,12 @@ public sealed class ReplicaTemporalTests : IDisposable
     public void MemoryPrompt_PreservesOldSummaryAndSimulationBoundary()
     {
         string prompt = ReplicaChatMemory.BuildSummaryPrompt("unresolved: project",
-            new List<(long Id, string Role, string Content)> { (2, "user", "what about that project?") });
+            new List<(long Id, string Role, string Content)> { (2, "user", "what about that project?") }, out long through);
 
         Assert.Contains("unresolved: project", prompt);
         Assert.Contains("what about that project?", prompt);
         Assert.Contains("not real-world evidence", prompt);
+        Assert.Equal(2, through);
     }
 
     private void Seed(string person, string identity, string conversation, string kind)

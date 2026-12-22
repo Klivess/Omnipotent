@@ -53,6 +53,7 @@ namespace Omnipotent.Services.Omniscience
         // exceeding it returns "try again" instead of joining the back of the queue.
         private static readonly TimeSpan GateWaitBudget = TimeSpan.FromSeconds(3);
         private static readonly TimeSpan ColdBuildBudget = TimeSpan.FromSeconds(6);
+        private static readonly TimeSpan PersonsBuildBudget = TimeSpan.FromSeconds(20);
 
         /// <summary>Raised when a read cannot be served inside its deadline. Surfaces as 503.</summary>
         internal sealed class ReadBusyException : Exception
@@ -80,8 +81,27 @@ namespace Omnipotent.Services.Omniscience
             public string? Payload;
             public long ExpiresAtTicks;
             public Task<string>? InFlight;
+            public long LastUsedTicks;
         }
         private static readonly ConcurrentDictionary<string, CacheEntry> ResponseCache = new();
+
+        // Keys carry caller-supplied search text, so without a cap every distinct query kept its
+        // payload for the life of the process.
+        internal const int MaxCachedResponses = 200;
+        internal static int CachedResponseCount => ResponseCache.Count;
+
+        /// <summary>Drops the least recently used payloads once the cache is over its cap. Warm targets and running builds stay.</summary>
+        private static void TrimCache()
+        {
+            if (ResponseCache.Count <= MaxCachedResponses) return;
+            var oldest = ResponseCache
+                .Where(kv => kv.Value.InFlight == null && !WarmTargets.ContainsKey(kv.Key))
+                .Select(kv => (kv.Key, Used: Volatile.Read(ref kv.Value.LastUsedTicks)))
+                .OrderBy(x => x.Used)
+                .Take(ResponseCache.Count - MaxCachedResponses * 3 / 4)
+                .ToList();
+            foreach (var (key, _) in oldest) ResponseCache.TryRemove(key, out _);
+        }
 
         // Cached routes the background warmer keeps perpetually fresh. Keyed so a
         // service restart re-registering a route replaces (not duplicates) its target.
@@ -144,12 +164,15 @@ namespace Omnipotent.Services.Omniscience
             long nowTicks = DateTime.UtcNow.Ticks;
             if (ResponseCache.TryGetValue(cacheKey, out var hit) && hit.Payload != null && hit.ExpiresAtTicks > nowTicks)
             {
+                Volatile.Write(ref hit.LastUsedTicks, nowTicks);
                 return hit.Payload;
             }
+            if (hit == null) TrimCache();
 
             // Reserve / claim the in-flight slot under a per-entry lock to dedupe.
             var entry = ResponseCache.GetOrAdd(cacheKey, _ => new CacheEntry());
             Task<string> task;
+            Volatile.Write(ref entry.LastUsedTicks, nowTicks);
             lock (entry)
             {
                 if (entry.Payload != null && entry.ExpiresAtTicks > DateTime.UtcNow.Ticks)
@@ -196,7 +219,8 @@ namespace Omnipotent.Services.Omniscience
         // worker thread (Task.Run), then write the response on the original async path.
         // Use this for routes where caching is not appropriate (per-id detail lookups);
         // use GetOrComputeAsync for list/aggregate routes that re-run the same query.
-        internal static async Task GatedRead(UserRequest req, Func<string> buildPayload)
+        // A builder returning null means there is no such row: 404.
+        internal static async Task GatedRead(UserRequest req, Func<string?> buildPayload)
         {
             bool acquired;
             using (req.Trace?.Span("gate-wait"))
@@ -209,7 +233,7 @@ namespace Omnipotent.Services.Omniscience
                 return;
             }
 
-            string payload;
+            string? payload;
             try
             {
                 using (req.Trace?.Span("query"))
@@ -222,6 +246,11 @@ namespace Omnipotent.Services.Omniscience
                 // Released before writing the response: holding a scarce read slot while
                 // streaming bytes to a possibly-slow client wastes it on socket I/O.
                 ReadGate.Release();
+            }
+            if (payload == null)
+            {
+                await req.ReturnResponse("not found", code: HttpStatusCode.NotFound);
+                return;
             }
             await req.ReturnResponse(payload);
         }
@@ -289,11 +318,12 @@ namespace Omnipotent.Services.Omniscience
                 TimeSpan.FromSeconds(30), TimeSpan.FromMinutes(3), BuildOverviewPayload);
             RegisterWarmTarget("profile-targets", TimeSpan.FromSeconds(30), BuildProfileTargetsPayload);
 
+            var ct = service.LifetimeToken; // a restart starts its own warmer
             _ = Task.Run(async () =>
             {
                 // Tiny initial delay so we don't fight the rest of service start-up.
-                try { await Task.Delay(TimeSpan.FromSeconds(2)); } catch { }
-                while (true)
+                try { await Task.Delay(TimeSpan.FromSeconds(2), ct); } catch { }
+                while (!ct.IsCancellationRequested)
                 {
                     // Only rebuild targets that have actually expired. The old loop swept
                     // every target every pass; on a large DB one sweep outlasts the sweep
@@ -312,7 +342,7 @@ namespace Omnipotent.Services.Omniscience
                     }
                     // Refresh interval slightly under the shortest TTL we warm (sources=15s)
                     // so the cache is always pre-populated before it can expire.
-                    try { await Task.Delay(TimeSpan.FromSeconds(10)); } catch { break; }
+                    try { await Task.Delay(TimeSpan.FromSeconds(10), ct); } catch { break; }
                 }
             });
         }
@@ -388,7 +418,7 @@ namespace Omnipotent.Services.Omniscience
                         await req.ReturnResponse("sourceId required", code: HttpStatusCode.BadRequest);
                         return;
                     }
-                    await service.Discord.RequestBackfillAsync(sourceId, CancellationToken.None);
+                    await service.Discord.RequestBackfillAsync(sourceId, service.LifetimeToken);
                     await req.ReturnResponse("{\"ok\":true}");
                 }
                 catch (Exception ex) { await Err(req, ex); }
@@ -427,16 +457,7 @@ namespace Omnipotent.Services.Omniscience
                         await req.ReturnResponse("personId required", code: HttpStatusCode.BadRequest);
                         return;
                     }
-                    await ReadGate.WaitAsync();
-                    JObject? dossier;
-                    try { dossier = await BuildDossier(personId); }
-                    finally { ReadGate.Release(); }
-                    if (dossier == null)
-                    {
-                        await req.ReturnResponse("not found", code: HttpStatusCode.NotFound);
-                        return;
-                    }
-                    await req.ReturnResponse(dossier.ToString(Formatting.None));
+                    await GatedRead(req, () => BuildDossier(personId)?.ToString(Formatting.None));
                 }
                 catch (Exception ex) { await Err(req, ex); }
             }, HttpMethod.Get, OmnisciencePerms.PersonsRead);
@@ -545,40 +566,21 @@ namespace Omnipotent.Services.Omniscience
                         await req.ReturnResponse("keep_person_id and merge_person_id required and distinct", code: HttpStatusCode.BadRequest);
                         return;
                     }
+                    string? refused;
                     await service.Db.WriteLock.WaitAsync();
                     try
                     {
                         using var conn = service.Db.Open();
                         using var tx = conn.BeginTransaction();
-                        long mergeNow = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-                        using var c1 = conn.CreateCommand();
-                        c1.Transaction = tx;
-                        c1.CommandText = "UPDATE platform_identities SET person_id=$keep WHERE person_id=$drop";
-                        c1.Parameters.AddWithValue("$keep", keep);
-                        c1.Parameters.AddWithValue("$drop", drop);
-                        c1.ExecuteNonQuery();
-
-                        using var c2 = conn.CreateCommand();
-                        c2.Transaction = tx;
-                        c2.CommandText = "UPDATE persons SET merged_into_person_id=$keep, updated_at=$now WHERE person_id=$drop";
-                        c2.Parameters.AddWithValue("$keep", keep);
-                        c2.Parameters.AddWithValue("$drop", drop);
-                        c2.Parameters.AddWithValue("$now", mergeNow);
-                        c2.ExecuteNonQuery();
-
-                        // Drop old person_statistics for the deprecated id (we'll recompute on the kept id).
-                        using var c3 = conn.CreateCommand();
-                        c3.Transaction = tx;
-                        c3.CommandText = "DELETE FROM person_statistics WHERE person_id=$drop";
-                        c3.Parameters.AddWithValue("$drop", drop);
-                        c3.ExecuteNonQuery();
-
-                        Analytics.ActivitySummaryStore.RebuildPerson(conn, tx, keep, mergeNow);
-                        Analytics.ActivitySummaryStore.RebuildPerson(conn, tx, drop, mergeNow);
-
-                        tx.Commit();
+                        refused = MergePersons(conn, tx, keep, drop, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+                        if (refused == null) tx.Commit();
                     }
                     finally { service.Db.WriteLock.Release(); }
+                    if (refused != null)
+                    {
+                        await req.ReturnResponse(JsonConvert.SerializeObject(new { ok = false, error = refused }), code: HttpStatusCode.Conflict);
+                        return;
+                    }
                     InvalidateCachePrefix("persons|");
                     InvalidateCachePrefix("profile-targets");
                     InvalidateCachePrefix("stats/overview");
@@ -777,10 +779,39 @@ namespace Omnipotent.Services.Omniscience
             return service.Scheduler.GetProfileTargetsJson().ToString(Formatting.None);
         }
 
+        /// <summary>Every person id named in this person's social graph and mention affinity, read once from their own two rows.</summary>
+        private static HashSet<string> LoadRelatedPersonIds(SqliteConnection conn, string personId)
+        {
+            var ids = new HashSet<string>(StringComparer.Ordinal);
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT payload_json FROM person_statistics WHERE person_id=$p AND module_name IN ('social_graph','mention_affinity')";
+            cmd.Parameters.AddWithValue("$p", personId);
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                try
+                {
+                    foreach (var id in JObject.Parse(r.GetString(0)).Descendants().OfType<JProperty>().Where(x => x.Name == "person_id"))
+                        if (id.Value.Type == JTokenType.String) ids.Add((string)id.Value!);
+                }
+                catch (JsonException) { /* an unreadable payload relates to nobody */ }
+            }
+            return ids;
+        }
+
         private string BuildPersonsPayload(string? search, string? platform, string? relatedTo, int limit, int offset)
         {
-            var rows = new List<JObject>();
             using var conn = service.Db.Open();
+            // A caller gives up after ColdBuildBudget but the build keeps its ReadGate slot, so the build has a
+            // deadline of its own. Declared after conn: the registration ends before the connection is pooled again.
+            using var deadline = new CancellationTokenSource(PersonsBuildBudget);
+            using var stop = deadline.Token.Register(() => { if (conn.Handle is { } h) SQLitePCL.raw.sqlite3_interrupt(h); });
+            return BuildPersonsPayload(conn, search, platform, relatedTo, limit, offset);
+        }
+
+        internal static string BuildPersonsPayload(SqliteConnection conn, string? search, string? platform, string? relatedTo, int limit, int offset)
+        {
+            var rows = new List<JObject>();
             using var cmd = conn.CreateCommand();
             var where = new List<string> { "p.merged_into_person_id IS NULL" };
             if (!string.IsNullOrWhiteSpace(search))
@@ -789,7 +820,6 @@ namespace Omnipotent.Services.Omniscience
                     p.display_name LIKE $s
                     OR EXISTS (SELECT 1 FROM platform_identities pi WHERE pi.person_id=p.person_id AND (pi.platform_username LIKE $s OR pi.display_name LIKE $s))
                     OR EXISTS (SELECT 1 FROM identity_alt_names an JOIN platform_identities pi ON pi.identity_id=an.identity_id WHERE pi.person_id=p.person_id AND an.alt_name LIKE $s)
-                    OR EXISTS (SELECT 1 FROM person_statistics ps WHERE ps.person_id=p.person_id AND ps.module_name IN ('social_graph','mention_affinity') AND ps.payload_json LIKE $s)
                 )");
                 cmd.Parameters.AddWithValue("$s", "%" + search + "%");
             }
@@ -800,17 +830,13 @@ namespace Omnipotent.Services.Omniscience
             }
             if (!string.IsNullOrWhiteSpace(relatedTo))
             {
-                where.Add(@"EXISTS (
-                    SELECT 1 FROM person_statistics ps
-                    WHERE ps.person_id=$rel
-                      AND ps.module_name IN ('social_graph','mention_affinity')
-                      AND ps.payload_json LIKE '%' || p.person_id || '%')");
-                cmd.Parameters.AddWithValue("$rel", relatedTo);
+                where.Add("p.person_id IN (SELECT value FROM json_each($rel))");
+                cmd.Parameters.AddWithValue("$rel", new JArray(LoadRelatedPersonIds(conn, relatedTo)).ToString(Formatting.None));
             }
             // tier + completeness (from the deduction_summary stat) power the directory's
             // badges; COALESCE keeps it working on a pre-v5/v8 database.
             cmd.CommandText = $@"SELECT p.person_id, p.display_name, p.created_at, p.updated_at,
-                    COALESCE(mc.msg_count, 0) AS msg_count,
+                    COALESCE(mc.message_count, 0) AS msg_count,
                     (SELECT GROUP_CONCAT(platform || ':' || COALESCE(platform_username,''), '|') FROM platform_identities WHERE person_id=p.person_id) AS handles,
                     (SELECT json_group_array(json_object('platform', platform, 'username', platform_username, 'display_name', display_name)) FROM platform_identities WHERE person_id=p.person_id) AS idents_json,
                     EXISTS(SELECT 1 FROM person_profile_targets t WHERE t.person_id=p.person_id AND t.enabled=1) AS profile_targeted,
@@ -851,13 +877,18 @@ namespace Omnipotent.Services.Omniscience
         private string BuildConversationsPayload(string? platform, string? kind, int limit)
         {
             using var conn = service.Db.Open();
+            return BuildConversationsPayload(conn, platform, kind, limit);
+        }
+
+        internal static string BuildConversationsPayload(SqliteConnection conn, string? platform, string? kind, int limit)
+        {
             using var cmd = conn.CreateCommand();
             var where = new List<string>();
             if (!string.IsNullOrWhiteSpace(platform)) { where.Add("c.platform=$pl"); cmd.Parameters.AddWithValue("$pl", platform); }
             if (!string.IsNullOrWhiteSpace(kind)) { where.Add("c.kind=$k"); cmd.Parameters.AddWithValue("$k", kind); }
             string whereSql = where.Count == 0 ? "" : "WHERE " + string.Join(" AND ", where);
             cmd.CommandText = $@"SELECT c.conversation_id, c.platform, c.kind, c.guild_name, c.title, c.first_seen, c.last_seen,
-                    COALESCE(mc.msg_count, 0) AS msg_count
+                    COALESCE(mc.message_count, 0) AS msg_count
                 FROM conversations c
                 LEFT JOIN conversation_message_counts mc ON mc.conversation_id = c.conversation_id
                 {whereSql}
@@ -881,7 +912,7 @@ namespace Omnipotent.Services.Omniscience
         }
 
         // ── helpers ──
-        private async Task<JObject?> BuildDossier(string personId)
+        private JObject? BuildDossier(string personId)
         {
             using var conn = service.Db.Open();
 
@@ -999,18 +1030,77 @@ namespace Omnipotent.Services.Omniscience
                     personObj["alt_names"] = arr;
                 }
 
-                // message volume
-                using (var cmd5 = conn.CreateCommand())
-                {
-                    cmd5.CommandText = @"SELECT COUNT(*) FROM messages m
-                        JOIN platform_identities pi ON pi.identity_id=m.author_identity_id
-                        WHERE pi.person_id=$p OR pi.person_id IN (SELECT person_id FROM persons WHERE merged_into_person_id=$p)";
-                    cmd5.Parameters.AddWithValue("$p", personId);
-                    personObj["message_count"] = Convert.ToInt32(cmd5.ExecuteScalar());
-                }
+                personObj["message_count"] = CountMessages(conn, personId);
 
                 return personObj;
             }
+        }
+
+        /// <summary>
+        /// The person's message total from the summaries every ingest keeps exact. Counting their rows in
+        /// messages took as long as their history is long; that stays only until the one-off backfill has run.
+        /// </summary>
+        internal static long CountMessages(SqliteConnection conn, string personId)
+        {
+            using var ready = conn.CreateCommand();
+            ready.CommandText = "SELECT 1 FROM omniscience_meta WHERE key=$k";
+            ready.Parameters.AddWithValue("$k", Analytics.ActivitySummaryStore.BackfillMetaKey);
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = ready.ExecuteScalar() != null
+                ? @"SELECT COALESCE(SUM(message_count),0) FROM person_message_counts
+                    WHERE person_id=$p OR person_id IN (SELECT person_id FROM persons WHERE merged_into_person_id=$p)"
+                : @"SELECT COUNT(*) FROM messages m
+                    JOIN platform_identities pi ON pi.identity_id=m.author_identity_id
+                    WHERE pi.person_id=$p OR pi.person_id IN (SELECT person_id FROM persons WHERE merged_into_person_id=$p)";
+            cmd.Parameters.AddWithValue("$p", personId);
+            return Convert.ToInt64(cmd.ExecuteScalar());
+        }
+
+        /// <summary>
+        /// Moves <paramref name="drop"/> into <paramref name="keep"/> inside the caller's write transaction.
+        /// Returns why it was refused, or null when merged. Both must be live people: merging into someone who
+        /// is already merged away left the two pointing at each other, and every read hides merged people.
+        /// </summary>
+        internal static string? MergePersons(SqliteConnection conn, SqliteTransaction tx, string keep, string drop, long now)
+        {
+            if (keep == drop) return "A person cannot be merged into themselves.";
+            bool? Merged(string id)
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = "SELECT merged_into_person_id IS NOT NULL FROM persons WHERE person_id=$p";
+                cmd.Parameters.AddWithValue("$p", id);
+                return cmd.ExecuteScalar() is { } v and not DBNull ? Convert.ToInt64(v) != 0 : null;
+            }
+            switch (Merged(keep))
+            {
+                case null: return "The person to keep does not exist.";
+                case true: return "The person to keep has already been merged into someone else. Reload and merge into that person.";
+            }
+            switch (Merged(drop))
+            {
+                case null: return "The person to merge does not exist.";
+                case true: return "The person to merge has already been merged into someone else.";
+            }
+
+            void Exec(string sql)
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = sql;
+                cmd.Parameters.AddWithValue("$keep", keep);
+                cmd.Parameters.AddWithValue("$drop", drop);
+                cmd.Parameters.AddWithValue("$now", now);
+                cmd.ExecuteNonQuery();
+            }
+            Exec("UPDATE platform_identities SET person_id=$keep WHERE person_id=$drop");
+            // People merged into drop earlier follow it: reads resolve one step only.
+            Exec("UPDATE persons SET merged_into_person_id=$keep, updated_at=$now WHERE person_id=$drop OR merged_into_person_id=$drop");
+            // Drop old person_statistics for the deprecated id (we'll recompute on the kept id).
+            Exec("DELETE FROM person_statistics WHERE person_id=$drop");
+            Analytics.ActivitySummaryStore.RebuildPerson(conn, tx, keep, now);
+            Analytics.ActivitySummaryStore.RebuildPerson(conn, tx, drop, now);
+            return null;
         }
 
         private static async Task Err(UserRequest req, Exception ex)
