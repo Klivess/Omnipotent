@@ -122,6 +122,12 @@ namespace Omnipotent.Services.OmniGram.Engine
         private readonly OmniGramMediaTools media;
         private readonly string libraryRoot;
         private readonly ConcurrentDictionary<string, double?> durations = new(StringComparer.Ordinal);
+        // The account page polls Runway and asks for each preview by key: both would otherwise list the folder
+        // (and stat every reel) on every request.
+        private readonly ConcurrentDictionary<string, (DateTime At, List<FileInfo> Files)> folderListings = new(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<string, (DateTime At, string Signature, int Eligible, List<ContentCandidate> Next)> runways = new(StringComparer.Ordinal);
+        private static readonly TimeSpan FolderListingFor = TimeSpan.FromSeconds(30);
+        private static readonly TimeSpan RunwayFor = TimeSpan.FromMinutes(2);
 
         public OmniGramContentSources(IReelCatalog catalog, OmniGramMediaTools media, string libraryRoot)
         {
@@ -191,6 +197,17 @@ namespace Omnipotent.Services.OmniGram.Engine
                     Views = reel.Views, Likes = reel.Likes, CreatedUtc = reel.CreatedUtc,
                 };
             }
+            if (key.StartsWith("lib:", StringComparison.Ordinal))
+            {
+                if (strategy.Source != ContentSourceKind.Library) return null;
+                string name = key[4..];
+                if (name.Length == 0 || name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 || name is "." or "..") return null;
+                var file = new FileInfo(Path.Combine(LibraryDirectoryFor(accountId), name));
+                if (file.Exists && OmniGramMediaTools.IsSupported(file.Name) && LibraryKey(file.Name) == key)
+                    return LibraryCandidate(file);
+            }
+            if (key.StartsWith("file:", StringComparison.Ordinal))
+                return strategy.Source == ContentSourceKind.Folder ? FolderCandidates(strategy.Folder, none).FirstOrDefault(c => c.Key == key) : null;
             return Enumerate(strategy, accountId, none, nowUtc).FirstOrDefault(c => c.Key == key);
         }
 
@@ -254,8 +271,16 @@ namespace Omnipotent.Services.OmniGram.Engine
         /// <summary>How much eligible content is left (cheap: no probing), plus the next few in line.</summary>
         public (int Eligible, List<ContentCandidate> Next) Runway(OmniGramStrategy strategy, string accountId, IReadOnlySet<string> excluded, DateTime nowUtc, int preview = 12)
         {
+            // Reused for a couple of minutes unless the strategy or the excluded set changed (planning adds to it).
+            // A library is one flat folder the owner edits from the same page, so it is always read as it is now.
+            bool reuse = strategy.Source != ContentSourceKind.Library;
+            string signature = Newtonsoft.Json.JsonConvert.SerializeObject(strategy) + "|" + excluded.Count + "|" + preview;
+            if (reuse && runways.TryGetValue(accountId, out var cached) && cached.Signature == signature && DateTime.UtcNow - cached.At < RunwayFor)
+                return (cached.Eligible, cached.Next.ToList());
             var all = Enumerate(strategy, accountId, excluded, nowUtc).Where(c => File.Exists(c.FilePath)).ToList();
-            return (all.Count, all.Take(preview).ToList());
+            var next = all.Take(preview).ToList();
+            if (reuse) runways[accountId] = (DateTime.UtcNow, signature, all.Count, next);
+            return (all.Count, next.ToList());
         }
 
         private IEnumerable<ContentCandidate> Enumerate(OmniGramStrategy strategy, string accountId, IReadOnlySet<string> excluded, DateTime nowUtc)
@@ -319,21 +344,34 @@ namespace Omnipotent.Services.OmniGram.Engine
             return Math.Log10(r.Views + 1) + 0.6 * Math.Log10(r.Likes + 1) + 0.2 * Math.Log10(r.Comments + 1) - ageDays / 45.0;
         }
 
-        private IEnumerable<ContentCandidate> FromFolder(FolderContentSettings folder, IReadOnlySet<string> excluded)
+        private IEnumerable<ContentCandidate> FromFolder(FolderContentSettings folder, IReadOnlySet<string> excluded) =>
+            Order(FolderCandidates(folder, excluded), folder.Pick == ContentPick.Best ? ContentPick.Newest : folder.Pick);
+
+        /// <summary>The folder's eligible files, unordered.</summary>
+        private IEnumerable<ContentCandidate> FolderCandidates(FolderContentSettings folder, IReadOnlySet<string> excluded)
         {
             if (string.IsNullOrWhiteSpace(folder.Path) || !Directory.Exists(folder.Path)) return Enumerable.Empty<ContentCandidate>();
-            IEnumerable<FileInfo> files;
-            try
+            List<FileInfo> files;
+            string listingKey = (folder.IncludeSubfolders ? "all|" : "top|") + folder.Path;
+            if (folderListings.TryGetValue(listingKey, out var listing) && DateTime.UtcNow - listing.At < FolderListingFor)
             {
-                files = new DirectoryInfo(folder.Path)
-                    .EnumerateFiles("*", folder.IncludeSubfolders ? SearchOption.AllDirectories : SearchOption.TopDirectoryOnly)
-                    .ToList();
+                files = listing.Files;
             }
-            catch
+            else
             {
-                return Enumerable.Empty<ContentCandidate>();
+                try
+                {
+                    files = new DirectoryInfo(folder.Path)
+                        .EnumerateFiles("*", folder.IncludeSubfolders ? SearchOption.AllDirectories : SearchOption.TopDirectoryOnly)
+                        .ToList();
+                }
+                catch
+                {
+                    return Enumerable.Empty<ContentCandidate>();
+                }
+                folderListings[listingKey] = (DateTime.UtcNow, files);
             }
-            var eligible = files.Where(f =>
+            return files.Where(f =>
                     (folder.Videos && OmniGramMediaTools.IsVideo(f.Name)) || (folder.Images && OmniGramMediaTools.IsImage(f.Name)))
                 .Where(f => !excluded.Contains(FileKey(f)))
                 .Select(f => new ContentCandidate
@@ -346,7 +384,6 @@ namespace Omnipotent.Services.OmniGram.Engine
                     CreatedUtc = f.LastWriteTimeUtc,
                     Score = f.LastWriteTimeUtc.Ticks,
                 });
-            return Order(eligible, folder.Pick == ContentPick.Best ? ContentPick.Newest : folder.Pick);
         }
 
         private IEnumerable<ContentCandidate> FromLibrary(string accountId, IReadOnlySet<string> excluded)
@@ -357,17 +394,19 @@ namespace Omnipotent.Services.OmniGram.Engine
                 .Where(f => OmniGramMediaTools.IsSupported(f.Name))
                 .Where(f => !excluded.Contains(LibraryKey(f.Name)))
                 .OrderBy(f => f.CreationTimeUtc) // first in, first out
-                .Select(f => new ContentCandidate
-                {
-                    Key = LibraryKey(f.Name),
-                    Source = ContentSourceKind.Library,
-                    IsVideo = OmniGramMediaTools.IsVideo(f.Name),
-                    FilePath = f.FullName,
-                    Origin = "library",
-                    CreatedUtc = f.CreationTimeUtc,
-                })
+                .Select(LibraryCandidate)
                 .ToList();
         }
+
+        private static ContentCandidate LibraryCandidate(FileInfo f) => new()
+        {
+            Key = LibraryKey(f.Name),
+            Source = ContentSourceKind.Library,
+            IsVideo = OmniGramMediaTools.IsVideo(f.Name),
+            FilePath = f.FullName,
+            Origin = "library",
+            CreatedUtc = f.CreationTimeUtc,
+        };
 
         private static IEnumerable<ContentCandidate> Order(IEnumerable<ContentCandidate> items, ContentPick pick) => pick switch
         {

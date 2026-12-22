@@ -548,6 +548,9 @@ namespace Omnipotent.Services.OmniGram.Engine
             catch (OperationCanceledException)
             {
                 try { process.Kill(entireProcessTree: true); } catch { }
+                // The caller gave up (shutdown, request deadline): that says nothing about the file, so it must
+                // not come back as "unreadable" and get good content rejected.
+                ct.ThrowIfCancellationRequested();
                 return false;
             }
         }
