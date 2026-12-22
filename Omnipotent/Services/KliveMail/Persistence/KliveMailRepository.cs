@@ -180,7 +180,9 @@ namespace Omnipotent.Services.KliveMail.Persistence
 
         private static void AddDigestInsert(SqliteCommand cmd, string messageId, KliveMailDigest.Digest digest)
         {
-            cmd.CommandText = "INSERT OR REPLACE INTO message_digest(message_id,snippet,code,version) VALUES ($mid,$snippet,$code,$v)";
+            // An update keeps the sender check, which cannot be worked out again.
+            cmd.CommandText = @"INSERT INTO message_digest(message_id,snippet,code,version) VALUES ($mid,$snippet,$code,$v)
+                ON CONFLICT(message_id) DO UPDATE SET snippet = excluded.snippet, code = excluded.code, version = excluded.version";
             cmd.Parameters.AddWithValue("$mid", messageId);
             cmd.Parameters.AddWithValue("$snippet", digest.Snippet);
             cmd.Parameters.AddWithValue("$code", (object?)digest.Code ?? DBNull.Value);
@@ -199,7 +201,7 @@ namespace Omnipotent.Services.KliveMail.Persistence
         // Columns every list returns, in MapSummary's order. The flags and the id come from the
         // index the query names, the rest from the row's first page; the preview from the digest.
         private const string SummaryColumns =
-            "m.id,m.to_address,m.from_address,m.from_name,m.subject,m.received_utc,m.date_utc,m.thread_id,m.has_attachments,m.is_read,d.snippet,d.code";
+            "m.id,m.to_address,m.from_address,m.from_name,m.subject,m.received_utc,m.date_utc,m.thread_id,m.has_attachments,m.is_read,d.snippet,d.code,d.sender_check";
 
         /// <summary>The SQL a list query runs; public so the cost tests can price exactly what ships.</summary>
         internal static string ListSql(MessageQuery q)
@@ -290,8 +292,9 @@ namespace Omnipotent.Services.KliveMail.Persistence
             await using (var cmd = conn.CreateCommand())
             {
                 cmd.CommandText = @"SELECT m.id,m.to_address,m.from_address,m.from_name,m.subject,m.date_utc,m.received_utc,m.message_id,m.in_reply_to,m.references_raw,m.thread_id,
-                        coalesce(m.body_text,b.body_text),coalesce(m.body_html,b.body_html),m.has_attachments,m.raw_size,m.is_read,m.is_deleted
-                    FROM messages m LEFT JOIN messages b ON b.id = m.body_of WHERE m.id = $id";
+                        coalesce(m.body_text,b.body_text),coalesce(m.body_html,b.body_html),m.has_attachments,m.raw_size,m.is_read,m.is_deleted,d.sender_check,d.sender_detail
+                    FROM messages m LEFT JOIN messages b ON b.id = m.body_of
+                    LEFT JOIN message_digest d ON d.message_id = m.id WHERE m.id = $id";
                 cmd.Parameters.AddWithValue("$id", id);
                 await using var reader = await cmd.ExecuteReaderAsync(ct);
                 if (await reader.ReadAsync(ct)) msg = MapMessage(reader);
@@ -409,6 +412,21 @@ namespace Omnipotent.Services.KliveMail.Persistence
             }, ct);
             if (rows > 0) Changed();
             return rows;
+        }
+
+        /// <summary>Records the sender check of one delivery (one row per recipient).</summary>
+        public async Task SetSenderCheckAsync(IReadOnlyList<string> ids, string verdict, string detail, CancellationToken ct = default)
+        {
+            await db.WithWriteLockAsync(async conn =>
+            {
+                await using var cmd = conn.CreateCommand();
+                for (int i = 0; i < ids.Count; i++) cmd.Parameters.AddWithValue("$i" + i, ids[i]);
+                cmd.CommandText = $"UPDATE message_digest SET sender_check = $verdict, sender_detail = $detail WHERE message_id IN ({string.Join(",", ids.Select((_, i) => "$i" + i))})";
+                cmd.Parameters.AddWithValue("$verdict", verdict);
+                cmd.Parameters.AddWithValue("$detail", detail);
+                await cmd.ExecuteNonQueryAsync(ct);
+            }, ct);
+            Changed();
         }
 
         /// <summary>Marks every unread message read, in one mailbox or (null) everywhere; returns how many changed.</summary>
@@ -856,7 +874,8 @@ namespace Omnipotent.Services.KliveMail.Persistence
             HasAttachments = r.GetInt32(8) != 0,
             IsRead = r.GetInt32(9) != 0,
             Snippet = r.IsDBNull(10) ? "" : r.GetString(10),
-            Code = r.IsDBNull(11) ? null : r.GetString(11)
+            Code = r.IsDBNull(11) ? null : r.GetString(11),
+            SenderCheck = r.IsDBNull(12) ? null : r.GetString(12)
         };
 
         private static StoredMessage MapMessage(SqliteDataReader r) => new()
@@ -877,7 +896,9 @@ namespace Omnipotent.Services.KliveMail.Persistence
             HasAttachments = r.GetInt32(13) != 0,
             RawSize = r.GetInt64(14),
             IsRead = r.GetInt32(15) != 0,
-            IsDeleted = r.GetInt32(16) != 0
+            IsDeleted = r.GetInt32(16) != 0,
+            SenderCheck = r.IsDBNull(17) ? null : r.GetString(17),
+            SenderCheckDetail = r.IsDBNull(18) ? null : r.GetString(18)
         };
 
         private static StoredAttachment MapAttachment(SqliteDataReader r) => new()

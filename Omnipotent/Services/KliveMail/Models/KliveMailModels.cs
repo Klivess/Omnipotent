@@ -20,6 +20,9 @@ namespace Omnipotent.Services.KliveMail.Models
         public long RawSize { get; set; }
         public bool IsRead { get; set; }
         public bool IsDeleted { get; set; }
+        /// <summary>Whether SPF or DKIM confirms the From domain (KliveMailSenderTrust); null until checked.</summary>
+        public string? SenderCheck { get; set; }
+        public string? SenderCheckDetail { get; set; }
         public List<StoredAttachment> Attachments { get; set; } = new();
     }
 
@@ -51,6 +54,8 @@ namespace Omnipotent.Services.KliveMail.Models
         public string? Snippet { get; set; }
         /// <summary>The sign-in or verification code the message carries, if it has one (KliveMailDigest).</summary>
         public string? Code { get; set; }
+        /// <summary>Whether SPF or DKIM confirms the From domain (KliveMailSenderTrust); null until checked.</summary>
+        public string? SenderCheck { get; set; }
     }
 
     public sealed class MailboxInfo

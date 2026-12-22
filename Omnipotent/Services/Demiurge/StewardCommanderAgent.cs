@@ -397,12 +397,12 @@ Token budget: ${steward.TokenBudgetUsd:0.##}. Real-money budget: ${steward.Money
                         attachments = Arr(Str("Steward-relative file path, e.g. outputs/proposal.pdf"), "Optional attachments from the Steward volume (max 10)."),
                     }, "to", "subject", "body")),
 
-                Tool("klivemail_wait_for_code", "Block until a verification/OTP email arrives at a KliveMail inbox and return the code. Polls the live inbox for up to timeoutSeconds and extracts the first 4–8 digit code, ignoring mail older than this call. Use it right after clicking a site's 'send code'. If nothing arrives, the sending site likely never delivered (an external failure, not KliveMail).",
+                Tool("klivemail_wait_for_code", "Block until a verification/OTP email arrives at a KliveMail inbox and return the code. Polls the live inbox for up to timeoutSeconds and extracts the first 4–8 digit code, ignoring mail older than this call. Mail whose sender SPF or DKIM confirms comes back first; any other match about 20 s after it arrived, labelled as unverified. Use it right after clicking a site's 'send code'. If nothing arrives, the sending site likely never delivered (an external failure, not KliveMail).",
                     Obj(new
                     {
                         mailbox = Str("The @klive.dev inbox to watch (the signup email)."),
-                        purpose = Str("Stable purpose used at create_mailbox; lets an observed near-address mismatch atomically correct the canonical binding."),
-                        senderContains = Str("Optional filter: only consider mail whose sender or subject contains this (e.g. 'tiktok')."),
+                        purpose = Str("Stable purpose used at create_mailbox."),
+                        senderContains = Str("Optional filter: only consider mail whose From address contains this; best the site's mail domain (e.g. 'tiktok')."),
                         timeoutSeconds = Num("How long to wait (default 180, cap 600)."),
                         lookbackSeconds = Num("Also accept a code received shortly before this call (default 600, cap 3600), so a wake/tool rollover cannot hide fresh mail."),
                     }, "mailbox")),
