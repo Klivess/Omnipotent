@@ -64,6 +64,9 @@ namespace Omnipotent.Services.OmniTrader.Risk
         public decimal ProjectedGrossExposure { get; init; }
         public decimal ProjectedNetExposure { get; init; }
         public decimal ProjectedVenueExposure { get; init; }
+        /// <summary>The order only closes part or all of a position held at its venue and environment:
+        /// it cannot add exposure, so the controls that stop new exposure let it through.</summary>
+        public bool ReducesExposure { get; init; }
 
         public IEnumerable<RiskRuleResult> Failures => Rules.Where(r => r.Severity != RiskSeverity.Pass);
         public string Summary => Verdict == RiskVerdict.Approved
@@ -152,11 +155,38 @@ namespace Omnipotent.Services.OmniTrader.Risk
         public Dictionary<VenueId, decimal> ExposureByVenue { get; init; } = new();
         public Dictionary<string, decimal> DailyPnLByStrategy { get; init; } = new(StringComparer.OrdinalIgnoreCase);
         public Dictionary<string, int> OpenPositionsByStrategy { get; init; } = new(StringComparer.OrdinalIgnoreCase);
-        /// <summary>Free inventory per asset on the target venue — a spot sell can never exceed it.</summary>
+        /// <summary>Free inventory per asset with no venue breakdown. The engine uses it only when
+        /// <see cref="Accounts"/> is empty (a state built by hand, as in tests).</summary>
         public Dictionary<string, decimal> FreeInventory { get; init; } = new(StringComparer.OrdinalIgnoreCase);
         public decimal? AvailableFunds { get; init; }
+        /// <summary>
+        /// Free inventory and available funds per venue and environment (<see cref="AccountKey"/>). A
+        /// proposal is measured against its own account only: paper cash or a demo account's holdings
+        /// say nothing about what a live account can spend or sell.
+        /// </summary>
+        public Dictionary<string, RiskAccountState> Accounts { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+        /// <summary>Signed quantity held per <see cref="PositionKey"/>, from the internal book, for
+        /// telling an order that closes a position from one that opens or adds.</summary>
+        public Dictionary<string, decimal> HeldQuantity { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+        /// <summary>Rate from a currency (<see cref="CurrencyKey"/>) into the reporting currency, for
+        /// comparing funds in one currency with an order priced in another.</summary>
+        public Dictionary<string, decimal> RatesToReporting { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>A currency code in upper case. "GBp" is pence, which upper-casing alone would turn into pounds.</summary>
+        public static string CurrencyKey(string currency) => currency == "GBp" ? "GBX" : currency.ToUpperInvariant();
+        public static string AccountKey(VenueId venue, TradingEnvironment environment) => $"{venue}|{environment}";
+        public static string PositionKey(string instrumentId, VenueId venue, TradingEnvironment environment) => $"{instrumentId}|{venue}|{environment}";
 
         public decimal DrawdownPercent => PeakEquity > 0m ? (PeakEquity - Equity) / PeakEquity * 100m : 0m;
+    }
+
+    /// <summary>One venue account as the risk engine sees it.</summary>
+    public sealed class RiskAccountState
+    {
+        public Dictionary<string, decimal> FreeInventory { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+        /// <summary>Null when the venue does not report it; a reported 0 is 0.</summary>
+        public decimal? AvailableFunds { get; init; }
+        public string Currency { get; init; } = "USD";
     }
 
     /// <summary>Operational facts that gate automation independently of any single order.</summary>

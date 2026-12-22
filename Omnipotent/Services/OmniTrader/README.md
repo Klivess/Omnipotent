@@ -825,6 +825,10 @@ whatever account name an order carried.
 including free inventory per asset (quantity minus reserved) and available funds. An unreachable venue
 contributes no free inventory, which fails safe.
 
+The drawdown peak is stored with the holdings it was measured against. After a start, a stored holding
+the ledger has not read again yet makes the valuation incomplete and drawdown unmeasured until its venue
+answers: listed, it waits to be adopted; not listed, it counts as moved out and the peak is scaled with it.
+
 FX is derived from the venues' own crypto pairs (a BTC cross) rather than requiring another data
 provider; an unresolvable rate returns 1 and records its source as `identity` rather than silently
 distorting the total.

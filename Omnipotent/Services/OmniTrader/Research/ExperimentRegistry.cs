@@ -16,6 +16,10 @@ namespace Omnipotent.Services.OmniTrader.Research
         public required string Id { get; init; }
         public required string Name { get; set; }
         public required string StrategyClass { get; init; }
+        /// <summary>The registered version the attached backtest tested: the one its class pins ("@v3"),
+        /// or for an unpinned class the newest that existed when the job was queued. Null when that is
+        /// no registered version, and then it is evidence for none.</summary>
+        public int? StrategyVersion { get; set; }
         public string Hypothesis { get; set; } = "";
         public ExperimentStatus Status { get; set; } = ExperimentStatus.Draft;
         public DateTime CreatedUtc { get; init; } = DateTime.UtcNow;
@@ -112,16 +116,33 @@ namespace Omnipotent.Services.OmniTrader.Research
             return experiment;
         }
 
-        /// <summary>Attach a backtest job and fold its headline metrics into the experiment's results.</summary>
+        /// <summary>Attach a backtest job and fold its headline metrics into the experiment's results.
+        /// Only a backtest of the experiment's own strategy counts as its evidence.</summary>
         public async Task<Experiment?> AttachJobAsync(string experimentId, string jobId, CancellationToken ct = default)
         {
             var experiment = await repo.GetAsync(experimentId, ct);
             if (experiment == null) return null;
-            if (!experiment.JobIds.Contains(jobId)) experiment.JobIds.Add(jobId);
 
             var job = await backtests.GetAsync(jobId, ct);
+            if (job != null && !string.Equals(ClassKey(job.StrategyClass), ClassKey(experiment.StrategyClass), StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException(
+                    $"Backtest {jobId} ran {job.StrategyClass}, not {experiment.StrategyClass}; it cannot be evidence for this experiment.");
+            int? ran = job == null ? null : PinnedVersion(job.StrategyClass);
+            int? asked = PinnedVersion(experiment.StrategyClass);
+            if (job != null && asked != null && ran != asked)
+                throw new InvalidOperationException(
+                    $"Backtest {jobId} ran {job.StrategyClass}, not the version {experiment.StrategyClass} this experiment is about.");
+            if (!experiment.JobIds.Contains(jobId)) experiment.JobIds.Add(jobId);
+
             if (job?.Result is { } result)
             {
+                var registered = await versions.ListAsync(experiment.StrategyClass, ct);
+                // Versions registered under a pinned name are all of that one pinned strategy.
+                experiment.StrategyVersion = ran != null && asked == null
+                    ? registered.FirstOrDefault(v => v.Version == ran)?.Version
+                    : registered.Where(v => v.CreatedUtc <= job.QueuedUtc)
+                        .OrderByDescending(v => v.Version)
+                        .FirstOrDefault()?.Version;
                 experiment.Results["TotalPnLPercent"] = (double)result.TotalPnLPercent;
                 experiment.Results["SharpeRatio"] = (double)result.SharpeRatio;
                 experiment.Results["MaxDrawdownPercent"] = (double)result.MaxDrawdownPercent;
@@ -136,6 +157,20 @@ namespace Omnipotent.Services.OmniTrader.Research
             }
             await repo.UpsertAsync(experiment, ct);
             return experiment;
+        }
+
+        /// <summary>A strategy's identity without a Studio "@version" suffix.</summary>
+        private static string ClassKey(string strategyClass)
+        {
+            int at = strategyClass.IndexOf('@');
+            return (at >= 0 ? strategyClass[..at] : strategyClass).Trim();
+        }
+
+        /// <summary>The version a Studio class name pins ("studio:id@v3" is 3), or null.</summary>
+        private static int? PinnedVersion(string strategyClass)
+        {
+            int at = strategyClass.IndexOf("@v", StringComparison.OrdinalIgnoreCase);
+            return at >= 0 && int.TryParse(strategyClass[(at + 2)..].Trim(), out int version) ? version : null;
         }
 
         public async Task<Experiment?> UpdateAsync(string id, string? name, string? hypothesis, string? notes,
@@ -203,9 +238,11 @@ namespace Omnipotent.Services.OmniTrader.Research
                     : $"{current} → {requested} skips a rung; promote one level at a time."
             });
 
+            // Evidence is a completed experiment that tested this version, not any version of the class.
             var experiments = (await repo.ListAsync(500, ct))
                 .Where(e => string.Equals(e.StrategyClass, strategyClass, StringComparison.OrdinalIgnoreCase)
-                         && e.Status == ExperimentStatus.Complete)
+                         && e.Status == ExperimentStatus.Complete
+                         && e.StrategyVersion == version)
                 .ToList();
 
             bool hasEvidence = experiments.Count > 0;
@@ -214,8 +251,8 @@ namespace Omnipotent.Services.OmniTrader.Research
                 Name = "evidence.experiment",
                 Met = hasEvidence,
                 Detail = hasEvidence
-                    ? $"{experiments.Count} completed experiment(s) on record."
-                    : "No completed experiment documents this strategy's behaviour."
+                    ? $"{experiments.Count} completed experiment(s) of version {version} on record."
+                    : $"No completed experiment documents version {version} of this strategy."
             });
 
             // Anything touching real money needs measured results, not merely a completed run.
