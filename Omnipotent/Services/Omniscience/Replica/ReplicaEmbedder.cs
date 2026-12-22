@@ -14,23 +14,23 @@ namespace Omnipotent.Services.Omniscience.Replica
     /// retrieve topic-matched message exemplars at chat time.
     ///
     /// Model + vocab are auto-downloaded on first use into
-    /// SavedData/Omniscience/Replicas/_models/. SHA256-verified.
+    /// SavedData/Omniscience/Replicas/_models/, from one pinned revision, and are
+    /// loaded only if they are exactly the pinned files.
     ///
-    /// Single shared <see cref="InferenceSession"/> per service lifetime; calls
-    /// are serialised by an internal semaphore because the ORT CPU provider's
-    /// session is not safe under concurrent Run() in our usage pattern (we
-    /// rebuild input tensors per call).
+    /// One <see cref="InferenceSession"/> per instance, built once behind
+    /// <c>sessionGate</c>. Embedding calls are not serialised: ORT allows concurrent
+    /// Run() on a session, and every call builds its own input tensors.
     /// </summary>
     public class ReplicaEmbedder : IDisposable
     {
-        // Pinned model assets. Both files are part of the official sentence-transformers
-        // / all-MiniLM-L6-v2 release. URLs point at HuggingFace's CDN; SHA256s pin them.
-        private const string ModelUrl = "https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/resolve/main/onnx/model.onnx";
-        private const string VocabUrl = "https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/resolve/main/vocab.txt";
-        // Note: we do not hard-fail on hash mismatch (HF can republish); we only
-        // use it as a sanity log signal. If model integrity ever matters more,
-        // tighten this to a refusal.
-        private const string ModelExpectedSha256 = "c5b15d3a7e62f1bb04b13b8a4203d64bf8e3a2e5b3d05f7b6d0fd5b9c5c9c9c9"; // placeholder; real value logged on first download
+        // Pinned model assets from the official sentence-transformers/all-MiniLM-L6-v2 repository.
+        // A different model file would silently change every embedding, so anything else is refused.
+        private const string PinnedRevision = "1110a243fdf4706b3f48f1d95db1a4f5529b4d41";
+        private const string ModelUrl = "https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/resolve/" + PinnedRevision + "/onnx/model.onnx";
+        private const string VocabUrl = "https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/resolve/" + PinnedRevision + "/vocab.txt";
+        private const string ModelSha256 = "6fd5d72fe4589f189f8ebc006442dbb529bb7ce38f8082112682524616046452";
+        // The hub publishes a git blob id, not a SHA-256, for files it does not keep in LFS.
+        private const string VocabGitBlobId = "fb140275c155a9c7c5a3b3e0e77a9e839594a938";
 
         public const int EmbeddingDim = 384;
         public const int MaxTokens = 256; // MiniLM-L6 supports 512; we cap at 256 to keep batch latency low
@@ -40,6 +40,8 @@ namespace Omnipotent.Services.Omniscience.Replica
         private readonly HttpClient http;
         private readonly Action<string> log;
         private readonly SemaphoreSlim sessionGate = new(1, 1);
+        // Every instance in the process shares the files on disk, so only one may check or fetch them at a time.
+        private static readonly SemaphoreSlim assetGate = new(1, 1);
 
         private InferenceSession? session;
         private BertTokenizer? tokenizer;
@@ -56,7 +58,7 @@ namespace Omnipotent.Services.Omniscience.Replica
 
         /// <summary>
         /// Ensures the model + vocab are present locally and the InferenceSession
-        /// is built. Safe to call repeatedly; first call downloads (~25MB).
+        /// is built. Safe to call repeatedly; first call downloads (~90MB).
         /// </summary>
         public async Task EnsureReadyAsync(CancellationToken ct)
         {
@@ -66,17 +68,13 @@ namespace Omnipotent.Services.Omniscience.Replica
             {
                 if (session != null && tokenizer != null) return;
 
-                if (!File.Exists(modelPath))
+                await assetGate.WaitAsync(ct);
+                try
                 {
-                    log($"[ReplicaEmbedder] downloading MiniLM ONNX model to {modelPath} ...");
-                    await DownloadAsync(ModelUrl, modelPath, ct);
-                    log($"[ReplicaEmbedder] model downloaded ({new FileInfo(modelPath).Length / (1024 * 1024)} MB) sha256={Sha256(modelPath)}");
+                    await EnsureAssetAsync(http, ModelUrl, modelPath, Sha256, ModelSha256, log, ct);
+                    await EnsureAssetAsync(http, VocabUrl, vocabPath, GitBlobId, VocabGitBlobId, log, ct);
                 }
-                if (!File.Exists(vocabPath))
-                {
-                    log($"[ReplicaEmbedder] downloading MiniLM vocab to {vocabPath} ...");
-                    await DownloadAsync(VocabUrl, vocabPath, ct);
-                }
+                finally { assetGate.Release(); }
 
                 tokenizer = BertTokenizer.Create(vocabPath, new BertOptions
                 {
@@ -237,9 +235,23 @@ namespace Omnipotent.Services.Omniscience.Replica
             return vec;
         }
 
-        private async Task DownloadAsync(string url, string destination, CancellationToken ct)
+        /// <summary>
+        /// Leaves exactly the pinned file at <paramref name="path"/>: a missing or different file is fetched
+        /// again, and a download that is not the pinned file is deleted and refused.
+        /// </summary>
+        internal static async Task EnsureAssetAsync(HttpClient http, string url, string path,
+            Func<string, string> fingerprint, string expected, Action<string> log, CancellationToken ct)
         {
-            string tmp = destination + ".part";
+            string name = Path.GetFileName(path);
+            if (!File.Exists(path)) log($"[ReplicaEmbedder] downloading {name} ...");
+            else
+            {
+                string found = fingerprint(path);
+                if (found == expected) return;
+                log($"[ReplicaEmbedder] {name} on disk is not the pinned file (its hash is {found}); downloading the pinned one ...");
+            }
+
+            string tmp = path + ".part";
             using (var resp = await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct))
             {
                 resp.EnsureSuccessStatusCode();
@@ -247,15 +259,30 @@ namespace Omnipotent.Services.Omniscience.Replica
                 await using var dst = File.Create(tmp);
                 await src.CopyToAsync(dst, ct);
             }
-            if (File.Exists(destination)) File.Delete(destination);
-            File.Move(tmp, destination);
+            string got = fingerprint(tmp);
+            if (got != expected)
+            {
+                File.Delete(tmp);
+                throw new InvalidOperationException($"The downloaded {name} is not the pinned file (expected hash {expected}, got {got}); it was not loaded.");
+            }
+            File.Move(tmp, path, overwrite: true);
+            log($"[ReplicaEmbedder] {name} downloaded and verified ({new FileInfo(path).Length / 1024:N0} KB).");
         }
 
-        private static string Sha256(string path)
+        internal static string Sha256(string path)
         {
             using var sha = SHA256.Create();
             using var s = File.OpenRead(path);
             return Convert.ToHexString(sha.ComputeHash(s)).ToLowerInvariant();
+        }
+
+        internal static string GitBlobId(string path)
+        {
+            byte[] content = File.ReadAllBytes(path);
+            using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA1);
+            sha.AppendData(System.Text.Encoding.ASCII.GetBytes($"blob {content.Length}\0"));
+            sha.AppendData(content);
+            return Convert.ToHexString(sha.GetHashAndReset()).ToLowerInvariant();
         }
 
         public void Dispose()

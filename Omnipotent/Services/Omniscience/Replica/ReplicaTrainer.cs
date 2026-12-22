@@ -3,13 +3,14 @@ using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using Omnipotent.Services.KliveLLM;
 using Omnipotent.Services.Omniscience.Analytics;
+using System.Collections.Concurrent;
 using System.Net.Http;
 
 namespace Omnipotent.Services.Omniscience.Replica
 {
     /// <summary>
-    /// Trains a Replica for a single person. The pipeline runs as a single async
-    /// task (caller awaits it or fires-and-forgets); progress is persisted to
+    /// Trains a Replica for a single person. The pipeline runs as a single background
+    /// task, at most one per person; progress is persisted to
     /// <c>replica_training_jobs</c> and <c>OnProgress</c> fires for live UI updates.
     ///
     /// Stages:
@@ -19,13 +20,15 @@ namespace Omnipotent.Services.Omniscience.Replica
     ///   4. stylometric   – pick always-on top-30 (stimulus, reply) pairs that showcase voice
     ///   5. relational    – LLM-derived per-relation register shifts from social graph
     ///   6. forbidden     – static list of AI-isms; trainer just bakes the list into the dossier
-    ///   7. embedding     – local MiniLM embed of every message into replica_message_embeddings
+    ///   7. embedding     – local MiniLM embed of every message into the shared index (message_embeddings)
     /// </summary>
     public class ReplicaTrainer
     {
         private readonly Omniscience service;
         private readonly OmniscienceDb db;
-        private readonly HttpClient http;
+        // People being trained in this process → their job (0 until its row exists). This, not the job
+        // table, decides whether a training is under way: a row can outlive the process that wrote it.
+        private readonly ConcurrentDictionary<string, long> active = new(StringComparer.Ordinal);
 
         // Tunables — modest by default to keep first training under a few minutes on a typical corpus.
         private const int MaxMessagesForVoice = 140;
@@ -35,7 +38,6 @@ namespace Omnipotent.Services.Omniscience.Replica
         private const int MaxStylisticExemplars = 30;
         private const int MaxRelationsToProfile = 8;
         private const int MaxRelationSamples = 20;
-        private const int EmbeddingBatchSize = 32;
 
         // Static "AI-ism" patterns the persona must never use. The trainer just stores
         // them so chat-time critique/system prompt can apply them uniformly.
@@ -58,26 +60,92 @@ namespace Omnipotent.Services.Omniscience.Replica
         {
             this.service = service;
             this.db = db;
-            this.http = http;
         }
 
         /// <summary>
-        /// Public entry-point. Creates a job row, runs all stages, and returns the
-        /// jobId. On failure the job row is marked 'failed' and a notification row
-        /// is enqueued; the exception is also re-thrown so the caller can decide.
+        /// Creates the job row, starts the training in the background and returns the job's id,
+        /// or null when this person is already being trained.
         /// </summary>
-        public async Task<long> TrainAsync(string personId, CancellationToken ct)
+        public async Task<long?> TryStartTrainingAsync(string personId)
         {
-            long jobId = await CreateJobAsync(personId, ct);
-            await SetReplicaStatus(personId, ReplicaStatus.Training, null, ct);
-
+            if (!active.TryAdd(personId, 0)) return null;
+            long jobId;
             try
             {
+                jobId = await CreateJobAsync(personId, CancellationToken.None);
+                active[personId] = jobId;
+            }
+            catch
+            {
+                active.TryRemove(personId, out _);
+                throw;
+            }
+            _ = Task.Run(async () =>
+            {
+                try { await TrainAsync(personId, jobId, CancellationToken.None); }
+                catch (Exception ex) { _ = service.ServiceLogError(ex, $"[Replica] Could not record the outcome of training job {jobId}."); }
+                finally { active.TryRemove(personId, out _); }
+            });
+            return jobId;
+        }
+
+        /// <summary>The job training this person right now, if any.</summary>
+        public long? RunningJobId(string personId) =>
+            active.TryGetValue(personId, out long jobId) && jobId > 0 ? jobId : null;
+
+        /// <summary>
+        /// Run once at service start, before any training can start: jobs a previous process left unfinished
+        /// are failed, and a replica that still has a dossier can be used again.
+        /// </summary>
+        public async Task<int> RecoverInterruptedAsync(CancellationToken ct)
+        {
+            await db.WriteLock.WaitAsync(ct);
+            try
+            {
+                using var conn = db.Open();
+                using var tx = conn.BeginTransaction();
+                using var cmd = conn.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = $@"UPDATE replicas SET last_status_at=$t,
+                        status = {ServableOr("'failed'")},
+                        last_error = CASE WHEN status='failed' AND person_id NOT IN ({UnfinishedJobPeople}) THEN last_error ELSE $e END
+                    WHERE status='training' OR (status='failed' AND dossier_json IS NOT NULL) OR person_id IN ({UnfinishedJobPeople})";
+                cmd.Parameters.AddWithValue("$t", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+                cmd.Parameters.AddWithValue("$e", "Training was interrupted by a server restart.");
+                cmd.ExecuteNonQuery();
+                cmd.CommandText = @"UPDATE replica_training_jobs SET status='failed', finished_at=$t, error=$e
+                    WHERE status IN ('queued','running')";
+                int jobs = cmd.ExecuteNonQuery();
+                tx.Commit();
+                return jobs;
+            }
+            finally { db.WriteLock.Release(); }
+        }
+
+        private const string UnfinishedJobPeople = "SELECT person_id FROM replica_training_jobs WHERE status IN ('queued','running')";
+
+        // A replica with a dossier stays usable whatever its training does: the stored dossier is always a
+        // complete one, and chat serves only 'ready' and 'stale'.
+        private static string ServableOr(string otherwise) =>
+            $"CASE WHEN replicas.dossier_json IS NULL THEN {otherwise} WHEN replicas.status='stale' THEN 'stale' ELSE 'ready' END";
+
+        /// <summary>
+        /// Runs all stages. On failure the job row is marked 'failed', a notification row is
+        /// enqueued and Klives is told; it throws only if that could not be recorded.
+        /// </summary>
+        private async Task TrainAsync(string personId, long jobId, CancellationToken ct)
+        {
+            string displayName = "someone whose record could not be read";
+            try
+            {
+                await SetReplicaStatus(personId, ReplicaStatus.Training, null, ct);
+
                 // Resolve display name & handles up front; needed by every stage.
                 await UpdateStage(jobId, "loading_person", 1, "Loading person + identities", ct);
                 var person = await LoadPersonAsync(personId, ct);
                 if (person == null)
-                    throw new InvalidOperationException($"Person {personId} does not exist.");
+                    throw new InvalidOperationException("This person does not exist.");
+                displayName = person.DisplayName;
 
                 // Pull every message authored by this person (across all merged identities).
                 await UpdateStage(jobId, "loading_messages", 2, "Loading messages from corpus", ct);
@@ -153,7 +221,7 @@ namespace Omnipotent.Services.Omniscience.Replica
 
                 // ── Stage 7: embed every message ──
                 await UpdateStage(jobId, ReplicaStage.Embedding, 85, "Embedding messages", ct);
-                int embedded = await EmbedAllMessagesAsync(personId, allMessages, jobId, ct);
+                int embedded = await EmbedAllMessagesAsync(personId, jobId, ct);
 
                 // ── Finalise ──
                 await FinaliseJobAndReplicaAsync(personId, jobId, embedded, ct);
@@ -164,16 +232,14 @@ namespace Omnipotent.Services.Omniscience.Replica
                 }, ct);
                 _ = TryNotifyDiscordAsync(person.DisplayName, embedded, success: true, error: null);
                 FireProgress(jobId, personId, ReplicaStage.Done, 100, "Replica is ready.");
-                return jobId;
             }
             catch (Exception ex)
             {
-                await MarkJobFailedAsync(jobId, ex.Message, ct);
-                await SetReplicaStatus(personId, ReplicaStatus.Failed, ex.Message, ct);
-                await EnqueueNotificationAsync("replica_failed", personId, new JObject { ["error"] = ex.Message }, ct);
-                _ = TryNotifyDiscordAsync(personId, 0, success: false, error: ex.Message);
-                _ = service.ServiceLogError(ex, $"[Replica] Training failed for person {personId}.");
-                throw;
+                _ = service.ServiceLogError(ex, $"[Replica] Training failed for {displayName} ({personId}).");
+                _ = TryNotifyDiscordAsync(displayName, 0, success: false, error: ex.Message);
+                await MarkJobFailedAsync(jobId, ex.Message, CancellationToken.None);
+                await SetReplicaStatus(personId, ReplicaStatus.Failed, ex.Message, CancellationToken.None);
+                await EnqueueNotificationAsync("replica_failed", personId, new JObject { ["display_name"] = displayName, ["error"] = ex.Message }, CancellationToken.None);
             }
         }
 
@@ -393,78 +459,25 @@ namespace Omnipotent.Services.Omniscience.Replica
             return result;
         }
 
-        private async Task<int> EmbedAllMessagesAsync(string personId, List<MessageRow> allMessages, long jobId, CancellationToken ct)
+        private async Task<int> EmbedAllMessagesAsync(string personId, long jobId, CancellationToken ct)
         {
-            var toEmbed = allMessages
-                .Where(m => !string.IsNullOrWhiteSpace(m.Content) && m.Content!.Length >= 3)
-                .ToList();
-            if (toEmbed.Count == 0) return 0;
-
-            // The shared corpus-wide index (message_embeddings) may already hold most of
-            // these — only embed the gap.
-            var existing = new HashSet<string>();
-            using (var connCheck = db.Open())
+            int lastPct = 85;
+            int added = await service.SearchIndex.EnsurePersonEmbeddedAsync(personId, async (done, total) =>
             {
-                foreach (var chunk in toEmbed.Select(m => m.MessageId).Chunk(500))
-                {
-                    using var check = connCheck.CreateCommand();
-                    var names = chunk.Select((_, i) => "$m" + i).ToList();
-                    check.CommandText = $"SELECT message_id FROM message_embeddings WHERE message_id IN ({string.Join(",", names)})";
-                    for (int i = 0; i < chunk.Length; i++) check.Parameters.AddWithValue(names[i], chunk[i]);
-                    using var rr = check.ExecuteReader();
-                    while (rr.Read()) existing.Add(rr.GetString(0));
-                }
-            }
-            int alreadyEmbedded = existing.Count;
-            toEmbed = toEmbed.Where(m => !existing.Contains(m.MessageId)).ToList();
-            if (toEmbed.Count == 0)
-            {
-                await UpdateStage(jobId, ReplicaStage.Embedding, 98, $"All {alreadyEmbedded} messages already in shared index", ct);
-                return alreadyEmbedded;
-            }
+                int pct = EmbeddingProgressPct(done, total);
+                if (pct <= lastPct) return; // every stage update appends to the job's log
+                lastPct = pct;
+                await UpdateStage(jobId, ReplicaStage.Embedding, pct, $"Embedded {done:N0}/{total:N0}", ct);
+            }, ct);
 
-            using var embedder = new ReplicaEmbedder(http, msg => _ = service.ServiceLog(msg));
-            await embedder.EnsureReadyAsync(ct);
-
-            int totalEmbedded = 0;
-            int total = toEmbed.Count;
-            for (int start = 0; start < total; start += EmbeddingBatchSize)
-            {
-                ct.ThrowIfCancellationRequested();
-                int end = Math.Min(start + EmbeddingBatchSize, total);
-                var slice = toEmbed.GetRange(start, end - start);
-                var vecs = await embedder.EmbedBatchAsync(slice.Select(m => m.Content!).ToList(), ct);
-
-                await db.WriteLock.WaitAsync(ct);
-                try
-                {
-                    using var conn = db.Open();
-                    using var tx = conn.BeginTransaction();
-                    using var cmd = conn.CreateCommand();
-                    cmd.Transaction = tx;
-                    cmd.CommandText = @"INSERT OR REPLACE INTO message_embeddings(message_id, embedding, embedded_at)
-                        VALUES($m, $e, $t)";
-                    var pm = cmd.Parameters.Add("$m", SqliteType.Text);
-                    var pe = cmd.Parameters.Add("$e", SqliteType.Blob);
-                    var pt = cmd.Parameters.Add("$t", SqliteType.Integer);
-                    long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-                    for (int i = 0; i < slice.Count; i++)
-                    {
-                        pm.Value = slice[i].MessageId;
-                        pe.Value = ReplicaEmbedder.PackEmbedding(vecs[i]);
-                        pt.Value = now;
-                        cmd.ExecuteNonQuery();
-                    }
-                    tx.Commit();
-                }
-                finally { db.WriteLock.Release(); }
-
-                totalEmbedded += slice.Count;
-                int pct = 85 + (int)(13.0 * totalEmbedded / total); // 85 → 98
-                await UpdateStage(jobId, ReplicaStage.Embedding, pct, $"Embedded {totalEmbedded}/{total}", ct);
-            }
-            return totalEmbedded + alreadyEmbedded;
+            using var conn = db.Open();
+            int embedded = (int)ReplicaReadinessCounts.CountEmbeddings(conn, AnalyticHelpers.GetPersonIdentityIds(conn, personId)).Embedded;
+            if (added == 0)
+                await UpdateStage(jobId, ReplicaStage.Embedding, 98, $"All {embedded:N0} messages already in shared index", ct);
+            return embedded;
         }
+
+        internal static int EmbeddingProgressPct(int done, int total) => 85 + (int)(13.0 * done / Math.Max(1, total)); // 85 → 98
 
         // ── DB helpers ──
 
@@ -572,6 +585,7 @@ namespace Omnipotent.Services.Omniscience.Replica
             finally { db.WriteLock.Release(); }
         }
 
+        /// <summary>Records a training state, except that a replica with a dossier keeps being served.</summary>
         private async Task SetReplicaStatus(string personId, string status, string? error, CancellationToken ct)
         {
             await db.WriteLock.WaitAsync(ct);
@@ -579,9 +593,9 @@ namespace Omnipotent.Services.Omniscience.Replica
             {
                 using var conn = db.Open();
                 using var cmd = conn.CreateCommand();
-                cmd.CommandText = @"INSERT INTO replicas(person_id, status, last_status_at, last_error)
+                cmd.CommandText = $@"INSERT INTO replicas(person_id, status, last_status_at, last_error)
                     VALUES($p, $s, $t, $e)
-                    ON CONFLICT(person_id) DO UPDATE SET status=excluded.status, last_status_at=excluded.last_status_at, last_error=excluded.last_error";
+                    ON CONFLICT(person_id) DO UPDATE SET status={ServableOr("excluded.status")}, last_status_at=excluded.last_status_at, last_error=excluded.last_error";
                 cmd.Parameters.AddWithValue("$p", personId);
                 cmd.Parameters.AddWithValue("$s", status);
                 cmd.Parameters.AddWithValue("$t", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());

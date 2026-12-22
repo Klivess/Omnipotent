@@ -24,6 +24,7 @@ namespace Omnipotent.Services.Omniscience.Scheduling
 
         private const string ReactionCursorKey = "reaction_backfill_cursor";
         private const string ReactionDoneKey = "reaction_backfill_done";
+        private const int PruneBatchSize = 2000;
 
         public MaintenanceJobs(Omniscience service, OmniscienceDb db, OcrService ocr)
         {
@@ -151,20 +152,53 @@ namespace Omnipotent.Services.Omniscience.Scheduling
         {
             int retentionDays = Math.Clamp(await service.GetIntOmniSetting("OmniscienceEventRetentionDays", 365), 30, 3650);
             long cutoff = DateTimeOffset.UtcNow.AddDays(-retentionDays).ToUnixTimeMilliseconds();
-            await db.WriteLock.WaitAsync(ct);
-            try
+            foreach (var (table, column) in new[] { ("presence_events", "captured_at"), ("typing_events", "started_at") })
             {
-                using var conn = db.Open();
-                foreach (var (table, column) in new[] { ("presence_events", "captured_at"), ("typing_events", "started_at") })
-                {
-                    using var cmd = conn.CreateCommand();
-                    cmd.CommandText = $"DELETE FROM {table} WHERE {column} < $cut";
-                    cmd.Parameters.AddWithValue("$cut", cutoff);
-                    int n = cmd.ExecuteNonQuery();
-                    if (n > 0) _ = service.ServiceLog($"[Omniscience] Pruned {n} rows from {table} (retention {retentionDays}d).");
-                }
+                int n = await PruneTableAsync(db, table, column, cutoff, PruneBatchSize, ct);
+                if (n > 0) _ = service.ServiceLog($"[Omniscience] Pruned {n} rows from {table} (retention {retentionDays}d).");
             }
-            finally { db.WriteLock.Release(); }
+        }
+
+        /// <summary>
+        /// Deletes rows older than the cutoff. No index leads with the time column, so the old rows are found
+        /// by one walk of the table without the write lock (WAL readers block nobody), and the lock is held
+        /// only for each batch's delete by id.
+        /// </summary>
+        internal static async Task<int> PruneTableAsync(OmniscienceDb db, string table, string column, long cutoff, int batchSize, CancellationToken ct)
+        {
+            int removed = 0;
+            long after = 0;
+            while (true)
+            {
+                ct.ThrowIfCancellationRequested();
+                var ids = new List<long>();
+                using (var conn = db.Open())
+                {
+                    using var find = conn.CreateCommand();
+                    find.CommandText = $"SELECT event_id FROM {table} WHERE event_id > $after AND {column} < $cut ORDER BY event_id LIMIT $n";
+                    find.Parameters.AddWithValue("$after", after);
+                    find.Parameters.AddWithValue("$cut", cutoff);
+                    find.Parameters.AddWithValue("$n", batchSize);
+                    using var r = find.ExecuteReader();
+                    while (r.Read()) ids.Add(r.GetInt64(0));
+                }
+                if (ids.Count == 0) return removed;
+                after = ids[^1];
+
+                await db.WriteLock.WaitAsync(ct);
+                try
+                {
+                    using var conn = db.Open();
+                    using var delete = conn.CreateCommand();
+                    delete.CommandText = $"DELETE FROM {table} WHERE event_id IN (SELECT value FROM json_each($ids))";
+                    delete.Parameters.AddWithValue("$ids", "[" + string.Join(",", ids) + "]");
+                    removed += delete.ExecuteNonQuery();
+                }
+                finally { db.WriteLock.Release(); }
+
+                if (ids.Count < batchSize) return removed;
+                await Task.Delay(50, ct); // let waiting writers in between batches
+            }
         }
 
         // ── omniscience_meta helpers ──
