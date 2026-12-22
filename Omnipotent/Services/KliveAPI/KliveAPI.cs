@@ -131,7 +131,45 @@ namespace Omnipotent.Services.KliveAPI
         {
             public Func<HttpListenerContext, WebSocket, NameValueCollection, KMProfileManager.KMProfile?, Task> handler;
             public PermissionDef permission;
+            /// <summary>On a Public route: what a caller who came in with a profile must keep holding.</summary>
+            public PermissionDef? profilePermission;
             public bool agentAuth;
+        }
+
+        // Largest clock buckets a cached answer may use while one of the caller's grants (or a
+        // suspension) is due to lapse. A bucket no longer than the time left ends the entry by then.
+        private static readonly TimeSpan[] AccessExpiryBuckets =
+        {
+            TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(30), TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(5),
+            TimeSpan.FromMinutes(15), TimeSpan.FromHours(1), TimeSpan.FromHours(6), TimeSpan.FromDays(1),
+        };
+
+        /// <summary>
+        /// A grant that lapses on the clock moves no version, so a cached answer built with it (decrypted
+        /// passwords behind accounts.secrets.reveal, say) used to be replayed after it had expired. The
+        /// fill now also depends on a clock bucket that ends no later than the profile's next lapse.
+        /// </summary>
+        internal static void NoteAccessExpiry(KMProfileManager.KMProfile profile, DateTime nowUtc)
+        {
+            try
+            {
+                if (profile == null || profile.IsOwner) return;
+                DateTime? next = profile.SuspendedUntilUtc is DateTime until && until > nowUtc ? until : null;
+                foreach (var grant in profile.Grants ?? new List<PermissionGrant>())
+                {
+                    if (grant?.ExpiresUtc is DateTime expires && expires > nowUtc && (next == null || expires < next))
+                        next = expires;
+                }
+                if (next == null) return;
+                TimeSpan left = next.Value - nowUtc;
+                TimeSpan bucket = AccessExpiryBuckets.LastOrDefault(b => b <= left);
+                if (bucket == TimeSpan.Zero) CacheDeps.MarkUncacheable("access grant about to lapse");
+                else CacheDeps.NoteTimeBucket(bucket);
+            }
+            catch
+            {
+                CacheDeps.MarkUncacheable("access expiry unknown");
+            }
         }
 
         /// <summary>A registered route as the permission catalog shows it.</summary>
@@ -258,7 +296,11 @@ namespace Omnipotent.Services.KliveAPI
             /// </summary>
             public bool Can(PermissionDef permission)
             {
-                if (user != null) CacheDeps.NoteRead(KMProfileManager.AccessDependencyKey(user.UserID));
+                if (user != null)
+                {
+                    CacheDeps.NoteRead(KMProfileManager.AccessDependencyKey(user.UserID));
+                    NoteAccessExpiry(user, DateTime.UtcNow);
+                }
                 return AccessEvaluator.Can(user, permission);
             }
             public byte[] userMessageBytes;
@@ -470,7 +512,7 @@ namespace Omnipotent.Services.KliveAPI
                     {
                         if (trace != null) trace.ClientDisconnected = true;
                         _ = ParentService.ServiceLog($"Client disconnected before response completed for route: " +
-                            (IsSensitiveSettingsRoute(route) ? $"{route} ({ex.GetType().Name})" : $"{context.Request?.RawUrl} ({ex.GetType().Name}: {ex.Message})"));
+                            (IsSensitiveSettingsRoute(route) ? $"{route} ({ex.GetType().Name})" : $"{UrlForLog(context.Request)} ({ex.GetType().Name}: {ex.Message})"));
                         if (capture != null)
                         {
                             capture.StatusCode = (int)HttpStatusCode.InternalServerError;
@@ -483,7 +525,7 @@ namespace Omnipotent.Services.KliveAPI
                     if (IsSensitiveSettingsRoute(route))
                         _ = ParentService.ServiceLogError($"Error while returning response for route: {route} ({ex.GetType().Name})");
                     else
-                        _ = ParentService.ServiceLogError(ex, "Error while returning response for route: " + context.Request.RawUrl);
+                        _ = ParentService.ServiceLogError(ex, "Error while returning response for route: " + UrlForLog(context.Request));
                     if (capture != null)
                     {
                         capture.StatusCode = (int)HttpStatusCode.InternalServerError;
@@ -551,9 +593,21 @@ namespace Omnipotent.Services.KliveAPI
                     // Cache tee: binary bodies are caller-owned, so defensively copy.
                     recording?.Record((int)code, contentType, headers, (byte[])(data ?? Array.Empty<byte>()).Clone(), isBinary: true);
 
+                    if (req.HttpMethod == "HEAD")
+                    {
+                        // Headers only, as in ReturnResponse: writing the body into a HEAD response throws.
+                        SetTimingHeaders(resp);
+                        resp.ContentLength64 = 0;
+                        trace?.Enter(TelemetryStage.ResponseWrite);
+                        if (trace != null) trace.ResponseBytes = 0;
+                        resp.OutputStream.Close();
+                        trace?.Enter(TelemetryStage.Teardown);
+                        return;
+                    }
+
                     // Same negotiated compression as ReturnResponse; the content-type
                     // allowlist naturally skips already-compressed media/archives.
-                    if (!confidentialResponse && HttpResponseHelpers.IsCompressibleContentType(contentType) && req.HttpMethod != "HEAD")
+                    if (!confidentialResponse && HttpResponseHelpers.IsCompressibleContentType(contentType))
                     {
                         resp.Headers.Set("Vary", "Accept-Encoding");
                         if (buffer.Length >= 1024 && string.IsNullOrEmpty(resp.Headers["Content-Encoding"]))
@@ -593,7 +647,7 @@ namespace Omnipotent.Services.KliveAPI
                     if (IsSensitiveSettingsRoute(route))
                         _ = ParentService.ServiceLogError($"Error while returning binary response for route: {route} ({ex.GetType().Name})");
                     else
-                        _ = ParentService.ServiceLogError(ex, "Error while returning binary response for route: " + context.Request.RawUrl);
+                        _ = ParentService.ServiceLogError(ex, "Error while returning binary response for route: " + UrlForLog(context.Request));
                 }
             }
 
@@ -639,7 +693,9 @@ namespace Omnipotent.Services.KliveAPI
                 var merged = headers == null ? new NameValueCollection() : new NameValueCollection(headers);
                 merged["ETag"] = etag;
                 merged["Cache-Control"] = cacheControl;
-                await ReturnBinaryResponse(await load(), contentType, HttpStatusCode.OK, merged);
+                // A HEAD carries no body, so the payload (a whole file, a render) is never built for it.
+                byte[] payload = capture == null && req.HttpMethod == "HEAD" ? Array.Empty<byte>() : await load();
+                await ReturnBinaryResponse(payload, contentType, HttpStatusCode.OK, merged);
             }
 
             /// <summary>
@@ -769,6 +825,8 @@ namespace Omnipotent.Services.KliveAPI
         private readonly ResponseCache responseCache = new();
         private volatile bool cacheEnabled;
         private volatile string[] cacheDenylistPrefixes = Array.Empty<string>();
+        // OmniSetting KliveAPIAllowPlainHttpFromInternet (off): answer every route over plain HTTP from public addresses.
+        private volatile bool allowPlainHttpFromInternet;
 
         // ── Watchdog diagnostics ──
         // Temporary instrumentation to find why /ping can cross the watchdog's 10s
@@ -800,35 +858,39 @@ namespace Omnipotent.Services.KliveAPI
         }
         protected override async void ServiceMain()
         {
+            ServiceQuitRequest += KliveAPI_ServiceQuitRequest;
+            CancellationToken stopping = cancellationToken.Token;
+
+            // A failed start (http.sys still holding :443 after a restart, the PFX or netsh step
+            // throwing) used to log once and return: no listener, no watchdog, and the service still
+            // reported active, so every route stayed down until a manual restart. It now retries
+            // with backoff until the listener is up or the service is stopped.
+            for (int attempt = 1; ; attempt++)
+            {
+                HttpListener? started = null;
+                try
+                {
+                    started = await StartListeningAsync(stopping);
+                    if (!TryPublishListener(started, stopping)) return;
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    // Only this attempt's own listener: the field may hold the one of a newer start.
+                    try { started?.Close(); } catch { }
+                    if (stopping.IsCancellationRequested) return;
+                    TimeSpan wait = StartRetryDelay(attempt);
+                    _ = ServiceLogError(ex, $"KliveAPI failed to start (attempt {attempt}); retrying in {wait.TotalSeconds:F0} s.");
+                    if (attempt == 1 || attempt % 10 == 0)
+                        TellKlives($"KliveAPI failed to start (attempt {attempt}); retrying every few minutes until it does. Error Info: ", ex);
+                    try { await Task.Delay(wait, stopping); }
+                    catch (OperationCanceledException) { return; }
+                    catch (ObjectDisposedException) { return; }
+                }
+            }
+
             try
             {
-                //await CheckForSSLCertificate();
-
-                ContinueListenLoop = true;
-                apiStatistics = new KliveApiStatisticsStore(OmniPaths.GetPath(OmniPaths.GlobalPaths.KliveAPIStatisticsFile));
-                await apiStatistics.InitializeAsync();
-                StartTelemetry();
-
-                listener = CreateConfiguredListener();
-
-                ServiceQuitRequest += KliveAPI_ServiceQuitRequest;
-
-                ServiceLog($"Checking SSL Certificates ");
-                await CheckForSSLCertificate();
-                await LinkSSLCertificate(certInstaller.rootAuthorityPfxPath);
-
-                await StartListenerWithRetry();
-
-                ServiceLog($"Listening on: {string.Join(", ", listener.Prefixes)}");
-
-                // http.sys negotiates TLS 1.3 (saves 1 RTT on cold connections) only on
-                // Windows 11 / Server 2022+ (build >= 20348). Log so a stuck-on-TLS-1.2
-                // server is diagnosable without guessing.
-                int osBuild = Environment.OSVersion.Version.Build;
-                ServiceLog(osBuild >= 20348
-                    ? $"OS build {osBuild}: http.sys TLS 1.3 supported (verify with openssl s_client -tls1_3)."
-                    : $"OS build {osBuild}: http.sys TLS 1.3 NOT supported — cold connections stay on TLS 1.2 (2-RTT handshake) until OS upgrade.");
-
                 StartServerListenLoops();
                 //Create profile manager
                 CreateAndStartService(new KMProfileManager());
@@ -839,16 +901,87 @@ namespace Omnipotent.Services.KliveAPI
                 CreateAndStartService(new KliveLink.KliveLinkV2Service(this));
 
                 CreateMetaKLIVEAPIRoutes();
-
-                StartWatchdog();
-                StartResponseCacheConfigWatcher();
-                StartHealthHeartbeat();
             }
             catch (Exception ex)
             {
-                ServiceLogError(ex, "KliveAPI Failed!");
-                await ExecuteServiceMethod<KliveBot_Discord.KliveBotDiscord>("SendMessageToKlives", "KliveAPI Failed to start! Error Info: " + new ErrorInformation(ex).FullFormattedMessage);
+                _ = ServiceLogError(ex, "KliveAPI Failed!");
+                TellKlives("KliveAPI Failed to start! Error Info: ", ex);
             }
+
+            if (stopping.IsCancellationRequested) return;
+            // The listener is up: keep it watched whatever the steps above did.
+            StartWatchdog();
+            StartResponseCacheConfigWatcher();
+            StartHealthHeartbeat();
+        }
+
+        /// <summary>
+        /// Sends Klives a Discord notice without waiting for it. The bot's send waits, with no limit, for
+        /// a client that may never connect, so awaiting it would stop the start retries and the watchdog.
+        /// </summary>
+        private void TellKlives(string message, Exception ex) => _ = Task.Run(async () =>
+        {
+            try { await ExecuteServiceMethod<KliveBot_Discord.KliveBotDiscord>("SendMessageToKlives", message + new ErrorInformation(ex).FullFormattedMessage); }
+            catch { }
+        });
+
+        // Held while the live listener is put in place or taken down, so a start that is being
+        // stopped can neither bring the API back nor touch the listener of the start that follows.
+        private readonly object listenerGate = new();
+
+        /// <summary>
+        /// Makes a started listener the live one and lets the accept loops run (only now, so loops left
+        /// from before a restart stop instead of spinning). If the service was stopped meanwhile, closes
+        /// it and returns false.
+        /// </summary>
+        internal bool TryPublishListener(HttpListener started, CancellationToken stopping)
+        {
+            lock (listenerGate)
+            {
+                if (!stopping.IsCancellationRequested)
+                {
+                    listener = started;
+                    ContinueListenLoop = true;
+                    return true;
+                }
+            }
+            try { started.Close(); } catch { }
+            return false;
+        }
+
+        /// <summary>15 s, 30 s, 1, 2 and 4 minutes, then every 5 minutes.</summary>
+        internal static TimeSpan StartRetryDelay(int attempt)
+            => TimeSpan.FromSeconds(Math.Min(300, 15 * Math.Pow(2, Math.Clamp(attempt - 1, 0, 5))));
+
+        /// <summary>
+        /// Everything a start needs before requests can be accepted; returns the started listener, not yet
+        /// published. Safe to run again after a failure, and stops at the next step once the service is stopping.
+        /// </summary>
+        private async Task<HttpListener> StartListeningAsync(CancellationToken stopping)
+        {
+            var statistics = new KliveApiStatisticsStore(OmniPaths.GetPath(OmniPaths.GlobalPaths.KliveAPIStatisticsFile));
+            await statistics.InitializeAsync();
+            stopping.ThrowIfCancellationRequested();
+            apiStatistics = statistics;
+            StartTelemetry();
+
+            ServiceLog($"Checking SSL Certificates ");
+            await CheckForSSLCertificate(stopping);
+            stopping.ThrowIfCancellationRequested();
+            await LinkSSLCertificate(certInstaller.rootAuthorityPfxPath);
+
+            HttpListener started = await StartListenerWithRetry(CreateConfiguredListener, stopping);
+
+            ServiceLog($"Listening on: {string.Join(", ", started.Prefixes)}");
+
+            // http.sys negotiates TLS 1.3 (saves 1 RTT on cold connections) only on
+            // Windows 11 / Server 2022+ (build >= 20348). Log so a stuck-on-TLS-1.2
+            // server is diagnosable without guessing.
+            int osBuild = Environment.OSVersion.Version.Build;
+            ServiceLog(osBuild >= 20348
+                ? $"OS build {osBuild}: http.sys TLS 1.3 supported (verify with openssl s_client -tls1_3)."
+                : $"OS build {osBuild}: http.sys TLS 1.3 NOT supported — cold connections stay on TLS 1.2 (2-RTT handshake) until OS upgrade.");
+            return started;
         }
 
         /// <summary>
@@ -866,7 +999,7 @@ namespace Omnipotent.Services.KliveAPI
         }
 
         /// <summary>
-        /// Starts <see cref="listener"/>, tolerating the http.sys "conflicts with an existing
+        /// Starts a new listener from <paramref name="create"/>, tolerating the http.sys "conflicts with an existing
         /// registration on the machine" failure (Win32 ERROR_ALREADY_EXISTS / ERROR_SHARING_VIOLATION).
         /// That conflict is almost always a previous KliveAPI listener whose "https://+:443/" URL
         /// registration has not been released yet — after a crash-restart of this Critical service or
@@ -874,45 +1007,46 @@ namespace Omnipotent.Services.KliveAPI
         /// the http.sys URL group; a bare Stop() does not) and rebuilds a fresh one, with a short
         /// backoff to give http.sys time to drop the old registration. Non-conflict failures
         /// (e.g. ERROR_ACCESS_DENIED) are rethrown immediately since retrying cannot fix them.
+        /// Works only on listeners it created itself, and throws once <paramref name="stopping"/> is cancelled.
         /// </summary>
-        private async Task StartListenerWithRetry()
+        internal async Task<HttpListener> StartListenerWithRetry(Func<HttpListener> create, CancellationToken stopping)
         {
             const int maxAttempts = 6;
             const int backoffMs = 2500;
 
             for (int attempt = 1; ; attempt++)
             {
+                stopping.ThrowIfCancellationRequested();
+                HttpListener candidate = create();
                 try
                 {
-                    listener.Start();
-                    return;
+                    candidate.Start();
+                    return candidate;
                 }
                 catch (HttpListenerException ex) when (
                     ex.NativeErrorCode == 183 /* ERROR_ALREADY_EXISTS */ ||
                     ex.NativeErrorCode == 32  /* ERROR_SHARING_VIOLATION */)
                 {
-                    await ServiceLogError(ex, $"HttpListener.Start() failed — a prefix conflicts with an existing " +
+                    _ = ServiceLogError(ex, $"HttpListener.Start() failed — a prefix conflicts with an existing " +
                         $"registration (attempt {attempt}/{maxAttempts}). A previous listener has likely not released " +
                         $"the URL yet; disposing it and retrying in {backoffMs}ms.");
 
-                    try { listener.Close(); } catch { }
+                    try { candidate.Close(); } catch { }
 
                     if (attempt >= maxAttempts) throw;
-
-                    await Task.Delay(backoffMs);
-                    listener = CreateConfiguredListener();
                 }
+                catch
+                {
+                    try { candidate.Close(); } catch { }
+                    throw;
+                }
+                await Task.Delay(backoffMs, stopping);
             }
         }
 
         private async void CreateMetaKLIVEAPIRoutes()
         {
-            await CreateRoute("/redirect", async (req) =>
-            {
-                string url = req.userParameters.Get("redirectURL");
-                string code = $"<script>window.location.replace('{url}');</script>";
-                await req.ReturnResponse(code, "text/html");
-            }, HttpMethod.Get, Perms.Public);
+            await CreateRoute("/redirect", HandleRedirectRequest, HttpMethod.Get, Perms.Public);
             await CreateRoute("/ping", async (req) =>
             {
                 // Counts pings the handler actually served — the watchdog compares this
@@ -998,6 +1132,23 @@ namespace Omnipotent.Services.KliveAPI
 
             await TelemetryRoutes.RegisterAsync(this, () => telemetry, () => telemetryDb, () => telemetryTraceViews,
                 route => ControllerLookup.TryGetValue(route, out RouteInfo info) ? info.normalizedMethod : null);
+        }
+
+        /// <summary>
+        /// A plain 302 to this site or the website only. The target used to be pasted into an inline
+        /// script, so any link could run script on this origin or bounce a visitor to any site.
+        /// </summary>
+        internal static async Task HandleRedirectRequest(UserRequest req)
+        {
+            string? target = SafeRedirectTarget(req.userParameters.Get("redirectURL"));
+            if (target == null)
+            {
+                await req.ReturnResponse(JsonConvert.SerializeObject(new { error = "redirectURL must be a path on this site or a Klives Management address." }),
+                    "application/json", null, HttpStatusCode.BadRequest);
+                return;
+            }
+            await req.ReturnResponse("Redirecting", "text/plain",
+                new NameValueCollection { { "Location", target }, { "Cache-Control", "no-store" } }, HttpStatusCode.Redirect);
         }
 
         private TelemetryDb? telemetryDb;
@@ -1278,7 +1429,10 @@ namespace Omnipotent.Services.KliveAPI
             }
             catch (Exception ex)
             {
-                return BatchError(result, 500, ex.Message);
+                // As for a direct request: the exception text stays in the log, the caller gets an id.
+                string errorId = Convert.ToHexString(RandomNumberGenerator.GetBytes(8)).ToLowerInvariant();
+                _ = ServiceLogError(ex, $"Error processing batch item: {NormalizeRoute(rawPath ?? "")} [error {errorId}]");
+                return BatchError(result, 500, "Something went wrong on the server. Quote error " + errorId + " when reporting it.");
             }
         }
 
@@ -1372,8 +1526,12 @@ namespace Omnipotent.Services.KliveAPI
                     if (consecutiveFailures >= FailureThresholdBeforeRestart)
                     {
                         await ServiceLogError(ex, "Watchdog detected API is unresponsive across multiple consecutive checks. Restarting API service...");
-                        _ = RestartService();
-                        return;
+                        // The restarted service retries its own start until the listener is up and
+                        // then runs a new watchdog. Only a restart that could not be issued keeps this one.
+                        bool restarted = false;
+                        try { restarted = await RestartService(); } catch { }
+                        if (restarted) return;
+                        consecutiveFailures = 0;
                     }
                 }
 
@@ -1479,25 +1637,203 @@ namespace Omnipotent.Services.KliveAPI
         private void KliveAPI_ServiceQuitRequest()
         {
             ServiceLog("Stopping KliveAPI listener, as service is quitting.");
-            ContinueListenLoop = false;
+            lock (listenerGate)
+            {
+                ContinueListenLoop = false;
+                // Close() (not just Stop()) so http.sys fully releases the URL group. A bare Stop()
+                // can leave the "https://+:443/" registration lingering, which then makes the next
+                // start (e.g. a crash-restart of this Critical service) fail with
+                // "conflicts with an existing registration on the machine".
+                try { listener.Close(); } catch { }
+            }
             StopTelemetry();
             // The statistics file is only written every so often: save what the interval is still holding.
             try { _ = apiStatistics?.FlushAsync(); } catch { }
-            // Close() (not just Stop()) so http.sys fully releases the URL group. A bare Stop()
-            // can leave the "https://+:443/" registration lingering, which then makes the next
-            // start (e.g. a crash-restart of this Critical service) fail with
-            // "conflicts with an existing registration on the machine".
-            try { listener.Close(); } catch { }
         }
 
-        private async Task CheckForSSLCertificate()
+        private async Task CheckForSSLCertificate(CancellationToken stopping)
         {
             certInstaller = new(this);
+            await SetAsideUnusablePfxFilesAsync(certInstaller.rootAuthorityPfxPath, TimeSpan.FromSeconds(2), stopping);
             if (!(await certInstaller.IsCertificateCreated()))
             {
-                await certInstaller.CreateInstallCert(10, "klives", "KliveAPI");
+                await certInstaller.CreateInstallCert(10, GetPfxPassword(), "KliveAPI");
             }
 
+        }
+
+        // The password every PFX was written with before it was generated per machine. It is in the
+        // public source, so it is only used to open such a file once and write it again under the new one.
+        private const string LegacyPfxPassword = "klives";
+        private static readonly byte[] PfxPasswordEntropy = Encoding.UTF8.GetBytes("KliveAPI PFX password");
+        private readonly object pfxPasswordGate = new();
+        private string? pfxPassword;
+
+        /// <summary>Holds the PFX password, DPAPI-protected for this machine, next to the certificates.</summary>
+        internal string pfxPasswordPath = Path.Combine(CertificateInstaller.saveDir, "KliveAPI.pfx.key");
+
+        /// <summary>
+        /// The password that protects KliveAPI's PFX files: random, made on first use and kept
+        /// DPAPI-protected, so a copy of the certificate folder (a backup, a share, an agent's file read)
+        /// no longer opens with a password published in the repository.
+        /// </summary>
+        private string GetPfxPassword()
+        {
+            lock (pfxPasswordGate)
+            {
+                if (pfxPassword != null) return pfxPassword;
+                string path = pfxPasswordPath;
+                if (File.Exists(path))
+                {
+                    // Never replaced here when it cannot be read: see SetAsideUnusablePfxFilesAsync.
+                    byte[] stored = ProtectedData.Unprotect(File.ReadAllBytes(path), PfxPasswordEntropy, DataProtectionScope.LocalMachine);
+                    return pfxPassword = Encoding.UTF8.GetString(stored);
+                }
+                string fresh = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32)).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+                WriteFileDurably(path, ProtectedData.Protect(Encoding.UTF8.GetBytes(fresh), PfxPasswordEntropy, DataProtectionScope.LocalMachine));
+                return pfxPassword = fresh;
+            }
+        }
+
+        /// <summary>
+        /// Clears the way for a new certificate when the stored password is lost: DPAPI data cannot be read
+        /// after a Windows reinstall or on another machine, and every start would fail on it for good. The
+        /// key file is renamed, and so is the PFX unless the legacy password still opens it. Nothing is
+        /// deleted. A file that is only locked right now is left for a later start.
+        /// </summary>
+        internal async Task SetAsideUnusablePfxFilesAsync(string pfxPath, TimeSpan retryDelay, CancellationToken stopping = default)
+        {
+            if (pfxPassword != null) return;
+            Exception? keyFault = null;
+            if (File.Exists(pfxPasswordPath))
+            {
+                // Read three times, so a passing DPAPI fault does not cost a working certificate.
+                for (int attempt = 1; ; attempt++)
+                {
+                    try
+                    {
+                        GetPfxPassword();
+                        return;
+                    }
+                    catch (CryptographicException ex) { keyFault = ex; }
+                    catch (Exception ex)
+                    {
+                        _ = ServiceLogError(ex, "The stored PFX password could not be read; trying again at the next start.");
+                        return;
+                    }
+                    if (attempt >= 3) break;
+                    await Task.Delay(retryDelay, stopping);
+                }
+            }
+
+            string suffix = ".unusable-" + DateTime.UtcNow.ToString("yyyyMMddHHmmss");
+            if (File.Exists(pfxPath))
+            {
+                byte[] pfx;
+                try { pfx = File.ReadAllBytes(pfxPath); }
+                catch (Exception ex)
+                {
+                    _ = ServiceLogError(ex, $"{Path.GetFileName(pfxPath)} could not be read; trying again at the next start.");
+                    return;
+                }
+                if (!OpensWith(pfx, LegacyPfxPassword))
+                {
+                    File.Move(pfxPath, pfxPath + suffix);
+                    _ = ServiceLogError($"{Path.GetFileName(pfxPath)} cannot be opened because its password is lost (key file missing, or from another Windows installation). " +
+                        $"It was renamed to {Path.GetFileName(pfxPath)}{suffix} and a new certificate will be created.");
+                }
+            }
+            if (keyFault != null)
+            {
+                File.Move(pfxPasswordPath, pfxPasswordPath + suffix);
+                _ = ServiceLogError(keyFault, $"{Path.GetFileName(pfxPasswordPath)} cannot be decrypted on this machine. It was renamed to {Path.GetFileName(pfxPasswordPath)}{suffix} and a new password will be generated.");
+            }
+        }
+
+        private static bool OpensWith(byte[] pfx, string password)
+        {
+            if (pfx.Length == 0) return false;
+            foreach (var flags in new[] { X509KeyStorageFlags.EphemeralKeySet, X509KeyStorageFlags.UserKeySet })
+            {
+                try
+                {
+                    using var probe = new X509Certificate2(pfx, password, flags);
+                    return true;
+                }
+                catch (CryptographicException) { }
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// Opens a PFX with the generated password, first re-protecting one still under the legacy password.
+        /// Re-protecting is best effort: when it fails for any reason the legacy password still opens the file,
+        /// so a full disk or a locked file never keeps the API from starting.
+        /// </summary>
+        internal X509Certificate2 OpenPfx(string path, X509KeyStorageFlags flags)
+        {
+            string? password = null;
+            try { password = GetPfxPassword(); }
+            catch (Exception ex) { _ = ServiceLogError(ex, "The generated PFX password is unavailable; trying the old one."); }
+
+            if (password != null)
+            {
+                try { return new X509Certificate2(path, password, flags); }
+                catch (CryptographicException) { }
+                bool reprotected = false;
+                try { reprotected = ReprotectLegacyPfx(path, password); }
+                catch (Exception ex) { _ = ServiceLogError(ex, $"{Path.GetFileName(path)} could not be re-protected; it stays under the old password for now."); }
+                if (reprotected) return new X509Certificate2(path, password, flags);
+            }
+            return new X509Certificate2(path, LegacyPfxPassword, flags);
+        }
+
+        private bool ReprotectLegacyPfx(string path, string password)
+        {
+            lock (pfxPasswordGate)
+            {
+                try
+                {
+                    // Another caller may have re-protected it while this one waited.
+                    using var probe = new X509Certificate2(path, password, X509KeyStorageFlags.EphemeralKeySet);
+                    return true;
+                }
+                catch (CryptographicException) { }
+
+                var certificates = new X509Certificate2Collection();
+                try
+                {
+                    certificates.Import(path, LegacyPfxPassword, X509KeyStorageFlags.Exportable | X509KeyStorageFlags.UserKeySet);
+                }
+                catch (CryptographicException)
+                {
+                    return false;
+                }
+                try
+                {
+                    byte[] pfx = certificates.Export(X509ContentType.Pfx, password)
+                        ?? throw new CryptographicException("The PFX could not be exported.");
+                    WriteFileDurably(path, pfx);
+                }
+                finally
+                {
+                    foreach (X509Certificate2 certificate in certificates) certificate.Dispose();
+                }
+                _ = ServiceLog($"Re-protected {Path.GetFileName(path)} with this machine's generated password (it was under the password in the source code).");
+                return true;
+            }
+        }
+
+        /// <summary>Writes a temp file beside <paramref name="path"/>, flushes it to disk, then swaps it in.</summary>
+        private static void WriteFileDurably(string path, byte[] bytes)
+        {
+            string temp = path + ".tmp";
+            using (var stream = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough))
+            {
+                stream.Write(bytes, 0, bytes.Length);
+                stream.Flush(true);
+            }
+            File.Move(temp, path, overwrite: true);
         }
         private async Task LinkSSLCertificate(string pathToPfx)
         {
@@ -1509,9 +1845,8 @@ namespace Omnipotent.Services.KliveAPI
             // Log output to a file
             File.AppendAllText(logFilePath, $"[{DateTime.Now}] Delete Output:\n{deleteOutput}\n\n");
 
-            var certificate = new X509Certificate2(
+            var certificate = OpenPfx(
                 pathToPfx,
-                "klives",
                 X509KeyStorageFlags.MachineKeySet |  // Critical for system-wide access  
                 X509KeyStorageFlags.PersistKeySet
             );
@@ -1553,9 +1888,8 @@ namespace Omnipotent.Services.KliveAPI
                 if (certInstaller == null) return null;
                 string pfxPath = certInstaller.rootAuthorityPfxPath;
                 if (string.IsNullOrEmpty(pfxPath) || !File.Exists(pfxPath)) return null;
-                return new X509Certificate2(
+                return OpenPfx(
                     pfxPath,
-                    "klives",
                     X509KeyStorageFlags.MachineKeySet | X509KeyStorageFlags.PersistKeySet | X509KeyStorageFlags.Exportable);
             }
             catch (Exception ex)
@@ -1576,12 +1910,26 @@ namespace Omnipotent.Services.KliveAPI
         //await serviceManager.GetKliveAPIService().CreateRoute("/omniscience/getmessagecount", getMessageCount);
         public Task CreateRoute(string route, Func<UserRequest, Task> handler, HttpMethod method, PermissionDef permission)
         {
-            return CreateRouteCore(route, handler, method, permission, RequestBodyMode.Buffered, null);
+            ArgumentNullException.ThrowIfNull(permission);
+            return CreateRouteCore(route, handler, method, permission, RequestBodyMode.Buffered, DefaultBodyLimit(permission));
         }
+
+        /// <summary>Body limit of a route registered without one, when anyone may call it.</summary>
+        internal const long DefaultPublicMaxBodyBytes = 1024 * 1024;
+        /// <summary>Body limit of a route registered without one, when the caller must be signed in (above KliveGames' 512 MB uploads).</summary>
+        internal const long DefaultMaxBodyBytes = 1024L * 1024 * 1024;
+
+        /// <summary>
+        /// CreateRoute used to register no limit at all, so a public POST route buffered whatever an
+        /// anonymous caller sent (gigabytes) before its handler could refuse it. A route that needs more
+        /// registers through <see cref="CreateBufferedRoute"/> or <see cref="CreateStreamingRoute"/>.
+        /// </summary>
+        internal static long DefaultBodyLimit(PermissionDef permission)
+            => permission.Kind == PermissionKind.Public ? DefaultPublicMaxBodyBytes : DefaultMaxBodyBytes;
 
         /// <summary>
         /// Creates a conventional buffered route with an enforced request-body limit.
-        /// Existing CreateRoute callers remain unlimited for backwards compatibility.
+        /// CreateRoute applies <see cref="DefaultBodyLimit"/> instead.
         /// </summary>
         public Task CreateBufferedRoute(string route, Func<UserRequest, Task> handler, HttpMethod method, PermissionDef permission, long maxBodyBytes)
         {
@@ -1700,7 +2048,21 @@ namespace Omnipotent.Services.KliveAPI
             return maxBodyBytes;
         }
 
-        public async Task CreateWebSocketRoute(string route, Func<HttpListenerContext, WebSocket, NameValueCollection, KMProfileManager.KMProfile?, Task> handler, PermissionDef permission)
+        public Task CreateWebSocketRoute(string route, Func<HttpListenerContext, WebSocket, NameValueCollection, KMProfileManager.KMProfile?, Task> handler, PermissionDef permission)
+            => CreateWebSocketRouteCore(route, handler, permission, null);
+
+        /// <summary>
+        /// A <see cref="Perms.Public"/> WebSocket route whose handler also admits signed-in profiles holding
+        /// <paramref name="profilePermission"/>. The upgrade is not gated by it, but a socket opened with a
+        /// profile that holds it is closed once the profile no longer does (see <see cref="WatchSocketAccess"/>).
+        /// </summary>
+        public Task CreateWebSocketRoute(string route, Func<HttpListenerContext, WebSocket, NameValueCollection, KMProfileManager.KMProfile?, Task> handler, PermissionDef permission, PermissionDef profilePermission)
+        {
+            ArgumentNullException.ThrowIfNull(profilePermission);
+            return CreateWebSocketRouteCore(route, handler, permission, profilePermission);
+        }
+
+        private async Task CreateWebSocketRouteCore(string route, Func<HttpListenerContext, WebSocket, NameValueCollection, KMProfileManager.KMProfile?, Task> handler, PermissionDef permission, PermissionDef? profilePermission)
         {
             ArgumentNullException.ThrowIfNull(permission);
             route = NormalizeRoute(route);
@@ -1708,6 +2070,7 @@ namespace Omnipotent.Services.KliveAPI
             {
                 handler = handler,
                 permission = permission,
+                profilePermission = profilePermission,
                 agentAuth = false
             };
             if (WebSocketRouteLookup.TryAdd(route, info))
@@ -1773,7 +2136,8 @@ namespace Omnipotent.Services.KliveAPI
         /// <summary>
         /// Treats a route like the settings routes: its request body (a password, a session cookie) is never stored by
         /// OmniDefence, its headers and user agent are not captured, errors are logged without the URL's details, and the
-        /// response is no-store. Every POST body is otherwise kept (up to 64 KB) in OmniDefence's request log.
+        /// response is no-store. Every other POST body is kept (up to 64 KB, secret fields masked by
+        /// <see cref="RedactRequestBodyForAudit"/>) in OmniDefence's request log.
         /// </summary>
         public static void MarkSecretBodyRoute(string route) => SecretBodyRoutes[NormalizeRoute(route)] = 0;
 
@@ -1852,12 +2216,315 @@ namespace Omnipotent.Services.KliveAPI
             if (string.Equals(client, "website", StringComparison.OrdinalIgnoreCase)) return true;
             if (!string.IsNullOrWhiteSpace(req.Headers["X-Klive-Page"])) return true;
 
-            string origin = req.Headers["Origin"] ?? string.Empty;
-            string referer = req.Headers["Referer"] ?? string.Empty;
-            return !string.IsNullOrWhiteSpace(origin)
-                || !string.IsNullOrWhiteSpace(referer)
-                || origin.Contains(domainName, StringComparison.OrdinalIgnoreCase)
-                || referer.Contains(domainName, StringComparison.OrdinalIgnoreCase);
+            // Only the website's own origins count. Any non-empty Origin or Referer used to, so a
+            // guesser adding "Referer: x" was scored as a website visitor.
+            return IsKnownSiteUrl(req.Headers["Origin"]) || IsKnownSiteUrl(req.Headers["Referer"]);
+        }
+
+        /// <summary>The Klives Management website's host; the API itself is <see cref="domainName"/>.</summary>
+        internal const string WebsiteDomainName = "klive.uk";
+
+        /// <summary>An absolute http(s) URL on the website, the API, a subdomain of either, or this machine.</summary>
+        internal static bool IsKnownSiteUrl(string? url)
+        {
+            if (string.IsNullOrWhiteSpace(url) || !Uri.TryCreate(url.Trim(), UriKind.Absolute, out Uri? uri)) return false;
+            if (uri.Scheme != Uri.UriSchemeHttps && uri.Scheme != Uri.UriSchemeHttp) return false;
+            string host = uri.IdnHost.TrimEnd('.');
+            foreach (string site in new[] { WebsiteDomainName, domainName })
+            {
+                if (host.Equals(site, StringComparison.OrdinalIgnoreCase)
+                    || host.EndsWith("." + site, StringComparison.OrdinalIgnoreCase)) return true;
+            }
+            return uri.IsLoopback;
+        }
+
+        /// <summary>
+        /// Where /redirect may send a browser: a path on this site, or an https address on the website
+        /// or the API. Anything else (another site, a script URL, a protocol-relative "//host") is refused.
+        /// </summary>
+        internal static string? SafeRedirectTarget(string? requested)
+        {
+            if (string.IsNullOrWhiteSpace(requested)) return null;
+            string target = requested.Trim();
+            if (target.Length > 2048 || target.Any(char.IsControl)) return null;
+            if (target.StartsWith('/'))
+            {
+                return target.StartsWith("//", StringComparison.Ordinal) || target.StartsWith("/\\", StringComparison.Ordinal) ? null : target;
+            }
+            if (!Uri.TryCreate(target, UriKind.Absolute, out Uri? uri) || uri.Scheme != Uri.UriSchemeHttps || uri.IsLoopback) return null;
+            if (!string.IsNullOrEmpty(uri.UserInfo) || !IsKnownSiteUrl(target)) return null;
+            return uri.AbsoluteUri;
+        }
+
+        /// <summary>
+        /// Plain HTTP (port <see cref="apiHTTPPORT"/>) is for this machine and the local network. From
+        /// anywhere else only /ping is answered, so a password or session token sent to http:// is never
+        /// accepted from the internet. <see cref="allowPlainHttpFromInternet"/> turns the check off.
+        /// </summary>
+        internal static bool IsPlainHttpAllowed(IPAddress? remote, string route, bool allowFromInternet)
+        {
+            if (allowFromInternet || string.Equals(route, "/ping", StringComparison.OrdinalIgnoreCase)) return true;
+            return remote != null && IsLocalNetworkAddress(remote);
+        }
+
+        internal static bool IsLocalNetworkAddress(IPAddress address)
+        {
+            if (address.IsIPv4MappedToIPv6) address = address.MapToIPv4();
+            if (IPAddress.IsLoopback(address)) return true;
+            if (address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
+            {
+                byte[] b = address.GetAddressBytes();
+                return b[0] == 10
+                    || (b[0] == 172 && b[1] >= 16 && b[1] <= 31)
+                    || (b[0] == 192 && b[1] == 168)
+                    || (b[0] == 169 && b[1] == 254);
+            }
+            if (address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6)
+            {
+                byte first = address.GetAddressBytes()[0];
+                return address.IsIPv6LinkLocal || address.IsIPv6SiteLocal || (first & 0xFE) == 0xFC;
+            }
+            return false;
+        }
+
+        // Names (letters and digits only, lower case) whose values are secrets wherever they appear.
+        private static readonly string[] SecretNameFragments =
+        {
+            "password", "passwd", "passphrase", "secret", "apikey", "privatekey", "accesskey", "signingkey",
+            "clientkey", "consumerkey", "sessionkey", "credential", "authorization", "cookie", "bearer",
+        };
+
+        /// <summary>
+        /// Whether a JSON property, form field or query parameter carries a secret. Names ending in
+        /// "token" count (token, accessToken, oauth_token); counts such as maxTokens do not. In a query
+        /// string "key", "code" and "sig" count too (API keys, OAuth codes, signed links).
+        /// </summary>
+        internal static bool IsSecretFieldName(string? name, bool queryParameter = false)
+        {
+            if (string.IsNullOrEmpty(name)) return false;
+            var sb = new StringBuilder(name.Length);
+            foreach (char c in name) if (char.IsLetterOrDigit(c)) sb.Append(char.ToLowerInvariant(c));
+            string n = sb.ToString();
+            if (n.Length == 0) return false;
+            if (n.EndsWith("token", StringComparison.Ordinal)) return true;
+            if (n is "pin" or "otp" or "totp") return true;
+            if (queryParameter && n is "key" or "code" or "sig" or "signature") return true;
+            foreach (string fragment in SecretNameFragments)
+                if (n.Contains(fragment, StringComparison.Ordinal)) return true;
+            return false;
+        }
+
+        internal const string RedactedValue = "[REDACTED]";
+
+        /// <summary>
+        /// A query string with the values of secret parameters (?authorization=kms_…, ?token=…) masked,
+        /// for OmniDefence's request log and the error log. Everything else is kept as sent.
+        /// </summary>
+        internal static string? RedactQueryForAudit(string? query)
+        {
+            if (string.IsNullOrEmpty(query)) return query;
+            bool leading = query[0] == '?';
+            string[] parts = (leading ? query[1..] : query).Split('&');
+            bool changed = false;
+            for (int i = 0; i < parts.Length; i++)
+            {
+                int eq = parts[i].IndexOf('=');
+                string rawName = eq < 0 ? parts[i] : parts[i][..eq];
+                string name;
+                try { name = Uri.UnescapeDataString(rawName.Replace('+', ' ')); } catch { name = rawName; }
+                if (eq < 0 || eq == parts[i].Length - 1 || !IsSecretFieldName(name, queryParameter: true)) continue;
+                parts[i] = rawName + "=" + RedactedValue;
+                changed = true;
+            }
+            if (!changed) return query;
+            return (leading ? "?" : "") + string.Join("&", parts);
+        }
+
+        /// <summary>A URL (a Referer, a page address) with its secret query values masked.</summary>
+        internal static string? RedactUrlForAudit(string? url)
+        {
+            if (string.IsNullOrEmpty(url)) return url;
+            int q = url.IndexOf('?');
+            if (q < 0) return url;
+            int hash = url.IndexOf('#', q);
+            string query = hash < 0 ? url[q..] : url[q..hash];
+            return url[..q] + RedactQueryForAudit(query) + (hash < 0 ? "" : url[hash..]);
+        }
+
+        /// <summary>The request's path and query, secrets masked, for a log line. The raw URL can carry a session token.</summary>
+        internal static string UrlForLog(HttpListenerRequest? req)
+        {
+            try
+            {
+                if (req == null) return "(no request)";
+                string path = req.Url?.AbsolutePath ?? "/";
+                return path + (RedactQueryForAudit(req.Url?.Query) ?? "");
+            }
+            catch { return "(unreadable url)"; }
+        }
+
+        /// <summary>
+        /// Routes whose body carries a credential in a form the field names cannot reveal (a bare JSON
+        /// string, a "value" or "key" field). Their bodies are never kept, nor hashed, in OmniDefence's request log.
+        /// </summary>
+        private static readonly HashSet<string> CredentialBodyRoutes = new(StringComparer.OrdinalIgnoreCase)
+        {
+            "/KMProfiles/Login", "/KMProfiles/AttemptLogin", "/KMProfiles/password/change", "/KMProfiles/credentials/reset",
+            "/klivellm/routers/key",
+        };
+
+        // Words that mark text which could not be parsed as holding a secret somewhere.
+        private static readonly string[] SecretTextMarkers =
+        {
+            "password", "passwd", "secret", "token", "apikey", "api_key", "private_key", "authorization", "cookie", "credential",
+        };
+
+        /// <summary>
+        /// The request body as OmniDefence may keep it. A login, a password change or any body with a
+        /// secret field (password, appSecret, token…) used to be stored verbatim. JSON and form bodies
+        /// keep their shape with secret values masked; a credential route's body, and text that cannot
+        /// be parsed but mentions a secret, is dropped. <c>Redacted</c> means the body's hash must not
+        /// be kept either, since a hash of a short password is easily reversed.
+        /// </summary>
+        internal static (string? Text, bool Redacted) RedactRequestBodyForAudit(string? route, string? bodyText, string? contentType)
+        {
+            if (string.IsNullOrEmpty(bodyText)) return (bodyText, false);
+            if (!string.IsNullOrEmpty(route) && CredentialBodyRoutes.Contains(NormalizeRoute(route))) return (null, true);
+
+            string trimmed = bodyText.TrimStart();
+            if (trimmed.StartsWith('{') || trimmed.StartsWith('['))
+            {
+                try
+                {
+                    using var reader = new JsonTextReader(new StringReader(bodyText))
+                    {
+                        MaxDepth = 64,
+                        DateParseHandling = DateParseHandling.None,
+                        FloatParseHandling = FloatParseHandling.Decimal,
+                    };
+                    if (JToken.Load(reader) is not JContainer token) return (bodyText, false);
+                    var secrets = token.DescendantsAndSelf().OfType<JProperty>()
+                        .Where(p => IsSecretFieldName(p.Name) && p.Value.Type != JTokenType.Null).ToList();
+                    if (secrets.Count == 0) return (bodyText, false);
+                    foreach (JProperty p in secrets) p.Value = RedactedValue;
+                    return (token.ToString(Formatting.None), true);
+                }
+                catch (JsonException) { /* truncated or malformed: judged as plain text below */ }
+            }
+            else if (contentType?.Contains("x-www-form-urlencoded", StringComparison.OrdinalIgnoreCase) == true)
+            {
+                string? masked = RedactQueryForAudit(bodyText);
+                return ReferenceEquals(masked, bodyText) ? (bodyText, false) : (masked, true);
+            }
+
+            foreach (string marker in SecretTextMarkers)
+                if (bodyText.Contains(marker, StringComparison.OrdinalIgnoreCase)) return (null, true);
+            return (bodyText, false);
+        }
+
+        /// <summary>A credential that is not a session token, i.e. a password sent as the bearer.</summary>
+        internal static bool IsPasswordCredential(string? credential)
+        {
+            string? normalized = Omnipotent.Profiles.Credentials.ProfileCredentials.NormalizeCredential(credential);
+            return normalized != null && !Omnipotent.Profiles.Credentials.ProfileCredentials.IsSessionToken(normalized);
+        }
+
+        /// <summary>How often an open socket's credential and permission are checked again.</summary>
+        internal static readonly TimeSpan SocketAccessRecheckInterval = TimeSpan.FromSeconds(15);
+
+        /// <summary>
+        /// Keeps an accepted WebSocket's access live. Access used to be decided once at the upgrade, so
+        /// a socket kept its authority after "sign out everywhere", a suspension, a deleted profile or a
+        /// removed grant until its holder hung up. The credential is resolved again every
+        /// <see cref="SocketAccessRecheckInterval"/> (at once when its session is revoked) and the socket
+        /// is aborted as soon as <see cref="WatchedSocketPermission"/> no longer passes. Dispose when the handler ends.
+        /// </summary>
+        private IDisposable? WatchSocketAccess(WebSocket socket, string? credential, string ip, WebSocketRouteInfo routeInfo,
+            KMProfileManager.KMProfile? user, Omnipotent.Profiles.Sessions.KMSession? session, string route)
+        {
+            var manager = profileManager;
+            PermissionDef? permission = WatchedSocketPermission(routeInfo, user, route);
+            if (manager == null || permission == null || string.IsNullOrWhiteSpace(credential)) return null;
+
+            var stop = new CancellationTokenSource();
+            var wake = new SemaphoreSlim(0, 1);
+            var store = manager.Sessions;
+            Action<Omnipotent.Profiles.Sessions.KMSession>? onRevoked = null;
+            if (session != null && store != null)
+            {
+                string sessionId = session.SessionId;
+                onRevoked = revoked =>
+                {
+                    if (revoked?.SessionId != sessionId) return;
+                    try { wake.Release(); } catch (SemaphoreFullException) { } catch (ObjectDisposedException) { }
+                };
+                store.Revoked += onRevoked;
+            }
+
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    while (!stop.IsCancellationRequested && socket.State is WebSocketState.Open or WebSocketState.CloseSent or WebSocketState.CloseReceived)
+                    {
+                        try { await wake.WaitAsync(SocketAccessRecheckInterval, stop.Token); }
+                        catch (OperationCanceledException) { return; }
+                        if (stop.IsCancellationRequested) return;
+
+                        var auth = (profileManager ?? manager).Authenticate(credential, ip, touch: false);
+                        AccessDenyReason ended = SocketAccessEnded(auth.Profile, permission, auth.Failure);
+                        if (ended == AccessDenyReason.None) continue;
+
+                        _ = ServiceLog($"Closed the WebSocket on {route}: its access ended ({ended}).");
+                        try { socket.Abort(); } catch { }
+                        return;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    _ = ServiceLogError(ex, $"WebSocket access check failed on {route}.");
+                }
+            });
+
+            return new SocketAccessWatch(() =>
+            {
+                try { stop.Cancel(); } catch { }
+                if (onRevoked != null) store!.Revoked -= onRevoked;
+            });
+        }
+
+        /// <summary>Public socket routes that follow their caller's session themselves and must say why it ended before closing.</summary>
+        private static readonly HashSet<string> SelfWatchedSocketRoutes = new(StringComparer.OrdinalIgnoreCase) { "/KMProfiles/SessionWatch" };
+
+        /// <summary>
+        /// The permission an open socket must keep passing, or null when it is not watched. A Public socket
+        /// is watched only when it was opened with a profile: a handoff token, a hub or a chat guest has none.
+        /// It keeps the route's profile permission if the profile held it (otherwise something else let it in),
+        /// and in any case a credential that is still good.
+        /// </summary>
+        internal static PermissionDef? WatchedSocketPermission(WebSocketRouteInfo routeInfo, KMProfileManager.KMProfile? user, string route)
+        {
+            if (routeInfo.permission.Kind != PermissionKind.Public) return routeInfo.permission;
+            if (user == null || SelfWatchedSocketRoutes.Contains(route)) return null;
+            return routeInfo.profilePermission != null && AccessEvaluator.Can(user, routeInfo.profilePermission)
+                ? routeInfo.profilePermission
+                : routeInfo.permission;
+        }
+
+        /// <summary>Why a watched socket must close now, or None. For Public: the credential, the login or a suspension.</summary>
+        internal static AccessDenyReason SocketAccessEnded(KMProfileManager.KMProfile? profile, PermissionDef permission, AccessDenyReason credentialFailure)
+        {
+            if (permission.Kind != PermissionKind.Public) return AccessEvaluator.Evaluate(profile, permission, credentialFailure).Reason;
+            AccessDenyReason signedIn = AccessEvaluator.Evaluate(profile, Perms.SignedIn, credentialFailure).Reason;
+            if (signedIn != AccessDenyReason.None) return signedIn;
+            return !profile!.IsOwner && profile.IsSuspended(DateTime.UtcNow) ? AccessDenyReason.Suspended : AccessDenyReason.None;
+        }
+
+        private sealed class SocketAccessWatch : IDisposable
+        {
+            private Action? onDispose;
+            public SocketAccessWatch(Action onDispose) => this.onDispose = onDispose;
+            public void Dispose() => Interlocked.Exchange(ref onDispose, null)?.Invoke();
         }
 
         /// <summary>
@@ -1876,22 +2543,25 @@ namespace Omnipotent.Services.KliveAPI
             "Authorization", "Cookie", "Set-Cookie", "Proxy-Authorization"
         };
 
-        private static string? CaptureHeadersJson(HttpListenerRequest req)
+        /// <summary>The request headers as OmniDefence keeps them: credentials, and any header named like one (X-Steward-Hook-Token, X-Api-Key), masked.</summary>
+        internal static string? CaptureHeadersJson(NameValueCollection? headers)
         {
             try
             {
-                if (req?.Headers == null || req.Headers.Count == 0) return null;
+                if (headers == null || headers.Count == 0) return null;
                 var dict = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-                foreach (string key in req.Headers.AllKeys)
+                foreach (string? key in headers.AllKeys)
                 {
                     if (string.IsNullOrEmpty(key)) continue;
-                    string raw = req.Headers[key] ?? string.Empty;
-                    if (SensitiveHeaderNames.Contains(key))
+                    string raw = headers[key] ?? string.Empty;
+                    if (SensitiveHeaderNames.Contains(key) || IsSecretFieldName(key))
                     {
                         dict[key] = string.IsNullOrEmpty(raw) ? "[empty]" : "[REDACTED:" + raw.Length + "]";
                     }
                     else
                     {
+                        if (key.Equals("Referer", StringComparison.OrdinalIgnoreCase) || key.Equals("X-Klive-Page", StringComparison.OrdinalIgnoreCase))
+                            raw = RedactUrlForAudit(raw) ?? string.Empty;
                         if (raw.Length > 4096) raw = raw.Substring(0, 4096) + "...[truncated]";
                         dict[key] = raw;
                     }
@@ -2149,8 +2819,10 @@ namespace Omnipotent.Services.KliveAPI
                 throw new RequestBodyTooLargeException(maxBodyBytes.Value);
             }
 
-            int bodyCapacity = req.ContentLength64 > 0 && req.ContentLength64 <= int.MaxValue
-                ? (int)req.ContentLength64
+            // Grow with the bytes that actually arrive. Sizing the buffer from the caller's
+            // Content-Length committed up to 2 GB per request before a byte was read.
+            int bodyCapacity = req.ContentLength64 > 0
+                ? (int)Math.Min(req.ContentLength64, InitialBodyBufferBytes)
                 : 0;
 
             using MemoryStream bodyStream = bodyCapacity > 0 ? new MemoryStream(bodyCapacity) : new MemoryStream();
@@ -2191,6 +2863,29 @@ namespace Omnipotent.Services.KliveAPI
                 : Encoding.UTF8.GetString(bodyBytes);
 
             return (bodyBytes, bodyText);
+        }
+
+        private const int InitialBodyBufferBytes = 1024 * 1024;
+
+        /// <summary>
+        /// Reads at most <paramref name="maxBytes"/> of a body that is only wanted for the audit (a POST
+        /// to no route). <c>Complete</c> is false when more was sent; the rest is left unread, so the
+        /// caller must not keep the connection alive. The whole body used to be read into a buffer
+        /// sized from the caller's Content-Length, which let anyone commit gigabytes per request.
+        /// </summary>
+        internal static async Task<(byte[] Prefix, bool Complete)> ReadRequestBodyPrefixAsync(Stream input, int maxBytes)
+        {
+            using var prefix = new MemoryStream();
+            byte[] buffer = new byte[16 * 1024];
+            while (prefix.Length <= maxBytes)
+            {
+                int want = (int)Math.Min(buffer.Length, maxBytes + 1 - prefix.Length);
+                int read = await input.ReadAsync(buffer.AsMemory(0, want));
+                if (read == 0) return (prefix.ToArray(), true);
+                prefix.Write(buffer, 0, read);
+            }
+            byte[] all = prefix.ToArray();
+            return (all.AsSpan(0, maxBytes).ToArray(), false);
         }
 
         /// <summary>
@@ -2311,6 +3006,7 @@ namespace Omnipotent.Services.KliveAPI
 
                     cacheEnabled = !disabled;
                     cacheDenylistPrefixes = ParseDenylist(denylist);
+                    allowPlainHttpFromInternet = await GetBoolOmniSetting("KliveAPIAllowPlainHttpFromInternet", defaultValue: false);
                     responseCache.Configure((long)Math.Max(1, maxMB) * 1024 * 1024, 10_000);
 
                     // Telemetry kill switches are inverted (…Disabled) for the same reason.
@@ -2479,10 +3175,11 @@ namespace Omnipotent.Services.KliveAPI
                 statsMethod = NormalizeMethod(req.HttpMethod);
                 defenceIp = OmniDefenceService.ExtractClientIp(req);
                 defenceUserAgent = sensitiveSettingsRequest ? null : req.UserAgent;
-                defenceQueryString = sensitiveSettingsRequest ? null : query;
+                // A WebSocket upgrade carries its session token as ?authorization=, a webhook as ?token=.
+                defenceQueryString = sensitiveSettingsRequest ? null : RedactQueryForAudit(query);
                 defenceFromWebsite = IsWebsiteClientRequest(req);
-                defenceClientPage = sensitiveSettingsRequest ? null : req.Headers["X-Klive-Page"] ?? req.Headers["Referer"];
-                defenceHeadersJson = sensitiveSettingsRequest ? null : CaptureHeadersJson(req);
+                defenceClientPage = sensitiveSettingsRequest ? null : RedactUrlForAudit(req.Headers["X-Klive-Page"] ?? req.Headers["Referer"]);
+                defenceHeadersJson = sensitiveSettingsRequest ? null : CaptureHeadersJson(req.Headers);
                 // Headers are copied now, while the request is live; the outcome is filled in the finally.
                 defenceSignals = sensitiveSettingsRequest ? null : RequestSignals.Capture(req, defenceIp);
                 string defenceAuthHeader = req.Headers["Authorization"] ?? string.Empty;
@@ -2501,6 +3198,21 @@ namespace Omnipotent.Services.KliveAPI
                 request.user = null;
                 request.userMessageBytes = Array.Empty<byte>();
                 request.userMessageContent = string.Empty;
+
+                if (req.IsSecureConnection)
+                {
+                    context.Response.Headers.Set("Strict-Transport-Security", "max-age=31536000");
+                }
+                else if (!IsPlainHttpAllowed(req.RemoteEndPoint?.Address, route, allowPlainHttpFromInternet))
+                {
+                    // Refused before any credential is looked at or any body is read.
+                    defenceOutcome = RequestOutcome.ClientError;
+                    defenceDenyReason = "HTTPSRequired";
+                    context.Response.KeepAlive = false;
+                    await request.ReturnResponse(JsonConvert.SerializeObject(new { error = "HTTPSRequired", message = $"Use https://{domainName}." }),
+                        "application/json", new NameValueCollection { { "Cache-Control", "no-store" } }, HttpStatusCode.Forbidden);
+                    return;
+                }
 
                 if (sensitiveSettingsRequest)
                 {
@@ -2534,6 +3246,7 @@ namespace Omnipotent.Services.KliveAPI
                 KMProfileManager.KMProfile? preResolvedUser = null;
                 Omnipotent.Profiles.Sessions.KMSession? preResolvedSession = null;
                 AccessDenyReason credentialFailure = AccessDenyReason.NoCredential;
+                string originWithoutProfile = defenceRequestOrigin;
                 string? credential = string.IsNullOrWhiteSpace(defenceAuthHeader) ? null : defenceAuthHeader;
                 if (credential == null && req.IsWebSocketRequest) credential = nameValueCollection["authorization"];
                 if (!string.IsNullOrWhiteSpace(credential))
@@ -2554,7 +3267,9 @@ namespace Omnipotent.Services.KliveAPI
                         activitySession = preResolvedSession;
                     }
                 }
-                bool skipDefenceGateForOwner = preResolvedUser?.IsOwner == true;
+                // Only an owner session (unguessable) passes a blocked IP. An owner password used as
+                // the bearer did too, so a blocked guesser still learned which guess was right.
+                bool skipDefenceGateForOwner = preResolvedUser?.IsOwner == true && preResolvedSession != null;
                 // Profiles load a moment after the listener starts (longer on the first boot that
                 // migrates passwords). Until then a credential can't be checked: say "try again",
                 // never "signed out", so a restart doesn't log the website out.
@@ -2568,6 +3283,16 @@ namespace Omnipotent.Services.KliveAPI
                     var decision = EvaluateDefenceGate(defence, defenceIp, route);
                     trace?.Enter(TelemetryStage.Prologue);
                     if (decision != IpThreatTracker.GateDecision.Allow && trace != null) trace.Denied = true;
+                    if (decision != IpThreatTracker.GateDecision.Allow && preResolvedSession == null)
+                    {
+                        // Recorded as a wrong guess is: a row naming the owner would link this IP to
+                        // him, and the gate lets every request from a linked IP through.
+                        defenceProfileId = null;
+                        defenceProfileName = null;
+                        defenceProfileRank = null;
+                        defenceRequestOrigin = originWithoutProfile;
+                        activityProfile = null;
+                    }
                     if (decision == IpThreatTracker.GateDecision.Block)
                     {
                         defenceOutcome = RequestOutcome.PreBlocked;
@@ -2627,6 +3352,7 @@ namespace Omnipotent.Services.KliveAPI
                     if (wsDecision.Allowed)
                     {
                         var wsContext = await context.AcceptWebSocketAsync(subProtocol: null);
+                        using var accessWatch = WatchSocketAccess(wsContext.WebSocket, credential, defenceIp, wsRouteData, preResolvedUser, preResolvedSession, route);
                         await wsRouteData.handler(context, wsContext.WebSocket, nameValueCollection, preResolvedUser);
                     }
                     else
@@ -2711,6 +3437,8 @@ namespace Omnipotent.Services.KliveAPI
                                 defenceBodyHash = OmniDefenceService.HashBody(request.userMessageBytes ?? Array.Empty<byte>());
                                 (defenceBodyText, defenceBodyTruncated) = TruncateBodyForStorage(
                                     request.userMessageBytes, request.userMessageContent, MaxStoredBodyBytes);
+                                (defenceBodyText, bool redacted) = RedactRequestBodyForAudit(route, defenceBodyText, req.ContentType);
+                                if (redacted) defenceBodyHash = null;
                             }
                         }
                     }
@@ -2757,7 +3485,9 @@ namespace Omnipotent.Services.KliveAPI
                     }
 
                     _ = ServiceLog($"Route {route} was requested without valid credentials.", false);
-                    bool isWebsiteNoProfile = defenceFromWebsite;
+                    // A wrong password is a guess wherever it claims to come from: the website headers
+                    // are set by the client, and used to cut its score from InvalidPassword to WebsiteNoProfile.
+                    bool isWebsiteNoProfile = defenceFromWebsite && !IsPasswordCredential(credential);
                     defenceOutcome = isWebsiteNoProfile ? RequestOutcome.WebsiteNoProfile : RequestOutcome.UnauthRoute;
                     defenceDenyReason = isWebsiteNoProfile
                         ? (string.IsNullOrWhiteSpace(credential) ? "WebsiteNoProfile" : "WebsiteInvalidProfile")
@@ -2803,19 +3533,24 @@ namespace Omnipotent.Services.KliveAPI
                 else
                 {
                     defenceOutcome = RequestOutcome.NotFound;
-                    if (!sensitiveSettingsRequest && CanRequestCarryBody(req.HttpMethod))
+                    if (!sensitiveSettingsRequest && CanRequestCarryBody(req.HttpMethod) && req.HasEntityBody)
                     {
                         try
                         {
-                            var (bodyBytes, bodyText) = await ReadRequestBodyAsync(req);
-                            defenceBodyLength = bodyBytes?.LongLength ?? 0;
-                            if (!sensitiveSettingsRequest)
-                            {
-                                defenceBodyHash = OmniDefenceService.HashBody(bodyBytes ?? Array.Empty<byte>());
-                                (defenceBodyText, defenceBodyTruncated) = TruncateBodyForStorage(bodyBytes, bodyText, MaxStoredBodyBytes);
-                            }
+                            var (bodyBytes, complete) = await ReadRequestBodyPrefixAsync(req.InputStream, MaxStoredBodyBytes);
+                            defenceBodyLength = complete ? bodyBytes.LongLength : Math.Max(bodyBytes.LongLength, req.ContentLength64);
+                            defenceBodyTruncated = !complete;
+                            // A hash of a prefix would claim a body it never saw.
+                            if (complete) defenceBodyHash = OmniDefenceService.HashBody(bodyBytes);
+                            if (!complete) context.Response.KeepAlive = false;
+                            string text = Encoding.UTF8.GetString(bodyBytes);
+                            (defenceBodyText, bool redacted) = RedactRequestBodyForAudit(route, text, req.ContentType);
+                            if (redacted) defenceBodyHash = null;
                         }
-                        catch { }
+                        catch
+                        {
+                            try { context.Response.KeepAlive = false; } catch { }
+                        }
                     }
                     if (sensitiveSettingsRequest && req.HasEntityBody) context.Response.KeepAlive = false;
                     await request.ReturnResponse("Route not found", "text/plain", null, HttpStatusCode.NotFound);
@@ -2841,10 +3576,12 @@ namespace Omnipotent.Services.KliveAPI
             catch (Exception ex)
             {
                 if (trace != null) trace.Exception = true;
+                // The caller gets an id to quote; the exception (paths, SQL, file layout) stays in the log.
+                string errorId = trace?.TraceIdHex ?? Convert.ToHexString(RandomNumberGenerator.GetBytes(8)).ToLowerInvariant();
                 if (sensitiveSettingsRequest)
-                    _ = ServiceLogError($"Error processing request: {statsRoute} ({ex.GetType().Name})");
+                    _ = ServiceLogError($"Error processing request: {statsRoute} ({ex.GetType().Name}) [error {errorId}]");
                 else
-                    _ = ServiceLogError(ex, "Error processing request: " + context.Request?.RawUrl);
+                    _ = ServiceLogError(ex, $"Error processing request: {UrlForLog(context?.Request)} [error {errorId}]");
                 defenceOutcome = RequestOutcome.ServerError;
                 try
                 {
@@ -2855,8 +3592,9 @@ namespace Omnipotent.Services.KliveAPI
                         byte[] errorBytes = Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(new
                         {
                             Error = "Unhandled exception while processing request.",
-                            Route = sensitiveSettingsRequest ? statsRoute : context.Request?.RawUrl,
-                            Message = sensitiveSettingsRequest ? "Sensitive settings request failed." : ex.Message
+                            Route = statsRoute,
+                            Message = sensitiveSettingsRequest ? "Sensitive settings request failed." : "Something went wrong on the server. Quote error " + errorId + " when reporting it.",
+                            ErrorId = errorId
                         }));
                         context.Response.ContentLength64 = errorBytes.Length;
                         await context.Response.OutputStream.WriteAsync(errorBytes, 0, errorBytes.Length);

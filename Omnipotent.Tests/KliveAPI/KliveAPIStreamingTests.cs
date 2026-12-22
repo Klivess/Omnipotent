@@ -131,7 +131,8 @@ public sealed class KliveAPIStreamingTests
         await api.CreateStreamingRoute("/stream", _ => Task.CompletedTask, HttpMethod.Put, KliveCloudPerms.FilesUpload, 1234);
 
         Assert.Equal(ApiService.RequestBodyMode.Buffered, api.ControllerLookup["/legacy"].requestBodyMode);
-        Assert.Null(api.ControllerLookup["/legacy"].maxBodyBytes);
+        // CreateRoute now applies a default limit (it used to be unlimited).
+        Assert.Equal(ApiService.DefaultMaxBodyBytes, api.ControllerLookup["/legacy"].maxBodyBytes);
         Assert.Equal(ApiService.RequestBodyMode.Streaming, api.ControllerLookup["/stream"].requestBodyMode);
         Assert.Equal(1234, api.ControllerLookup["/stream"].maxBodyBytes);
     }
