@@ -40,8 +40,15 @@ namespace Omnipotent.Services.KliveMail
         internal static MessageSummary? Best(IEnumerable<MessageSummary> matches, string? senderFilter)
             => matches.OrderByDescending(m => Rank(m, senderFilter)).ThenByDescending(m => m.ReceivedUtc).FirstOrDefault();
 
-        internal static bool Ready(MessageSummary mail, string? senderFilter, DateTime nowUtc)
-            => Rank(mail, senderFilter) == 3 || nowUtc - mail.ReceivedUtc >= Hold;
+        /// <summary>Whether to return the best match now. Not while a newer one that could still replace it is
+        /// being checked: after "resend code" the older, confirmed mail holds a code that no longer works.</summary>
+        internal static bool Ready(MessageSummary best, IEnumerable<MessageSummary> matches, string? senderFilter, DateTime nowUtc)
+        {
+            int rank = Rank(best, senderFilter);
+            if (rank < 3 && nowUtc - best.ReceivedUtc < Hold) return false;
+            return !matches.Any(m => m.SenderCheck == null && m.ReceivedUtc > best.ReceivedUtc && nowUtc - m.ReceivedUtc < Hold
+                && (rank < 3 || IsNamedSite(m.FromAddress, senderFilter)));
+        }
 
         /// <summary>One line for the agent. It holds nothing the sender wrote but a domain name.</summary>
         internal static string Describe(string? verdict, string fromAddress, string? senderFilter = null) => verdict switch

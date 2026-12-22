@@ -62,6 +62,9 @@ namespace Omnipotent.Services.KliveMail.Smtp
             if (message.Headers.Count(h => h.Id == HeaderId.From) != 1 || message.From.Count != 1
                 || message.From[0] is not MailboxAddress from || KliveMailDomains.HostOf(from.Address) is not { } domain)
                 return new(KliveMailSenderTrust.Fail, "the message does not have exactly one From address");
+            // The stored address is cut at this length, so its last '@' could then name a domain nobody checked.
+            if (from.Address.Length > KliveMailMessageStore.MaxHeaderChars)
+                return new(KliveMailSenderTrust.Fail, "the From address is longer than any real one");
 
             var (dkim, dkimWhy) = await CheckDkimAsync(message, domain, ct);
             if (dkim == MailCheck.Pass) return new(KliveMailSenderTrust.Pass, dkimWhy);

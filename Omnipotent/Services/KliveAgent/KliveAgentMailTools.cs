@@ -155,8 +155,8 @@ internal static class KliveAgentMailTools
                 if (hit != null)
                     mismatchNote = $"ADDRESS MISMATCH: this arrived at {hit.ToAddress}, not {box} — the site stored the address differently; use {hit.ToAddress} from now on.";
             }
-            // Not confirmed: the check may still be running, or the real mail may be right behind it.
-            bool held = hit != null && !last && !KliveMailSenderTrust.Ready(hit, fromContains, DateTime.UtcNow);
+            // Not confirmed, or a newer match is still being checked: the right mail may be moments away.
+            bool held = hit != null && !last && !KliveMailSenderTrust.Ready(hit, matches, fromContains, DateTime.UtcNow);
             if (hit != null && !held)
             {
                 var full = await repo.GetMessageAsync(hit.Id, ct);

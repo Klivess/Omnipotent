@@ -24,7 +24,7 @@ namespace Omnipotent.Services.KliveMail.Smtp
         internal const int MaxAttachments = 100;
         // Header text is repeated in every recipient's row and in the search index, and a header may be
         // as long as the message, so what is stored of it is bounded (real ones are far shorter).
-        private const int MaxHeaderChars = 1000;
+        internal const int MaxHeaderChars = 1000;
         private const int MaxSubjectChars = 4000;
         private const int MaxReferencesChars = 16_000;
 

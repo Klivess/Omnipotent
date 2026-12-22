@@ -179,6 +179,25 @@ namespace Omnipotent.Tests.AuditFixes.R09_Mail
             Assert.True(watch.Elapsed < TimeSpan.FromSeconds(8));
         }
 
+        // "aaa...a@site.test"@evil.test, padded so that what the store keeps of it ends in @site.test.
+        private static string PaddedAddress(int keptChars)
+            => "\"" + new string('a', keptChars - "\"@site.test".Length) + "@site.test\"@evil.test";
+
+        [Fact]
+        public async Task Verdict_FailsAnAddressTooLongToStore_WhichWouldNameAnotherDomainOnceCut()
+        {
+            const int max = KliveMailMessageStore.MaxHeaderChars;
+            string padded = PaddedAddress(max);
+            Assert.Equal("site.test", KliveMailDomains.HostOf(padded[..max]));
+            Assert.Equal("fail", (await VerdictAsync(SiteDns(), Mime(padded, "evil.test"), "x@evil.test")).Verdict);
+            Assert.Equal("fail", (await VerdictAsync(SiteDns(), Mime(padded, null), "x@evil.test")).Verdict);
+            // The same trick in an address that is kept whole is confirmed as what it is: mail from evil.test.
+            string whole = PaddedAddress(max - 20);
+            Assert.Equal("pass", (await VerdictAsync(SiteDns(), Mime(whole, "evil.test"), "x@evil.test")).Verdict);
+            Assert.Contains("evil.test", KliveMailSenderTrust.Describe("pass", whole, "site.test"));
+            Assert.Contains("not clearly the site", KliveMailSenderTrust.Describe("pass", whole, "site.test"));
+        }
+
         [Theory]
         [InlineData("site.com", "mail.site.com", true)]
         [InlineData("news.site.com", "mail.site.com", true)]
@@ -257,6 +276,20 @@ namespace Omnipotent.Tests.AuditFixes.R09_Mail
             var message = await repo.GetMessageAsync(rows[0].Id);
             Assert.Equal("pass", message!.SenderCheck);
             Assert.Contains("mail.site.test", message.SenderCheckDetail);
+        }
+
+        [Fact]
+        public async Task ArrivingMail_FromAPaddedAddress_IsNotConfirmedAsTheDomainItsStoredFormEndsIn()
+        {
+            await DeliverAsync(Store(SiteDns()), Mime(PaddedAddress(KliveMailMessageStore.MaxHeaderChars), "evil.test"), "a");
+
+            MessageSummary row;
+            var until = DateTime.UtcNow.AddSeconds(15);
+            do { await Task.Delay(50); row = Assert.Single(await repo.ListMessagesAsync(new MessageQuery())); }
+            while (row.SenderCheck == null && DateTime.UtcNow < until);
+            Assert.EndsWith("@site.test", row.FromAddress);
+            Assert.Equal("fail", row.SenderCheck);
+            Assert.Equal(0, KliveMailSenderTrust.Rank(row, "site.test"));
         }
 
         [Fact]
@@ -391,8 +424,62 @@ namespace Omnipotent.Tests.AuditFixes.R09_Mail
             Assert.Contains("555444", await WaitAsync("site.test", 1));
         }
 
-        [Fact]
-        public async Task StewardWaitForCode_PrefersTheConfirmedSender_AndNeverLosesACode()
+        [Theory]
+        [InlineData("no-reply@site.test", null, 1, false)]
+        [InlineData("no-reply@site.test", null, 25, true)]
+        [InlineData("no-reply@site.test", "pass", 1, true)]
+        [InlineData("no-reply@site.test", "fail", 1, true)]
+        [InlineData("x@site.test.evil.test", null, 1, true)] // cannot come before the confirmed one, whatever its check says
+        public void AConfirmedMail_WaitsOnlyForANewerOneThatMayReplaceIt(string newerFrom, string? newerCheck, int newerAge, bool ready)
+        {
+            var now = DateTime.UtcNow;
+            var older = new MessageSummary { FromAddress = "no-reply@site.test", SenderCheck = "pass", ReceivedUtc = now.AddMinutes(-3) };
+            var newer = new MessageSummary { FromAddress = newerFrom, SenderCheck = newerCheck, ReceivedUtc = now.AddSeconds(-newerAge) };
+            Assert.Equal(ready, KliveMailSenderTrust.Ready(older, new[] { newer, older }, "site.test", now));
+            // An unchecked mail from before the confirmed one never holds it up.
+            newer.ReceivedUtc = older.ReceivedUtc.AddSeconds(-1);
+            Assert.True(KliveMailSenderTrust.Ready(older, new[] { newer, older }, "site.test", now));
+        }
+
+        [Theory]
+        [InlineData("signup@klive.dev")]
+        [InlineData("sign.up@klive.dev")] // the near-miss address
+        public async Task WaitForEmail_AfterAResend_WaitsForTheNewMailsCheckInsteadOfReturningTheOldCode(string to)
+        {
+            await MailAsync("no-reply@site.test", "pass", 120, "111222", to);
+            string resent = await MailAsync("no-reply@site.test", null, 0, "333444", to);
+            var waiting = WaitAsync("site.test", 60);
+            await Task.Delay(500);
+            Assert.False(waiting.IsCompleted);
+            await repo.SetSenderCheckAsync(new[] { resent }, "pass", "test");
+
+            string reply = await waiting.WaitAsync(TimeSpan.FromSeconds(15));
+            Assert.Contains("Email id=" + resent, reply);
+            Assert.Contains("333444", reply);
+        }
+
+        [Theory]
+        [InlineData("signup@klive.dev")]
+        [InlineData("sign.up@klive.dev")]
+        public async Task StewardWaitForCode_AfterAResend_ReturnsTheNewCode(string to)
+        {
+            var tools = StewardTools();
+            // The near-miss address is only searched when this Steward may read it.
+            await tools.DispatchAsync("klivemail_create_mailbox", JsonConvert.SerializeObject(new { address = to }), CancellationToken.None);
+            await MailAsync("no-reply@site.test", "pass", 120, "111222", to);
+            string resent = await MailAsync("no-reply@site.test", null, 0, "333444", to);
+            var waiting = tools.DispatchAsync("klivemail_wait_for_code",
+                JsonConvert.SerializeObject(new { mailbox = "signup", senderContains = "site.test", timeoutSeconds = 60 }), CancellationToken.None);
+            await Task.Delay(1500);
+            Assert.False(waiting.IsCompleted, waiting.IsCompleted ? (await waiting).ResultText : "");
+            await repo.SetSenderCheckAsync(new[] { resent }, "pass", "test");
+
+            var result = await waiting.WaitAsync(TimeSpan.FromSeconds(20));
+            Assert.True(result.Succeeded, result.ResultText);
+            Assert.Contains("Verification code 333444", result.ResultText);
+        }
+
+        private StewardCommanderTools StewardTools()
         {
             var registry = new RegistryService();
             typeof(RegistryService).GetProperty(nameof(RegistryService.Store))!.SetValue(registry,
@@ -400,7 +487,7 @@ namespace Omnipotent.Tests.AuditFixes.R09_Mail
             var log = new StewardEventLogStore(_ => { });
             var store = new StewardStore(_ => { });
             var steward = store.CreateSteward("mail", "goal", 100, 100, 10, 5);
-            var tools = new StewardCommanderTools(steward, log, new StewardDigestStore(_ => { }), new StewardSubAgentManager(store, log),
+            return new StewardCommanderTools(steward, log, new StewardDigestStore(_ => { }), new StewardSubAgentManager(store, log),
                 new StewardGateManager(log, _ => { }),
                 new StewardBudgetLedger(store, log, new OpenRouterCostFetcher(() => Task.FromResult<string?>(null), _ => { }), _ => { }),
                 new StewardVault(_ => { }), store, "commander", "wake1")
@@ -409,6 +496,12 @@ namespace Omnipotent.Tests.AuditFixes.R09_Mail
                 Accounts = registry,
                 MailRepository = repo,
             };
+        }
+
+        [Fact]
+        public async Task StewardWaitForCode_PrefersTheConfirmedSender_AndNeverLosesACode()
+        {
+            var tools = StewardTools();
             Task<CommanderToolResult> WaitForCodeAsync() => tools.DispatchAsync("klivemail_wait_for_code",
                 JsonConvert.SerializeObject(new { mailbox = "signup", senderContains = "site.test", timeoutSeconds = 5 }), CancellationToken.None);
 

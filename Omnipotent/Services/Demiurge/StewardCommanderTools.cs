@@ -1917,7 +1917,7 @@ namespace Omnipotent.Services.Demiurge
                             // behind it) and then returned, labelled: a code that did arrive is never lost.
                             var own = await WithCodeAsync(await repo.ListMessagesAsync(mb, false, false, false, 1, 20, ct));
                             var hit = KliveMailSenderTrust.Best(own, senderContains);
-                            if (hit != null && (last || KliveMailSenderTrust.Ready(hit, senderContains, DateTime.UtcNow)))
+                            if (hit != null && (last || KliveMailSenderTrust.Ready(hit, own, senderContains, DateTime.UtcNow)))
                             {
                                 MarkCodeHandedOut(hit.Id);
                                 RecordMailboxAvailable(mb, purpose);
@@ -1944,7 +1944,7 @@ namespace Omnipotent.Services.Demiurge
                                     if (await MailboxAccessRefusalAsync(repo, Omnipotent.Services.KliveMail.Persistence.KliveMailRepository.NormalizeAddress(summary.ToAddress), floor, ct) == null)
                                         readable.Add(summary);
                                 hit = KliveMailSenderTrust.Best(readable, senderContains);
-                                if (hit != null && (last || KliveMailSenderTrust.Ready(hit, senderContains, DateTime.UtcNow)))
+                                if (hit != null && (last || KliveMailSenderTrust.Ready(hit, readable, senderContains, DateTime.UtcNow)))
                                 {
                                     string variant = Omnipotent.Services.KliveMail.Persistence.KliveMailRepository.NormalizeAddress(hit.ToAddress);
                                     MarkCodeHandedOut(hit.Id);
