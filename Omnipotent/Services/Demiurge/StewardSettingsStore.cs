@@ -52,14 +52,29 @@ namespace Omnipotent.Services.Demiurge
 
         /// <summary>The system-wide default settings new Stewards inherit. Falls back to the
         /// hardcoded <see cref="StewardSettings.Defaults"/> when no override file exists.</summary>
-        public StewardSettings GetSystemDefaults()
+        public StewardSettings GetSystemDefaults() => GetSystemDefaults(forUpdate: false);
+
+        /// <summary>Applies one change to the saved system defaults. Reading, changing and saving are one
+        /// step, so changes sent together both land. Throws, saving nothing, while the file cannot be read.</summary>
+        public StewardSettings UpdateSystemDefaults(Action<StewardSettings> change)
+        {
+            lock (systemLock)
+            {
+                var defaults = GetSystemDefaults(forUpdate: true);
+                change(defaults);
+                SaveSystemDefaults(defaults);
+                return defaults;
+            }
+        }
+
+        private StewardSettings GetSystemDefaults(bool forUpdate)
         {
             CacheDeps.NoteRead(SystemCacheKey);
             lock (systemLock)
             {
                 if (StewardDurableFile.Exists(systemDefaultsPath))
                 {
-                    var s = ReadOrRestrict(systemDefaultsPath, "system default settings");
+                    var s = ReadOrRestrict(systemDefaultsPath, "system default settings", forUpdate);
                     s.StewardID = "";
                     return s;
                 }
@@ -81,7 +96,31 @@ namespace Omnipotent.Services.Demiurge
 
         // ── per-Steward settings ──
 
-        public StewardSettings Get(string stewardID)
+        public StewardSettings Get(string stewardID) => Get(stewardID, forUpdate: false);
+
+        /// <summary>Applies one change to a Steward's saved settings. Reading, changing and saving are one
+        /// step, so changes sent together both land. Throws, saving nothing, while the file cannot be read:
+        /// the stand-in values <see cref="Get(string)"/> uses then must not replace what Klives saved.</summary>
+        public StewardSettings Update(string stewardID, Action<StewardSettings> change)
+        {
+            lock (LockFor(stewardID))
+            {
+                var settings = Get(stewardID, forUpdate: true);
+                change(settings);
+                Save(settings);
+                return settings;
+            }
+        }
+
+        /// <summary>Whether Klives lets this Steward run host code; null when its settings file is only
+        /// locked or refused just now, which says nothing about the switch.</summary>
+        public bool? HostShellAllowed(string stewardID)
+        {
+            try { return Get(stewardID, forUpdate: true).AllowHostShell; }
+            catch (IOException) { return null; }
+        }
+
+        private StewardSettings Get(string stewardID, bool forUpdate)
         {
             CacheDeps.NoteRead(CacheKey(stewardID));
             lock (LockFor(stewardID))
@@ -89,13 +128,13 @@ namespace Omnipotent.Services.Demiurge
                 string path = PathFor(stewardID);
                 if (StewardDurableFile.Exists(path))
                 {
-                    var s = ReadOrRestrict(path, $"settings for Steward {stewardID}");
+                    var s = ReadOrRestrict(path, $"settings for Steward {stewardID}", forUpdate);
                     s.StewardID = stewardID;
                     return s;
                 }
             }
             // No per-Steward file yet — inherit the system defaults (stamped with this Steward's ID).
-            var seeded = GetSystemDefaults();
+            var seeded = GetSystemDefaults(forUpdate);
             seeded.StewardID = stewardID;
             return seeded;
         }
@@ -117,10 +156,23 @@ namespace Omnipotent.Services.Demiurge
         /// of the two, a save may have committed without reaching the .bak, so host shell, outbound mail
         /// and account creation are switched off on what the .bak says; they are off too when neither
         /// file can be read. Older or default values would silently hand back what Klives had restricted.
+        /// With <paramref name="forUpdate"/>, a file that is only locked or refused is tried again and then
+        /// throws: its content is intact, and saving the stand-in values would lose it.
         /// </summary>
-        private StewardSettings ReadOrRestrict(string path, string what)
+        private StewardSettings ReadOrRestrict(string path, string what, bool forUpdate)
         {
-            if (TryRead(path, out var settings, out string? error)) return settings!;
+            StewardSettings? settings;
+            Exception? failure;
+            for (int attempt = 0; ; attempt++)
+            {
+                if (TryRead(path, out settings, out failure)) return settings!;
+                if (!forUpdate || failure is not (IOException or UnauthorizedAccessException)
+                    || failure is FileNotFoundException or DirectoryNotFoundException) break;
+                if (attempt >= 4)
+                    throw new IOException($"The {what} could not be read just now, so nothing was changed. Try again. ({failure.Message})", failure);
+                Thread.Sleep(100);
+            }
+            string error = failure!.Message;
             string? kept = StewardDurableFile.PreserveUnreadable(path, log, "StewardSettingsStore");
             string backup = StewardDurableFile.BackupPath(path);
             if (TryRead(backup, out settings, out _))
@@ -153,7 +205,7 @@ namespace Omnipotent.Services.Demiurge
             return restricted;
         }
 
-        private static bool TryRead(string path, out StewardSettings? settings, out string? error)
+        private static bool TryRead(string path, out StewardSettings? settings, out Exception? error)
         {
             settings = null;
             error = null;
@@ -165,7 +217,7 @@ namespace Omnipotent.Services.Demiurge
             }
             catch (Exception ex)
             {
-                error = ex.Message;
+                error = ex;
                 settings = null;
                 return false;
             }
@@ -185,12 +237,16 @@ namespace Omnipotent.Services.Demiurge
             }
         }
 
-        /// <summary>Seeds a Steward's settings from the system defaults at creation (idempotent).</summary>
+        /// <summary>Seeds a Steward's settings from the system defaults at creation (idempotent). While those
+        /// cannot be read nothing is saved: the Steward has no file yet, so it inherits them on every read.</summary>
         public StewardSettings EnsureCreated(string stewardID)
         {
-            var s = Get(stewardID); // inherits system defaults when no file exists yet
-            Save(s);
-            return s;
+            try { return Update(stewardID, _ => { }); } // inherits system defaults when no file exists yet
+            catch (IOException ex)
+            {
+                log($"StewardSettingsStore: settings for Steward {stewardID} were not saved ({ex.Message}).");
+                return Get(stewardID);
+            }
         }
     }
 }

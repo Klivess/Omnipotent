@@ -21,13 +21,13 @@ namespace Omnipotent.Services.Demiurge
         private readonly Demiurge parent;
         private sealed record ActiveWake(string WakeID, long LeaseGeneration, CancellationTokenSource Cancellation);
         private readonly ConcurrentDictionary<string, ActiveWake> activeWakes = new(StringComparer.Ordinal); // key: stewardID/agentID
-        private readonly ConcurrentDictionary<string, object> wakeGates = new(StringComparer.Ordinal);
+        private readonly ConcurrentDictionary<string, object> wakeGates;
 
         // Triggers/messages that arrived for a sub-agent while it was already awake. Parity with the
         // Commander: a directed stimulus to a busy sub-agent must not vanish. Drained at each tool-loop
         // turn boundary (so it lands mid-wake, like Commander steering) and, for any leftover at the
         // finish/enqueue race, folded into a follow-up wake. Keyed by stewardID/agentID.
-        private readonly ConcurrentDictionary<string, ConcurrentQueue<string>> steerQueue = new(StringComparer.Ordinal);
+        private readonly ConcurrentDictionary<string, ConcurrentQueue<string>> steerQueue;
 
         // Consecutive wakes ending with zero productive actions, per stewardID/agentID. Read by the
         // heartbeat to back off on agents that keep waking with nothing to do; cleared by any
@@ -40,9 +40,20 @@ namespace Omnipotent.Services.Demiurge
         // Productive workers roll into fresh contexts immediately. There is no continuation-count
         // limit; repeated/equivalent results do not earn renewal.
 
+        // Set when Demiurge stops or replaces this runner. Its wakes end and it starts no more.
+        private volatile bool retired;
+        private bool Retired => retired || !ReferenceEquals(parent.SubAgentRunner, this);
+
         public StewardSubAgentRunner(Demiurge parent)
         {
             this.parent = parent;
+            // An in-process restart builds a new runner on the same service while the old one's wakes, which
+            // run on their own tokens, are still going. Stop them before recovery starts replacements, and
+            // take over the messages waiting for them (with the gates that guard those): they exist nowhere else.
+            var previous = parent.SubAgentRunner;
+            previous?.CancelAllActiveWakes("Demiurge restarted.");
+            wakeGates = previous?.wakeGates ?? new(StringComparer.Ordinal);
+            steerQueue = previous?.steerQueue ?? new(StringComparer.Ordinal);
         }
 
         private static string Key(string stewardID, string agentID) => $"{stewardID}/{agentID}";
@@ -72,6 +83,17 @@ namespace Omnipotent.Services.Demiurge
             IReadOnlyList<StewardWakeAdmission.DeferredWake> releasedPermit = Array.Empty<StewardWakeAdmission.DeferredWake>();
             lock (WakeGate(key))
             {
+                // The queue is shared with the runner that replaces this one, whose next wake reads it.
+                if (retired)
+                {
+                    if (queueIfBusy)
+                    {
+                        var kept = steerQueue.GetOrAdd(key, _ => new ConcurrentQueue<string>());
+                        if (kept.Count < MaxPendingTriggers && !kept.Contains(trigger)) kept.Enqueue(trigger);
+                    }
+                    return null;
+                }
+
                 if (activeWakes.TryGetValue(key, out var current))
                 {
                     if (!queueIfBusy) return null;
@@ -202,6 +224,20 @@ namespace Omnipotent.Services.Demiurge
         /// the Commander to notice the worker went quiet).</summary>
         private void FinishWake(Steward steward, StewardAgentRecord agent, string key, ActiveWake active, bool continueAfterSlice)
         {
+            if (retired)
+            {
+                // The permits, the queued messages and any follow-up belong to the runner that replaces this one.
+                // Its recovery resumes exactly the workers that still hold a lease, so unfinished work keeps it.
+                lock (WakeGate(key)) activeWakes.TryRemove(new KeyValuePair<string, ActiveWake>(key, active));
+                try
+                {
+                    if (!continueAfterSlice)
+                        parent.RuntimeState.ReleaseAgentWakeLease(steward.StewardID, agent.AgentID, active.WakeID, active.LeaseGeneration);
+                }
+                catch (Exception ex) { _ = parent.ServiceLogError(ex, $"Demiurge: could not release the wake lease of {key}"); }
+                active.Cancellation.Dispose();
+                return;
+            }
             var missed = new List<string>();
             IReadOnlyList<StewardWakeAdmission.DeferredWake> promoted = Array.Empty<StewardWakeAdmission.DeferredWake>();
             try
@@ -291,6 +327,30 @@ namespace Omnipotent.Services.Demiurge
         /// In-memory on purpose: a restart resets the backoff to base, which is one extra wake.</summary>
         public int UnproductiveStreak(string stewardID, string agentID) =>
             unproductiveWakes.TryGetValue(Key(stewardID, agentID), out int n) ? n : 0;
+
+        /// <summary>
+        /// Retires this runner: every worker wake it is running ends at once, instead of running on beside
+        /// the replacements a restart starts, and it starts no more.
+        /// </summary>
+        public int CancelAllActiveWakes(string reason)
+        {
+            retired = true;
+            int cancelled = 0;
+            foreach (var (key, active) in activeWakes.ToArray())
+            {
+                try
+                {
+                    int slash = key.IndexOf('/');
+                    parent.RuntimeState.RequestAgentWakeCancellation(key[..slash], key[(slash + 1)..],
+                        active.WakeID, active.LeaseGeneration, reason);
+                }
+                catch { /* cancelling the token below is what stops the wake */ }
+                // Asynchronous so a wake's own cancellation callbacks cannot run on, or throw into, this caller.
+                try { _ = active.Cancellation.CancelAsync(); cancelled++; }
+                catch (ObjectDisposedException) { }
+            }
+            return cancelled;
+        }
 
         public int CancelSteward(string stewardID)
         {
@@ -409,6 +469,9 @@ namespace Omnipotent.Services.Demiurge
             // outside the scope the LLM service is declared in. Parity with the Commander: a flat-fee
             // router's rate limit is a one-minute fair-use window, not an exhausted balance.
             bool flatFeeProvider = false;
+            // Another wake owns this agent now, or a restart replaced this runner.
+            bool leaseLost = false;
+            bool Superseded() => leaseLost || Retired;
             try
             {
                 var running = parent.RuntimeState.MarkAgentWakeRunning(stewardID, agent.AgentID, wakeID, leaseGeneration);
@@ -507,7 +570,13 @@ namespace Omnipotent.Services.Demiurge
                 while (true)
                 {
                     cts.Token.ThrowIfCancellationRequested();
-                    parent.RuntimeState.HeartbeatAgentWakeLease(stewardID, agent.AgentID, wakeID, leaseGeneration);
+                    if (Retired
+                        || !parent.RuntimeState.HeartbeatAgentWakeLease(stewardID, agent.AgentID, wakeID, leaseGeneration).Applied)
+                    {
+                        leaseLost = true;
+                        cts.Cancel();
+                        cts.Token.ThrowIfCancellationRequested();
+                    }
                     if (!await providerRecovery.WaitForAdmissionAsync(
                             () => StewardWakeRecovery.BlockedUntil(parent.RuntimeState.Get(stewardID), agent.AgentID, DateTime.UtcNow),
                             () => parent.RuntimeState.HeartbeatAgentWakeLease(stewardID, agent.AgentID, wakeID, leaseGeneration), cts.Token))
@@ -523,7 +592,8 @@ namespace Omnipotent.Services.Demiurge
                     // Budget guardrail (parity with the Commander): stop this sub-agent wake if the Steward
                     // was paused (e.g. token budget exhausted) since the last turn, before the next LLM call.
                     if (parent.Store.GetSteward(stewardID)?.Status != StewardStatus.Active ||
-                        parent.SubAgents.ListActive(stewardID).All(a => a.AgentID != agent.AgentID))
+                        parent.TryListActiveAgents(stewardID, "the running wake continues") is { } activeAgents
+                            && activeAgents.All(a => a.AgentID != agent.AgentID))
                     {
                         // NOT WakeCompleted: nothing was attempted. Reporting completion here marked the
                         // worker Completed, told the Commander the objective was done, and counted as a
@@ -1007,10 +1077,18 @@ namespace Omnipotent.Services.Demiurge
             catch (OperationCanceledException) when (cts.IsCancellationRequested)
             {
                 outcome = StewardEventTypes.WakeCancelled;
-                var lease = parent.RuntimeState.Get(stewardID).ActiveAgentWakeLeases.GetValueOrDefault(agent.AgentID);
-                string reason = lease?.WakeID == wakeID ? lease.CancellationReason ?? "Agent stop requested." : "Agent stop requested.";
-                outcomeText = $"Agent {agent.AgentID} wake cancelled: {reason}";
-                outcomePayloadJson = JsonConvert.SerializeObject(new { reason = "wake-cancellation-requested", detail = reason });
+                if (Superseded())
+                {
+                    outcomeText = $"Agent {agent.AgentID} wake stopped: Demiurge restarted. The agent continues in a new wake.";
+                    outcomePayloadJson = JsonConvert.SerializeObject(new { reason = "wake-superseded" });
+                }
+                else
+                {
+                    var lease = parent.RuntimeState.Get(stewardID).ActiveAgentWakeLeases.GetValueOrDefault(agent.AgentID);
+                    string reason = lease?.WakeID == wakeID ? lease.CancellationReason ?? "Agent stop requested." : "Agent stop requested.";
+                    outcomeText = $"Agent {agent.AgentID} wake cancelled: {reason}";
+                    outcomePayloadJson = JsonConvert.SerializeObject(new { reason = "wake-cancellation-requested", detail = reason });
+                }
             }
             catch (OpenRouterCreditExhaustedException ex)
             {
@@ -1059,9 +1137,13 @@ namespace Omnipotent.Services.Demiurge
             finally
             {
                 // Clear the live indicator on every exit path, so a finished worker never lingers
-                // on the panel as still generating.
-                parent.Activity.End(stewardID, agent.AgentID);
-                try { if (parent.Desktops != null) await parent.Desktops.ReleaseAgentInputsAsync(stewardID, agent.AgentID); } catch { }
+                // on the panel as still generating. A superseded wake leaves it, the desktop inputs
+                // and the work state to the wake that replaces it.
+                if (!Superseded())
+                {
+                    parent.Activity.End(stewardID, agent.AgentID);
+                    try { if (parent.Desktops != null) await parent.Desktops.ReleaseAgentInputsAsync(stewardID, agent.AgentID); } catch { }
+                }
                 if (wakePromptTokens > 0 || wakeCompletionTokens > 0)
                     outcomeText += $" (this wake: ~${wakeCostUsd:0.###}, {wakePromptTokens + wakeCompletionTokens} tokens)";
                 try
@@ -1081,12 +1163,13 @@ namespace Omnipotent.Services.Demiurge
                 // An unreadable roster throws; the claimed stimuli and the backoff below must still settle.
                 try
                 {
-                    parent.SubAgents.UpdateWorkState(stewardID, agent.AgentID,
-                        assignmentNeedsCommanderFollowup || assignmentStaysOpen ? StewardAgentWorkStatus.Assigned
-                        : outcome == StewardEventTypes.WakeCompleted
-                            ? (endedAtWorkSlice ? StewardAgentWorkStatus.Assigned : StewardAgentWorkStatus.Completed)
-                            : StewardAgentWorkStatus.Assigned,
-                        finalReport ?? outcomeText);
+                    if (!Superseded() || outcome == StewardEventTypes.WakeCompleted)
+                        parent.SubAgents.UpdateWorkState(stewardID, agent.AgentID,
+                            assignmentNeedsCommanderFollowup || assignmentStaysOpen ? StewardAgentWorkStatus.Assigned
+                            : outcome == StewardEventTypes.WakeCompleted
+                                ? (endedAtWorkSlice ? StewardAgentWorkStatus.Assigned : StewardAgentWorkStatus.Completed)
+                                : StewardAgentWorkStatus.Assigned,
+                            finalReport ?? outcomeText);
                 }
                 catch (Exception ex) { _ = parent.ServiceLogError(ex, $"Demiurge: could not record the work state of {stewardID}/{agent.AgentID}"); }
                 parent.StimulusQueue.AcknowledgeWake(wakeID, outcome == StewardEventTypes.WakeCompleted);
@@ -1100,9 +1183,11 @@ namespace Omnipotent.Services.Demiurge
                 // hours after the Steward was resumed.
                 string streakKey = Key(stewardID, agent.AgentID);
                 if (productiveActions > 0) unproductiveWakes.TryRemove(streakKey, out _);
-                else if (outcome != StewardEventTypes.WakeCancelled)
+                else if (outcome != StewardEventTypes.WakeCancelled && !Superseded())
                     unproductiveWakes.AddOrUpdate(streakKey, 1, (_, n) => n + 1);
             }
+            // Stopped halfway by a restart: the assignment goes on, and FinishWake leaves the lease that says so.
+            if (Superseded() && outcome != StewardEventTypes.WakeCompleted) return Retired;
             var wakeEvents = parent.EventLog.ReadSince(stewardID, wakeStartSeq, max: 2000);
             long? verifiedProgressSequence = wakeEvents.Where(e =>
                     e.Type is StewardEventTypes.ArtifactAdded or StewardEventTypes.StewardFileChanged
@@ -1348,11 +1433,12 @@ THE STEWARD'S GOAL (context, not your whole job): {steward.Goal}";
                         kHits = kHits.Where(h => !DemiurgeContextBudget.LooksLikeHarnessLeak(h.Text)).ToList();
                     if (kHits is { Count: > 0 })
                     {
-                        sb.BeginSection("knowledge","── RELEVANT KNOWLEDGE (Klives' knowledge base) ──");
+                        // Its text comes from web pages, other people's chats and other agents, so it is quoted as data.
+                        sb.BeginSection("knowledge",$"── RELEVANT KNOWLEDGE (Klives' knowledge base; {Omnipotent.Services.KliveRAG.HybridRetriever.DataNotInstructions}) ──");
                         var fitted = DemiurgeContextBudget.FitItemsInBudget(
                             kHits, DemiurgeContextBudget.SubAgentKnowledgeBudget, h => h.Text, h => h.Score);
                         foreach (var h in fitted)
-                            sb.AppendLine($"[{h.Source}] {DemiurgeContextBudget.TruncateToTokens(h.Text, 160)} (doc:{h.DocId})");
+                            sb.AppendLine($"{Omnipotent.Services.KliveRAG.HybridRetriever.Tag(h.Source, h.Title)}] {Omnipotent.Services.KliveRAG.HybridRetriever.Quote(DemiurgeContextBudget.TruncateToTokens(h.Text, 160))} (doc:{h.DocId})");
                     }
                 }
                 catch { /* best-effort */ }

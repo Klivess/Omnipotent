@@ -521,7 +521,9 @@ namespace Omnipotent.Services.Demiurge
                     maxOutputTokens = contextPolicy.MaxOutputTokens;
                     sliceTokenBudget = contextPolicy.WorkSliceTokenBudget;
                 }
-                parent.SubAgents.EnsureCommander(stewardID);
+                // An unreadable roster must not end the wake: nothing below needs the Commander's own record.
+                try { parent.SubAgents.EnsureCommander(stewardID); }
+                catch (Exception ex) { parent.NoteRosterUnreadable(stewardID, "its Commander works on without it", ex); }
 
                 // The Commander is video-tier: core tools plus the full computer-use surface. The
                 // canonical set is what validation, auditing and dispatch speak; the folded set is
@@ -576,15 +578,16 @@ namespace Omnipotent.Services.Demiurge
                 // was `Count <= 1` — and ListActive counts the Commander, so one spawn took the count to
                 // 2 and the checkpoint never fired again for the life of the Steward. That single
                 // condition is why live Stewards sat at one worker with most of the cap unused.
-                var roster = parent.SubAgents.ListActive(stewardID);
+                // Unreadable is not "no workers": this wake just gets no staffing advice.
+                var roster = parent.TryListActiveAgents(stewardID, "this Commander wake gets no staffing checkpoint");
                 int underStaffedStreak = 0;
-                if (StewardStaffing.IsUnderStaffed(steward, readyMilestones, roster))
+                if (roster != null && StewardStaffing.IsUnderStaffed(steward, readyMilestones, roster))
                     underStaffedStreak = underStaffedWakes.AddOrUpdate(stewardID, 1, (_, n) => n + 1);
                 else
                     underStaffedWakes.TryRemove(stewardID, out _);
                 // The streak counts this wake; the composer wants how many PRECEDING wakes were already
                 // under-staffed, so it can say "the 3rd consecutive wake" and mean it.
-                string? staffingCheckpoint = StewardStaffing.ComposeCheckpoint(
+                string? staffingCheckpoint = roster == null ? null : StewardStaffing.ComposeCheckpoint(
                     steward, approvedPlan, readyMilestones, roster, DateTime.UtcNow,
                     Math.Max(0, underStaffedStreak - 1));
                 if (staffingCheckpoint != null)

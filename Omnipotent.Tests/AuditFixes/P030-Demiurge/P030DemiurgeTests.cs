@@ -111,8 +111,9 @@ namespace Omnipotent.Tests.AuditFixes.P030_Demiurge
     [Collection("DemiurgeSerial")]
     public class P030CouncilTests
     {
+        // Creates the directory: some tests write a file before any store exists to do it.
         private static string PathFor(string pid) =>
-            Path.Combine(OmniPaths.GetPath(OmniPaths.GlobalPaths.DemiurgeCouncilsDirectory), pid + ".councils.json");
+            Path.Combine(Directory.CreateDirectory(OmniPaths.GetPath(OmniPaths.GlobalPaths.DemiurgeCouncilsDirectory)).FullName, pid + ".councils.json");
 
         private static CouncilSession Session(string pid, string topic, DateTime? created = null) => new()
         {

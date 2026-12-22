@@ -231,8 +231,9 @@ namespace Omnipotent.Tests.AuditFixes.P014_Demiurge
     [Collection("DemiurgeSerial")]
     public class RosterPersistenceTests
     {
-        private static string RosterPath(string stewardID) =>
-            Path.Combine(OmniPaths.GetPath(OmniPaths.GlobalPaths.DemiurgeDirectory), "Agents", stewardID + ".agents.json");
+        // Creates the directory: a test may write a file before any manager exists to do it.
+        private static string RosterPath(string stewardID) => Path.Combine(Directory.CreateDirectory(
+            Path.Combine(OmniPaths.GetPath(OmniPaths.GlobalPaths.DemiurgeDirectory), "Agents")).FullName, stewardID + ".agents.json");
 
         [Fact]
         public void UnreadableRoster_IsNeverReplacedByACommanderOnlyRoster()
