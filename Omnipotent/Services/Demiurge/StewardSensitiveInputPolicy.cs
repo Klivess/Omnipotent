@@ -137,6 +137,19 @@ namespace Omnipotent.Services.Demiurge
                 ? uri.Host.ToLowerInvariant()
                 : null;
 
+        /// <summary>Hosts that take payments for many unrelated shops, so two orders can meet there.</summary>
+        private static readonly string[] PaymentProviders =
+        {
+            "paypal.com", "paypal.me", "venmo.com", "stripe.com", "adyen.com", "klarna.com", "checkout.com", "squareup.com", "square.link",
+            "braintreegateway.com", "braintree-api.com", "worldpay.com", "opayo.eu", "sagepay.com", "authorize.net", "cybersource.com",
+            "mollie.com", "2checkout.com", "paddle.com", "lemonsqueezy.com", "fastspring.com", "razorpay.com", "payu.com", "gocardless.com",
+            "trustly.com", "afterpay.com", "clearpay.co.uk", "affirm.com", "sezzle.com", "skrill.com", "cash.app", "bitpay.com",
+            "commerce.coinbase.com", "shop.app", "pay.google.com", "payments.google.com", "pay.amazon.com", "payments.amazon.com",
+        };
+
+        internal static bool IsPaymentProvider(string? host) =>
+            PaymentProviders.Any(p => host == p || host?.EndsWith("." + p, StringComparison.Ordinal) == true);
+
         // ── which page a call acts on ──
 
         internal sealed record BrowserTab(string ID, string Url, bool Active);

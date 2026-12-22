@@ -242,7 +242,12 @@ namespace Omnipotent.Services.Demiurge
             }
 
             return Charge(call, press, amount, approximate, confirmed,
-                Describe(call, attempt.Label, HostOf(attempt.Tab?.Url) ?? HostOf(tab?.Url), amount, confirmed ? ", order confirmed" : ""));
+                Describe(call, attempt.Label, HostOf(attempt.Tab?.Url) ?? HostOf(tab?.Url), amount, confirmed ? ", order confirmed" : ""),
+                (tab ?? attempt.Tab) is not { } left ? null : new StewardPurchaseLedger.Watch
+                {
+                    TabID = left.ID, Url = left.Url, Label = attempt.Label ?? "", InFrame = inFrame,
+                    SaidConfirmed = SaysConfirmed(page?.Text ?? before),
+                });
         }
 
         private static string Quoted(string? label) => string.IsNullOrWhiteSpace(label) ? "the order button" : $"'{Short(label)}'";
@@ -252,13 +257,14 @@ namespace Omnipotent.Services.Demiurge
             + (amount == null ? "" : $" ({amount}{outcome})");
 
         private string Charge(Call call, StewardPurchaseLedger.Press press, Money amount, bool approximate, bool confirmed, string description,
-            StewardPurchaseLedger.Entry? known = null)
+            StewardPurchaseLedger.Watch? watch, StewardPurchaseLedger.Entry? known = null)
         {
             double charged = ledger.Book(call.StewardID, press, amount.Usd, approximate, confirmed,
-                description, DateTime.UtcNow, due => call.Charge(due, description), known);
+                description, DateTime.UtcNow, due => call.Charge(due, description), watch, known);
             var (spent, budget) = call.ReadBudget();
             return charged <= 0
-                ? $"MONEY: this purchase ({amount}) is already on the money budget; it was not charged again."
+                ? $"MONEY: this purchase ({amount}) is already on the money budget; it was not charged again. "
+                    + "If it was a separate order of the same amount, call record_money_spend for it."
                 : (charged < amount.Usd - 0.005
                     ? $"MONEY: ${charged:0.00} more was charged to the money budget, because this purchase now comes to {amount}"
                     : $"MONEY: {amount} was charged to the money budget for this purchase")
@@ -284,10 +290,12 @@ namespace Omnipotent.Services.Demiurge
 
         /// <summary>
         /// Looks once more at the agent's presses that had not placed their order, before its next desktop
-        /// call changes the page, and charges those that turn out to have. Returns a line for the agent, or
-        /// null when there is nothing to say. Once the agent has pressed something else, only a confirmation
-        /// on a site of that order counts; once it leaves the page itself, nothing does. It also notes which
-        /// tabs a press led to, so the payment page it opened is known to be the same order.
+        /// call changes the page, and charges those that turn out to have. A press that was charged before its
+        /// page confirmed anything is looked at too, but only to close its order, so the next one is not taken
+        /// for it; that never charges. Returns a line for the agent, or null when there is nothing to say. Once
+        /// the agent has pressed something else, only a confirmation on a site of that order counts; once it
+        /// leaves the page itself, nothing does. It also notes which tabs a press led to, so the payment page it
+        /// opened is known to be the same order.
         /// </summary>
         public async Task<string?> LookAgainAsync(Call call)
         {
@@ -316,24 +324,32 @@ namespace Omnipotent.Services.Demiurge
                 if (page != null)
                 {
                     bool moved = tab!.Url != watch.Url;
-                    bool acted = watch.Acted || handedBack;
+                    // A payment window can close onto a tab that is none of the order's.
+                    bool acted = watch.Acted || handedBack || press.Settled && press.Tabs.Count > 0 && !press.Tabs.ContainsKey(tab.ID);
                     string site = SiteOf(HostOf(tab.Url) ?? "");
                     bool confirmed = SaysConfirmed(page.Text) && (moved || !watch.SaidConfirmed)
                         && (!acted || press.Sites.Concat(press.LedTo).Any(s => SiteOf(s) == site));
-                    bool wentThrough = !acted && !SaysFailed(page.Text) && !StillOffers(page, tab.Url, watch.Url, watch.Label, watch.InFrame);
-                    if (confirmed || wentThrough)
+                    if (press.Settled)
+                    {
+                        if (confirmed || await ShowsConfirmationElsewhereAsync(call, press, tab.ID, tabs!)) ledger.Confirm(call.StewardID, press);
+                    }
+                    else if (confirmed || !acted && !SaysFailed(page.Text) && !StillOffers(page, tab.Url, watch.Url, watch.Label, watch.InFrame))
                     {
                         string pressedOn = press.Sites.LastOrDefault() ?? "";
                         var amount = press.Usd > 0 ? new Money(press.Usd, "USD", press.Usd) : FindTotal(page.Text);
                         if (amount is { Usd: > 0 })
                             lines.Add(Charge(call, new(call.AgentID, pressedOn, ""), amount, press.Approximate || amount.Currency != "USD", confirmed,
-                                Describe(call, watch.Label, pressedOn, amount, confirmed ? ", order confirmed later" : ", the page moved on later"), press));
+                                Describe(call, watch.Label, pressedOn, amount, confirmed ? ", order confirmed later" : ", the page moved on later"),
+                                new StewardPurchaseLedger.Watch
+                                {
+                                    TabID = tab.ID, Url = tab.Url, Label = watch.Label, InFrame = watch.InFrame,
+                                    SaidConfirmed = SaysConfirmed(page.Text), Acted = watch.Acted,
+                                }, press));
                         else
                         {
                             ledger.MovedOn(call.StewardID, press, left: true);
                             if (amount == null) lines.Add(Note(call, watch.Label, "https://" + pressedOn, "looks to have been placed"));
                         }
-                        continue;
                     }
                 }
                 if (leaves && !OpensOwnTab(call.ToolName, call.Args) && (actedOn == null || actedOn == (tab?.ID ?? watch.TabID)))
@@ -342,6 +358,15 @@ namespace Omnipotent.Services.Demiurge
                     ledger.MovedOn(call.StewardID, press, left: false);
             }
             return lines.Count == 0 ? null : string.Join("\n", lines);
+        }
+
+        /// <summary>Whether another tab of an order, such as the shop's behind a payment window, says it went through.</summary>
+        private static async Task<bool> ShowsConfirmationElsewhereAsync(Call call, StewardPurchaseLedger.Entry press, string lookedAt, List<BrowserTab> tabs)
+        {
+            foreach (var tab in tabs.Where(t => t.ID != lookedAt && press.Tabs.TryGetValue(t.ID, out bool wentElsewhere) && !wentElsewhere).ToList())
+                if (HostOf(tab.Url) is { } host && (press.Sites.Contains(host) || press.LedTo.Contains(host))
+                    && await call.ReadPage(tab) is { OffersCommit: false } page && SaysConfirmed(page.Text)) return true;
+            return false;
         }
 
         private string Note(Call call, string? label, string? url, string what, Money? amount = null)

@@ -187,6 +187,139 @@ public sealed class HostedPaymentTests : IDisposable
         Assert.Equal(new[] { 30.0, 50.0 }, charges.Order());
     }
 
+    private const string PayPal = "https://www.paypal.com/checkoutnow";
+    private const string ShopA = "https://shop.example/done", ShopB = "https://other.example/cart";
+
+    /// <summary>The shop's own button ("PayPal") is no purchase button, so only the press on the provider is known.</summary>
+    private void AtPayPal(string text, string tab = "t1") => Show(tab, PayPal, text, "Complete Purchase");
+
+    /// <summary>Goes to the second shop and on to the provider, by navigating in the same tab or in a new one.</summary>
+    private async Task GoToSecondOrder(string text, bool newTab)
+    {
+        string tab = newTab ? "t2" : "t1";
+        await Do("computer_navigate", new JObject { ["url"] = ShopB, ["newTab"] = newTab }.ToString(),
+            () => { Show(tab, ShopB, "Total $30.00", "PayPal"); front = tab; });
+        await Do("computer_click_text", "{\"text\":\"PayPal\"}", () => AtPayPal(text, tab));
+    }
+
+    [Theory]
+    [InlineData("Thank you for your order", false)]
+    [InlineData("Thank you for your order", true)]
+    [InlineData("See you soon", false)] // nothing there reads as a confirmation
+    [InlineData("See you soon", true)]
+    public async Task ASecondShopsOrderOnTheSameProvider_IsItsOwnPurchase(string firstShopSays, bool newTab)
+    {
+        budget = 50;
+        AtPayPal("Total $50.00");
+        await Press(Complete, () => Show("t1", PayPal, "Processing"));
+        Assert.Equal(50, Assert.Single(charges));
+        Show("t1", ShopA, firstShopSays);
+        await GoToSecondOrder("Total $30.00", newTab);
+        string tab = newTab ? "t2" : "t1";
+        Assert.Contains("MONEY_BUDGET", await Press(Complete, () => Assert.Fail("The input was sent.")));
+        budget = 79;
+        Assert.Contains("$29.00", await Press(Complete, () => Assert.Fail("The input was sent.")));
+        budget = 80;
+        Assert.Null(await Press(Complete, () => Show(tab, "https://other.example/done", "Thank you for your order")));
+        Assert.Equal(new[] { 50.0, 30.0 }, charges);
+        Assert.Null(await LookAgain());
+        Assert.Equal(2, charges.Count);
+        Assert.Empty(notices);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ASecondShopsOrderWithNoReadableAmount_IsNotedInsteadOfTakenForTheFirst(bool newTab)
+    {
+        AtPayPal("Total $50.00");
+        await Press(Complete, () => Show("t1", PayPal, "Processing"));
+        Show("t1", ShopA, "See you soon");
+        await GoToSecondOrder("Pay Other Ltd", newTab);
+        await Press(Complete, () => Show(newTab ? "t2" : "t1", "https://other.example/done", "Thank you for your order"));
+        Assert.Equal(50, Assert.Single(charges));
+        Assert.Contains("unknown amount", Assert.Single(notices));
+    }
+
+    [Fact]
+    public async Task ASecondOrderAtOneShop_IsAnotherCharge_OnceTheFirstConfirmsLate()
+    {
+        await Press(PlaceOrder, () => Show("t1", "https://shop.example/next", "Working on it"));
+        Assert.Equal(50, Assert.Single(charges));
+        Confirmed();
+        Assert.Null(await LookAgain());
+        Assert.Single(charges);
+        AtTheShop("$30.00");
+        await Press(PlaceOrder, () => Confirmed());
+        Assert.Equal(new[] { 50.0, 30.0 }, charges);
+    }
+
+    [Fact]
+    public async Task ALateConfirmation_IsSeenBehindAPaymentWindowThatStaysOpen()
+    {
+        await Press(PlaceOrder, () => { AtPayPal("Total $50.00", "t2"); front = "t2"; });
+        await Press(Complete, () => Show("t2", PayPal, "You can close this window"));
+        Assert.Equal(50, Assert.Single(charges));
+        Confirmed();
+        await Do("computer_browser_action", "{\"op\":\"close_tab\"}", () => { tabs.Remove("t2"); front = "t1"; });
+        AtTheShop();
+        await Press(PlaceOrder, () => Confirmed());
+        Assert.Equal(new[] { 50.0, 50.0 }, charges);
+    }
+
+    [Fact]
+    public async Task AChargedOrderThatNeverConfirms_IsNeverChargedAgainByALook()
+    {
+        await Press(PlaceOrder, () => Show("t1", "https://shop.example/next", "Working on it"));
+        for (int look = 0; look < 3; look++) Assert.Null(await LookAgain());
+        await Do("computer_click", "{\"x\":1,\"y\":1}", () => Show("t1", "https://shop.example/account", "Your account"));
+        Assert.Null(await LookAgain());
+        // Still the same order when it is pressed again.
+        AtTheShop();
+        await Press(PlaceOrder, () => Confirmed());
+        Assert.Equal(50, Assert.Single(charges));
+    }
+
+    [Fact]
+    public async Task AChargedOrderPressedAgainAtAHigherTotal_AddsTheDifferenceOnceItGoesThrough()
+    {
+        await Press(PlaceOrder, () => Show("t1", "https://shop.example/next", "Working on it"));
+        AtTheShop("$54.00");
+        await Press(PlaceOrder, () => { });
+        Assert.Single(charges);
+        Show("t1", "https://shop.example/next", "Working on it");
+        Assert.Contains("$4.00 more", await LookAgain());
+        Assert.Null(await LookAgain());
+        Assert.Equal(new[] { 50.0, 4.0 }, charges);
+    }
+
+    [Fact]
+    public async Task TwoOrdersHeldOnOneProvider_AreEachChargedWhenTheyConfirm()
+    {
+        AtPayPal("Total $50.00");
+        await Press(Complete, () => { });
+        await Do("computer_navigate", new JObject { ["url"] = PayPal, ["newTab"] = true }.ToString(),
+            () => { AtPayPal("Total $30.00", "t2"); front = "t2"; });
+        await Press(Complete, () => { });
+        Assert.Empty(charges);
+        Show("t1", PayPal, "Payment successful");
+        Show("t2", PayPal, "Payment successful");
+        await LookAgain();
+        Assert.Null(await LookAgain());
+        Assert.Equal(new[] { 30.0, 50.0 }, charges.Order());
+    }
+
+    [Theory]
+    [InlineData("www.paypal.com", true)]
+    [InlineData("checkout.stripe.com", true)]
+    [InlineData("pay.google.com", true)]
+    [InlineData("stripe.com.shop.example", false)]
+    [InlineData("notpaypal.com", false)]
+    [InlineData("www.amazon.com", false)]
+    [InlineData("", false)]
+    [InlineData(null, false)]
+    public void KnowsAPaymentProvider(string? host, bool provider) => Assert.Equal(provider, IsPaymentProvider(host));
+
     [Fact]
     public async Task AnOrderThatIsFreeOnThePaymentPage_CostsNothing()
     {

@@ -48,8 +48,12 @@ namespace Omnipotent.Services.Demiurge
             public bool Confirmed { get; set; }
             /// <summary>The agent's own record_money_spend for it has been seen.</summary>
             public bool Recorded { get; set; }
-            /// <summary>Set while the page may still show that this press placed the order after all.</summary>
+            /// <summary>Set while the page may still show that this press placed the order after all, or, when it is
+            /// charged already, that the order is confirmed.</summary>
             public Watch? Watch { get; set; }
+            /// <summary>The budget holds all this order came to when it was last pressed.</summary>
+            [JsonIgnore]
+            public bool Settled => ChargedUsd > 0 && (ChargedUsd >= Usd || SameAmount(ChargedUsd, Usd, Approximate));
         }
 
         /// <summary>One press: who made it, on which host and tab, the tabs open before it, and those after.</summary>
@@ -122,26 +126,34 @@ namespace Omnipotent.Services.Demiurge
 
         /// <summary>Whether a press on another host is the payment step of this order: it is made in a tab the
         /// order runs in, on the host the order led to or for the same amount. After the agent has gone to
-        /// another address in that tab it takes both.</summary>
+        /// another address in that tab it takes both, and for an order already charged an amount that can be read:
+        /// another shop's order may be paid there by then.</summary>
         private static bool Continues(Entry entry, Press press, double usd, bool approximate)
         {
             if (!entry.Tabs.TryGetValue(press.TabID, out bool wentElsewhere)) return false;
             bool ledHere = entry.LedTo.Contains(press.Site);
-            bool sameAmount = usd <= 0 || entry.Usd <= 0 || SameAmount(entry.Usd, usd, approximate || entry.Approximate);
+            bool sameAmount = usd <= 0 ? !wentElsewhere || entry.ChargedUsd <= 0
+                : entry.Usd <= 0 || SameAmount(entry.Usd, usd, approximate || entry.Approximate);
             return wentElsewhere ? ledHere && sameAmount : ledHere || sameAmount;
         }
 
         /// <summary>The entry a press of this amount belongs to, if any, and what the budget still lacks for it.
         /// Until a page confirms an order, another press by the agent on that site is the same order, whatever
         /// it comes to by then: shipping or tax may have been added in between. So is a press on the payment
-        /// page the order went on to. <paramref name="known"/> is the entry when the caller already has it.</summary>
+        /// page the order went on to. A payment provider serves many shops, so there a press outside the order's
+        /// own tabs, or after the agent went elsewhere in them, must also be for the same amount.
+        /// <paramref name="known"/> is the entry when the caller already has it.</summary>
         private static (Entry? Entry, double Due) Match(Document document, Press press, double usd, bool approximate, DateTime now, Entry? known = null)
         {
             bool Holds(Entry e) => e.ChargedUsd > 0 && SameAmount(e.ChargedUsd, usd, approximate || e.Approximate);
             bool Open(Entry e) => e.Pressed && !e.Confirmed && now - e.AtUtc <= SameOrderWindow && SameAgent(e, press.AgentID);
+            bool provider = IsPaymentProvider(press.Site);
+            bool OnItsSite(Entry e) => e.Sites.Contains(press.Site)
+                && (!provider || e.Tabs.TryGetValue(press.TabID, out bool wentElsewhere) && !wentElsewhere
+                    || usd > 0 && SameAmount(e.Usd, usd, approximate || e.Approximate));
             var pressed = known
                 ?? document.Entries.LastOrDefault(e => Open(e) && Continues(e, press, usd, approximate))
-                ?? document.Entries.LastOrDefault(e => Open(e) && e.Sites.Contains(press.Site));
+                ?? document.Entries.LastOrDefault(e => Open(e) && OnItsSite(e));
             if (pressed != null && Holds(pressed)) return (pressed, 0);
             var recorded = document.Entries.LastOrDefault(e => !e.Pressed && now - e.AtUtc <= RecordedAheadWindow && Holds(e));
             if (recorded != null) return (recorded, 0);
@@ -179,22 +191,24 @@ namespace Omnipotent.Services.Demiurge
 
         /// <summary>
         /// Books a press that spent money: runs <paramref name="charge"/> with what the budget still lacks
-        /// for this purchase, if anything. Returns that amount.
+        /// for this purchase, if anything. Returns that amount. <paramref name="watch"/> is the page an
+        /// unconfirmed press left, so that a later confirmation there still closes the order.
         /// </summary>
         public double Book(string stewardID, Press press, double usd, bool approximate, bool confirmed,
-            string description, DateTime nowUtc, Action<double> charge, Entry? known = null)
+            string description, DateTime nowUtc, Action<double> charge, Watch? watch = null, Entry? known = null)
         {
             lock (gate)
             {
                 var document = LoadLocked(stewardID);
                 var (entry, due) = Match(document, press, usd, approximate, nowUtc, known);
                 if (due > 0) charge(due);
+                if (known != null) known.Watch = null; // the order may turn out to be one the agent recorded
                 if (entry == null) document.Entries.Add(entry = new Entry());
                 Track(entry, press);
                 entry.AtUtc = nowUtc;
                 entry.Pressed = true;
                 entry.Confirmed = confirmed;
-                entry.Watch = null;
+                entry.Watch = confirmed ? null : watch;
                 DropOtherPresses(document, entry);
                 if (due > 0)
                 {
@@ -230,12 +244,15 @@ namespace Omnipotent.Services.Demiurge
         }
 
         /// <summary>An uncharged press in the same tab, or on the site either order began on, was an earlier
-        /// try at this order, or the shop's own button before its payment page. What it knew is kept.</summary>
+        /// try at this order, or the shop's own button before its payment page. What it knew is kept. Having begun
+        /// on the same payment provider says nothing.</summary>
         private static void DropOtherPresses(Document document, Entry kept)
         {
+            static bool BeganOn(Entry order, Entry other) =>
+                order.Sites.Count > 0 && !IsPaymentProvider(order.Sites[0]) && other.Sites.Contains(order.Sites[0]);
             foreach (var other in document.Entries.Where(e => e != kept && e.Pressed && e.ChargedUsd <= 0 && SameAgent(e, kept.AgentID)
                 && (e.Tabs.Any(t => !t.Value && kept.Tabs.TryGetValue(t.Key, out bool wentElsewhere) && !wentElsewhere)
-                    || e.Sites.Count > 0 && kept.Sites.Contains(e.Sites[0]) || kept.Sites.Count > 0 && e.Sites.Contains(kept.Sites[0]))).ToList())
+                    || BeganOn(e, kept) || BeganOn(kept, e))).ToList())
             {
                 other.Watch = null; // the caller may still hold it
                 kept.Sites = other.Sites.Union(kept.Sites).ToList();
@@ -295,7 +312,18 @@ namespace Omnipotent.Services.Demiurge
             }
         }
 
-        /// <summary>The agent's presses whose page may still show that the order was placed.</summary>
+        /// <summary>A page showed that a charged order went through: the next press is another purchase.</summary>
+        public void Confirm(string stewardID, Entry entry)
+        {
+            lock (gate)
+            {
+                entry.Confirmed = true;
+                entry.Watch = null;
+                SaveLocked(stewardID, LoadLocked(stewardID));
+            }
+        }
+
+        /// <summary>The agent's presses whose page may still show that the order was placed or confirmed.</summary>
         public List<Entry> Waiting(string stewardID, string agentID, DateTime nowUtc)
         {
             lock (gate)
