@@ -146,7 +146,7 @@ public sealed class OmniToolInvoker
             try
             {
                 args = rawArgs.Type == JTokenType.String
-                    ? JObject.Parse(rawArgs.Value<string>() ?? "{}")
+                    ? (JObject)ToolArgumentContract.ParseJson(rawArgs.Value<string>() ?? "{}")
                     : new JObject();
             }
             catch
@@ -327,10 +327,10 @@ public sealed class OmniToolInvoker
         if (string.IsNullOrWhiteSpace(argumentsJson)) return (new JObject(), null);
         try
         {
-            var parsed = JToken.Parse(argumentsJson);
+            var parsed = ToolArgumentContract.ParseJson(argumentsJson);
             if (parsed.Type == JTokenType.String)
             {
-                try { parsed = JToken.Parse(parsed.Value<string>() ?? ""); } catch { }
+                try { parsed = ToolArgumentContract.ParseJson(parsed.Value<string>() ?? ""); } catch { }
             }
             return parsed is JObject obj
                 ? (obj, null)
