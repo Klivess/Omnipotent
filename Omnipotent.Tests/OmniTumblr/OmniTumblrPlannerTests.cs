@@ -3,6 +3,7 @@ using Omnipotent.Services.OmniTumblr.Models;
 
 namespace Omnipotent.Tests.OmniTumblr
 {
+    [Collection(FolderRootsCollection.Name)]
     public class OmniTumblrPlannerTests
     {
         // Wednesday 7 Oct 2026, 12:00 UTC. Weekly Friday 18:00 London = Fri 9 Oct 17:00 UTC.
@@ -274,7 +275,10 @@ namespace Omnipotent.Tests.OmniTumblr
                 b.Strategy.CaptionMode = CaptionMode.None;
             });
 
-            await h.Planner.PlanBlogAsync(blogId, CancellationToken.None);
+            var roots = OmniTumblrStrategyRules.FolderRoots;
+            OmniTumblrStrategyRules.FolderRoots = new[] { h.Dir.Path };
+            try { await h.Planner.PlanBlogAsync(blogId, CancellationToken.None); }
+            finally { OmniTumblrStrategyRules.FolderRoots = roots; }
             var posts = h.Posts(blogId);
             Assert.Equal(2, posts.Count);
             Assert.Contains(posts, p => p.Kind == PostKind.Video && p.Content!.Key == "file:one.mp4:2048");

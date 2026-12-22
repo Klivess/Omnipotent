@@ -8,6 +8,7 @@ using Omnipotent.Services.OmniTumblr.Models;
 
 namespace Omnipotent.Tests.OmniTumblr
 {
+    [Collection(FolderRootsCollection.Name)]
     public class OmniTumblrAuditFixTests
     {
         private static readonly DateTime Start = new(2026, 12, 7, 12, 0, 0, DateTimeKind.Utc);

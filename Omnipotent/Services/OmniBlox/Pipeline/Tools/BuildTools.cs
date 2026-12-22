@@ -225,7 +225,7 @@ namespace Omnipotent.Services.OmniBlox.Pipeline.Tools
                 Object(Opt("picture", Bool("Include the map picture (default true)"))),
                 args =>
                 {
-                    var compiled = ctx.Compile(gameId);
+                    var compiled = ctx.Compile(gameId, placeFile: false);
                     var catalog = ctx.Catalog();
                     var scene = ws.LoadScene();
                     var manifest = ws.LoadManifest();

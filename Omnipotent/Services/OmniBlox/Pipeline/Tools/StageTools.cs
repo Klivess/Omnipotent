@@ -127,7 +127,7 @@ namespace Omnipotent.Services.OmniBlox.Pipeline.Tools
         {
             ArtSpec Spec(JObject args, int renderW, int renderH)
             {
-                var result = ctx.Compile(gameId);
+                var result = ctx.Compile(gameId, placeFile: false);
                 if (result.Parts.Count == 0 && result.Terrain == null) throw new InvalidOperationException("the world is empty; nothing to show");
                 // The store look: the real world, rendered vivid (stronger colour, a vignette, no overlays).
                 byte[] render = ctx.RenderCompiled(gameId, result, Args.Str(args, "view", "aerial"), renderW, renderH, labels: false, caption: false, marketing: true);
@@ -186,7 +186,7 @@ namespace Omnipotent.Services.OmniBlox.Pipeline.Tools
                 Object(Req("shots", Arr(Object(Req("kind", Str("orbit, flyover, title or an object id")), Opt("seconds", Num("2-8")), Opt("caption", Str("Caption"))), "2-6 shots"))),
                 async (args, ct) =>
                 {
-                    var result = ctx.Compile(gameId);
+                    var result = ctx.Compile(gameId, placeFile: false);
                     var shots = (args["shots"] as JArray ?? new JArray()).OfType<JObject>().Take(6)
                         .Select(s => new TrailerShot { Kind = Args.Str(s, "kind", "orbit"), Seconds = Math.Clamp(Args.Num(s, "seconds") ?? 4, 2, 8), Caption = Args.Str(s, "caption") is { Length: > 0 } c ? c : null })
                         .ToList();

@@ -6,6 +6,10 @@ using System.Security.Cryptography;
 
 namespace Omnipotent.Tests.OmniTumblr
 {
+    /// <summary>Classes that set OmniTumblrStrategyRules.FolderRoots, which is one for the whole process, take turns.</summary>
+    [CollectionDefinition(Name)]
+    public sealed class FolderRootsCollection { public const string Name = "OmniTumblr folder roots"; }
+
     internal sealed class TempDir : IDisposable
     {
         public TempDir()

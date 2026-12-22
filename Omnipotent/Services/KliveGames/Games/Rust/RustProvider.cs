@@ -114,7 +114,6 @@ namespace Omnipotent.Services.KliveGames.Games.Rust
             {
                 Executable = executable,
                 WorkingDirectory = inst.ServerDirectory,
-                GracefulStopCommand = "quit",
                 Arguments = new List<string>
                 {
                     "-batchmode",

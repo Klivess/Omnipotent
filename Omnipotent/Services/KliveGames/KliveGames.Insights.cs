@@ -454,7 +454,7 @@ namespace Omnipotent.Services.KliveGames
             if (Interlocked.Exchange(ref _forwardRefreshRunning, 1) == 1) return;
             try
             {
-                var result = await ExecuteServiceMethod<global::Omnipotent.Services.PortForwardManager.PortForwardManager>("GetMappingSnapshotJson");
+                var result = await AskRouter("GetMappingSnapshotJson");
                 if (result is string json) _forwardTable = ParseForwardTable(json, DateTime.UtcNow);
                 _forwardsReadUtc = DateTime.UtcNow;
             }
@@ -482,7 +482,7 @@ namespace Omnipotent.Services.KliveGames
                 {
                     try
                     {
-                        var added = await ExecuteServiceMethod<global::Omnipotent.Services.PortForwardManager.PortForwardManager>(
+                        var added = await AskRouter(
                             "EnsurePortForwarded", binding.Port, binding.Port, binding.Protocol, $"KliveGames: {inst.Name} ({binding.Purpose})");
                         if (added is true) restored.Add($"{binding.Protocol} {binding.Port}");
                     }

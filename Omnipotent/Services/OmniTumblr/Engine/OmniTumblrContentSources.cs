@@ -404,7 +404,8 @@ namespace Omnipotent.Services.OmniTumblr.Engine
 
         private IEnumerable<ContentCandidate> FromFolder(FolderContentSettings folder, IReadOnlySet<string> excluded)
         {
-            if (string.IsNullOrWhiteSpace(folder.Path) || !Directory.Exists(folder.Path)) return Enumerable.Empty<ContentCandidate>();
+            // Checked at every use, not only when the strategy is saved: a folder whose root was taken out of OmniTumblr_ContentRoots is not used again.
+            if (!OmniTumblrStrategyRules.IsAllowedFolder(folder.Path) || !Directory.Exists(folder.Path)) return Enumerable.Empty<ContentCandidate>();
             IEnumerable<FileInfo> files;
             try
             {

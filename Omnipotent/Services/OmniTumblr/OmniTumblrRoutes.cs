@@ -618,6 +618,8 @@ namespace Omnipotent.Services.OmniTumblr
             string blogId = RequiredQuery(req, "blogId");
             string key = RequiredQuery(req, "key");
             var strategy = Store.Read(s => OmniTumblrStore.Clone((s.Blog(blogId) ?? throw NotFound("No such blog.")).Strategy));
+            // Before the previews already made are looked at: they outlive the folder's root being taken out of OmniTumblr_ContentRoots.
+            if (key.StartsWith("file:", StringComparison.Ordinal) && !OmniTumblrStrategyRules.IsAllowedFolder(strategy.Folder?.Path)) throw NotFound("No such content.");
             string cachePath = Path.Combine(Store.FramesCacheDirectory, $"cand-{OmniTumblrScheduleMath.Fnv1a(key):x8}-{key.Length}.jpg");
 
             // A preview made before is served as it is: resolving a Folder or Library key lists and sorts the whole source.

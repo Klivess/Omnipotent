@@ -1098,10 +1098,8 @@ namespace Omnipotent.Services.Stratum
 
         /// <summary>
         /// Stores one solve's files, the .frd first. Each file type has its own subtask bucket, so
-        /// siblings stay current together, also after a restart, when StratumStorage rebuilds the
-        /// supersede chain of every (role, subtask, kind) bucket by date. For the same reason the
-        /// previous solves' files are moved into the .frd bucket: there they stay behind the new
-        /// .frd even when the new solve has no file of their type.
+        /// siblings stay current together. The first file stored replaces every file of the previous
+        /// solves, so none stays current when the new solve has no file of its type.
         /// </summary>
         public static List<StratumArtifact> StoreSolveOutputs(
             StratumStorage storage, string projectID, string revisionID, IEnumerable<FileInfo> outputs, Func<Dictionary<string, string>> metadata)
@@ -1109,6 +1107,7 @@ namespace Omnipotent.Services.Stratum
             var previous = (storage.GetProject(projectID)?.Revisions ?? new List<StratumRevision>()).SelectMany(r => r.Artifacts)
                 .Where(a => a.Kind == StratumArtifactKind.SimulationResult
                             && string.Equals(a.Role, StratumArtifactRoles.SimulationResult, StringComparison.OrdinalIgnoreCase))
+                .Select(a => a.ArtifactID)
                 .ToList();
             var stored = new List<StratumArtifact>();
             foreach (var f in outputs.OrderByDescending(IsFrd).ThenBy(f => f.Name, StringComparer.OrdinalIgnoreCase))
@@ -1117,15 +1116,7 @@ namespace Omnipotent.Services.Stratum
                 var art = storage.AddArtifact(projectID, revisionID, StratumArtifactKind.SimulationResult,
                     f.Name, IsFrd(f) ? "application/octet-stream" : "text/plain", File.ReadAllBytes(f.FullName), metadata(),
                     role: StratumArtifactRoles.SimulationResult, subtaskTitle: bucket);
-                if (stored.Count == 0)
-                {
-                    // Saved with the next AddArtifact: a sibling, or the deck.
-                    foreach (var old in previous)
-                    {
-                        old.SubtaskTitle = bucket;
-                        if (string.IsNullOrEmpty(old.SupersededByArtifactID)) old.SupersededByArtifactID = art.ArtifactID;
-                    }
-                }
+                if (stored.Count == 0) storage.SupersedeArtifacts(projectID, previous, art.ArtifactID);
                 stored.Add(art);
             }
             return stored;

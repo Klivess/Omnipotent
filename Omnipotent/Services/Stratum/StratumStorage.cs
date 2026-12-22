@@ -521,6 +521,26 @@ namespace Omnipotent.Services.Stratum
             return artifact;
         }
 
+        /// <summary>Marks those of <paramref name="artifactIDs"/> that are still current as replaced by
+        /// <paramref name="replacementArtifactID"/>, whatever bucket they are in.</summary>
+        public void SupersedeArtifacts(string projectID, IEnumerable<string> artifactIDs, string replacementArtifactID)
+        {
+            var ids = artifactIDs.ToHashSet(StringComparer.Ordinal);
+            long version;
+            lock (indexLock)
+            {
+                RequireLoadedUnlocked();
+                if (!projectsById.TryGetValue(projectID, out var p)) throw new InvalidOperationException("Project not found");
+                var current = p.Revisions.SelectMany(r => r.Artifacts)
+                    .Where(a => ids.Contains(a.ArtifactID) && a.ArtifactID != replacementArtifactID && string.IsNullOrEmpty(a.SupersededByArtifactID)).ToList();
+                if (current.Count == 0) return;
+                foreach (var old in current) old.SupersededByArtifactID = replacementArtifactID;
+                p.UpdatedAt = DateTime.UtcNow;
+                version = PublishUnlocked(p);
+            }
+            SaveIndex(version);
+        }
+
         public (StratumProject project, StratumRevision revision, StratumArtifact artifact, string blobPath)? ResolveArtifact(string projectID, string artifactID)
         {
             var p = GetProject(projectID);

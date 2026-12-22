@@ -189,6 +189,10 @@ namespace Omnipotent.Services.OmniBlox
             {
                 await Respond(req, new { error = ex.Message }, ex.Code);
             }
+            catch (SingleFlightBusyException ex)
+            {
+                await Respond(req, new { error = ex.Message }, HttpStatusCode.ServiceUnavailable);
+            }
             catch (KliveApi.RequestBodyTooLargeException)
             {
                 throw;
@@ -271,8 +275,20 @@ namespace Omnipotent.Services.OmniBlox
         }
 
         /// <summary>
+        /// The size of a picture of the world: the nearest of a few widths and heights to what was asked for, 1280 x 760
+        /// when nothing was, so that callers asking for slightly different sizes share one computation and cache entry.
+        /// </summary>
+        internal static (int Width, int Height) RenderSize(string w, string h)
+        {
+            static int Nearest(string asked, int fallback, params int[] sizes) =>
+                int.TryParse(asked, out int n) ? sizes.MinBy(size => Math.Abs((long)size - n)) : fallback;
+            return (Nearest(w, 1280, 640, 1280, 1920), Nearest(h, 760, 380, 760, 1080));
+        }
+
+        /// <summary>
         /// The world as the agents see it: view = map (plan overlay), overview, aerial, iso, spawn, zone:&lt;id&gt;, an
         /// object id or a camera "x,y,z&gt;x,y,z"; labels=1 draws object ids; marketing=1 uses the bright store look.
+        /// w and h pick the nearest of a few sizes (see <see cref="RenderSize"/>).
         /// </summary>
         private async Task GameRender(UserRequest req)
         {
@@ -280,8 +296,7 @@ namespace Omnipotent.Services.OmniBlox
             var workspace = Ctx.Workspace(game.GameId);
             if (!workspace.Exists) throw NotFound("This game has no world yet.");
             string view = Query(req, "view", "iso");
-            int width = int.TryParse(Query(req, "w", "1280"), out int w) ? Math.Clamp(w, 320, 1920) : 1280;
-            int height = int.TryParse(Query(req, "h", "760"), out int h) ? Math.Clamp(h, 240, 1080) : 760;
+            var (width, height) = RenderSize(Query(req, "w"), Query(req, "h"));
             bool labels = Query(req, "labels") is "1" or "true";
             bool marketing = Query(req, "marketing") is "1" or "true";
             // The time bucket ends a browser's copy when the server's does, so a library relabel (which moves
@@ -291,7 +306,7 @@ namespace Omnipotent.Services.OmniBlox
             // Revalidated on every view: an unchanged world costs a 304 and no compile.
             await req.ReturnValidatedBinaryResponse(WeakETag(key), () => worldCache.GetAsync(key, () =>
             {
-                var result = Ctx.Compile(game.GameId);
+                var result = Ctx.Compile(game.GameId, placeFile: false);
                 if (result.Parts.Count == 0 && result.Terrain == null) throw NotFound("The world is empty.");
                 try { return Ctx.RenderCompiled(game.GameId, result, view, width, height, labels: labels, caption: false, marketing: marketing); }
                 catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or FormatException) { throw Bad(ex.Message); }
