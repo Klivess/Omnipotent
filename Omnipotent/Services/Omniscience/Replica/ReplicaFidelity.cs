@@ -25,9 +25,21 @@ namespace Omnipotent.Services.Omniscience.Replica
         private sealed record EvaluationPair(string Stimulus, string Reply, string? ReplyMessageId,
             string? StimulusMessageId, long OccurredAt);
 
-        public async Task<JObject?> RunBenchmarkAsync(string personId, int pairCount, CancellationToken ct)
+        /// <summary>Starts a benchmark in the background; false when another one is still running (one at a time).</summary>
+        internal bool TryStartBenchmark(string personId, int pairCount)
         {
-            if (!await runLock.WaitAsync(0, ct)) return null;
+            if (!runLock.Wait(0)) return false;
+            _ = Task.Run(async () =>
+            {
+                try { await RunBenchmarkAsync(personId, pairCount, CancellationToken.None); }
+                catch (Exception ex) { _ = service.ServiceLogError(ex, "[Omniscience] Fidelity benchmark failed"); }
+            });
+            return true;
+        }
+
+        /// <summary>The caller has taken <see cref="runLock"/>; it is released here.</summary>
+        private async Task<JObject?> RunBenchmarkAsync(string personId, int pairCount, CancellationToken ct)
+        {
             try
             {
                 var pairs = new List<EvaluationPair>();
@@ -249,12 +261,13 @@ namespace Omnipotent.Services.Omniscience.Replica
                             code: HttpStatusCode.BadRequest);
                         return;
                     }
-                    _ = Task.Run(async () =>
+                    if (!TryStartBenchmark(personId, pairs))
                     {
-                        try { await RunBenchmarkAsync(personId, pairs, CancellationToken.None); }
-                        catch (Exception ex) { _ = service.ServiceLogError(ex, "[Omniscience] Fidelity benchmark failed"); }
-                    });
-                    await req.ReturnResponse("{\"ok\":true,\"method\":\"temporal-holdout-v2\",\"message\":\"benchmark queued; poll /omniscience/replica/fidelity\"}");
+                        await req.ReturnResponse(new JObject(new JProperty("error", "Another fidelity benchmark is still running. Try again when it has finished.")).ToString(Formatting.None),
+                            code: HttpStatusCode.Conflict);
+                        return;
+                    }
+                    await req.ReturnResponse("{\"ok\":true,\"method\":\"temporal-holdout-v2\",\"message\":\"benchmark started; poll /omniscience/replica/fidelity\"}");
                 }
                 catch (Exception ex) { await Err(req, ex); }
             }, HttpMethod.Post, OmnisciencePerms.ReplicaTrain);

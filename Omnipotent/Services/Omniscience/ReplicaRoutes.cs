@@ -36,6 +36,13 @@ namespace Omnipotent.Services.Omniscience
 
         public async Task RegisterRoutes()
         {
+            try
+            {
+                int interrupted = await service.ReplicaTrainer.RecoverInterruptedAsync(CancellationToken.None);
+                if (interrupted > 0) _ = service.ServiceLog($"[Replica] {interrupted} training job(s) interrupted by the last restart were marked failed.");
+            }
+            catch (Exception ex) { _ = service.ServiceLogError(ex, "[Replica] Could not clear training jobs interrupted by a restart."); }
+
             await service.CreateAPIRoute("/omniscience/replica/status", async req =>
             {
                 try
@@ -57,18 +64,9 @@ namespace Omnipotent.Services.Omniscience
                     if (string.IsNullOrWhiteSpace(personId)) { await Err(req, "personId required"); return; }
                     if (!IsProfileTarget(personId)) { await Err(req, "Person is not in the profile-targets allow-list."); return; }
 
-                    // Reject if a job for this person is already running.
-                    if (HasRunningJob(personId)) { await Err(req, "Training already in progress for this person."); return; }
-
-                    // Fire-and-forget; UI polls /replica/job?jobId=
-                    var trainer = service.ReplicaTrainer;
-                    var t = Task.Run(async () =>
-                    {
-                        try { await trainer.TrainAsync(personId, CancellationToken.None); }
-                        catch (Exception ex) { _ = service.ServiceLogError(ex, $"[Replica] Training task crashed for person {personId}."); }
-                    });
-                    // Wait briefly for the job row to appear so we can return a jobId.
-                    long jobId = await WaitForJobIdAsync(personId, TimeSpan.FromSeconds(5));
+                    // Runs in the background; UI polls /replica/job?jobId=
+                    long? jobId = await service.ReplicaTrainer.TryStartTrainingAsync(personId);
+                    if (jobId == null) { await Err(req, "Training already in progress for this person."); return; }
                     await req.ReturnResponse(new JObject { ["ok"] = true, ["job_id"] = jobId }.ToString(Formatting.None));
                 }
                 catch (Exception ex) { await Err(req, ex); }
@@ -203,10 +201,12 @@ namespace Omnipotent.Services.Omniscience
                 {
                     string? personId = req.userParameters?["personId"];
                     if (string.IsNullOrWhiteSpace(personId)) { await Err(req, "personId required"); return; }
-                    var eras = await service.ReplicaTemporal.GetErasAsync(personId, true, CancellationToken.None);
+                    var (eras, building) = await service.ReplicaTemporal.ReadErasAsync(personId, TimeSpan.FromSeconds(2),
+                        ex => _ = service.ServiceLogError(ex, $"[Replica] Era rebuild failed for person {personId}."));
                     await req.ReturnResponse(new JObject
                     {
                         ["eras"] = JArray.FromObject(eras),
+                        ["building"] = building,
                         ["low_coverage"] = eras.Count == 0 || eras.Sum(e => e.MessageCount) < 50,
                         ["is_simulation"] = true,
                         ["simulation_label"] = ReplicaChatOrchestrator.SimulationLabel,
@@ -355,6 +355,10 @@ namespace Omnipotent.Services.Omniscience
                 };
             }
             r.Close();
+            // A replica that already works stays 'ready' while it is retrained, so the run is told separately.
+            long? trainingJob = service.ReplicaTrainer.RunningJobId(personId);
+            payload["training"] = trainingJob != null;
+            payload["training_job_id"] = trainingJob;
             AddReadiness(conn, payload, personId, counts);
             return payload;
         }
@@ -735,34 +739,6 @@ namespace Omnipotent.Services.Omniscience
             var e = cmd.ExecuteScalar();
             if (e == null) return false;
             return Convert.ToInt32(e) == 1;
-        }
-
-        private bool HasRunningJob(string personId)
-        {
-            using var conn = service.Db.Open();
-            using var cmd = conn.CreateCommand();
-            cmd.CommandText = "SELECT COUNT(*) FROM replica_training_jobs WHERE person_id=$p AND status IN ('queued','running')";
-            cmd.Parameters.AddWithValue("$p", personId);
-            return Convert.ToInt32(cmd.ExecuteScalar() ?? 0) > 0;
-        }
-
-        private async Task<long> WaitForJobIdAsync(string personId, TimeSpan timeout)
-        {
-            var deadline = DateTime.UtcNow + timeout;
-            while (DateTime.UtcNow < deadline)
-            {
-                using (var conn = service.Db.Open())
-                {
-                    using var cmd = conn.CreateCommand();
-                    cmd.CommandText = @"SELECT job_id FROM replica_training_jobs
-                        WHERE person_id=$p ORDER BY started_at DESC LIMIT 1";
-                    cmd.Parameters.AddWithValue("$p", personId);
-                    var v = cmd.ExecuteScalar();
-                    if (v != null) return Convert.ToInt64(v);
-                }
-                await Task.Delay(50);
-            }
-            return 0;
         }
 
         private async Task Err(KliveAPI.KliveAPI.UserRequest req, string msg)

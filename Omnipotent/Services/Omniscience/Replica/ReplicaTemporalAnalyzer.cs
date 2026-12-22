@@ -2,6 +2,7 @@ using Microsoft.Data.Sqlite;
 using Newtonsoft.Json;
 using Omnipotent.Services.Omniscience.Analytics;
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
@@ -101,6 +102,7 @@ namespace Omnipotent.Services.Omniscience.Replica
         };
 
         private readonly OmniscienceDb db;
+        private readonly ConcurrentDictionary<string, Lazy<Task>> rebuilding = new(StringComparer.Ordinal);
 
         public ReplicaTemporalAnalyzer(OmniscienceDb db) { this.db = db; }
 
@@ -113,6 +115,44 @@ namespace Omnipotent.Services.Omniscience.Replica
                 eras = LoadEras(personId);
             }
             return eras;
+        }
+
+        /// <summary>
+        /// The person's eras for a read. When none are built yet, one background rebuild per person is started
+        /// (callers share it) and waited on for at most <paramref name="wait"/>; Building says it is still going.
+        /// </summary>
+        internal async Task<(IReadOnlyList<ReplicaEraProfile> Eras, bool Building)> ReadErasAsync(string personId, TimeSpan wait, Action<Exception>? onError = null)
+        {
+            var eras = LoadEras(personId);
+            if (eras.Count > 0 || !HasMessages(personId)) return (eras, false);
+            var rebuild = RebuildOnce(personId, onError);
+            if (await Task.WhenAny(rebuild, Task.Delay(wait)) != rebuild) return (eras, true);
+            return (LoadEras(personId), false);
+        }
+
+        private Task RebuildOnce(string personId, Action<Exception>? onError)
+        {
+            // The request's ambient state (trace, cache scope) must not follow the rebuild into the background.
+            using (ExecutionContext.SuppressFlow())
+            {
+                return rebuilding.GetOrAdd(personId, id => new Lazy<Task>(() => Task.Run(async () =>
+                {
+                    try { await RebuildAsync(id, CancellationToken.None); }
+                    catch (Exception ex) { onError?.Invoke(ex); }
+                    finally { rebuilding.TryRemove(id, out _); }
+                }))).Value;
+            }
+        }
+
+        private bool HasMessages(string personId)
+        {
+            using var conn = db.Open();
+            var idents = AnalyticHelpers.GetPersonIdentityIds(conn, personId);
+            if (idents.Count == 0) return false;
+            using var cmd = conn.CreateCommand();
+            string inC = AnalyticHelpers.BindInClause(cmd, "i", idents);
+            cmd.CommandText = $"SELECT EXISTS(SELECT 1 FROM messages WHERE author_identity_id IN ({inC}))";
+            return Convert.ToInt64(cmd.ExecuteScalar()) == 1;
         }
 
         public async Task RebuildAsync(string personId, CancellationToken ct)
