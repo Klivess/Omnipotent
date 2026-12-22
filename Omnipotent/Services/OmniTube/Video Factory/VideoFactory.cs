@@ -2,7 +2,6 @@
 using Omnipotent.Data_Handling;
 using Omnipotent.Services.MemeScraper;
 using System.Drawing;
-using System.Net;
 using System.Text;
 
 namespace Omnipotent.Services.OmniTube.Video_Factory
@@ -10,57 +9,28 @@ namespace Omnipotent.Services.OmniTube.Video_Factory
     public class VideoFactory
     {
         OmniTube parent;
-        public string ffmpegPath = Path.Combine(OmniPaths.GetPath(OmniPaths.GlobalPaths.FFMpegDirectory), "ffmpeg.exe");
-        public string ffmpegProbePath = Path.Combine(OmniPaths.GetPath(OmniPaths.GlobalPaths.FFMpegDirectory), "ffprobe.exe");
         public VideoFactory(OmniTube parent)
         {
             this.parent = parent;
-            // Constructor logic if needed
-            EnsureFFmpegInstalled();
         }
 
-        private void EnsureFFmpegInstalled()
+        public async Task EnsureFFmpegInstalledAsync()
         {
-            if (File.Exists(ffmpegPath) == false)
+            using var http = new HttpClient();
+            foreach (var tool in new[] { FFmpegInstaller.FFmpeg, FFmpegInstaller.FFprobe })
             {
-                parent.ServiceLog("FFmpeg not found, installing...");
-                string zipDownloadURL = "https://github.com/ffbinaries/ffbinaries-prebuilt/releases/download/v6.1/ffmpeg-6.1-win-64.zip";
-                WebClient wc = new();
-                string zipFilePath = Path.Combine(OmniPaths.GetPath(OmniPaths.GlobalPaths.FFMpegDirectory), "ffmpeg.zip");
-                wc.DownloadFile(zipDownloadURL, zipFilePath);
-                // Unzip the file
-                System.IO.Compression.ZipFile.ExtractToDirectory(zipFilePath, OmniPaths.GetPath(OmniPaths.GlobalPaths.FFMpegDirectory));
-                // Delete the zip file
-                if (File.Exists(zipFilePath))
+                try
                 {
-                    File.Delete(zipFilePath);
+                    // HttpClient's own timeout ends with the headers; this one covers the ~55 MB body too.
+                    using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(15));
+                    bool installed = await FFmpegInstaller.InstallIfMissingAsync(http, OmniPaths.GetPath(OmniPaths.GlobalPaths.FFMpegDirectory), tool, timeout.Token);
+                    parent.ServiceLog(installed ? $"{tool.ExeName} was missing and has been installed." : $"{tool.ExeName} is already installed.");
                 }
-                parent.ServiceLog("FFmpeg has been installed successfully.");
-            }
-            else
-            {
-                parent.ServiceLog("FFmpeg is already installed.");
-            }
-
-            if (File.Exists(ffmpegProbePath) == false)
-            {
-                parent.ServiceLog("FFmpeg not found, installing...");
-                string zipDownloadURL = "https://github.com/ffbinaries/ffbinaries-prebuilt/releases/download/v6.1/ffprobe-6.1-win-64.zip";
-                WebClient wc = new();
-                string zipFilePath = Path.Combine(OmniPaths.GetPath(OmniPaths.GlobalPaths.FFMpegDirectory), "ffprobe.zip");
-                wc.DownloadFile(zipDownloadURL, zipFilePath);
-                // Unzip the file
-                System.IO.Compression.ZipFile.ExtractToDirectory(zipFilePath, OmniPaths.GetPath(OmniPaths.GlobalPaths.FFMpegDirectory));
-                // Delete the zip file
-                if (File.Exists(zipFilePath))
+                catch (Exception ex)
                 {
-                    File.Delete(zipFilePath);
+                    // Called from an async void ServiceMain, where an escaping exception would end the process.
+                    parent.ServiceLogError(ex, $"Could not install {tool.ExeName}; video and thumbnail work stays unavailable until it is installed.");
                 }
-                parent.ServiceLog("FFmpeg Probe has been installed successfully.");
-            }
-            else
-            {
-                parent.ServiceLog("FFmpeg Probe is already installed.");
             }
 
             GlobalFFOptions.Configure(new FFOptions
