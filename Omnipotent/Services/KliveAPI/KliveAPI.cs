@@ -2371,6 +2371,8 @@ namespace Omnipotent.Services.KliveAPI
         {
             "/KMProfiles/Login", "/KMProfiles/AttemptLogin", "/KMProfiles/password/change", "/KMProfiles/credentials/reset",
             "/klivellm/routers/key",
+            // Retired in October 2026, listed for the rows it left: its body was the new password as raw text.
+            "/KMProfiles/ChangeProfilePassword",
         };
 
         // Words that mark text which could not be parsed as holding a secret somewhere.

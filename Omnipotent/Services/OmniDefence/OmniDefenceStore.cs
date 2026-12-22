@@ -669,7 +669,7 @@ namespace Omnipotent.Services.OmniDefence
         // marks its progress in od_settings so a restart resumes where it stopped.
 
         internal const string QueryScrubWatermarkKey = "query_scrub_v1_through_id";
-        internal const string BodyScrubWatermarkKey = "body_scrub_v1_through_id";
+        internal const string BodyScrubWatermarkKey = "body_scrub_v2_through_id";
         internal const string BodyStripWatermarkKey = "request_body_strip_through_id";
         private static readonly TimeSpan UpkeepFirstDelay = TimeSpan.FromMinutes(10);
         private static readonly TimeSpan UpkeepInterval = TimeSpan.FromHours(6);

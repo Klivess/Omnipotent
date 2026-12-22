@@ -49,19 +49,21 @@ public sealed class OmniDefenceFrontDoorTests : IDisposable
         await OldRowAsync(store, "/omnigram/app", "{\"appSecret\":\"hunter2-app\",\"appId\":\"42\"}");
         await OldRowAsync(store, "/klivechat/send", "{\"text\":\"hello\"}");
         await OldRowAsync(store, "/form", "user=a&password=[REDACTED]", hash: null); // written since, already masked
+        await OldRowAsync(store, "/KMProfiles/ChangeProfilePassword", "hunter2-Raw99"); // retired: the raw body was the password
+        await OldRowAsync(store, "/kmprofiles/changeprofilepassword/", null);
         // The query scrub of the first round has run on this database.
-        await store.SetSettingAsync(OmniDefenceStore.QueryScrubWatermarkKey, "6");
+        await store.SetSettingAsync(OmniDefenceStore.QueryScrubWatermarkKey, "8");
 
         await store.RunUpkeepAsync(Now, CancellationToken.None);
 
         var rows = await store.QueryAsync("SELECT body_text, body_hash FROM requests ORDER BY id", new());
-        Assert.Equal(new object?[] { null, null, null, "{\"appSecret\":\"[REDACTED]\",\"appId\":\"42\"}", "{\"text\":\"hello\"}", "user=a&password=[REDACTED]" },
+        Assert.Equal(new object?[] { null, null, null, "{\"appSecret\":\"[REDACTED]\",\"appId\":\"42\"}", "{\"text\":\"hello\"}", "user=a&password=[REDACTED]", null, null },
             rows.Select(r => r["body_text"]).ToArray());
-        Assert.Equal(new object?[] { null, null, null, null, "h", null }, rows.Select(r => r["body_hash"]).ToArray());
+        Assert.Equal(new object?[] { null, null, null, null, "h", null, null, null }, rows.Select(r => r["body_hash"]).ToArray());
 
         // Done: only rows after the watermark are looked at again.
         var mark = await store.QueryAsync($"SELECT value FROM od_settings WHERE key='{OmniDefenceStore.BodyScrubWatermarkKey}'", new());
-        Assert.Contains("6", Assert.Single(mark)["value"]!.ToString());
+        Assert.Contains("8", Assert.Single(mark)["value"]!.ToString());
         await store.ShutdownAsync();
         SqliteConnection.ClearAllPools();
         // Not only out of the rows: out of the files.
@@ -94,6 +96,8 @@ public sealed class OmniDefenceFrontDoorTests : IDisposable
     public void A_Row_The_Scrub_Has_Not_Reached_Is_Redacted_On_Read()
     {
         Assert.Equal((null, true), OmniDefenceStore.RedactStoredBody("/KMProfiles/Login", "{\"password\":\"p\"}", "h"));
+        Assert.Equal((null, true), OmniDefenceStore.RedactStoredBody("/KMProfiles/ChangeProfilePassword", "MyNewPass99", "h"));
+        Assert.Equal((null, true), OmniDefenceStore.RedactStoredBody("/KMProfiles/ChangeProfilePassword", null, "h"));
         Assert.Equal(("{\"text\":\"hello\"}", false), OmniDefenceStore.RedactStoredBody("/klivechat/send", "{\"text\":\"hello\"}", "h"));
         Assert.Equal((null, false), OmniDefenceStore.RedactStoredBody("/klivechat/send", null, "h"));
         Assert.Equal((null, false), OmniDefenceStore.RedactStoredBody(null, null, null));
