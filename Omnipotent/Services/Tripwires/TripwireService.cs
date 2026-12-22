@@ -20,11 +20,22 @@ namespace Omnipotent.Services.Tripwires
         private readonly TripwireGeoResolver geoResolver;
         private readonly ConcurrentDictionary<string, byte> dirtySummaries = new(StringComparer.Ordinal);
         // One writer behind the redirect: the visitor is answered from memory, the database catches up here.
-        private readonly Channel<PendingWrite> writes = Channel.CreateBounded<PendingWrite>(
-            new BoundedChannelOptions(4_096) { FullMode = BoundedChannelFullMode.Wait, SingleReader = true });
+        // A new queue each start: the last one was completed when the service stopped.
+        private volatile Channel<PendingWrite> writes = CreateWriteQueue();
         private int queued;
         private int overviewDirty = 1;
         private volatile TripwireOverviewModel? overview;
+        // Link index and overview loads are numbered as they start, so one that read before a change can't land after it.
+        private long refreshTicket, linksApplied, overviewApplied;
+        private readonly object refreshGate = new();
+        // Per-address counts group every retained event, so a dirty 5 s tick reuses the last read for up to a minute.
+        private readonly TripwireIpCountCache ipCounts;
+        // A public link can be scripted: these budgets keep a flood out of the queue and the DMs.
+        private readonly TripwireVisitBudget visitBudget = new();
+        private readonly TripwireRateLimiter alertLimiter = new(limit: 60, window: TimeSpan.FromHours(1), maxKeys: 10_000);
+        private readonly SemaphoreSlim enrichGate = new(8, 8);
+        private int enrichPending;
+        private const int MaxPendingEnrichments = 1_000;
         private volatile OmniDefenceService? defence;
         private byte[] visitorKey = Array.Empty<byte>();
 
@@ -37,29 +48,30 @@ namespace Omnipotent.Services.Tripwires
             name = "Tripwires";
             threadAnteriority = ThreadAnteriority.Standard;
             geoResolver = new TripwireGeoResolver(Health);
+            ipCounts = new TripwireIpCountCache(ct => Store.GetIpCountsAsync(ct));
         }
 
         protected override async void ServiceMain()
         {
             try
             {
-                Store = new TripwireStore();
-                await Store.InitialiseAsync(cancellationToken.Token);
-                ServiceQuitRequest += () => { writes.Writer.TryComplete(); Store.Dispose(); };
-                visitorKey = LoadOrCreateVisitorKey();
-                foreach (string id in await Store.ListTripwireIdsAsync(cancellationToken.Token))
+                var store = new TripwireStore();
+                Store = store;
+                await store.InitialiseAsync(cancellationToken.Token);
+                var queue = CreateWriteQueue();
+                writes = queue;
+                var writer = Task.Run(() => WriterLoopAsync(queue, store, cancellationToken.Token));
+                // The writer finishes what is already queued before this run's store is closed.
+                ServiceQuitRequest += () =>
                 {
-                    try { await Store.RefreshSummarySnapshotAsync(id, cancellationToken.Token); }
-                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
-                    catch (Exception ex)
-                    {
-                        MarkSummaryDirty(id);
-                        _ = ServiceLogError(ex, $"Initial tripwire summary refresh failed for {id}.", false);
-                    }
-                }
-                Links.Load(await Store.ListAsync(cancellationToken.Token));
-                _ = Task.Run(() => WriterLoopAsync(cancellationToken.Token));
+                    queue.Writer.TryComplete();
+                    _ = writer.ContinueWith(_ => store.Dispose(), TaskScheduler.Default);
+                };
+                visitorKey = LoadOrCreateVisitorKey();
+                await ReloadLinksAsync(cancellationToken.Token);
                 await new TripwireRoutes(this).RegisterRoutes();
+                // Saved snapshots answer the page meanwhile; the background loop brings them up to date.
+                foreach (string id in await Store.ListTripwireIdsAsync(cancellationToken.Token)) MarkSummaryDirty(id);
                 _ = Task.Run(() => CleanupLoopAsync(cancellationToken.Token));
                 _ = Task.Run(() => SummaryRefreshLoopAsync(cancellationToken.Token));
                 await ResolveDefenceAsync();
@@ -103,11 +115,21 @@ namespace Omnipotent.Services.Tripwires
 
             var (tripwire, target) = link!;
             var settings = tripwire.Settings;
+            string ip = OmniDefenceService.ExtractClientIp(req.req);
+            // Over budget: the visitor is still sent on, but nothing is queued, looked up or alerted.
+            string? spent = visitBudget.TryTake(tripwire.Id, ip, now);
+            bool record = spent == null;
+            if (!record)
+            {
+                Health.RateLimited();
+                if (visitBudget.ShouldReport(tripwire.Id, now))
+                    _ = ServiceLog($"Visits to tripwire {tripwire.Name} are being sent on without being recorded: its budget of {spent} is spent.");
+            }
             // Two visitors racing for the last trip: the one that loses is a visit to a closed tripwire.
-            if (verdict.Count == TripwireCount.Trip && !Links.TryReserve(tripwire))
+            else if (verdict.Count == TripwireCount.Trip && !Links.TryReserve(tripwire))
                 verdict = verdict with { ClosedReason = "limit", Count = TripwireCount.Closed };
 
-            switch (verdict.Count)
+            if (record) switch (verdict.Count)
             {
                 case TripwireCount.Preview:
                     Health.Preview();
@@ -118,7 +140,7 @@ namespace Omnipotent.Services.Tripwires
                     Enqueue(new PendingWrite(TripwireCount.Closed, tripwire, target, now));
                     break;
                 case TripwireCount.Trip:
-                    var write = BuildTrip(req, tripwire, target, ua, isBot, now);
+                    var write = BuildTrip(req, tripwire, target, ip, ua, isBot, now);
                     if (!Enqueue(write)) Links.Release(tripwire.Id);
                     break;
             }
@@ -131,15 +153,14 @@ namespace Omnipotent.Services.Tripwires
         }
 
         private PendingWrite BuildTrip(Services.KliveAPI.KliveAPI.UserRequest req, TripwireRecord tripwire, TripwireTarget target,
-            string ua, bool isBot, DateTimeOffset now)
+            string? ip, string ua, bool isBot, DateTimeOffset now)
         {
             var settings = tripwire.Settings;
             bool dnt = IsDoNotTrack(req.req.Headers);
             bool restrictCollection = settings.HonourDoNotTrack && dnt;
-            string? ip = OmniDefenceService.ExtractClientIp(req.req);
             var device = TripwireUserAgent.Parse(ua);
             var headerGeo = !restrictCollection && settings.CaptureLocation
-                ? geoResolver.FromHeaders(req.req.Headers)
+                ? geoResolver.FromHeaders(req.req.Headers, TripwireGeoResolver.IsTrustedProxy(req.req.RemoteEndPoint?.Address))
                 : new TripwireGeoResult();
             var item = new TripwireEvent
             {
@@ -174,77 +195,107 @@ namespace Omnipotent.Services.Tripwires
                 HeaderGeo: headerGeo);
         }
 
+        private static Channel<PendingWrite> CreateWriteQueue() => Channel.CreateBounded<PendingWrite>(
+            new BoundedChannelOptions(4_096) { FullMode = BoundedChannelFullMode.Wait, SingleReader = true });
+
         private bool Enqueue(PendingWrite write)
         {
-            if (writes.Writer.TryWrite(write))
+            var queue = writes;
+            if (queue.Writer.TryWrite(write))
             {
                 Interlocked.Increment(ref queued);
                 return true;
             }
             Health.Dropped();
-            _ = ServiceLogError(new InvalidOperationException("Tripwire write queue is full."),
-                $"A {write.Kind} for {write.Tripwire.Name} was not recorded: {writes.Reader.Count} writes are waiting.", false);
+            _ = ServiceLogError(new InvalidOperationException("Tripwire write queue is full or stopping."),
+                $"A {write.Kind} for {write.Tripwire.Name} was not recorded: {queue.Reader.Count} writes are waiting.", false);
             return false;
         }
 
-        private async Task WriterLoopAsync(CancellationToken ct)
+        /// <summary>
+        /// Runs until the queue is completed on stop and everything in it is written: a stop doesn't throw away the
+        /// visits already answered. The service token only stops the lookups and alerts that follow a write.
+        /// </summary>
+        private async Task WriterLoopAsync(Channel<PendingWrite> queue, TripwireStore store, CancellationToken ct)
         {
-            try
+            await foreach (var write in queue.Reader.ReadAllAsync())
             {
-                await foreach (var write in writes.Reader.ReadAllAsync(ct))
+                Interlocked.Decrement(ref queued);
+                try { await ApplyAsync(write, store, ct); }
+                catch (Exception ex)
                 {
-                    Interlocked.Decrement(ref queued);
-                    try { await ApplyAsync(write, ct); }
-                    catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
-                    catch (Exception ex)
-                    {
-                        if (write.Kind == TripwireCount.Trip) Links.Release(write.Tripwire.Id);
-                        Health.RecordFailed(Limit(ex.Message, 300) ?? ex.GetType().Name);
-                        _ = ServiceLogError(ex, $"Failed to persist a tripwire {write.Kind} for {write.Tripwire.Name}.", false);
-                    }
+                    if (write.Kind == TripwireCount.Trip) Links.Release(write.Tripwire.Id);
+                    Health.RecordFailed(Limit(ex.Message, 300) ?? ex.GetType().Name);
+                    _ = ServiceLogError(ex, $"Failed to persist a tripwire {write.Kind} for {write.Tripwire.Name}.", false);
                 }
             }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
         }
 
-        private async Task ApplyAsync(PendingWrite write, CancellationToken ct)
+        private async Task ApplyAsync(PendingWrite write, TripwireStore store, CancellationToken ct)
         {
             string id = write.Tripwire.Id;
             switch (write.Kind)
             {
                 case TripwireCount.Trip:
-                    var recorded = await Store.RecordEventAsync(write.Tripwire, write.Target, write.Event!,
-                        write.Tripwire.Settings.DeduplicateWindowMinutes, ct);
+                    var recorded = await store.RecordEventAsync(write.Tripwire, write.Target, write.Event!,
+                        write.Tripwire.Settings.DeduplicateWindowMinutes);
                     if (!recorded.Accepted)
                     {
                         Links.Release(id);
                         if (recorded.LimitReached)
                         {
                             Health.ClosedVisit();
-                            await Store.RecordClosedVisitAsync(id, write.At, ct);
+                            await store.RecordClosedVisitAsync(id, write.At);
                             MarkSummaryDirty(id);
                         }
                         return;
                     }
                     Health.Recorded();
                     MarkSummaryDirty(id);
-                    _ = Task.Run(() => EnrichAndNotifyAsync(write.Tripwire, write.Target, write.Event!,
-                        write.IpForGeo, write.IpForNetwork, write.HeaderGeo ?? new TripwireGeoResult(), ct));
+                    StartEnrichment(write, store, ct);
                     break;
                 case TripwireCount.Closed:
-                    await Store.RecordClosedVisitAsync(id, write.At, ct);
+                    await store.RecordClosedVisitAsync(id, write.At);
                     MarkSummaryDirty(id);
                     break;
                 case TripwireCount.Preview:
-                    await Store.RecordPreviewAsync(id, write.At, write.Agent, ct);
+                    await store.RecordPreviewAsync(id, write.At, write.Agent);
                     MarkSummaryDirty(id);
                     break;
             }
         }
 
+        /// <summary>Geo lookup and alert for a recorded trip, a few at a time; past the backlog cap the trip stays as recorded.</summary>
+        private void StartEnrichment(PendingWrite write, TripwireStore store, CancellationToken ct)
+        {
+            if (ct.IsCancellationRequested) return;
+            if (Interlocked.Increment(ref enrichPending) > MaxPendingEnrichments)
+            {
+                Interlocked.Decrement(ref enrichPending);
+                Health.RateLimited();
+                return;
+            }
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await enrichGate.WaitAsync(ct);
+                    try
+                    {
+                        await EnrichAndNotifyAsync(store, write.Tripwire, write.Target, write.Event!,
+                            write.IpForGeo, write.IpForNetwork, write.HeaderGeo ?? new TripwireGeoResult(), ct);
+                    }
+                    finally { enrichGate.Release(); }
+                }
+                catch (OperationCanceledException) { }
+                finally { Interlocked.Decrement(ref enrichPending); }
+            });
+        }
+
         internal int QueuedWrites => Math.Max(0, Volatile.Read(ref queued));
 
         private async Task EnrichAndNotifyAsync(
+            TripwireStore store,
             TripwireRecord tripwire,
             TripwireTarget target,
             TripwireEvent item,
@@ -264,7 +315,7 @@ namespace Omnipotent.Services.Tripwires
                         item.Region = resolved.Region; item.City = resolved.City;
                         item.Latitude = resolved.Latitude; item.Longitude = resolved.Longitude;
                         item.Timezone = resolved.Timezone;
-                        await Store.UpdateGeoAsync(item.Id, resolved, ct);
+                        await store.UpdateGeoAsync(item.Id, resolved, ct);
                         MarkSummaryDirty(tripwire.Id);
                     }
                 }
@@ -276,9 +327,18 @@ namespace Omnipotent.Services.Tripwires
                     Health.DiscordSkipped();
                     return;
                 }
-                bool claimed = await Store.TryClaimDiscordNotificationAsync(
-                    tripwire.Id, tripwire.Settings.NotificationCooldownSeconds, DateTimeOffset.UtcNow, ct);
+                var claimedAt = DateTimeOffset.UtcNow;
+                var (claimed, previous) = await store.TryClaimDiscordNotificationAsync(
+                    tripwire.Id, tripwire.Settings.NotificationCooldownSeconds, claimedAt, ct);
                 if (!claimed) return;
+                // Even with no cooldown, a scripted flood of one link can't turn into a flood of DMs.
+                if (!alertLimiter.TryTake(tripwire.Id, claimedAt))
+                {
+                    Health.DiscordSkipped();
+                    await store.RestoreDiscordClaimAsync(tripwire.Id, claimedAt, previous, ct);
+                    await store.MarkNotificationAsync(item.Id, false, "Alert limit for this tripwire reached; not sent.", ct);
+                    return;
+                }
 
                 try
                 {
@@ -289,12 +349,15 @@ namespace Omnipotent.Services.Tripwires
                         .WaitAsync(TimeSpan.FromSeconds(15), ct);
                     bool sent = message != null;
                     if (sent) Health.DiscordSent(); else Health.DiscordFailed("KliveBot returned no Discord message.");
-                    await Store.MarkNotificationAsync(item.Id, sent, sent ? null : "KliveBot returned no Discord message.", ct);
+                    // A failed send hands the cooldown back, so the next trip still alerts.
+                    if (!sent) await store.RestoreDiscordClaimAsync(tripwire.Id, claimedAt, previous, ct);
+                    await store.MarkNotificationAsync(item.Id, sent, sent ? null : "KliveBot returned no Discord message.", ct);
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
                 {
                     Health.DiscordFailed(Limit(ex.Message, 300) ?? ex.GetType().Name);
-                    await Store.MarkNotificationAsync(item.Id, false, Limit(ex.Message, 500), ct);
+                    await store.RestoreDiscordClaimAsync(tripwire.Id, claimedAt, previous, ct);
+                    await store.MarkNotificationAsync(item.Id, false, Limit(ex.Message, 500), ct);
                     _ = ServiceLogError(ex, $"Tripwire Discord notification failed for {tripwire.Name}.", false);
                 }
             }
@@ -366,7 +429,7 @@ namespace Omnipotent.Services.Tripwires
             if (item.DoNotTrack && tripwire.Settings.HonourDoNotTrack) description.AppendLine("**Privacy:** Do Not Track honoured; optional visitor details were not stored.");
             if (tripwire.Settings.DiscordIncludeSensitiveDetails)
             {
-                if (!string.IsNullOrWhiteSpace(item.IpAddress)) description.Append("**IP:** `").Append(EscapeDiscord(item.IpAddress)).AppendLine("`");
+                if (!string.IsNullOrWhiteSpace(item.IpAddress)) description.Append("**IP:** `").Append(PlainDiscord(item.IpAddress)).AppendLine("`");
                 string location = string.Join(", ", new[] { item.City, item.Region, item.Country ?? item.CountryCode }.Where(x => !string.IsNullOrWhiteSpace(x)));
                 if (!string.IsNullOrWhiteSpace(location))
                 {
@@ -385,7 +448,7 @@ namespace Omnipotent.Services.Tripwires
             description.Append("**Visit:** ").Append(item.IsUnique ? "Unique" : "Repeat");
             string body = description.ToString();
             if (body.Length > 3900) body = body[..3897] + "…";
-            return KliveBotDiscord.MakeSimpleEmbed($"⚡ Tripwire tripped: {EscapeDiscord(tripwire.Name)}", body, new DiscordColor(0xF5A623));
+            return KliveBotDiscord.MakeSimpleEmbed($"⚡ Tripwire tripped: {PlainDiscord(tripwire.Name)}", body, new DiscordColor(0xF5A623));
         }
 
         internal static string? NetworkKind(TripwireNetwork? network)
@@ -501,9 +564,24 @@ namespace Omnipotent.Services.Tripwires
                     _ = ServiceLogError(ex, $"Tripwire summary refresh failed for {tripwireId}.", false);
                 }
             }
-            Links.Load(await Store.ListAsync(ct));
+            await ReloadLinksAsync(ct);
             Interlocked.Exchange(ref overviewDirty, 1);
+            // Before the overview takes its ticket, so no overview numbered after this one can be built from older counts.
+            await ipCounts.GetAsync(refresh: true, ct);
             await RebuildOverviewAsync(ct);
+        }
+
+        /// <summary>Reloads the redirect's link index; a load that started before a newer one finished is dropped.</summary>
+        private async Task ReloadLinksAsync(CancellationToken ct)
+        {
+            long ticket = Interlocked.Increment(ref refreshTicket);
+            var tripwires = await Store.ListAsync(ct);
+            lock (refreshGate)
+            {
+                if (ticket < linksApplied) return;
+                linksApplied = ticket;
+                Links.Load(tripwires);
+            }
         }
 
         internal async Task<TripwireOverviewModel> GetOverviewAsync(CancellationToken ct = default)
@@ -511,6 +589,7 @@ namespace Omnipotent.Services.Tripwires
 
         private async Task<TripwireOverviewModel> RebuildOverviewAsync(CancellationToken ct)
         {
+            long ticket = Interlocked.Increment(ref refreshTicket);
             Interlocked.Exchange(ref overviewDirty, 0);
             var tripwires = await Store.ListAsync(ct);
             var summaries = new Dictionary<string, TripwireSummary>(StringComparer.Ordinal);
@@ -525,10 +604,15 @@ namespace Omnipotent.Services.Tripwires
                 Tripwires = tripwires,
                 Summaries = summaries,
                 Recent = await Store.GetRecentEventsAsync(TripwireOverviewModel.RecentLimit, ct),
-                IpCounts = await Store.GetIpCountsAsync(ct),
+                IpCounts = await ipCounts.GetAsync(refresh: false, ct),
                 DiscordAvailable = await DiscordAvailableAsync(),
             };
-            overview = model;
+            lock (refreshGate)
+            {
+                if (ticket < overviewApplied) return overview ?? model;
+                overviewApplied = ticket;
+                overview = model;
+            }
             return model;
         }
 
@@ -562,8 +646,12 @@ namespace Omnipotent.Services.Tripwires
                         if (full)
                         {
                             // Expiry and limits are read from the index, and settings may have been changed elsewhere.
-                            Links.Load(await Store.ListAsync(ct));
+                            await ReloadLinksAsync(ct);
                             await ResolveDefenceAsync();
+                            geoResolver.PruneCache();
+                            var now = DateTimeOffset.UtcNow;
+                            visitBudget.Prune(now); alertLimiter.Prune(now);
+                            await ipCounts.GetAsync(refresh: true, ct);
                         }
                         if (full || Volatile.Read(ref overviewDirty) == 1) await RebuildOverviewAsync(ct);
                     }
@@ -584,8 +672,178 @@ namespace Omnipotent.Services.Tripwires
             return true;
         }
 
-        private static string EscapeDiscord(string? value) => (value ?? "").Replace("`", "'", StringComparison.Ordinal).Replace("@", "@​", StringComparison.Ordinal);
+        /// <summary>
+        /// Visitor text (location, referrer, device) is shown in Klives's DM: it is kept to one line and its markdown is
+        /// escaped, so it can't add lines, masked links, mentions or formatting of its own.
+        /// </summary>
+        internal static string EscapeDiscord(string? value)
+        {
+            if (string.IsNullOrEmpty(value)) return "";
+            var sb = new StringBuilder(value.Length + 8);
+            foreach (char c in value)
+            {
+                if (char.IsControl(c) || c is '\u2028' or '\u2029') sb.Append(' ');
+                else if (c == '`') sb.Append('\'');
+                else if (c == '@') sb.Append("@\u200B");
+                else if (c is '\\' or '*' or '_' or '~' or '|' or '[' or ']' or '(' or ')' or '<' or '>' or '#' or ':') sb.Append('\\').Append(c);
+                else sb.Append(c);
+            }
+            return sb.ToString();
+        }
+
+        /// <summary>For code spans and the embed title, where a backslash would show: one line, no backticks or mentions.</summary>
+        private static string PlainDiscord(string? value)
+            => new string((value ?? "").Select(c => char.IsControl(c) ? ' ' : c == '`' ? '\'' : c).ToArray())
+                .Replace("@", "@\u200B", StringComparison.Ordinal);
         private static string? Limit(string? value, int max) => string.IsNullOrWhiteSpace(value) ? null : value.Trim()[..Math.Min(value.Trim().Length, max)];
+    }
+
+    /// <summary>
+    /// A fixed-window budget per key. Expired windows are pruned from the minute loop; when the key table is full of
+    /// live windows a new key is refused rather than grown, so an address-rotating flood can't use it to eat memory.
+    /// </summary>
+    internal sealed class TripwireRateLimiter
+    {
+        private sealed class Window { public DateTimeOffset Start; public int Count; }
+        private readonly ConcurrentDictionary<string, Window> windows = new(StringComparer.Ordinal);
+        private readonly int limit;
+        private readonly TimeSpan window;
+        private readonly int maxKeys;
+        private long lastPruneTicks;
+
+        public TripwireRateLimiter(int limit, TimeSpan window, int maxKeys)
+        {
+            this.limit = limit;
+            this.window = window;
+            this.maxKeys = maxKeys;
+        }
+
+        public bool TryTake(string key, DateTimeOffset now)
+        {
+            if (!windows.TryGetValue(key, out var current))
+            {
+                if (windows.Count >= maxKeys)
+                {
+                    long last = Interlocked.Read(ref lastPruneTicks);
+                    if (now.UtcTicks - last >= TimeSpan.TicksPerSecond * 5 && Interlocked.CompareExchange(ref lastPruneTicks, now.UtcTicks, last) == last)
+                        Prune(now);
+                    if (windows.Count >= maxKeys) return false;
+                }
+                current = windows.GetOrAdd(key, _ => new Window { Start = now });
+            }
+            lock (current)
+            {
+                if (now - current.Start >= window) { current.Start = now; current.Count = 0; }
+                if (current.Count >= limit) return false;
+                current.Count++;
+                return true;
+            }
+        }
+
+        /// <summary>Whether the key has budget left, without taking any or adding the key.</summary>
+        public bool HasRoom(string key, DateTimeOffset now)
+        {
+            if (!windows.TryGetValue(key, out var current)) return true;
+            lock (current) return now - current.Start >= window || current.Count < limit;
+        }
+
+        public void Prune(DateTimeOffset now)
+        {
+            foreach (var pair in windows)
+            {
+                bool expired;
+                lock (pair.Value) expired = now - pair.Value.Start >= window;
+                if (expired) windows.TryRemove(pair);
+            }
+        }
+
+        /// <summary>IPv6 visitors are counted by /64, the block one subscriber can rotate through freely.</summary>
+        public static string AddressKey(string? ip)
+        {
+            if (string.IsNullOrWhiteSpace(ip) || !IPAddress.TryParse(ip, out var address)) return "?";
+            if (address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6 && !address.IsIPv4MappedToIPv6)
+                return Convert.ToHexString(address.GetAddressBytes(), 0, 8) + "/64";
+            return (address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address).ToString();
+        }
+
+        /// <summary>The wider block one network can send from: IPv6 /48, IPv4 /24.</summary>
+        public static string NetworkKey(string? ip)
+        {
+            if (string.IsNullOrWhiteSpace(ip) || !IPAddress.TryParse(ip, out var address)) return "?";
+            if (address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6 && !address.IsIPv4MappedToIPv6)
+                return Convert.ToHexString(address.GetAddressBytes(), 0, 6) + "/48";
+            return Convert.ToHexString((address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address).GetAddressBytes(), 0, 3) + "/24";
+        }
+    }
+
+    /// <summary>
+    /// How many visits to one tripwire are recorded a minute: per address, per network and in all. The network budget
+    /// is a fifth of the whole, so one network rotating through its addresses can't crowd out everyone else.
+    /// </summary>
+    internal sealed class TripwireVisitBudget
+    {
+        public const int PerAddress = 20, PerNetwork = 60, PerTripwire = 300;
+        private static readonly TimeSpan Window = TimeSpan.FromMinutes(1);
+        private readonly TripwireRateLimiter addresses = new(PerAddress, Window, maxKeys: 50_000);
+        private readonly TripwireRateLimiter networks = new(PerNetwork, Window, maxKeys: 50_000);
+        private readonly TripwireRateLimiter tripwires = new(PerTripwire, Window, maxKeys: 10_000);
+        private readonly TripwireRateLimiter reports = new(1, Window, maxKeys: 10_000);
+
+        /// <summary>Takes one visit; null when it may be recorded, otherwise the budget that refused it.</summary>
+        public string? TryTake(string tripwireId, string? ip, DateTimeOffset now)
+        {
+            string network = tripwireId + "|" + TripwireRateLimiter.NetworkKey(ip);
+            string networkSpent = $"{PerNetwork} visits a minute from one network";
+            // Looked at before the address is counted: a spent network can't go on filling the address table.
+            if (!networks.HasRoom(network, now)) return networkSpent;
+            if (!addresses.TryTake(tripwireId + "|" + TripwireRateLimiter.AddressKey(ip), now)) return $"{PerAddress} visits a minute from one address";
+            if (!networks.TryTake(network, now)) return networkSpent;
+            return tripwires.TryTake(tripwireId, now) ? null : $"{PerTripwire} visits a minute in all";
+        }
+
+        /// <summary>True for the first refused visit to a tripwire in a minute, so a flood writes one log line and not thousands.</summary>
+        public bool ShouldReport(string tripwireId, DateTimeOffset now) => reports.TryTake(tripwireId, now);
+
+        public void Prune(DateTimeOffset now)
+        {
+            addresses.Prune(now); networks.Prune(now); tripwires.Prune(now); reports.Prune(now);
+        }
+    }
+
+    /// <summary>
+    /// The last read of the per-address counts. Reads are numbered as they start, so one that began before a change
+    /// can't replace the counts read after it.
+    /// </summary>
+    internal sealed class TripwireIpCountCache
+    {
+        private static readonly TimeSpan MaxAge = TimeSpan.FromMinutes(1);
+        private readonly Func<CancellationToken, Task<List<TripwireIpCount>>> read;
+        private readonly object gate = new();
+        private long started, applied;
+        private List<TripwireIpCount>? counts;
+        private DateTimeOffset readUtc;
+
+        public TripwireIpCountCache(Func<CancellationToken, Task<List<TripwireIpCount>>> read) => this.read = read;
+
+        public async Task<List<TripwireIpCount>> GetAsync(bool refresh, CancellationToken ct)
+        {
+            var now = DateTimeOffset.UtcNow;
+            long ticket;
+            lock (gate)
+            {
+                if (!refresh && counts != null && now - readUtc < MaxAge) return counts;
+                ticket = ++started;
+            }
+            var fresh = await read(ct);
+            lock (gate)
+            {
+                if (ticket < applied) return counts!;
+                applied = ticket;
+                counts = fresh;
+                readUtc = now;
+                return fresh;
+            }
+        }
     }
 
     /// <summary>Everything the page's first screen needs, rebuilt in the background and answered from memory.</summary>
