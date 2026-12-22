@@ -100,6 +100,24 @@ namespace Omnipotent.Services.KliveAPI.Caching
         }
 
         /// <summary>
+        /// Prefix of per-file keys (DataUtil notes and bumps one per full path). Every
+        /// distinct path ever written would otherwise keep a registry entry for the life
+        /// of the process, so these are registered only once a fill has read them; see
+        /// <see cref="Bump"/>.
+        /// </summary>
+        private const string FileKeyPrefix = "file:";
+
+        /// <summary>
+        /// Keys a handler notes incidentally — the caller's access (UserRequest.Can) and
+        /// OmniSettings. They are real dependencies (a change must invalidate), but
+        /// reading them says nothing about whether the handler's own data is tracked, so
+        /// they alone never make a fill cacheable.
+        /// </summary>
+        private static bool IsAuxiliaryKey(string key)
+            => key == "omnisettings"
+               || (key.StartsWith("kmprofile:", StringComparison.Ordinal) && key.EndsWith(":access", StringComparison.Ordinal));
+
+        /// <summary>
         /// Record that the current fill depends on <paramref name="key"/>. No-op
         /// outside a fill or once the scope is sealed. First note wins per key, so
         /// the earliest (most conservative) observed version is retained.
@@ -110,7 +128,10 @@ namespace Omnipotent.Services.KliveAPI.Caching
             {
                 DependencyScope? scope = _current.Value;
                 if (scope == null || scope.IsSealed || string.IsNullOrEmpty(key)) return;
-                scope.NoteReadInternal(key, CurrentVersion(key));
+                // Register a file key before taking its version, so a write that bumps
+                // after this point is counted (see Bump).
+                if (key.StartsWith(FileKeyPrefix, StringComparison.Ordinal)) _versions.TryAdd(key, 0);
+                scope.NoteReadInternal(key, CurrentVersion(key), IsAuxiliaryKey(key));
             }
             catch { /* instrumentation must never break a store */ }
         }
@@ -120,13 +141,25 @@ namespace Omnipotent.Services.KliveAPI.Caching
         /// Always bumps the global registry (invalidating cached readers); if a fill
         /// is in progress on this execution context it also marks that fill as having
         /// written, so a GET with a hidden side effect is never cached.
+        ///
+        /// A file key no fill has ever read is not registered: no entry can depend on
+        /// it, and a fill that notes it later registers it before reading, so it sees
+        /// this write. Without this every temp, per-run and per-item file ever written
+        /// would stay in the registry forever.
         /// </summary>
         public static void Bump(string key)
         {
             try
             {
                 if (string.IsNullOrEmpty(key)) return;
-                _versions.AddOrUpdate(key, 1, static (_, v) => v + 1);
+                if (key.StartsWith(FileKeyPrefix, StringComparison.Ordinal))
+                {
+                    while (_versions.TryGetValue(key, out long v) && !_versions.TryUpdate(key, v + 1, v)) { }
+                }
+                else
+                {
+                    _versions.AddOrUpdate(key, 1, static (_, v) => v + 1);
+                }
                 _current.Value?.MarkWrote();
             }
             catch { }
@@ -182,6 +215,7 @@ namespace Omnipotent.Services.KliveAPI.Caching
     public sealed class DependencyScope
     {
         private readonly ConcurrentDictionary<string, long> _reads = new(StringComparer.Ordinal);
+        private int _primaryReads;
         private volatile bool _wrote;
         private volatile string? _uncacheableReason;
         private volatile bool _sealed;
@@ -190,11 +224,13 @@ namespace Omnipotent.Services.KliveAPI.Caching
         public string? UncacheableReason => _uncacheableReason;
         public bool IsSealed => _sealed;
         public int ReadCount => _reads.Count;
+        /// <summary>Reads of the handler's own data, i.e. not auxiliary (access, settings).</summary>
+        public int PrimaryReadCount => Volatile.Read(ref _primaryReads);
 
-        internal void NoteReadInternal(string key, long version)
+        internal void NoteReadInternal(string key, long version, bool auxiliary = false)
         {
             if (_sealed) return;
-            _reads.TryAdd(key, version);
+            if (_reads.TryAdd(key, version) && !auxiliary) Interlocked.Increment(ref _primaryReads);
         }
 
         internal void MarkWrote()

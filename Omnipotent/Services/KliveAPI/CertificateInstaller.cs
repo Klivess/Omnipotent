@@ -7,6 +7,8 @@ using Microsoft.AspNetCore.Components.Web;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using Omnipotent.Data_Handling;
+using Omnipotent.Service_Manager;
+using System.Globalization;
 using System.Management;
 using System.Management.Automation;
 using System.Net;
@@ -32,10 +34,35 @@ namespace Omnipotent.Services.KliveAPI
         public string pretendPearX1path = Path.Combine(pemSaveDir, "isrg_root_x1.pem");
         public string pretendPearX1URL = "https://letsencrypt.org/certs/isrgrootx1.pem";
 
+        private static readonly string productionPfxPath = Path.Combine(saveDir, "KliveAPI.pfx");
+        private static readonly string localPfxPath = Path.Combine(saveDir, "KliveAPILocal.pfx");
+        // When the last Let's Encrypt order started. Survives restarts, so a restart does not
+        // send Klives the DNS prompts again while an earlier attempt is unanswered or just failed.
+        private static readonly string lastAcmeAttemptPath = Path.Combine(saveDir, "KliveAPIAcmeLastAttempt.txt");
+
+        private static readonly TimeSpan RenewBefore = TimeSpan.FromDays(30);
+        private static readonly TimeSpan AcmeRetryInterval = TimeSpan.FromHours(24);
+        private static readonly TimeSpan RenewalCheckInterval = TimeSpan.FromHours(24);
+        // The order asks Klives on Discord, so give the bot and notifications a moment to start.
+        private static readonly TimeSpan FirstRenewalCheckDelay = TimeSpan.FromMinutes(2);
+        private const string HttpSysAppId = "{86476d42-f4f3-48f5-9367-ff60f2ed2cdc}";
+
+        // KliveAPI makes a new installer on every start; one renewal loop serves the process
+        // and always acts on the newest installer, whose path KliveAPI reads.
+        private static int renewalLoopStarted;
+        private static int acmeOrderRunning;
+        private static volatile CertificateInstaller? currentInstaller;
+        // A saved Let's Encrypt certificate that :443 is not serving yet; retried daily.
+        private static volatile bool productionBindPending;
+
+        private string pfxPassword = "klives";
+
         public CertificateInstaller(KliveAPI service)
         {
             parent = service;
         }
+
+        private static bool UsesAcme => OmniPaths.CheckIfOnServer() && OmniPaths.useACMECert;
 
         public async Task<bool> IsCertbotInstalled()
         {
@@ -51,22 +78,192 @@ namespace Omnipotent.Services.KliveAPI
         }
         public async Task<bool> IsCertificateCreated()
         {
-            return System.IO.File.Exists(rootAuthorityPfxPath);
+            if (!UsesAcme) return System.IO.File.Exists(rootAuthorityPfxPath);
+
+            // A Let's Encrypt certificate that loads is used even near or past expiry: the
+            // listener opens on it at once and the renewal runs in the background.
+            if (ReadNotAfterUtc(productionPfxPath, pfxPassword) == null) return false;
+            StartRenewalLoop();
+            return true;
         }
         public async Task CreateInstallCert(int expDateYears, string password, string issuedBy)
         {
-            if (OmniPaths.CheckIfOnServer()&&OmniPaths.useACMECert)
+            pfxPassword = password;
+            if (UsesAcme)
             {
-                await CheckPretendPearExists();
-                if (!System.IO.File.Exists(rootAuthorityPfxPath))
+                // No usable Let's Encrypt certificate: serve on the local one now and order the
+                // real one in the background, so the API never waits on a Discord answer to open.
+                DateTime? localNotAfter = ReadNotAfterUtc(localPfxPath, password);
+                if (localNotAfter != null && localNotAfter.Value > DateTime.UtcNow)
                 {
-                    await InstallProductionCert(expDateYears, password, issuedBy);
+                    rootAuthorityCrtPath = Path.Combine(saveDir, "KliveAPILocal.crt");
+                    rootAuthorityPfxPath = localPfxPath;
+                    parent.ServiceLog("Serving on the local certificate until a Let's Encrypt certificate is issued.");
                 }
+                else
+                {
+                    await InstallLocalCert(expDateYears, password, issuedBy);
+                }
+                StartRenewalLoop();
             }
             else
             {
                 await InstallLocalCert(expDateYears, password, issuedBy);
             }
+        }
+
+        /// <summary>The certificate's expiry in UTC, or null when the PFX is missing or does not load.</summary>
+        internal static DateTime? ReadNotAfterUtc(string pfxPath, string password)
+        {
+            try
+            {
+                if (!System.IO.File.Exists(pfxPath)) return null;
+                using var cert = new X509Certificate2(pfxPath, password, X509KeyStorageFlags.EphemeralKeySet);
+                return cert.NotAfter.ToUniversalTime();
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private void StartRenewalLoop()
+        {
+            currentInstaller = this;
+            if (Interlocked.Exchange(ref renewalLoopStarted, 1) == 1) return;
+            _ = Task.Run(async () =>
+            {
+                await Task.Delay(FirstRenewalCheckDelay);
+                while (true)
+                {
+                    CertificateInstaller? installer = currentInstaller;
+                    try
+                    {
+                        if (installer != null) await installer.RenewIfDueAsync();
+                    }
+                    catch (Exception ex)
+                    {
+                        try { await installer!.parent.ServiceLogError(ex, "Let's Encrypt renewal check failed."); } catch { }
+                    }
+                    await Task.Delay(RenewalCheckInterval);
+                }
+            });
+        }
+
+        /// <summary>
+        /// Orders a Let's Encrypt certificate when there is none or it expires within
+        /// <see cref="RenewBefore"/>, then binds it on :443 while the current one keeps serving.
+        /// </summary>
+        private async Task RenewIfDueAsync()
+        {
+            DateTime? notAfter = ReadNotAfterUtc(productionPfxPath, pfxPassword);
+            if (!NeedsRenewal(notAfter, DateTime.UtcNow))
+            {
+                if (productionBindPending || rootAuthorityPfxPath != productionPfxPath) ServeProductionCertificate();
+                return;
+            }
+            if (!OrderAllowed(ReadLastAcmeAttemptUtc(), DateTime.UtcNow)) return;
+
+            if (Interlocked.Exchange(ref acmeOrderRunning, 1) == 1) return;
+            try
+            {
+                WriteLastAcmeAttemptUtc(DateTime.UtcNow);
+                parent.ServiceLog(notAfter == null
+                    ? "No Let's Encrypt certificate: ordering one in the background."
+                    : $"Let's Encrypt certificate expires {notAfter.Value:u}: renewing in the background.");
+
+                bool issued;
+                try
+                {
+                    issued = await InstallProductionCert(pfxPassword);
+                }
+                catch (Exception ex)
+                {
+                    await parent.ServiceLogError(ex, "Let's Encrypt order failed; the current certificate keeps serving.");
+                    issued = false;
+                }
+
+                if (issued)
+                {
+                    productionBindPending = true;
+                    ServeProductionCertificate();
+                }
+                else
+                {
+                    parent.ServiceLog($"No Let's Encrypt certificate this time; trying again in {AcmeRetryInterval.TotalHours:0} hours.");
+                }
+            }
+            finally
+            {
+                Volatile.Write(ref acmeOrderRunning, 0);
+            }
+        }
+
+        internal static bool NeedsRenewal(DateTime? notAfterUtc, DateTime utcNow)
+            => notAfterUtc == null || notAfterUtc.Value - utcNow <= RenewBefore;
+
+        internal static bool OrderAllowed(DateTime? lastAttemptUtc, DateTime utcNow)
+            => lastAttemptUtc == null || utcNow - lastAttemptUtc.Value >= AcmeRetryInterval;
+
+        /// <summary>Binds the saved Let's Encrypt certificate and hands it to GetServerCertificate.</summary>
+        private void ServeProductionCertificate()
+        {
+            BindCertificate(productionPfxPath);
+            productionBindPending = false;
+            // KliveAPI may have restarted, with a new installer, while the order was waiting.
+            CertificateInstaller target = currentInstaller ?? this;
+            target.rootAuthorityCrtPath = Path.Combine(saveDir, "KliveAPI.crt");
+            target.rootAuthorityPfxPath = productionPfxPath;
+        }
+
+        private static DateTime? ReadLastAcmeAttemptUtc()
+        {
+            try
+            {
+                if (!System.IO.File.Exists(lastAcmeAttemptPath)) return null;
+                string text = System.IO.File.ReadAllText(lastAcmeAttemptPath).Trim();
+                return DateTime.TryParse(text, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out DateTime t)
+                    ? t.ToUniversalTime() : null;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static void WriteLastAcmeAttemptUtc(DateTime utc)
+        {
+            string tmp = lastAcmeAttemptPath + ".tmp";
+            System.IO.File.WriteAllText(tmp, utc.ToString("o", CultureInfo.InvariantCulture));
+            System.IO.File.Move(tmp, lastAcmeAttemptPath, overwrite: true);
+        }
+
+        /// <summary>
+        /// Points the klive.dev:443 http.sys binding at the PFX. Updated in place, so a failure
+        /// leaves the current certificate bound; throws when the new one did not take.
+        /// </summary>
+        private void BindCertificate(string pfxPath)
+        {
+            using var certificate = new X509Certificate2(pfxPath, pfxPassword,
+                X509KeyStorageFlags.MachineKeySet | X509KeyStorageFlags.PersistKeySet);
+            using (var store = new X509Store(StoreName.My, StoreLocation.LocalMachine))
+            {
+                store.Open(OpenFlags.ReadWrite);
+                store.Add(certificate);
+            }
+            string binding = $"hostnameport={KliveAPI.domainName}:{KliveAPI.apiPORT}";
+            string arguments = $"{binding} certhash={certificate.Thumbprint} appid={HttpSysAppId} certstorename=MY";
+            bool IsBound() => ExistentialBotUtilities.SendTerminalCommand("netsh", $"http show sslcert {binding}")
+                .Contains(certificate.Thumbprint, StringComparison.OrdinalIgnoreCase);
+
+            string output = ExistentialBotUtilities.SendTerminalCommand("netsh", $"http update sslcert {arguments}");
+            // Update needs an existing binding; add covers there being none.
+            if (!IsBound())
+            {
+                output += ExistentialBotUtilities.SendTerminalCommand("netsh", $"http add sslcert {arguments}");
+                if (!IsBound()) throw new InvalidOperationException($"Could not bind the Let's Encrypt certificate to {binding}: {output.Trim()}");
+            }
+            parent.ServiceLog($"Bound the Let's Encrypt certificate (expires {certificate.NotAfter.ToUniversalTime():u}) to {binding}.");
         }
 
         public async Task InstallLocalCert(int expDateYears, string password, string issuedBy)
@@ -152,8 +349,16 @@ namespace Omnipotent.Services.KliveAPI
                 parent.ServiceLog("Created and installed certificate.");
             }
         }
-        public async Task InstallProductionCert(int expDateYears, string password, string issuedBy)
+        /// <summary>
+        /// Runs the Let's Encrypt DNS-01 order (asking Klives on Discord to add the TXT record)
+        /// and saves KliveAPI.pfx. Returns false when no certificate was issued; the caller keeps
+        /// serving on whatever certificate is bound.
+        /// </summary>
+        private async Task<bool> InstallProductionCert(string password)
         {
+            try { await CheckPretendPearExists(); }
+            catch (Exception ex) { await parent.ServiceLogError(ex, "Could not download the ISRG root certificate."); }
+
             IAccountContext account = null;
             AcmeContext acme = null;
 
@@ -195,13 +400,11 @@ namespace Omnipotent.Services.KliveAPI
                     if (resp == "Yes")
                     {
                         System.IO.File.Delete(myPemPath);
-                        await InstallProductionCert(expDateYears, password, issuedBy);
-                        return;
+                        return await InstallProductionCert(password);
                     }
                     else
                     {
-                        await InstallLocalCert(expDateYears, password, issuedBy);
-                        return;
+                        return false;
                     }
                 }
             }
@@ -236,8 +439,7 @@ namespace Omnipotent.Services.KliveAPI
             }
             catch (TimeoutException ex)
             {
-                await InstallLocalCert(expDateYears, password, issuedBy);
-                return;
+                return false;
             }
 
             //Wait for DNS to propagate
@@ -261,8 +463,7 @@ namespace Omnipotent.Services.KliveAPI
             }
             catch (TimeoutException ex)
             {
-                await InstallLocalCert(expDateYears, password, issuedBy);
-                return;
+                return false;
             }
 
             //Validate
@@ -277,7 +478,7 @@ namespace Omnipotent.Services.KliveAPI
 
             var attempts = 30;
 
-            while (attempts > 0 && challengeResult.Status == ChallengeStatus.Pending || challengeResult.Status == ChallengeStatus.Processing)
+            while (attempts > 0 && (challengeResult.Status == ChallengeStatus.Pending || challengeResult.Status == ChallengeStatus.Processing))
             {
                 challengeResult = await dnsChallenge.Resource();
                 await Task.Delay(5000);
@@ -288,8 +489,7 @@ namespace Omnipotent.Services.KliveAPI
             {
                 await parent.ServiceLogError(new Exception("DNS challenge failed to validate."));
                 await parent.ExecuteServiceMethod<Omnipotent.Services.KliveBot_Discord.KliveBotDiscord>("SendMessageToKlives", "DNS challenge failed to validate...");
-                await InstallLocalCert(expDateYears, password, issuedBy);
-                return;
+                return false;
             }
             else if (challengeResult.Status == Certes.Acme.Resource.ChallengeStatus.Valid)
             {
@@ -317,24 +517,27 @@ namespace Omnipotent.Services.KliveAPI
                     //pfxBuilder.AddIssuer(issuerCertBytes);
 
                     var pfx = pfxBuilder.Build("klive.devKliveAPI", password);
-                    //Save .pfx to file
-                    //System.IO.File.Create(rootAuthorityPfxPath).Close();
-                    await System.IO.File.WriteAllBytesAsync(rootAuthorityPfxPath, pfx);
+                    // Save .pfx via a temp file, keeping the previous certificate as .bak.
+                    string tmpPfx = productionPfxPath + ".tmp";
+                    await System.IO.File.WriteAllBytesAsync(tmpPfx, pfx);
+                    if (System.IO.File.Exists(productionPfxPath)) System.IO.File.Replace(tmpPfx, productionPfxPath, productionPfxPath + ".bak");
+                    else System.IO.File.Move(tmpPfx, productionPfxPath);
                     parent.ServiceLog("ACME Certificate created for " + KliveAPI.domainName);
-                    await parent.ExecuteServiceMethod<Omnipotent.Services.KliveBot_Discord.KliveBotDiscord>("SendMessageToKlives", "ACME Certificate created for !" + KliveAPI.domainName);
+                    try { await parent.ExecuteServiceMethod<Omnipotent.Services.KliveBot_Discord.KliveBotDiscord>("SendMessageToKlives", "ACME Certificate created for !" + KliveAPI.domainName); }
+                    catch { /* the certificate is saved; a missed message must not stop it being bound */ }
+                    return true;
                 }
                 catch (Exception ex)
                 {
-                    parent.ServiceLogError(ex);
-                    await InstallLocalCert(expDateYears, password, issuedBy);
-                    return;
+                    await parent.ServiceLogError(ex);
+                    return false;
                 }
             }
             else
             {
                 await parent.ExecuteServiceMethod<Omnipotent.Services.KliveBot_Discord.KliveBotDiscord>("SendMessageToKlives", $"ACME challenge validation was neither valid or invalid?? Challenge Info:\n{JsonConvert.SerializeObject(challengeResult)}");
                 parent.ServiceLog($"ACME challenge validation was neither valid or invalid?? Challenge Info:\n{JsonConvert.SerializeObject(challengeResult)}");
-                await InstallLocalCert(expDateYears, password, issuedBy);
+                return false;
             }
         }
 

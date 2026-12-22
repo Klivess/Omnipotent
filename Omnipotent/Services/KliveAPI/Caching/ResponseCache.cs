@@ -125,7 +125,9 @@ namespace Omnipotent.Services.KliveAPI.Caching
             if (HttpResponseHelpers.HasNoStore(rec.ExtraHeaders?["Cache-Control"])) return false;
             if (scope.WroteDuringFill) return false;
             if (scope.UncacheableReason != null) return false;
-            if (scope.ReadCount == 0) return false;                 // touched nothing tracked
+            // Touched none of its own tracked data. Access and settings reads don't count:
+            // a handler over an untracked store that checks req.Can is still untracked.
+            if (scope.PrimaryReadCount == 0) return false;
             if (rec.Body.LongLength > PerEntryCapBytes) return false;
 
             IReadOnlyDictionary<string, long> deps = scope.SnapshotReads();
@@ -151,7 +153,7 @@ namespace Omnipotent.Services.KliveAPI.Caching
             if (scope == null || body == null) return false;
             if (statusCode != 200) return false;
             if (HttpResponseHelpers.HasNoStore(headers?["Cache-Control"])) return false;
-            if (scope.WroteDuringFill || scope.UncacheableReason != null || scope.ReadCount == 0) return false;
+            if (scope.WroteDuringFill || scope.UncacheableReason != null || scope.PrimaryReadCount == 0) return false;
             if (body.LongLength > PerEntryCapBytes) return false;
 
             IReadOnlyDictionary<string, long> deps = scope.SnapshotReads();
@@ -168,9 +170,14 @@ namespace Omnipotent.Services.KliveAPI.Caching
 
         private void Insert(string key, CacheEntry entry)
         {
-            long oldSize = _store.TryGetValue(key, out CacheEntry? existing) ? existing.SizeBytes : 0;
-            _store[key] = entry;
-            Interlocked.Add(ref _totalBytes, entry.SizeBytes - oldSize);
+            // Charge only the entry this swap actually replaced. The factory that ran last
+            // belongs to the attempt that succeeded, so two fills of one key, or a Remove
+            // racing this, can't count an entry twice and drift the byte total.
+            CacheEntry? replaced = null;
+            _store.AddOrUpdate(key,
+                _ => { replaced = null; return entry; },
+                (_, old) => { replaced = old; return entry; });
+            Interlocked.Add(ref _totalBytes, entry.SizeBytes - (replaced?.SizeBytes ?? 0));
             if (Interlocked.Read(ref _totalBytes) > MaxBytes || _store.Count > _maxEntries)
             {
                 EvictIfNeeded();
@@ -185,24 +192,35 @@ namespace Omnipotent.Services.KliveAPI.Caching
             }
         }
 
+        /// <summary>Eviction frees down to this share of each budget, so a full cache
+        /// sorts once per tenth of its capacity rather than on every insert.</summary>
+        private const double LowWaterFraction = 0.9;
+
         private void EvictIfNeeded()
         {
             lock (_evictLock)
             {
                 if (Interlocked.Read(ref _totalBytes) <= MaxBytes && _store.Count <= _maxEntries) return;
 
+                long byteTarget = (long)(MaxBytes * LowWaterFraction);
+                int entryTarget = Math.Max(1, (int)(_maxEntries * LowWaterFraction));
+                bool UnderTarget() => Interlocked.Read(ref _totalBytes) <= byteTarget && _store.Count <= entryTarget;
+
                 // 1) Drop version-invalidated entries first — they are dead weight.
-                foreach (KeyValuePair<string, CacheEntry> kvp in _store.ToArray())
+                KeyValuePair<string, CacheEntry>[] live = _store.ToArray();
+                var valid = new List<KeyValuePair<string, CacheEntry>>(live.Length);
+                foreach (KeyValuePair<string, CacheEntry> kvp in live)
                 {
-                    if (!IsValid(kvp.Value)) Remove(kvp.Key, kvp.Value);
+                    if (IsValid(kvp.Value)) valid.Add(kvp);
+                    else Remove(kvp.Key, kvp.Value);
                 }
 
-                // 2) Then evict least-recently-used until back under budget.
-                if (Interlocked.Read(ref _totalBytes) <= MaxBytes && _store.Count <= _maxEntries) return;
-                foreach (KeyValuePair<string, CacheEntry> kvp in _store.ToArray()
-                             .OrderBy(k => k.Value.LastAccessTicks))
+                // 2) Then evict least-recently-used until under the low-water mark.
+                if (UnderTarget()) return;
+                // OrderBy reads each key once; hits keep moving LastAccessTicks during the sort.
+                foreach (KeyValuePair<string, CacheEntry> kvp in valid.OrderBy(k => k.Value.LastAccessTicks))
                 {
-                    if (Interlocked.Read(ref _totalBytes) <= MaxBytes && _store.Count <= _maxEntries) return;
+                    if (UnderTarget()) return;
                     Remove(kvp.Key, kvp.Value);
                 }
             }
@@ -212,8 +230,9 @@ namespace Omnipotent.Services.KliveAPI.Caching
         {
             lock (_evictLock)
             {
-                _store.Clear();
-                Interlocked.Exchange(ref _totalBytes, 0);
+                // Entry by entry, so a fill landing mid-clear keeps its bytes counted
+                // (zeroing the total would drop them while the entry stays).
+                foreach (KeyValuePair<string, CacheEntry> kvp in _store.ToArray()) Remove(kvp.Key, kvp.Value);
             }
         }
 
