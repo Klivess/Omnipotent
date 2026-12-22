@@ -57,6 +57,8 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
         public int? Rating { get; init; }
         public string? AnsweredBy { get; init; }
         public long? V2MessageId { get; init; }
+        /// <summary>The group advance that wrote the line, so a retried advance knows which of its turns are already there.</summary>
+        public string? RunToken { get; init; }
     }
 
     public sealed record ChatRecord(string ChatId, string PersonId, string? Title, long? AsOfMs, ChatContext Context, bool Archived, long CreatedAtMs, long UpdatedAtMs);

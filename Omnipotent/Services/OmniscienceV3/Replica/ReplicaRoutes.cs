@@ -5,6 +5,7 @@ using Omnipotent.Profiles.Permissions;
 using Omnipotent.Services.OmniscienceV3.Api;
 using Omnipotent.Services.OmniscienceV3.Kernel.Events;
 using Omnipotent.Services.OmniscienceV3.Kernel.Jobs;
+using Omnipotent.Services.OmniscienceV3.ReadModels;
 using Omnipotent.Services.OmniscienceV3.Storage.Sqlite;
 using UserRequest = Omnipotent.Services.KliveAPI.KliveAPI.UserRequest;
 
@@ -15,7 +16,8 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
     /// is a read model); commands validate synchronously and return what they created (F013/F014: the version and its job
     /// id, never "ok, job 0"); chat replies and group turns stream as NDJSON (fetch + ReadableStream keeps the Bearer
     /// header) with a heartbeat every few seconds, and a client that goes away cancels the reply it was waiting for (F285).
-    /// Permissions: replica.read for reads, replica.chat for chats, blind tests and simulations, replica.train for training.
+    /// Permissions: replica.read for reads, replica.chat for chats, blind tests and simulations, replica.train for training and
+    /// for counting what someone has written (a pass over their whole history that also gives them a replica row).
     /// </summary>
     public sealed class ReplicaRoutes
     {
@@ -41,9 +43,7 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
                 var q = ApiQuery.Of(req);
                 string? status = q.Str("status", 16);
                 int limit = q.Int("limit", 50, 1, 200);
-                var rows = host.Require().Host.ReadModels.List(ReplicaCards.ReadModelId, null, q.Str("cursor", 256), limit);
-                var items = rows.Select(r => JsonSerializer.Deserialize<ReplicaPersonDto>(r.BodyJson, ApiJson.Options)!).Where(p => status == null || p.Status == status).Select(Guard).ToList();
-                return ApiResponses.OkAsync(req, new ReplicaPersonPageDto(items, rows.Count < limit ? null : rows[^1].Key));
+                return ApiResponses.OkAsync(req, PersonsPage(host.Require().Host.ReadModels, status, q.Str("cursor", 256), limit));
             }, ct).ConfigureAwait(false);
 
             await Get("replica/person", OmnisciencePerms.ReplicaRead, req =>
@@ -56,7 +56,7 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
                 return ApiResponses.OkAsync(req, Guard(JsonSerializer.Deserialize<ReplicaPersonDto>(row.BodyJson, ApiJson.Options)!));
             }, ct).ConfigureAwait(false);
 
-            await Post("replica/readiness", OmnisciencePerms.ReplicaRead, async req =>
+            await Post("replica/readiness", OmnisciencePerms.ReplicaTrain, async req =>
             {
                 var body = ApiBody.Read<ReplicaPersonRequest>(req);
                 long job = await Refusals(() => R.Trainer.RequestReadinessAsync(body.PersonId, host.Stopping)).ConfigureAwait(false);
@@ -193,16 +193,16 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
             await Post("replica/groups/advance", OmnisciencePerms.ReplicaChat, req =>
             {
                 var body = ApiBody.Read<ReplicaGroupAdvanceRequest>(req);
-                return StreamGroupAsync(req, body.ChatId, () => Refusals(() => R.Groups.AdvanceAsync(body.ChatId, body.Turns, host.Stopping)));
+                return StreamGroupAsync(req, body.ChatId, ask => Refusals(() => R.Groups.AdvanceAsync(body.ChatId, body.Turns, host.Stopping, ask)));
             }, ct).ConfigureAwait(false);
 
             await Post("replica/groups/send", OmnisciencePerms.ReplicaChat, req =>
             {
                 var body = ApiBody.Read<ReplicaGroupSendRequest>(req);
-                return StreamGroupAsync(req, body.ChatId, async () =>
+                return StreamGroupAsync(req, body.ChatId, async ask =>
                 {
                     await Refusals(() => R.Groups.SendAsync(body.ChatId, body.Content, ApiBody.Actor(req), host.Stopping)).ConfigureAwait(false);
-                    return await Refusals(() => R.Groups.AdvanceAsync(body.ChatId, body.Turns, host.Stopping)).ConfigureAwait(false);
+                    return await Refusals(() => R.Groups.AdvanceAsync(body.ChatId, body.Turns, host.Stopping, ask)).ConfigureAwait(false);
                 });
             }, ct).ConfigureAwait(false);
 
@@ -237,6 +237,27 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
             catch (ReplicaRefusedException ex) when (ex.NotFound) { throw ApiException.NotFound(ex.Message); }
             catch (ReplicaRefusedException ex) { throw new ApiException(HttpStatusCode.UnprocessableEntity, "refused", ex.Message); }
             catch (ArgumentException ex) { throw ApiException.BadRequest(ex.Message); }
+        }
+
+        /// <summary>One page of replica cards. The status is part of the card, so cards are read until the page is full or
+        /// none are left; the cursor is the last card looked at.</summary>
+        internal static ReplicaPersonPageDto PersonsPage(ReadModelStore cards, string? status, string? cursor, int limit)
+        {
+            int batch = status == null ? limit + 1 : 200;
+            var items = new List<ReplicaPersonDto>();
+            while (true)
+            {
+                var rows = cards.List(ReplicaCards.ReadModelId, null, cursor, batch);
+                for (int i = 0; i < rows.Count; i++)
+                {
+                    cursor = rows[i].Key;
+                    var card = JsonSerializer.Deserialize<ReplicaPersonDto>(rows[i].BodyJson, ApiJson.Options)!;
+                    if (status != null && card.Status != status) continue;
+                    items.Add(Guard(card));
+                    if (items.Count == limit) return new ReplicaPersonPageDto(items, i + 1 < rows.Count || rows.Count == batch ? cursor : null);
+                }
+                if (rows.Count < batch) return new ReplicaPersonPageDto(items, null);
+            }
         }
 
         /// <summary>MinorGuard at serialisation (defence in depth): a blocked card carries its status and nothing else.</summary>
@@ -375,8 +396,9 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
             _ => new ReplicaStreamEventDto("cancelled", chatId, turnId, Code: "cancelled", Text: state.Error),
         };
 
-        /// <summary>Streams group-simulation turns until the advance job reports done/failed (cancelled if the client leaves).</summary>
-        private async Task StreamGroupAsync(UserRequest req, string chatId, Func<Task<string>> start)
+        /// <summary>Streams group-simulation turns until the advance job reports done/failed. A client that leaves takes back the turns it asked for
+        /// (see <see cref="GroupSimulation.LeaveAsync"/>), also when its stream could not be opened.</summary>
+        private async Task StreamGroupAsync(UserRequest req, string chatId, Func<string, Task<string>> start)
         {
             var rt = host.Require();
             var replica = R;
@@ -387,69 +409,62 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
                 return ValueTask.CompletedTask;
             });
             int before = replica.Chat.Chats.Lines(chatId).Count;
-            string token = await start().ConfigureAwait(false);
-            await NdjsonStream.WriteAsync(req, Events(), host.Stopping).ConfigureAwait(false);
+            string ask = Guid.NewGuid().ToString("N");
+            string token = await start(ask).ConfigureAwait(false);
+            bool finished = false;
+            try { await NdjsonStream.WriteAsync(req, Events(), host.Stopping).ConfigureAwait(false); }
+            finally { await replica.Groups.LeaveAsync(chatId, token, ask, finished, CancellationToken.None).ConfigureAwait(false); }
 
             async IAsyncEnumerable<object> Events()
             {
-                bool finished = false;
                 int sent = before;
-                try
+                yield return new ReplicaStreamEventDto("accepted", chatId, token);
+                using var overall = CancellationTokenSource.CreateLinkedTokenSource(host.Stopping);
+                overall.CancelAfter(TimeSpan.FromMinutes(20));
+                while (!overall.IsCancellationRequested)
                 {
-                    yield return new ReplicaStreamEventDto("accepted", chatId, token);
-                    using var overall = CancellationTokenSource.CreateLinkedTokenSource(host.Stopping);
-                    overall.CancelAfter(TimeSpan.FromMinutes(20));
-                    while (!overall.IsCancellationRequested)
+                    StreamEvent? ev = null;
+                    using (var tick = CancellationTokenSource.CreateLinkedTokenSource(overall.Token))
                     {
-                        StreamEvent? ev = null;
-                        using (var tick = CancellationTokenSource.CreateLinkedTokenSource(overall.Token))
+                        tick.CancelAfter(TimeSpan.FromSeconds(5));
+                        try { ev = await channel.Reader.ReadAsync(tick.Token).ConfigureAwait(false); }
+                        catch (OperationCanceledException) when (!overall.IsCancellationRequested) { ev = null; }
+                    }
+                    // Looked up before the lines are read: a run seen as ended has written all of them.
+                    var job = ev != null ? null : replica.Services.Kernel.Jobs.Query(new JobQuery { ModuleId = ReplicaSchema.ModuleId, RunId = token, Limit = 1 }).Items.FirstOrDefault();
+                    foreach (var line in replica.Chat.Chats.Lines(chatId, sent))
+                    {
+                        sent = Math.Max(sent, line.Seq);
+                        yield return new ReplicaStreamEventDto("message", chatId, token, Message: ChatStore.Dto(chatId, line));
+                    }
+                    if (ev == null)
+                    {
+                        if (job != null && JobStates.IsTerminal(job.State))
                         {
-                            tick.CancelAfter(TimeSpan.FromSeconds(5));
-                            try { ev = await channel.Reader.ReadAsync(tick.Token).ConfigureAwait(false); }
-                            catch (OperationCanceledException) when (!overall.IsCancellationRequested) { ev = null; }
+                            finished = true;
+                            yield return job.State == JobStates.Succeeded ? new ReplicaStreamEventDto("done", chatId, token)
+                                : new ReplicaStreamEventDto("failed", chatId, token, Code: job.State, Text: job.ErrorMessage);
+                            yield break;
                         }
+                        yield return new ReplicaStreamEventDto("heartbeat", chatId, token);
+                        continue;
+                    }
+                    using var doc = JsonDocument.Parse(ev.PayloadJson);
+                    string type = doc.RootElement.TryGetProperty("type", out var ty) ? ty.GetString() ?? "" : "";
+                    if (type is "done" or "failed" && doc.RootElement.TryGetProperty("runToken", out var rtk) && rtk.GetString() == token)
+                    {
                         foreach (var line in replica.Chat.Chats.Lines(chatId, sent))
                         {
                             sent = Math.Max(sent, line.Seq);
                             yield return new ReplicaStreamEventDto("message", chatId, token, Message: ChatStore.Dto(chatId, line));
                         }
-                        if (ev == null)
-                        {
-                            var job = replica.Services.Kernel.Jobs.Query(new JobQuery { ModuleId = ReplicaSchema.ModuleId, RunId = token, Limit = 1 }).Items.FirstOrDefault();
-                            if (job != null && JobStates.IsTerminal(job.State))
-                            {
-                                finished = true;
-                                yield return job.State == JobStates.Succeeded ? new ReplicaStreamEventDto("done", chatId, token)
-                                    : new ReplicaStreamEventDto("failed", chatId, token, Code: job.State, Text: job.ErrorMessage);
-                                yield break;
-                            }
-                            yield return new ReplicaStreamEventDto("heartbeat", chatId, token);
-                            continue;
-                        }
-                        using var doc = JsonDocument.Parse(ev.PayloadJson);
-                        string type = doc.RootElement.TryGetProperty("type", out var ty) ? ty.GetString() ?? "" : "";
-                        if (type is "done" or "failed" && doc.RootElement.TryGetProperty("runToken", out var rtk) && rtk.GetString() == token)
-                        {
-                            foreach (var line in replica.Chat.Chats.Lines(chatId, sent))
-                            {
-                                sent = Math.Max(sent, line.Seq);
-                                yield return new ReplicaStreamEventDto("message", chatId, token, Message: ChatStore.Dto(chatId, line));
-                            }
-                            finished = true;
-                            yield return new ReplicaStreamEventDto(type, chatId, token, Text: doc.RootElement.TryGetProperty("error", out var er) ? er.GetString() : null);
-                            yield break;
-                        }
+                        finished = true;
+                        yield return new ReplicaStreamEventDto(type, chatId, token, Text: doc.RootElement.TryGetProperty("error", out var er) ? er.GetString() : null);
+                        yield break;
                     }
-                    finished = true;
-                    yield return new ReplicaStreamEventDto("timeout", chatId, token, Text: "Still simulating; new lines will appear in the chat.");
                 }
-                finally
-                {
-                    if (!finished)
-                        foreach (var state in new[] { JobStates.Queued, JobStates.Leased })
-                            foreach (var job in replica.Services.Kernel.Jobs.Query(new JobQuery { ModuleId = ReplicaSchema.ModuleId, RunId = token, State = state, Limit = 5 }).Items)
-                                await replica.Services.Kernel.Jobs.CancelAsync(job.JobId, CancellationToken.None).ConfigureAwait(false);
-                }
+                finished = true;
+                yield return new ReplicaStreamEventDto("timeout", chatId, token, Text: "Still simulating; new lines will appear in the chat.");
             }
         }
 

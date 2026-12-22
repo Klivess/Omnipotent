@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text;
 using Microsoft.Data.Sqlite;
 using Omnipotent.Services.OmniscienceV3.Kernel;
@@ -19,13 +20,48 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
         public const string KindAdvance = "group.advance";
         public const int MaxMembers = 8;
 
-        private sealed record AdvancePayload(int Turns, string RunToken);
+        /// <summary>One request's share of an advance.</summary>
+        private sealed record AdvanceAsk(string Id, int Turns);
+
+        /// <summary><paramref name="Turns"/> is the sum of the asks, which are served in the order they came.</summary>
+        private sealed record AdvancePayload(int Turns, string RunToken, IReadOnlyList<AdvanceAsk>? Asks = null)
+        {
+            private AdvancePayload With(IReadOnlyList<AdvanceAsk> asks) => this with { Asks = asks, Turns = asks.Sum(a => a.Turns) };
+
+            private IReadOnlyList<AdvanceAsk> Shares => Asks ?? new[] { new AdvanceAsk("-", Turns) };
+
+            public AdvancePayload Add(string askId, int turns) => With(Shares.Append(new AdvanceAsk(askId, turns)).ToList());
+
+            public bool Has(Func<string, bool> ask) => Shares.Any(a => ask(a.Id));
+
+            /// <summary>Takes back the turns of one ask that are not among the first <paramref name="written"/> of the run.</summary>
+            public AdvancePayload Withdraw(string askId, int written)
+            {
+                var asks = new List<AdvanceAsk>();
+                foreach (var ask in Shares)
+                {
+                    asks.Add(ask.Id == askId ? ask with { Turns = Math.Clamp(written, 0, ask.Turns) } : ask);
+                    written -= ask.Turns;
+                }
+                return With(asks);
+            }
+        }
 
         /// <summary>Who speaks after whom: counts of real "j answered i" transitions plus each member's activity (smoothing).</summary>
         public sealed record TurnTaking(Dictionary<string, Dictionary<string, double>> Transitions, Dictionary<string, double> Activity, int SharedConversations, int ObservedTransitions);
 
         private readonly ReplicaServices s;
         private readonly ChatStore chats;
+
+        /// <summary>Learned turn-taking per chat. Learning reads thousands of messages per member and the answer hardly moves
+        /// while a simulation runs, so it is kept for a while instead of being worked out again for every turn.</summary>
+        private readonly Dictionary<string, (TurnTaking Model, long AtMs)> learned = new(StringComparer.Ordinal);
+        private const long LearnedForMs = 30 * 60_000L;
+        private const int LearnedChats = 32;
+
+        /// <summary>The asks somebody is still reading the answer of. Set before the ask joins a run and cleared before it is
+        /// taken back, so a run is never cancelled under a request that has just joined it.</summary>
+        private readonly ConcurrentDictionary<string, byte> following = new(StringComparer.Ordinal);
 
         public GroupSimulation(ReplicaServices services, ChatStore chats)
         {
@@ -68,6 +104,7 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
                 RunId = runId,
             }, false, now, now);
             await chats.CreateAsync(chat, ct).ConfigureAwait(false);
+            Remember(chatId, model);
             await chats.AppendAsync(chatId, new[] { ("system", "Topic: " + topic.Trim(), (object)new { simulated = false, status = "topic" }) }, now, ct).ConfigureAwait(false);
             await OperatorAudit.WriteAsync(s.Stores.Operator, s.Clock, actor, "replica.group.create", chatId, new { members = members.Select(m => m.Id), topic }, ct).ConfigureAwait(false);
             return (ChatStore.Dto(chat), model);
@@ -115,6 +152,24 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
             return new TurnTaking(transitions, activity, shared.Count, observed);
         }
 
+        internal TurnTaking ModelOf(ChatRecord chat)
+        {
+            lock (learned)
+                if (learned.TryGetValue(chat.ChatId, out var known) && s.Clock.NowMs - known.AtMs < LearnedForMs) return known.Model;
+            var model = Learn(chat.Context.Members ?? Array.Empty<string>(), chat.Context.ConversationId);
+            Remember(chat.ChatId, model);
+            return model;
+        }
+
+        private void Remember(string chatId, TurnTaking model)
+        {
+            lock (learned)
+            {
+                learned[chatId] = (model, s.Clock.NowMs);
+                if (learned.Count > LearnedChats) learned.Remove(learned.MinBy(e => e.Value.AtMs).Key);
+            }
+        }
+
         /// <summary>The next speaker: the real transition row from the last speaker, smoothed by activity; never the same speaker twice.</summary>
         public static string NextSpeaker(TurnTaking model, IReadOnlyList<string> members, string? last, Random rng)
         {
@@ -146,19 +201,56 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
             return seqs[0];
         }
 
-        public async Task<string> AdvanceAsync(string chatId, int turns, CancellationToken ct)
+        /// <summary>
+        /// Asks for <paramref name="turns"/> more turns and returns the token of the run that writes them. One advance runs
+        /// per chat at a time: while one is queued or running, the turns are added to it and its token is returned.
+        /// A caller that follows the run names its request with <paramref name="askId"/> and ends with <see cref="LeaveAsync"/>.
+        /// </summary>
+        public async Task<string> AdvanceAsync(string chatId, int turns, CancellationToken ct, string? askId = null)
         {
             Require(chatId);
             turns = Math.Clamp(turns, 1, 40);
             string token = "ra_" + TextFeatures.Hash(chatId + "|" + Guid.NewGuid().ToString("N"), 12);
-            await s.Kernel.Jobs.EnqueueAsync(new JobRequest
+            if (askId != null) following[askId] = 0;
+            string ask = askId ?? "-";
+            try
             {
-                ModuleId = ReplicaSchema.ModuleId, Kind = KindAdvance, SubjectKind = "replica_chat", SubjectId = chatId,
-                DedupeKey = JobRequest.KeyFor(ReplicaSchema.ModuleId, KindAdvance, "replica_chat", chatId),
-                Lane = Lane.LlmInteractive, Priority = 350, MaxAttempts = 2, PayloadJson = RJson.Write(new AdvancePayload(turns, token)), RunId = token,
-            }, ct).ConfigureAwait(false);
-            return token;
+                var (_, runId, _) = await s.Kernel.Jobs.EnqueueOrMergeAsync(new JobRequest
+                {
+                    ModuleId = ReplicaSchema.ModuleId, Kind = KindAdvance, SubjectKind = "replica_chat", SubjectId = chatId,
+                    DedupeKey = JobRequest.KeyFor(ReplicaSchema.ModuleId, KindAdvance, "replica_chat", chatId),
+                    Lane = Lane.LlmInteractive, Priority = 350, MaxAttempts = 2, PayloadJson = RJson.Write(new AdvancePayload(0, token, Array.Empty<AdvanceAsk>()).Add(ask, turns)), RunId = token,
+                }, live => RJson.Read<AdvancePayload>(live) is { } running ? RJson.Write(running.Add(ask, turns)) : live, ct).ConfigureAwait(false);
+                return runId ?? token;
+            }
+            catch
+            {
+                following.TryRemove(ask, out _);
+                throw;
+            }
         }
+
+        /// <summary>
+        /// The requester of <paramref name="askId"/> no longer follows the run. Unless it saw the end (<paramref name="finished"/>),
+        /// it stopped the run: the turns it asked for that are not written yet are taken back. What others added stays; when
+        /// nobody else follows, the run is cancelled.
+        /// </summary>
+        public async Task LeaveAsync(string chatId, string runToken, string askId, bool finished, CancellationToken ct)
+        {
+            following.TryRemove(askId, out _);
+            if (finished) return;
+            int written = Written(chatId, runToken);
+            foreach (var job in s.Kernel.Jobs.Query(new JobQuery { ModuleId = ReplicaSchema.ModuleId, RunId = runToken, Limit = 5 }).Items)
+                await s.Kernel.Jobs.WithdrawAsync(job.JobId, live =>
+                {
+                    if (RJson.Read<AdvancePayload>(live) is not { } payload) return (live, true);
+                    return (RJson.Write(payload.Withdraw(askId, written)), !payload.Has(following.ContainsKey));
+                }, ct).ConfigureAwait(false);
+        }
+
+        /// <summary>How many turns this run has written so far.</summary>
+        private int Written(string chatId, string runToken) =>
+            chats.Lines(chatId).Where(l => l.Role == "assistant" && l.Meta.RunToken == runToken).Select(l => l.Meta.TurnId).Distinct().Count();
 
         private ChatRecord Require(string chatId)
         {
@@ -183,7 +275,16 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
             if (chat == null || chat.Context.Kind != ChatKinds.Group) return null;
             try
             {
-                var produced = await RunTurnsAsync(chat, payload.Turns, payload.RunToken, job.Job.JobId, job.Cancellation).ConfigureAwait(false);
+                // Turns an earlier attempt of this job wrote count. The payload is read before every turn: turns are added to
+                // it and taken back while the job runs.
+                int produced = Written(chatId, payload.RunToken);
+                int Wanted(string? json) => (RJson.Read<AdvancePayload>(json) ?? payload).Turns;
+                while (true)
+                {
+                    int wanted = Wanted(await s.Kernel.Jobs.PayloadOrCloseAsync(job.Job.JobId, p => Wanted(p) <= produced, job.Cancellation).ConfigureAwait(false));
+                    if (wanted <= produced) break;
+                    produced += await RunTurnsAsync(chat, 1, payload.RunToken, job.Job.JobId, job.Cancellation).ConfigureAwait(false);
+                }
                 await s.PublishAsync(ReplicaTopics.Group, new { chatId, runToken = payload.RunToken, type = "done", turns = produced }, CancellationToken.None).ConfigureAwait(false);
                 return RJson.Write(new { chatId, turns = produced });
             }
@@ -198,7 +299,7 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
         public async Task<int> RunTurnsAsync(ChatRecord chat, int turns, string runToken, long? jobId, CancellationToken ct, Func<int, Task>? afterTurn = null)
         {
             var members = chat.Context.Members ?? Array.Empty<string>();
-            var model = Learn(members, chat.Context.ConversationId);
+            var model = ModelOf(chat);
             int produced = 0;
             for (int t = 0; t < turns; t++)
             {
@@ -244,7 +345,7 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
             if (!result.Ok) throw ReplicaFailures.Transient($"No usable line from {name}: {result.Problem}");
             await chats.AppendAsync(chat.ChatId, result.Lines.Select((text, i) => ("assistant", text, (object)new
             {
-                turnId, personId = speaker, speaker = name, versionId = snapshot.VersionId, generationId, burstIndex = i, burstSize = result.Lines.Count, simulated = true,
+                turnId, personId = speaker, speaker = name, versionId = snapshot.VersionId, generationId, burstIndex = i, burstSize = result.Lines.Count, simulated = true, runToken,
                 status = TurnStatuses.Answered,
             })).ToList(), s.Clock.NowMs, ct).ConfigureAwait(false);
             await s.PublishAsync(ReplicaTopics.Group, new { chatId = chat.ChatId, turnId, speaker, lines = result.Lines.Count }, CancellationToken.None).ConfigureAwait(false);

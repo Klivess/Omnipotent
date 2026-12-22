@@ -2,13 +2,14 @@ using System.Text;
 using Omnipotent.Services.KliveLLM;
 using Omnipotent.Services.OmniscienceV3.Kernel.Jobs;
 using Omnipotent.Services.OmniscienceV3.Knowledge.Policy;
+using Omnipotent.Services.OmniscienceV3.Storage;
 using Omnipotent.Services.OmniscienceV3.Storage.Sqlite;
 
 namespace Omnipotent.Services.OmniscienceV3.Replica
 {
     /// <summary>
     /// Trains the assistant-voice house model (background lane): real chat messages from many people as negatives (never
-    /// from anyone MinorGuard restricts), and replies the LLM writes "as an AI assistant" and "as an AI chatbot imitating a
+    /// from anyone MinorGuard restricts or whose analysis is switched off), and replies the LLM writes "as an AI assistant" and "as an AI chatbot imitating a
     /// casual person" to the same messages as positives (the LLM as teacher, plan A2). Retrained monthly or when the model
     /// version changes; the judge uses it from the moment it is ready.
     /// </summary>
@@ -97,7 +98,8 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
                 ON CONFLICT(model_id) DO UPDATE SET state=CASE WHEN replica_models.state='ready' AND $s='training' THEN 'ready' ELSE $s END, detail=$d, updated_at_ms=$t
                 """, ("$m", AssistantVoiceModel.ModelId), ("$v", ModelVersion), ("$s", state), ("$d", detail), ("$t", s.Clock.NowMs)), ct);
 
-        /// <summary>Recent real human messages (no bots, system, forwards, deleted, code), never from a (likely) minor.</summary>
+        /// <summary>Recent real human messages (no bots, system, forwards, deleted, code), never from a (likely) minor,
+        /// nor from anyone whose analysis is switched off (N20): nothing is worked out from what they wrote.</summary>
         private List<string> SampleReal(int count)
         {
             using var corpus = s.Stores.Corpus.OpenRead();
@@ -109,9 +111,10 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
                 """, r => (Text: r.GetString(0), Person: r.GetString(1)));
             var bands = new Dictionary<string, bool>(StringComparer.Ordinal);
             long now = s.Clock.NowMs;
+            var off = AnalysisOff.Load(s.Stores);
             bool Allowed(string person)
             {
-                if (!bands.TryGetValue(person, out bool ok)) bands[person] = ok = !MinorGuard.IsRestricted(s.Kernel.Policy.BandOf(person, now));
+                if (!bands.TryGetValue(person, out bool ok)) bands[person] = ok = !off.Person(person) && !MinorGuard.IsRestricted(s.Kernel.Policy.BandOf(person, now));
                 return ok;
             }
             return rows.Where(r => r.Text.Length is >= 2 and <= 600 && !TextFeatures.HasCodeFence(r.Text) && TextFeatures.HasLetters(TextFeatures.StripMarkup(r.Text)) && Allowed(r.Person))

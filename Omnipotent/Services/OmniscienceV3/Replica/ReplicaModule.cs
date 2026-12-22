@@ -196,9 +196,15 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
             {
                 await s.Versions.RekeyAsync(id, canonical, ct).ConfigureAwait(false);
                 s.Snapshots.Clear();
+                await ReplicaCards.RefreshAsync(s, id, ct).ConfigureAwait(false); // removes the card under the old id
+                await ReplicaCards.RefreshAsync(s, canonical, ct).ConfigureAwait(false);
             }
             var person = s.Versions.Person(canonical);
-            if (person == null) return null;
+            if (person == null)
+            {
+                await ReplicaCards.RefreshAsync(s, canonical, ct).ConfigureAwait(false); // a run that stopped after the forget left the card
+                return null;
+            }
             PersonScope? scope;
             using (var corpus = s.Stores.Corpus.OpenRead()) scope = People.Resolve(corpus, canonical);
             if (scope == null)
@@ -207,7 +213,7 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
                 // rows (the forget run leaves replica tables to this module, which alone knows their version-owned rows).
                 await r.Trainer.BlockPersonAsync(canonical, "The person was erased from the corpus.", ct).ConfigureAwait(false);
                 await s.Versions.ForgetAsync(canonical, ct).ConfigureAwait(false);
-                await ReplicaCards.RefreshAsync(s, canonical, ct).ConfigureAwait(false);
+                await ReplicaCards.RefreshAsync(s, canonical, ct).ConfigureAwait(false); // blocking wrote the card again; without a row it is removed
                 return RJson.Write(new { canonical, erased = true });
             }
             bool analysisOff = AnalysisOff.Load(s.Stores).Person(canonical);
@@ -268,11 +274,23 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
 
         private sealed record MaintenancePayload(bool ModuleUpgrade);
 
+        /// <summary>How long a version that was built without vectors serves before a build with them is tried again.</summary>
+        private static readonly TimeSpan VectorRetryAfter = TimeSpan.FromDays(1);
+
+        /// <summary>Whether the shared encoder answers at all. A retrain costs a whole build with its model calls, so one that
+        /// is only for the vectors waits until there will be some.</summary>
+        private static async Task<bool> EncoderAnswersAsync(ReplicaServices s, CancellationToken ct)
+        {
+            try { return s.Encoder() is { } encoder && (await encoder.EmbedAsync(new[] { "ok" }, ct).ConfigureAwait(false)).Length == 1; }
+            catch (Exception) when (!ct.IsCancellationRequested) { return false; }
+        }
+
         /// <summary>
         /// The safety net that makes "training forever" impossible: MinorGuard re-checked for everyone with a replica;
         /// builds whose stage jobs vanished are re-handed out, builds without progress for a day are failed with that
         /// reason (the serving version is untouched); versions built with another encoder or module version are marked
-        /// stale and retrained; old version data is pruned.
+        /// stale and retrained, and those built without vectors once the encoder answers (at most once a day); old version
+        /// data and cards without a replica are removed.
         /// </summary>
         private async Task<string?> MaintenanceAsync(ReplicaRuntime r, JobContext job)
         {
@@ -281,6 +299,7 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
             bool upgrade = job.Payload<MaintenancePayload>()?.ModuleUpgrade == true;
             int blocked = 0, resumed = 0, stalled = 0, staled = 0;
             string? encoderModel = s.EncoderModel;
+            bool? encoderAnswers = null;
             var off = AnalysisOff.Load(s.Stores);
             foreach (var person in s.Versions.Persons())
             {
@@ -301,7 +320,12 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
                 if (person.ServingVersionId is { } serving && s.Versions.Version(serving) is { } v && !person.Stale)
                 {
                     string? reason = upgrade && v.ModuleVersion != ModuleVersion ? $"the replica module was upgraded to v{ModuleVersion}"
-                        : encoderModel != null && v.EncoderModel != encoderModel ? "the shared text encoder changed" : null;
+                        : encoderModel != null && v.EncoderModel != null && v.EncoderModel != encoderModel ? "the shared text encoder changed" : null;
+                    // No encoder on record: the vectors failed (or there was no encoder), which is not a change of encoder.
+                    if (reason == null && encoderModel != null && v.EncoderModel == null
+                        && s.Clock.NowMs - (v.FinishedAtMs ?? v.CreatedAtMs) >= (long)VectorRetryAfter.TotalMilliseconds
+                        && (encoderAnswers ??= await EncoderAnswersAsync(s, ct).ConfigureAwait(false)))
+                        reason = $"v{v.Number} was built without vectors and the text encoder answers now";
                     if (reason != null)
                     {
                         await s.Versions.MarkStaleAsync(person.PersonId, reason, person.NewAuthored, ct).ConfigureAwait(false);
@@ -330,7 +354,8 @@ namespace Omnipotent.Services.OmniscienceV3.Replica
                     resumed++;
                 }
             }
-            return RJson.Write(new { blocked, resumed, stalled, staled, upgrade });
+            int orphans = await ReplicaCards.RemoveOrphansAsync(s, ct).ConfigureAwait(false);
+            return RJson.Write(new { blocked, resumed, stalled, staled, orphans, upgrade });
         }
     }
 }

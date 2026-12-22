@@ -47,6 +47,55 @@ namespace Omnipotent.Services.OmniscienceV3.Kernel.Jobs
             return id;
         }
 
+        /// <summary>
+        /// Enqueues <paramref name="request"/>, or hands it to the job that already holds its dedupe key: that job's payload
+        /// is replaced by <paramref name="merge"/> of it in the same transaction, so what was asked for is not dropped.
+        /// Returns the job that will do the work and its run id. The running handler sees what was added through
+        /// <see cref="PayloadOrCloseAsync"/>.
+        /// </summary>
+        public async Task<(long JobId, string? RunId, bool Merged)> EnqueueOrMergeAsync(JobRequest request, Func<string?, string?> merge, CancellationToken ct = default)
+        {
+            ArgumentException.ThrowIfNullOrWhiteSpace(request.DedupeKey);
+            var result = await intel.WriteAsync((c, tx) =>
+            {
+                var live = c.Query(tx, "SELECT job_id, run_id, payload_json FROM jobs WHERE dedupe_key=$k AND state IN ('queued','leased') LIMIT 1",
+                    r => (JobId: r.GetInt64(0), RunId: r.GetStringOrNull(1), Payload: r.GetStringOrNull(2)), ("$k", request.DedupeKey)).FirstOrDefault();
+                if (live.JobId == 0) return (EnqueueCore(c, tx, request), request.RunId, false);
+                c.Exec(tx, "UPDATE jobs SET payload_json=$p WHERE job_id=$id", ("$p", merge(live.Payload)), ("$id", live.JobId));
+                return (live.JobId, live.RunId, true);
+            }, ct).ConfigureAwait(false);
+            JobEnqueued?.Invoke(request.Lane);
+            return result;
+        }
+
+        /// <summary>
+        /// Takes back part of what a live job was asked for: its payload is replaced by <paramref name="withdraw"/> of it, and
+        /// the job is cancelled in the same transaction when that says nobody wants it any more. False when it is no longer live.
+        /// </summary>
+        public Task<bool> WithdrawAsync(long jobId, Func<string?, (string? Payload, bool Cancel)> withdraw, CancellationToken ct = default) =>
+            intel.WriteAsync((c, tx) =>
+            {
+                var live = c.Query(tx, "SELECT payload_json FROM jobs WHERE job_id=$id AND state IN ('queued','leased')", r => new { Payload = r.GetStringOrNull(0) }, ("$id", jobId)).FirstOrDefault();
+                if (live == null) return false;
+                var (payload, cancel) = withdraw(live.Payload);
+                c.Exec(tx, "UPDATE jobs SET payload_json=$p WHERE job_id=$id", ("$p", payload), ("$id", jobId));
+                if (cancel) c.Exec(tx, CancelSql, ("$now", clock.NowMs), ("$id", jobId));
+                return true;
+            }, ct);
+
+        /// <summary>
+        /// A running job's payload as it stands now (<see cref="EnqueueOrMergeAsync"/> may have added to it). When
+        /// <paramref name="finished"/> says nothing of it is left to do, the job gives up its dedupe key in the same
+        /// transaction: a request that comes after that starts a job of its own and is not added to one about to end.
+        /// </summary>
+        public Task<string?> PayloadOrCloseAsync(long jobId, Func<string?, bool> finished, CancellationToken ct = default) =>
+            intel.WriteAsync((c, tx) =>
+            {
+                string? payload = c.Scalar<string?>(tx, "SELECT payload_json FROM jobs WHERE job_id=$id", ("$id", jobId));
+                if (finished(payload)) c.Exec(tx, "UPDATE jobs SET dedupe_key=NULL WHERE job_id=$id", ("$id", jobId));
+                return payload;
+            }, ct);
+
         /// <summary>Enqueue inside an existing intel transaction (used by the planner to make dirty-set
         /// consumption and job creation atomic).</summary>
         internal long EnqueueCore(SqliteConnection c, SqliteTransaction tx, JobRequest r)
@@ -335,10 +384,12 @@ namespace Omnipotent.Services.OmniscienceV3.Kernel.Jobs
             }, ct);
 
         public Task<bool> CancelAsync(long jobId, CancellationToken ct = default) =>
-            intel.WriteAsync((c, tx) => c.Exec(tx, """
-                UPDATE jobs SET state='cancelled', finished_at_ms=$now, lease_owner=NULL, lease_expires_ms=NULL
-                WHERE job_id=$id AND state IN ('queued','leased')
-                """, ("$now", clock.NowMs), ("$id", jobId)) == 1, ct);
+            intel.WriteAsync((c, tx) => c.Exec(tx, CancelSql, ("$now", clock.NowMs), ("$id", jobId)) == 1, ct);
+
+        private const string CancelSql = """
+            UPDATE jobs SET state='cancelled', finished_at_ms=$now, lease_owner=NULL, lease_expires_ms=NULL
+            WHERE job_id=$id AND state IN ('queued','leased')
+            """;
 
         /// <summary>Cancels every live job of a module (module disabled, plan rule F-Kernel).</summary>
         public Task<int> CancelModuleAsync(string moduleId, CancellationToken ct = default) =>
