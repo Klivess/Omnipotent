@@ -36,6 +36,17 @@ class TypedText(unittest.TestCase):
         digest = hashlib.sha256(b"1").hexdigest()
         self.assertFalse(inspect.typed_landed("10", "10", None, expected_hash=digest, expected_length=1)["landed"])
 
+    def test_replacing_a_selection_the_browser_cannot_report_lands(self):
+        for before, after, selection in (("10", "1", [None, None]), ("15", "5", None), ("xa@b.com", "a@b.com", None)):
+            self.assertTrue(self.landed(before, after, selection, after))
+            digest = hashlib.sha256(after.encode("utf-8")).hexdigest()
+            self.assertTrue(inspect.typed_landed(
+                before, after, selection, expected_hash=digest, expected_length=len(after))["landed"])
+        self.assertTrue(self.landed("1 555 123", "(555) 123", None, "555123"))
+        # Changed, but not to the typed text: something else edited the field.
+        self.assertFalse(self.landed("101", "10", None, "1"))
+        self.assertFalse(self.landed("(555) 123", "() ", None, "-"))
+
     def test_real_insertions_land(self):
         self.assertTrue(self.landed("10", "101", [2, 2], "1"))
         self.assertTrue(self.landed("10", "110", [0, 0], "1"))

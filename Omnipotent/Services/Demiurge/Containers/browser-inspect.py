@@ -2009,8 +2009,6 @@ DISMISS_LABELS_JS = r"""
 """
 
 INTERCEPTOR_DISMISS_JS = DISMISS_LABELS_JS + r"""
-  const rect = el.getBoundingClientRect();
-  const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
   // elementFromPoint and contains() stop at shadow boundaries, so a target inside a web component
   // looked "covered" by its own host and the climb reached the app root. Walk the composed tree.
   const composedParent = node => {
@@ -2023,13 +2021,20 @@ INTERCEPTOR_DISMISS_JS = DISMISS_LABELS_JS + r"""
       if (at === ancestor) return true;
     return false;
   };
-  let hit = document.elementFromPoint(x, y);
-  for (let depth = 0; hit && hit.shadowRoot && hit.shadowRoot.elementFromPoint && depth < 30; depth++) {
-    const inner = hit.shadowRoot.elementFromPoint(x, y);
-    if (!inner || inner === hit) break;
-    hit = inner;
-  }
-  if (!hit || composedContains(el, hit) || composedContains(hit, el)) return {needed: false};
+  const hitAtTarget = () => {
+    const rect = el.getBoundingClientRect();
+    const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
+    let found = document.elementFromPoint(x, y);
+    for (let depth = 0; found && found.shadowRoot && found.shadowRoot.elementFromPoint && depth < 30; depth++) {
+      const inner = found.shadowRoot.elementFromPoint(x, y);
+      if (!inner || inner === found) break;
+      found = inner;
+    }
+    return found;
+  };
+  const reaches = found => composedContains(el, found) || composedContains(found, el);
+  const hit = hitAtTarget();
+  if (!hit || reaches(hit)) return {needed: false};
   const isModal = node => node.getAttribute('role') === 'dialog' || node.getAttribute('aria-modal') === 'true';
   const NOTICE = /cookie|consent|gdpr|privacy|subscribe|newsletter|notification|open in app|paywall|survey/i;
   const namedNotice = node => NOTICE.test((node.id || '') + ' '
@@ -2061,14 +2066,20 @@ INTERCEPTOR_DISMISS_JS = DISMISS_LABELS_JS + r"""
     return {needed: true, dismissed: false, blocker: description,
       reason: 'The covering element is part of the page, not an overlay; close or leave it through its own controls.'};
   // A sticky header or bottom bar over the target is page chrome, not an overlay: bring the target
-  // out from under it instead of clicking one of its buttons or hiding it.
+  // out from under it instead of clicking one of its buttons. Where the page cannot scroll that far,
+  // only the bar itself is hidden.
   const position = getComputedStyle(overlay).position;
   const notice = [hit, overlay, blocker].some(node => isModal(node) || namedNotice(node))
     || NOTICE.test(String(blocker.textContent || '').slice(0, 400));
   if (!notice && (position === 'sticky' || position === 'fixed')
       && overlay.getBoundingClientRect().height < innerHeight * 0.3) {
-    el.scrollIntoView({block: 'center', inline: 'nearest'});
-    return {needed: true, dismissed: true, method: 'scrolled', blocker: description};
+    // 'instant': a page with smooth scrolling would still be moving when the click point is measured.
+    el.scrollIntoView({block: 'center', inline: 'nearest', behavior: 'instant'});
+    const now = hitAtTarget();
+    if (now && reaches(now))
+      return {needed: true, dismissed: true, method: 'scrolled', blocker: description};
+    overlay.style.setProperty('display', 'none', 'important');
+    return {needed: true, dismissed: true, method: 'hidden', blocker: describe(overlay)};
   }
   const button = clickableIn(blocker);
   if (button) {
@@ -3524,7 +3535,9 @@ def typed_landed(before, after, selection, expected=None, expected_hash=None, ex
     selected = isinstance(start, int) and isinstance(end, int) and 0 <= start < end <= len(before)
     # Text the field already held proves nothing: "1" typed into "10" and lost still leaves a "1".
     # Short of an exact result, the typed text must occur more often than before (or replace a
-    # selection), so a lost keystroke is never reported as landed.
+    # selection), so a lost keystroke is never reported as landed. Number and email inputs and
+    # contenteditable report no selection, so a changed field that now holds just the typed text
+    # counts as a replaced selection.
     def added(old, new, needle):
         return bool(needle) and new != old and needle in new and (
             new.count(needle) > old.count(needle) or selected)
@@ -3533,9 +3546,11 @@ def typed_landed(before, after, selection, expected=None, expected_hash=None, ex
         if isinstance(start, int) and isinstance(end, int) and 0 <= start <= end <= len(before):
             candidates.insert(0, before[:start] + expected + before[end:])
         exact = after in candidates
-        contained = added(before, after, expected)
+        contained = added(before, after, expected) or (after != before and after == expected)
         strip = lambda value: re.sub(r"[\s\-().]", "", value)
-        reformatted = not (exact or contained) and added(strip(before), strip(after), strip(expected))
+        reformatted = not (exact or contained) and (
+            added(strip(before), strip(after), strip(expected))
+            or (after != before and bool(strip(expected)) and strip(after) == strip(expected)))
         return {"landed": exact or contained or reformatted, "exact": exact, "reformatted": reformatted}
     length = int(expected_length or 0)
     if not expected_hash or length <= 0:
@@ -3543,7 +3558,8 @@ def typed_landed(before, after, selection, expected=None, expected_hash=None, ex
     def occurrences(value):
         return sum(1 for i in range(0, max(0, len(value) - length) + 1)
                    if hashlib.sha256(value[i:i + length].encode("utf-8")).hexdigest() == expected_hash)
-    found = after != before and (occurrences(after) > occurrences(before) or (selected and occurrences(after) > 0))
+    found = after != before and (occurrences(after) > occurrences(before) or (
+        (selected or len(after) == length) and occurrences(after) > 0))
     return {"landed": found, "exact": found and len(after) == len(before) + length, "reformatted": False}
 
 
