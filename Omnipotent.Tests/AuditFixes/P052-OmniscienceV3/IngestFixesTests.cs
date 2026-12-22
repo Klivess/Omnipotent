@@ -149,14 +149,17 @@ namespace Omnipotent.Tests.AuditFixes.P052_OmniscienceV3
             return host;
         }
 
-        private async Task<ModuleHost> StartDiscordAsync()
+        private Task<ModuleHost> StartDiscordAsync() =>
+            StartDiscordAsync(new DiscordBotModule(feed, () => Task.FromResult<string?>("unused"), Owner, discord), GeneralChannel);
+
+        private async Task<ModuleHost> StartDiscordAsync(DiscordBotModule module, DiscordChannelInfo channel)
         {
-            feed.ChannelList.Add(GeneralChannel);
-            var host = Host(new DiscordBotModule(feed, () => Task.FromResult<string?>("unused"), Owner, discord));
+            feed.ChannelList.Add(channel);
+            var host = Host(module);
             await host.Settings.SetAsync(DiscordBotModule.EnabledSetting, true, "test");
             await host.StartAsync();
             await Until(() => feed.Sink != null, "the module to listen");
-            feed.Sink!(new BotChannelSeen(GeneralChannel));
+            feed.Sink!(new BotChannelSeen(channel));
             return host;
         }
 
@@ -222,6 +225,78 @@ namespace Omnipotent.Tests.AuditFixes.P052_OmniscienceV3
                 await host.Jobs.EnqueueAsync(new JobRequest { ModuleId = DiscordBotModule.ModuleId, Kind = DiscordBotModule.BackfillKind, SubjectKind = "channel", SubjectId = Snow(Now - 5000, i), Lane = Lane.Io });
             await Until(() => host.Jobs.List(JobStates.Succeeded, DiscordBotModule.ModuleId, 50).Count(j => j.Kind == DiscordBotModule.BackfillKind) == 5, "the queued jobs to be let go");
             Assert.Equal(asked, discord.Calls.Count);
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ARefusalThatPasses_IsNoticedByTheNextDiscover_AndReadingResumes(bool inAServer)
+        {
+            var channel = inAServer ? GeneralChannel : new DiscordChannelInfo(General, ConversationKinds.Dm, null, null);
+            discord.Unauthorised = true;
+            var module = new DiscordBotModule(feed, () => Task.FromResult<string?>("unused"), Owner, discord);
+            await using var host = await StartDiscordAsync(module, channel);
+            string id = Snow(Now - 1000);
+            discord.Put(General, Message(id, User(Sam, "sam", "Sam W."), "sent during the refusal"));
+            feed.Sink!(new BotMessageSignal(General, id, false));
+            await Until(() => module.Status().SourceStatus == "unauthorised", "the token to be marked refused");
+            await Until(() => host.Jobs.List(JobStates.Queued, DiscordBotModule.ModuleId, 10).Count + host.Jobs.List(JobStates.Leased, DiscordBotModule.ModuleId, 10).Count == 0, "the queue to empty");
+            int asked = discord.Calls.Count;
+
+            async Task Run(string kind)
+            {
+                long job = await host.Jobs.EnqueueAsync(new JobRequest { ModuleId = DiscordBotModule.ModuleId, Kind = kind, Lane = Lane.Io,
+                    SubjectKind = kind == DiscordBotModule.BackfillKind ? "channel" : null, SubjectId = kind == DiscordBotModule.BackfillKind ? General : null });
+                await Until(() => host.Jobs.Get(job)!.State == JobStates.Succeeded, "the " + kind + " job");
+            }
+
+            // Still refused: the discover asks once and queues nothing; a backfill asks nothing.
+            await Run(DiscordBotModule.DiscoverKind);
+            Assert.Equal(asked + 1, discord.Calls.Count);
+            await Run(DiscordBotModule.BackfillKind);
+            Assert.Equal(asked + 1, discord.Calls.Count);
+            Assert.Equal("unauthorised", module.Status().SourceStatus);
+
+            // Discord accepts it again. Only the discover finds out: a backfill before it still asks nothing.
+            discord.Unauthorised = false;
+            await Run(DiscordBotModule.BackfillKind);
+            Assert.Equal(asked + 1, discord.Calls.Count);
+            await Run(DiscordBotModule.DiscoverKind);
+            Assert.Equal("active", module.Status().SourceStatus);
+            Assert.Equal("active", One<string>("SELECT status FROM sources WHERE source_id='" + DiscordBotModule.SourceId + "'"));
+            await Until(() => One<long>("SELECT COUNT(*) FROM messages WHERE content='sent during the refusal'") == 1, "the message to be pulled");
+
+            // A second refusal is noticed like the first.
+            discord.Unauthorised = true;
+            feed.Sink!(new BotMessageSignal(General, Snow(Now - 500), false));
+            await Until(() => module.Status().SourceStatus == "unauthorised", "the second refusal to be marked");
+        }
+
+        [Fact]
+        public async Task AStopWhileABatchWaitsToBeWritten_StillWritesIt()
+        {
+            string id = Snow(Now - 60_000);
+            discord.Put(General, Message(id, User(Sam, "sam", "Sam W."), "stored"));
+            var host = await StartDiscordAsync();
+            feed.Sink!(new BotMessageSignal(General, id, false));
+            await Until(() => One<long>("SELECT COUNT(*) FROM messages") == 1, "the message to be pulled");
+            await Until(() => host.Jobs.List(JobStates.Queued, DiscordBotModule.ModuleId, 10).Count + host.Jobs.List(JobStates.Leased, DiscordBotModule.ModuleId, 10).Count == 0, "the queue to empty");
+
+            // Another write holds the corpus, so the event loop has taken the deletion and is waiting when the stop comes.
+            using var release = new ManualResetEventSlim();
+            using var holding = new ManualResetEventSlim();
+            var held = Task.Run(() => stores.Corpus.WriteAsync((c, tx) => { holding.Set(); release.Wait(TimeSpan.FromSeconds(20)); }));
+            await Until(() => holding.IsSet, "the corpus to be held");
+            feed.Sink!(new BotMessagesDeleted(General, new[] { id }));
+            await Task.Delay(1000);
+            var stopping = Task.Run(async () => await host.DisposeAsync());
+            await Task.Delay(500);
+            release.Set();
+            await held;
+            await stopping;
+
+            Assert.Equal(1L, One<long>(DeletedCount));
+            Assert.Empty(errors);
         }
 
         [Fact]

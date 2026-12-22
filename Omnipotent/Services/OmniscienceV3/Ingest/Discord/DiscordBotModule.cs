@@ -202,7 +202,8 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest.Discord
                         if (!open) return;
                         var batch = new List<(BotEvent Event, long AtMs)>();
                         while (batch.Count < 500 && inbox.Reader.TryRead(out var item)) batch.Add(item);
-                        if (batch.Count > 0) await ApplyAsync(batch, ct).ConfigureAwait(false);
+                        // Not the stop token: this batch has left the inbox, so a stop that cancelled its write would lose it.
+                        if (batch.Count > 0) await ApplyAsync(batch, CancellationToken.None).ConfigureAwait(false);
                     }
 
                     long tick = Environment.TickCount64;
@@ -499,11 +500,12 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest.Discord
         public override async Task<string?> ExecuteAsync(JobContext job)
         {
             if (!Enabled) return JsonSerializer.Serialize(new { skipped = "Discord capture is switched off" }, KernelJson.Options);
-            // Jobs queued before Discord refused the token would each send it again; a new connection clears the flag
-            // and the periodic discover and re-rings queue the work again.
-            if (unauthorised) return JsonSerializer.Serialize(new { skipped = "Discord refused KliveBot's token" }, KernelJson.Options);
             try
             {
+                // Jobs queued before Discord refused the token would each send it again. Only the half-hourly discover
+                // asks, once, whether the token is accepted again; it and the re-rings then queue the work again.
+                if (unauthorised && (job.Job.Kind != DiscoverKind || !await TokenAcceptedAgainAsync(job.Cancellation).ConfigureAwait(false)))
+                    return JsonSerializer.Serialize(new { skipped = "Discord refused KliveBot's token" }, KernelJson.Options);
                 return job.Job.Kind switch
                 {
                     PullKind => JsonSerializer.Serialize(await PullAsync(Subject(job), job.Cancellation).ConfigureAwait(false), KernelJson.Options),
@@ -721,7 +723,7 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest.Discord
             && meta.TryGetProperty("archive_timestamp", out var at) && at.ValueKind == JsonValueKind.String ? at.GetString() : null;
 
         /// <summary>
-        /// Discord refused the token. Nothing can be read until it is replaced, so reading stops, the source says so,
+        /// Discord refused the token. Nothing can be read until it is accepted, so reading stops, the source says so,
         /// and one event is raised — rather than every channel failing over and over, or being marked finished (F425).
         /// </summary>
         private async Task MarkUnauthorisedAsync(string detail)
@@ -744,7 +746,33 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest.Discord
                 if (!unauthorised) Interlocked.Exchange(ref markingUnauthorised, 0);
             }
             await Context.Events.PublishAsync(Topic, new { kind = "unauthorised", detail }, CancellationToken.None).ConfigureAwait(false);
-            Context.LogError("[OmniscienceV3] Discord refused KliveBot's token; Discord reading is stopped until the service restarts with a working token.", null);
+            Context.LogError("[OmniscienceV3] Discord refused KliveBot's token; Discord reading is stopped until it is accepted again, which is checked every half hour.", null);
+        }
+
+        /// <summary>
+        /// Asks Discord one thing while the token counts as refused: a refusal can be a passing fault on Discord's side,
+        /// and KliveBot's connection lives as long as the process, so nothing else would start reading again. Only an
+        /// answer that judges the token counts; a rate limit, Discord's own error or a network fault is raised.
+        /// </summary>
+        private async Task<bool> TokenAcceptedAgainAsync(CancellationToken ct)
+        {
+            if (attachment == null) return false;
+            var known = feed.Channels().Concat(channels.Values).ToList();
+            if (known.Count == 0) return false;
+            string? guildId = known.FirstOrDefault(c => c.GuildId != null)?.GuildId;
+            try
+            {
+                if (guildId != null) await Api.ActiveThreadsAsync(guildId, ct).ConfigureAwait(false);
+                else await Api.ChannelAsync(known[0].ChannelId, ct).ConfigureAwait(false);
+            }
+            catch (DiscordApiException ex) when (ex.Failure == DiscordApiFailure.Unauthorised) { return false; }
+            catch (DiscordApiException ex) when (ex.Failure is DiscordApiFailure.Forbidden or DiscordApiFailure.NotFound) { /* the token was accepted */ }
+
+            await MarkActiveAsync(ct).ConfigureAwait(false);
+            Interlocked.Exchange(ref markingUnauthorised, 0);
+            unauthorised = false;
+            Context.Log("[OmniscienceV3] Discord accepts KliveBot's token again; reading resumes.");
+            return true;
         }
 
         /// <summary>Discord answered: a source left marked as refused by an earlier run is working again.</summary>
