@@ -1,4 +1,6 @@
 using Omnipotent.Services.OmniBlox.Build;
+using Omnipotent.Services.OmniBlox.Core;
+using Omnipotent.Services.OmniBlox.Pipeline.Tools;
 using Omnipotent.Services.OmniBlox.Rbx;
 using Omnipotent.Tests.OmniBlox;
 
@@ -68,6 +70,28 @@ public class BuildFixTests
         }
         Assert.Equal(5, RbxFile.Read(result.PlaceXml).AllInstances().Count(i => i.ClassName == "Model" && i.Name.StartsWith("Tree")));
         Assert.Same(result.PlaceXml, result.PlaceXml);
+    }
+
+    [Fact]
+    public async Task ABuild_HasThePlaceFileWritten_BeforeItTakesTheStoreLock()
+    {
+        using var h = new StudioHarness();
+        const string id = "g_place";
+        h.Ctx.Store.Mutate(s =>
+        {
+            s.Games[id] = new GameDossier { GameId = id, WorkingTitle = "Place", Stage = GameStage.Build };
+            s.MarkGame(id);
+        });
+        h.Ctx.Workspace(id).EnsureCreated(new GameManifest { Title = "Place" });
+
+        // RunBuildAsync reads PlaceXml inside a store change: the compile it starts from must have written it already.
+        Assert.True(h.Ctx.Compile(id).PlaceWritten);
+        var run = await BuildTools.RunBuildAsync(h.Ctx, id, CancellationToken.None);
+        Assert.Equal(run.Compile.PlaceXml.LongLength, h.Ctx.Game(id)!.Build.PlaceBytes);
+
+        var parts = h.Ctx.Compile(id, placeFile: false);
+        Assert.False(parts.PlaceWritten);
+        Assert.NotEmpty(parts.PlaceXml);
     }
 
     [Fact]

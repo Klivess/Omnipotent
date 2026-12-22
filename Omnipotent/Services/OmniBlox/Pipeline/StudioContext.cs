@@ -107,7 +107,7 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
         public byte[] Render(string gameId, string view, int width = 1280, int height = 760, bool labels = false, bool caption = true, bool marketing = false,
             (System.Numerics.Vector3 Eye, System.Numerics.Vector3 Target, float Fov)? camera = null)
         {
-            var result = Compile(gameId);
+            var result = Compile(gameId, placeFile: false);
             if (result.Parts.Count == 0 && result.Terrain == null) throw new InvalidOperationException("the world is empty");
             return RenderCompiled(gameId, result, view, width, height, labels, caption, marketing, camera);
         }
@@ -186,11 +186,13 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
         /// <summary>
         /// Compiles a game's workspace into a place (with the given product ids baked into its config). The
         /// engine-test build starts its own scripts in Roblox's engine (see <see cref="CompileInput.EngineTest"/>).
+        /// The place file is written before this returns, so nobody writes it later under the store's lock; pass
+        /// <paramref name="placeFile"/> false when only the parts, scripts or terrain are needed.
         /// </summary>
-        public CompileResult Compile(string gameId, bool engineTest = false)
+        public CompileResult Compile(string gameId, bool engineTest = false, bool placeFile = true)
         {
             var game = Game(gameId) ?? throw new KeyNotFoundException("No game " + gameId);
-            return PlaceCompiler.Compile(new CompileInput
+            var result = PlaceCompiler.Compile(new CompileInput
             {
                 GameId = gameId,
                 Workspace = Workspace(gameId),
@@ -201,6 +203,8 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
                 TelemetrySecret = game.TelemetrySecret,
                 EngineTest = engineTest,
             });
+            if (placeFile) result.WritePlace();
+            return result;
         }
 
         public static string NewSecret() => Convert.ToHexString(RandomNumberGenerator.GetBytes(24)).ToLowerInvariant();

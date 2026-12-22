@@ -56,6 +56,10 @@ namespace Omnipotent.Services.OmniBlox.Build
         /// parts, the scripts or a picture, and a dressed map is megabytes of XML.
         /// </summary>
         public byte[] PlaceXml => placeXml.Value;
+        /// <summary>Whether the place file has been written yet.</summary>
+        public bool PlaceWritten => placeXml.IsValueCreated;
+        /// <summary>Writes the place file now, so that a later <see cref="PlaceXml"/> only hands it over.</summary>
+        public void WritePlace() => _ = placeXml.Value;
         private readonly Lazy<byte[]> placeXml;
         public CompileResult() => placeXml = new Lazy<byte[]>(() => Ok ? RbxXmlWriter.WriteBytes(Document) : Array.Empty<byte>());
         public List<string> Errors { get; } = new();
