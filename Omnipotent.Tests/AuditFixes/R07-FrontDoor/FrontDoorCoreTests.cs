@@ -1,10 +1,12 @@
 using System.Net;
+using System.Reflection;
 using Omnipotent.Profiles;
 using Omnipotent.Service_Manager;
 using Omnipotent.Services.KAPIReachabilityMonitor;
 using Omnipotent.Services.PortForwardManager;
 using static Omnipotent.Tests.Profiles.AccessEvaluatorTests;
 using ApiService = Omnipotent.Services.KliveAPI.KliveAPI;
+using DefenceService = Omnipotent.Services.OmniDefence.OmniDefence;
 using KMProfile = Omnipotent.Profiles.KMProfileManager.KMProfile;
 using LoginThrottle = Omnipotent.Profiles.KMProfileManager.LoginThrottle;
 
@@ -94,6 +96,28 @@ public sealed class FrontDoorCoreTests : IDisposable
         Assert.False(looked);
     }
 
+    [Fact]
+    public void Strangers_Cannot_Shut_Out_An_Address_That_Sent_A_Right_Password()
+    {
+        var manager = Manager(out var owner);
+        const string script = "192.168.1.20", v6 = "2001:db8:1:2::5";
+        Assert.NotNull(manager.AuthenticateCaller("owner-password-1", script, out _).Profile);
+        Assert.NotNull(manager.AuthenticateCaller("owner-password-1", v6, out _).Profile);
+        for (int i = 0; i < 2 * LoginThrottle.GlobalFreeFailures; i++) manager.AuthenticateCaller("guess-number-" + i, "203.0.113." + i, out _);
+
+        manager.AuthenticateCaller("owner-password-1", "192.168.1.21", out var wait); // the budget is used up
+        Assert.NotNull(wait);
+        for (int i = 0; i < 20; i++) Assert.NotNull(manager.AuthenticateCaller("owner-password-1", script, out _).Profile);
+        Assert.NotNull(manager.AuthenticateCaller("owner-password-1", "2001:db8:1:2::9", out _).Profile);
+
+        // Its own guesses still meet the limit, and a profile that may not sign in vouches for nobody.
+        for (int i = 0; i < 20 && (i == 0 || wait == null); i++) manager.AuthenticateCaller("own-guess-" + i, script, out wait);
+        Assert.NotNull(wait);
+        manager.GetProfileByIDFast(owner.UserID)!.CanLogin = false;
+        manager.AuthenticateCaller("another-guess", v6, out wait);
+        Assert.NotNull(wait);
+    }
+
     // ---- I0898: port 5000 ----
 
     [Fact]
@@ -126,17 +150,19 @@ public sealed class FrontDoorCoreTests : IDisposable
     private sealed class QuitRecorder : OmniService
     {
         private readonly List<string> quits;
+        private readonly int quitMs;
         private readonly ManualResetEventSlim ready = new();
 
-        public QuitRecorder(string name, List<string> quits)
+        public QuitRecorder(string name, List<string> quits, int quitMs = 200)
         {
             this.name = name;
             this.quits = quits;
+            this.quitMs = quitMs;
         }
 
         protected override void ServiceMain()
         {
-            ServiceQuitRequest += () => { Thread.Sleep(200); lock (quits) quits.Add(name); };
+            ServiceQuitRequest += () => { Thread.Sleep(quitMs); lock (quits) quits.Add(name); };
             ready.Set();
         }
 
@@ -159,6 +185,26 @@ public sealed class FrontDoorCoreTests : IDisposable
         ExistentialBotUtilities.StopServices(services, TimeSpan.FromSeconds(20), stopGameServers: false, inOrder);
 
         Assert.Equal(new[] { "a", "b" }, quits.Order());
+    }
+
+    [Fact]
+    public void A_Service_That_Outlasts_The_Deadline_Leaves_The_Request_Log_Its_Time_To_Save()
+    {
+        var quits = new List<string>();
+        // Stands in for a game server that saves for longer than the whole wait.
+        var services = Enumerable.Range(0, 40).Select(i => (OmniService)new QuitRecorder("stuck", quits, quitMs: 15_000).Started()).ToList();
+        var defence = new DefenceService();
+        void Set(string field, object value) => typeof(OmniService).GetField(field, BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(defence, value);
+        Set("ServiceActive", true);
+        // Its saves wait for work on the thread pool, as the real ones do.
+        Set("ServiceQuitRequest", (Action)(() => { Task.Run(() => Task.Delay(400)).GetAwaiter().GetResult(); lock (quits) quits.Add("defence"); }));
+        services.Insert(0, defence);
+
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        ExistentialBotUtilities.StopServices(services, TimeSpan.FromSeconds(6), stopGameServers: true);
+
+        Assert.True(clock.Elapsed < TimeSpan.FromSeconds(10), clock.Elapsed.ToString());
+        lock (quits) Assert.Equal(new[] { "defence" }, quits);
     }
 
     [Fact]

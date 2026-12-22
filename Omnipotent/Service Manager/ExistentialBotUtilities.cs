@@ -105,9 +105,11 @@ namespace Omnipotent.Service_Manager
             {
                 // Off the caller's context, which may be a service's own. The model ledger and the request log
                 // also record what the other services do while stopping, so they go last when there is time for that.
-                Task.Run(() => GracefulShutdown.StopAllAsync(
+                // The wait is bounded as well, in case no thread is free to notice the deadline.
+                Task.Factory.StartNew(() => GracefulShutdown.StopAllAsync(
                     services.Where(s => stopGameServers || s is not Services.KliveGames.KliveGames), deadline,
-                    last: s => inOrder && s is (Services.KliveLLM.KliveLLM or Services.OmniDefence.OmniDefence))).GetAwaiter().GetResult();
+                    last: s => inOrder && s is (Services.KliveLLM.KliveLLM or Services.OmniDefence.OmniDefence)),
+                    CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default).Unwrap().Wait(deadline + TimeSpan.FromMilliseconds(500));
             }
             catch { }
         }

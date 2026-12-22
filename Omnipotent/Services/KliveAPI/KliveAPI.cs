@@ -2429,6 +2429,11 @@ namespace Omnipotent.Services.KliveAPI
             return normalized != null && !Omnipotent.Profiles.Credentials.ProfileCredentials.IsSessionToken(normalized);
         }
 
+        private static string RetryAfterSeconds(TimeSpan wait) => Math.Max(1, (int)Math.Ceiling(wait.TotalSeconds)).ToString();
+
+        /// <summary>How often a password refused by the throttle is written to the sign-in log, per address.</summary>
+        private readonly KMProfileManager.AttemptLimiter throttledAuthEvents = new(1, TimeSpan.FromMinutes(1));
+
         /// <summary>How often an open socket's credential and permission are checked again.</summary>
         internal static readonly TimeSpan SocketAccessRecheckInterval = TimeSpan.FromSeconds(15);
 
@@ -2994,6 +2999,7 @@ namespace Omnipotent.Services.KliveAPI
         {
             while (ContinueListenLoop)
             {
+                throttledAuthEvents.Sweep(DateTime.UtcNow);
                 try
                 {
                     // The cache is ON by default and the setting is a kill switch. It is
@@ -3340,6 +3346,28 @@ namespace Omnipotent.Services.KliveAPI
                 // Records, scores and (for repeat offenders) slows down a caller that no profile answers for.
                 async Task NoteUnauthenticatedAsync(PermissionDef needed, AccessDenyReason reason, string? used, bool notChecked = false)
                 {
+                    if (credentialRetryAfter != null && !notChecked)
+                    {
+                        // Refused by the throttle, so it may well be the right password from a device that
+                        // polls: scored as a guess, that turned a wait of minutes into a blocked address.
+                        // The guesses that were looked at have been scored.
+                        defenceOutcome = RequestOutcome.ClientError;
+                        defenceDenyReason = "TooManyAttempts";
+                        // Nothing ends a stream of these, so the sign-in log gets one a minute; the request log has them all.
+                        if (defence != null && throttledAuthEvents.TryTake(IpThreatTracker.NetworkKey(defenceIp), DateTime.UtcNow) == null)
+                        {
+                            _ = defence.RecordAuthEventAsync(new AuthEventRow
+                            {
+                                UtcTimestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
+                                Ip = defenceIp,
+                                Type = "TooManyAttempts",
+                                Route = route,
+                                UserAgent = defenceUserAgent,
+                                Detail = "Requires " + needed.Key + "; password refused unchecked"
+                            });
+                        }
+                        return;
+                    }
                     _ = ServiceLog($"Route {route} was requested without valid credentials.", false);
                     // A wrong password is a guess wherever it claims to come from: the website headers
                     // are set by the client, and used to cut its score from InvalidPassword to WebsiteNoProfile.
@@ -3361,7 +3389,7 @@ namespace Omnipotent.Services.KliveAPI
                             Route = route,
                             UserAgent = defenceUserAgent,
                             Detail = "Requires " + needed.Key + (reason is AccessDenyReason.SessionRevoked or AccessDenyReason.SessionExpired ? "; " + reason : "")
-                                + (notChecked ? "; password in a WebSocket URL, refused unchecked" : credentialRetryAfter != null ? "; too many attempts, refused unchecked" : "")
+                                + (notChecked ? "; password in a WebSocket URL, refused unchecked" : "")
                                 + (string.IsNullOrWhiteSpace(defenceClientPage) ? "" : "; Page " + defenceClientPage)
                         });
                         if (!isWebsiteNoProfile && !string.IsNullOrWhiteSpace(used))
@@ -3403,14 +3431,23 @@ namespace Omnipotent.Services.KliveAPI
 
                     // A refused credential is recorded and scored as on any other route; an accepted
                     // socket is not a request.
-                    async Task RefuseSocketCredentialAsync(string? used, int status, bool notChecked = false)
+                    async Task NoteSocketCredentialAsync(string? used, bool notChecked = false)
                     {
                         defenceSkipRecord = false;
                         matchedRoute = true;
                         defencePermKey = wsRouteData.permission.Key;
                         defenceRequestOrigin = defenceFromWebsite ? "WebsiteInvalidProfile" : "DirectApi";
                         await NoteUnauthenticatedAsync(wsRouteData.permission, credentialFailure, used, notChecked);
-                        context.Response.StatusCode = status;
+                    }
+                    async Task RefuseSocketCredentialAsync(string? used, bool notChecked = false)
+                    {
+                        await NoteSocketCredentialAsync(used, notChecked);
+                        if (!notChecked && credentialRetryAfter is TimeSpan wait)
+                        {
+                            context.Response.StatusCode = (int)HttpStatusCode.TooManyRequests;
+                            context.Response.Headers.Set("Retry-After", RetryAfterSeconds(wait));
+                        }
+                        else context.Response.StatusCode = (int)HttpStatusCode.Unauthorized;
                         context.Response.Close();
                     }
 
@@ -3420,8 +3457,20 @@ namespace Omnipotent.Services.KliveAPI
                     // there, and SessionWatch turns a password away itself, telling the tab to come back.
                     if (passwordInSocketUrl && !wsRouteData.agentAuth && !SelfWatchedSocketRoutes.Contains(route))
                     {
-                        await RefuseSocketCredentialAsync(socketUrlCredential, 401, notChecked: true);
+                        await RefuseSocketCredentialAsync(socketUrlCredential, notChecked: true);
                         return;
+                    }
+
+                    // A wrong password in the header, before the permission for the same reason: a Public
+                    // route would open, unrecorded, and its handler treats a right one differently.
+                    if (preResolvedUser == null && !authNotReady && IsPasswordCredential(credential))
+                    {
+                        if (!SelfWatchedSocketRoutes.Contains(route))
+                        {
+                            await RefuseSocketCredentialAsync(credential);
+                            return;
+                        }
+                        await NoteSocketCredentialAsync(credential);
                     }
 
                     // Agent-token sockets authenticate inside the handler; they do not have a
@@ -3444,7 +3493,7 @@ namespace Omnipotent.Services.KliveAPI
                     }
                     else if (preResolvedUser == null && credential != null && !authNotReady)
                     {
-                        await RefuseSocketCredentialAsync(credential, credentialRetryAfter != null ? 429 : 401);
+                        await RefuseSocketCredentialAsync(credential);
                     }
                     else
                     {
@@ -3580,7 +3629,7 @@ namespace Omnipotent.Services.KliveAPI
                     {
                         var throttledHeaders = new NameValueCollection
                         {
-                            { "Retry-After", Math.Max(1, (int)Math.Ceiling(wait.TotalSeconds)).ToString() },
+                            { "Retry-After", RetryAfterSeconds(wait) },
                             { "Cache-Control", "no-store" }
                         };
                         await request.ReturnResponse(JsonConvert.SerializeObject(new { error = "TooManyAttempts", message = "Too many wrong passwords from this address. Sign in for a session token, or wait and try again." }),

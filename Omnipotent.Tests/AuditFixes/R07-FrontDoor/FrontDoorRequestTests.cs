@@ -101,6 +101,71 @@ public sealed class FrontDoorRequestTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task A_Wrong_Password_In_The_Header_Is_Refused_And_Scored_On_A_Public_Socket()
+    {
+        int opened = 0;
+        await api.CreateWebSocketRoute("/t/open", (c, s, q, u) => { opened++; return UntilClosed(c, s, q, u); }, Perms.Public);
+
+        Assert.Equal(401, await RefusedAsync("/t/open?token=handoff", "wrong-password-1"));
+        Assert.Equal(0, opened);
+        Assert.Equal("InvalidPassword", (await RowsAsync("SELECT * FROM requests", 1))[0]["deny_reason"]);
+        Assert.Equal("InvalidPassword", (await RowsAsync("SELECT * FROM auth_events", 1))[0]["type"]);
+        Assert.Equal(10, tracker.Get(Ip)!.ThreatScore);
+
+        using (var right = await OpenAsync("/t/open", OwnerPassword)) Assert.Equal(WebSocketState.Open, right.State);
+        // An ended session is not a guess: the handler sees a caller without a profile, as before.
+        using (var ended = await OpenAsync("/t/open", "Bearer kms_" + new string('a', 43))) Assert.Equal(WebSocketState.Open, ended.State);
+        Assert.Equal(10, tracker.Get(Ip)!.ThreatScore);
+    }
+
+    [Fact]
+    public async Task A_Wrong_Password_In_The_Header_Is_Scored_On_SessionWatch_Which_Still_Answers()
+    {
+        await api.CreateWebSocketRoute("/KMProfiles/SessionWatch", (_, _, _, _) => Task.CompletedTask, Perms.Public);
+        using (var watch = await OpenAsync("/KMProfiles/SessionWatch", "wrong-password-1")) { }
+        Assert.Equal("InvalidPassword", (await RowsAsync("SELECT * FROM requests", 1))[0]["deny_reason"]);
+        Assert.Equal("InvalidPassword", (await RowsAsync("SELECT * FROM auth_events", 1))[0]["type"]);
+        Assert.Equal(10, tracker.Get(Ip)!.ThreatScore);
+    }
+
+    [Fact]
+    public async Task A_Right_Password_Refused_By_The_Throttle_Is_Not_Scored_And_Works_After_The_Wait()
+    {
+        await api.CreateRoute("/t/private", async req => await req.ReturnResponse("served"), HttpMethod.Get, SystemPerms.StatusView);
+        await api.CreateWebSocketRoute("/t/live", UntilClosed, SystemPerms.StatusView);
+        const int looked = KMProfileManager.LoginThrottle.FreeFailures + 1;
+        for (int i = 0; i < looked; i++) Assert.Equal(HttpStatusCode.Unauthorized, (await GetAsync("guess-number-" + i)).StatusCode);
+        await RowsAsync("SELECT * FROM requests", looked);
+        Assert.Equal(10 * looked, tracker.Get(Ip)!.ThreatScore);
+
+        // Stretches the wait, 2 s by now, so that it outlasts the requests below on a slow machine.
+        var throttle = (KMProfileManager.LoginThrottle)typeof(KMProfileManager).GetField("bearerThrottle", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(manager)!;
+        DateTime at = DateTime.UtcNow;
+        for (int i = 0; i < 2; i++)
+        {
+            if (!throttle.TryBegin(Ip, null, at, out var wait)) Assert.True(throttle.TryBegin(Ip, null, at += wait, out _));
+        }
+        Assert.False(throttle.TryBegin(Ip, null, at, out var left));
+        DateTime over = at + left;
+
+        for (int i = 0; i < 30; i++) Assert.Equal(HttpStatusCode.TooManyRequests, (await GetAsync(OwnerPassword)).StatusCode);
+        Assert.Equal(429, await RefusedAsync("/t/live", OwnerPassword));
+        Assert.True(DateTime.UtcNow < over);
+
+        var refused = (await RowsAsync("SELECT * FROM requests ORDER BY id", looked + 31)).Skip(looked).ToList();
+        Assert.All(refused, r => Assert.Equal("TooManyAttempts", r["deny_reason"]));
+        var events = await RowsAsync("SELECT * FROM auth_events ORDER BY id", looked + 1); // one a minute
+        Assert.Equal("TooManyAttempts", events[^1]["type"]);
+        Assert.Equal(10 * looked, tracker.Get(Ip)!.ThreatScore);
+        Assert.NotEqual("Blocked", tracker.Get(Ip)!.Status);
+
+        await Task.Delay(over - DateTime.UtcNow + TimeSpan.FromMilliseconds(200));
+        Assert.Equal(HttpStatusCode.OK, (await GetAsync(OwnerPassword)).StatusCode);
+        using var socket = await OpenAsync("/t/live", OwnerPassword);
+        Assert.Equal(WebSocketState.Open, socket.State);
+    }
+
+    [Fact]
     public async Task Repeated_Guesses_Over_Sockets_Are_Slowed_Down()
     {
         await api.CreateWebSocketRoute("/t/live", UntilClosed, SystemPerms.StatusView);
@@ -208,9 +273,10 @@ public sealed class FrontDoorRequestTests : IAsyncLifetime
         return client;
     }
 
-    private async Task<int> RefusedAsync(string path)
+    private async Task<int> RefusedAsync(string path, string? header = null)
     {
         using var client = new ClientWebSocket();
+        if (header != null) client.Options.SetRequestHeader("Authorization", header);
         client.Options.CollectHttpResponseDetails = true;
         await Assert.ThrowsAsync<WebSocketException>(() => client.ConnectAsync(new Uri($"ws://127.0.0.1:{port}{path}"), CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(30)));
         return (int)client.HttpStatusCode;

@@ -130,7 +130,8 @@ Browsers can't put headers on a WebSocket, so sockets carry the session token as
 `?authorization=<token>`; the pipeline resolves it exactly like the header, and the same evaluator
 (including the sign-in check) decides the upgrade. A password in the URL is refused unchecked, on every
 socket route: it would tell a guesser right from wrong by the upgrade alone. A client that can set headers
-sends it as `Authorization`. A refused credential is recorded and scored as on any other route.
+sends it as `Authorization`; a wrong one there is refused on public sockets too. A refused credential is
+recorded and scored as on any other route.
 
 Access is part of the response cache's correctness: `req.Can()` records the profile's
 `kmprofile:{id}:access` dependency, every access change bumps it, and every `/KMProfiles/*` route is
@@ -154,7 +155,8 @@ Sending the password itself as the `Authorization` header still works while
 `KMProfiles_AcceptPasswordAsBearer` is on (the default, so devices and scripts from before sessions keep
 working); once it is off, only profiles with *Password API access* switched on may. Wrong ones meet the
 same limits as sign-ins, counted apart from them, and past those the answer is 429 with `Retry-After`
-whether the password is right or not. In-process callers
+whether the password is right or not. Only passwords that were looked at count against the address; an
+address that sent a right one is not slowed down by wrong ones from elsewhere. In-process callers
 (`OmniApiClient`) use an internal owner session from `IssueInternalToken()` instead of a password.
 
 ## The live channel

@@ -37,6 +37,9 @@ namespace Omnipotent.Profiles
         // Passwords sent as the Authorization of an ordinary request. Apart from loginThrottle, so a tab or
         // script that keeps sending an old password cannot use up the attempts at the login page.
         private readonly LoginThrottle bearerThrottle = new();
+        // Where a right password was last accepted as the bearer: address (public IPv6: its /64) to profile.
+        // Such a client never opens a session, so KnownProfileAt cannot vouch for its address.
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (string ProfileId, DateTime At)> bearerAcceptedAt = new(StringComparer.Ordinal);
         /// <summary>
         /// Choosing a password (own change, or a chosen one at create/reset), per acting profile.
         /// Every attempt counts, not only refusals: a refusal says another profile uses the password.
@@ -321,8 +324,17 @@ namespace Omnipotent.Profiles
 
             AuthResult auth = default;
             string from = ip ?? "";
-            if (bearerThrottle.TryAttempt(from, KnownProfileAt(from), credential, DateTime.UtcNow,
-                () => (auth = Authenticate(rawCredential, ip)).Profile != null, out var wait)) return auth;
+            string network = Omnipotent.Services.OmniDefence.IpThreatTracker.NetworkKey(from);
+            DateTime now = DateTime.UtcNow;
+            string? known = KnownProfileAt(from);
+            if (known == null && bearerAcceptedAt.TryGetValue(network, out var accepted) && now - accepted.At < SessionStore.Lifetime
+                && GetProfileByIDFast(accepted.ProfileId) is { CanLogin: true }) known = accepted.ProfileId;
+            if (bearerThrottle.TryAttempt(from, known, credential, now,
+                () => (auth = Authenticate(rawCredential, ip)).Profile != null, out var wait))
+            {
+                if (auth.Profile != null && network.Length > 0) bearerAcceptedAt[network] = (auth.Profile.UserID, now);
+                return auth;
+            }
             retryAfter = wait;
             return new AuthResult(null, null, AccessDenyReason.InvalidCredential, "password");
         }
@@ -802,6 +814,8 @@ namespace Omnipotent.Profiles
                     DateTime now = DateTime.UtcNow;
                     loginThrottle.Sweep(now);
                     bearerThrottle.Sweep(now);
+                    foreach (var seen in bearerAcceptedAt)
+                        if (now - seen.Value.At >= SessionStore.Lifetime) bearerAcceptedAt.TryRemove(seen);
                     passwordChoiceLimiter.Sweep(now);
                 }
                 catch { }
@@ -966,9 +980,10 @@ namespace Omnipotent.Profiles
         /// limit too, and gives it back if the password was right. Across all addresses, failures
         /// beyond a budget are spaced out, so inventing a new address per guess (a forged
         /// X-Forwarded-For from a local caller, a botnet) does not buy unlimited guesses.
-        /// An address a profile has signed in from skips that spacing, so strangers who use the
-        /// budget up cannot keep Klives out. Those attempts are charged to that profile instead, so
-        /// a signed-in guest cannot move from address to address for free guesses.
+        /// An address a profile has signed in from, or sent its password from as the bearer, skips that
+        /// spacing, so strangers who use the budget up cannot keep Klives out. Those attempts are
+        /// charged to that profile instead, so a signed-in guest cannot move from address to address
+        /// for free guesses.
         /// </summary>
         internal sealed class LoginThrottle
         {
