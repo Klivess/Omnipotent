@@ -772,7 +772,10 @@ namespace Omnipotent.Services.OmniBlox.Core
         public DateTime Utc { get; set; }
         public GameStage Stage { get; set; }
         public string Role { get; set; } = "";
-        /// <summary>finished, handed over (context full; the next cycle continues), cut short, or error.</summary>
+        /// <summary>The outcome of a cycle the studio's shutdown stopped part-way: its runner rethrows, so only the cycle log records it.</summary>
+        public const string Interrupted = "interrupted";
+
+        /// <summary>finished, handed over (context full; the next cycle continues), cut short, error, or interrupted.</summary>
         public string Outcome { get; set; } = "";
         public string Done { get; set; } = "";
         public List<string> Decisions { get; set; } = new();

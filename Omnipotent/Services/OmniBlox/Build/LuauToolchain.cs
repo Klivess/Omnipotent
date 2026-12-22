@@ -102,7 +102,9 @@ namespace Omnipotent.Services.OmniBlox.Build
                 log($"[OmniBlox] installed the Luau type checker (luau-lsp {Version}).");
                 return Installed;
             }
-            catch (Exception ex) when (ex is HttpRequestException or IOException or InvalidDataException or TaskCanceledException or UnauthorizedAccessException)
+            // The caller's own cancellation (a pause, a stop) is not a failed install: it must not hold the checker off for an hour.
+            catch (Exception ex) when (ex is HttpRequestException or IOException or InvalidDataException or UnauthorizedAccessException
+                || ex is OperationCanceledException && !ct.IsCancellationRequested)
             {
                 Problem = "the Luau type checker could not be installed: " + ex.Message;
                 lastFailureUtc = DateTime.UtcNow;

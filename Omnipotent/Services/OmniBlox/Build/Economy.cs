@@ -75,8 +75,10 @@ namespace Omnipotent.Services.OmniBlox.Build
             // The map: nodes by zone, prices from the gates, distances from the sell pad.
             var sell = scene.Objects.FirstOrDefault(o => o.Tags.Contains("SellZone", StringComparer.OrdinalIgnoreCase));
             float sx = sell?.Position[0] ?? 0, sz = sell?.Position[2] ?? 0;
+            // A zone can have several entrances, each its own gate: the dearest one is its price.
             var gates = scene.Objects.Where(o => o.Tags.Contains("ZoneGate", StringComparer.OrdinalIgnoreCase))
-                .ToDictionary(o => Str(o.Config, "Zone"), o => (long)Num(o.Config, "Price", 0), StringComparer.OrdinalIgnoreCase);
+                .GroupBy(o => Str(o.Config, "Zone"), StringComparer.OrdinalIgnoreCase)
+                .ToDictionary(g => g.Key, g => g.Max(o => (long)Num(o.Config, "Price", 0)), StringComparer.OrdinalIgnoreCase);
             var nodes = scene.Objects.Where(o => o.Tags.Contains("Resource", StringComparer.OrdinalIgnoreCase)).Select(o => (Config: o.Config, X: o.Position[0], Z: o.Position[2]))
                 .Concat(scene.Folders.Where(kv => kv.Value.Tags.Contains("Resource", StringComparer.OrdinalIgnoreCase))
                     .Select(kv => (Config: kv.Value.Config, X: scene.Objects.Where(o => o.Folder.Equals(kv.Key, StringComparison.OrdinalIgnoreCase)).Select(o => o.Position[0]).DefaultIfEmpty(0).Average(),

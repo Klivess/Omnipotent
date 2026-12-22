@@ -361,7 +361,13 @@ namespace Omnipotent.Services.OmniBlox.Build
             private bool Is(string text) => (Cur.Kind is T.Keyword or T.Op) && Cur.Text == text;
             private bool IsName => Cur.Kind == T.Name;
 
-            private Token Take() => t[i++ < t.Count - 1 ? i - 1 : t.Count - 1];
+            /// <summary>The current token, moving on unless it is the end of the file (reading past it would run off the list).</summary>
+            private Token Take()
+            {
+                var tok = Cur;
+                if (i < t.Count - 1) i++;
+                return tok;
+            }
 
             private LuauSyntaxException Err(string message, Token? at = null)
             {
@@ -975,7 +981,8 @@ namespace Omnipotent.Services.OmniBlox.Build
             /// <summary>'(' types ')' — a parenthesised type, a type pack, or the parameter list of a function type.</summary>
             private void TypePackOrType(bool requireArrowAfterGenerics = false)
             {
-                var open = Take(); // (
+                var open = Cur;
+                Expect("(", "after the generic type parameters"); // the only way in without '(' is after '<...>'
                 if (!Is(")"))
                 {
                     do

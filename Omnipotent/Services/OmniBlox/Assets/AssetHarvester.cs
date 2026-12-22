@@ -97,6 +97,21 @@ namespace Omnipotent.Services.OmniBlox.Assets
         private DateTime lastReferenceAttemptUtc = DateTime.MinValue;
         /// <summary>Re-rating failures per model this run; after two the model keeps its old label for now.</summary>
         private readonly Dictionary<long, int> relabelFailures = new();
+        /// <summary>
+        /// Labelling calls that failed with nothing to say whose fault it was, per model. After two the model is left
+        /// out of the pick for a while, so models whose calls always fail cannot hold the head of the queue.
+        /// </summary>
+        private readonly Dictionary<long, (int Count, DateTime LastUtc)> labelCallFailures = new();
+        internal const int HoldModelAfterFailures = 2;
+        internal static readonly TimeSpan ModelHold = TimeSpan.FromHours(1);
+        /// <summary>Searches Roblox refused, in a row per query: a refused page token is dropped, then the query itself.</summary>
+        private readonly Dictionary<string, int> refusedSearches = new(StringComparer.Ordinal);
+        internal const int DropCursorAfterFailures = 2;
+        internal const int DropQueryAfterFailures = 4;
+        /// <summary>Searches that failed for another reason (an outage): the query keeps its place, and others get a turn meanwhile.</summary>
+        private readonly Dictionary<string, (int Count, DateTime LastUtc)> failedSearches = new(StringComparer.Ordinal);
+        internal const int RestQueryAfterFailures = 4;
+        internal static readonly TimeSpan QueryRest = TimeSpan.FromMinutes(10);
 
         /// <summary>Queue searches for what an upcoming game needs; they run before the general vocabulary.</summary>
         public void RequestAssets(IEnumerable<string> needs)
@@ -120,11 +135,23 @@ namespace Omnipotent.Services.OmniBlox.Assets
             var report = new HarvestStepReport();
             var now = clock();
 
-            await DiscoverAsync(report, now, ct);
-            await FetchThumbnailsAsync(report, ct);
-            if (cloud.HasKey) await DownloadAndAnalyzeAsync(report, ct);
+            // Each phase fails on its own: a search Roblox keeps refusing must not stop downloads or labelling.
+            var errors = new List<string>();
+            async Task Phase(string name, Func<Task> run)
+            {
+                try { await run(); }
+                catch (Exception ex) when (!(ex is OperationCanceledException && ct.IsCancellationRequested))
+                {
+                    errors.Add(name + ": " + ex.Message);
+                    report.Notes.Add(name + " failed: " + ex.Message);
+                    log($"[OmniBlox] harvester {name} failed: {ex.Message}");
+                }
+            }
+            await Phase("discovery", () => DiscoverAsync(report, now, ct));
+            await Phase("thumbnails", () => FetchThumbnailsAsync(report, ct));
+            if (cloud.HasKey) await Phase("downloads", () => DownloadAndAnalyzeAsync(report, ct));
             else report.Notes.Add("no API key: models are found and previewed but not downloaded");
-            await LabelAsync(report, ct);
+            await Phase("labelling", () => LabelAsync(report, ct));
 
             store.Mutate(s =>
             {
@@ -134,7 +161,7 @@ namespace Omnipotent.Services.OmniBlox.Assets
                 h.Labeled += report.Labeled;
                 h.Relabeled += report.Relabeled;
                 h.LastRunUtc = now;
-                h.LastError = null;
+                h.LastError = errors.Count > 0 ? string.Join("; ", errors) : null;
                 if (report.MadeProgress) h.LastProgressUtc = now;
                 h.Idle = report.MadeProgress ? null : string.Join("; ", report.Notes.DefaultIfEmpty("nothing to do"));
                 s.MarkStudio();
@@ -153,7 +180,9 @@ namespace Omnipotent.Services.OmniBlox.Assets
             var stats = library.Stats();
             if (stats.Counting) { report.Notes.Add("the library is busy; discovery waits for its counts"); return; }
             long backlog = Backlog(stats);
-            var (query, priority, cursor) = store.Read(s => PickQuery(s.Studio.Harvester, backlog, now));
+            var resting = failedSearches.Where(kv => kv.Value.Count >= RestQueryAfterFailures && now - kv.Value.LastUtc < QueryRest)
+                .Select(kv => kv.Key).ToHashSet(StringComparer.Ordinal);
+            var (query, priority, cursor) = store.Read(s => PickQuery(s.Studio.Harvester, backlog, now, resting));
             if (query == null)
             {
                 report.Notes.Add(backlog >= MaxBacklog
@@ -163,7 +192,19 @@ namespace Omnipotent.Services.OmniBlox.Assets
             }
             report.Query = query;
 
-            var page = await publicApi.SearchCreatorStoreAsync(new CreatorStoreQuery { Query = query, PageSize = 50, PageToken = cursor, FreeOnly = true }, ct);
+            CreatorStoreSearchPage page;
+            try
+            {
+                page = await publicApi.SearchCreatorStoreAsync(new CreatorStoreQuery { Query = query, PageSize = 50, PageToken = cursor, FreeOnly = true }, ct);
+            }
+            catch (Exception ex) when (!(ex is OperationCanceledException && ct.IsCancellationRequested))
+            {
+                if (IsRefusedSearch(ex)) NoteRefusedSearch(query, cursor, now, report);
+                else failedSearches[query] = (failedSearches.GetValueOrDefault(query).Count + 1, now);
+                throw;
+            }
+            refusedSearches.Remove(query);
+            failedSearches.Remove(query);
             report.Discovered = library.UpsertDiscovered(page.Assets, query, priority, now);
             if (priority > 0) library.Prioritize(query, priority);
 
@@ -189,18 +230,58 @@ namespace Omnipotent.Services.OmniBlox.Assets
             });
         }
 
-        /// <summary>Priority needs first; otherwise the least recently searched vocabulary word, unless the backlog is already deep.</summary>
-        internal static (string? Query, int Priority, string? Cursor) PickQuery(HarvesterState h, long backlog, DateTime now)
+        /// <summary>
+        /// Roblox turned down this very request. Rate limits, 5xx, network errors, timeouts, a refused caller (401, 403)
+        /// and a missing endpoint (404) say nothing about the query.
+        /// </summary>
+        internal static bool IsRefusedSearch(Exception ex) =>
+            ex is RobloxApiException { IsAuth: false, IsNotFound: false } api && (int)api.Status is >= 400 and < 500 and not (408 or 429);
+
+        /// <summary>
+        /// A search Roblox keeps refusing would be picked again every step (priority needs and part-read queries come
+        /// first). After a few refusals its stored page token is dropped, then the query is set aside: a priority
+        /// need leaves the queue and a vocabulary word waits its usual 14 days.
+        /// </summary>
+        private void NoteRefusedSearch(string query, string? cursor, DateTime now, HarvestStepReport report)
         {
-            var priority = h.PriorityQueries.FirstOrDefault();
+            int failures = refusedSearches[query] = refusedSearches.GetValueOrDefault(query) + 1;
+            bool dropQuery = failures >= DropQueryAfterFailures;
+            bool dropCursor = cursor != null && failures >= DropCursorAfterFailures;
+            if (!dropQuery && !dropCursor) return;
+            store.Mutate(s =>
+            {
+                var h = s.Studio.Harvester;
+                h.QueryCursors.Remove(query);
+                h.QueryCursors.Remove(query + "#pages");
+                if (dropQuery)
+                {
+                    h.PriorityQueries.Remove(query);
+                    h.QueryLastRunUtc[query] = now;
+                }
+                s.MarkStudio();
+            });
+            if (dropQuery) refusedSearches.Remove(query);
+            report.Notes.Add(dropQuery
+                ? $"search \"{query}\" was refused {failures} times in a row; set aside"
+                : $"search \"{query}\" was refused {failures} times in a row; it starts again from its first page");
+        }
+
+        /// <summary>Priority needs first; otherwise the least recently searched vocabulary word, unless the backlog is already deep.</summary>
+        /// <param name="resting">Queries to pass over for now (they failed in an outage; they keep their place).</param>
+        internal static (string? Query, int Priority, string? Cursor) PickQuery(HarvesterState h, long backlog, DateTime now, IReadOnlySet<string>? resting = null)
+        {
+            bool Ready(string q) => resting == null || !resting.Contains(q);
+            var priority = h.PriorityQueries.FirstOrDefault(Ready);
             if (priority != null) return (priority, 5, h.QueryCursors.GetValueOrDefault(priority));
             if (backlog >= MaxBacklog) return (null, 0, null);
             // A query mid-way through its pages continues before a new one starts.
-            var inProgress = h.QueryCursors.Keys.FirstOrDefault(k => !k.EndsWith("#pages", StringComparison.Ordinal));
+            var inProgress = h.QueryCursors.Keys.FirstOrDefault(k => !k.EndsWith("#pages", StringComparison.Ordinal) && Ready(k));
             if (inProgress != null) return (inProgress, 0, h.QueryCursors[inProgress]);
             var next = Vocabulary
+                .Where(Ready)
                 .OrderBy(q => h.QueryLastRunUtc.TryGetValue(q, out var t) ? t : DateTime.MinValue)
-                .First();
+                .FirstOrDefault();
+            if (next == null) return (null, 0, null);
             if (h.QueryLastRunUtc.TryGetValue(next, out var last) && now - last < TimeSpan.FromDays(14)) return (null, 0, null);
             return (next, 0, null);
         }
@@ -259,11 +340,14 @@ namespace Omnipotent.Services.OmniBlox.Assets
         {
             var (ok, reason) = await llm.CheckAvailableAsync(ct);
             if (!ok) { report.Notes.Add("labelling paused: " + reason); return; }
-            var fresh = library.NextForLabel(LabelsPerStep);
+            var now = clock();
+            var held = labelCallFailures.Where(kv => kv.Value.Count >= HoldModelAfterFailures && now - kv.Value.LastUtc < ModelHold)
+                .Select(kv => kv.Key).ToList();
+            var fresh = library.NextForLabel(LabelsPerStep, held);
             // Labels made on an older quality scale are re-rated once nothing new is waiting.
             int room = LabelsPerStep - fresh.Count;
-            List<AssetRecord> Stale() => library.NextForRelabel(room + relabelFailures.Count, AssetLabeler.ScaleVersion)
-                .Where(r => relabelFailures.GetValueOrDefault(r.AssetId) < 2).Take(room).ToList();
+            List<AssetRecord> Stale() => library.NextForRelabel(room, AssetLabeler.ScaleVersion,
+                relabelFailures.Where(kv => kv.Value >= 2).Select(kv => kv.Key).Concat(held).ToList());
             var stale = Stale();
             if (fresh.Count + stale.Count == 0) return;
 
@@ -282,6 +366,25 @@ namespace Omnipotent.Services.OmniBlox.Assets
             // scale. Building the anchors re-scores their calibration pool, so look again.
             stale = reference == null ? new List<AssetRecord>() : Stale();
 
+            // A model being re-rated keeps the label it has; only a first label can fail a model.
+            void Charge(AssetRecord rec, string reason)
+            {
+                labelCallFailures.Remove(rec.AssetId);
+                if (rec.Status == AssetStatus.Labeled) relabelFailures[rec.AssetId] = relabelFailures.GetValueOrDefault(rec.AssetId) + 1;
+                else library.MarkFailed(rec.AssetId, "label: " + reason);
+            }
+
+            // A failed call is the model's fault only if the provider answers for the next one; two failures in a row
+            // are an outage, which charges nobody and ends the burst.
+            (AssetRecord Rec, string Reason)? suspect = null;
+            bool lastCallFailed = false;
+            void Answered()
+            {
+                if (suspect is { } s) Charge(s.Rec, s.Reason);
+                suspect = null;
+                lastCallFailed = false;
+            }
+
             foreach (var rec in fresh.Concat(stale))
             {
                 bool relabel = rec.Status == AssetStatus.Labeled;
@@ -297,14 +400,32 @@ namespace Omnipotent.Services.OmniBlox.Assets
                     }
                     var result = await labeler.LabelAsync(rec, thumb, renders, ct, reference);
                     if (reference != null) lastReferenceCallUtc = clock();
+                    Answered();
                     RecordLabelerUsage(result.PromptTokens, result.CachedTokens, result.CompletionTokens);
                     SaveRating(rec.AssetId, result.Label, report, relabel);
+                    relabelFailures.Remove(rec.AssetId);
+                    labelCallFailures.Remove(rec.AssetId);
+                }
+                catch (LabelCallFailedException ex)
+                {
+                    // Too large is about this model's own pictures. Any other refusal can be the route's (a wrong model
+                    // or setting answers 400 to everything), so it waits for the next call like an outage does.
+                    if (ex.TooLarge) Charge(rec, ex.Message);
+                    else labelCallFailures[rec.AssetId] = (labelCallFailures.GetValueOrDefault(rec.AssetId).Count + 1, clock());
+                    if (lastCallFailed)
+                    {
+                        report.Notes.Add("labelling paused: " + ex.Message);
+                        return;
+                    }
+                    lastCallFailed = true;
+                    if (!ex.TooLarge) suspect = (rec, ex.Message);
+                    report.Notes.Add($"{(relabel ? "re-rate" : "label")} #{rec.AssetId}: {ex.Message}");
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
-                    // A model being re-rated keeps the label it has; only a first label can fail a model.
-                    if (relabel) relabelFailures[rec.AssetId] = relabelFailures.GetValueOrDefault(rec.AssetId) + 1;
-                    else library.MarkFailed(rec.AssetId, "label: " + ex.Message);
+                    // An unreadable answer is still an answer: the provider is up.
+                    if (ex is FormatException or Newtonsoft.Json.JsonException) Answered();
+                    Charge(rec, ex.Message);
                     report.Notes.Add($"{(relabel ? "re-rate" : "label")} #{rec.AssetId}: {ex.Message}");
                 }
             }

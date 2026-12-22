@@ -119,8 +119,13 @@ namespace Omnipotent.Services.OmniBlox.Build
             return sb.ToString();
         }
 
+        // Nested tables deeper than this are a cycle (an object whose property returns another of its kind), not config.
+        private const int MaxDepth = 64;
+
         private static void Append(StringBuilder sb, object? value, int indent)
         {
+            if (indent > MaxDepth)
+                throw new InvalidOperationException($"Config value nests more than {MaxDepth} levels deep ({value?.GetType().Name}); it cannot be written as Luau.");
             switch (value)
             {
                 case null:
@@ -141,8 +146,24 @@ namespace Omnipotent.Services.OmniBlox.Build
                 case decimal m:
                     sb.Append(m.ToString(CultureInfo.InvariantCulture));
                     return;
-                case int or long or short or byte or uint or ulong:
+                case int or long or short or byte or uint or ulong or sbyte or ushort:
                     sb.Append(Convert.ToString(value, CultureInfo.InvariantCulture));
+                    return;
+                case Enum e:
+                    sb.Append(Quote(e.ToString()));
+                    return;
+                // Json.NET reads ISO strings in game.json settings as dates; write them back as the string they were.
+                case DateTime dt:
+                    sb.Append(Quote(dt.ToString("yyyy-MM-dd'T'HH:mm:ss.FFFFFFFK", CultureInfo.InvariantCulture)));
+                    return;
+                case DateTimeOffset dto:
+                    sb.Append(Quote(dto.ToString("yyyy-MM-dd'T'HH:mm:ss.FFFFFFFzzz", CultureInfo.InvariantCulture)));
+                    return;
+                case TimeSpan or Guid or Uri or char:
+                    sb.Append(Quote(Convert.ToString(value, CultureInfo.InvariantCulture) ?? ""));
+                    return;
+                case byte[] bytes:
+                    sb.Append(Quote(Convert.ToBase64String(bytes)));
                     return;
                 case Newtonsoft.Json.Linq.JValue jv:
                     Append(sb, jv.Value, indent);
@@ -194,6 +215,10 @@ namespace Omnipotent.Services.OmniBlox.Build
                         sb.Append(new string('\t', indent)).Append('}');
                         return;
                     }
+                case ValueType:
+                    // Any other struct as text: reflecting over a struct's properties can loop (DateTime.Date is a DateTime).
+                    sb.Append(Quote(Convert.ToString(value, CultureInfo.InvariantCulture) ?? ""));
+                    return;
                 default:
                     {
                         // Plain objects: public readable properties as a table.

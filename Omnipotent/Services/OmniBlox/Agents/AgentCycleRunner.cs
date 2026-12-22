@@ -193,11 +193,15 @@ namespace Omnipotent.Services.OmniBlox.Agents
                 if (drop > 0) SwapOutPictures(pictureMessages.Count - drop);
             }
 
+            bool sessionStarted = false, interrupted = false;
             observer.Started(cycleId, request.Role, request.Stage);
-            llm.StartSession(session, request.SystemPrompt);
-            gauge.AddText(request.SystemPrompt + string.Concat(tools.Select(t => t.Name + t.Description + t.Parameters.ToString(Newtonsoft.Json.Formatting.None))));
             try
             {
+                // Inside the try: a KliveLLM that is not running fails the cycle as a provider error, and the observer
+                // still hears it finish (the live view showed the cycle running until the next one).
+                llm.StartSession(session, request.SystemPrompt);
+                sessionStarted = true;
+                gauge.AddText(request.SystemPrompt + string.Concat(tools.Select(t => t.Name + t.Description + t.Parameters.ToString(Newtonsoft.Json.Formatting.None))));
                 // The briefing closes with its own "Now:" line. A receipt stamp at its head would stop it
                 // sharing its stable sections with the previous cycle's briefing.
                 llm.AppendStableUser(session, request.Briefing);
@@ -356,11 +360,13 @@ namespace Omnipotent.Services.OmniBlox.Agents
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
-                throw;
+                // Reported below (the tokens it spent count) and then rethrown.
+                interrupted = true;
             }
             catch (Exception ex)
             {
                 error = ex.Message;
+                if (!sessionStarted) providerError = true;
             }
             finally
             {
@@ -384,9 +390,11 @@ namespace Omnipotent.Services.OmniBlox.Agents
                 CompletionTokens = usage.CompletionTokens,
                 ResentTokens = usage.ResentTokens,
                 ResentCachedTokens = usage.ResentCachedTokens,
-                Outcome = error != null ? "error" : finish == null ? "cut short" : wrapUpSent ? "handed over" : "finished",
+                Outcome = interrupted ? CycleReport.Interrupted : error != null ? "error" : finish == null ? "cut short" : wrapUpSent ? "handed over" : "finished",
                 Error = error,
-                Done = finish != null ? Args.Str(finish, "summary") : (error != null ? "Cycle failed: " + error : Clip(lastText, 1500)),
+                Done = finish != null ? Args.Str(finish, "summary")
+                    : interrupted ? $"Cycle interrupted after {turns} turn(s): the studio stopped."
+                    : (error != null ? "Cycle failed: " + error : Clip(lastText, 1500)),
                 Problems = finish != null ? Args.Prose(finish, "problems").Take(20).ToList() : new List<string>(),
                 NextSteps = finish != null ? Args.Prose(finish, "next_steps").Take(20).ToList() : new List<string>(),
             };
@@ -400,6 +408,7 @@ namespace Omnipotent.Services.OmniBlox.Agents
                     report.Decisions.Add(what);
                 }
             observer.Finished(report);
+            if (interrupted) ct.ThrowIfCancellationRequested();
             return new CycleOutcome
             {
                 Report = report,
