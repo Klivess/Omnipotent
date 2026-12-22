@@ -39,52 +39,64 @@ namespace Omnipotent.Services.MemeScraper.MemeScraper_Labs
             public double ReelsPerSourceStdDev;
             public double PercentageOfSourcesWithRecentActivity;
             public DayOfWeek? MostCommonDownloadDayOfWeek;
-            public List<InstagramScrapeUtilities.InstagramReel> ReelsWithNoViews;
+            /// <summary>How many reels have no view count (the full list of them used to be returned).</summary>
+            public int ReelsWithNoViewsCount;
 
             public MemeScraperAnalytics(List<InstagramSource> sources, List<InstagramScrapeUtilities.InstagramReel> reels)
             {
+                // One pass over the reels (grouped by owner and by day). This used to rescan every reel for every day in
+                // the library and for every source, and returned every zero-view reel in full.
+                sources ??= new List<InstagramSource>();
+                reels ??= new List<InstagramScrapeUtilities.InstagramReel>();
                 DateTimeOfAnalyticsProduced = DateTime.Now;
-                InstagramSources = sources ?? new List<InstagramSource>();
-                TotalInstagramSources = sources?.Count ?? 0;
-                TotalReelsDownloaded = reels?.Count ?? 0;
+                InstagramSources = sources;
+                TotalInstagramSources = sources.Count;
+                TotalReelsDownloaded = reels.Count;
                 AverageReelsPerSource = (TotalInstagramSources > 0) ? (double)TotalReelsDownloaded / TotalInstagramSources : 0;
-                EarliestReelDownload = reels != null && reels.Count > 0 ? reels.Min(r => r.DateTimeReelDownloaded) : null;
-                LatestReelDownload = reels != null && reels.Count > 0 ? reels.Max(r => r.DateTimeReelDownloaded) : null;
-                // With this code to prevent overflow and correctly sum into Int128:
+
+                var perOwner = new Dictionary<string, int>(StringComparer.Ordinal);
+                var perDay = new Dictionary<DateTime, int>();
+                var recentOwners = new HashSet<string>(StringComparer.Ordinal);
+                DateTime threshold = DateTime.Now.AddDays(-7);
                 TotalViewCount = 0;
-                if (reels != null)
+                long commentSum = 0;
+                foreach (var r in reels)
                 {
-                    foreach (var r in reels)
-                    {
-                        TotalViewCount += (Int128)r.ViewCount;
-                    }
+                    TotalViewCount += (Int128)r.ViewCount;
+                    commentSum += r.CommentCount;
+                    if (r.ViewCount == 0) ReelsWithNoViewsCount++;
+                    string owner = r.OwnerUsername ?? "";
+                    perOwner[owner] = perOwner.GetValueOrDefault(owner) + 1;
+                    if (r.DateTimeReelDownloaded >= threshold) recentOwners.Add(owner);
+                    // A default (year 1) date would stretch the day range across two millennia.
+                    if (r.DateTimeReelDownloaded.Year < 2000) continue;
+                    var day = r.DateTimeReelDownloaded.Date;
+                    perDay[day] = perDay.GetValueOrDefault(day) + 1;
+                    if (EarliestReelDownload == null || r.DateTimeReelDownloaded < EarliestReelDownload) EarliestReelDownload = r.DateTimeReelDownloaded;
+                    if (LatestReelDownload == null || r.DateTimeReelDownloaded > LatestReelDownload) LatestReelDownload = r.DateTimeReelDownloaded;
                 }
                 AverageViewCountPerReel = (TotalReelsDownloaded > 0) ? (double)TotalViewCount / TotalReelsDownloaded : 0;
 
-                // Find most active source (by number of reels downloaded)
-                if (sources != null && reels != null && sources.Count > 0 && reels.Count > 0)
+                ReelsDownloadedPerSource = new Dictionary<string, int>();
+                foreach (var src in sources)
                 {
-                    var sourceReelCounts = sources.ToDictionary(
-                        s => s,
-                        s => reels.Count(r => r.OwnerUsername == s.Username)
-                    );
-                    MostActiveSource = sourceReelCounts.OrderByDescending(kv => kv.Value).FirstOrDefault().Key;
+                    if (src.Username != null) ReelsDownloadedPerSource[src.Username] = perOwner.GetValueOrDefault(src.Username);
+                }
+                if (sources.Count > 0 && reels.Count > 0)
+                {
+                    MostActiveSource = sources.OrderByDescending(s => s.Username == null ? 0 : perOwner.GetValueOrDefault(s.Username)).FirstOrDefault();
                 }
 
-                // Calculate MemesDownloadedPerDay
                 MemesDownloadedPerDay = new Dictionary<DateTime, int>();
                 if (EarliestReelDownload.HasValue && LatestReelDownload.HasValue)
                 {
-                    var start = EarliestReelDownload.Value.Date;
                     var end = LatestReelDownload.Value.Date;
-                    for (var date = start; date <= end; date = date.AddDays(1))
+                    for (var date = EarliestReelDownload.Value.Date; date <= end; date = date.AddDays(1))
                     {
-                        int count = reels.Count(r => r.DateTimeReelDownloaded.Date == date);
-                        MemesDownloadedPerDay[date] = count;
+                        MemesDownloadedPerDay[date] = perDay.GetValueOrDefault(date);
                     }
                 }
 
-                //Calculate CumulativeDownloadedMemesPerDay
                 CumulativeDownloadedMemesPerDay = new Dictionary<DateTime, int>();
                 int cumulativeCount = 0;
                 foreach (var kv in MemesDownloadedPerDay.OrderBy(kv => kv.Key))
@@ -93,26 +105,12 @@ namespace Omnipotent.Services.MemeScraper.MemeScraper_Labs
                     CumulativeDownloadedMemesPerDay[kv.Key] = cumulativeCount;
                 }
 
-                // 1. ReelsDownloadedPerSource
-                ReelsDownloadedPerSource = new Dictionary<string, int>();
-                if (sources != null && reels != null)
-                {
-                    foreach (var src in sources)
-                    {
-                        int count = reels.Count(r => r.OwnerUsername == src.Username);
-                        ReelsDownloadedPerSource[src.Username] = count;
-                    }
-                }
-
-                // 4. MostActiveDownloadDay
                 MostActiveDownloadDay = MemesDownloadedPerDay.Count > 0 ?
                     MemesDownloadedPerDay.OrderByDescending(kv => kv.Value).FirstOrDefault().Key : (DateTime?)null;
 
-                // 5. InactiveSources
-                InactiveSources = sources != null ?
-                    sources.Where(s => !reels.Any(r => r.OwnerUsername == s.Username)).ToList() : new List<InstagramSource>();
+                InactiveSources = sources.Where(s => s.Username == null || !perOwner.ContainsKey(s.Username)).ToList();
 
-                // 6. GrowthRateOfDownloads (compare first 7 days vs last 7 days)
+                // Growth: first 7 days vs last 7 days.
                 GrowthRateOfDownloads = 0;
                 if (MemesDownloadedPerDay.Count >= 14)
                 {
@@ -125,55 +123,43 @@ namespace Omnipotent.Services.MemeScraper.MemeScraper_Labs
                         GrowthRateOfDownloads = 100.0;
                 }
 
-                // 10. SourceDiversityIndex
                 int sourcesWithDownloads = ReelsDownloadedPerSource.Count(kv => kv.Value > 0);
                 SourceDiversityIndex = (TotalInstagramSources > 0) ? (double)sourcesWithDownloads / TotalInstagramSources : 0;
 
-                // 3. TopNichesByDownload
                 TopNichesByDownload = new Dictionary<string, int>();
-                if (sources != null && reels != null)
+                foreach (var src in sources)
                 {
-                    foreach (var src in sources)
+                    if (src.Niches == null) continue;
+                    int count = src.Username == null ? 0 : perOwner.GetValueOrDefault(src.Username);
+                    foreach (var niche in src.Niches)
                     {
-                        if (src.Niches != null)
-                        {
-                            int count = reels.Count(r => r.OwnerUsername == src.Username);
-                            foreach (var niche in src.Niches)
-                            {
-                                if (!TopNichesByDownload.ContainsKey(niche.NicheTagName))
-                                    TopNichesByDownload[niche.NicheTagName] = 0;
-                                TopNichesByDownload[niche.NicheTagName] += count;
-                            }
-                        }
+                        if (niche?.NicheTagName == null) continue;
+                        TopNichesByDownload[niche.NicheTagName] = TopNichesByDownload.GetValueOrDefault(niche.NicheTagName) + count;
                     }
                 }
 
-                // 5. ReelsWithHighEngagement (above average views or comments)
+                // Above-average views or comments; the first 100 only.
                 double avgViews = AverageViewCountPerReel;
-                double avgComments = reels != null && reels.Count > 0 ? reels.Average(r => r.CommentCount) : 0;
-                ReelsWithHighEngagement = (reels?.Where(r => r.ViewCount > avgViews || r.CommentCount > avgComments).ToList() ?? new List<InstagramScrapeUtilities.InstagramReel>()).Take(100).ToList();
+                double avgComments = reels.Count > 0 ? (double)commentSum / reels.Count : 0;
+                ReelsWithHighEngagement = reels.Where(r => r.ViewCount > avgViews || r.CommentCount > avgComments).Take(100).ToList();
 
-                // 6. DownloadGaps (longest period with zero downloads)
+                // Longest run of days with no downloads.
                 DownloadGaps = 0;
-                if (MemesDownloadedPerDay.Count > 0)
+                int currentGap = 0;
+                foreach (var day in MemesDownloadedPerDay.OrderBy(kv => kv.Key))
                 {
-                    int currentGap = 0;
-                    foreach (var day in MemesDownloadedPerDay.OrderBy(kv => kv.Key))
+                    if (day.Value == 0)
+                        currentGap++;
+                    else
                     {
-                        if (day.Value == 0)
-                            currentGap++;
-                        else
-                        {
-                            if (currentGap > DownloadGaps)
-                                DownloadGaps = currentGap;
-                            currentGap = 0;
-                        }
+                        if (currentGap > DownloadGaps)
+                            DownloadGaps = currentGap;
+                        currentGap = 0;
                     }
-                    if (currentGap > DownloadGaps)
-                        DownloadGaps = currentGap;
                 }
+                if (currentGap > DownloadGaps)
+                    DownloadGaps = currentGap;
 
-                // 7. ReelsPerSourceStdDev
                 ReelsPerSourceStdDev = 0;
                 if (ReelsDownloadedPerSource.Count > 0)
                 {
@@ -182,31 +168,21 @@ namespace Omnipotent.Services.MemeScraper.MemeScraper_Labs
                     ReelsPerSourceStdDev = Math.Sqrt(sumSq / ReelsDownloadedPerSource.Count);
                 }
 
-                // 8. PercentageOfSourcesWithRecentActivity (last 7 days)
                 PercentageOfSourcesWithRecentActivity = 0;
-                if (sources != null && reels != null && reels.Count > 0)
+                if (reels.Count > 0 && TotalInstagramSources > 0)
                 {
-                    DateTime threshold = DateTime.Now.AddDays(-7);
-                    int activeSources = sources.Count(s => reels.Any(r => r.OwnerUsername == s.Username && r.DateTimeReelDownloaded >= threshold));
-                    PercentageOfSourcesWithRecentActivity = (TotalInstagramSources > 0) ? (double)activeSources / TotalInstagramSources * 100.0 : 0;
+                    int activeSources = sources.Count(s => s.Username != null && recentOwners.Contains(s.Username));
+                    PercentageOfSourcesWithRecentActivity = (double)activeSources / TotalInstagramSources * 100.0;
                 }
 
-                // 9. ReelsWithMissingMetadata
-                //ReelsWithMissingMetadata = reels?.Where(r => string.IsNullOrWhiteSpace(r.Description) || string.IsNullOrWhiteSpace(r.VideoDownloadURL)).ToList() ?? new List<InstagramScrapeUtilities.InstagramReel>();
-
-                // 13. MostCommonDownloadDayOfWeek
                 MostCommonDownloadDayOfWeek = null;
                 if (MemesDownloadedPerDay.Count > 0)
                 {
-                    var dayOfWeekCounts = MemesDownloadedPerDay
+                    MostCommonDownloadDayOfWeek = MemesDownloadedPerDay
                         .GroupBy(kv => kv.Key.DayOfWeek)
-                        .ToDictionary(g => g.Key, g => g.Sum(kv => kv.Value));
-                    if (dayOfWeekCounts.Count > 0)
-                        MostCommonDownloadDayOfWeek = dayOfWeekCounts.OrderByDescending(kv => kv.Value).First().Key;
+                        .OrderByDescending(g => g.Sum(kv => kv.Value))
+                        .First().Key;
                 }
-
-                // ReelsWithNoViews (as a list)
-                ReelsWithNoViews = reels?.Where(r => r.ViewCount == 0).ToList() ?? new List<InstagramScrapeUtilities.InstagramReel>();
             }
         }
     }

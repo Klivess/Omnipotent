@@ -60,6 +60,7 @@ namespace Omnipotent.Services.OmniGram
 
         protected override async void ServiceMain()
         {
+            var stop = cancellationToken.Token; // before any await: a restart replaces the token source
             StartedUtc = DateTime.UtcNow;
             // Routes first: data-backed handlers wait (briefly) for startup instead of 404ing.
             _ = new OmniGramRoutes(this, injectedApi).RegisterAsync();
@@ -123,7 +124,7 @@ namespace Omnipotent.Services.OmniGram
                 {
                     StartupState = "disabled (OmniGram_Enabled = false)";
                 }
-                _ = Task.Run(SettingsLoopAsync);
+                _ = Task.Run(() => SettingsLoopAsync(stop));
                 var mediaTools = MediaTools;
                 _ = Task.Run(async () =>
                 {
@@ -181,16 +182,21 @@ namespace Omnipotent.Services.OmniGram
             }
         }
 
-        /// <summary>Picks up OmniSettings changes (kill switches, public URL) without a restart.</summary>
-        private async Task SettingsLoopAsync()
+        /// <summary>
+        /// Picks up OmniSettings changes (kill switches, public URL) without a restart. Ends when the service quits, or it
+        /// could start the engine of a stopped service and every restart would add another loop.
+        /// </summary>
+        private async Task SettingsLoopAsync(CancellationToken stop)
         {
-            while (true)
+            while (!stop.IsCancellationRequested)
             {
-                await Task.Delay(TimeSpan.FromSeconds(60));
+                try { await Task.Delay(TimeSpan.FromSeconds(60), stop); }
+                catch (OperationCanceledException) { return; }
                 try
                 {
                     bool wasEnabled = Enabled;
                     await RefreshSettingsAsync();
+                    if (stop.IsCancellationRequested) return;
                     if (Engine == null) continue;
                     if (Enabled && !wasEnabled)
                     {

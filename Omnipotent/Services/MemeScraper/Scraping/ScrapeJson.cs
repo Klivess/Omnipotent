@@ -199,6 +199,25 @@ namespace Omnipotent.Services.MemeScraper.Scraping
             return s.All(char.IsDigit) ? s : "";
         }
 
+        private const string ShortCodeAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+        /// <summary>
+        /// The numeric media id a public shortcode encodes (base 64, e.g. DbjOxmqpAbO → 3955069879184525006), for reels
+        /// whose page gave no pk/id; "" when it is not one (longer codes carry more than the id).
+        /// </summary>
+        public static string MediaIdFromShortCode(string? code)
+        {
+            if (string.IsNullOrEmpty(code) || code.Length > 11) return "";
+            UInt128 id = 0;
+            foreach (char c in code)
+            {
+                int digit = ShortCodeAlphabet.IndexOf(c);
+                if (digit < 0) return "";
+                id = id * 64u + (uint)digit;
+            }
+            return id == 0 ? "" : id.ToString();
+        }
+
         public static bool IsShortCode(string? code) =>
             !string.IsNullOrEmpty(code) && code.Length is >= 5 and <= 40 && code.All(c => char.IsLetterOrDigit(c) || c == '_' || c == '-');
     }

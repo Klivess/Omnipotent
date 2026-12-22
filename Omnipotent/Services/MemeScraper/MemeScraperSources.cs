@@ -60,6 +60,15 @@ namespace Omnipotent.Services.MemeScraper
             public int LastScrapeReelsDownloaded;
             public int LastScrapeDownloadFailures;
             public long TotalReelsDownloaded;
+            /// <summary>Shortcodes found but not downloaded yet (failed, or the scrape was cut off); retried by shortcode next scrape.</summary>
+            public Dictionary<string, PendingDownload>? PendingDownloadRetries;
+
+            public sealed class PendingDownload
+            {
+                /// <summary>Scrapes that really tried this reel; blocked or unreached ones don't count.</summary>
+                public int Tries;
+                public DateTime SinceUtc;
+            }
 
             public struct AccountTopHashtag
             {
@@ -78,7 +87,14 @@ namespace Omnipotent.Services.MemeScraper
 
         public async Task SaveNiche(Niche niche)
         {
-            string path = Path.Combine(OmniPaths.GetPath(OmniPaths.GlobalPaths.MemeScraperNichesDirectory), "Niche" + niche.NicheTagName + ".json");
+            string dir = Path.GetFullPath(OmniPaths.GetPath(OmniPaths.GlobalPaths.MemeScraperNichesDirectory));
+            string name = niche?.NicheTagName ?? "";
+            // The name comes from request bodies: it must stay one file inside the niches folder.
+            if (name.Trim().Length == 0 || name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 || name.IndexOfAny(new[] { '/', '\\' }) >= 0)
+                throw new ArgumentException($"“{name}” is not a usable niche name (no path characters).");
+            string path = Path.GetFullPath(Path.Combine(dir, "Niche" + name + ".json"));
+            if (!string.Equals(Path.GetDirectoryName(path), dir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar), StringComparison.OrdinalIgnoreCase))
+                throw new ArgumentException($"“{name}” is not a usable niche name (no path characters).");
             await parent.GetDataHandler().WriteToFile(path, JsonConvert.SerializeObject(niche, Formatting.Indented));
         }
 
@@ -151,10 +167,17 @@ namespace Omnipotent.Services.MemeScraper
                 return existing;
             }
 
-            using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(6));
-            var profile = await parent.instagramScrapeUtilities.FetchProfileAsync(username, timeout.Token);
+            // Behind any running scrape (one Chrome at a time), and the account is checked again under the gate below:
+            // two adds of the same handle (a double click) used to both register it.
+            var profile = await parent.FetchProfileExclusiveAsync(username, TimeSpan.FromMinutes(6));
 
-            var duplicate = InstagramSources.FirstOrDefault(s => s.AccountID == profile.AccountID);
+            var source = NewSource(username, profile, DownloadReels, DownloadPosts, Niches);
+            InstagramSource? duplicate;
+            lock (gate)
+            {
+                duplicate = instagramSources.FirstOrDefault(s => s.AccountID == profile.AccountID);
+                if (duplicate == null) instagramSources.Add(source);
+            }
             if (duplicate != null)
             {
                 // Same account under a new handle (renamed): keep one source, update the username.
@@ -172,7 +195,21 @@ namespace Omnipotent.Services.MemeScraper
                 return duplicate;
             }
 
-            InstagramSource source = new()
+            try
+            {
+                await SaveInstagramSource(source);
+            }
+            catch
+            {
+                lock (gate) instagramSources.Remove(source);
+                throw;
+            }
+            parent.WakeScheduler();
+            return source;
+        }
+
+        private static InstagramSource NewSource(string username, DiscoveredProfile profile, bool DownloadReels, bool DownloadPosts, List<Niche> Niches) =>
+            new()
             {
                 SourceID = Guid.NewGuid().ToString(),
                 Username = string.IsNullOrEmpty(profile.Username) ? username : profile.Username,
@@ -196,11 +233,6 @@ namespace Omnipotent.Services.MemeScraper
                 Niches = Niches,
                 NextScrapeDueUtc = DateTime.UtcNow.AddMinutes(2),
             };
-            await SaveInstagramSource(source);
-            lock (gate) instagramSources.Add(source);
-            parent.WakeScheduler();
-            return source;
-        }
 
         /// <summary>"@Name", "instagram.com/name/", "https://www.instagram.com/name/reels/" → "name".</summary>
         public static string NormalizeUsername(string? input)
@@ -224,16 +256,41 @@ namespace Omnipotent.Services.MemeScraper
             lock (gate) return instagramSources.FirstOrDefault(k => k.AccountID == id);
         }
 
-        public async Task DeleteInstagramSource(InstagramSource source, bool DeleteAssociatedMemes)
+        /// <summary>
+        /// True for a reel this source produced: by account id, which survives a rename, or by handle (any case) for reels
+        /// whose account id is missing or not a registered source. Same order as the dashboard: a handle another account
+        /// used to have must not claim that account's reels.
+        /// </summary>
+        /// <param name="otherAccountIds">Account ids of the other registered sources.</param>
+        public static bool IsReelOf(InstagramSource source, InstagramScrapeUtilities.InstagramReel reel, IReadOnlySet<string> otherAccountIds)
         {
-            if (source == null) return;
+            if (!string.IsNullOrEmpty(reel.OwnerID))
+            {
+                if (reel.OwnerID == source.AccountID) return true;
+                if (otherAccountIds.Contains(reel.OwnerID)) return false;
+            }
+            return !string.IsNullOrEmpty(source.Username) && string.Equals(reel.OwnerUsername, source.Username, StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary><see cref="IsReelOf"/> against the sources registered now.</summary>
+        public Func<InstagramScrapeUtilities.InstagramReel, bool> ReelsOf(InstagramSource source)
+        {
+            HashSet<string> others;
+            lock (gate) others = instagramSources.Select(s => s.AccountID).Where(id => !string.IsNullOrEmpty(id) && id != source.AccountID).ToHashSet();
+            return reel => IsReelOf(source, reel, others);
+        }
+
+        /// <summary>Removes the source; returns how many of its reels were deleted with it.</summary>
+        public async Task<int> DeleteInstagramSource(InstagramSource source, bool DeleteAssociatedMemes)
+        {
+            if (source == null) return 0;
             string filePath = Path.Combine(OmniPaths.GetPath(OmniPaths.GlobalPaths.MemeScraperInstagramSourcesDirectory), source.AccountID + ".json");
             lock (gate) instagramSources.RemoveAll(k => k.AccountID == source.AccountID);
             await parent.GetDataHandler().DeleteFile(filePath);
             if (DeleteAssociatedMemes)
             {
                 // Delete all associated memes
-                var removed = parent.mediaManager.RemoveReels(k => k.OwnerUsername == source.Username);
+                var removed = parent.mediaManager.RemoveReels(ReelsOf(source));
                 foreach (var meme in removed)
                 {
                     try
@@ -246,7 +303,9 @@ namespace Omnipotent.Services.MemeScraper
                         parent.ServiceLogError(e, $"Couldn't delete files for reel {meme.PostID}");
                     }
                 }
+                return removed.Count;
             }
+            return 0;
         }
     }
 }

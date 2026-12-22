@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Sockets;
 
 namespace Omnipotent.Services.MemeScraper.Scraping
 {
@@ -27,6 +28,10 @@ namespace Omnipotent.Services.MemeScraper.Scraping
                 AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate | DecompressionMethods.Brotli,
                 PooledConnectionLifetime = TimeSpan.FromMinutes(5),
                 ConnectTimeout = TimeSpan.FromSeconds(20),
+                // The URLs come from inflact's and Instagram's JSON. Every connection, each redirect hop included, may
+                // only reach a public address on the web ports, never this server or the home network.
+                ConnectCallback = ConnectToPublicAddressAsync,
+                UseProxy = false, // a proxy would make the check above apply to the proxy, not the video host
             };
             http = new HttpClient(handler) { Timeout = TimeSpan.FromMinutes(5) };
             http.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent",
@@ -129,6 +134,55 @@ namespace Omnipotent.Services.MemeScraper.Scraping
                 await target.WriteAsync(buffer.AsMemory(0, read), ct);
             }
             return total;
+        }
+
+        internal static async ValueTask<Stream> ConnectToPublicAddressAsync(SocketsHttpConnectionContext context, CancellationToken ct)
+        {
+            var endpoint = context.DnsEndPoint;
+            if (endpoint.Port is not (80 or 443)) throw new HttpRequestException($"refused port {endpoint.Port}");
+            var addresses = IPAddress.TryParse(endpoint.Host, out var literal)
+                ? new[] { literal }
+                : await Dns.GetHostAddressesAsync(endpoint.Host, ct);
+            var allowed = addresses.Where(IsPublicAddress).ToArray();
+            if (allowed.Length == 0) throw new HttpRequestException("refused: not a public address");
+            var socket = new Socket(SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+            try
+            {
+                await socket.ConnectAsync(allowed, endpoint.Port, ct);
+                return new NetworkStream(socket, ownsSocket: true);
+            }
+            catch
+            {
+                socket.Dispose();
+                throw;
+            }
+        }
+
+        /// <summary>False for loopback, private, link-local, carrier-grade NAT, multicast and reserved addresses.</summary>
+        internal static bool IsPublicAddress(IPAddress address)
+        {
+            if (address.IsIPv4MappedToIPv6) address = address.MapToIPv4();
+            if (IPAddress.IsLoopback(address)) return false;
+            if (address.AddressFamily == AddressFamily.InterNetwork)
+            {
+                var b = address.GetAddressBytes();
+                return !(b[0] == 0 || b[0] == 10 || b[0] == 127
+                         || (b[0] == 100 && b[1] >= 64 && b[1] <= 127)
+                         || (b[0] == 169 && b[1] == 254)
+                         || (b[0] == 172 && b[1] >= 16 && b[1] <= 31)
+                         || (b[0] == 192 && b[1] == 168)
+                         || (b[0] == 192 && b[1] == 0 && b[2] == 0)
+                         || (b[0] == 198 && (b[1] == 18 || b[1] == 19))
+                         || b[0] >= 224);
+            }
+            if (address.AddressFamily == AddressFamily.InterNetworkV6)
+            {
+                if (address.Equals(IPAddress.IPv6Any) || address.IsIPv6LinkLocal || address.IsIPv6SiteLocal || address.IsIPv6Multicast) return false;
+                var b = address.GetAddressBytes();
+                if ((b[0] & 0xFE) == 0xFC) return false; // unique local fc00::/7
+                return true;
+            }
+            return false;
         }
 
         private static string Host(string url) => Uri.TryCreate(url, UriKind.Absolute, out var u) ? u.Host : "?";

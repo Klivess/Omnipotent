@@ -26,6 +26,9 @@ namespace Omnipotent.Services.MemeScraper
 
         public const int FailuresBeforeBench = 3;
         public static readonly TimeSpan BenchDuration = TimeSpan.FromHours(6);
+        /// <summary>Scrapes in a row (any source) where inflact listed nothing and instagram could not check it.</summary>
+        public const int UnconfirmedEmptiesBeforeFailure = 3;
+        private int unconfirmedEmptyStreak;
 
         public InstagramScrapeUtilities(MemeScraper parent) : this(parent, new SeleniumManagerBrowserFactory(parent)) { }
 
@@ -180,6 +183,7 @@ namespace Omnipotent.Services.MemeScraper
                     RecordSuccess(provider.Name);
                     outcome.Attempts.Add(note);
                     outcome.SucceededVia ??= provider.Name;
+                    if (provider == primary) Interlocked.Exchange(ref unconfirmedEmptyStreak, 0);
                     if (result.Reels.Count > 0) break;
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -214,12 +218,30 @@ namespace Omnipotent.Services.MemeScraper
             {
                 if (merged.Count > 0 && outcome.SucceededVia == fallback.Name)
                 {
+                    Interlocked.Exchange(ref unconfirmedEmptyStreak, 0);
                     RecordFailure(primary.Name, $"returned no reels for {username} while {fallback.Name} found {merged.Count}");
+                }
+                else if (outcome.SucceededVia == fallback.Name)
+                {
+                    // Instagram confirmed the account has no reels.
+                    Interlocked.Exchange(ref unconfirmedEmptyStreak, 0);
+                    RecordSuccess(primary.Name);
                 }
                 else
                 {
-                    RecordSuccess(primary.Name);
-                    outcome.SucceededVia ??= primary.Name;
+                    // Instagram failed or was benched, so nothing confirms the empty list. Once is a quiet account; several
+                    // in a row across sources is inflact silently returning nothing, which must fail and alert, not pass as "ok, 0 reels".
+                    int streak = Interlocked.Increment(ref unconfirmedEmptyStreak);
+                    if (streak >= UnconfirmedEmptiesBeforeFailure)
+                    {
+                        RecordFailure(primary.Name, $"returned no reels for {streak} scrapes in a row and {fallback.Name} could not confirm any of them");
+                        outcome.Attempts.Add($"{primary.Name}'s empty answer counted as a failure: {streak} unconfirmed empty scrapes in a row");
+                    }
+                    else
+                    {
+                        outcome.Attempts.Add($"{primary.Name}'s empty answer is unconfirmed ({fallback.Name} could not check it)");
+                        outcome.SucceededVia ??= primary.Name;
+                    }
                 }
             }
 
@@ -232,8 +254,8 @@ namespace Omnipotent.Services.MemeScraper
         }
 
         /// <summary>Fresh video URLs for reels whose stored URLs no longer download (signed CDN URLs expire).</summary>
-        public Task<Dictionary<string, DiscoveredReel>> ResolveFreshVideoUrlsAsync(IReadOnlyCollection<string> shortCodes, CancellationToken ct) =>
-            resolver?.ResolveAsync(shortCodes, ct) ?? Task.FromResult(new Dictionary<string, DiscoveredReel>());
+        public Task<ReelResolution> ResolveFreshVideoUrlsAsync(IReadOnlyCollection<string> shortCodes, CancellationToken ct) =>
+            resolver?.ResolveAsync(shortCodes, ct) ?? Task.FromResult(new ReelResolution());
 
         /// <summary>Account facts for a new source: inflact first, then Instagram's own profile page.</summary>
         public async Task<DiscoveredProfile> FetchProfileAsync(string username, CancellationToken ct)
