@@ -248,7 +248,8 @@ namespace Omnipotent.Services.OmniTrader.Agent
             if (compiled == null) return new { Ok = false, Errors = errors };
             var iv = CandleClock.Parse(interval) ?? TimeInterval.OneDay;
             var candles = await trader.MarketData.GetHistoricalCandlesAsync(symbol, iv, Math.Max(300, compiled.Lookback + 50));
-            var values = compiled.Evaluate(new FormulaContext { Bars = BarSeries.From(candles), External = s => ExternalBars(s, iv) });
+            var external = await ExternalBarsAsync(compiled.ExternalSymbols, iv);
+            var values = compiled.Evaluate(new FormulaContext { Bars = BarSeries.From(candles), External = s => external.GetValueOrDefault(s) });
             return new
             {
                 Ok = true, compiled.IsBoolean, compiled.Lookback, Bars = candles.Count,
@@ -256,10 +257,16 @@ namespace Omnipotent.Services.OmniTrader.Agent
             };
         }
 
-        private BarSeries? ExternalBars(string symbol, TimeInterval interval)
+        /// <summary>The other symbols a formula reads, fetched before it is evaluated: evaluation is
+        /// synchronous and must not wait on the network.</summary>
+        private async Task<Dictionary<string, BarSeries?>> ExternalBarsAsync(IEnumerable<string> symbols, TimeInterval interval)
         {
-            var bars = trader.MarketData.GetHistoricalCandlesAsync(symbol, interval, 600).GetAwaiter().GetResult();
-            return bars.Count == 0 ? null : BarSeries.From(bars);
+            var fetched = await Task.WhenAll(symbols.Distinct(StringComparer.OrdinalIgnoreCase).Select(async symbol =>
+            {
+                var bars = await trader.MarketData.GetHistoricalCandlesAsync(symbol, interval, 600);
+                return (symbol, series: bars.Count == 0 ? null : BarSeries.From(bars));
+            }));
+            return fetched.ToDictionary(x => x.symbol, x => x.series, StringComparer.OrdinalIgnoreCase);
         }
 
         private static StudioDraft Draft(string kind, string definition)

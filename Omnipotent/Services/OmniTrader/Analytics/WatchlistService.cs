@@ -54,6 +54,9 @@ namespace Omnipotent.Services.OmniTrader.Analytics
         private readonly WatchlistRepository repo;
         private readonly InstrumentMaster instruments;
         private readonly MarketDataRouter marketData;
+        /// <summary>Held across every read-then-write of a list. A list is stored as one document, so
+        /// two overlapping changes would otherwise each save a copy missing the other's.</summary>
+        private readonly SemaphoreSlim writeLock = new(1, 1);
 
         public WatchlistService(WatchlistRepository repo, InstrumentMaster instruments, MarketDataRouter marketData)
         {
@@ -63,8 +66,20 @@ namespace Omnipotent.Services.OmniTrader.Analytics
         }
 
         public Task<List<Watchlist>> ListAsync(CancellationToken ct = default) => repo.ListAsync(ct);
-        public Task SaveAsync(Watchlist watchlist, CancellationToken ct = default) => repo.UpsertAsync(watchlist, ct);
-        public Task DeleteAsync(string id, CancellationToken ct = default) => repo.DeleteAsync(id, ct);
+
+        public async Task SaveAsync(Watchlist watchlist, CancellationToken ct = default)
+        {
+            await writeLock.WaitAsync(ct);
+            try { await repo.UpsertAsync(watchlist, ct); }
+            finally { writeLock.Release(); }
+        }
+
+        public async Task DeleteAsync(string id, CancellationToken ct = default)
+        {
+            await writeLock.WaitAsync(ct);
+            try { await repo.DeleteAsync(id, ct); }
+            finally { writeLock.Release(); }
+        }
 
         /// <summary>
         /// Add or remove one instrument, read-modify-write on the server. Returns the saved list, or
@@ -73,6 +88,14 @@ namespace Omnipotent.Services.OmniTrader.Analytics
         /// </summary>
         public async Task<Watchlist?> ToggleInstrumentAsync(string? watchlistId, string instrumentId,
             bool remove, CancellationToken ct = default)
+        {
+            await writeLock.WaitAsync(ct);
+            try { return await ToggleInstrumentLockedAsync(watchlistId, instrumentId, remove, ct); }
+            finally { writeLock.Release(); }
+        }
+
+        private async Task<Watchlist?> ToggleInstrumentLockedAsync(string? watchlistId, string instrumentId,
+            bool remove, CancellationToken ct)
         {
             var lists = await repo.ListAsync(ct);
             var target = string.IsNullOrWhiteSpace(watchlistId)
@@ -147,11 +170,7 @@ namespace Omnipotent.Services.OmniTrader.Analytics
 
                 // Closed bars plus the forming one: a watchlist row is a live reading, not last bar's close.
                 IReadOnlyList<OHLCCandle> candles;
-                try
-                {
-                    var fetch = await marketData.GetChartCandlesAsync(engineSymbol, interval, 250);
-                    candles = fetch.Forming is { } forming ? fetch.Closed.Append(forming).ToList() : fetch.Closed;
-                }
+                try { candles = await LiveCandlesAsync(engineSymbol, interval, 250); }
                 catch { candles = Array.Empty<OHLCCandle>(); }
 
                 if (candles.Count == 0)
@@ -170,12 +189,14 @@ namespace Omnipotent.Services.OmniTrader.Analytics
                 // The bar's own stamp, plus the cadence it arrives at. Without the cadence an hourly
                 // series was measured against a 15-minute threshold and every instrument on the page
                 // was permanently "stale" — which the risk engine treats as a hard block.
+                bool continuous = TradesContinuously(instrument?.AssetClass, engineSymbol);
                 instruments.NoteDataUpdate(instrument?.Id ?? instrumentId, "market-data-router",
                     dataUtc: candles[^1].Timestamp,
                     cadence: TimeSpan.FromMinutes((int)interval),
-                    continuousMarket: TradesContinuously(instrument?.AssetClass, engineSymbol));
+                    continuousMarket: continuous);
 
-                var regime = MarketAnalytics.ClassifyRegime(candles);
+                double barsPerYear = CandleClock.BarsPerYear(interval, continuous);
+                var regime = MarketAnalytics.ClassifyRegime(candles, barsPerYear: barsPerYear);
                 var breakout = MarketAnalytics.AnalyseBreakout(candles);
                 var liquidity = MarketAnalytics.AnalyseLiquidity(candles);
 
@@ -187,11 +208,18 @@ namespace Omnipotent.Services.OmniTrader.Analytics
                     {
                         [interval.ToString()] = candles,
                         [HigherTimeframe(interval).ToString()] = higher
-                    }).Score;
+                    }, continuousMarket: continuous).Score;
                 }
                 catch { }
 
-                decimal change24h = ComputeChange(candles, BarsPerDay(interval));
+                decimal change24h = 0m;
+                try
+                {
+                    var changeInterval = ChangeInterval(interval);
+                    change24h = ChangeOver24Hours(changeInterval == interval
+                        ? candles : await LiveCandlesAsync(engineSymbol, changeInterval, 100));
+                }
+                catch { }
                 var freshness = instruments.GetFreshness(instrument?.Id ?? instrumentId);
 
                 return new MarketRow
@@ -203,7 +231,7 @@ namespace Omnipotent.Services.OmniTrader.Analytics
                     ChangePercent24h = change24h,
                     Regime = regime.Regime,
                     RegimeConfidence = regime.Confidence,
-                    MomentumScore = MarketAnalytics.MomentumScore(candles),
+                    MomentumScore = MarketAnalytics.MomentumScore(candles, barsPerYear: barsPerYear),
                     BreakoutDirection = breakout.Direction,
                     BreakoutQuality = breakout.Quality,
                     AlignmentScore = alignment,
@@ -219,6 +247,13 @@ namespace Omnipotent.Services.OmniTrader.Analytics
                     Spark = Downsample(candles.Select(c => c.Close).ToList(), 48)
                 };
             }
+        }
+
+        /// <summary>Closed bars plus the forming one.</summary>
+        private async Task<IReadOnlyList<OHLCCandle>> LiveCandlesAsync(string engineSymbol, TimeInterval interval, int count)
+        {
+            var fetch = await marketData.GetChartCandlesAsync(engineSymbol, interval, count);
+            return fetch.Forming is { } forming ? fetch.Closed.Append(forming).ToList() : fetch.Closed;
         }
 
         /// <summary>Breadth over an evaluated set — the participation measure for the Markets page.</summary>
@@ -272,16 +307,30 @@ namespace Omnipotent.Services.OmniTrader.Analytics
             return output;
         }
 
-        private static decimal ComputeChange(IReadOnlyList<OHLCCandle> candles, int bars)
+        /// <summary>
+        /// The latest price against the bar 24 hours before it, or the last one before that when the
+        /// market was shut. Found by time, never by counting bars: a session market has far fewer of
+        /// them in a day than a 24/7 one. A series with less than a day of history is measured from
+        /// its first bar.
+        /// </summary>
+        internal static decimal ChangeOver24Hours(IReadOnlyList<OHLCCandle> candles)
         {
             if (candles.Count < 2) return 0m;
-            int index = Math.Max(0, candles.Count - 1 - bars);
+            DateTime cutoff = candles[^1].Timestamp.AddHours(-24);
+            int index = candles.Count - 2;
+            while (index > 0 && candles[index].Timestamp > cutoff) index--;
             decimal from = candles[index].Close;
             return from <= 0m ? 0m : (candles[^1].Close - from) / from * 100m;
         }
 
-        private static int BarsPerDay(TimeInterval interval)
-            => Math.Max(1, 1440 / (int)interval);
+        /// <summary>The bars to read the 24-hour change from. A row's own bars serve unless they are
+        /// wider than a day, or so narrow that 250 of them do not reach back that far.</summary>
+        internal static TimeInterval ChangeInterval(TimeInterval interval) => interval switch
+        {
+            TimeInterval.OneMinute or TimeInterval.FiveMinute => TimeInterval.OneHour,
+            TimeInterval.OneWeek or TimeInterval.OneMonth => TimeInterval.OneDay,
+            _ => interval
+        };
 
         /// <summary>
         /// Whether this market produces bars around the clock. Crypto does; an exchange listing stops

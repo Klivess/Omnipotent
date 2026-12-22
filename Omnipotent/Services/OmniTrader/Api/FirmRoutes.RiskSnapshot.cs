@@ -19,14 +19,23 @@ namespace Omnipotent.Services.OmniTrader.Api
         }
 
         private string? GetRiskSnapshot() => riskWorker?.GetBody(DateTime.UtcNow);
-        private void NotifyRiskMutation() => riskWorker?.RequestRefresh();
+
+        /// <summary>A control, limit or position was just changed by hand: rebuild both pages that show
+        /// it, from a valuation read after the change.</summary>
+        private void NotifyRiskMutation()
+        {
+            sharedPortfolio.Invalidate();
+            riskWorker?.RequestRefresh();
+            RequestOverviewRefresh();
+        }
 
         private async Task<SnapshotBuild> BuildRiskSnapshotAsync(CancellationToken cancellationToken)
         {
             // The valuation can wait on several venues. Report when that observation began,
             // rather than making its figures look newer than the underlying account reads.
-            DateTime observedFromUtc = DateTime.UtcNow;
-            var state = await Firm.Portfolio.BuildRiskStateAsync(cancellationToken);
+            var view = await sharedPortfolio.GetAsync(Firm.Portfolio.BuildAsync, cancellationToken);
+            DateTime observedFromUtc = view.AsOfUtc;
+            var state = await Firm.Portfolio.BuildRiskStateAsync(view, cancellationToken);
             var operations = await Firm.Orders.BuildOperationalStateAsync(null, cancellationToken);
             var decisions = await Firm.RiskRepo.ListRecentAsync(50, cancellationToken);
             cancellationToken.ThrowIfCancellationRequested();
