@@ -147,14 +147,28 @@ namespace Omnipotent.Services.OmniTumblr.Engine
             }
         }
 
-        /// <summary>Refreshes one blog now (info, posts, notes, activity) — the "refresh" button.</summary>
+        /// <summary>
+        /// Refreshes one blog now (info, posts, notes, activity) — the "refresh" button. Like the scheduled jobs, each asks the
+        /// edge gate first: while Tumblr's edge refuses this server a job is skipped (it keeps its schedule) rather than sent into the block.
+        /// </summary>
         public async Task SyncBlogNowAsync(string blogId, CancellationToken ct)
         {
             string? connectionId = store.Read(s => s.Blog(blogId)?.ConnectionId);
-            if (connectionId != null) await RunJobAsync(new Job("user:" + connectionId, JobKind.UserInfo, connectionId, 0), ct);
+            var jobs = new List<Job>();
+            if (connectionId != null) jobs.Add(new Job("user:" + connectionId, JobKind.UserInfo, connectionId, 0));
             foreach (var kind in new[] { JobKind.BlogInfo, JobKind.Posts, JobKind.Notes, JobKind.Activity })
-                await RunJobAsync(new Job(JobKey(kind, blogId), kind, blogId, 1), ct);
-            if (tagResearch != null) await RunJobAsync(new Job(JobKey(JobKind.Tags, blogId), JobKind.Tags, blogId, 1), ct);
+                jobs.Add(new Job(JobKey(kind, blogId), kind, blogId, 1));
+            if (tagResearch != null) jobs.Add(new Job(JobKey(JobKind.Tags, blogId), JobKind.Tags, blogId, 1));
+            foreach (var job in jobs)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (!edgeGate.TryEnter(out _))
+                {
+                    lastErrors[job.Key] = "Tumblr is refusing this server's requests; this part waits for the block to lift.";
+                    continue;
+                }
+                await RunJobAsync(job, ct);
+            }
         }
 
         /// <summary>Makes a blog's or connection's jobs due immediately (after adding a blog, reconnecting…).</summary>
