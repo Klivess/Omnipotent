@@ -38,16 +38,21 @@ namespace Omnipotent.Services.OmniTrader.Risk
         public sealed class Change
         {
             internal string IntentId { get; init; } = "";
-            /// <summary>What the order adds, and what that is worth in the reporting currency; negative for a close.</summary>
-            internal decimal Quantity { get; init; }
-            internal decimal Notional { get; init; }
+            /// <summary>What one unit of the order is worth in the reporting currency.</summary>
+            internal decimal UnitValue { get; init; }
+            /// <summary>How much of the order closes what its session held, which fills first.</summary>
+            internal decimal Closing { get; init; }
+            /// <summary>What a close took off, instead of the figures above.</summary>
+            internal decimal Freed { get; init; }
             /// <summary>Null while the order is on its way.</summary>
             internal DateTime? AnsweredUtc { get; set; }
             internal string? ExchangeOrderId { get; set; }
-            /// <summary>How much of <see cref="Quantity"/> the last reading does not have.</summary>
-            internal decimal Remaining { get; set; }
+            /// <summary>How much of the order fills in the end, and how much of that the last reading has.</summary>
+            internal decimal Fills { get; set; }
             internal decimal FilledAtReading { get; set; }
-            internal decimal Counted => Quantity == 0m ? Notional : Notional * Remaining / Quantity;
+            // What the session is left holding once this much has filled, long or short.
+            private decimal HeldAfter(decimal filled) => Math.Abs(Closing - filled);
+            internal decimal Counted => Freed > 0m ? -Freed : UnitValue * Math.Max(0m, HeldAfter(Fills) - HeldAfter(FilledAtReading));
         }
 
         private sealed record Reading(RiskPortfolioState Portfolio, DateTime TakenUtc,
@@ -86,11 +91,11 @@ namespace Omnipotent.Services.OmniTrader.Risk
                 changes.RemoveAll(c =>
                 {
                     // Closes: the positions may have been read after one, so none is taken off twice.
-                    if (c.Notional < 0m) return true;
+                    if (c.Freed > 0m) return true;
                     if (kraken.Working.FirstOrDefault(o => IsOrder(o, c)) is { } working)
                     {
-                        c.FilledAtReading = working.FilledQuantity;
-                        c.Remaining = Math.Min(c.Quantity, Math.Max(0m, working.Quantity - working.FilledQuantity));
+                        c.Fills = Math.Min(c.Fills, working.Quantity);
+                        c.FilledAtReading = Math.Min(c.Fills, working.FilledQuantity);
                         return false;
                     }
                     if (c.AnsweredUtc is not { } answered || answered >= kraken.StartedUtc) return false;
@@ -142,29 +147,31 @@ namespace Omnipotent.Services.OmniTrader.Risk
         }
 
         /// <summary>
-        /// Admit an order that adds <paramref name="addedQuantity"/> to what its session holds, or say why
-        /// not. The caller reports what became of an admitted order with <see cref="Answered"/>.
+        /// Admit an order that adds to what its session holds, or say why not. The first
+        /// <paramref name="closingQuantity"/> of it closes the session's position, so for one that turns the
+        /// position over only the net increase is charged. The caller reports what became of an admitted order
+        /// with <see cref="Answered"/>.
         /// </summary>
-        public async Task<(Change? Admitted, string? Refusal)> AdmitAsync(OrderRequest request, decimal addedQuantity, CancellationToken ct = default)
+        public async Task<(Change? Admitted, string? Refusal)> AdmitAsync(OrderRequest request, decimal closingQuantity, CancellationToken ct = default)
         {
-            if (addedQuantity <= 0m) return (null, null);
+            if (request.Qty <= closingQuantity) return (null, null);
             string? refusal = null;
             while (refusal == null)
             {
                 Reading? current = null;
-                decimal? notional = null, beyond = null;
+                decimal? unitValue = null, beyond = null;
                 string why = "";
                 try
                 {
                     current = await CurrentAsync(ct);
                     if (current != null)
                     {
-                        notional = await NotionalAsync(request, addedQuantity, current.Portfolio, ct);
+                        unitValue = await NotionalAsync(request, 1m, current.Portfolio, ct);
                         beyond = await BeyondAsync(current, ct);
                     }
                 }
                 catch (Exception ex) when (!ct.IsCancellationRequested) { why = $" ({ex.Message})"; }
-                if (current == null || notional == null || beyond == null)
+                if (current == null || unitValue == null || beyond == null)
                     return (null, "the firm's exposure cannot be measured right now, so its limits cannot be checked" + why);
 
                 lock (sync)
@@ -174,12 +181,12 @@ namespace Omnipotent.Services.OmniTrader.Risk
                     var cap = limits();
                     decimal atVenue = current.Portfolio.ExposureByVenue.GetValueOrDefault(VenueId.Kraken);
                     // Closes make no more room than there was exposure at Kraken.
-                    decimal more = Math.Max(-atVenue, beyond.Value + changes.Sum(c => c.Counted)) + notional.Value;
+                    var change = new Change { IntentId = request.IntentId, Closing = closingQuantity, Fills = request.Qty, UnitValue = unitValue.Value };
+                    decimal more = Math.Max(-atVenue, beyond.Value + changes.Sum(c => c.Counted)) + change.Counted;
                     decimal gross = current.Portfolio.GrossExposure + more;
                     decimal venue = atVenue + more;
                     if (gross <= cap.MaxGrossExposure && venue <= cap.MaxVenueExposure)
                     {
-                        var change = new Change { IntentId = request.IntentId, Quantity = addedQuantity, Remaining = addedQuantity, Notional = notional.Value };
                         changes.Add(change);
                         return (change, null);
                     }
@@ -188,7 +195,7 @@ namespace Omnipotent.Services.OmniTrader.Risk
                         : $"exposure at Kraken would reach {venue:F2} (firm limit {cap.MaxVenueExposure:F2})";
                 }
             }
-            if (onRefused != null) try { await onRefused($"{request.Side} {addedQuantity:0.########} {request.Symbol}: {refusal}"); } catch { }
+            if (onRefused != null) try { await onRefused($"{request.Side} {request.Qty - closingQuantity:0.########} {request.Symbol}: {refusal}"); } catch { }
             return (null, refusal);
         }
 
@@ -215,7 +222,7 @@ namespace Omnipotent.Services.OmniTrader.Risk
         {
             lock (sync)
                 foreach (var c in changes.Where(c => c.ExchangeOrderId == exchangeOrderId))
-                    c.Remaining = Math.Min(c.Remaining, Math.Max(0m, filledQuantity - c.FilledAtReading));
+                    c.Fills = Math.Min(c.Fills, Math.Max(filledQuantity, c.FilledAtReading));
         }
 
         /// <summary>A market order that closed exposure makes room at once. A resting stop or limit has not
@@ -231,7 +238,7 @@ namespace Omnipotent.Services.OmniTrader.Risk
             {
                 if (await NotionalAsync(request, request.Qty, current.Portfolio, ct) is { } notional)
                     lock (sync)
-                        if (ReferenceEquals(last, current)) changes.Add(new Change { IntentId = request.IntentId, Notional = -notional });
+                        if (ReferenceEquals(last, current)) changes.Add(new Change { IntentId = request.IntentId, Freed = notional });
             }
             catch (Exception) { /* the next reading shows it */ }
         }

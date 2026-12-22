@@ -137,6 +137,16 @@ namespace Omnipotent.Services.OmniTrader.Ledger
         public decimal Notional => Math.Abs(Quantity) * (MarkPrice ?? AveragePrice);
         public decimal SignedNotional => Quantity * (MarkPrice ?? AveragePrice);
         public decimal UnrealizedPnL => MarkPrice is > 0m ? (MarkPrice.Value - AveragePrice) * Quantity : 0m;
+        /// <summary>Signed quantity an order may close. See <see cref="ClosableOf"/>.</summary>
+        internal decimal Closable => ClosableOf(Quantity, VenueQuantity);
+
+        /// <summary>The smaller of the book's and the venue's quantity, and nothing when they are on opposite
+        /// sides, so that a disagreement never lets a close open the other way.</summary>
+        internal static decimal ClosableOf(decimal book, decimal? atVenue)
+            => atVenue is not { } venue ? book
+             : Math.Sign(venue) != Math.Sign(book) ? 0m
+             : Math.Sign(book) * Math.Min(Math.Abs(book), Math.Abs(venue));
+
         public bool Disagrees => VenueQuantity.HasValue && Math.Abs(VenueQuantity.Value - Quantity) > 0.00000001m;
     }
 

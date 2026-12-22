@@ -14,6 +14,10 @@ using Omnipotent.Tests.AuditFixes.P010_OmniTrader;
 
 namespace Omnipotent.Tests.AuditFixes.R04_FirmCore
 {
+    /// <summary>The gate is one per process, and every test that arms a live session asks it.</summary>
+    [CollectionDefinition("LiveOrderGate", DisableParallelization = true)]
+    public sealed class LiveOrderGateCollection { }
+
     /// <summary>I0367: what the firm's limits and stops do to the strategy engine's live sessions.</summary>
     [Collection("LiveOrderGate")]
     public sealed class SessionLimitsTests : IDisposable
@@ -136,6 +140,92 @@ namespace Omnipotent.Tests.AuditFixes.R04_FirmCore
             guard.Observe(Firm(), run, new[] { Margin(1m) }); // 50
             Assert.Equal(OrderStatus.Rejected, (await SendAsync(OrderSide.Buy, 4m)).Status);
             Assert.Equal(OrderStatus.Open, (await SendAsync(OrderSide.Buy, 3m)).Status);
+        }
+
+        [Fact]
+        public async Task AFlipIsChargedForItsNetIncrease()
+        {
+            guard.Observe(Firm(), KrakenRead(), NoMargin);
+            Assert.Equal(OrderStatus.Open, (await SendAsync(OrderSide.Buy, 11m, leverage: 3m)).Status); // 950
+            held = 11m;
+
+            // Eleven long to eleven short: as much is held after it as before.
+            var flip = await SendAsync(OrderSide.Sell, 22m, leverage: 3m);
+            Assert.Equal((OrderStatus.Open, 22m), (flip.Status, flip.Request.Qty));
+            held = -11m;
+            Assert.Equal(OrderStatus.Rejected, (await SendAsync(OrderSide.Sell, 2m, leverage: 3m)).Status);
+
+            // One to thirteen long adds two, which is over: only the close goes, without its stop.
+            var cut = await router.PlaceOrderAsync("dep", new OrderRequest
+            {
+                IntentId = "flip", Side = OrderSide.Buy, Type = OrderType.Market, Symbol = "BTCUSDT", Qty = 24m, Leverage = 3m, StopLossPrice = 90m
+            });
+            Assert.Equal(OrderStatus.Open, cut.Status);
+            Assert.Equal((11m, (decimal?)null, "flip"), (cut.Request.Qty, cut.Request.StopLossPrice, cut.Request.IntentId));
+            Assert.Contains("firm limit", cut.Error);
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ACloseOnItsWayIsNotClosedTwice(bool safeMode)
+        {
+            limits.MaxVenueExposure = 430m; // 30 of room, 0.6 of a unit
+            guard.Observe(Firm(), KrakenRead(), NoMargin);
+            held = -1m;
+            if (safeMode) controls.EnterSafeMode("breach", "risk-engine", automatic: true);
+
+            venue.FillMarketsAt = null;
+            var close = await SendAsync(OrderSide.Buy, 1m);
+            Assert.Equal(OrderStatus.Open, close.Status);
+            var second = await SendAsync(OrderSide.Buy, 0.9m);
+            if (safeMode)
+            {
+                Assert.Equal(OrderStatus.Rejected, second.Status);
+                Assert.Contains("breach", second.Error);
+            }
+            else
+            {
+                // It opens 45, and the close made room for 50 more: it is counted, so a third has 25 left.
+                Assert.Equal(OrderStatus.Open, second.Status);
+                Assert.Equal(OrderStatus.Rejected, (await SendAsync(OrderSide.Buy, 0.9m)).Status);
+            }
+
+            // Booked: the next short can be closed again.
+            controls.ExitSafeMode("klives");
+            held = 0m;
+            await SendAsync(OrderSide.Buy, 0.01m);
+            held = -1m;
+            controls.EnterSafeMode("breach", "risk-engine", automatic: true);
+            Assert.Equal(OrderStatus.Open, (await SendAsync(OrderSide.Buy, 1m)).Status);
+        }
+
+        [Fact]
+        public async Task ACloseThatIsRefused_CanBeSentAgain()
+        {
+            guard.Observe(Firm(), KrakenRead(), NoMargin);
+            held = 1m;
+            controls.EnterSafeMode("breach", "risk-engine", automatic: true);
+            var refusing = new RefusingRouter();
+            var gate = new FirmGatedOrderRouter(refusing, () => controls, _ => _ => held);
+            for (int i = 0; i < 2; i++)
+                await gate.PlaceOrderAsync("dep", Order(OrderSide.Sell));
+            Assert.Equal(2, refusing.Asked);
+        }
+
+        private sealed class RefusingRouter : IOrderRouter
+        {
+            public int Asked;
+            public Task<OrderIntent> PlaceOrderAsync(string deploymentId, OrderRequest request, CancellationToken ct = default)
+            {
+                Asked++;
+                return Task.FromResult(new OrderIntent
+                {
+                    Id = request.IntentId, IntentId = request.IntentId, DeploymentId = deploymentId, Request = request,
+                    Status = OrderStatus.Rejected, PlacedUtc = DateTime.UtcNow
+                });
+            }
+            public Task CancelOrderAsync(OrderIntent intent, CancellationToken ct = default) => Task.CompletedTask;
         }
 
         [Fact]
@@ -268,6 +358,27 @@ namespace Omnipotent.Tests.AuditFixes.R04_FirmCore
             controls.ExitSafeMode("risk-engine");
             Assert.NotEqual(OrderStatus.Rejected, (await strategy.Host.SubmitOrderAsync(Order(OrderSide.Buy))).Status);
             Assert.True(session.IsArmed);
+        }
+
+        [Fact]
+        public async Task AFlipDuringAutomaticSafeMode_ClosesAndOpensNothing()
+        {
+            var (session, strategy) = await SessionAsync();
+            await BuyAsync(session, strategy);
+            controls.EnterSafeMode("firm drawdown", "risk-engine", automatic: true);
+
+            var flip = await strategy.Host.SubmitOrderAsync(new OrderRequest
+            {
+                IntentId = Guid.NewGuid().ToString("N"), Side = OrderSide.Sell, Type = OrderType.Market, Symbol = "BTCUSDT", Qty = 2m, StopLossPrice = 120m
+            });
+            Assert.NotEqual(OrderStatus.Rejected, flip.Status);
+            Assert.Contains("firm drawdown", flip.Error);
+            await session.ReconcileFillsAsync(CancellationToken.None);
+            Assert.Null(session.GetPosition());
+            Assert.True(session.IsArmed);
+
+            // Flat now, so the same order opens only.
+            Assert.Equal(OrderStatus.Rejected, (await strategy.Host.SubmitOrderAsync(Order(OrderSide.Sell))).Status);
         }
 
         [Theory]

@@ -612,14 +612,10 @@ namespace Omnipotent.Services.OmniTrader.Portfolio
             foreach (var line in view.Lines)
                 byVenue[line.Venue] = (byVenue.TryGetValue(line.Venue, out var v) ? v : 0m) + line.Notional;
 
-            // What an order closes is measured against the smaller of the book's and the venue's
-            // quantity, so a disagreement never lets a "reduce" open the other way.
             var held = new Dictionary<string, decimal>(StringComparer.OrdinalIgnoreCase);
             foreach (var line in view.Lines)
             {
-                decimal qty = line.Quantity;
-                if (line.VenueQuantity is { } venueQty)
-                    qty = Math.Sign(venueQty) != Math.Sign(qty) ? 0m : Math.Sign(qty) * Math.Min(Math.Abs(qty), Math.Abs(venueQty));
+                decimal qty = FirmPosition.ClosableOf(line.Quantity, line.VenueQuantity);
                 string key = RiskPortfolioState.PositionKey(line.InstrumentId, line.Venue, line.Environment);
                 held[key] = (held.TryGetValue(key, out var h) ? h : 0m) + qty;
             }

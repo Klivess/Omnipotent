@@ -742,7 +742,9 @@ when it is sent. For live sessions:
 - **A kill switch, or safe mode set by hand,** disarms the sessions it covers; they stay disarmed until
   armed again. Stops resting at Kraken stay, but the strategy's own exits no longer go out, so a session that
   still holds something raises an alert naming the deployment and what it holds.
-- **Firm gross and Kraken exposure limits** cover session orders that add exposure
+- **An order that turns a position over** sends only the part that closes it when a limit, or a safe mode a
+  check tripped, refuses the rest. A close already sent and not booked yet is not closed again.
+- **Firm gross and Kraken exposure limits** cover session orders that add exposure, by the net increase
   (`Risk/SessionExposureGuard.cs`; setting `OmniTrader.FirmLimitsCoverLiveSessions`, on by default). Kraken
   margin positions and session orders resting at Kraken are counted too. While Kraken cannot be read, what
   sessions sent keeps counting, and after 20 minutes entries are refused until it can be.
@@ -750,6 +752,11 @@ when it is sent. For live sessions:
 It deliberately **does not close positions**. Killing automation and unwinding a book are different
 decisions with different blast radii; exposure reduction is a separate, preview-then-confirm action
 (section 28).
+
+That reduction closes the smaller of what the book and the venue say is held. The firm's own resting closes, and
+the stop or target legs Kraken opened for its entries, are treated as gone when the close is decided but are
+cancelled only just before it is sent: a close the risk engine refuses leaves them alone, and one that needs
+approval leaves them until it is approved. If the close then fails, an alert names the exits that are gone.
 
 ---
 
@@ -926,7 +933,7 @@ backtests.
 | GET | `risk` | limits, utilisation, portfolio and operational state, recent decisions |
 | POST | `risk/limits`, `risk/safe-mode`, `risk/killswitch` | change the risk budget and controls |
 | POST | `risk/peak/reset` | measure drawdown from the firm's value now, after money moved where the ledger cannot see it |
-| POST | `risk/reduce/preview` then `risk/reduce/execute` | **two-step** exposure reduction; the firm's own resting closes of a position (`Cancels` in the preview) are cancelled before it is closed |
+| POST | `risk/reduce/preview` then `risk/reduce/execute` | **two-step** exposure reduction; what already closes a position (`Cancels` in the preview) is cancelled just before its close is sent |
 | GET | `orders`, `order`, `ticket` | blotter; order with decision and lifecycle; capability-driven ticket |
 | GET | `ticket/accounts` | the venue's accounts with live spending power, for sizing an order as a share of buying power |
 | POST | `order/propose`, `order/approve`, `order/reject`, `order/cancel` | the order lifecycle |

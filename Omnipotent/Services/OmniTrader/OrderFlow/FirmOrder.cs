@@ -63,7 +63,8 @@ namespace Omnipotent.Services.OmniTrader.OrderFlow
 
         public required OrderSide Side { get; init; }
         public required OrderType Type { get; init; }
-        public required decimal Quantity { get; init; }
+        /// <summary>Changes only before it is sent, when an emergency reduction finds less left to close.</summary>
+        public required decimal Quantity { get; set; }
         public decimal? LimitPrice { get; init; }
         public decimal? StopPrice { get; init; }
         public decimal? StopLossPrice { get; init; }
@@ -91,6 +92,10 @@ namespace Omnipotent.Services.OmniTrader.OrderFlow
         /// <summary>Set when a human approved or rejected this order (approval-required mode).</summary>
         public string? ApprovedBy { get; set; }
         public DateTime? ApprovedUtc { get; set; }
+
+        /// <summary>Set on an emergency reduction: how much was held when it was decided. The orders already
+        /// closing the holding are cancelled just before this one is sent, and it closes what they left.</summary>
+        public decimal? ReducesHolding { get; init; }
 
         /// <summary>The order this one modifies or cancels — every amendment is a new audited action.</summary>
         public string? AmendsOrderId { get; init; }

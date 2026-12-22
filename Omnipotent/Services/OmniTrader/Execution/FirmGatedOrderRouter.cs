@@ -18,6 +18,9 @@ namespace Omnipotent.Services.OmniTrader.Execution
     /// is not up there are no controls to consult, and the same rule applies: reductions go, anything
     /// that opens or adds is refused rather than sent unguarded. Cancels and fill queries always pass.
     /// The firm's gross and venue exposure limits hold for the part of an order that adds exposure.
+    /// An order that turns a position over still sends the part that closes it when the rest is refused by a
+    /// limit or by a safe mode that leaves the session armed: refused whole, it would leave the deployment
+    /// holding the opposite of its signal, bar after bar.
     /// </summary>
     public sealed class FirmGatedOrderRouter : IOrderRouter
     {
@@ -53,25 +56,59 @@ namespace Omnipotent.Services.OmniTrader.Execution
         {
             if (positionsOf(deploymentId) is { } running) knownPositions[deploymentId] = running;
 
-            if (BlockReason(deploymentId) is { } reason && !OnlyReduces(deploymentId, request))
-                return Refuse(deploymentId, request, "Blocked by firm controls", reason);
+            var close = TakeClosing(deploymentId, request);
+            OrderIntent? intent = null;
+            try { return intent = await PlaceAsync(deploymentId, request, close.Quantity, ct); }
+            finally { Answered(close, intent); }
+        }
+
+        /// <param name="closing">How much of the order closes what the deployment holds.</param>
+        private async Task<OrderIntent> PlaceAsync(string deploymentId, OrderRequest request, decimal closing, CancellationToken ct)
+        {
+            string? cut = null;
+            if (BlockReason(deploymentId) is { } reason && !OnlyReduces(request, closing))
+            {
+                if (closing <= 0m || !LeavesArmed(deploymentId)) return Refuse(deploymentId, request, "Blocked by firm controls", reason);
+                cut = reason;
+                request = ClosingPart(request, closing);
+            }
 
             var guard = exposure == null ? null : await exposure(ct);
-            if (guard == null) return await inner.PlaceOrderAsync(deploymentId, request, ct);
-
-            decimal added = AddedQuantity(deploymentId, request);
-            var (admitted, refusal) = await guard.AdmitAsync(request, added, ct);
-            if (refusal != null) return Refuse(deploymentId, request, "Blocked by firm limits", refusal);
+            SessionExposureGuard.Change? admitted = null;
+            if (guard != null)
+            {
+                string? refusal;
+                (admitted, refusal) = await guard.AdmitAsync(request, closing, ct);
+                if (refusal != null)
+                {
+                    if (closing <= 0m) return Refuse(deploymentId, request, "Blocked by firm limits", refusal);
+                    cut = refusal;
+                    request = ClosingPart(request, closing);
+                }
+            }
 
             var sentUtc = DateTime.UtcNow;
             OrderIntent? intent = null;
             try { intent = await inner.PlaceOrderAsync(deploymentId, request, ct); }
-            finally { if (admitted != null) guard.Answered(admitted, intent); }
+            finally { if (admitted != null) guard!.Answered(admitted, intent); }
             // A close whose outcome is unknown has made no room yet.
-            if (added == 0m && intent.Status is not (OrderStatus.Rejected or OrderStatus.Cancelled or OrderStatus.Pending))
+            if (guard != null && request.Qty <= closing && intent.Status is not (OrderStatus.Rejected or OrderStatus.Cancelled or OrderStatus.Pending))
                 await guard.NoteReductionAsync(request, sentUtc, ct);
+            if (cut != null)
+            {
+                string note = $"Only the {closing:0.########} that closes the position was sent, without a stop or target: {cut}";
+                log?.Invoke($"[{deploymentId}] {request.Side} {request.Symbol}: {note}");
+                intent.Error = intent.Error == null ? note : $"{note}. {intent.Error}";
+            }
             return intent;
         }
+
+        // An attached stop or target would rest on the opening side once the close has filled.
+        private static OrderRequest ClosingPart(OrderRequest request, decimal closing) => new()
+        {
+            IntentId = request.IntentId, Side = request.Side, Type = request.Type, Symbol = request.Symbol, Qty = closing,
+            LimitPrice = request.LimitPrice, StopPrice = request.StopPrice, Leverage = request.Leverage
+        };
 
         private OrderIntent Refuse(string deploymentId, OrderRequest request, string by, string reason)
         {
@@ -103,8 +140,12 @@ namespace Omnipotent.Services.OmniTrader.Execution
             catch (Exception ex) { log?.Invoke($"[{intent.DeploymentId}] fills of cancelled order {intent.ExchangeOrderId} could not be read: {ex.Message}"); }
         }
 
-        public Task<IReadOnlyList<ExchangeFill>> QueryFillsAsync(IEnumerable<string> exchangeOrderIds, CancellationToken ct = default)
-            => inner.QueryFillsAsync(exchangeOrderIds, ct);
+        public async Task<IReadOnlyList<ExchangeFill>> QueryFillsAsync(IEnumerable<string> exchangeOrderIds, CancellationToken ct = default)
+        {
+            var fills = await inner.QueryFillsAsync(exchangeOrderIds, ct);
+            NoteFinished(fills);
+            return fills;
+        }
 
         /// <summary>Why this deployment may not open or add exposure now, or null when it may.</summary>
         public string? BlockReason(string deploymentId)
@@ -116,28 +157,115 @@ namespace Omnipotent.Services.OmniTrader.Execution
                 : null;
         }
 
+        /// <summary>Whether what blocks a deployment is only a safe mode a check tripped, under which its exits go on.</summary>
+        private bool LeavesArmed(string deploymentId)
+            => controls() is { } emergency && !emergency.IsStoppedByHand(VenueId.Kraken, KrakenAccountId, deploymentId, out _);
+
         /// <summary>Opposite side to what is held and no larger than it. An attached close leg rules it
         /// out: once an exit fills, its close is an order on the opening side.</summary>
-        private bool OnlyReduces(string deploymentId, OrderRequest request)
+        private static bool OnlyReduces(OrderRequest request, decimal closing)
+            => request.Qty > 0m && request.Qty <= closing && !request.StopLossPrice.HasValue && !request.TakeProfitPrice.HasValue;
+
+        // ── what is left to close ─────────────────────────────────────────────────
+        // A session's position moves only when it books fills, which is after its strategy has finished. Until
+        // then a close already sent speaks for its part of the position, or an entry sent right behind it on the
+        // same side would pass for a second close.
+
+        /// <summary>How long after its fills were reported a close may take to reach the session's book.</summary>
+        private static readonly TimeSpan BookingTime = TimeSpan.FromMinutes(1);
+        /// <summary>How long a close with no answer holds. The session looks it up by its client id, under an
+        /// exchange id this router never hears of, and sends no other market order on that side meanwhile.</summary>
+        private static readonly TimeSpan UnansweredTime = TimeSpan.FromMinutes(3);
+
+        private sealed class SentClose
         {
-            if (request.Qty <= 0m || request.StopLossPrice.HasValue || request.TakeProfitPrice.HasValue) return false;
-            return AddedQuantity(deploymentId, request) == 0m;
+            public required OrderSide Side { get; init; }
+            /// <summary>How much of the order closes.</summary>
+            public required decimal Quantity { get; init; }
+            /// <summary>How much of that the session's position does not show yet.</summary>
+            public decimal Unbooked { get; set; }
+            public DateTime SentUtc { get; } = DateTime.UtcNow;
+            public string? ExchangeOrderId { get; set; }
+            public DateTime? FinishedUtc { get; set; }
         }
 
-        /// <summary>The part of an order that goes beyond closing what the deployment holds; all of it when
-        /// that cannot be read.</summary>
-        private decimal AddedQuantity(string deploymentId, OrderRequest request)
+        private sealed class Closes
         {
-            if (!knownPositions.TryGetValue(deploymentId, out var held)) return request.Qty;
-            decimal position;
-            try { position = held(request.Symbol); }
-            catch (Exception ex)
+            public decimal Position;
+            public readonly List<SentClose> Sent = new();
+        }
+
+        private readonly Dictionary<string, Closes> closes = new(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>
+        /// The part of an order that closes what the deployment holds, less the market closes already sent and not
+        /// booked yet; none of it when the position cannot be read. A market order speaks for its part from here
+        /// on, and <see cref="Answered"/> gives it back when the order did not go out.
+        /// </summary>
+        private SentClose TakeClosing(string deploymentId, OrderRequest request)
+        {
+            decimal closing = 0m;
+            if (request.Qty > 0m && knownPositions.TryGetValue(deploymentId, out var held))
             {
-                log?.Invoke($"[{deploymentId}] position in {request.Symbol} could not be read: {ex.Message}");
-                return request.Qty;
+                try
+                {
+                    lock (closes)
+                    {
+                        string key = $"{deploymentId}|{request.Symbol}";
+                        if (!closes.TryGetValue(key, out var state)) closes[key] = state = new Closes();
+                        BookMoves(state, held(request.Symbol));
+                        decimal closable = Math.Max(0m, request.Side == OrderSide.Sell ? state.Position : -state.Position)
+                            - state.Sent.Where(s => s.Side == request.Side).Sum(s => s.Unbooked);
+                        closing = Math.Min(request.Qty, Math.Max(0m, closable));
+                        var close = new SentClose { Side = request.Side, Quantity = closing, Unbooked = closing };
+                        if (closing > 0m && request.Type == OrderType.Market) state.Sent.Add(close);
+                        return close;
+                    }
+                }
+                catch (Exception ex) { log?.Invoke($"[{deploymentId}] position in {request.Symbol} could not be read: {ex.Message}"); }
             }
-            decimal closable = Math.Max(0m, request.Side == OrderSide.Sell ? position : -position);
-            return Math.Max(0m, request.Qty - closable);
+            return new SentClose { Side = request.Side, Quantity = closing };
+        }
+
+        // Take what the position moved by since the last look off the closes on that side, oldest first, and drop
+        // those that have nothing left to book. Call under the lock.
+        private static void BookMoves(Closes state, decimal position)
+        {
+            decimal moved = position - state.Position;
+            state.Position = position;
+            foreach (var close in state.Sent.Where(s => s.Side == (moved > 0m ? OrderSide.Buy : OrderSide.Sell)))
+            {
+                decimal booked = Math.Min(Math.Abs(moved), close.Unbooked);
+                close.Unbooked -= booked;
+                moved -= Math.Sign(moved) * booked;
+            }
+            var now = DateTime.UtcNow;
+            state.Sent.RemoveAll(s => s.Unbooked <= 0m
+                || (s.FinishedUtc is { } finished ? now - finished > BookingTime
+                    : s.ExchangeOrderId == null && now - s.SentUtc > UnansweredTime));
+        }
+
+        /// <summary>What became of a close; null when that is unknown.</summary>
+        private void Answered(SentClose close, OrderIntent? answer)
+        {
+            lock (closes)
+            {
+                if (answer?.Status is OrderStatus.Rejected or OrderStatus.Cancelled) close.Unbooked = 0m;
+                else close.ExchangeOrderId = string.IsNullOrEmpty(answer?.ExchangeOrderId) ? null : answer.ExchangeOrderId;
+            }
+        }
+
+        /// <summary>A close the venue reports as finished can still book what it filled, and no more.</summary>
+        private void NoteFinished(IEnumerable<ExchangeFill> fills)
+        {
+            lock (closes)
+                foreach (var fill in fills.Where(f => f.Closed))
+                    foreach (var close in closes.Values.SelectMany(c => c.Sent).Where(s => s.ExchangeOrderId == fill.ExchangeOrderId && s.FinishedUtc == null))
+                    {
+                        decimal booked = close.Quantity - close.Unbooked;
+                        close.Unbooked = Math.Max(0m, Math.Min(close.Quantity, fill.CumulativeQty) - booked);
+                        close.FinishedUtc = DateTime.UtcNow;
+                    }
         }
     }
 }

@@ -62,11 +62,12 @@ namespace Omnipotent.Tests.AuditFixes.R04_FirmCore
         private Task HoldAsync(decimal quantity) => ledger.AdoptExternalHoldingAsync(VenueId.Trading212, TradingEnvironment.Live,
             apple, ExposureKind.Inventory, quantity, 100m);
 
-        private TradeProposal Ticket(OrderSide side, decimal quantity, decimal? stop = null) => new()
+        private TradeProposal Ticket(OrderSide side, decimal quantity, decimal? stop = null, decimal price = 100m,
+            ExecutionAuthority authority = ExecutionAuthority.ApprovalRequired) => new()
         {
             Id = Guid.NewGuid().ToString("N"), InstrumentId = apple, Venue = VenueId.Trading212, Environment = TradingEnvironment.Live,
-            AccountId = "trading212-live", Side = side, Type = OrderType.Market, Quantity = quantity, DecisionPrice = 100m,
-            StopLossPrice = stop, Authority = ExecutionAuthority.ApprovalRequired
+            AccountId = "trading212-live", Side = side, Type = OrderType.Market, Quantity = quantity, DecisionPrice = price,
+            StopLossPrice = stop, Authority = authority
         };
 
         private FirmOrder Stored(string id, OrderSide side, decimal quantity, FirmOrderState state) => new()
@@ -130,9 +131,15 @@ namespace Omnipotent.Tests.AuditFixes.R04_FirmCore
             Quantity = quantity, FilledQuantity = filled, AverageFillPrice = filled > 0m ? 100m : null, Status = status
         };
 
+        private void AtBroker(decimal quantity) => venue.Holdings = () => new[]
+        {
+            new VenuePositionSnapshot { Venue = VenueId.Trading212, VenueSymbol = "AAPL_US_EQ", Quantity = quantity, Exposure = ExposureKind.Inventory }
+        };
+
         private async Task<FirmPosition> HoldWithARestingExitAsync()
         {
             await HoldAsync(5m);
+            AtBroker(5m);
             var exit = Stored("exit", OrderSide.Sell, 5m, FirmOrderState.Working);
             exit.VenueOrderId = "v-exit";
             await orders.UpsertAsync(exit);
@@ -141,12 +148,15 @@ namespace Omnipotent.Tests.AuditFixes.R04_FirmCore
             return Assert.Single(ledger.Positions);
         }
 
-        private Task<(OrderSubmissionResult? Result, string? Refusal)> ReduceAsync(FirmPosition position) => service.ReduceAsync(position, 5m, quantity => new TradeProposal
+        private Task<(OrderSubmissionResult? Result, string? Refusal)> ReduceAsync(FirmPosition position, decimal price = 40m, decimal quantity = 5m)
+            => service.ReduceAsync(position, quantity, q => new TradeProposal
         {
-            Id = Guid.NewGuid().ToString("N"), InstrumentId = apple, Venue = VenueId.Trading212, Environment = TradingEnvironment.Live,
-            AccountId = "trading212-live", Side = OrderSide.Sell, Type = OrderType.Market, Quantity = quantity, DecisionPrice = 40m,
+            Id = Guid.NewGuid().ToString("N"), InstrumentId = position.InstrumentId, Venue = position.Venue, Environment = position.Environment,
+            AccountId = position.AccountId, Side = OrderSide.Sell, Type = OrderType.Market, Quantity = q, DecisionPrice = price,
             Authority = ExecutionAuthority.Automated
         }, "klives");
+
+        private Task<List<Alert>> OpenAlertsAsync() => new AlertRepository(db).ListAsync(openOnly: true, limit: 50);
 
         [Fact]
         public async Task TheReductionTakesARestingExitBack_ThenCloses()
@@ -201,16 +211,226 @@ namespace Omnipotent.Tests.AuditFixes.R04_FirmCore
         }
 
         [Fact]
+        public async Task TheReductionIsSizedByTheVenue_WhenItHoldsLessThanTheBook()
+        {
+            await HoldAsync(10m);
+            AtBroker(6m);
+            emergency.EnterSafeMode("breach", "risk-engine", automatic: true);
+            var position = Assert.Single(ledger.Positions);
+            Assert.True(await service.ReadVenueQuantitiesAsync(VenueId.Trading212, TradingEnvironment.Live));
+            Assert.Equal(6m, position.VenueQuantity);
+
+            var (result, refusal) = await ReduceAsync(position, 40m, 10m);
+            Assert.Null(refusal);
+            Assert.True(result!.Submitted, result.Decision.Summary);
+            Assert.Equal(6m, Assert.Single(venue.Sent).Qty);
+
+            position.VenueQuantity = -1m;
+            (result, refusal) = await ReduceAsync(position, 40m, 10m);
+            Assert.Null(result);
+            Assert.Contains("Nothing is left", refusal);
+            Assert.Equal(1, venue.Submissions);
+        }
+
+        [Theory]
+        [InlineData(10, 6, 6)]
+        [InlineData(6, 10, 6)]
+        [InlineData(-10, -6, -6)]
+        [InlineData(10, -6, 0)]
+        [InlineData(10, 0, 0)]
+        [InlineData(10, null, 10)]
+        public void WhatMayBeClosed_IsTheSmallerOfBookAndVenue(int book, int? atVenue, int closable)
+            => Assert.Equal(closable, FirmPosition.ClosableOf(book, atVenue));
+
+        [Fact]
+        public async Task ACloseThatNeedsApproval_LeavesTheStopWorking_UntilItIsApproved()
+        {
+            var position = await HoldWithARestingExitAsync();
+            var (result, refusal) = await ReduceAsync(position, 60m); // 300, above the soft cap of 250
+            Assert.Null(refusal);
+            Assert.True(result!.AwaitingApproval, result.Decision.Summary);
+            Assert.Equal(5m, result.Order!.Quantity);
+            Assert.Empty(venue.Cancelled);
+            Assert.Equal(0, venue.Submissions);
+            Assert.Equal(FirmOrderState.Working, (await orders.GetAsync("exit"))!.State);
+
+            // The stop sold two before the approval.
+            venue.Snapshot = id => id == "v-exit" ? AtVenue(id, 5m, 2m, OrderStatus.Cancelled) : AtVenue(id, 3m, 0m, OrderStatus.Open);
+            AtBroker(3m);
+            var sent = await service.ApproveAsync(result.Order.Id, "klives");
+            Assert.Equal(FirmOrderState.Working, sent!.State);
+            Assert.Contains("v-exit", venue.Cancelled);
+            Assert.Equal(3m, Assert.Single(venue.Sent).Qty);
+            Assert.Equal(3m, (await orders.GetAsync(sent.Id))!.Quantity);
+            Assert.DoesNotContain(await OpenAlertsAsync(), a => a.Title == "Position without an exit");
+        }
+
+        [Fact]
+        public async Task AnApprovedReductionWithNothingLeft_TouchesNoOrder()
+        {
+            var position = await HoldWithARestingExitAsync();
+            var (result, _) = await ReduceAsync(position, 60m);
+            AtBroker(0m);
+            Assert.Equal(FirmOrderState.RiskRejected, (await service.ApproveAsync(result!.Order!.Id, "klives"))!.State);
+            Assert.Empty(venue.Cancelled);
+            Assert.Equal(0, venue.Submissions);
+        }
+
+        [Fact]
+        public async Task ACloseTheRiskEngineRefuses_LeavesTheStopWorking()
+        {
+            var position = await HoldWithARestingExitAsync();
+            var (result, refusal) = await ReduceAsync(position, 0m); // no usable price
+            Assert.Null(refusal);
+            Assert.Equal(RiskVerdict.Rejected, result!.Decision.Verdict);
+            Assert.Null(result.Order);
+            Assert.Empty(venue.Cancelled);
+            Assert.Equal(0, venue.Submissions);
+            Assert.Equal(FirmOrderState.Working, (await orders.GetAsync("exit"))!.State);
+        }
+
+        [Fact]
+        public async Task ACloseTheBrokerRefuses_SaysWhichExitIsGone()
+        {
+            var position = await HoldWithARestingExitAsync();
+            venue.Snapshot = id => AtVenue(id, 5m, 0m, OrderStatus.Cancelled);
+            venue.Answer = _ => VenueSubmissionResult.Rejected("market closed");
+            var (result, refusal) = await ReduceAsync(position);
+            Assert.Null(refusal);
+            Assert.Equal(FirmOrderState.Rejected, result!.Order!.State);
+            Assert.Contains("market closed", result.Order.Error);
+            Assert.Contains("OTexit", result.Order.Error);
+            Assert.Equal(result.Order.Error, (await orders.GetAsync(result.Order.Id))!.Error);
+            var alert = Assert.Single(await OpenAlertsAsync(), a => a.Title == "Position without an exit");
+            Assert.Equal(AlertSeverity.Critical, alert.Severity);
+            Assert.Contains("OTexit", alert.Message);
+        }
+
+        /// <summary>Five coins from a filled firm entry, whose attached stop the venue holds as an order of its own.</summary>
+        private async Task<(ScriptedVenue Kraken, FirmPosition Position, List<VenueOrderSnapshot> Working)> HoldWithAnAttachedStopAsync()
+        {
+            var kraken = new ScriptedVenue { Venue = VenueId.Kraken };
+            venues.Register(kraken);
+            instruments.Upsert(new VenueInstrumentDescriptor
+            {
+                Venue = VenueId.Kraken, VenueSymbol = "BTCUSD", DisplayName = "BTC/USD",
+                AssetClass = AssetClass.Crypto, BaseAsset = "BTC", QuoteCurrency = "USD"
+            }, ExposureKind.Inventory);
+            string coin = instruments.Resolve("BTCUSD", VenueId.Kraken)!.Id;
+            instruments.NoteDataUpdate(coin, "test");
+            await ledger.AdoptExternalHoldingAsync(VenueId.Kraken, TradingEnvironment.Live, coin, ExposureKind.Inventory, 5m, 40m);
+            await orders.UpsertAsync(new FirmOrder
+            {
+                Id = "entry", ClientReference = "OTentry", ProposalId = "pentry", RiskDecisionId = "d", Venue = VenueId.Kraken,
+                Environment = TradingEnvironment.Live, AccountId = "kraken-live", InstrumentId = coin, VenueSymbol = "BTCUSD", Side = OrderSide.Buy,
+                Type = OrderType.Market, Quantity = 5m, FilledQuantity = 5m, DecisionPrice = 40m, StopLossPrice = 30m, VenueOrderId = "O-ENTRY",
+                State = FirmOrderState.Filled
+            });
+            VenueOrderSnapshot Leg(string id, string parent) => new()
+            {
+                Venue = VenueId.Kraken, VenueOrderId = id, ParentVenueOrderId = parent, VenueSymbol = "XBTUSD", Side = OrderSide.Sell,
+                Quantity = 5m, Status = OrderStatus.Open, Price = 30m
+            };
+            // The second belongs to a live session: its entry is not one of the firm's orders.
+            var working = new List<VenueOrderSnapshot> { Leg("O-STOP", "O-ENTRY"), Leg("O-SESSION", "O-ELSEWHERE") };
+            kraken.Working = () => working.Where(o => !kraken.Cancelled.Contains(o.VenueOrderId)).ToList();
+            kraken.Holdings = () => new[]
+            {
+                new VenuePositionSnapshot { Venue = VenueId.Kraken, VenueSymbol = "BTCUSD", Quantity = 5m, Exposure = ExposureKind.Inventory }
+            };
+            kraken.Account = account =>
+            {
+                account.Inventory["BTC"] = 5m;
+                account.Reserved["BTC"] = kraken.Working().Where(o => o.VenueOrderId == "O-STOP").Sum(o => o.Quantity);
+                return account;
+            };
+            service.CancelCheckInterval = TimeSpan.Zero;
+            emergency.EnterSafeMode("breach", "risk-engine", automatic: true);
+            return (kraken, Assert.Single(ledger.Positions), working);
+        }
+
+        [Fact]
+        public async Task AnAttachedStopAtKrakenIsCancelled_ThenThePositionCloses()
+        {
+            var (kraken, position, _) = await HoldWithAnAttachedStopAsync();
+            var (exits, unknown) = await service.ListRestingClosesAsync(position.InstrumentId, VenueId.Kraken, TradingEnvironment.Live, 5m);
+            var stop = Assert.Single(exits);
+            Assert.Equal(("O-STOP", OrderType.StopLoss, 5m, (decimal?)30m, 0m), (stop.Id, stop.Type, stop.Quantity, stop.StopPrice, unknown));
+
+            // Kraken goes on listing it for a moment, and nothing may be sent before it is gone.
+            var before = kraken.Working;
+            int asked = 0;
+            kraken.Working = () =>
+            {
+                Assert.Equal(0, kraken.Submissions);
+                return kraken.Cancelled.Contains("O-STOP") && ++asked > 2 ? before() : before().Append(new VenueOrderSnapshot
+                {
+                    Venue = VenueId.Kraken, VenueOrderId = "O-STOP", ParentVenueOrderId = "O-ENTRY", VenueSymbol = "XBTUSD",
+                    Side = OrderSide.Sell, Quantity = 5m, Status = OrderStatus.Open, Price = 30m
+                }).DistinctBy(o => o.VenueOrderId).ToList();
+            };
+            var (result, refusal) = await ReduceAsync(position);
+            Assert.Null(refusal);
+            Assert.True(result!.Submitted, result.Decision.Summary);
+            Assert.Equal("O-STOP", Assert.Single(kraken.Cancelled.Distinct()));
+            Assert.Equal(5m, Assert.Single(kraken.Sent).Qty);
+        }
+
+        [Fact]
+        public async Task NothingIsSent_WhenKrakenCannotSayWhatRestsOrWhatIsLeft()
+        {
+            var (kraken, position, _) = await HoldWithAnAttachedStopAsync();
+            var working = kraken.Working;
+            kraken.Working = () => throw new HttpRequestException("down");
+            var (result, refusal) = await ReduceAsync(position);
+            Assert.Null(result);
+            Assert.Contains("could not be asked", refusal);
+            Assert.Empty(kraken.Cancelled);
+
+            // The stop is off, and may have sold before it went.
+            kraken.Working = working;
+            kraken.Holdings = () => throw new HttpRequestException("down");
+            (result, refusal) = await ReduceAsync(position);
+            Assert.Null(result);
+            Assert.Contains("could not be asked what is left", refusal);
+            Assert.Contains("O-STOP", refusal);
+            Assert.Equal(0, kraken.Submissions);
+            Assert.Contains(await OpenAlertsAsync(), a => a.Title == "Position without an exit");
+        }
+
+        [Fact]
         public async Task TheReducePreviewNamesTheOrdersItCancels()
         {
             var position = await HoldWithARestingExitAsync();
-            FirmRoutes.ReducePlanLine Line(params FirmOrder[] cancels) => new()
+            var (exits, _) = await service.ListRestingClosesAsync(apple, VenueId.Trading212, TradingEnvironment.Live, 5m);
+            FirmRoutes.ReducePlanLine Line(params RestingClose[] cancels) => new()
             {
                 Position = position, DisplayName = "AAPL", Quantity = 5m, Price = 100m, Cancels = cancels
             };
-            var with = new[] { Line((await orders.GetAsync("exit"))!) };
+            var with = new[] { Line(Assert.Single(exits)) };
             Assert.Contains("cancelled first: 1 for 5 of AAPL on trading212-live", FirmRoutes.ReduceWarning(with));
+            Assert.DoesNotContain("wait for approval", FirmRoutes.ReduceWarning(with));
             Assert.NotEqual(FirmRoutes.ReduceToken(null, with), FirmRoutes.ReduceToken(null, new[] { Line() }));
+        }
+
+        [Fact]
+        public async Task TheReducePreviewSaysWhatIsSmaller_WhatWaits_AndWhatIsRefused()
+        {
+            var position = await HoldWithARestingExitAsync();
+            var (exits, _) = await service.ListRestingClosesAsync(apple, VenueId.Trading212, TradingEnvironment.Live, 5m);
+            async Task<string?> WarningAsync(decimal price)
+            {
+                var line = new FirmRoutes.ReducePlanLine { Position = position, DisplayName = "AAPL", Quantity = 5m, Price = price, Cancels = exits };
+                line.Decision = await service.AssessReductionAsync(Ticket(OrderSide.Sell, 5m, null, price, ExecutionAuthority.Automated), exits);
+                return FirmRoutes.ReduceWarning(new[] { line });
+            }
+            Assert.DoesNotContain("Will wait for approval", await WarningAsync(40m));
+            Assert.Contains("Will wait for approval", await WarningAsync(60m));
+            Assert.Contains("Would be refused now", await WarningAsync(0m));
+            Assert.Empty(venue.Cancelled);
+
+            position.VenueQuantity = 3m;
+            Assert.Contains("Trading212 holds 3, the book says 5", await WarningAsync(40m));
         }
 
         // ── I0385: controls across a restart ──────────────────────────────────────

@@ -448,7 +448,7 @@ namespace Omnipotent.Services.OmniTrader.Persistence
                  venue_symbol, side, type, qty, state, venue_order_id, filled_qty, avg_price, fees, strategy_id,
                  deployment_id, created_utc, completed_utc, json)
                 VALUES ($id,$cr,$p,$rd,$v,$e,$a,$i,$vs,$s,$t,$q,$st,$vo,$fq,$ap,$f,$sid,$d,$c,$comp,$j)
-                ON CONFLICT(id) DO UPDATE SET state=$st, venue_order_id=$vo, filled_qty=$fq, avg_price=$ap,
+                ON CONFLICT(id) DO UPDATE SET state=$st, qty=$q, venue_order_id=$vo, filled_qty=$fq, avg_price=$ap,
                     fees=$f, completed_utc=$comp, json=$j";
             cmd.Parameters.AddWithValue("$id", order.Id);
             cmd.Parameters.AddWithValue("$cr", order.ClientReference);
