@@ -400,14 +400,14 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Tactics
             var kit = KnowledgeKit.For(ctx.Module);
             var engine = kit.Explore ?? throw new TacticRefusedException("The Explore engine is not installed in this build, so chart points cannot be explained yet.");
             string token = ctx.Input.Selections.First(s => s.Kind == SelectionKind.ExploreDrill).Items[0].Id;
-            // The drill token is the caller's own text, not a capability: the records are read with the starter's permissions,
-            // or, when the starter is no signed-in person, only with what starting this tactic needs.
+            // The drill token is the caller's own text, not a capability: the records are read with the permissions of
+            // the person behind the run or, when there is none, only with what starting this tactic needs.
             var proven = PermissionCatalog.Expand(new[] { OmniscienceV3Perms.TacticsRun.Key, Descriptor.RequiredPermission });
-            var mayRead = ctx.MayReadPermission ?? proven.Contains;
+            var mayRead = ctx.MayReadPermission() ?? proven.Contains;
             var records = await ctx.StageAsync("records", async ct =>
             {
                 try { return (await engine.RecordsAsync(new Kernel.Explore.ExploreRecordsRequest(token, null, 200), mayRead, ct).ConfigureAwait(false)).Records.ToList(); }
-                catch (ApiException ex) when ((int)ex.Status < 500) { throw new TacticRefusedException(ex.Message); } // no permission, or no token of ours: trying again changes nothing
+                catch (ApiException ex) when (ex.Status == System.Net.HttpStatusCode.Forbidden) { throw new TacticRefusedException(ex.Message); } // anything else (too slow, a failed query) is tried again
             }).ConfigureAwait(false);
             // Explore's records carry the mirror's column names (message_id); the camel-case spelling is accepted too.
             var messageIds = records.Select(r => r.ValueKind != JsonValueKind.Object ? null

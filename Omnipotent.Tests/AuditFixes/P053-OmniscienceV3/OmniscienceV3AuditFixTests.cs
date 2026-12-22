@@ -156,14 +156,16 @@ namespace Omnipotent.Tests.AuditFixes.P053_OmniscienceV3
         /// <summary>Refuses as the Explore engine does when the caller may not read message records.</summary>
         private sealed class PermissionProbe : IExploreEngine
         {
+            public Exception Failure { get; set; } = new InvalidOperationException("records were read");
+
             public Task<ExploreResult> QueryAsync(ExploreQuery query, Func<string, bool> mayReadPermission, CancellationToken ct) => throw new NotSupportedException();
 
             public Task<ExploreRecordsPage> RecordsAsync(ExploreRecordsRequest request, Func<string, bool> mayReadPermission, CancellationToken ct) =>
-                throw (mayReadPermission("omniscience.messages.read") ? new InvalidOperationException("records were read") : ApiException.Forbidden("Message-level records need the Messages permission."));
+                throw (mayReadPermission("omniscience.messages.read") ? Failure : ApiException.Forbidden("Message-level records need the Messages permission."));
         }
 
         [Fact]
-        public async Task X11_ReadsRecordsWithTheStartersPermissions()
+        public async Task X11_ReadsRecordsWithThePermissionsOfThePersonBehindTheRun()
         {
             await using var h = await KnowledgeHarness.StartAsync(Now);
             var live = h.Context;
@@ -173,14 +175,35 @@ namespace Omnipotent.Tests.AuditFixes.P053_OmniscienceV3
                 ReadModels = live.ReadModels, Policy = live.Policy, Llm = live.Llm,
                 ActorPermissions = actor => actor switch { "reader" => key => key == "omniscience.messages.read", "asker" => _ => false, _ => null },
             };
-            KnowledgeKit.For(module).Explore = new PermissionProbe();
+            var probe = new PermissionProbe();
+            KnowledgeKit.For(module).Explore = probe;
             var input = new TacticInput(new[] { new Selection(SelectionKind.ExploreDrill, new[] { new SelectionItem("forged") }) });
             Task Run(string actor) => new ExplainMetricTactic().RunAsync(new TacticRunContext("run", input, actor, Now, module, p => p, CancellationToken.None,
                 _ => Task.FromResult<string?>(null), (_, _) => Task.CompletedTask, _ => Task.CompletedTask));
 
             Assert.Equal("records were read", (await Assert.ThrowsAsync<InvalidOperationException>(() => Run("reader"))).Message);
             await Assert.ThrowsAsync<TacticRefusedException>(() => Run("asker"));
-            await Assert.ThrowsAsync<TacticRefusedException>(() => Run("playbook:weekly")); // nobody's permissions: only what the tactic needs
+
+            // A playbook's step reads with the permissions of whoever last saved the playbook.
+            async Task<string> SaveAsync(string? id, string actor) => (await h.Runtime.Tactics.Playbooks.SaveAsync(id, "Weekly", new PlaybookDefinition(new[]
+            {
+                new PlaybookStep("x11.explain_metric", null, new PlaybookStepInput(PlaybookStepInput.FromLiteral, Selections: input.Selections)),
+            }), new PlaybookTrigger(PlaybookTriggerKind.Manual), true, actor)).Id;
+            string weekly = await SaveAsync(null, "reader"), other = await SaveAsync(null, "asker");
+            await Assert.ThrowsAsync<InvalidOperationException>(() => Run("playbook:" + weekly));
+            await Assert.ThrowsAsync<TacticRefusedException>(() => Run("playbook:" + other));
+            await SaveAsync(weekly, "asker");
+            await SaveAsync(other, "reader");
+            await Assert.ThrowsAsync<TacticRefusedException>(() => Run("playbook:" + weekly));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => Run("playbook:" + other));
+            await Assert.ThrowsAsync<TacticRefusedException>(() => Run("playbook:unrecorded")); // nobody's permissions: only what the tactic needs
+
+            // A slow or failed read is no refusal: it reaches the job, which tries the run again.
+            foreach (var passing in new[] { new ApiException(HttpStatusCode.UnprocessableEntity, "too_slow", "The query took too long."), ApiException.BadRequest("The query could not run.") })
+            {
+                probe.Failure = passing;
+                Assert.Same(passing, await Assert.ThrowsAsync<ApiException>(() => Run("reader")));
+            }
         }
 
         [Theory]

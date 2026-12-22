@@ -137,8 +137,8 @@ namespace Omnipotent.Services.OmniscienceV3
             await ServiceLog($"OmniscienceV3 ready in shadow mode: {runtime.Host.Modules.Count} module(s), {registrar.Registered.Count} route(s).").ConfigureAwait(false);
         }
 
-        /// <summary>What the starter of a run may read: KliveAgent works for Klives, a signed-in profile has its own permissions
-        /// (none once it is gone), and any other actor (a playbook) is nobody's.</summary>
+        /// <summary>What the person behind a run may read: KliveAgent works for Klives, a signed-in profile has its own permissions
+        /// (none once it is gone), and any other actor (a playbook with no recorded saver) is nobody's.</summary>
         private Func<string, bool>? PermissionsOf(string actor)
         {
             if (actor == OmniscienceV3AgentTools.Actor) return _ => true;
