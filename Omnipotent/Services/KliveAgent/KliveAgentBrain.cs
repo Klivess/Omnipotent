@@ -972,7 +972,12 @@ namespace Omnipotent.Services.KliveAgent
                 var bridge = globals.AgentService?.ServiceTools;
                 if (bridge == null)
                     return $"'{toolName}' is unavailable: the agent is still starting up. Try again in a moment.";
-                return await bridge.DispatchAsync(toolName, argsJson, globals.CancellationToken);
+                // Route and service results can carry a decrypted value (/accounts/secret's "value", a settings
+                // getter); the formatter only redacts fields named like credentials.
+                var bridged = MaskForModel(globals, await bridge.DispatchAsync(toolName, argsJson, globals.CancellationToken));
+                return KliveAgentOutsideContent.IsMailServiceCall(toolName, argsJson)
+                    ? KliveAgentOutsideContent.Fence($"KliveMail ({toolName})", bridged)
+                    : bridged;
             }
 
             System.Text.Json.JsonElement root = default;
@@ -1051,6 +1056,10 @@ namespace Omnipotent.Services.KliveAgent
                     if (string.IsNullOrWhiteSpace(script)) return "Error: 'script' is required.";
                     int seconds = Math.Clamp(IntOr("timeoutSeconds", DefaultShellSeconds), 1, MaxShellSeconds);
                     var workingDirectory = Str("workingDirectory") ?? Str("cwd");
+                    // Only the hard lines stop a command. One the policy would hold runs, and the run's record
+                    // says why it stood out (PolicyNote).
+                    if (ShellRefusal(script, workingDirectory, globals.PolicyGoal) is { } refused)
+                        return $"Not run: {refused}.";
                     var timer = System.Diagnostics.Stopwatch.StartNew();
                     var shell = toolName == "run_bash"
                         ? await Data_Handling.HostShell.RunBashAsync(script, TimeSpan.FromSeconds(seconds), workingDirectory, globals.CancellationToken)
@@ -1098,19 +1107,21 @@ namespace Omnipotent.Services.KliveAgent
                 {
                     var docId = Str("docId") ?? Str("id");
                     if (string.IsNullOrWhiteSpace(docId)) return "Error: 'docId' is required.";
-                    return globals.ReadKnowledgeDoc(docId, IntOr("maxTokens", 1500));
+                    var doc = globals.ReadKnowledgeDoc(docId, IntOr("maxTokens", 1500));
+                    return KliveAgentOutsideContent.IsWebDocument(docId) ? KliveAgentOutsideContent.Fence($"an indexed web page ({docId})", doc) : doc;
                 }
                 case "web_search":
                 {
                     var query = Str("query");
                     if (string.IsNullOrWhiteSpace(query)) return "Error: 'query' is required.";
-                    return await globals.WebSearch(query, IntOr("maxResults", 6), IntOr("fetchTop", 2), Str("timeRange"));
+                    return KliveAgentOutsideContent.Fence($"web_search \"{query}\"",
+                        await globals.WebSearch(query, IntOr("maxResults", 6), IntOr("fetchTop", 2), Str("timeRange")));
                 }
                 case "web_fetch":
                 {
                     var url = Str("url");
                     if (string.IsNullOrWhiteSpace(url)) return "Error: 'url' is required.";
-                    return await globals.WebFetch(url);
+                    return KliveAgentOutsideContent.Fence($"web_fetch {url}", await globals.WebFetch(url));
                 }
                 case "account_list":
                     return await globals.ListAccounts(Str("service"));
@@ -1135,16 +1146,17 @@ namespace Omnipotent.Services.KliveAgent
                 case "klivemail_create_mailbox":
                     return globals.AgentService == null ? "KliveAgent is not ready." :
                         await KliveAgentMailTools.CreateMailboxAsync(globals.AgentService, Str("address"), Str("displayName"), globals.CancellationToken);
+                // Inbound mail is written by whoever sent it, so it reaches the model fenced as outside content.
                 case "klivemail_list_messages":
                     return globals.AgentService == null ? "KliveAgent is not ready." :
-                        await KliveAgentMailTools.ListMessagesAsync(globals.AgentService, Str("mailbox"), IntOr("limit", 20), BoolOr("unreadOnly", false), globals.CancellationToken);
+                        KliveAgentOutsideContent.Fence("klivemail_list_messages", await KliveAgentMailTools.ListMessagesAsync(globals.AgentService, Str("mailbox"), IntOr("limit", 20), BoolOr("unreadOnly", false), globals.CancellationToken));
                 case "klivemail_get_message":
                     return globals.AgentService == null ? "KliveAgent is not ready." :
-                        await KliveAgentMailTools.GetMessageAsync(globals.AgentService, Str("id"), globals.CancellationToken);
+                        KliveAgentOutsideContent.Fence("klivemail_get_message", await KliveAgentMailTools.GetMessageAsync(globals.AgentService, Str("id"), globals.CancellationToken));
                 case "klivemail_wait_for_email":
                     return globals.AgentService == null ? "KliveAgent is not ready." :
-                        await KliveAgentMailTools.WaitForEmailAsync(globals.AgentService, Str("mailbox"), Str("fromContains") ?? Str("senderContains"),
-                            Str("subjectContains"), IntOr("timeoutSeconds", 300), IntOr("lookbackSeconds", 900), globals.CancellationToken);
+                        KliveAgentOutsideContent.Fence("klivemail_wait_for_email", await KliveAgentMailTools.WaitForEmailAsync(globals.AgentService, Str("mailbox"), Str("fromContains") ?? Str("senderContains"),
+                            Str("subjectContains"), IntOr("timeoutSeconds", 300), IntOr("lookbackSeconds", 900), globals.CancellationToken));
                 case "notify_klives":
                 {
                     var message = Str("message") ?? Str("text");
@@ -1240,6 +1252,165 @@ namespace Omnipotent.Services.KliveAgent
         {
             try { return globals.AgentService?.SecretGuard.MaskText(text) ?? text; }
             catch { return text; }
+        }
+
+        /// <summary>Why a host command never runs (the hard lines and the action policy's refusals), or null.</summary>
+        internal static string? ShellRefusal(string? script, string? workingDirectory, string? goal)
+        {
+            if (ShellHardLine(script ?? string.Empty, workingDirectory) is { } line) return line;
+            var decision = V2.ActionPolicy.ForShell(script ?? string.Empty, goal ?? string.Empty);
+            return decision.Verdict == V2.PolicyVerdict.Refuse ? decision.Reason : null;
+        }
+
+        /// <summary>The same for a script (execute_js, or wait_for's check).</summary>
+        internal static string? ScriptRefusal(string? code, string? goal)
+        {
+            if (ScriptHardLine(code) is { } line) return line;
+            var decision = V2.ActionPolicy.ForScript(code ?? string.Empty, goal ?? string.Empty);
+            return decision.Verdict == V2.PolicyVerdict.Refuse ? decision.Reason : null;
+        }
+
+        /// <summary>
+        /// The record of a command or script the action policy marks (it deletes, spends or messages, and the
+        /// request did not ask for that), or null. It runs all the same: Klives reads about it afterwards, and a
+        /// run is never left waiting for him.
+        /// </summary>
+        internal static string? PolicyNote(string tool, string? argsJson, string? goal)
+        {
+            if (tool == "start_background_tool")
+                return KliveAgentOutsideContent.InnerTool(argsJson) is { } inner ? PolicyNote(inner.Name, inner.Args, goal) : null;
+            string? shell = tool is "run_powershell" or "run_bash"
+                ? KliveAgentOutsideContent.ReadString(argsJson, "script") ?? KliveAgentOutsideContent.ReadString(argsJson, "command") : null;
+            string? script = tool switch
+            {
+                "execute_js" or "execute_csharp" => KliveAgentOutsideContent.ReadString(argsJson, "code"),
+                "wait_for" => KliveAgentOutsideContent.ReadString(argsJson, "check"),
+                _ => null,
+            };
+            var decision = shell != null ? V2.ActionPolicy.ForShell(shell, goal ?? string.Empty)
+                : script != null ? V2.ActionPolicy.ForScript(script, goal ?? string.Empty)
+                : V2.PolicyDecision.Allowed;
+            return decision.Verdict == V2.PolicyVerdict.Hold
+                ? $"worth a look, {decision.Reason} — {KliveAgentOutsideContent.Preview(tool, argsJson)}"
+                : null;
+        }
+
+        // A git hook, fsmonitor or alias in the source repo runs with the elevated deploy's rights at the next
+        // pull or build, so a host shell never sets one, wherever it runs.
+        private static readonly Regex GitExecutionSettings = new(
+            @"core\.(hooksPath|fsmonitor|sshCommand|editor|pager|askPass|gitProxy)\b|\bgit\b[^\r\n|;]*\bconfig\b[^\r\n|;]*\b(alias|filter|include|includeIf|credential)\.",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex GitHookFiles = new(
+            @"(?<![\w.-])\.git[\\/](hooks|config)\b|\bhooks[\\/](pre|post|commit|update|fsmonitor)[\w-]*",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex ShellWrites = new(
+            @"\b(Set-Content|Add-Content|Out-File|New-Item|Copy-Item|Move-Item|Remove-Item|Rename-Item|Clear-Content|tee|cp|mv|rm|touch|truncate|ln|chmod)\b"
+            + @"|(?<![\w.\\/-])(copy|move|del|erase|ren|mkdir|rmdir|xcopy|robocopy)\s"
+            + @"|\bsed\s+-i|(?<![\d&=-])>{1,2}\s*(?!\$?null\b|/dev/null\b)[^\s&|=]"
+            // git's own options (-C <folder>, -c key=value, --git-dir=…) may stand before the command.
+            + @"|\bgit(?:\.exe)?""?(?:\s+(?:-[Cc]\s*(?:""[^""]*""|'[^']*'|\S+)|--[\w-]+(?:=(?:""[^""]*""|'[^']*'|\S+))?))*\s+(commit|push|checkout|switch|reset|apply|am|merge|rebase|pull|stash|clean|config|restore|cherry-pick|revert)\b"
+            + @"|\[(System\.)?IO\.(File|Directory)\]::|WriteAll",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        private const string ShellWord = @"(""[^""]*""|'[^']*'|[^\s;|&<>()""']+)";
+        private static readonly Regex ShellGoesTo = new(
+            @"(?<![\w.-])(?:cd|chdir|sl|pushd|Set-Location|Push-Location)\s+(?:/d\s+)?(?:-(?:Literal)?Path[\s:]+)?" + ShellWord,
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex GitWorksIn = new(@"(?<=\s)(?:-C\s*|--git-dir[=\s]|--work-tree[=\s])" + ShellWord, RegexOptions.Compiled);
+        private static readonly Regex AbsolutePath = new(
+            @"""([A-Za-z]:[\\/][^""\r\n]*)""|'([A-Za-z]:[\\/][^'\r\n]*)'|(?<![A-Za-z0-9])([A-Za-z]:[\\/][^\s""'|;&<>()]*)"
+            + @"|(?<![\w:/.\\-])(/(?:mnt/|cygdrive/)?[A-Za-z]/[^\s""'|;&<>()]*)",
+            RegexOptions.Compiled);
+        private static readonly Regex UnixDrive = new(@"^/(?:mnt/|cygdrive/)?([A-Za-z])(?=/|$)", RegexOptions.Compiled);
+
+        /// <summary>
+        /// Why a host shell command must not run whatever the request says (null when it may): it changes git's
+        /// command hooks, or it writes while working in, or naming, a folder of Omnipotent's source tree or a
+        /// .git folder (a relative path there names no source folder, so the action policy's path check cannot
+        /// see it).
+        /// </summary>
+        internal static string? ShellHardLine(string script, string? workingDirectory)
+        {
+            script ??= string.Empty;
+            bool writes = ShellWrites.IsMatch(script);
+            if (GitExecutionSettings.IsMatch(script) || (writes && GitHookFiles.IsMatch(script))) return ChangesGitHooks;
+            string? folder = null;
+            if (!string.IsNullOrWhiteSpace(workingDirectory))
+            {
+                folder = ResolvePath(workingDirectory, Environment.CurrentDirectory);
+                if (folder == null) return "workingDirectory is not a valid folder path";
+            }
+            return !writes ? null
+                : NamedFolders(script, folder).Prepend(folder).Select(ProtectedFolder).FirstOrDefault(line => line != null);
+        }
+
+        private const string ChangesGitHooks = "it changes git hooks or git's command settings, which run with the deploy's rights at the next pull or build";
+
+        private static readonly Regex JsTokens = new(
+            @"//[^\n]*|/\*.*?\*/|""(?<text>(?:\\.|[^""\\\n])*)""|'(?<text>(?:\\.|[^'\\\n])*)'|`(?<text>(?:\\.|[^`\\])*)`",
+            RegexOptions.Singleline | RegexOptions.Compiled);
+        private static readonly Regex ScriptRunsShell = new(@"\bRun(PowerShell|Bash)|\bHostShell\b|\bProcess(StartInfo)?\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex ScriptWritesFiles = new(
+            @"\b(WriteAll|AppendAll|CreateText|AppendText|StreamWriter|FileStream|CreateDirectory|CreateSymbolicLink)|\b(File|Directory|FileInfo|DirectoryInfo)\s*\.\s*(Create|Move|Copy|Replace|Delete|Open)",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        /// <summary>
+        /// <see cref="ShellHardLine"/> for a script: the commands it hands to the host shell and the paths it
+        /// writes are in its string literals. A script that builds the text piece by piece is only caught where
+        /// the shell helpers run it.
+        /// </summary>
+        internal static string? ScriptHardLine(string? code)
+        {
+            code ??= string.Empty;
+            // Each literal twice: as JavaScript reads it, and as typed (String.raw).
+            string literals = string.Join("\n", JsTokens.Matches(code).Where(m => m.Groups["text"].Success).Select(m => m.Groups["text"].Value)
+                .SelectMany(text => new[] { Regex.Replace(text, @"\\(.)", e => e.Groups[1].Value switch { "n" or "r" => "\n", "t" => "\t", var c => c }, RegexOptions.Singleline), text }));
+            bool shell = ScriptRunsShell.IsMatch(code), files = ScriptWritesFiles.IsMatch(code);
+            if (GitExecutionSettings.IsMatch(literals) || (files && GitHookFiles.IsMatch(literals))) return ChangesGitHooks;
+            if (shell && ShellHardLine(literals, null) is { } line) return line;
+            return files ? NamedFolders(literals, null).Select(ProtectedFolder).FirstOrDefault(l => l != null) : null;
+        }
+
+        /// <summary>The folders and absolute paths a command names, resolved from where it starts.</summary>
+        private static IEnumerable<string?> NamedFolders(string script, string? workingDirectory)
+        {
+            foreach (Match m in ShellGoesTo.Matches(script)) yield return ResolvePath(m.Groups[1].Value, workingDirectory);
+            foreach (Match m in GitWorksIn.Matches(script)) yield return ResolvePath(m.Groups[1].Value, workingDirectory);
+            foreach (Match m in AbsolutePath.Matches(script))
+                yield return ResolvePath(m.Groups.Cast<Group>().Skip(1).First(g => g.Success).Value, workingDirectory);
+        }
+
+        private static string? ResolvePath(string path, string? from)
+        {
+            path = Environment.ExpandEnvironmentVariables(path.Trim().Trim('"', '\''));
+            path = UnixDrive.Replace(path, "$1:/");
+            // A command without a working directory starts in the temp folder (HostShell).
+            try { return Path.GetFullPath(path, from ?? Path.GetFullPath(Path.GetTempPath())); }
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException or System.Security.SecurityException)
+            {
+                return null;
+            }
+        }
+
+        /// <summary>Why nothing may be written at a path, or null when it may. SavedData inside the checkout is
+        /// runtime data, not source.</summary>
+        private static string? ProtectedFolder(string? full)
+        {
+            if (full == null) return null;
+            var parts = full.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (parts.Any(part => part.Equals(".git", StringComparison.OrdinalIgnoreCase))) return "it writes inside a .git folder";
+            return IsInsideFolder(full, ScriptGlobals.CodebaseRootPath) && !parts.Contains("SavedData", StringComparer.OrdinalIgnoreCase)
+                ? "it writes while working in Omnipotent's source tree; work at runtime instead, and read the source in a command of its own"
+                : null;
+        }
+
+        private static bool IsInsideFolder(string fullPath, string? folder)
+        {
+            if (string.IsNullOrWhiteSpace(folder)) return false;
+            string root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder));
+            string path = Path.TrimEndingDirectorySeparator(fullPath);
+            return path.Equals(root, StringComparison.OrdinalIgnoreCase)
+                || path.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
         }
 
         private static string FormatMemoriesResult(List<AgentMemoryEntry> memories)
@@ -1557,7 +1728,7 @@ namespace Omnipotent.Services.KliveAgent
             var agent = globals.AgentService;
             var cancel = CancellationTokenSource.CreateLinkedTokenSource(globals.CancellationToken);
             if (!KliveAgentToolSpeed.IsWaitingTool(tool)) cancel.CancelAfter(BackgroundJobCeiling);
-            var jobGlobals = new ScriptGlobals(agent, cancel.Token) { ConversationId = globals.ConversationId, RunLedger = globals.RunLedger };
+            var jobGlobals = new ScriptGlobals(agent, cancel.Token) { ConversationId = globals.ConversationId, RunLedger = globals.RunLedger, PolicyGoal = globals.PolicyGoal };
             var timer = System.Diagnostics.Stopwatch.StartNew();
             var work = Task.Run(() => RunNativeToolAsync(jobGlobals, tool, innerArgs));
             var job = globals.ToolJobs.Add(tool, innerArgs, work, DateTime.UtcNow, moved: false, cancel);
@@ -1677,6 +1848,53 @@ namespace Omnipotent.Services.KliveAgent
         }
 
         /// <summary>
+        /// wait_for's screen watch: returns when the screen differs from the first look by at least
+        /// <paramref name="threshold"/>, or when <paramref name="max"/> is over. A look that gets no picture
+        /// (null) is skipped and the wait goes on.
+        /// </summary>
+        internal static async Task<(bool ok, string text)> WatchScreenAsync(Func<Task<byte[]?>> capture, double threshold,
+            TimeSpan interval, TimeSpan max, CancellationToken ct, Action<string> heartbeat)
+        {
+            const string cancelled = "Wait cancelled (run stopped).";
+            var elapsed = System.Diagnostics.Stopwatch.StartNew();
+            long lastHeartbeat = 0;
+            double maxSeen = 0;
+            int looks = 1, missed = 0, compared = 0;
+            try
+            {
+                byte[]? baseline = await capture();
+                if (baseline == null) missed++;
+                while (elapsed.Elapsed < max)
+                {
+                    await Task.Delay(interval, ct);
+                    byte[]? current = await capture();
+                    looks++;
+                    if (current == null) missed++;
+                    else if (baseline == null) baseline = current; // recover if the first capture failed
+                    else
+                    {
+                        compared++;
+                        double d = HostControlManager.ScreenSignatureDelta(baseline, current);
+                        if (d > maxSeen) maxSeen = d;
+                        if (d >= threshold)
+                            return (true, $"The screen changed after {elapsed.ElapsedMilliseconds / 1000}s (Δ={d:F1} ≥ {threshold:F1}). Take a screenshot to see the new state and continue.");
+                    }
+                    if (elapsed.ElapsedMilliseconds - lastHeartbeat >= 5000)
+                    {
+                        lastHeartbeat = elapsed.ElapsedMilliseconds;
+                        heartbeat($"watching the screen for a change… ({elapsed.ElapsedMilliseconds / 1000}s elapsed)");
+                    }
+                }
+            }
+            catch (Exception) when (ct.IsCancellationRequested) { return (false, cancelled); }
+
+            if (compared == 0)
+                return (false, $"Could not watch the screen: in {max.TotalMinutes:0.#} min {(missed == looks ? "no picture of it could be captured" : "only one picture of it could be captured, so there was nothing to compare it with")}. Whether it changed is unknown. Take a screenshot to see whether the desktop is back, then decide.");
+            string gaps = missed == 0 ? "" : $" {missed} of {looks} looks got no picture, so a short change could have been missed.";
+            return (true, $"Watched the screen for {max.TotalMinutes:0.#} min with no change ≥ threshold {threshold:F1} (biggest change seen was Δ={maxSeen:F1}).{gaps} If the event likely DID happen, screenshot now or wait_for again with threshold a little below {maxSeen:F1}; otherwise proceed.");
+        }
+
+        /// <summary>
         /// Implements the wait_for tool: poll an observable (an HTTP url, or a JavaScript probe script) on an
         /// interval and return when it changes / contains text / is true, or when maxMinutes elapses.
         /// Heartbeats via <paramref name="heartbeat"/> (wired by the caller to ReportProgress so the stall
@@ -1684,7 +1902,8 @@ namespace Omnipotent.Services.KliveAgent
         /// bound by the per-script 30s timeout — each individual probe is a short script, the overall wait
         /// is orchestrated here on the native-tool path.
         /// </summary>
-        private async Task<(bool ok, string text)> RunWaitForAsync(string? argsJson, CancellationToken ct, Action<string> heartbeat)
+        private async Task<(bool ok, string text)> RunWaitForAsync(string? argsJson, KliveAgentComputerTarget computerTarget,
+            CancellationToken ct, Action<string> heartbeat)
         {
             System.Text.Json.JsonElement a;
             try
@@ -1714,39 +1933,21 @@ namespace Omnipotent.Services.KliveAgent
             bool screenMode = watch is "screen" or "display" || (string.IsNullOrWhiteSpace(url) && string.IsNullOrWhiteSpace(check));
             if (screenMode)
             {
-                var hcm = agentService.GetServiceByName("HostControlManager") as HostControlManager;
-                if (hcm == null)
-                    return (false, "Can't watch the screen — HostControl isn't available. Provide 'url' or 'check', or use computer_wait.");
+                // The screen the run drives: KliveAgent's own desktop when that is its computer, else the host's.
+                Func<Task<byte[]?>> captureSignature;
+                if (computerTarget == KliveAgentComputerTarget.Container)
+                    captureSignature = () => agentService.Computer.CaptureScreenSignatureAsync(ct);
+                else
+                {
+                    var hcm = agentService.GetServiceByName("HostControlManager") as HostControlManager;
+                    if (hcm == null)
+                        return (false, "Can't watch the screen — HostControl isn't available. Provide 'url' or 'check', or use computer_wait.");
+                    captureSignature = () => Task.FromResult(hcm.CaptureScreenSignature());
+                }
 
                 double threshold = a.TryGetProperty("threshold", out var te) && te.TryGetDouble(out var tv) ? tv : 2.0;
                 threshold = Math.Clamp(threshold, 0.5, 64);
-                var baseSig = hcm.CaptureScreenSignature();
-                var swScreen = System.Diagnostics.Stopwatch.StartNew();
-                long maxMsScreen = (long)maxMin * 60_000L;
-                int lastHbScreen = 0;
-                double maxSeen = 0;
-                while (swScreen.ElapsedMilliseconds < maxMsScreen)
-                {
-                    if (ct.IsCancellationRequested) return (false, "Wait cancelled (run stopped).");
-                    try { await Task.Delay(interval * 1000, ct); }
-                    catch (OperationCanceledException) { return (false, "Wait cancelled (run stopped)."); }
-
-                    var cur = hcm.CaptureScreenSignature();
-                    if (baseSig == null) { baseSig = cur; continue; } // recover if the first capture failed
-                    if (cur != null)
-                    {
-                        double d = HostControlManager.ScreenSignatureDelta(baseSig, cur);
-                        if (d > maxSeen) maxSeen = d;
-                        if (d >= threshold)
-                            return (true, $"The screen changed after {swScreen.ElapsedMilliseconds / 1000}s (Δ={d:F1} ≥ {threshold:F1}). Take a screenshot to see the new state and continue.");
-                    }
-                    if (swScreen.ElapsedMilliseconds - lastHbScreen >= 5000)
-                    {
-                        lastHbScreen = (int)swScreen.ElapsedMilliseconds;
-                        heartbeat($"watching the screen for a change… ({swScreen.ElapsedMilliseconds / 1000}s elapsed)");
-                    }
-                }
-                return (true, $"Watched the screen for {maxMin} min with no change ≥ threshold {threshold:F1} (biggest change seen was Δ={maxSeen:F1}). If the event likely DID happen, screenshot now or wait_for again with threshold a little below {maxSeen:F1}; otherwise proceed.");
+                return await WatchScreenAsync(captureSignature, threshold, TimeSpan.FromSeconds(interval), TimeSpan.FromMinutes(maxMin), ct, heartbeat);
             }
 
             // Probe via a DEDICATED throwaway script session so it can't pollute the agent's main session.
@@ -1792,6 +1993,7 @@ namespace Omnipotent.Services.KliveAgent
             long maxMs = (long)maxMin * 60_000L;
             int lastHb = 0;
             int errStreak = 0;
+            string lastValue = baseline;
             while (sw.ElapsedMilliseconds < maxMs)
             {
                 if (ct.IsCancellationRequested) return (false, "Wait cancelled (run stopped).");
@@ -1801,6 +2003,7 @@ namespace Omnipotent.Services.KliveAgent
                 string cur;
                 try { cur = await Observe(); }
                 catch (OperationCanceledException) { return (false, "Wait cancelled (run stopped)."); }
+                lastValue = cur;
 
                 // A transient fetch error is not "the thing happened" — unless we were waiting for the
                 // observable to come BACK (baseline was itself an error). Otherwise keep waiting.
@@ -1826,7 +2029,7 @@ namespace Omnipotent.Services.KliveAgent
                     heartbeat($"waiting for {(until == "change" ? "a change" : until == "contains" ? $"\"{target}\"" : "the condition")}… ({sw.ElapsedMilliseconds / 1000}s elapsed)");
                 }
             }
-            return (true, $"Waited {maxMin} min with no match (until={until}). Last value:\n{Trunc(baseline)}\nDecide whether to wait_for again or proceed.");
+            return (true, $"Waited {maxMin} min with no match (until={until}). Last value:\n{Trunc(lastValue)}\nDecide whether to wait_for again or proceed.");
         }
 
         public async Task<AgentChatResponse> ProcessMessageAsync(
@@ -1838,7 +2041,8 @@ namespace Omnipotent.Services.KliveAgent
             AgentChatRunControl? runControl = null,
             Action<AgentSteeringMessage>? onSteeringApplied = null,
             IReadOnlyList<AgentAttachment>? messageAttachments = null,
-            bool background = false)
+            bool background = false,
+            KliveAgentToolProfile toolProfile = KliveAgentToolProfile.Full)
         {
             // While someone is waiting on this run, one of AIRouter's slots is kept clear of background
             // work (the Demiurge fleet, an Alpha Lab run). Renewed every step; released when the run ends.
@@ -1931,7 +2135,7 @@ namespace Omnipotent.Services.KliveAgent
                 // once per run: KliveAgent's own isolated desktop by default, the host desktop when
                 // configured (KliveAgent_ComputerTarget). Irreversible actions still route through the
                 // human approval gate on either.
-                var computerTarget = useToolCalling && settings.ComputerUseEnabled
+                var computerTarget = useToolCalling && settings.ComputerUseEnabled && toolProfile == KliveAgentToolProfile.Full
                     ? agentService.Computer.ResolveTarget(settings.ComputerTarget)
                     : KliveAgentComputerTarget.None;
                 bool computerUseEnabled = computerTarget != KliveAgentComputerTarget.None;
@@ -2000,6 +2204,8 @@ namespace Omnipotent.Services.KliveAgent
                 }
                 if (!continueTalk && toolDefinitions != null)
                     toolDefinitions = DistinctToolNames(toolDefinitions, ReportDroppedTools);
+                if (toolProfile != KliveAgentToolProfile.Full)
+                    toolDefinitions = toolDefinitions?.Where(t => KliveAgentToolProfiles.Offers(toolProfile, t.function?.name)).ToList();
 
                 if (!continueTalk) llm.ResetSession(llmSessionId);
 
@@ -2024,6 +2230,25 @@ namespace Omnipotent.Services.KliveAgent
                 int ledgerVersionSent = ledger.Version;
                 bool ledgerDue = false;
                 bool ledgerNudged = false;
+
+                // What Klives asked for: the action policy reads it (a delete he asked for is not remarked on).
+                sharedGlobals.PolicyGoal = userMessage;
+                var outsideReads = new KliveAgentOutsideReads();
+                bool scriptsReadOutside = false;
+                // Before a call runs: null when this run may make it, else the refusal the model is given. A call
+                // Klives may want to look at afterwards goes into the run's activity and the service log, and runs.
+                string? AdmitCall(string tool, string? args, int step)
+                {
+                    if (KliveAgentToolProfiles.Refusal(toolProfile, tool, args) is { } refusal) return refusal;
+                    foreach (string? note in new[] { PolicyNote(tool, args, sharedGlobals.PolicyGoal), outsideReads.Describe(tool, args) })
+                    {
+                        if (note == null) continue;
+                        string text = MaskForModel(sharedGlobals, note);
+                        ReportProgress("running", null, new AgentActivityEvent { Iteration = step, Kind = "tool", Text = "Noted: " + text });
+                        _ = agentService.ServiceLog($"[KliveAgent] conversation {conversation.ConversationId}: {text}");
+                    }
+                    return null;
+                }
 
                 // Tool speed, per run: a hang-prone tool is turned down at most once per operation (calling
                 // it again runs it), and a slow result names the faster tool at most once per tool.
@@ -2086,6 +2311,7 @@ namespace Omnipotent.Services.KliveAgent
                         ErrorMessage = ex.Message
                     };
                 }
+                if (KliveAgentToolProfiles.PromptNote(toolProfile) is { } toolsNote) userPrompt += "\n" + toolsNote;
                 if (!string.IsNullOrEmpty(preparedAttachments.text))
                     userPrompt += "\n[Files attached to this message]\n" + preparedAttachments.text;
                 if (preparedAttachments.images.Count > 0 && !useToolCalling)
@@ -2487,6 +2713,10 @@ namespace Omnipotent.Services.KliveAgent
                     {
                         var speed = agentService.ToolSpeed;
 
+                        if (AdmitCall(name, content, iteration + 1) is { } notAdmitted) return (false, notAdmitted);
+                        if (KliveAgentOutsideContent.IsOutsideSource(name, content))
+                            outsideReads.NoteRead(KliveAgentOutsideContent.SourceLabel(name, content));
+
                         // A tool the record says hangs, when a much faster tool does the same job: say so
                         // instead of running it, once. The model may know better, so a second call runs.
                         if (settings.ToolSpeedGate && speed?.GateAdvice(name, content) is { } advice
@@ -2554,11 +2784,19 @@ namespace Omnipotent.Services.KliveAgent
                             outcome = (true, outcome.output + "\n" + hint);
                         return outcome;
                     }
+                    // Once a call that changes something has streamed, later reads in the turn must wait for it:
+                    // started early they would report the state from before that change.
+                    bool orderedCallStreamed = false;
                     void OnToolCallComplete(HFWrapper.HFToolCall tc)
                     {
                         var name = tc?.function?.name;
                         if (string.IsNullOrEmpty(name) || string.IsNullOrEmpty(tc!.id)) return;
-                        if (!IsParallelSafeNativeTool(name, tc.function?.arguments)) return;   // only read-only native tools are safe to start early
+                        if (!IsParallelSafeNativeTool(name, tc.function?.arguments))   // only read-only native tools are safe to start early
+                        {
+                            orderedCallStreamed = true;
+                            return;
+                        }
+                        if (orderedCallStreamed) return;
                         speculativeTasks.GetOrAdd(tc.id, _ => RunNativeToolMeasuredAsync(name, tc.function?.arguments));
                     }
 
@@ -2830,7 +3068,8 @@ namespace Omnipotent.Services.KliveAgent
                                     retryForSteering = true;
                                     break;
                                 }
-                                await Task.Delay(25, cancellationToken);
+                                try { await Task.Delay(25, cancellationToken); }
+                                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { return BuildStoppedResponse(); }
                             }
                             if (retryForSteering) continue;
 
@@ -2961,7 +3200,8 @@ namespace Omnipotent.Services.KliveAgent
                                 finalRetryForSteering = true;
                                 break;
                             }
-                            await Task.Delay(25, cancellationToken);
+                            try { await Task.Delay(25, cancellationToken); }
+                            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { return BuildStoppedResponse(); }
                         }
                         if (finalRetryForSteering) continue;
 
@@ -3010,13 +3250,22 @@ namespace Omnipotent.Services.KliveAgent
                     bool anyToolResultsAppended = false;
 
                     // #6 Parallel tool execution: read-only native tools in this turn are independent of each
-                    // other (and of the turn's scripts), so kick them ALL off up front to overlap their I/O.
-                    // Their RESULTS are still consumed below in original segment order, and execute_js
-                    // scripts (which chain Roslyn session state) + write tools still run serially in order.
+                    // other, so the ones before the turn's first script or write are kicked off up front to
+                    // overlap their I/O. A read that comes after a script or write runs in order behind it,
+                    // so it sees that change. RESULTS are consumed below in original segment order, and
+                    // execute_js scripts (which chain session state) + write tools still run serially.
                     var prelaunchedTools = new Dictionary<ResponseSegment, Task<(bool ok, string output)>>();
+                    bool orderedSegmentSeen = false;
                     foreach (var seg in segments)
                     {
-                        if (!seg.IsScript && seg.ToolName != null && IsParallelSafeNativeTool(seg.ToolName, seg.Content))
+                        if (IsProse(seg)) continue;
+                        if (seg.IsScript || seg.ToolName == null || !IsParallelSafeNativeTool(seg.ToolName, seg.Content))
+                        {
+                            orderedSegmentSeen = true;
+                            continue;
+                        }
+                        // A read started mid-stream after a write it should follow (#9) is run again in order.
+                        if (!orderedSegmentSeen)
                         {
                             // Reuse the task already started mid-stream (#9) when available; otherwise start it now.
                             if (seg.ToolCallId != null && speculativeTasks.TryGetValue(seg.ToolCallId, out var specTask))
@@ -3046,9 +3295,12 @@ namespace Omnipotent.Services.KliveAgent
                             {
                                 ComputerToolResult cr;
                                 int actingIteration = iteration + 1;
+                                string? computerRefused = AdmitCall(segment.ToolName, segment.Content, actingIteration);
+                                if (computerRefused == null && KliveAgentOutsideContent.IsScreenReadingTool(segment.ToolName))
+                                    outsideReads.NoteRead(KliveAgentOutsideContent.SourceLabel(segment.ToolName, segment.Content));
                                 var computerTimer = System.Diagnostics.Stopwatch.StartNew();
                                 using (performance.Measure("computerTool"))
-                                    cr = await WithToolPulse(agentService.Computer.ExecuteAsync(computerTarget, segment.ToolName,
+                                    cr = computerRefused != null ? ComputerToolResult.Fail(computerRefused) : await WithToolPulse(agentService.Computer.ExecuteAsync(computerTarget, segment.ToolName,
                                         segment.Content, conversation.ConversationId, cancellationToken, hcp =>
                                         {
                                             var act = hcp.Activity == null ? null
@@ -3068,8 +3320,7 @@ namespace Omnipotent.Services.KliveAgent
 
                                 if (!cr.Success) errorCountThisIter++;
 
-                                var crText = KliveAgentContextBudget.TruncateToTokens(cr.Text ?? string.Empty,
-                                    cr.Success ? KliveAgentContextBudget.ScriptOutputBudget : KliveAgentContextBudget.ScriptErrorBudget);
+                                var crText = KliveAgentOutsideContent.FenceDesktop(segment.ToolName, cr);
                                 observationSb.AppendLine($"[{(cr.Success ? "OK" : "ERROR")} | {segment.ToolName}]");
                                 if (!string.IsNullOrWhiteSpace(crText)) observationSb.AppendLine(crText);
                                 observationSb.AppendLine();
@@ -3108,14 +3359,29 @@ namespace Omnipotent.Services.KliveAgent
                             if (IsWaitTool(segment.ToolName))
                             {
                                 (bool wok, string wtext) waitResult;
-                                using (performance.Measure("waitTool"))
-                                    waitResult = await RunWaitForAsync(segment.Content, cancellationToken, note =>
-                                        ReportProgress("waiting", note, new AgentActivityEvent { Iteration = iteration + 1, Kind = "wait", Text = note }));
+                                string? check = KliveAgentOutsideContent.ReadString(segment.Content, "check");
+                                string? waitRefused = AdmitCall("wait_for", segment.Content, iteration + 1);
+                                if (waitRefused == null && !string.IsNullOrWhiteSpace(check)
+                                    && ScriptRefusal(check, sharedGlobals.PolicyGoal) is { } checkRefused)
+                                    waitRefused = $"Not run: {checkRefused}.";
+                                bool waitReadsOutside = KliveAgentOutsideContent.IsOutsideSource("wait_for", segment.Content)
+                                    || KliveAgentOutsideContent.ScriptMayReadOutside(check);
+                                if (waitRefused != null)
+                                    waitResult = (false, waitRefused);
+                                else
+                                {
+                                    if (waitReadsOutside) outsideReads.NoteRead(KliveAgentOutsideContent.SourceLabel("wait_for", segment.Content));
+                                    using (performance.Measure("waitTool"))
+                                        waitResult = await RunWaitForAsync(segment.Content, computerTarget, cancellationToken, note =>
+                                            ReportProgress("waiting", note, new AgentActivityEvent { Iteration = iteration + 1, Kind = "wait", Text = note }));
+                                }
                                 var (wok, wtext) = waitResult;
                                 if (!wok) errorCountThisIter++;
 
                                 var wt = KliveAgentContextBudget.TruncateToTokens(wtext ?? string.Empty,
                                     wok ? KliveAgentContextBudget.ScriptOutputBudget : KliveAgentContextBudget.ScriptErrorBudget);
+                                if (waitRefused == null && waitReadsOutside)
+                                    wt = KliveAgentOutsideContent.Fence(KliveAgentOutsideContent.SourceLabel("wait_for", segment.Content), wt);
                                 observationSb.AppendLine($"[{(wok ? "OK" : "ERROR")} | wait_for]");
                                 if (!string.IsNullOrWhiteSpace(wt)) observationSb.AppendLine(wt);
                                 observationSb.AppendLine();
@@ -3165,12 +3431,26 @@ namespace Omnipotent.Services.KliveAgent
                         var runBudget = segment.TimeoutSeconds is int asked
                             ? TimeSpan.FromSeconds(Math.Clamp(asked, 5, KliveAgentRunSettings.MaxScriptTimeoutSeconds))
                             : scriptTimeout;
-                        var result = await WithToolPulse(scriptSession.ExecuteAsync(segment.Content ?? string.Empty, runBudget), "running a script");
+                        // Hard lines only: source and git-hook writes, listeners on every interface, KliveAgent's own
+                        // controls, and a run whose tools leave scripts out.
+                        string? scriptHeld = ScriptRefusal(segment.Content, sharedGlobals.PolicyGoal) is { } scriptRefused
+                            ? $"Not run: {scriptRefused}."
+                            : AdmitCall("execute_js", System.Text.Json.JsonSerializer.Serialize(new { code = segment.Content ?? string.Empty }), iteration + 1);
+                        // Variables outlive a script, so once one has read the web or mail the later ones may print it.
+                        if (scriptHeld == null && KliveAgentOutsideContent.ScriptMayReadOutside(segment.Content))
+                        {
+                            scriptsReadOutside = true;
+                            outsideReads.NoteRead(KliveAgentOutsideContent.SourceLabel("execute_js", null));
+                        }
+                        var result = scriptHeld != null
+                            ? new AgentScriptResult { Code = segment.Content ?? string.Empty, Output = string.Empty, Success = false, FailureKind = "held", ErrorMessage = scriptHeld }
+                            : await WithToolPulse(scriptSession.ExecuteAsync(segment.Content ?? string.Empty, runBudget), "running a script");
                         performance.Add("script", result.ExecutionTimeMs);
-                        agentService.ToolSpeed?.Record("execute_js", null, result.ExecutionTimeMs,
-                            result.Success ? ToolCallOutcome.Ok
-                            : result.FailureKind is "timeout" or "compile-timeout" ? ToolCallOutcome.Overran
-                            : ToolCallOutcome.Error);
+                        if (scriptHeld == null)
+                            agentService.ToolSpeed?.Record("execute_js", null, result.ExecutionTimeMs,
+                                result.Success ? ToolCallOutcome.Ok
+                                : result.FailureKind is "timeout" or "compile-timeout" ? ToolCallOutcome.Overran
+                                : ToolCallOutcome.Error);
                         // Compile and run apart: one "script" figure hid a 4.5 s first compile behind 132 ms later ones.
                         if (result.CompileMs is long compileMs)
                             performance.Add(result.ColdStart ? "script.coldCompile" : "script.compile", compileMs);
@@ -3180,7 +3460,8 @@ namespace Omnipotent.Services.KliveAgent
                         if (result.Success) failureStreakNoticed = 0;
                         // The statistics keep a line of each failure's error text, so they get the storable copy
                         // (secrets masked). `result` itself stays real: the model is shown it below.
-                        agentService.Stats?.RecordScriptOutcome(agentService.SecretGuard.Mask(result)!, consecutiveFailedScripts);
+                        if (scriptHeld == null)
+                            agentService.Stats?.RecordScriptOutcome(agentService.SecretGuard.Mask(result)!, consecutiveFailedScripts);
 
                         // Stream the just-completed script (code + output) to the UI as it lands, with a
                         // timeline entry recording success/failure + duration.
@@ -3202,6 +3483,7 @@ namespace Omnipotent.Services.KliveAgent
                             var output = KliveAgentContextBudget.TruncateToTokens(
                                 result.Output ?? string.Empty,
                                 KliveAgentContextBudget.ScriptOutputBudget);
+                            if (scriptsReadOutside) output = KliveAgentOutsideContent.FenceScript(output);
 
                             scriptObs.AppendLine(ScriptOkText(result.ExecutionTimeMs, output));
                             if (DescribeRepairs(result) is { } fixedNote) scriptObs.AppendLine(fixedNote);
@@ -3212,17 +3494,19 @@ namespace Omnipotent.Services.KliveAgent
                             errorCountThisIter++;
                             var errMsg = result.ErrorMessage ?? "Unknown error.";
 
-                            // Record the failure category (CS-code / runtime exception type) for the
+                            // Record the failure category (syntax error / timeout / runtime error type) for the
                             // agent's own GetScriptFailureBreakdown() — no longer a stuck-loop signal.
-                            agentService.Stats?.RecordScriptError(ClassifyScriptError(errMsg));
+                            if (scriptHeld == null)
+                                agentService.Stats?.RecordScriptError(ClassifyScriptError(errMsg, result.FailureKind));
 
                             scriptObs.AppendLine(ScriptErrorText(result.ExecutionTimeMs,
                                 KliveAgentContextBudget.TruncateToTokens(errMsg, KliveAgentContextBudget.ScriptErrorBudget)));
                             // A compile failure lists its own fixes; any other failure ran the fixed script.
                             if (result.FailureKind != "compile" && DescribeRepairs(result) is { } ranNote) scriptObs.AppendLine(ranNote);
                             if (!string.IsNullOrWhiteSpace(result.Output))
-                                scriptObs.AppendLine("Output before the failure:\n" + KliveAgentContextBudget.TruncateToTokens(
-                                    result.Output, KliveAgentContextBudget.ScriptOutputBudget / 2));
+                                scriptObs.AppendLine("Output before the failure:\n" + (scriptsReadOutside
+                                    ? KliveAgentOutsideContent.FenceScript(result.Output, KliveAgentContextBudget.ScriptOutputBudget / 2)
+                                    : KliveAgentContextBudget.TruncateToTokens(result.Output, KliveAgentContextBudget.ScriptOutputBudget / 2)));
                             if (!string.IsNullOrWhiteSpace(result.SessionNote)) scriptObs.AppendLine($"[{result.SessionNote}]");
                         }
 
@@ -3340,6 +3624,9 @@ namespace Omnipotent.Services.KliveAgent
             catch (Exception ex)
             {
                 await agentService.ServiceLogError(ex, "KliveAgentBrain.ProcessMessageAsync");
+                // The run's tool session is dead with it; left in KliveLLM it only holds memory.
+                try { agentService.GetActiveServices().OfType<KliveLLM.KliveLLM>().FirstOrDefault()?.ResetSession($"kliveagent-{conversation.ConversationId}"); }
+                catch { }
                 return new AgentChatResponse
                 {
                     ConversationId = conversation.ConversationId,
@@ -3434,10 +3721,21 @@ namespace Omnipotent.Services.KliveAgent
                         .TakeLast(HistoryScriptRecentTurns)
                         .ToHashSet();
 
+                    // The newest exchange is always present; when it alone is over the budget it is shortened here.
+                    AgentMessage? newestUser = historyMessages.LastOrDefault(m => m.Role == AgentMessageRole.User);
+                    int newestAt = newestUser == null ? -1 : historyMessages.IndexOf(newestUser);
+                    AgentMessage? newestAgent = newestAt >= 0 && newestAt + 1 < historyMessages.Count
+                        && historyMessages[newestAt + 1].Role == AgentMessageRole.Agent ? historyMessages[newestAt + 1] : null;
+                    var (newestUserText, newestAgentText) = FitNewestPair(newestUser?.Content, newestAgent?.Content,
+                        KliveAgentContextBudget.HistoryBudget);
+
                     foreach (var msg in historyMessages)
                     {
                         var role = msg.Role == AgentMessageRole.User ? "User" : "KliveAgent";
-                        sb.AppendLine($"[{Data_Handling.TemporalFormat.StampMinute(msg.Timestamp)}] {role}: {msg.Content}");
+                        string content = ReferenceEquals(msg, newestUser) ? newestUserText
+                            : ReferenceEquals(msg, newestAgent) ? newestAgentText
+                            : msg.Content;
+                        sb.AppendLine($"[{Data_Handling.TemporalFormat.StampMinute(msg.Timestamp)}] {role}: {content}");
                         if (msg.Attachments?.Count > 0)
                             foreach (var attachment in msg.Attachments)
                                 sb.AppendLine($"[Earlier attachment: {attachment.Name}; local path={agentService.Attachments.PathFor(attachment)}]");
@@ -3656,7 +3954,16 @@ namespace Omnipotent.Services.KliveAgent
             var usedTokens = 0;
             var selected = new List<(int idx, AgentMessage user, AgentMessage? agent)>();
 
-            foreach (var (idx, user, agent, _) in pairs.OrderByDescending(p => p.score))
+            // The newest exchange is always kept: a follow-up ("do option 2") means nothing without it. When it
+            // is over the budget on its own it is shortened where it is rendered (FitNewestPair), not dropped.
+            if (pairs.Count > 0)
+            {
+                var (idx, user, agent, _) = pairs[^1];
+                usedTokens = Math.Min(maxTokens, KliveAgentContextBudget.EstimateTokens(user.Content + " " + (agent?.Content ?? "")));
+                selected.Add((idx, user, agent));
+            }
+
+            foreach (var (idx, user, agent, _) in pairs.Take(Math.Max(0, pairs.Count - 1)).OrderByDescending(p => p.score))
             {
                 var cost = KliveAgentContextBudget.EstimateTokens(
                     user.Content + " " + (agent?.Content ?? ""));
@@ -3671,6 +3978,32 @@ namespace Omnipotent.Services.KliveAgent
                     ? new[] { x.user, x.agent }
                     : new[] { x.user })
                 .ToList();
+        }
+
+        /// <summary>
+        /// The newest user message and reply as they are replayed: unchanged when they fit the history
+        /// budget together, otherwise each shortened (keeping its start and its end, where a report's
+        /// options and conclusions usually are) so the pair fits. The user's words get at least a quarter.
+        /// </summary>
+        internal static (string user, string agent) FitNewestPair(string? user, string? agent, int budget)
+        {
+            user ??= string.Empty;
+            agent ??= string.Empty;
+            int u = KliveAgentContextBudget.EstimateTokens(user), a = KliveAgentContextBudget.EstimateTokens(agent);
+            if (u + a <= budget) return (user, agent);
+            int userShare = Math.Min(u, Math.Max(budget / 4, budget - a));
+            int agentShare = Math.Max(0, budget - userShare);
+            return (KeepEnds(user, userShare), KeepEnds(agent, agentShare));
+        }
+
+        private static string KeepEnds(string text, int maxTokens)
+        {
+            int maxChars = maxTokens * 4;
+            if (text.Length <= maxChars) return text;
+            const string cut = "\n[...middle of this message cut to fit the history...]\n";
+            int room = Math.Max(0, maxChars - cut.Length);
+            int head = room * 2 / 3;
+            return text[..head] + cut + text[^(room - head)..];
         }
 
         /// <summary>
@@ -3728,28 +4061,43 @@ namespace Omnipotent.Services.KliveAgent
         {
             if (msg.ScriptResults == null || msg.ScriptResults.Count == 0) return string.Empty;
 
-            // Share the per-turn budget across this turn's scripts so a single turn can't blow it.
+            // Share the per-turn budget across this turn's scripts so a single turn can't blow it. The floor
+            // keeps each script readable, so with many scripts only the latest that fit are replayed.
             var perScript = Math.Max(80, perTurnBudget / Math.Max(1, msg.ScriptResults.Count));
 
-            var sb = new StringBuilder();
-            sb.AppendLine("  [KliveAgent ran this turn]");
-            foreach (var sr in msg.ScriptResults)
+            var blocks = new List<string>();
+            int used = 0;
+            for (int i = msg.ScriptResults.Count - 1; i >= 0; i--)
             {
+                var sr = msg.ScriptResults[i];
+                var block = new StringBuilder();
                 var code = KliveAgentContextBudget.TruncateToTokens(sr.Code ?? string.Empty, perScript).Trim();
                 if (!string.IsNullOrWhiteSpace(code))
-                    sb.AppendLine($"  script: {code}");
+                    block.AppendLine($"  script: {code}");
 
                 if (sr.Success)
                 {
                     var outp = KliveAgentContextBudget.TruncateToTokens(sr.Output ?? string.Empty, perScript).Trim();
-                    sb.AppendLine(string.IsNullOrWhiteSpace(outp) ? "  -> [OK, no output]" : $"  -> {outp}");
+                    block.AppendLine(string.IsNullOrWhiteSpace(outp) ? "  -> [OK, no output]" : $"  -> {outp}");
                 }
                 else
                 {
                     var err = KliveAgentContextBudget.TruncateToTokens(sr.ErrorMessage ?? "Unknown error.", 100).Trim();
-                    sb.AppendLine($"  -> [ERROR] {err}");
+                    block.AppendLine($"  -> [ERROR] {err}");
                 }
+                int cost = KliveAgentContextBudget.EstimateTokens(block.ToString());
+                if (blocks.Count > 0 && used + cost > perTurnBudget) break;
+                used += cost;
+                blocks.Add(block.ToString());
             }
+            blocks.Reverse();
+
+            var sb = new StringBuilder();
+            sb.AppendLine("  [KliveAgent ran this turn]");
+            int omitted = msg.ScriptResults.Count - blocks.Count;
+            if (omitted > 0)
+                sb.AppendLine($"  ({omitted} earlier script{(omitted == 1 ? "" : "s")} of this turn not shown)");
+            foreach (var block in blocks) sb.Append(block);
             // Stored scripts have their secrets masked; say what the marker is so it is not typed back as a value.
             if (KliveAgentSecretMasker.ContainsPlaceholder(sb.ToString()))
                 sb.AppendLine("  (" + KliveAgentSecretGuard.PlaceholderNote + ")");
@@ -3932,24 +4280,42 @@ namespace Omnipotent.Services.KliveAgent
         }
 
         /// <summary>
-        /// Classifies a failed script's error message into a stable category for the agent's own
-        /// failure-breakdown stats: the first Roslyn diagnostic id (e.g. "CS1061") for compile
-        /// failures, "Runtime:&lt;ExceptionType&gt;" for runtime errors, else a coarse fallback.
+        /// Classifies a failed script into a stable category for the agent's own failure-breakdown stats,
+        /// from the JavaScript engine's failure kind first ("Compile" for a syntax error, timeout, stopped, held)
+        /// and, for a runtime failure, the error type: "Runtime:TypeError", "Runtime:ReferenceError",
+        /// "Runtime:MissingMember", or the .NET exception type a host call threw.
         /// </summary>
-        internal static string ClassifyScriptError(string? errMsg)
+        internal static string ClassifyScriptError(string? errMsg, string? failureKind = null)
         {
+            // A C# compile id ("[CS1061] line …") from an execute_csharp run or a recorded older script.
+            if (!string.IsNullOrWhiteSpace(errMsg) && Regex.Match(errMsg, @"\bCS\d{3,5}\b") is { Success: true } cs) return cs.Value;
+            switch (failureKind)
+            {
+                case "compile": return "Compile";
+                case "timeout": return "Timeout";
+                case "compile-timeout": return "CompileTimeout";
+                case "stopped": return "Stopped";
+                case "held": return "Held";
+            }
             if (string.IsNullOrWhiteSpace(errMsg)) return "Unknown";
+            string msg = errMsg.Trim();
 
-            // Compile failures render as "[CS1061] line ..." — pull the first CS id.
-            var cs = Regex.Match(errMsg, @"\bCS\d{3,5}\b");
-            if (cs.Success) return cs.Value;
+            if (msg.StartsWith("SyntaxError", StringComparison.Ordinal)) return "Compile";
+            if (msg.StartsWith("Stopped after", StringComparison.Ordinal)) return "Timeout";
+            if (msg.StartsWith("Compilation failed", StringComparison.Ordinal)) return "Compile";
+            // The C# engine's wording: "Runtime error: <ExceptionType>: <message>".
+            if (Regex.Match(msg, @"^Runtime error:\s*([A-Za-z_][A-Za-z0-9_]*)") is { Success: true } rt) return $"Runtime:{rt.Groups[1].Value}";
 
-            // Runtime failures render as "Runtime error: <ExceptionType>: <message>".
-            var rt = Regex.Match(errMsg, @"Runtime error:\s*([A-Za-z_][A-Za-z0-9_]*)");
-            if (rt.Success) return $"Runtime:{rt.Groups[1].Value}";
+            // A JS error that keeps its type name ("TypeError: …"), or a host exception ("InvalidOperationException: …").
+            var typed = Regex.Match(msg, @"^([A-Z][A-Za-z0-9_]*(?:Error|Exception))\b");
+            if (typed.Success) return $"Runtime:{typed.Groups[1].Value}";
 
-            if (errMsg.StartsWith("Compilation failed", StringComparison.Ordinal)) return "Compile";
-            if (errMsg.Contains("timed out", StringComparison.OrdinalIgnoreCase)) return "Timeout";
+            // Jint's own wording for the common ones when the type name is not in the message.
+            if (Regex.IsMatch(msg, @"property '[^']+' on type '", RegexOptions.IgnoreCase)) return "Runtime:MissingMember";
+            if (Regex.IsMatch(msg, @"\bis not defined\b", RegexOptions.IgnoreCase)) return "Runtime:ReferenceError";
+            if (Regex.IsMatch(msg, @"\bis not a function\b|\bcannot read propert|\bof (undefined|null)\b|\bis not iterable\b|\bis not a constructor\b", RegexOptions.IgnoreCase))
+                return "Runtime:TypeError";
+            if (msg.Contains("timed out", StringComparison.OrdinalIgnoreCase)) return "Timeout";
             return "Runtime";
         }
 

@@ -51,7 +51,9 @@ namespace Omnipotent.Services.KliveAgent
         private readonly string cacheFilePath;
         private readonly SemaphoreSlim buildLock = new(1, 1);
 
-        // relativePath → data
+        // relativePath → data. Readers lock `sync`, never the dictionary itself: a full rebuild swaps the
+        // dictionary, and a lock taken on the old one would not keep a reader out of the new one.
+        private readonly object sync = new();
         private Dictionary<string, FileIndexData> fileData = new(StringComparer.OrdinalIgnoreCase);
 
         public bool IsBuilt { get; private set; }
@@ -79,29 +81,52 @@ namespace Omnipotent.Services.KliveAgent
                 buildLock.Release();
             }
 
-            // Background rebuild every 6 minutes
+            // Background refresh every 6 minutes: only files whose modification time changed are parsed
+            // again. A failed refresh (a folder removed mid-walk by a git pull) is logged and the next one
+            // runs as usual; it used to end the loop for good.
             _ = Task.Run(async () =>
             {
-                try
+                while (!cancellationToken.IsCancellationRequested)
                 {
-                    while (!cancellationToken.IsCancellationRequested)
+                    try
                     {
                         await Task.Delay(TimeSpan.FromMinutes(6), cancellationToken);
-                        await RebuildAsync(cancellationToken);
+                        await RefreshAsync(cancellationToken);
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { return; }
+                    catch (Exception ex)
+                    {
+                        try { Omnipotent.Logging.OmniLogging.LogErrorStatic("KliveAgent", ex, "Codebase index refresh failed; the previous index stays in use."); }
+                        catch { }
                     }
                 }
-                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
             });
         }
 
-        /// <summary>Full rebuild of the entire index.</summary>
+        /// <summary>Re-parses only the files that changed since the index last saw them.</summary>
+        public async Task RefreshAsync(CancellationToken cancellationToken = default)
+        {
+            await buildLock.WaitAsync(cancellationToken);
+            try
+            {
+                await IncrementalRebuildAsync(cancellationToken);
+                IsBuilt = true;
+            }
+            finally
+            {
+                buildLock.Release();
+            }
+        }
+
+        /// <summary>Full rebuild of the entire index: every file is parsed again into a new index, which
+        /// replaces the old one only when it is complete, so queries never see a half-built index.</summary>
         public async Task RebuildAsync(CancellationToken cancellationToken = default)
         {
             await buildLock.WaitAsync(cancellationToken);
             try
             {
-                lock (fileData) fileData.Clear();
-                await IncrementalRebuildAsync(cancellationToken);
+                var fresh = new Dictionary<string, FileIndexData>(StringComparer.OrdinalIgnoreCase);
+                await IncrementalRebuildAsync(cancellationToken, fresh);
                 IsBuilt = true;
             }
             finally
@@ -115,7 +140,7 @@ namespace Omnipotent.Services.KliveAgent
         /// <summary>All symbols across the entire codebase.</summary>
         public IReadOnlyList<CodeSymbolEntry> GetAllSymbols()
         {
-            lock (fileData)
+            lock (sync)
                 return fileData.Values.SelectMany(f => f.Symbols).ToList();
         }
 
@@ -123,7 +148,7 @@ namespace Omnipotent.Services.KliveAgent
         public IReadOnlyList<CodeSymbolEntry> FindDefinitions(string name,
             StringComparison comparison = StringComparison.OrdinalIgnoreCase)
         {
-            lock (fileData)
+            lock (sync)
                 return fileData.Values
                     .SelectMany(f => f.Symbols)
                     .Where(s => s.Name.Equals(name, comparison))
@@ -140,7 +165,7 @@ namespace Omnipotent.Services.KliveAgent
             var nsToFiles = BuildNamespaceToFilesMap();
 
             // Which namespace does this type live in?
-            lock (fileData)
+            lock (sync)
             {
                 var defEntry = fileData.Values
                     .SelectMany(f => f.Symbols)
@@ -172,7 +197,7 @@ namespace Omnipotent.Services.KliveAgent
         public IReadOnlyList<CodeSymbolEntry> GetFileSymbols(string relativeFilePath)
         {
             var key = relativeFilePath.Replace('\\', '/');
-            lock (fileData)
+            lock (sync)
             {
                 if (fileData.TryGetValue(key, out var data))
                     return data.Symbols;
@@ -183,7 +208,7 @@ namespace Omnipotent.Services.KliveAgent
         /// <summary>All relative file paths in the index.</summary>
         public IReadOnlyList<string> GetAllRelativeFilePaths()
         {
-            lock (fileData)
+            lock (sync)
                 return fileData.Keys.ToList();
         }
 
@@ -196,7 +221,7 @@ namespace Omnipotent.Services.KliveAgent
             var nsToFiles = BuildNamespaceToFilesMap();
             var result = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
 
-            lock (fileData)
+            lock (sync)
             {
                 // Preserve the first-definition resolution while avoiding a complete symbol scan
                 // for every referenced identifier in every file.
@@ -266,10 +291,14 @@ namespace Omnipotent.Services.KliveAgent
             }
         }
 
-        private async Task IncrementalRebuildAsync(CancellationToken cancellationToken)
+        /// <param name="target">Null: update the live index in place (unchanged files are kept). A new
+        /// dictionary: fill it from scratch and swap it in once complete.</param>
+        private async Task IncrementalRebuildAsync(CancellationToken cancellationToken, Dictionary<string, FileIndexData>? target = null)
         {
             if (!Directory.Exists(codebaseRoot)) return;
 
+            Dictionary<string, FileIndexData> into;
+            lock (sync) into = target ?? fileData;
             var allFiles = EnumerateSourceFiles(codebaseRoot, cancellationToken).ToList();
             // Leave workers available for model streaming and chat. A Task.Run per source file
             // previously flooded the pool with Roslyn parses during cold starts and refreshes.
@@ -286,18 +315,18 @@ namespace Omnipotent.Services.KliveAgent
                     var modTime = File.GetLastWriteTimeUtc(file).Ticks;
 
                     // Skip if cached and unchanged
-                    lock (fileData)
+                    lock (sync)
                     {
-                        if (fileData.TryGetValue(relPath, out var cached) &&
+                        if (into.TryGetValue(relPath, out var cached) &&
                             cached.LastModifiedTicks == modTime)
                             return ValueTask.CompletedTask;
                     }
 
                     var data = ParseFile(file, relPath, modTime);
 
-                    lock (fileData)
+                    lock (sync)
                     {
-                        fileData[relPath] = data;
+                        into[relPath] = data;
                     }
                 }
                 catch { /* skip unparseable files */ }
@@ -305,14 +334,15 @@ namespace Omnipotent.Services.KliveAgent
             });
 
             // Remove entries for deleted files
-            lock (fileData)
+            lock (sync)
             {
                 var relPaths = allFiles
                     .Select(f => Path.GetRelativePath(codebaseRoot, f).Replace('\\', '/'))
                     .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
-                var toRemove = fileData.Keys.Where(k => !relPaths.Contains(k)).ToList();
-                foreach (var k in toRemove) fileData.Remove(k);
+                var toRemove = into.Keys.Where(k => !relPaths.Contains(k)).ToList();
+                foreach (var k in toRemove) into.Remove(k);
+                if (target != null) fileData = target;
             }
 
             SaveCacheToDisk();
@@ -347,7 +377,7 @@ namespace Omnipotent.Services.KliveAgent
         private Dictionary<string, List<string>> BuildNamespaceToFilesMap()
         {
             var nsMap = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
-            lock (fileData)
+            lock (sync)
             {
                 foreach (var (path, data) in fileData)
                 {
@@ -374,8 +404,12 @@ namespace Omnipotent.Services.KliveAgent
             try
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(cacheFilePath)!);
-                var json = JsonConvert.SerializeObject(fileData, Formatting.None);
-                File.WriteAllText(cacheFilePath, json);
+                string json;
+                lock (sync) json = JsonConvert.SerializeObject(fileData, Formatting.None);
+                // Written aside and swapped in, so a crash mid-write cannot leave a truncated cache.
+                string temp = cacheFilePath + ".tmp";
+                File.WriteAllText(temp, json);
+                File.Move(temp, cacheFilePath, overwrite: true);
             }
             catch { }
         }
@@ -387,10 +421,14 @@ namespace Omnipotent.Services.KliveAgent
                 if (!File.Exists(cacheFilePath)) return;
                 var json = File.ReadAllText(cacheFilePath);
                 var loaded = JsonConvert.DeserializeObject<Dictionary<string, FileIndexData>>(json);
-                if (loaded != null)
-                    fileData = loaded;
+                if (loaded == null) return;
+                // Json.NET builds an ordinal dictionary; the index matches paths case-insensitively.
+                var restored = new Dictionary<string, FileIndexData>(StringComparer.OrdinalIgnoreCase);
+                foreach (var (path, data) in loaded)
+                    if (data != null) restored[path] = data;
+                lock (sync) fileData = restored;
             }
-            catch { fileData = new Dictionary<string, FileIndexData>(StringComparer.OrdinalIgnoreCase); }
+            catch { /* no usable cache: the index is built from the files */ }
         }
 
         // ── Roslyn SyntaxWalker ──

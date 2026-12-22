@@ -132,13 +132,13 @@ namespace Omnipotent.Services.KliveAgent
                 foreach (var kind in result.Repairs!.Select(RepairKindOf).Distinct())
                     _repairKinds.AddOrUpdate(kind, 1, (_, n) => n + 1);
 
-            if (!result.Success && result.FailureKind != "stopped")
+            if (!result.Success && result.FailureKind is not ("stopped" or "held"))
             {
                 var example = new ScriptFailureExample
                 {
                     AtUtc = DateTime.UtcNow,
                     Kind = result.FailureKind ?? "runtime",
-                    Code = KliveAgentBrain.ClassifyScriptError(result.ErrorMessage),
+                    Code = KliveAgentBrain.ClassifyScriptError(result.ErrorMessage, result.FailureKind),
                     Summary = SummariseFailure(result.ErrorMessage),
                 };
                 lock (_scriptHealthLock)
