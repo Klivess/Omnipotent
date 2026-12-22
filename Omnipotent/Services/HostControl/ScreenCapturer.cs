@@ -4,7 +4,6 @@ using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
-using Omnipotent.Threading;
 
 namespace Omnipotent.Services.HostControl
 {
@@ -40,6 +39,10 @@ namespace Omnipotent.Services.HostControl
             var (vx, vy, vw, vh) = NativeInput.GetVirtualScreenBounds();
             return CaptureRegion(vx, vy, vw, vh, maxWidth, quality, "full screen");
         }
+
+        /// <summary>The region an earlier <see cref="CaptureResult"/> showed, as it is now, at the same image size.</summary>
+        public CaptureResult CaptureAgain(int originX, int originY, int shownWidth, int shownHeight, double scale, long quality = 72) =>
+            CaptureRegion(originX, originY, (int)Math.Round(shownWidth / scale), (int)Math.Round(shownHeight / scale), shownWidth, quality, "same region");
 
         private CaptureResult CaptureRegion(int x, int y, int w, int h, int maxWidth, long quality, string desc)
         {

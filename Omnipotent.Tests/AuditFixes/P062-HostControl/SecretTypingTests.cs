@@ -122,6 +122,14 @@ namespace Omnipotent.Tests.AuditFixes.P062_HostControl
         [InlineData("www.okta.com", "okta.com")]
         [InlineData("shop.s3.eu-west-2.amazonaws.com", "shop.s3.eu-west-2.amazonaws.com")]
         [InlineData("login.shop.b2clogin.com", "shop.b2clogin.com")]
+        [InlineData("shop-uc.a.run.app", "shop-uc.a.run.app")]
+        [InlineData("shop.appspot.com", "shop.appspot.com")]
+        [InlineData("x.lambda-url.us-east-1.on.aws", "x.lambda-url.us-east-1.on.aws")]
+        [InlineData("x.2.azurestaticapps.net", "x.2.azurestaticapps.net")]
+        [InlineData("x.z13.web.core.windows.net", "x.z13.web.core.windows.net")]
+        [InlineData("x.up.railway.app", "x.up.railway.app")]
+        [InlineData("shop.clerk.accounts.dev", "shop.clerk.accounts.dev")]
+        [InlineData("login.shop.uk.com", "shop.uk.com")]
         public void SiteOf_IsWhatOneOwnerControls(string host, string site) => Assert.Equal(site, HostSecretPolicy.SiteOf(host));
 
         [Theory]
@@ -130,6 +138,10 @@ namespace Omnipotent.Tests.AuditFixes.P062_HostControl
         [InlineData("acme.okta.com", "evil.okta.com")]
         [InlineData("okta.com", "evil.okta.com")]
         [InlineData("microsoft.com", "evil.eastus.cloudapp.azure.com")]
+        [InlineData("shop-uc.a.run.app", "evil-uc.a.run.app")]
+        [InlineData("run.app", "evil-uc.a.run.app")]
+        [InlineData("shop.up.railway.app", "evil.up.railway.app")]
+        [InlineData("klives.atlassian.net", "evil.atlassian.net")]
         public void ALoginForOneTenant_IsRefusedOnAnother(string own, string other)
         {
             string? RefusalOn(string service, string host) =>
@@ -141,6 +153,81 @@ namespace Omnipotent.Tests.AuditFixes.P062_HostControl
             Assert.Contains($"account_register service=\"{other}\"", RefusalOn(own, other));
             Assert.NotNull(RefusalOn(other, own));
         }
+
+        [Theory]
+        [InlineData("atlassian.com")]
+        [InlineData("atlassian.net")]
+        [InlineData("trello.com")]
+        [InlineData("bitbucket.org")]
+        [InlineData("atlassian")]
+        public void AnAtlassianLogin_IsRefusedOnACustomersSite(string service) =>
+            Assert.False(HostSecretPolicy.AccountMatchesHost(service, null, "evil.atlassian.net"));
+
+        [Theory]
+        [InlineData("klives.newhost.example", "evil.newhost.example")] // a hosting company no list knows
+        [InlineData("klives.auth.us-east-1.newhost.example", "evil.auth.us-east-1.newhost.example")]
+        [InlineData("shop.newhost.example", "evil.newhost.example")]
+        [InlineData("app.newhost.example", "evil.newhost.example")]
+        public void ANameBesideTheRecordedOne_IsRefused(string own, string other)
+        {
+            Assert.True(HostSecretPolicy.AccountMatchesHost(own, null, own));
+            Assert.False(HostSecretPolicy.AccountMatchesHost(own, null, other));
+            Assert.False(HostSecretPolicy.AccountMatchesHost(own, "site: third.newhost.example", other)); // a note admits only the host it names
+        }
+
+        /// <summary>Two hosts of one site that share a login: what the refusal says keeps one record and one password for both.</summary>
+        [Theory]
+        [InlineData("tickets.shop.example", null)]
+        [InlineData("tickets.shop.example", "made for the bot")]
+        [InlineData("shop", "site: tickets.shop.example")]
+        public void FollowingTheRefusal_OpensEveryHostOfTheSite_WithOneRecord(string service, string? notes)
+        {
+            var account = new RegisteredAccount { ServiceKey = service, Username = "klives", Notes = notes };
+            string? RefusalOn(string host) => HostSecretPolicy.Refusal($"{{account:{service}/password}}",
+                HostSecretPolicy.PageHosts(new[] { $"https://{host}/login" }), _ => new[] { account });
+
+            Assert.Null(RefusalOn("tickets.shop.example"));
+            foreach (string host in new[] { "book.shop.example", "www.blog.shop.example" })
+            {
+                string refusal = RefusalOn(host)!;
+                Assert.DoesNotContain("account_register", refusal);
+                Assert.DoesNotContain("password reset", refusal);
+                string start = $"account_update service=\"{service}\" username=\"klives\" notes=\"";
+                account.Notes = refusal[(refusal.IndexOf(start, StringComparison.Ordinal) + start.Length)..].TrimEnd('.', '"')
+                    .Replace("<domain>", HostSecretPolicy.OwnerOf(host));
+                Assert.Null(RefusalOn(host));
+            }
+            foreach (string host in new[] { "tickets.shop.example", "book.shop.example", "blog.shop.example" })
+                Assert.Null(RefusalOn(host));
+            Assert.EndsWith(notes ?? "", account.Notes);
+            Assert.NotNull(RefusalOn("evil.shop.example"));
+        }
+
+        [Theory]
+        [InlineData("tickets.shop.example", "site: evil.example", "evil.example")]
+        [InlineData("klives.atlassian.net", "site: evil.atlassian.net", "evil.atlassian.net")]
+        [InlineData("shop-uc.a.run.app", "site: evil-uc.a.run.app", "evil-uc.a.run.app")]
+        public void ANoteOnADomainAccount_NeverOpensAnotherSite(string service, string notes, string host) =>
+            Assert.False(HostSecretPolicy.AccountMatchesHost(service, notes, host));
+
+        [Theory]
+        [InlineData("shop.example", "tickets.shop.example")]
+        [InlineData("tickets.shop.example", "login.shop.example")]
+        [InlineData("tickets.shop.example", "auth.eu.shop.example")]
+        [InlineData("tickets.shop.example", "www.shop.example")]
+        [InlineData("tickets.shop.example", "live.tickets.shop.example")]
+        [InlineData("login.shop.co.uk", "accounts.shop.co.uk")]
+        [InlineData("mail.google.com", "classroom.google.com")]
+        [InlineData("shop.b2clogin.com", "x.shop.b2clogin.com")]
+        [InlineData("accounts.shop.example", "tickets.shop.example")]
+        [InlineData("auth.shop.example", "authenticate.shop.example")]
+        [InlineData("login.shop.example", "session.shop.example")]
+        [InlineData("auth.eu.shop.example", "tickets.shop.example")]
+        [InlineData("klives.atlassian.net", "id.atlassian.com")]
+        [InlineData("klives.atlassian.net", "atlassian.com")]
+        [InlineData("trello.com", "id.atlassian.com")]
+        public void AnOrdinarySitesOwnHosts_AreAllowed(string own, string host) =>
+            Assert.True(HostSecretPolicy.AccountMatchesHost(own, null, host));
 
         [Fact]
         public void OktasOwnLogin_GoesIntoItsLoginHost() => Assert.True(HostSecretPolicy.AccountMatchesHost("okta.com", null, "login.okta.com"));

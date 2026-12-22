@@ -13,7 +13,6 @@ using Omnipotent.Profiles;
 using Omnipotent.Service_Manager;
 using Omnipotent.Services.KliveAgent.Models;
 using Omnipotent.Services.Notifications;
-using Omnipotent.Threading;
 using Omnipotent.Profiles.Permissions;
 
 namespace Omnipotent.Services.HostControl
@@ -44,7 +43,7 @@ namespace Omnipotent.Services.HostControl
         // calls (e.g. mouse_down → move → mouse_up, or hold Shift across clicks). A safety watchdog releases
         // anything left held after the run goes idle, so nothing ever stays physically stuck.
         private readonly object holdLock = new();
-        private readonly HashSet<Omnipotent.Threading.MouseButton> heldButtons = new();
+        private readonly HashSet<MouseButton> heldButtons = new();
         private readonly HashSet<string> heldKeys = new(StringComparer.OrdinalIgnoreCase);
         private DateTime lastHoldUtc = DateTime.MinValue;
 
@@ -53,6 +52,7 @@ namespace Omnipotent.Services.HostControl
         private readonly object frameLock = new();
         private CoordFrame? lastFrame;
         private byte[]? lastFrameJpeg;
+        private DateTime lastFrameUtc = DateTime.MinValue;
         private readonly record struct CoordFrame(double Scale, int OriginX, int OriginY, int ShownW, int ShownH);
 
         // Open human-intervention handoffs (request_human), keyed by their scoped capability token. A token
@@ -133,15 +133,16 @@ namespace Omnipotent.Services.HostControl
         // ── Discord approval channel (reuses the existing blocking tracked-prompt mechanism) ──
         /// <summary>Klives' Discord answer, or null when the channel failed (service down, send error, prompt
         /// expired or dismissed): a failure is not a deny, so the broker keeps waiting on the website card.</summary>
-        internal async Task<bool?> SendDiscordApprovalAsync(string approvalId, string message, CancellationToken ct)
+        internal async Task<bool?> SendDiscordApprovalAsync(string approvalId, string message, byte[]? frameJpeg)
         {
             try
             {
                 var reply = await ExecuteServiceMethod<NotificationsService>(
-                    "SendTextPromptToKlivesDiscordTracked",
+                    "SendTextPromptWithImageToKlivesDiscordTracked",
                     approvalId,
                     "KliveAgent needs your approval",
                     message + "\n\nReply 'approve' to proceed; anything else denies.",
+                    frameJpeg!, // null when there is no screenshot to show
                     TimeSpan.FromDays(7),
                     "Approve this action?",
                     "approve / deny");
@@ -191,7 +192,8 @@ namespace Omnipotent.Services.HostControl
                         int? quality = TryQueryInt(queryParams, "quality");
                         await StreamScreenAsync(socket, fps, quality, handoff);
                     }),
-                    Perms.Public);
+                    Perms.Public,
+                    SystemPerms.HostControlView); // closes a profile's open socket once it loses this
                 await ServiceLog("[HostControl] Screen-stream WebSocket route registered (/kliveagent/screen/stream).");
             }
             catch (Exception ex) { await ServiceLogError(ex, "[HostControl] Failed to register screen-stream route (non-fatal)."); }
@@ -278,7 +280,8 @@ namespace Omnipotent.Services.HostControl
                         }
                         await HandleRemoteInputAsync(socket, handoff);
                     }),
-                    Perms.Public);
+                    Perms.Public,
+                    SystemPerms.HostControlUse); // closes a profile's open socket once it loses this
                 await ServiceLog("[HostControl] Remote-input WebSocket route registered (/kliveagent/remote/input).");
             }
             catch (Exception ex) { await ServiceLogError(ex, "[HostControl] Failed to register remote-input route (non-fatal)."); }
@@ -297,7 +300,7 @@ namespace Omnipotent.Services.HostControl
 
             var buffer = new byte[16 * 1024];
             var sb = new StringBuilder();
-            var heldLocal = new HashSet<Omnipotent.Threading.MouseButton>();
+            var heldLocal = new HashSet<MouseButton>();
             var heldLocalKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             // A token session's control ends with its handoff (done / idle / timeout / Stop): drop the socket
             // then, so a pending receive unwinds and no later event can drive the host.
@@ -343,7 +346,7 @@ namespace Omnipotent.Services.HostControl
             }
         }
 
-        internal async Task ApplyRemoteInputAsync(JsonElement ev, PendingHandoff? handoff, HashSet<Omnipotent.Threading.MouseButton> heldLocal, HashSet<string> heldLocalKeys)
+        internal async Task ApplyRemoteInputAsync(JsonElement ev, PendingHandoff? handoff, HashSet<MouseButton> heldLocal, HashSet<string> heldLocalKeys)
         {
             // The handoff token authorizes input only while its handoff is pending.
             if (handoff != null && !handoff.IsPending) return;
@@ -692,6 +695,7 @@ namespace Omnipotent.Services.HostControl
             {
                 lastFrame = new CoordFrame(cap.Scale, cap.OriginX, cap.OriginY, cap.ShownWidth, cap.ShownHeight);
                 lastFrameJpeg = cap.Jpeg;
+                lastFrameUtc = DateTime.UtcNow;
             }
 
             // The model image carries a labeled coordinate-ruler grid so the model can MEASURE the exact
@@ -1228,9 +1232,16 @@ namespace Omnipotent.Services.HostControl
         private async Task<ComputerToolResult> ConfirmActionAsync(JsonElement a, CancellationToken ct, Action<HostControlProgress> onProgress)
         {
             var summary = Str(a, "summary") ?? "Proceed with an irreversible action?";
-            byte[]? frame;
-            lock (frameLock) frame = lastFrameJpeg;
-            var annotated = frame != null ? capturer.Annotate(frame, "AWAITING APPROVAL: " + Trim(summary, 60)) : null;
+            // The desktop as it is now, and only while an agent is using it: a service operation asks through
+            // here too, and an unrelated screen would only mislead.
+            bool inUse;
+            lock (frameLock) inUse = lastFrame != null && DateTime.UtcNow - lastFrameUtc < TimeSpan.FromMinutes(10);
+            byte[]? annotated = null;
+            if (inUse)
+            {
+                try { annotated = capturer.Annotate(capturer.CaptureActiveWindow().Jpeg, "AWAITING APPROVAL: " + Trim(summary, 60)); }
+                catch { /* a locked session shows no picture; the question still goes out */ }
+            }
 
             await ServiceLog($"[HostControl] approval requested: {summary}");
             bool approved = await approvals.RequestAsync(summary, annotated, ct, onProgress);
@@ -1243,17 +1254,31 @@ namespace Omnipotent.Services.HostControl
         {
             var guard = OsGuard();
             if (guard != null) return guard;
-            int x = IntOr(a, "x", 0), y = IntOr(a, "y", 0);
+            int x = IntOr(a, "x", -1), y = IntOr(a, "y", -1);
             var summary = Str(a, "summary") ?? $"Click at ({x},{y})";
 
-            byte[]? frame;
-            lock (frameLock) frame = lastFrameJpeg;
-            var annotated = frame != null ? capturer.Annotate(frame, "APPROVE? " + Trim(summary, 50), x, y) : null;
+            // The point was measured on the last screenshot, so what Klives sees is that same region of the
+            // desktop as it is now, with the point marked, not a frame some earlier tool took.
+            CoordFrame? measuredOn;
+            lock (frameLock) measuredOn = lastFrame;
+            if (measuredOn is not { } region)
+                return ComputerToolResult.Fail($"NOT CLICKED: take a computer_screenshot first and measure the x and y of the control on it. \"{summary}\" was not performed.");
+            if (x < 0 || y < 0 || x >= region.ShownW || y >= region.ShownH)
+                return ComputerToolResult.Fail($"NOT CLICKED: computer_confirm_and_click needs the x and y of the control inside the last screenshot ({region.ShownW}x{region.ShownH}). \"{summary}\" was not performed.");
+            if (CaptureRegionNow(region) is not { } before)
+                return ComputerToolResult.Fail($"NOT CLICKED: the desktop could not be captured to show Klives where the click lands. \"{summary}\" was not performed.");
+            var (px, py) = MapToPhysical(region, x, y);
 
             await ServiceLog($"[HostControl] gated click approval requested: {summary}");
-            bool approved = await approvals.RequestAsync(summary, annotated, ct, onProgress);
+            bool approved = await approvals.RequestAsync($"{summary} (click at {x},{y}). The exact point is marked on the screenshot.",
+                capturer.Annotate(before, $"Click lands here ({x},{y})", x, y), ct, onProgress);
             if (!approved)
                 return ComputerToolResult.Fail($"DENIED: {summary}. The click was NOT performed. Stop and report this to the user.");
+
+            // What he approved must still be what is under the point.
+            if (CaptureRegionNow(region) is not { } after || KliveAgent.KliveAgentComputer.ClickAreaChanged(before, after, x, y))
+                return ComputerToolResult.Fail($"NOT CLICKED: the desktop around ({x},{y}) changed while Klives was approving \"{summary}\", so the approved click could land on something else. "
+                    + "Take a new computer_screenshot and ask again with computer_confirm_and_click.");
 
             if (await DryRunAsync())
             {
@@ -1265,9 +1290,15 @@ namespace Omnipotent.Services.HostControl
 
             return await MutatingAsync(ct, onProgress, "confirm-click", () =>
             {
-                var (px, py) = MapToPhysical(x, y);
                 NativeInput.Click(px, py, ParseButton(Str(a, "button")), 1, Human(), ct);
             }, label: $"APPROVED click: {Trim(summary, 40)}", tx: x, ty: y);
+        }
+
+        /// <summary>The same region of the desktop as an earlier frame, as it is now; null when it cannot be captured.</summary>
+        private byte[]? CaptureRegionNow(CoordFrame f)
+        {
+            try { return capturer.CaptureAgain(f.OriginX, f.OriginY, f.ShownW, f.ShownH, f.Scale).Jpeg; }
+            catch { return null; }
         }
 
         // ── Human intervention (request_human) ──
@@ -1404,8 +1435,11 @@ namespace Omnipotent.Services.HostControl
                 CaptureSettledFrame("active", "auto");
                 lock (frameLock) f = lastFrame;
             }
-            if (f == null) return (modelX, modelY);
-            var frame = f.Value;
+            return f == null ? (modelX, modelY) : MapToPhysical(f.Value, modelX, modelY);
+        }
+
+        private static (int x, int y) MapToPhysical(CoordFrame frame, int modelX, int modelY)
+        {
             int px = frame.OriginX + (int)Math.Round(modelX / frame.Scale);
             int py = frame.OriginY + (int)Math.Round(modelY / frame.Scale);
             return (px, py);
@@ -1508,7 +1542,7 @@ namespace Omnipotent.Services.HostControl
         /// watchdog when a run leaves something held after going idle, so nothing ever stays physically stuck.</summary>
         public async Task ReleaseHeldInputsAsync(bool auto)
         {
-            List<Omnipotent.Threading.MouseButton> btns;
+            List<MouseButton> btns;
             List<string> keys;
             lock (holdLock)
             {
@@ -1545,11 +1579,11 @@ namespace Omnipotent.Services.HostControl
             }
         }
 
-        private static Omnipotent.Threading.MouseButton ParseButton(string? b) => (b ?? "left").ToLowerInvariant() switch
+        private static MouseButton ParseButton(string? b) => (b ?? "left").ToLowerInvariant() switch
         {
-            "right" => Omnipotent.Threading.MouseButton.Right,
-            "middle" => Omnipotent.Threading.MouseButton.Middle,
-            _ => Omnipotent.Threading.MouseButton.Left,
+            "right" => MouseButton.Right,
+            "middle" => MouseButton.Middle,
+            _ => MouseButton.Left,
         };
 
         private static string? Str(JsonElement a, string name) =>

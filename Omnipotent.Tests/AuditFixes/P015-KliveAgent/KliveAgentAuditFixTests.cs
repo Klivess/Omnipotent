@@ -730,7 +730,7 @@ public sealed class ConfirmedClickTests
     {
         string text = KliveAgentComputer.ClickApprovalText("Place the order", 12, 34, "conv-1");
         Assert.Contains("(click at 12,34)", text);
-        Assert.Contains("only the website shows", text);
+        Assert.Contains("marked on the screenshot", text);
         Assert.Contains("https://klive.uk/kliveagent?conversation=conv-1", text);
         Assert.Contains("https://klive.uk/kliveagent", KliveAgentComputer.ClickApprovalText("x", 1, 2, null));
     }

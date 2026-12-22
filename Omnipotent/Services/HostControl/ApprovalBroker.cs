@@ -50,7 +50,7 @@ namespace Omnipotent.Services.HostControl
                 Activity = new AgentActivityEvent { Kind = "approval", Text = message }
             });
 
-            var discordTask = service.SendDiscordApprovalAsync(id, message, ct);
+            var discordTask = service.SendDiscordApprovalAsync(id, message, annotatedFrameJpeg);
 
             try
             {

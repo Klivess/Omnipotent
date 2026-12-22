@@ -15,7 +15,6 @@ using Omnipotent.Services.KliveAPI;
 using Omnipotent.Services.KliveAPI.Caching;
 using Omnipotent.Services.SeleniumManager;
 using Org.BouncyCastle.Asn1.X509.Qualified;
-using static Omnipotent.Threading.WindowsInvokes;
 using Omnipotent.Profiles.Permissions;
 
 namespace Omnipotent.Service_Manager

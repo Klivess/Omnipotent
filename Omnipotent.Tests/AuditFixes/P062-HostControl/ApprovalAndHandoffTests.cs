@@ -1,7 +1,6 @@
 using System.Reflection;
 using System.Text.Json;
 using Omnipotent.Services.HostControl;
-using Omnipotent.Threading;
 
 namespace Omnipotent.Tests.AuditFixes.P062_HostControl
 {
