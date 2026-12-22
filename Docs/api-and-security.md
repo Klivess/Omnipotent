@@ -414,9 +414,10 @@ Specifically:
   replaced.
 - Plain HTTP (port 5000) is for the machine itself and the LAN. It is refused from the internet and not
   forwarded on the router unless `KliveAPIAllowPlainHttpFromInternet` is on.
-- Transport uses a self-signed certificate installed locally
+- Transport uses a Let's Encrypt certificate on the server and a self-signed one everywhere else
   ([`CertificateInstaller.cs`](../Omnipotent/Services/KliveAPI/CertificateInstaller.cs)); clients
-  must trust it explicitly.
+  must trust the self-signed one explicitly. The server falls back to a self-signed one only when no
+  Let's Encrypt certificate for the domain can be opened, neither the saved file nor one installed in Windows.
 - The owner can execute arbitrary C# in-process through KliveAgent, and the Tier-5 permissions reach
   the host (terminal, desktop control, settings, live money). Compromise of the owner's sign-in — or of
   a profile given those permissions — is compromise of the host, not just of the API.

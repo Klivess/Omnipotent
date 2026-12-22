@@ -176,6 +176,12 @@ the last hour of them:
   asks when the request limit is used up. `OmniUpdaterRequireSignedCommits` (off by default) also
   holds commits without a signature GitHub verified as the owner's. The update script receives the
   announced commit in `OMNIPOTENT_DEPLOY_SHA`.
+- **TLS certificate files and rollback** — `PfxStore` keeps the certificate in
+  `SavedData/KliveAPI/KliveAPI.machine.pfx`, under a password generated for this machine
+  (`KliveAPI.pfx.key`, DPAPI-protected). The `KliveAPI.pfx` an older build wrote is left unchanged, so
+  rolling back to a build that only knows that file (up to `61031d93`) needs no manual step. That file is
+  not renewed: roll back only while the certificate in it is still valid. Once no such rollback is
+  needed, delete `KliveAPI.pfx`; its old password is public.
 
 The polled routes take a window so a poll does not carry the whole history:
 `/System/UptimeStatistics?days=N` (periods overlapping the last N days) or `?periods=0` (totals

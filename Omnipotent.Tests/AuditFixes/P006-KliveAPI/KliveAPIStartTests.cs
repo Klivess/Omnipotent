@@ -1,8 +1,11 @@
 using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
+using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using System.Security.Principal;
+using Omnipotent.Services.KliveAPI;
 using ApiService = Omnipotent.Services.KliveAPI.KliveAPI;
 
 namespace Omnipotent.Tests.AuditFixes.P006_KliveAPI;
@@ -13,11 +16,11 @@ public sealed class KliveAPIStartTests : IDisposable
     private const string Legacy = "klives";
     private readonly string dir = Directory.CreateTempSubdirectory("km-pfx-").FullName;
     private string PfxPath => Path.Combine(dir, "KliveAPI.pfx");
+    private string MachinePath => Path.Combine(dir, "KliveAPI.machine.pfx");
     private string KeyPath => Path.Combine(dir, "KliveAPI.pfx.key");
 
     public void Dispose()
     {
-        foreach (string file in Directory.GetFiles(dir)) File.SetAttributes(file, FileAttributes.Normal);
         Directory.Delete(dir, true);
     }
 
@@ -83,65 +86,81 @@ public sealed class KliveAPIStartTests : IDisposable
 
     // ── I0906 ──
 
-    [Fact]
-    public void A_Legacy_Pfx_Is_Reprotected_And_Opens_Again()
+    [WindowsDpapiFact]
+    public void A_Legacy_Pfx_Gets_A_Protected_Copy_And_Is_Kept_For_A_Rollback()
     {
         string thumbprint = WritePfx(Legacy);
-        using (var opened = Api().OpenPfx(PfxPath, X509KeyStorageFlags.EphemeralKeySet)) Assert.Equal(thumbprint, opened.Thumbprint);
-        Assert.False(Opens(Legacy));
+        byte[] original = File.ReadAllBytes(PfxPath);
+        using (var opened = Store().Open(PfxPath, X509KeyStorageFlags.EphemeralKeySet)) Assert.Equal(thumbprint, opened.Thumbprint);
+        Assert.False(Opens(MachinePath, Legacy));
+        Assert.Equal(original, File.ReadAllBytes(PfxPath));
 
         // A later process reads the stored password back.
-        using var again = Api().OpenPfx(PfxPath, X509KeyStorageFlags.EphemeralKeySet);
+        File.Delete(PfxPath);
+        using var again = Store().Open(PfxPath, X509KeyStorageFlags.EphemeralKeySet);
         Assert.Equal(thumbprint, again.Thumbprint);
         Assert.True(again.HasPrivateKey);
     }
 
-    [Fact]
-    public void A_Pfx_That_Cannot_Be_Rewritten_Still_Opens()
+    [WindowsDpapiFact]
+    public void The_Original_Is_Readable_Only_By_System_Administrators_And_This_Account()
     {
-        string thumbprint = WritePfx(Legacy);
-        File.SetAttributes(PfxPath, FileAttributes.ReadOnly);
+        WritePfx(Legacy);
+        Store().Open(PfxPath, X509KeyStorageFlags.EphemeralKeySet).Dispose();
 
-        using var opened = Api().OpenPfx(PfxPath, X509KeyStorageFlags.EphemeralKeySet);
-        Assert.Equal(thumbprint, opened.Thumbprint);
-        Assert.True(Opens(Legacy));
+        using WindowsIdentity self = WindowsIdentity.GetCurrent();
+        var allowed = new[] { "S-1-5-18", "S-1-5-32-544", self.User!.Value };
+        var rules = new FileInfo(PfxPath).GetAccessControl().GetAccessRules(true, true, typeof(SecurityIdentifier));
+        Assert.NotEmpty(rules);
+        Assert.All(rules.Cast<FileSystemAccessRule>(), r => Assert.Contains(r.IdentityReference.Value, allowed));
     }
 
-    [Fact]
+    [WindowsDpapiFact]
+    public void A_Pfx_That_Cannot_Be_Copied_Still_Opens()
+    {
+        string thumbprint = WritePfx(Legacy);
+        Directory.CreateDirectory(MachinePath); // the copy cannot be written there
+
+        using var opened = Store().Open(PfxPath, X509KeyStorageFlags.EphemeralKeySet);
+        Assert.Equal(thumbprint, opened.Thumbprint);
+        Assert.True(Opens(PfxPath, Legacy));
+    }
+
+    [WindowsDpapiFact]
     public void An_Unreadable_Key_File_Does_Not_Stop_A_Legacy_Pfx_From_Opening()
     {
         string thumbprint = WritePfx(Legacy);
         File.WriteAllBytes(KeyPath, new byte[] { 1, 2, 3, 4 });
 
-        using var opened = Api().OpenPfx(PfxPath, X509KeyStorageFlags.EphemeralKeySet);
+        using var opened = Store().Open(PfxPath, X509KeyStorageFlags.EphemeralKeySet);
         Assert.Equal(thumbprint, opened.Thumbprint);
     }
 
-    [Fact]
+    [WindowsDpapiFact]
     public async Task An_Unreadable_Key_File_Is_Set_Aside_And_A_Legacy_Pfx_Kept()
     {
         string thumbprint = WritePfx(Legacy);
         File.WriteAllBytes(KeyPath, new byte[] { 1, 2, 3, 4 });
-        var api = Api();
+        var store = Store();
 
-        await api.SetAsideUnusablePfxFilesAsync(PfxPath, TimeSpan.Zero);
+        await store.SetAsideUnusableFilesAsync(PfxPath, TimeSpan.Zero);
 
         Assert.True(File.Exists(PfxPath));
         Assert.False(File.Exists(KeyPath));
         Assert.Single(Directory.GetFiles(dir, "KliveAPI.pfx.key.unusable-*"));
-        using var opened = api.OpenPfx(PfxPath, X509KeyStorageFlags.EphemeralKeySet);
+        using var opened = store.Open(PfxPath, X509KeyStorageFlags.EphemeralKeySet);
         Assert.Equal(thumbprint, opened.Thumbprint);
-        Assert.False(Opens(Legacy));
+        Assert.False(Opens(MachinePath, Legacy));
     }
 
-    [Fact]
+    [WindowsDpapiFact]
     public async Task A_Pfx_Whose_Password_Is_Lost_Is_Set_Aside_With_Its_Key()
     {
         WritePfx("lost");
         byte[] pfx = File.ReadAllBytes(PfxPath);
         File.WriteAllBytes(KeyPath, new byte[] { 1, 2, 3, 4 });
 
-        await Api().SetAsideUnusablePfxFilesAsync(PfxPath, TimeSpan.Zero);
+        await Store().SetAsideUnusableFilesAsync(PfxPath, TimeSpan.Zero);
 
         Assert.False(File.Exists(PfxPath));
         Assert.False(File.Exists(KeyPath));
@@ -149,20 +168,20 @@ public sealed class KliveAPIStartTests : IDisposable
         Assert.Contains(Directory.GetFiles(dir, "*.unusable-*"), f => File.ReadAllBytes(f).SequenceEqual(pfx));
     }
 
-    [Fact]
+    [WindowsDpapiFact]
     public async Task Working_Files_Are_Left_Alone()
     {
         WritePfx(Legacy);
-        Api().OpenPfx(PfxPath, X509KeyStorageFlags.EphemeralKeySet).Dispose();
+        Store().Open(PfxPath, X509KeyStorageFlags.EphemeralKeySet).Dispose();
 
-        await Api().SetAsideUnusablePfxFilesAsync(PfxPath, TimeSpan.Zero);
+        await Store().SetAsideUnusableFilesAsync(PfxPath, TimeSpan.Zero);
 
         Assert.True(File.Exists(PfxPath));
         Assert.True(File.Exists(KeyPath));
         Assert.Empty(Directory.GetFiles(dir, "*.unusable-*"));
     }
 
-    private ApiService Api() => new() { pfxPasswordPath = KeyPath };
+    private PfxStore Store() => new(dir, _ => { }, (_, _) => { });
 
     private string WritePfx(string password)
     {
@@ -173,11 +192,11 @@ public sealed class KliveAPIStartTests : IDisposable
         return certificate.Thumbprint;
     }
 
-    private bool Opens(string password)
+    private static bool Opens(string path, string password)
     {
         try
         {
-            using var certificate = new X509Certificate2(PfxPath, password, X509KeyStorageFlags.EphemeralKeySet);
+            using var certificate = new X509Certificate2(path, password, X509KeyStorageFlags.EphemeralKeySet);
             return true;
         }
         catch (CryptographicException) { return false; }
