@@ -17,9 +17,14 @@ namespace Omnipotent.Services.OmniBlox.Rbx
 
         public static RbxDocument Read(byte[] data)
         {
+            // Before anything is loaded: XElement.Value recurses once per level, and elements can nest inside a
+            // property or the metadata as well as inside items.
+            using (var reader = Open(data))
+                while (reader.Read())
+                    if (reader.Depth > MaxElementDepth) throw new FormatException($"The model is nested more than {RbxDocument.MaxDepth} levels deep.");
+
             XDocument xml;
-            using (var ms = new MemoryStream(data))
-            using (var reader = XmlReader.Create(ms, new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null, CheckCharacters = false }))
+            using (var reader = Open(data))
                 xml = XDocument.Load(reader);
 
             var root = xml.Root ?? throw new FormatException("Empty XML document.");
@@ -49,6 +54,12 @@ namespace Omnipotent.Services.OmniBlox.Rbx
 
             return doc;
         }
+
+        /// <summary>The deepest any element may sit: the deepest item, with room for its properties and what they hold.</summary>
+        private const int MaxElementDepth = RbxDocument.MaxDepth + 16;
+
+        private static XmlReader Open(byte[] data) => XmlReader.Create(new MemoryStream(data),
+            new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null, CheckCharacters = false });
 
         /// <summary>
         /// One top-level item and everything under it, in document order, with an explicit stack: recursion one

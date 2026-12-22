@@ -259,6 +259,38 @@ namespace Omnipotent.Tests.AuditFixes.P019OmniBlox
         }
 
         [Fact]
+        public void ElementsNestedInsideAPropertyOrTheMetadata_AreRefused()
+        {
+            static string Times(string text, int count) => new StringBuilder().Insert(0, text, count).ToString();
+            string nested = Times("<a>", 100_000) + "b" + Times("</a>", 100_000);
+            foreach (string body in new[]
+            {
+                $"<Item class=\"Part\"><Properties><string name=\"X\">{nested}</string></Properties></Item>",
+                $"<Meta name=\"X\">{nested}</Meta>",
+                $"<SharedStrings><SharedString md5=\"X\">{nested}</SharedString></SharedStrings>",
+            })
+                Assert.Contains("levels deep", Assert.Throws<FormatException>(() =>
+                    RbxFile.Read(Encoding.UTF8.GetBytes($"<roblox version=\"4\">{body}</roblox>"))).Message);
+        }
+
+        [Fact]
+        public void AnXmlModelAsDeepAsAllowed_StillReadsItsDeepestProperty()
+        {
+            static byte[] Model(int depth) => Encoding.UTF8.GetBytes("<roblox version=\"4\">"
+                + string.Concat(Enumerable.Repeat("<Item class=\"TextLabel\">", depth))
+                + "<Properties><Font name=\"FontFace\"><Family><url>rbxasset://fonts/families/Arial.json</url></Family><Weight>700</Weight><Style>Normal</Style></Font></Properties>"
+                + string.Concat(Enumerable.Repeat("</Item>", depth)) + "</roblox>");
+
+            var doc = RbxFile.Read(Model(RbxDocument.MaxDepth));
+            Assert.Equal(RbxDocument.MaxDepth, doc.AllInstances().Count());
+            var font = Assert.IsType<RbxFont>(doc.AllInstances().Single(i => i.Properties.Count > 0).Properties["FontFace"].Value);
+            Assert.Equal("rbxasset://fonts/families/Arial.json", font.Family);
+            Assert.Equal(700, font.Weight);
+
+            Assert.Throws<FormatException>(() => RbxFile.Read(Model(RbxDocument.MaxDepth + 1)));
+        }
+
+        [Fact]
         public void AChunkClaimingGigabytes_IsRefusedBeforeAnythingIsAllocated()
         {
             byte[] zstdMagic = { 0x28, 0xB5, 0x2F, 0xFD };
