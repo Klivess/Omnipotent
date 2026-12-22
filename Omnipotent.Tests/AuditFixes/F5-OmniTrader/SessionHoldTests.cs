@@ -112,14 +112,13 @@ namespace Omnipotent.Tests.AuditFixes.F5_OmniTrader
         }
 
         [Theory]
-        [InlineData(VenueId.IG, TradingEnvironment.Demo, "OT0123456789ABCDEF")]
-        [InlineData(VenueId.Trading212, TradingEnvironment.Demo, "OT0123456789ABCDEF")]
-        [InlineData(VenueId.Trading212, TradingEnvironment.Live, "OT0123456789ABCDEF")]
-        [InlineData(VenueId.Kraken, TradingEnvironment.Live, "OT0123456789ABCDEF012345")] // from an earlier version: Kraken takes no such reference
-        public async Task AnUnknownOrderThatIsNotTheSessions_DoesNotHoldThem(VenueId id, TradingEnvironment environment, string reference)
+        [InlineData(VenueId.IG, TradingEnvironment.Demo)]
+        [InlineData(VenueId.Trading212, TradingEnvironment.Demo)]
+        [InlineData(VenueId.Trading212, TradingEnvironment.Live)]
+        public async Task AnUnknownOrderThatIsNotTheSessions_DoesNotHoldThem(VenueId id, TradingEnvironment environment)
         {
             At(id, environment);
-            var order = Order(id, environment, reference);
+            var order = Order(id, environment);
             await orders.UpsertAsync(order);
             await service.ReconcileOutstandingAsync();
             Assert.True(controls.SafeModeActive);
@@ -127,6 +126,59 @@ namespace Omnipotent.Tests.AuditFixes.F5_OmniTrader
             for (int i = 0; i < 5; i++) await PassAsync();
             Assert.Equal(FirmOrderState.Unknown, (await orders.GetAsync(order.Id))!.State);
             await AssertOnlyFirmOrdersAreBlockedAsync();
+        }
+
+        /// <summary>Earlier versions sent Kraken 24 characters, which it takes no order with. Left unknown, such an
+        /// order kept its coin from being aligned, and that break held every session.</summary>
+        [Fact]
+        public async Task AKrakenOrderWithAReferenceKrakenRefuses_IsClosed_AndItsCoinIsAligned()
+        {
+            var kraken = At(VenueId.Kraken, TradingEnvironment.Live);
+            void Hold(decimal quantity) => kraken.Holdings = () => new[]
+                { new VenuePositionSnapshot { Venue = VenueId.Kraken, VenueSymbol = "crypto:BTC/USD", Quantity = quantity, Exposure = ExposureKind.Inventory } };
+            decimal Held() => Assert.Single(ledger.Positions, p => p.InstrumentId == "crypto:BTC/USD").Quantity;
+            Hold(2m);
+            await PassAsync();
+            Assert.Equal(2m, Held());
+            var order = Order(VenueId.Kraken, TradingEnvironment.Live, "OT0123456789ABCDEF012345");
+            await orders.UpsertAsync(order);
+            kraken.Snapshot = _ => throw new HttpRequestException("no answer is needed");
+
+            // Not at once: only when it is old enough.
+            service.AbsentAfter = TimeSpan.FromMinutes(5);
+            await PassAsync();
+            Assert.Equal(FirmOrderState.Unknown, (await orders.GetAsync(order.Id))!.State);
+            Assert.True(await EntersAsync()); // it holds no session itself
+            Hold(1.5m);
+            await PassAsync();
+            Assert.False(await EntersAsync()); // the break it causes does
+
+            service.AbsentAfter = TimeSpan.Zero;
+            await PassAsync();
+            Assert.Equal(FirmOrderState.Rejected, (await orders.GetAsync(order.Id))!.State);
+            Assert.Contains(await alerts.ListAsync(), a => a.Title == "Order never reached Kraken");
+            Assert.Equal(1.5m, Held());
+            Assert.Empty(await ledger.ListMaterialBreaksAsync());
+            Assert.False(controls.SafeModeActive);
+            Assert.True(await EntersAsync());
+
+            Hold(1.2m);
+            await PassAsync();
+            Assert.Equal(1.2m, Held());
+            Assert.True(await EntersAsync());
+        }
+
+        /// <summary>One left over from before the last restart is closed by the first pass, so nothing trips.</summary>
+        [Fact]
+        public async Task AnOldInterruptedOrderWithARefusedReference_TripsNothing()
+        {
+            At(VenueId.Kraken, TradingEnvironment.Live);
+            var order = Order(VenueId.Kraken, TradingEnvironment.Live, "OT0123456789ABCDEF012345");
+            await orders.UpsertAsync(order);
+            await PassAsync();
+            Assert.Equal(FirmOrderState.Rejected, (await orders.GetAsync(order.Id))!.State);
+            Assert.False(controls.SafeModeActive);
+            Assert.DoesNotContain(await alerts.ListAsync(), a => a.Title == "Unknown live order outcome");
         }
 
         [Fact]

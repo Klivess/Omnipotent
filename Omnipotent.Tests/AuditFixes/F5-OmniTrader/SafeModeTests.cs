@@ -32,6 +32,31 @@ namespace Omnipotent.Tests.AuditFixes.F5_OmniTrader
 
         private async Task<bool> EntersAsync() => (await SendAsync()).Status == OrderStatus.Open;
 
+        /// <summary>The scheduled loop is the only thing that ends an automatic safe mode, and a broker call that
+        /// timed out ends in a TaskCanceledException.</summary>
+        [Fact]
+        public async Task ATimedOutBrokerCall_DoesNotEndTheLoopThatClearsSafeMode()
+        {
+            controls.EvaluateAutomaticTriggers(Healthy, new RiskOperationalState { RecentRejections = 5 }, limits);
+            Assert.False(await EntersAsync());
+
+            using var cts = new CancellationTokenSource();
+            int passes = 0;
+            var failures = new List<Exception>();
+            await Omnipotent.Services.OmniTrader.FirmContext.RepeatAsync(TimeSpan.FromMinutes(5), () =>
+            {
+                if (++passes == 1) throw new TaskCanceledException("The request was canceled due to the configured HttpClient.Timeout.");
+                controls.EvaluateAutomaticTriggers(Healthy, Quiet, limits);
+                cts.Cancel();
+                throw new OperationCanceledException(cts.Token);
+            }, ex => { failures.Add(ex); return Task.CompletedTask; }, (_, ct) => { ct.ThrowIfCancellationRequested(); return Task.CompletedTask; }, cts.Token);
+
+            Assert.Equal(2, passes); // and its own cancellation ends it, unreported
+            Assert.IsType<TaskCanceledException>(Assert.Single(failures));
+            Assert.False(controls.SafeModeActive);
+            Assert.True(await EntersAsync());
+        }
+
         [Fact]
         public async Task EntriesResume_WhenTheRejectionsHaveAgedOut()
         {

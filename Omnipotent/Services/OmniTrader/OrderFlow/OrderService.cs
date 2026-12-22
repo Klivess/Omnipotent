@@ -904,8 +904,11 @@ namespace Omnipotent.Services.OmniTrader.OrderFlow
 
             if (snapshot == null)
             {
-                // Absence is not proof, so an unknown order stays unknown, unless Kraken goes on showing it has none.
-                if (interrupted)
+                // Absence is not proof, so an unknown order stays unknown, unless Kraken cannot have taken it or goes
+                // on showing it has none.
+                if (order.State == FirmOrderState.Unknown && HasRefusedReference(order) && IsPastAbsentAfter(order))
+                    await CloseAsNeverPlacedAsync(order, "Kraken refuses its reference, so it was never placed", ct);
+                else if (interrupted)
                 {
                     order.Error = interruption;
                     await orderRepo.UpsertAsync(order, ct);
@@ -913,7 +916,8 @@ namespace Omnipotent.Services.OmniTrader.OrderFlow
                 }
                 else if (order.State == FirmOrderState.Unknown)
                 {
-                    if (answered && IsShownAbsent(order)) await CloseAsNeverPlacedAsync(order, ct);
+                    if (answered && IsShownAbsent(order))
+                        await CloseAsNeverPlacedAsync(order, "it never reached the venue: Kraken has no order with its reference", ct);
                     else log?.Invoke($"order {order.ClientReference} still unresolved at {order.Venue}");
                 }
                 return order;
@@ -999,31 +1003,37 @@ namespace Omnipotent.Services.OmniTrader.OrderFlow
         /// well after the submission are proof. No other venue can be asked that way for good. Counts the answer.
         /// </summary>
         private bool IsShownAbsent(FirmOrder order)
-            => order.Venue == VenueId.Kraken && string.IsNullOrWhiteSpace(order.VenueOrderId) && KrakenVenueAdapter.IsClientOrderId(order.ClientReference)
-                && DateTime.UtcNow - (order.AcknowledgedUtc ?? order.SubmittedUtc ?? order.CreatedUtc) >= AbsentAfter
+            => order.Venue == VenueId.Kraken && string.IsNullOrWhiteSpace(order.VenueOrderId) && !HasRefusedReference(order)
+                && IsPastAbsentAfter(order)
                 && absent.AddOrUpdate(order.Id, 1, (_, n) => n + 1) >= AbsentAnswers;
 
-        private async Task CloseAsNeverPlacedAsync(FirmOrder order, CancellationToken ct)
+        private bool IsPastAbsentAfter(FirmOrder order)
+            => DateTime.UtcNow - (order.AcknowledgedUtc ?? order.SubmittedUtc ?? order.CreatedUtc) >= AbsentAfter;
+
+        /// <summary>An order from an earlier version, sent to Kraken with a reference it takes no order with. Kraken
+        /// cannot have it, and cannot be asked for it either.</summary>
+        private static bool HasRefusedReference(FirmOrder order)
+            => order.Venue == VenueId.Kraken && string.IsNullOrWhiteSpace(order.VenueOrderId) && !KrakenVenueAdapter.IsClientOrderId(order.ClientReference);
+
+        private async Task CloseAsNeverPlacedAsync(FirmOrder order, string reason, CancellationToken ct)
         {
-            const string reason = "it never reached the venue: Kraken has no order with its reference";
             order.Error = reason;
             OrderStateMachine.Apply(order, FirmOrderState.Rejected, $"reconcile:{order.Venue}", reason);
             await orderRepo.UpsertAsync(order, ct);
             absent.TryRemove(order.Id, out _);
             await NoteResolvedAsync(order, ct);
             await alerts.RaiseAsync(AlertSeverity.Medium, "orders", "Order never reached Kraken",
-                $"{order.Side} {order.Quantity} {order.InstrumentId} had no known outcome. Kraken has shown that it never got the order, so it is closed "
+                $"{order.Side} {order.Quantity} {order.InstrumentId} had no known outcome, but {reason}. It is closed "
                 + "as rejected. Place it again if it is still wanted."
                 + (order.ReducesHolding.HasValue ? " It was an emergency reduction, so the stops and targets of that holding may already be cancelled: check it." : ""),
                 dedupeKey: $"never-placed:{order.Id}", venue: order.Venue.ToString(), environment: order.Environment.ToString(), ct: ct);
         }
 
         /// <summary>Whether an order of unknown outcome holds live engine sessions back too: only at the account they
-        /// trade. One with a reference Kraken refuses does not either: Kraken cannot have taken it, and cannot be
-        /// asked for it, so nothing would ever end the hold.</summary>
+        /// trade. One with a reference Kraken refuses does not either: Kraken cannot have taken it, and it is closed
+        /// as never placed once it is <see cref="AbsentAfter"/> old.</summary>
         private static bool HoldsSessions(FirmOrder order)
-            => EmergencyControls.IsSessionVenue(order.Venue, order.Environment)
-                && (!string.IsNullOrWhiteSpace(order.VenueOrderId) || KrakenVenueAdapter.IsClientOrderId(order.ClientReference));
+            => EmergencyControls.IsSessionVenue(order.Venue, order.Environment) && !HasRefusedReference(order);
 
         /// <summary>Reconcile everything that is open or unknown. Called at startup, after reconnects,
         /// after ambiguous outcomes and on a schedule.</summary>

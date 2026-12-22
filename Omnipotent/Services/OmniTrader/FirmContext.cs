@@ -407,85 +407,76 @@ namespace Omnipotent.Services.OmniTrader
             backgroundCts = new CancellationTokenSource();
             var ct = backgroundCts.Token;
 
-            _ = Task.Run(async () =>
+            _ = Task.Run(() => RepeatAsync(TimeSpan.FromMinutes(5), async () =>
             {
-                while (!ct.IsCancellationRequested)
-                {
-                    try
-                    {
-                        await Task.Delay(TimeSpan.FromMinutes(5), ct);
-                        if (Superseded()) return;
-                        await Orders.ReconcileOutstandingAsync(ct);
-                        var runs = await Reconciliation.ReconcileAllAsync("scheduled", ct);
+                if (Superseded()) return;
+                await Orders.ReconcileOutstandingAsync(ct);
+                var runs = await Reconciliation.ReconcileAllAsync("scheduled", ct);
 
-                        // One valuation serves both jobs: it is what risk measures against, and it is
-                        // the point that goes into firm value history.
-                        var measuredFrom = DateTime.UtcNow;
-                        var view = await Portfolio.BuildAsync(ct);
-                        await Portfolio.RecordValuePointAsync(view, ct);
-                        var state = await Portfolio.BuildRiskStateAsync(view, ct);
-                        var operations = await Orders.BuildOperationalStateAsync(null, ct);
-                        Emergency.EvaluateAutomaticTriggers(state, operations, limits, measuredFrom);
-                        await ObserveSessionLimitsAsync(view, state, runs, ct);
-                    }
-                    catch (OperationCanceledException) { return; }
-                    catch (Exception ex) { await parent.ServiceLogError(ex, "scheduled reconciliation loop"); }
-                }
-            }, ct);
+                // One valuation serves both jobs: it is what risk measures against, and it is
+                // the point that goes into firm value history.
+                var measuredFrom = DateTime.UtcNow;
+                var view = await Portfolio.BuildAsync(ct);
+                await Portfolio.RecordValuePointAsync(view, ct);
+                var state = await Portfolio.BuildRiskStateAsync(view, ct);
+                var operations = await Orders.BuildOperationalStateAsync(null, ct);
+                Emergency.EvaluateAutomaticTriggers(state, operations, limits, measuredFrom);
+                await ObserveSessionLimitsAsync(view, state, runs, ct);
+            }, ex => parent.ServiceLogError(ex, "scheduled reconciliation loop"), Task.Delay, ct), ct);
 
-            _ = Task.Run(async () =>
+            _ = Task.Run(() => RepeatAsync(TimeSpan.FromMinutes(1), async () =>
             {
-                while (!ct.IsCancellationRequested)
-                {
-                    try
-                    {
-                        await Task.Delay(TimeSpan.FromMinutes(1), ct);
-                        if (Superseded()) return;
-                        await Health.SweepAsync(ct);
-                    }
-                    catch (OperationCanceledException) { return; }
-                    catch (Exception ex) { await parent.ServiceLogError(ex, "health sweep loop"); }
-                }
-            }, ct);
+                if (Superseded()) return;
+                await Health.SweepAsync(ct);
+            }, ex => parent.ServiceLogError(ex, "health sweep loop"), Task.Delay, ct), ct);
 
             // Journal completed orders so the decision record exists without anyone remembering to
             // write it, and close the records of trades that have finished.
-            _ = Task.Run(async () =>
+            var journaled = new HashSet<string>(StringComparer.Ordinal);
+            long settled = -1;
+            bool pending = false;
+            _ = Task.Run(() => RepeatAsync(TimeSpan.FromMinutes(2), async () =>
             {
-                var journaled = new HashSet<string>(StringComparer.Ordinal);
-                long settled = -1;
-                bool pending = false;
-                while (!ct.IsCancellationRequested)
+                if (Superseded()) return;
+                var recent = await OrderRepo.ListFilledSinceAsync(DateTime.UtcNow.AddHours(-6), ct);
+                bool fresh = false;
+                foreach (var order in recent)
                 {
-                    try
-                    {
-                        await Task.Delay(TimeSpan.FromMinutes(2), ct);
-                        if (Superseded()) return;
-                        var recent = await OrderRepo.ListFilledSinceAsync(DateTime.UtcNow.AddHours(-6), ct);
-                        bool fresh = false;
-                        foreach (var order in recent)
-                        {
-                            await Journal.RecordOrderAsync(order, ct);
-                            fresh |= !journaled.Contains(order.Id);
-                        }
-                        // The whole entry log is read for this, so only when something may have finished.
-                        long finished = Ledger.TradesFinished;
-                        if (fresh || pending || finished != settled)
-                        {
-                            (_, pending) = await Journal.CloseFinishedAsync(await Ledger.FinishedTradesAsync(ct),
-                                Portfolio.ReportingCurrency, async (currency, token) =>
-                                {
-                                    var fx = await Portfolio.ResolveRateAsync(currency, token);
-                                    return fx.Resolved ? fx.Rate : null;
-                                }, ct);
-                            settled = finished;
-                            foreach (var order in recent) journaled.Add(order.Id);
-                        }
-                    }
-                    catch (OperationCanceledException) { return; }
-                    catch (Exception ex) { await parent.ServiceLogError(ex, "journal writer loop"); }
+                    await Journal.RecordOrderAsync(order, ct);
+                    fresh |= !journaled.Contains(order.Id);
                 }
-            }, ct);
+                // The whole entry log is read for this, so only when something may have finished.
+                long finished = Ledger.TradesFinished;
+                if (fresh || pending || finished != settled)
+                {
+                    (_, pending) = await Journal.CloseFinishedAsync(await Ledger.FinishedTradesAsync(ct),
+                        Portfolio.ReportingCurrency, async (currency, token) =>
+                        {
+                            var fx = await Portfolio.ResolveRateAsync(currency, token);
+                            return fx.Resolved ? fx.Rate : null;
+                        }, ct);
+                    settled = finished;
+                    foreach (var order in recent) journaled.Add(order.Id);
+                }
+            }, ex => parent.ServiceLogError(ex, "journal writer loop"), Task.Delay, ct), ct);
+        }
+
+        /// <summary>Runs <paramref name="pass"/> after every wait until <paramref name="ct"/> is cancelled. A pass that
+        /// fails is reported and the next one runs: a broker call that timed out is an
+        /// <see cref="OperationCanceledException"/> too, and must not end the loop.</summary>
+        internal static async Task RepeatAsync(TimeSpan every, Func<Task> pass, Func<Exception, Task> failed,
+            Func<TimeSpan, CancellationToken, Task> delay, CancellationToken ct)
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                try
+                {
+                    await delay(every, ct);
+                    await pass();
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
+                catch (Exception ex) { await failed(ex); }
+            }
         }
 
         public async ValueTask DisposeAsync()

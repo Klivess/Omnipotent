@@ -792,13 +792,15 @@ invariants hold the whole thing together:
 2. **Idempotency is structural.** `OrderService.BuildClientReference` hashes the proposal's identity
    (not a clock or an RNG), so resubmitting the same proposal yields the same key — and
    `firm_orders.client_reference` is `UNIQUE`, making a duplicate broker order impossible rather than
-   merely unlikely. The key is 24 characters of `[A-Za-z0-9]`, which fits IG's 30-character
+   merely unlikely. The key is 18 characters of `[A-Za-z0-9]`, which fits IG's 30-character
    deal-reference rule and doubles as Kraken's `cl_ord_id`.
 3. **`Unknown` is never retried.** A submission whose outcome cannot be proven parks in `Unknown`,
    trips safe mode, raises a Critical alert, and can only leave via reconciliation proving what the
    broker actually did. Absence of a confirmation is *not* proof of rejection. Kraken can prove it: it finds any
    order, open or closed, by its `cl_ord_id`, so three answers without it, from five minutes after the submission
    on, close the order as rejected ("never reached the venue") with an alert. A lookup that failed is no answer.
+   An order an earlier version sent with a reference Kraken refuses (longer than 18 characters and no UUID) needs
+   no answer: it was never placed, and is closed the same way.
 
 Fills are booked to the ledger **only as increments** (`newlyFilled = venueFilled - alreadyBooked`), so
 replaying a reconciliation pass cannot double-count.
