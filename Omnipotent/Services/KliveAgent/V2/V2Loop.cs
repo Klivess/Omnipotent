@@ -30,6 +30,10 @@ internal sealed class V2RunState
     public readonly Dictionary<string, (string Tool, string Args, bool Success)> CallsById = new(StringComparer.OrdinalIgnoreCase);
     public readonly List<string> Evidence = new();
     public readonly List<string> Learned = new();
+    /// <summary>Results that carry text from outside (pages, mail, files, the desktop): shown fenced as data, and
+    /// what the run learned is not recalled into later runs unreviewed.</summary>
+    public readonly HashSet<string> OutsideResults = new(StringComparer.OrdinalIgnoreCase);
+    public bool ReadOutsideContent;
     public readonly StringBuilder Progress = new();
     public int PromptTokens, CompletionTokens, CachedTokens, Steps, TextOnlyNudges, VerifierRefusals, StepsWithoutEvidence;
     public string? Outcome;
@@ -72,6 +76,8 @@ internal sealed class V2LoopContext
     public required AgentResultStore Results { get; init; }
     public required KliveAgentV2Engine.Budgets Budgets { get; init; }
     public bool Background { get; init; }
+    /// <summary>Whether outside text came with the request itself (files attached to it, a brief that quotes scraped text).</summary>
+    public bool StartsWithOutsideContent { get; init; }
     public AgentChatRunControl? RunControl { get; init; }
     public Action<AgentSteeringMessage>? OnSteeringApplied { get; init; }
     public Action<string>? OnSteeringText { get; init; }
@@ -90,7 +96,7 @@ internal static class V2Loop
 {
     public static async Task<V2RunState> RunAsync(V2LoopContext ctx, CancellationToken cancellationToken)
     {
-        var state = new V2RunState();
+        var state = new V2RunState { ReadOutsideContent = ctx.StartsWithOutsideContent };
         var started = Stopwatch.StartNew();
         var deadline = ctx.Background ? ctx.Budgets.Background : ctx.Budgets.Interactive;
 
@@ -98,6 +104,7 @@ internal static class V2Loop
         if (ctx.RunControl?.Ledger is { IsEmpty: false } carried)
         {
             var copy = carried.Copy();
+            state.ReadOutsideContent = true;   // its notes can quote what that run read
             for (int i = 0; i < copy.Steps.Count; i++)
             {
                 state.Plan.Add(copy.Steps[i].Text);
@@ -270,9 +277,22 @@ internal static class V2Loop
                                 () => new ToolOutcome(false, $"{name} didn't return within {KliveAgentV2Engine.FormatElapsed(toolLimit)}, so the run stopped waiting for it "
                                     + "(it may still finish on its own). Take a smaller step, run it in the background, or use another approach.", toolTimer.ElapsedMilliseconds),
                                 cancellationToken);
+                            // Nobody waits on a background run, so these checks refuse there and the run goes on.
+                            if (ctx.Background && outcome is { HeldReason: { } refused, HoldsOnlyInteractive: true })
+                                outcome = outcome with
+                                {
+                                    HeldReason = null,
+                                    Text = $"Not run: {refused}. Carry on without it: do what the request asked for, and say in your summary if this still needs doing.",
+                                };
                             var stored = ctx.Results.Add(name, outcome.Success, outcome.Text, outcome.ElapsedMs);
                             state.CallsById[stored.Id] = (name, args, outcome.Success);
                             string view = ctx.Results.View(stored);
+                            if (outcome.OutsideContent || ShowsOutsideResult(state, name, args))
+                            {
+                                state.ReadOutsideContent = true;
+                                state.OutsideResults.Add(stored.Id);
+                                view = V2Prompt.AsData(view);
+                            }
                             state.Calls.Add(outcome.Script ?? new AgentScriptResult
                             {
                                 Code = KliveAgentV2Engine.Describe(name, args),
@@ -331,6 +351,15 @@ internal static class V2Loop
             state.Reply = state.WithProgress($"_(Stopped after {KliveAgentV2Engine.FormatElapsed(started.Elapsed)}.)_");
         }
         return state;
+    }
+
+    /// <summary>read_result or inspect of a result that came from outside shows the same outside text.</summary>
+    private static bool ShowsOutsideResult(V2RunState state, string name, string args)
+    {
+        if (name is not (V2Tools.ReadResult or V2Tools.Inspect)) return false;
+        var a = Args(args);
+        string id = ((string?)(name == V2Tools.ReadResult ? a["id"] : a["target"]) ?? "").Trim();
+        return id.Length > 0 && state.OutsideResults.Contains(id);
     }
 
     /// <summary>finish: blocked/failed is accepted once something was tried; done needs the plan's steps closed and
