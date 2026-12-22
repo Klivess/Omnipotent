@@ -502,6 +502,15 @@ namespace Omnipotent.Services.OmniTrader.Persistence
             => QueryAsync("SELECT json FROM firm_orders ORDER BY created_utc DESC LIMIT $l",
                 cmd => cmd.Parameters.AddWithValue("$l", limit), ct);
 
+        /// <summary>Orders created since a point in time, newest first.</summary>
+        public Task<List<FirmOrder>> ListCreatedSinceAsync(DateTime sinceUtc, int limit, CancellationToken ct = default)
+            => QueryAsync("SELECT json FROM firm_orders WHERE created_utc >= $s ORDER BY created_utc DESC LIMIT $l",
+                cmd =>
+                {
+                    cmd.Parameters.AddWithValue("$s", sinceUtc.ToString("o"));
+                    cmd.Parameters.AddWithValue("$l", limit);
+                }, ct);
+
         public Task<List<FirmOrder>> ListByStateAsync(IEnumerable<FirmOrderState> states, int limit = 500, CancellationToken ct = default)
         {
             var names = states.Select(s => $"'{s}'").ToList();
@@ -523,6 +532,23 @@ namespace Omnipotent.Services.OmniTrader.Persistence
 
         public Task<List<FirmOrder>> ListAwaitingApprovalAsync(CancellationToken ct = default)
             => ListByStateAsync(new[] { FirmOrderState.AwaitingApproval }, 200, ct);
+
+        /// <summary>Whether reconciliation has taken the venue's whole quantity of an instrument into the
+        /// ledger since a point in time. Every deal done before then is already in the book.</summary>
+        public async Task<bool> HoldingAdoptedSinceAsync(VenueId venue, TradingEnvironment environment, string instrumentId,
+            DateTime sinceUtc, CancellationToken ct = default)
+        {
+            await using var conn = await db.OpenAsync(ct);
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = @"SELECT EXISTS(SELECT 1 FROM ledger_entries
+                WHERE ts >= $s AND venue=$v AND environment=$e AND instrument_id=$i
+                  AND source_type='reconciliation' AND kind IN ('Inventory','Exposure'))";
+            cmd.Parameters.AddWithValue("$s", sinceUtc.ToString("o"));
+            cmd.Parameters.AddWithValue("$v", venue.ToString());
+            cmd.Parameters.AddWithValue("$e", environment.ToString());
+            cmd.Parameters.AddWithValue("$i", instrumentId);
+            return Convert.ToInt32(await cmd.ExecuteScalarAsync(ct) ?? 0) != 0;
+        }
 
         public async Task<int> CountRejectionsSinceAsync(DateTime sinceUtc, CancellationToken ct = default)
         {
@@ -844,16 +870,17 @@ namespace Omnipotent.Services.OmniTrader.Persistence
         }
 
         public async Task<List<JournalRecord>> ListAsync(string? reviewState = null, string? strategyId = null,
-            int limit = 200, CancellationToken ct = default)
+            int limit = 200, CancellationToken ct = default, DateTime? sinceUtc = null)
         {
             CacheDeps.NoteRead(CacheKey);
             await using var conn = await db.OpenAsync(ct);
             await using var cmd = conn.CreateCommand();
             cmd.CommandText = @"SELECT json FROM journal_records
-                WHERE ($r IS NULL OR review_state=$r) AND ($s IS NULL OR strategy_id=$s)
+                WHERE ($r IS NULL OR review_state=$r) AND ($s IS NULL OR strategy_id=$s) AND ($f IS NULL OR ts >= $f)
                 ORDER BY ts DESC LIMIT $l";
             cmd.Parameters.AddWithValue("$r", FirmJson.Nullable(reviewState));
             cmd.Parameters.AddWithValue("$s", FirmJson.Nullable(strategyId));
+            cmd.Parameters.AddWithValue("$f", FirmJson.Nullable(sinceUtc));
             cmd.Parameters.AddWithValue("$l", limit);
             await using var reader = await cmd.ExecuteReaderAsync(ct);
             var list = new List<JournalRecord>();

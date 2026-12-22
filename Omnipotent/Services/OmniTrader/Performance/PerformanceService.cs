@@ -2,6 +2,7 @@ using Omnipotent.Services.OmniTrader.Journal;
 using Omnipotent.Services.OmniTrader.Ledger;
 using Omnipotent.Services.OmniTrader.OrderFlow;
 using Omnipotent.Services.OmniTrader.Persistence;
+using Omnipotent.Services.OmniTrader.Portfolio;
 
 namespace Omnipotent.Services.OmniTrader.Performance
 {
@@ -71,7 +72,11 @@ namespace Omnipotent.Services.OmniTrader.Performance
     {
         public required DateTime FromUtc { get; init; }
         public required DateTime ToUtc { get; init; }
+        /// <summary>Real money only. Every headline figure of the report is, unless it says otherwise.</summary>
         public required PerformanceSlice Firm { get; init; }
+        /// <summary>Paper, demo and historical trading over the same window, kept apart from the firm's
+        /// own result — a simulated profit is not income.</summary>
+        public PerformanceSlice? Simulated { get; init; }
         public List<PerformanceSlice> ByVenue { get; init; } = new();
         public List<PerformanceSlice> ByStrategy { get; init; } = new();
         public List<PerformanceSlice> ByInstrument { get; init; } = new();
@@ -95,9 +100,13 @@ namespace Omnipotent.Services.OmniTrader.Performance
         public DateTime PreviousToUtc { get; init; }
         public PerformanceSlice? Previous { get; init; }
         public ExecutionQuality? PreviousExecution { get; init; }
-        /// <summary>False when the previous window has no closed trades at all — the UI must say
-        /// "no baseline" rather than present a comparison against zero as a real result.</summary>
+        /// <summary>False when the previous window has no closed trades at all, or when a read limit
+        /// cut part of it — the UI must say "no baseline" rather than present a comparison against zero
+        /// or against a partial window as a real result.</summary>
         public bool HasBaseline { get; init; }
+        /// <summary>True when a read limit cut rows from the current window itself, so its figures
+        /// cover only the most recent part of it.</summary>
+        public bool Incomplete { get; init; }
 
         public List<DailyPerformancePoint> Daily { get; init; } = new();
         public List<DistributionBucket> PnLDistribution { get; init; } = new();
@@ -111,6 +120,12 @@ namespace Omnipotent.Services.OmniTrader.Performance
     /// </summary>
     public sealed class PerformanceService
     {
+        // Bounds on what one report reads. Rows come newest first, so reaching one means the oldest
+        // part of the range is missing, and the report says so rather than comparing against it.
+        private const int LedgerLimit = 40_000;
+        private const int OrderLimit = 10_000;
+        private const int JournalLimit = 10_000;
+
         private readonly LedgerRepository ledgerRepo;
         private readonly FirmOrderRepository orderRepo;
         private readonly JournalRepository journalRepo;
@@ -136,9 +151,19 @@ namespace Omnipotent.Services.OmniTrader.Performance
             var span = to - from;
             var previousFrom = from - span;
 
-            var allEntries = await ledgerRepo.ListAsync(previousFrom, limit: 40_000, ct: ct);
-            var allOrders = (await orderRepo.ListRecentAsync(4000, ct)).Where(o => o.CreatedUtc >= previousFrom).ToList();
-            var allJournal = (await journalRepo.ListAsync(limit: 4000, ct: ct)).Where(j => j.Ts >= previousFrom).ToList();
+            var ledgerRows = await ledgerRepo.ListAsync(previousFrom, limit: LedgerLimit, ct: ct);
+            var orderRows = await orderRepo.ListCreatedSinceAsync(previousFrom, OrderLimit, ct);
+            var journalRows = await journalRepo.ListAsync(limit: JournalLimit, ct: ct, sinceUtc: previousFrom);
+
+            var coveredFrom = previousFrom;
+            if (ledgerRows.Count >= LedgerLimit) coveredFrom = Later(coveredFrom, ledgerRows[^1].Ts);
+            if (orderRows.Count >= OrderLimit) coveredFrom = Later(coveredFrom, orderRows[^1].CreatedUtc);
+            if (journalRows.Count >= JournalLimit) coveredFrom = Later(coveredFrom, journalRows[^1].Ts);
+
+            // The firm's figures are real money; simulated trading is reported beside them, never in them.
+            var allEntries = ledgerRows.Where(e => PortfolioService.IsRealMoney(e.Environment)).ToList();
+            var allOrders = orderRows.Where(o => o.CreatedUtc >= previousFrom && PortfolioService.IsRealMoney(o.Environment)).ToList();
+            var allJournal = journalRows.Where(j => j.Ts >= previousFrom && PortfolioService.IsRealMoney(j.Environment)).ToList();
 
             var entries = allEntries.Where(e => e.Ts >= from).ToList();
             var orders = allOrders.Where(o => o.CreatedUtc >= from).ToList();
@@ -150,11 +175,18 @@ namespace Omnipotent.Services.OmniTrader.Performance
 
             var closed = journal.Where(j => j.RealizedPnL.HasValue).ToList();
 
+            // Breakdowns show both kinds of trading, with simulated rows labelled and keyed apart.
+            var allClosed = journalRows.Where(j => j.Ts >= from && j.RealizedPnL.HasValue).ToList();
+            var windowEntries = ledgerRows.Where(e => e.Ts >= from).ToList();
+
             var report = new PerformanceReport
             {
                 FromUtc = from,
                 ToUtc = to,
                 Firm = BuildSlice("firm", "Firm", closed, entries),
+                Simulated = BuildSlice("simulated", "Simulated",
+                    allClosed.Where(j => !PortfolioService.IsRealMoney(j.Environment)).ToList(),
+                    windowEntries.Where(e => !PortfolioService.IsRealMoney(e.Environment)).ToList()),
                 Execution = BuildExecutionQuality(orders),
                 Behaviour = BuildBehaviour(journal),
                 ObservedCosts = entries.Where(e => e.Kind == LedgerEntryKind.Cost && e.CostQuality == CostQuality.Observed).Sum(e => e.Amount),
@@ -164,26 +196,28 @@ namespace Omnipotent.Services.OmniTrader.Performance
                 PreviousToUtc = from,
                 Previous = BuildSlice("previous", "Previous window", previousClosed, previousEntries),
                 PreviousExecution = BuildExecutionQuality(previousOrders),
-                HasBaseline = previousClosed.Count > 0 || previousOrders.Count > 0
+                HasBaseline = coveredFrom <= previousFrom && (previousClosed.Count > 0 || previousOrders.Count > 0),
+                Incomplete = coveredFrom > from
             };
 
-            foreach (var group in closed.GroupBy(j => j.Venue.ToString()))
-                report.ByVenue.Add(BuildSlice(group.Key, group.Key, group.ToList(),
-                    entries.Where(e => e.Venue.ToString() == group.Key).ToList()));
+            foreach (var group in allClosed.GroupBy(j => (Key: j.Venue.ToString(), Real: PortfolioService.IsRealMoney(j.Environment))))
+                report.ByVenue.Add(BuildSlice(SliceKey(group.Key.Key, group.Key.Real), SliceLabel(group.Key.Key, group.Key.Real), group.ToList(),
+                    windowEntries.Where(e => e.Venue.ToString() == group.Key.Key && PortfolioService.IsRealMoney(e.Environment) == group.Key.Real).ToList()));
 
-            foreach (var group in closed.GroupBy(j => j.StrategyId ?? "manual"))
-                report.ByStrategy.Add(BuildSlice(group.Key, group.Key, group.ToList(),
-                    entries.Where(e => (e.StrategyId ?? "manual") == group.Key).ToList()));
+            foreach (var group in allClosed.GroupBy(j => (Key: j.StrategyId ?? "manual", Real: PortfolioService.IsRealMoney(j.Environment))))
+                report.ByStrategy.Add(BuildSlice(SliceKey(group.Key.Key, group.Key.Real), SliceLabel(group.Key.Key, group.Key.Real), group.ToList(),
+                    windowEntries.Where(e => (e.StrategyId ?? "manual") == group.Key.Key && PortfolioService.IsRealMoney(e.Environment) == group.Key.Real).ToList()));
 
-            foreach (var group in closed.GroupBy(j => j.InstrumentId))
-                report.ByInstrument.Add(BuildSlice(group.Key, group.Key, group.ToList(),
-                    entries.Where(e => e.InstrumentId == group.Key).ToList()));
+            foreach (var group in allClosed.GroupBy(j => (Key: j.InstrumentId, Real: PortfolioService.IsRealMoney(j.Environment))))
+                report.ByInstrument.Add(BuildSlice(SliceKey(group.Key.Key, group.Key.Real), SliceLabel(group.Key.Key, group.Key.Real), group.ToList(),
+                    windowEntries.Where(e => e.InstrumentId == group.Key.Key && PortfolioService.IsRealMoney(e.Environment) == group.Key.Real).ToList()));
 
             // Context slices come from the tags an operator (or the journal writer) attached, so the
             // platform does not have to guess what a "setup" is.
-            foreach (var group in closed.SelectMany(j => j.Tags.DefaultIfEmpty("untagged"), (j, tag) => (tag, j))
-                                        .GroupBy(x => x.tag))
-                report.ByRegimeTag.Add(BuildSlice(group.Key, group.Key, group.Select(x => x.j).ToList(), new List<LedgerEntry>()));
+            foreach (var group in allClosed.SelectMany(j => j.Tags.DefaultIfEmpty("untagged"), (j, tag) => (tag, j))
+                                           .GroupBy(x => (Key: x.tag, Real: PortfolioService.IsRealMoney(x.j.Environment))))
+                report.ByRegimeTag.Add(BuildSlice(SliceKey(group.Key.Key, group.Key.Real), SliceLabel(group.Key.Key, group.Key.Real),
+                    group.Select(x => x.j).ToList(), new List<LedgerEntry>()));
 
             // Real firm value, already whole-firm and in the reporting currency — one recorded point
             // per valuation, so there is nothing to group or sum here.
@@ -196,6 +230,7 @@ namespace Omnipotent.Services.OmniTrader.Performance
                 FromUtc = report.FromUtc,
                 ToUtc = report.ToUtc,
                 Firm = report.Firm,
+                Simulated = report.Simulated,
                 ByVenue = report.ByVenue.OrderByDescending(s => s.NetPnL).ToList(),
                 ByStrategy = report.ByStrategy.OrderByDescending(s => s.NetPnL).ToList(),
                 ByInstrument = report.ByInstrument.OrderByDescending(s => s.NetPnL).ToList(),
@@ -212,12 +247,17 @@ namespace Omnipotent.Services.OmniTrader.Performance
                 Previous = report.Previous,
                 PreviousExecution = report.PreviousExecution,
                 HasBaseline = report.HasBaseline,
+                Incomplete = report.Incomplete,
                 Daily = BuildDaily(closed, from, to),
                 PnLDistribution = Distribute(closed.Select(j => j.RealizedPnL ?? 0m), 9),
                 SlippageDistribution = Distribute(
                     orders.Where(o => o.SlippageBps.HasValue).Select(o => o.SlippageBps!.Value), 9, "bps")
             };
         }
+
+        private static DateTime Later(DateTime a, DateTime b) => a >= b ? a : b;
+        private static string SliceKey(string key, bool real) => real ? key : $"{key}:simulated";
+        private static string SliceLabel(string key, bool real) => real ? key : $"{key} (simulated)";
 
         /// <summary>
         /// One point per calendar day of the window, including days with no trades — a gap in a P&amp;L
