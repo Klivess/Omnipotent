@@ -28,6 +28,9 @@ namespace Omnipotent.Services.KliveRAG
             {
                 try
                 {
+                    // Read from the index, Omniscience's messages and its forget list, none of which the cache tracks:
+                    // a cached copy would keep serving someone forgotten, and miss what was indexed since.
+                    CacheDeps.MarkUncacheable("kliverag search");
                     string q = req.userParameters["q"] ?? "";
                     if (string.IsNullOrWhiteSpace(q))
                     {
@@ -56,6 +59,7 @@ namespace Omnipotent.Services.KliveRAG
             {
                 try
                 {
+                    CacheDeps.MarkUncacheable("kliverag doc"); // as /kliverag/search
                     string id = req.userParameters["id"] ?? "";
                     if (string.IsNullOrWhiteSpace(id))
                     {
@@ -95,7 +99,11 @@ namespace Omnipotent.Services.KliveRAG
 
             await service.CreateAPIRoute("/kliverag/sources", async (req) =>
             {
-                try { await req.ReturnResponse(JsonConvert.SerializeObject(service.GetSourceCursors()), "application/json"); }
+                try
+                {
+                    CacheDeps.MarkUncacheable("kliverag sources"); // the cursors move with every pass, untracked
+                    await req.ReturnResponse(JsonConvert.SerializeObject(service.GetSourceCursors()), "application/json");
+                }
                 catch (Exception ex) { await req.ReturnResponse(JsonConvert.SerializeObject(new ErrorInformation(ex)), code: HttpStatusCode.InternalServerError); }
             }, HttpMethod.Get, KliveRagPerms.IndexView);
 

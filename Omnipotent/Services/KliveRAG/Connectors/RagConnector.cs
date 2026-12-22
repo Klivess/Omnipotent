@@ -14,6 +14,11 @@ namespace Omnipotent.Services.KliveRAG.Connectors
         protected readonly RagIndexWriter Writer;
         protected readonly Action<string> Log;
 
+        /// <summary>Held while a pass runs, so one connector never runs alongside itself (KliveRAG.RunConnectorSafe).</summary>
+        internal readonly SemaphoreSlim RunGate = new(1, 1);
+        /// <summary>1 when another pass was asked for while one was running.</summary>
+        internal int RunPending;
+
         protected RagConnector(RagIndexWriter writer, Action<string> log)
         {
             Writer = writer;

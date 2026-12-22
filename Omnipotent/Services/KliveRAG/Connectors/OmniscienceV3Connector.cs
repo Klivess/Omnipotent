@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
@@ -7,6 +8,10 @@ using System.Threading;
 using System.Threading.Tasks;
 using Omnipotent.Services.OmniscienceV3;
 using Omnipotent.Services.OmniscienceV3.Integration;
+using Omnipotent.Services.OmniscienceV3.Knowledge;
+using Omnipotent.Services.OmniscienceV3.Knowledge.Evidence;
+using Omnipotent.Services.OmniscienceV3.Storage;
+using Omnipotent.Services.OmniscienceV3.Storage.Sqlite;
 
 namespace Omnipotent.Services.KliveRAG.Connectors
 {
@@ -39,11 +44,22 @@ namespace Omnipotent.Services.KliveRAG.Connectors
         private readonly Func<Task<bool>> feeds;
         private readonly SemaphoreSlim gate = new(1, 1); // one pass at a time: a pass asked for by a forget waits for the one running
 
-        public OmniscienceV3Connector(RagIndexWriter writer, Action<string> log, Func<Task<V3Runtime?>> resolveRuntime, Func<Task<bool>> feeds)
+        private readonly Func<CancellationToken, Task<bool>>? catchUpOwnRecords;
+
+        /// <summary>What people being erased were called, by person id, until Klives' own records that name them are
+        /// withheld. In memory only: what an erased person was called may not be stored.</summary>
+        private readonly ConcurrentDictionary<string, NamedPerson> erasing = new(StringComparer.Ordinal);
+        private readonly ConcurrentDictionary<string, bool> erasedDone = new(StringComparer.Ordinal);
+
+        /// <param name="catchUpOwnRecords">Indexes what KliveAgent has written up to now, so that a conversation written just
+        /// before a forget is there to be withheld; false when some of it could not be read yet.</param>
+        public OmniscienceV3Connector(RagIndexWriter writer, Action<string> log, Func<Task<V3Runtime?>> resolveRuntime, Func<Task<bool>> feeds,
+            Func<CancellationToken, Task<bool>>? catchUpOwnRecords = null)
             : base(writer, log)
         {
             this.resolveRuntime = resolveRuntime;
             this.feeds = feeds;
+            this.catchUpOwnRecords = catchUpOwnRecords;
         }
 
         public override string Name => RagSource.Omniscience;
@@ -115,13 +131,18 @@ namespace Omnipotent.Services.KliveRAG.Connectors
             var byPerson = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
             var refresh = new HashSet<string>(StringComparer.Ordinal);
             int letGo = 0;
+            var forgottenDocs = new List<string>();
             foreach (var (id, meta) in held.Where(kv => IsV3Document(kv.Key)))
             {
                 // What v3 no longer allows goes first: forgotten, merged away, analysis off, possibly a minor.
                 if (KnowledgeFeed.PersonOf(id) is not { } person || !feed.MayHold(person, now))
                 {
-                    await Writer.DeleteAsync(id, ct).ConfigureAwait(false);
-                    letGo++;
+                    if (KnowledgeFeed.PersonOf(id) is { } gone && Forgotten.IsPerson(runtime.Host.Context.Stores.Operator, gone)) forgottenDocs.Add(id);
+                    else
+                    {
+                        await Writer.DeleteAsync(id, ct).ConfigureAwait(false);
+                        letGo++;
+                    }
                     continue;
                 }
                 (byPerson.TryGetValue(person, out var ids) ? ids : byPerson[person] = new(StringComparer.Ordinal)).Add(id);
@@ -129,6 +150,15 @@ namespace Omnipotent.Services.KliveRAG.Connectors
                 // person's profile as it stands, which leaves such facts out.
                 if (NamesOf(meta) is not { } names || !names.All(n => feed.MayHold(n, now))) refresh.Add(person);
             }
+            // Klives' own records that name someone forgotten are withheld before the last documents that say what they
+            // were called go. If that fails the documents still go; what they were called is kept in memory for the next pass.
+            try { await WithholdOwnRecordsAsync(runtime, forgottenDocs, ct).ConfigureAwait(false); }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                Log($"[KliveRAG] Omniscience v3: withholding KliveAgent's records that name someone forgotten failed, and is tried again next pass: {ex.Message}");
+            }
+            foreach (var id in forgottenDocs) await Writer.DeleteAsync(id, ct).ConfigureAwait(false);
+            letGo += forgottenDocs.Count;
             foreach (var person in refresh)
                 await ReplaceAsync(byPerson, person, feed.DocumentsFor(person), ct).ConfigureAwait(false);
             if (letGo + refresh.Count > 0)
@@ -170,6 +200,82 @@ namespace Omnipotent.Services.KliveRAG.Connectors
                     SingleChunk = true,
                 }, ct).ConfigureAwait(false);
             byPerson[person] = keep;
+        }
+
+        // ── Klives' own records that name someone forgotten ──
+
+        /// <summary>
+        /// Remembers what everyone being erased is called, while v3 still holds it. Run as v3 confirms a forget (it waits for
+        /// this before it removes anything) and at every pass.
+        /// </summary>
+        public void NoteForgotten(V3Runtime runtime)
+        {
+            var context = runtime.Host.Context;
+            var people = Forgotten.Persons(context.Stores.Operator).Where(p => !erasedDone.ContainsKey(p) && !erasing.ContainsKey(p)).ToList();
+            foreach (var (id, person) in WhatTheyAreCalled(KnowledgeKit.For(context).Corpus, people)) erasing.TryAdd(id, person with { PersonId = null });
+        }
+
+        /// <summary>
+        /// Withholds the parts of KliveAgent's conversations and memories that name someone since forgotten: for good when
+        /// they were erased, and until it is switched back on when only their analysis was switched off. Those switched back
+        /// on since the last pass have theirs released.
+        /// </summary>
+        private async Task WithholdOwnRecordsAsync(V3Runtime runtime, List<string> forgottenDocs, CancellationToken ct)
+        {
+            var context = runtime.Host.Context;
+            var corpus = KnowledgeKit.For(context).Corpus;
+            // Noted first, before anything that can fail.
+            NoteForgotten(runtime);
+            foreach (var (docId, title) in Writer.GetDocTitles(forgottenDocs))
+            {
+                // Someone whose removal had finished before this service heard of it: their documents still say who they were.
+                if (KnowledgeFeed.PersonOf(docId) is not { } person || erasedDone.ContainsKey(person)) continue;
+                string name = title.IndexOf(": ", StringComparison.Ordinal) is var colon and > 0 ? title[..colon] : title;
+                if (name != "Someone") erasing.TryAdd(person, new NamedPerson(null, new[] { name }, Array.Empty<string>()));
+            }
+
+            var erased = Forgotten.Persons(context.Stores.Operator);
+            var off = corpus.AnalysisOff;
+            var held = Writer.WithheldPeople();
+            var forGood = held.Where(erased.Contains).ToList();
+            if (forGood.Count > 0) await Writer.WithholdForGoodAsync(forGood, ct).ConfigureAwait(false);
+            var backOn = held.Where(p => !erased.Contains(p) && !off.Person(p)).ToList();
+            if (backOn.Count > 0) await Writer.ReleaseWithheldAsync(backOn, ct).ConfigureAwait(false);
+
+            var noted = erasing.ToList();
+            var switchedOff = off.Persons.Where(p => !erased.Contains(p) && !Writer.WithheldFor(p)).ToList();
+            var people = noted.Select(n => n.Value).Concat(WhatTheyAreCalled(corpus, switchedOff).Values).ToList();
+            if (people.Count == 0) return;
+            bool readAll = catchUpOwnRecords == null || await catchUpOwnRecords(ct).ConfigureAwait(false);
+            int withheld = await Writer.WithholdChunksNamingAsync(people, new[] { RagSource.AgentConversations, RagSource.AgentMemories }, settled: readAll, ct).ConfigureAwait(false);
+            if (readAll)
+                foreach (var (id, _) in noted)
+                {
+                    erasedDone[id] = true;
+                    erasing.TryRemove(id, out _);
+                }
+            if (withheld > 0) Log($"[KliveRAG] Omniscience v3: withheld {withheld} part(s) of KliveAgent's conversations and memories that named someone forgotten.");
+        }
+
+        /// <summary>What these people are called, for those v3's archive still holds: the name each is shown under, and the
+        /// other names and accounts of everyone merged with them.</summary>
+        private static Dictionary<string, NamedPerson> WhatTheyAreCalled(CorpusReader corpus, IReadOnlyCollection<string> people)
+        {
+            var result = new Dictionary<string, NamedPerson>(StringComparer.Ordinal);
+            if (people.Count == 0) return result;
+            List<(string Id, string? Name)> shown;
+            using (var c = corpus.Stores.Corpus.OpenRead())
+                shown = c.QueryIn(null, "SELECT person_id, display_name FROM persons WHERE person_id IN ({keys})", people, r => (r.GetString(0), r.GetStringOrNull(1)));
+            foreach (var (id, name) in shown)
+            {
+                var merged = corpus.PersonIdsOf(id);
+                var accounts = corpus.IdentitiesOf(merged);
+                var others = corpus.NamesOf(accounts.Select(a => a.IdentityId).ToList()).Select(n => n.Value)
+                    .Concat(accounts.Select(a => a.PlatformUserId)).Append(corpus.DisplayName(id) ?? "")
+                    .Where(n => !string.IsNullOrWhiteSpace(n)).Distinct(StringComparer.Ordinal).ToList();
+                result[id] = new NamedPerson(id, string.IsNullOrWhiteSpace(name) ? Array.Empty<string>() : new[] { name }, others);
+            }
+            return result;
         }
 
         /// <summary>

@@ -52,22 +52,35 @@ namespace Omnipotent.Services.KliveRAG
             if (ReferenceEquals(Volatile.Read(ref v3Watched), runtime)) return;
             lock (v3WatchGate)
             {
-                if (ReferenceEquals(v3Watched, runtime)) return;
+                if (ReferenceEquals(v3Watched, runtime) || !ready) return; // not ready: a stop has let go of the last one
                 v3Watch?.Dispose(); // the engine was restarted: the old hub is gone
                 v3Watch = runtime.Host.Events.Subscribe(e =>
                 {
                     // Quick, and nothing is published from here: the pass runs on its own.
                     if (e.Topic is DataControlsModule.ForgettingTopic or DataControlsModule.ForgottenTopic)
+                    {
+                        // The removal starts only once this returns, so what they were called can still be read.
+                        try { omniscienceV3.NoteForgotten(runtime); }
+                        catch (Exception ex) { _ = ServiceLogError(ex, "[KliveRAG] could not read what someone being forgotten was called"); }
                         _ = RunConnectorSafe(omniscienceV3, cts.Token);
+                    }
                     return ValueTask.CompletedTask;
                 });
                 Volatile.Write(ref v3Watched, runtime);
             }
         }
 
-        /// <summary>The hits that may be shown now (see the class summary). Anything dropped is also removed from the index soon.</summary>
+        /// <summary>The hits that may be shown now (see the class summary). Anything dropped is also removed from the index soon.
+        /// Parts of KliveAgent's conversations and memories that named someone since forgotten are dropped too
+        /// (<see cref="RagIndexWriter.WithholdChunksNamingAsync"/>).</summary>
         private async Task<List<RagHit>> ServableAsync(List<RagHit> hits)
         {
+            var own = hits.Where(h => h.Source is RagSource.AgentConversations or RagSource.AgentMemories).Select(h => h.ChunkId).ToList();
+            if (own.Count > 0)
+            {
+                var withheldChunks = Writer.WithheldChunks(own);
+                if (withheldChunks.Count > 0) hits = hits.Where(h => !withheldChunks.Contains(h.ChunkId)).ToList();
+            }
             if (hits.Count == 0 || !hits.Any(h => h.Source == RagSource.Omniscience)) return hits;
             var ids = hits.Where(h => h.Source == RagSource.Omniscience).Select(h => h.DocId).Distinct(StringComparer.Ordinal).ToList();
             var (v3, runtime) = await OmniscienceFeederAsync().ConfigureAwait(false);

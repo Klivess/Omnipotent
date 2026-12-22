@@ -28,6 +28,10 @@ namespace Omnipotent.Services.KliveRAG
         };
 
         public static bool IsKnown(string source) => Array.IndexOf(All, source) >= 0;
+
+        /// <summary>Sources whose text was written by people other than Klives and his agents (fetched pages, other
+        /// people's chats as Omniscience read them). Labelled as such wherever a hit is shown to a model.</summary>
+        public static bool IsThirdParty(string source) => source == Web || source == Omniscience;
     }
 
     /// <summary>
@@ -110,6 +114,10 @@ namespace Omnipotent.Services.KliveRAG
         /// <summary>When positive, only the newest this-many chunks are considered by each leg. Keeps a
         /// query's cost flat as the corpus grows; 0 = the whole corpus.</summary>
         public int RecentWindow;
+        /// <summary>When positive, the vector leg alone scores at most the newest this-many embeddings (the lexical
+        /// leg still reads the whole corpus). Ignored when a <see cref="Sources"/> filter is set, so a small source's
+        /// older chunks stay reachable. 0 = <see cref="RecentWindow"/> decides.</summary>
+        public int VectorWindow;
     }
 
     /// <summary>

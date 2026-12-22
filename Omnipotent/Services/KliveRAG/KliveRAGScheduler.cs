@@ -15,6 +15,7 @@ namespace Omnipotent.Services.KliveRAG
     {
         private const string TaskName = "KliveRAGNightly";
         private readonly KliveRAG service;
+        private TimeManager? timeManager;
 
         public KliveRAGScheduler(KliveRAG service)
         {
@@ -24,7 +25,15 @@ namespace Omnipotent.Services.KliveRAG
         public void HookSchedule()
         {
             _ = service.ServiceCreateScheduledTask(NextDue(), TaskName, "kliverag", "Nightly connector reconcile + web TTL eviction", true);
-            service.GetTimeManagerService().TaskDue += OnTaskDue;
+            timeManager = service.GetTimeManagerService();
+            timeManager.TaskDue += OnTaskDue;
+        }
+
+        /// <summary>Stops listening (the service is stopping; a restart hooks a new scheduler).</summary>
+        public void Unhook()
+        {
+            if (timeManager != null) timeManager.TaskDue -= OnTaskDue;
+            timeManager = null;
         }
 
         private async void OnTaskDue(object? sender, TimeManager.ScheduledTask task)
