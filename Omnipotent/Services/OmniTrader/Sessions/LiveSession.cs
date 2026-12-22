@@ -35,17 +35,9 @@ namespace Omnipotent.Services.OmniTrader.Sessions
         private decimal lastMarkPrice;
         private DateTime? lastCandleTs;
 
-        // Exchange orders awaiting/receiving fills, keyed by exchange order id. The reconciler diffs
-        // the exchange's cumulative executed qty/fee against what we've already booked.
-        private sealed class TrackedOrder
-        {
-            public required string InternalId { get; init; }
-            public required string IntentId { get; init; }
-            public required string Symbol { get; init; }
-            public decimal SeenQty { get; set; }
-            public decimal SeenFee { get; set; }
-        }
-        private readonly Dictionary<string, TrackedOrder> trackedOrders = new();
+        // Placing, fill reconciliation, bracket legs and flattening; thread-safe, since Pause/Kill and
+        // webhook submits arrive on request threads while the loop reconciles.
+        private readonly LiveOrderDesk desk;
 
         /// <summary>Historical candles to seed so indicator strategies have warmup immediately.</summary>
         private const int PreloadCandles = 500;
@@ -79,6 +71,7 @@ namespace Omnipotent.Services.OmniTrader.Sessions
 
             Risk = new RiskGate(config.Caps ?? new RiskCaps());
             ledger = new LiveLedger(startingQuote ?? config.InitialQuoteBalance, startingBase ?? config.InitialBaseBalance);
+            desk = new LiveOrderDesk(deploymentId, exchange, orderRepo, fillRepo, log, err);
 
             // Equity = cash + base at the last mark (the host used to report cash alone; see PaperSession).
             var host = new StrategyHost(deploymentId, config.Mode, config.Symbol, config.Interval,
@@ -154,78 +147,71 @@ namespace Omnipotent.Services.OmniTrader.Sessions
         public decimal GetQuoteBalance() => ledger.QuoteBalance;
         public decimal GetBaseBalance() => ledger.BaseBalance;
 
+        /// <summary>Why the last flatten could not finish; null once one has.</summary>
+        public string? FlattenFailure { get; private set; }
+
+        /// <summary>
+        /// Cancel everything resting at the venue and close the position at market. Throws
+        /// <see cref="LiveFlattenException"/> when that could not be shown done (a refused close, a cancel
+        /// not confirmed), after logging and alerting: the position may still be open.
+        /// </summary>
         public async Task FlattenAsync(CancellationToken ct = default)
         {
-            var pos = ledger.Position;
-            if (pos == null || pos.Qty == 0) return;
-            var side = pos.Qty > 0 ? OrderSide.Sell : OrderSide.Buy;
-            decimal qty = Math.Abs(pos.Qty);
-            var req = new OrderRequest
+            try
             {
-                IntentId = "flatten-" + Guid.NewGuid().ToString("N"),
-                Side = side,
-                Type = OrderType.Market,
-                Symbol = Config.Symbol,
-                Qty = qty
-            };
-            // Bypass the gate for emergency flatten.
-            var intent = await exchange.PlaceOrderAsync(DeploymentId, WithLeverage(req), ct);
-            try { await orderRepo.InsertAsync(intent, ct); } catch { }
-            Track(intent, req.Symbol);
+                // Bypasses the RiskGate: an emergency flatten must not be refused by a tripped gate.
+                await desk.FlattenAsync(
+                    () => ledger.Position is { Qty: not 0m } pos ? new Dictionary<string, decimal> { [Config.Symbol] = pos.Qty } : new Dictionary<string, decimal>(),
+                    WithLeverage, BookFillAsync, ct);
+                FlattenFailure = null;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception ex)
+            {
+                FlattenFailure = ex.Message;
+                err($"[{DeploymentId}] flatten failed; the live position may still be open: {ex.Message}", ex is LiveFlattenException ? null : ex);
+                await LiveOrderGate.AlertAsync("Live flatten failed", $"{DeploymentId} ({Config.Symbol}): {ex.Message}", $"flatten-failed:{DeploymentId}");
+                throw;
+            }
         }
 
-        // Begin tracking a placed order for fill reconciliation.
-        private void Track(OrderIntent intent, string symbol)
+        // Book one fill increment into the ledger, the RiskGate and the strategy (the desk stored it).
+        private async Task BookFillAsync(LiveFill f)
         {
-            if (intent.Status == OrderStatus.Rejected || string.IsNullOrEmpty(intent.ExchangeOrderId)) return;
-            trackedOrders[intent.ExchangeOrderId!] = new TrackedOrder
-            {
-                InternalId = intent.Id,
-                IntentId = intent.IntentId,
-                Symbol = symbol
-            };
+            var fill = f.Fill;
+            decimal realized = ledger.ApplyFill(f.Side, fill.Qty, fill.Price, fill.Fee, string.IsNullOrEmpty(fill.Symbol) ? Config.Symbol : fill.Symbol, fill.FilledUtc);
+            if (realized != 0m) Risk.RecordRealizedPnL(realized);
+            try { await Strategy.OnOrderFilled(fill, CancellationToken.None); } catch (Exception ex) { err($"[{DeploymentId}] OnOrderFilled failed", ex); }
+            log($"[{DeploymentId}] live fill {f.Side} {fill.Qty} {fill.Symbol} @ {fill.Price:F2} (realized {realized:F2})");
         }
 
-        // Poll the exchange and book any incremental fills into the ledger, persistence, the strategy
-        // and the RiskGate. Runs each bar on the loop thread, so no locking is needed.
-        private async Task ReconcileFillsAsync(CancellationToken ct)
+        // Poll the exchange and book any incremental fills, including the venue's bracket close orders.
+        internal Task ReconcileFillsAsync(CancellationToken ct) => desk.ReconcileAsync(BookFillAsync, ct);
+
+        // Keep the bracket legs in step with the position; a bar also has the take-profits judged on it.
+        private async Task TendBracketsAsync(OHLCCandle? bar, CancellationToken ct)
         {
-            if (trackedOrders.Count == 0) return;
-            IReadOnlyList<ExchangeFill> fills;
-            try { fills = await exchange.QueryFillsAsync(trackedOrders.Keys.ToList(), ct); }
-            catch (Exception ex) { err($"[{DeploymentId}] fill reconciliation failed", ex); return; }
+            try { await desk.ManageBracketsAsync(_ => bar, Config.Interval, _ => ledger.Position?.Qty ?? 0m, WithLeverage, BookFillAsync, ct); }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception ex) { err($"[{DeploymentId}] bracket management failed", ex); }
+        }
 
-            foreach (var ef in fills)
+        /// <summary>Book what the strategy's orders just did and take the legs of a position it closed or
+        /// reduced off the venue now: left for the next bar, a stop could sell coins that are already gone.</summary>
+        internal async Task SettleAfterStrategyAsync(CancellationToken ct)
+        {
+            await SettleOrdersAsync(ct);
+            await TendBracketsAsync(null, ct);
+        }
+
+        // A market order's fill can take a moment to show.
+        private async Task SettleOrdersAsync(CancellationToken ct)
+        {
+            await ReconcileFillsAsync(ct);
+            for (int i = 0; i < 3 && desk.HasUnsettledOrder; i++)
             {
-                if (!trackedOrders.TryGetValue(ef.ExchangeOrderId, out var to)) continue;
-
-                decimal incQty = ef.CumulativeQty - to.SeenQty;
-                decimal incFee = Math.Max(0m, ef.CumulativeFee - to.SeenFee);
-                if (incQty > 1e-12m)
-                {
-                    decimal realized = ledger.ApplyFill(ef.Side, incQty, ef.AvgPrice, incFee, to.Symbol, DateTime.UtcNow);
-                    to.SeenQty = ef.CumulativeQty;
-                    to.SeenFee = ef.CumulativeFee;
-
-                    var fill = new FillEvent
-                    {
-                        OrderId = to.InternalId,
-                        IntentId = to.IntentId,
-                        Qty = incQty,
-                        Price = ef.AvgPrice,
-                        Fee = incFee,
-                        FeeCurrency = "USD",
-                        FilledUtc = DateTime.UtcNow,
-                        Symbol = to.Symbol
-                    };
-                    try { await fillRepo.InsertAsync(fill, ct); } catch { }
-                    try { await orderRepo.UpdateStatusAsync(to.InternalId, ef.Closed ? OrderStatus.Filled : OrderStatus.PartiallyFilled, ct: ct); } catch { }
-                    if (realized != 0m) Risk.RecordRealizedPnL(realized);
-                    try { await Strategy.OnOrderFilled(fill, ct); } catch (Exception ex) { err($"[{DeploymentId}] OnOrderFilled failed", ex); }
-                    log($"[{DeploymentId}] live fill {ef.Side} {incQty} {to.Symbol} @ {ef.AvgPrice:F2} (realized {realized:F2})");
-                }
-
-                if (ef.Closed) trackedOrders.Remove(ef.ExchangeOrderId);
+                await Task.Delay(TimeSpan.FromSeconds(1), ct);
+                await ReconcileFillsAsync(ct);
             }
         }
 
@@ -243,8 +229,24 @@ namespace Omnipotent.Services.OmniTrader.Sessions
                 Qty = req.Qty,
                 LimitPrice = req.LimitPrice,
                 StopPrice = req.StopPrice,
-                Leverage = lev
+                Leverage = lev,
+                // The bracket is the only exit IBS, FlowSignal, TCN and many scripts have; dropping it sent
+                // every leveraged entry to Kraken with no stop.
+                TakeProfitPrice = req.TakeProfitPrice,
+                StopLossPrice = req.StopLossPrice,
             };
+        }
+
+        // The firm's safe mode or a covering kill switch stops this deployment: disarm, say so and record the
+        // pause. Asked before every order and on every bar; returns the reason when it blocks.
+        private async Task<string?> HonourFirmBlockAsync()
+        {
+            string? reason = LiveOrderGate.BlockReason(DeploymentId, Config.StrategyClass);
+            if (reason == null || !IsArmed) return reason;
+            Disarm();
+            err($"[{DeploymentId}] disarmed: {reason}", null);
+            try { await deploymentRepo.SetPausedAsync(DeploymentId, DateTime.UtcNow, CancellationToken.None); } catch (Exception ex) { err($"[{DeploymentId}] could not record the pause", ex); }
+            return reason;
         }
 
         private async Task RunLoopAsync(CancellationToken ct)
@@ -253,49 +255,7 @@ namespace Omnipotent.Services.OmniTrader.Sessions
             {
                 await foreach (var candle in marketData.StreamCandlesAsync(Config.Symbol, Config.Interval, ct))
                 {
-                    if (lastCandleTs.HasValue && candle.Timestamp <= lastCandleTs.Value) continue;
-                    lastCandleTs = candle.Timestamp;
-                    lastMarkPrice = candle.Close;
-                    lastBarSeenUtc = DateTime.UtcNow;
-                    barsThisRun++;
-                    context.CandleHistory.Add(candle);
-                    if (context.CandleHistory.Count > 5000) context.CandleHistory.RemoveAt(0);
-
-                    // Book any fills from orders placed on previous bars before the strategy acts,
-                    // so it sees an accurate position/balance.
-                    await ReconcileFillsAsync(ct);
-
-                    using var stratCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                    stratCts.CancelAfter(TimeSpan.FromSeconds(10));
-                    try { await Strategy.OnCandleClose(candle, stratCts.Token); }
-                    catch (OperationCanceledException) { err($"[{DeploymentId}] strategy OnCandleClose timed out", null); }
-                    catch (Exception ex) { err($"[{DeploymentId}] strategy OnCandleClose failed", ex); }
-
-                    // And again after, to catch fills from orders the strategy just placed.
-                    await ReconcileFillsAsync(ct);
-
-                    decimal equity = GetEquity();
-                    try
-                    {
-                        await equityRepo.InsertAsync(DeploymentId, new EquityPoint
-                        {
-                            Ts = candle.Timestamp,
-                            MarkPrice = candle.Close,
-                            QuoteBalance = ledger.QuoteBalance,
-                            BaseBalance = ledger.BaseBalance,
-                            Equity = equity
-                        }, ct);
-                        await deploymentRepo.UpdateEquityAsync(DeploymentId, equity, ct);
-                    }
-                    catch { }
-
-                    if (Risk.Tripped && IsArmed)
-                    {
-                        err($"[{DeploymentId}] RiskGate tripped: {Risk.TripReason}", null);
-                        try { await FlattenAsync(ct); } catch { }
-                        Disarm();
-                        try { await deploymentRepo.SetPausedAsync(DeploymentId, DateTime.UtcNow, ct); } catch { }
-                    }
+                    await OnBarAsync(candle, ct);
                 }
             }
             catch (OperationCanceledException) { }
@@ -306,61 +266,103 @@ namespace Omnipotent.Services.OmniTrader.Sessions
             }
         }
 
+        /// <summary>Everything one closed bar causes, in order.</summary>
+        internal async Task OnBarAsync(OHLCCandle candle, CancellationToken ct)
+        {
+            if (lastCandleTs.HasValue && candle.Timestamp <= lastCandleTs.Value) return;
+            lastCandleTs = candle.Timestamp;
+            lastMarkPrice = candle.Close;
+            lastBarSeenUtc = DateTime.UtcNow;
+            barsThisRun++;
+            context.CandleHistory.Add(candle);
+            if (context.CandleHistory.Count > 5000) context.CandleHistory.RemoveAt(0);
+
+            // Book any fills from orders placed on previous bars before the strategy acts,
+            // so it sees an accurate position/balance; then run the bracket's second leg.
+            await ReconcileFillsAsync(ct);
+            await TendBracketsAsync(candle, ct);
+            // The exit just sent must be booked before the strategy sees the position, or a bar that is both
+            // target and exit signal sells it twice. One still open after this is refused by the desk.
+            if (desk.HasUnsettledOrder) await SettleOrdersAsync(ct);
+            await HonourFirmBlockAsync();
+
+            using var stratCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            stratCts.CancelAfter(TimeSpan.FromSeconds(10));
+            try { await Strategy.OnCandleClose(candle, stratCts.Token); }
+            catch (OperationCanceledException) { err($"[{DeploymentId}] strategy OnCandleClose timed out", null); }
+            catch (Exception ex) { err($"[{DeploymentId}] strategy OnCandleClose failed", ex); }
+
+            // And again after, to catch fills from orders the strategy just placed.
+            await SettleAfterStrategyAsync(ct);
+
+            decimal equity = GetEquity();
+            try
+            {
+                await equityRepo.InsertAsync(DeploymentId, new EquityPoint
+                {
+                    Ts = candle.Timestamp,
+                    MarkPrice = candle.Close,
+                    QuoteBalance = ledger.QuoteBalance,
+                    BaseBalance = ledger.BaseBalance,
+                    Equity = equity
+                }, ct);
+                await deploymentRepo.UpdateEquityAsync(DeploymentId, equity, ct);
+            }
+            catch { }
+
+            if (Risk.Tripped && IsArmed)
+            {
+                err($"[{DeploymentId}] RiskGate tripped: {Risk.TripReason}", null);
+                Disarm();
+                bool flat = true;
+                try { await FlattenAsync(ct); }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+                catch { flat = false; }
+                // A flatten that failed must not read as a tidy pause: the position may be open.
+                try
+                {
+                    if (flat) await deploymentRepo.SetPausedAsync(DeploymentId, DateTime.UtcNow, ct);
+                    else await deploymentRepo.UpdateStatusAsync(DeploymentId, DeploymentStatus.Errored,
+                        $"RiskGate tripped ({Risk.TripReason}) and the flatten failed; the position may still be open: {FlattenFailure}", ct);
+                }
+                catch (Exception ex) { err($"[{DeploymentId}] could not record the trip", ex); }
+            }
+        }
+
         private async Task<OrderIntent> SubmitOrderAsync(OrderRequest req, CancellationToken ct)
         {
-            if (!IsArmed)
-            {
-                return new OrderIntent
-                {
-                    Id = Guid.NewGuid().ToString("N"),
-                    IntentId = req.IntentId,
-                    DeploymentId = DeploymentId,
-                    Request = req,
-                    Status = OrderStatus.Rejected,
-                    PlacedUtc = DateTime.UtcNow,
-                    Error = "Deployment not armed for live trading"
-                };
-            }
-            if (await orderRepo.ExistsByIntentAsync(DeploymentId, req.IntentId, ct))
-            {
-                return new OrderIntent
-                {
-                    Id = Guid.NewGuid().ToString("N"),
-                    IntentId = req.IntentId,
-                    DeploymentId = DeploymentId,
-                    Request = req,
-                    Status = OrderStatus.Rejected,
-                    PlacedUtc = DateTime.UtcNow,
-                    Error = "duplicate intent_id"
-                };
-            }
+            if (!IsArmed) return Reject(req, "Deployment not armed for live trading");
+            if (await HonourFirmBlockAsync() is { } blocked) return Reject(req, $"Blocked by the firm's emergency controls: {blocked}");
+            if (await orderRepo.ExistsByIntentAsync(DeploymentId, req.IntentId, ct)) return Reject(req, "duplicate intent_id");
             var outcome = Risk.Check(req, lastMarkPrice, out string? reason);
             if (outcome != RiskCheckOutcome.Allow)
             {
-                var intent = new OrderIntent
-                {
-                    Id = Guid.NewGuid().ToString("N"),
-                    IntentId = req.IntentId,
-                    DeploymentId = DeploymentId,
-                    Request = req,
-                    Status = OrderStatus.Rejected,
-                    PlacedUtc = DateTime.UtcNow,
-                    Error = $"Blocked by RiskGate: {reason}"
-                };
+                var intent = Reject(req, $"Blocked by RiskGate: {reason}");
                 try { await orderRepo.InsertAsync(intent, ct); } catch { }
                 return intent;
             }
-            var placed = await exchange.PlaceOrderAsync(DeploymentId, WithLeverage(req), ct);
-            try { await orderRepo.InsertAsync(placed, ct); } catch { }
-            Track(placed, req.Symbol);
-            return placed;
+            // The row is written before the order is sent (see LiveOrderDesk), so dedupe and cancel see it.
+            return await desk.PlaceAsync(WithLeverage(req), ct);
         }
+
+        private OrderIntent Reject(OrderRequest req, string error) => new()
+        {
+            Id = Guid.NewGuid().ToString("N"),
+            IntentId = req.IntentId,
+            DeploymentId = DeploymentId,
+            Request = req,
+            Status = OrderStatus.Rejected,
+            PlacedUtc = DateTime.UtcNow,
+            Error = error
+        };
 
         private async Task CancelByIntentAsync(string intentId, CancellationToken ct)
         {
+            // The session follows every order it sent, whether or not its row could be written.
+            if (await desk.CancelByIntentAsync(intentId)) return;
             var openOrders = await orderRepo.ListOpenAsync(DeploymentId, ct);
             var match = openOrders.FirstOrDefault(o => o.IntentId == intentId);
-            if (match == null) return;
+            if (match == null || string.IsNullOrEmpty(match.ExchangeOrderId)) return;
             var stub = new OrderIntent
             {
                 Id = match.Id,
@@ -379,7 +381,8 @@ namespace Omnipotent.Services.OmniTrader.Sessions
                 ExchangeOrderId = match.ExchangeOrderId
             };
             await exchange.CancelOrderAsync(stub, ct);
-            try { await orderRepo.UpdateStatusAsync(match.Id, OrderStatus.Cancelled, ct: ct); } catch { }
+            if (stub.Status == OrderStatus.Cancelled)
+                try { await orderRepo.UpdateStatusAsync(match.Id, OrderStatus.Cancelled, ct: ct); } catch { }
         }
 
         public async ValueTask DisposeAsync()

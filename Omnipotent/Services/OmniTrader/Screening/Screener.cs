@@ -67,6 +67,12 @@ namespace Omnipotent.Services.OmniTrader.Screening
         public List<ScreenColumn> Columns { get; init; } = new();
     }
 
+    /// <summary>A run refused because its caller already has one, or because no slot came free.</summary>
+    public sealed class ScreenerBusyException : Exception
+    {
+        public ScreenerBusyException(string message) : base(message) { }
+    }
+
     /// <summary>
     /// Runs a screen: resolve the universe, fetch bars per symbol (cache-first, bounded parallelism),
     /// compute the built-in fields, apply formula filters on the latest bar and compute the columns.
@@ -77,6 +83,17 @@ namespace Omnipotent.Services.OmniTrader.Screening
         private readonly MarketDataRouter marketData;
         private readonly DataHub hub;
         private readonly Func<string, CancellationToken, Task<List<string>>>? watchlistResolver;
+
+        /// <summary>Most symbols one screen may list (the S&amp;P 500 catalog universe is ~503). Each symbol
+        /// costs upstream candle calls on the Yahoo and Binance limits live sessions share.</summary>
+        public const int MaxSymbols = 600;
+        // Runs at once, across every caller: run is open to any terminal reader, so the shared upstream
+        // limits are protected here rather than trusting each caller to be polite.
+        private const int MaxConcurrentRuns = 3;
+        private readonly SemaphoreSlim runGate = new(MaxConcurrentRuns, MaxConcurrentRuns);
+        private static readonly TimeSpan MaxQueueWait = TimeSpan.FromMinutes(2);
+        // Callers with a run queued or going: one each, so nobody can hold every slot.
+        private readonly HashSet<string> callersRunning = new(StringComparer.Ordinal);
 
         public ScreenerEngine(MarketDataRouter marketData, DataHub hub, Func<string, CancellationToken, Task<List<string>>>? watchlistResolver = null)
         {
@@ -114,6 +131,15 @@ namespace Omnipotent.Services.OmniTrader.Screening
                 .Where(c => c != null && !string.IsNullOrWhiteSpace(c.Expr))
                 .Select(c => { if (string.IsNullOrWhiteSpace(c.Key)) c.Key = c.Expr.Trim(); c.Format ??= "number"; return c; })
                 .ToList();
+            // Keys index the row values: a repeated key (two blank-key columns with one expression, a
+            // copied column) made every run of the screen throw.
+            var keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var c in def.Columns)
+            {
+                string key = c.Key.Trim();
+                for (int n = 2; !keys.Add(key); n++) key = $"{c.Key.Trim()}_{n}";
+                c.Key = key;
+            }
             def.Symbols = (def.Symbols ?? new()).Where(x => !string.IsNullOrWhiteSpace(x)).Select(x => x.Trim()).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
             def.Inputs = def.Inputs == null ? new(StringComparer.OrdinalIgnoreCase) : new(def.Inputs, StringComparer.OrdinalIgnoreCase);
             if (string.IsNullOrWhiteSpace(def.Universe)) def.Universe = def.Symbols.Count > 0 ? "" : "megacaps";
@@ -137,6 +163,8 @@ namespace Omnipotent.Services.OmniTrader.Screening
                 var (_, errs) = FormulaCompiler.Check(c.Expr, scope);
                 errors.AddRange(errs.Select(e => $"Column {c.Key}: {e.Message}"));
             }
+            if (def.Symbols.Count > MaxSymbols)
+                errors.Add($"A screen can list at most {MaxSymbols} symbols ({def.Symbols.Count} given).");
             return errors;
         }
 
@@ -146,7 +174,7 @@ namespace Omnipotent.Services.OmniTrader.Screening
         public async Task<List<UniverseMember>> ResolveUniverseAsync(ScreenDefinition def, CancellationToken ct)
         {
             if (def.Symbols.Count > 0)
-                return def.Symbols.Select(s => new UniverseMember
+                return def.Symbols.Take(MaxSymbols).Select(s => new UniverseMember
                 {
                     Symbol = s.Trim(),
                     AssetClass = MarketDataRouter.UsesEquityFeed(s, AssetClass.Unknown) ? "Equity" : "Crypto"
@@ -154,7 +182,7 @@ namespace Omnipotent.Services.OmniTrader.Screening
             if (def.Universe.StartsWith("watchlist:", StringComparison.OrdinalIgnoreCase) && watchlistResolver != null)
             {
                 var symbols = await watchlistResolver(def.Universe["watchlist:".Length..], ct);
-                return symbols.Select(s => new UniverseMember
+                return symbols.Take(MaxSymbols).Select(s => new UniverseMember
                 {
                     Symbol = s,
                     AssetClass = MarketDataRouter.UsesEquityFeed(s, AssetClass.Unknown) ? "Equity" : "Crypto"
@@ -163,18 +191,37 @@ namespace Omnipotent.Services.OmniTrader.Screening
             return await hub.Universes.GetAsync(def.Universe, ct);
         }
 
-        public async Task<ScreenResult> RunAsync(ScreenDefinition def, CancellationToken ct = default)
+        /// <summary><paramref name="caller"/> names who asks (a profile id): each may have one run at a time, and a
+        /// second throws <see cref="ScreenerBusyException"/>, as does a run no slot came free for.</summary>
+        public async Task<ScreenResult> RunAsync(ScreenDefinition def, CancellationToken ct = default, string? caller = null)
+        {
+            if (caller != null)
+                lock (callersRunning)
+                    if (!callersRunning.Add(caller)) throw new ScreenerBusyException("A screen of yours is already running; wait for it to finish.");
+            try
+            {
+                if (!await runGate.WaitAsync(MaxQueueWait, ct))
+                    throw new ScreenerBusyException($"{MaxConcurrentRuns} screens are already running; try again in a minute.");
+                try { return await RunGatedAsync(def, ct); }
+                finally { runGate.Release(); }
+            }
+            finally { if (caller != null) lock (callersRunning) callersRunning.Remove(caller); }
+        }
+
+        private async Task<ScreenResult> RunGatedAsync(ScreenDefinition def, CancellationToken ct)
         {
             var sw = Stopwatch.StartNew();
             var scope = Scope(def);
             var filters = def.Filters.Where(f => !string.IsNullOrWhiteSpace(f)).Select(f => FormulaCompiler.Compile(f, scope)).ToList();
             var columns = def.Columns.Count > 0 ? def.Columns : DefaultColumns();
-            var columnFormulas = columns.Where(c => !FieldKeys.Contains(c.Expr))
-                .ToDictionary(c => c.Key, c => FormulaCompiler.Compile(c.Expr, scope), StringComparer.OrdinalIgnoreCase);
+            var columnFormulas = new Dictionary<string, CompiledFormula>(StringComparer.OrdinalIgnoreCase);
+            foreach (var c in columns.Where(c => !FieldKeys.Contains(c.Expr)))
+                columnFormulas.TryAdd(c.Key, FormulaCompiler.Compile(c.Expr, scope));
 
             var members = (await ResolveUniverseAsync(def, ct)).GroupBy(m => m.Symbol, StringComparer.OrdinalIgnoreCase).Select(g => g.First()).ToList();
             int lookback = filters.Select(f => f.Lookback).Concat(columnFormulas.Values.Select(f => f.Lookback)).DefaultIfEmpty(0).Max();
-            int bars = Math.Clamp(Math.Max(lookback + 30, def.Interval == TimeInterval.OneDay ? 270 : 220), 60, 1500);
+            // Daily bars cover a calendar year plus margin: a coin's 1Y change needs 366 of them.
+            int bars = Math.Clamp(Math.Max(lookback + 30, def.Interval == TimeInterval.OneDay ? 380 : 220), 60, 1500);
 
             // One batch quote for fundamentals on equity members.
             var equitySymbols = members.Where(m => m.AssetClass != "Crypto").Select(m => m.Symbol).ToList();
@@ -254,7 +301,8 @@ namespace Omnipotent.Services.OmniTrader.Screening
             var values = new Dictionary<string, double?>(StringComparer.OrdinalIgnoreCase);
             foreach (var (k, v) in fields) values[k] = v;
             foreach (var c in columns)
-                values[c.Key] = FieldKeys.Contains(c.Expr) ? fields.GetValueOrDefault(c.Expr) : columnFormulas[c.Key].EvaluateLast(ctx);
+                values[c.Key] = FieldKeys.Contains(c.Expr) ? fields.GetValueOrDefault(c.Expr)
+                    : columnFormulas.TryGetValue(c.Key, out var formula) ? formula.EvaluateLast(ctx) : null;
 
             return new ScreenRow
             {
@@ -282,11 +330,24 @@ namespace Omnipotent.Services.OmniTrader.Screening
                 TimeInterval.OneMonth => 0,
                 _ => continuous ? Math.Max(1, 1440 / (int)interval) : Math.Max(1, (int)Math.Ceiling(390.0 / (int)interval))
             };
-            int Days(int d) => perDay == 0 ? Math.Max(1, interval == TimeInterval.OneWeek ? d / 5 : d / 21) : d * perDay;
+            // Months and years are named in trading days (21 a month, 252 a year); a market that trades every
+            // day counts calendar days instead, so a coin's "1M" is 30 days and its "1Y" 365, not 252.
+            int Span(int tradingDays) => !continuous ? tradingDays : tradingDays switch
+            {
+                21 => 30, 63 => 91, 126 => 182, 252 => 365,
+                _ => tradingDays,
+            };
+            int Days(int d)
+            {
+                int span = Span(d);
+                if (perDay != 0) return span * perDay;
+                int perBar = interval == TimeInterval.OneWeek ? (continuous ? 7 : 5) : (continuous ? 30 : 21);
+                return Math.Max(1, span / perBar);
+            }
 
             var avgVol = TA.Sma(TA.Shift(bars.Volume, 1), 20);
-            var hi52 = TA.Highest(bars.High, Math.Min(n, Days(continuous ? 365 : 252)));
-            var lo52 = TA.Lowest(bars.Low, Math.Min(n, Days(continuous ? 365 : 252)));
+            var hi52 = TA.Highest(bars.High, Math.Min(n, Days(252)));
+            var lo52 = TA.Lowest(bars.Low, Math.Min(n, Days(252)));
             var sma50 = TA.Sma(c, 50);
             var sma200 = TA.Sma(c, 200);
             double? ytd = null;

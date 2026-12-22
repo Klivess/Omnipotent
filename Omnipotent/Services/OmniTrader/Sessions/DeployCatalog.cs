@@ -183,7 +183,7 @@ namespace Omnipotent.Services.OmniTrader.Sessions
                     Source = "builtin",
                     Kind = "builtin",
                     Shape = shape,
-                    Interval = "OneHour",
+                    Interval = DeployPlanner.DefaultIntervalFor(d).ToString(),
                     Symbol = symbol,
                     Symbols = new List<string> { symbol },
                     BasketSize = basket.Count,

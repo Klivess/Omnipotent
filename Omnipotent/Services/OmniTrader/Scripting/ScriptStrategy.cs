@@ -17,8 +17,10 @@ namespace Omnipotent.Services.OmniTrader.Scripting
 
     /// <summary>
     /// Work and depth limits for compiled scripts. The script compiler injects <see cref="Tick"/> into
-    /// every loop body and <see cref="Enter"/> into every synchronous method body, so an infinite loop
-    /// fails the callback and deep recursion fails before it can overflow the stack.
+    /// every loop body, <see cref="Enter"/> into every synchronous body the script declares (methods,
+    /// constructors, accessors, operators, lambdas) and <see cref="Probe"/> into async and iterator bodies
+    /// and before field initializers, so an infinite loop fails the callback and deep recursion fails
+    /// before it can overflow the stack (which no catch can survive).
     /// </summary>
     public static class ScriptGuard
     {
@@ -58,7 +60,20 @@ namespace Omnipotent.Services.OmniTrader.Scripting
                 depth = 0;
                 throw new ScriptBudgetException($"Script recursion deeper than {MaxDepth} calls.");
             }
+            Probe();
             return new DepthScope();
+        }
+
+        /// <summary>Fails the callback while the thread still has stack to unwind with. Stateless, so it
+        /// also serves bodies that cannot hold a depth scope.</summary>
+        public static bool Probe()
+        {
+            if (!System.Runtime.CompilerServices.RuntimeHelpers.TryEnsureSufficientExecutionStack())
+            {
+                depth = 0;
+                throw new ScriptBudgetException("Script recursion too deep: the stack is nearly exhausted.");
+            }
+            return true;
         }
 
         public readonly struct DepthScope : IDisposable
