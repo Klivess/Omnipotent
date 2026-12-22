@@ -151,12 +151,31 @@ namespace Omnipotent.Services.Omniscience.Scheduling
         private async Task PruneEventsAsync(CancellationToken ct)
         {
             int retentionDays = Math.Clamp(await service.GetIntOmniSetting("OmniscienceEventRetentionDays", 365), 30, 3650);
-            long cutoff = DateTimeOffset.UtcNow.AddDays(-retentionDays).ToUnixTimeMilliseconds();
-            foreach (var (table, column) in new[] { ("presence_events", "captured_at"), ("typing_events", "started_at") })
+            // message_deletes is the deleted-message archive: 0 keeps it for good.
+            int deletedDays = await service.GetIntOmniSetting("OmniscienceDeletedMessageRetentionDays", 0);
+            foreach (var (table, days, n) in await PruneEventsAsync(db, retentionDays, deletedDays, ct))
+                if (n > 0) _ = service.ServiceLog($"[Omniscience] Pruned {n} rows from {table} (retention {days}d).");
+        }
+
+        internal static async Task<List<(string Table, int Days, int Removed)>> PruneEventsAsync(OmniscienceDb db, int retentionDays, int deletedMessageDays, CancellationToken ct)
+        {
+            static long Cutoff(int days) => DateTimeOffset.UtcNow.AddDays(-days).ToUnixTimeMilliseconds();
+            var done = new List<(string, int, int)>();
+            foreach (var (table, column, only) in new[]
             {
-                int n = await PruneTableAsync(db, table, column, cutoff, PruneBatchSize, ct);
-                if (n > 0) _ = service.ServiceLog($"[Omniscience] Pruned {n} rows from {table} (retention {retentionDays}d).");
+                ("presence_events", "captured_at", (string?)null),
+                ("typing_events", "started_at", null),
+                // Snapshots are what old messages carried when they were read: they are the only record of those reactions.
+                ("reaction_events", "occurred_at", "action <> 'snapshot'"),
+            })
+                done.Add((table, retentionDays, await PruneTableAsync(db, table, column, Cutoff(retentionDays), PruneBatchSize, ct, only: only)));
+            if (deletedMessageDays > 0)
+            {
+                deletedMessageDays = Math.Clamp(deletedMessageDays, 30, 36500);
+                done.Add(("message_deletes", deletedMessageDays,
+                    await PruneTableAsync(db, "message_deletes", "deleted_at", Cutoff(deletedMessageDays), PruneBatchSize, ct, idColumn: "delete_id")));
             }
+            return done;
         }
 
         /// <summary>
@@ -164,7 +183,8 @@ namespace Omnipotent.Services.Omniscience.Scheduling
         /// by one walk of the table without the write lock (WAL readers block nobody), and the lock is held
         /// only for each batch's delete by id.
         /// </summary>
-        internal static async Task<int> PruneTableAsync(OmniscienceDb db, string table, string column, long cutoff, int batchSize, CancellationToken ct)
+        internal static async Task<int> PruneTableAsync(OmniscienceDb db, string table, string column, long cutoff, int batchSize, CancellationToken ct,
+            string idColumn = "event_id", string? only = null)
         {
             int removed = 0;
             long after = 0;
@@ -175,7 +195,7 @@ namespace Omnipotent.Services.Omniscience.Scheduling
                 using (var conn = db.Open())
                 {
                     using var find = conn.CreateCommand();
-                    find.CommandText = $"SELECT event_id FROM {table} WHERE event_id > $after AND {column} < $cut ORDER BY event_id LIMIT $n";
+                    find.CommandText = $"SELECT {idColumn} FROM {table} WHERE {idColumn} > $after AND {column} < $cut{(only == null ? "" : " AND " + only)} ORDER BY {idColumn} LIMIT $n";
                     find.Parameters.AddWithValue("$after", after);
                     find.Parameters.AddWithValue("$cut", cutoff);
                     find.Parameters.AddWithValue("$n", batchSize);
@@ -190,7 +210,7 @@ namespace Omnipotent.Services.Omniscience.Scheduling
                 {
                     using var conn = db.Open();
                     using var delete = conn.CreateCommand();
-                    delete.CommandText = $"DELETE FROM {table} WHERE event_id IN (SELECT value FROM json_each($ids))";
+                    delete.CommandText = $"DELETE FROM {table} WHERE {idColumn} IN (SELECT value FROM json_each($ids))";
                     delete.Parameters.AddWithValue("$ids", "[" + string.Join(",", ids) + "]");
                     removed += delete.ExecuteNonQuery();
                 }

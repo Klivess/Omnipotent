@@ -47,7 +47,7 @@ namespace Omnipotent.Tests.OmniTrader.AuditFixes
         public void Dispose()
         {
             db.Dispose();
-            SqliteConnection.ClearAllPools();
+            TestSqlitePools.ClearUnder(dbPath);
             try { File.Delete(dbPath); } catch { }
         }
 

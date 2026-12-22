@@ -15,7 +15,7 @@ public sealed class ProfileAuditFixTests : IDisposable
 
     public void Dispose()
     {
-        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+        TestSqlitePools.ClearUnder(dir);
         try { Directory.Delete(dir, true); } catch { }
     }
 

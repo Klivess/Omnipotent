@@ -113,7 +113,7 @@ VALUES($id,'test',$id,$c,$i,$sent,$sent)";
 
     public void Dispose()
     {
-        SqliteConnection.ClearAllPools();
+        TestSqlitePools.ClearUnder(dbPath);
         try { File.Delete(dbPath); } catch { }
     }
 }

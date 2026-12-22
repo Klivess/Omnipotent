@@ -24,7 +24,7 @@ namespace Omnipotent.Tests.Omniscience
 
         public void Dispose()
         {
-            SqliteConnection.ClearAllPools();
+            TestSqlitePools.ClearUnder(dbPath);
             try { File.Delete(dbPath); } catch { }
         }
 
@@ -164,7 +164,7 @@ namespace Omnipotent.Tests.Omniscience
             }
             finally
             {
-                SqliteConnection.ClearAllPools();
+                TestSqlitePools.ClearUnder(seededPath);
                 try { File.Delete(seededPath); } catch { }
             }
         }

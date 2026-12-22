@@ -47,7 +47,7 @@ namespace Omnipotent.Tests.AuditFixes.P051_Omniscience
 
         public void Dispose()
         {
-            SqliteConnection.ClearAllPools();
+            TestSqlitePools.ClearUnder(dbPath);
             try { File.Delete(dbPath); } catch { }
         }
 

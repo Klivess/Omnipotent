@@ -135,7 +135,7 @@ VALUES($id,'discord',$id,$c,$a,$t,'hello there','{""id"":""123456789012345678""}
 
     public void Dispose()
     {
-        SqliteConnection.ClearAllPools();
+        TestSqlitePools.ClearUnder(dbPath);
         foreach (string suffix in new[] { "", "-wal", "-shm" })
             try { File.Delete(dbPath + suffix); } catch { }
     }

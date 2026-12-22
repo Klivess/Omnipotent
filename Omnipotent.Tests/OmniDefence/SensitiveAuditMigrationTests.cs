@@ -45,7 +45,7 @@ public sealed class SensitiveAuditMigrationTests
             Assert.Equal("keep-hash", rows.Last()["body_hash"]);
             await migrated.ShutdownAsync();
             await migrated.Connection.DisposeAsync();
-            SqliteConnection.ClearAllPools();
+            TestSqlitePools.ClearUnder(path);
             Assert.DoesNotContain("secret-body", System.Text.Encoding.UTF8.GetString(await File.ReadAllBytesAsync(path)));
             if (File.Exists(path + "-wal")) Assert.Equal(0, new FileInfo(path + "-wal").Length);
 
@@ -58,7 +58,7 @@ public sealed class SensitiveAuditMigrationTests
             await CloseAsync(repeated);
             await CloseAsync(migrated);
             await CloseAsync(initial);
-            SqliteConnection.ClearAllPools();
+            TestSqlitePools.ClearUnder(directory);
             try { Directory.Delete(directory, recursive: true); } catch { }
         }
     }
@@ -98,7 +98,7 @@ public sealed class SensitiveAuditMigrationTests
         {
             await CloseAsync(migrated);
             await CloseAsync(initial);
-            SqliteConnection.ClearAllPools();
+            TestSqlitePools.ClearUnder(directory);
             try { Directory.Delete(directory, recursive: true); } catch { }
         }
     }
@@ -117,7 +117,7 @@ public sealed class SensitiveAuditMigrationTests
             await store.InitializeAsync();
             await InsertSensitiveRowAsync(store, "first-secret");
             await CloseAsync(store);
-            SqliteConnection.ClearAllPools();
+            TestSqlitePools.ClearUnder(directory);
 
             store = new OmniDefenceStore(path);
             await store.InitializeAsync();
@@ -135,7 +135,7 @@ public sealed class SensitiveAuditMigrationTests
             }
             await InsertSensitiveRowAsync(store, "second-secret");
             await CloseAsync(store);
-            SqliteConnection.ClearAllPools();
+            TestSqlitePools.ClearUnder(directory);
 
             store = new OmniDefenceStore(path);
             await store.InitializeAsync();
@@ -148,7 +148,7 @@ public sealed class SensitiveAuditMigrationTests
         finally
         {
             await CloseAsync(store);
-            SqliteConnection.ClearAllPools();
+            TestSqlitePools.ClearUnder(directory);
             try { Directory.Delete(directory, recursive: true); } catch { }
         }
     }

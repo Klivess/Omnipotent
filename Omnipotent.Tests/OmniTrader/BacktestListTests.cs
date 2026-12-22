@@ -27,7 +27,7 @@ public sealed class BacktestListTests : IDisposable
     public void Dispose()
     {
         db.Dispose();
-        SqliteConnection.ClearAllPools();
+        TestSqlitePools.ClearUnder(directory);
         try { Directory.Delete(directory, recursive: true); } catch { }
     }
 

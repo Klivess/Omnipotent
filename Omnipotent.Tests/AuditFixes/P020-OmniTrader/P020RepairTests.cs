@@ -35,7 +35,7 @@ namespace Omnipotent.Tests.AuditFixes.P020OmniTrader
         }
         public void Dispose()
         {
-            SqliteConnection.ClearAllPools();
+            TestSqlitePools.ClearUnder(path);
             foreach (var f in new[] { path, path + "-wal", path + "-shm" }) try { File.Delete(f); } catch { }
         }
     }

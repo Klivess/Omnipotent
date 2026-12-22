@@ -148,7 +148,10 @@ namespace Omnipotent.Services.OmniscienceV3
         {
             if (actor == OmniscienceV3AgentTools.Actor) return _ => true;
             if (ApiBody.ActorUserId(actor) is not { } userId) return null;
-            var profile = GetActiveServices().OfType<KMProfileManager>().FirstOrDefault()?.GetProfileByIDFast(userId);
+            // Not loaded yet (just after a restart) is not "no permissions": the job that asked waits for them.
+            if (GetActiveServices().OfType<KMProfileManager>().FirstOrDefault() is not { IsLoaded: true } profiles)
+                throw new Kernel.Jobs.JobFailureException(Kernel.Jobs.ErrorClass.Transient, "The profiles are not loaded yet, so permissions cannot be checked.") { DeferFor = TimeSpan.FromSeconds(15) };
+            var profile = profiles.GetProfileByIDFast(userId);
             return key => PermissionCatalog.Get(key) is { } permission && AccessEvaluator.Can(profile, permission);
         }
 

@@ -17,7 +17,7 @@ public sealed class ActivityStoreTests : IDisposable
     public void Dispose()
     {
         store.Dispose();
-        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+        TestSqlitePools.ClearUnder(dir);
         try { Directory.Delete(dir, true); } catch { }
     }
 
@@ -117,7 +117,7 @@ public sealed class ActivityStoreTests : IDisposable
             new ActivityRequest { ProfileId = "p2", TsMs = Ms(now.AddMinutes(-5)), Route = "/c", Status = 200 },
         });
         store.Dispose();
-        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+        TestSqlitePools.ClearUnder(dir);
 
         using var reopened = new ProfileActivityStore(Path.Combine(dir, "activity.db"), _ => { });
         reopened.Start();
@@ -130,7 +130,7 @@ public sealed class ActivityStoreTests : IDisposable
         Assert.Equal((1L, 0L), counts["p2"]);
         Assert.Equal(Ms(now), reopened.GetLastSeen()["p1"]);
         Assert.Equal(Ms(now.AddMinutes(-5)), reopened.GetLastSeen()["p2"]);
-        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+        TestSqlitePools.ClearUnder(dir);
     }
 
     [Fact]

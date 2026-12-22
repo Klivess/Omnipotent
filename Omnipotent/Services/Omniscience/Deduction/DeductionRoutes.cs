@@ -312,8 +312,13 @@ namespace Omnipotent.Services.Omniscience.Deduction
                     string action = body.Value<string>("action") ?? "";
                     if (suggestionId.Length == 0 || action is not ("accept" or "reject"))
                     { await req.ReturnResponse("suggestionId and action(accept|reject) required", code: HttpStatusCode.BadRequest); return; }
-                    await ResolveLinkSuggestionAsync(service.Db, suggestionId, action == "accept");
+                    string? refused = await ResolveLinkSuggestionAsync(service.Db, suggestionId, action == "accept");
                     OmniscienceRoutes.InvalidateCachePrefix("identity-links");
+                    if (refused != null)
+                    {
+                        await req.ReturnResponse(refused, code: HttpStatusCode.Conflict);
+                        return;
+                    }
                     OmniscienceRoutes.InvalidateCachePrefix("persons|");
                     if (action == "accept")
                     {
@@ -718,9 +723,11 @@ namespace Omnipotent.Services.Omniscience.Deduction
 
         // ── Mutations ──
 
-        // Accept = merge the two person records (keeping the lower id, the convention the
-        // existing /persons/merge route uses) and recompute the kept person next pass.
-        internal static async Task ResolveLinkSuggestionAsync(OmniscienceDb db, string suggestionId, bool accept)
+        /// <summary>
+        /// Accept merges the two people, keeping the lower id, as /persons/merge does. Returns why nothing was changed
+        /// (already answered, or the merge was refused, which leaves the suggestion pending), or null when done.
+        /// </summary>
+        internal static async Task<string?> ResolveLinkSuggestionAsync(OmniscienceDb db, string suggestionId, bool accept)
         {
             string? a = null, b = null;
             await db.WriteLock.WaitAsync();
@@ -737,38 +744,12 @@ namespace Omnipotent.Services.Omniscience.Deduction
                     if (r.Read()) { a = r.GetString(0); b = r.GetString(1); }
                 }
 
-                if (accept && a != null && b != null)
+                if (a == null || b == null) return "This suggestion is no longer open: it was already answered.";
+                if (accept)
                 {
                     string keep = string.CompareOrdinal(a, b) <= 0 ? a : b;
                     string drop = keep == a ? b : a;
-                    using (var c1 = conn.CreateCommand())
-                    {
-                        c1.Transaction = tx;
-                        c1.CommandText = "UPDATE platform_identities SET person_id=$keep WHERE person_id=$drop";
-                        c1.Parameters.AddWithValue("$keep", keep);
-                        c1.Parameters.AddWithValue("$drop", drop);
-                        c1.ExecuteNonQuery();
-                    }
-                    using (var c2 = conn.CreateCommand())
-                    {
-                        c2.Transaction = tx;
-                        c2.CommandText = "UPDATE persons SET merged_into_person_id=$keep, updated_at=$now WHERE person_id=$drop";
-                        c2.Parameters.AddWithValue("$keep", keep);
-                        c2.Parameters.AddWithValue("$drop", drop);
-                        c2.Parameters.AddWithValue("$now", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-                        c2.ExecuteNonQuery();
-                    }
-                    using (var c3 = conn.CreateCommand())
-                    {
-                        c3.Transaction = tx;
-                        c3.CommandText = "DELETE FROM person_statistics WHERE person_id=$drop";
-                        c3.Parameters.AddWithValue("$drop", drop);
-                        c3.ExecuteNonQuery();
-                    }
-                    // person_message_counts only ever grows with new messages, so the moved ones are counted here.
-                    long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-                    Analytics.ActivitySummaryStore.RebuildPerson(conn, tx, keep, now);
-                    Analytics.ActivitySummaryStore.RebuildPerson(conn, tx, drop, now);
+                    if (OmniscienceRoutes.MergePersons(conn, tx, keep, drop, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()) is { } refused) return refused;
                 }
 
                 using (var mark = conn.CreateCommand())
@@ -780,6 +761,7 @@ namespace Omnipotent.Services.Omniscience.Deduction
                     mark.ExecuteNonQuery();
                 }
                 tx.Commit();
+                return null;
             }
             finally { db.WriteLock.Release(); }
         }

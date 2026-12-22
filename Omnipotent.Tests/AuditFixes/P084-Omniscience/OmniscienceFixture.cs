@@ -62,7 +62,7 @@ public abstract class OmniscienceFixture : IDisposable
 
     public void Dispose()
     {
-        SqliteConnection.ClearAllPools();
+        TestSqlitePools.ClearUnder(dbPath);
         foreach (var file in new[] { dbPath, dbPath + "-wal", dbPath + "-shm" })
             try { File.Delete(file); } catch { }
     }

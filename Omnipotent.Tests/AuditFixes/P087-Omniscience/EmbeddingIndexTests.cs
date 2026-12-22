@@ -21,7 +21,7 @@ INSERT INTO platform_identities(identity_id,person_id,platform,platform_user_id)
 
     public void Dispose()
     {
-        SqliteConnection.ClearAllPools();
+        TestSqlitePools.ClearUnder(dbPath);
         try { File.Delete(dbPath); } catch { }
     }
 

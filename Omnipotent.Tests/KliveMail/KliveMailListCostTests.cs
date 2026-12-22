@@ -33,7 +33,7 @@ namespace Omnipotent.Tests.KliveMail
 
         public void Dispose()
         {
-            SqliteConnection.ClearAllPools();
+            TestSqlitePools.ClearUnder(dir);
             try { Directory.Delete(dir, true); } catch { }
         }
 
@@ -160,7 +160,7 @@ namespace Omnipotent.Tests.KliveMail
         private async Task<(string Path, KliveMailDb Db, KliveMailRepository Repo)> BuildUpgradedStoreAsync()
         {
             string path = await BuildOldStoreAsync(NewPath);
-            SqliteConnection.ClearAllPools();
+            TestSqlitePools.ClearUnder(path);
             var db = new KliveMailDb(path);
             await db.InitialiseAsync();
             var repo = new KliveMailRepository(db);

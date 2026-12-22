@@ -17,7 +17,7 @@ namespace Omnipotent.Tests.OmniDefence
 
         public void Dispose()
         {
-            SqliteConnection.ClearAllPools();
+            TestSqlitePools.ClearUnder(dbPath);
             foreach (var suffix in new[] { "", "-wal", "-shm" })
             {
                 try { if (File.Exists(dbPath + suffix)) File.Delete(dbPath + suffix); } catch { }
@@ -228,7 +228,7 @@ namespace Omnipotent.Tests.OmniDefence
                 Country = "GB", City = new string('c', 40), Notes = new string('n', 120),
             }).ToList();
             await store.UpsertIpRecordsAsync(records);
-            SqliteConnection.ClearAllPools(); // a cold connection, as at start-up
+            TestSqlitePools.ClearUnder(dbPath); // a cold connection, as at start-up
 
             var tracker = new IpThreatTracker(store);
             var cost = await tracker.LoadAsync();

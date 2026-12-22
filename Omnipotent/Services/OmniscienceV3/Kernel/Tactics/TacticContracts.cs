@@ -137,8 +137,7 @@ namespace Omnipotent.Services.OmniscienceV3.Kernel.Tactics
         {
             const string playbook = "playbook:";
             if (!actor.StartsWith(playbook, StringComparison.Ordinal)) return actor;
-            using var c = Module.Stores.Operator.OpenRead();
-            return c.Scalar<string>(null, "SELECT actor FROM audit_log WHERE action='playbook.save' AND target=$id ORDER BY id DESC LIMIT 1", ("$id", actor[playbook.Length..])) ?? actor;
+            return PlaybookEngine.LastSavedBy(Module.Stores.Operator, actor[playbook.Length..]) ?? actor;
         }
 
         /// <summary>

@@ -35,7 +35,7 @@ public sealed class IpDetailIndexTests
         finally
         {
             await store.ShutdownAsync();
-            SqliteConnection.ClearAllPools();
+            TestSqlitePools.ClearUnder(path);
             foreach (string suffix in new[] { "", "-wal", "-shm" })
             {
                 try { if (File.Exists(path + suffix)) File.Delete(path + suffix); } catch { }

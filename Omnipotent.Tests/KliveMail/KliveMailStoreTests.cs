@@ -29,7 +29,7 @@ namespace Omnipotent.Tests.KliveMail
         public void Dispose()
         {
             try { db.Dispose(); } catch { }
-            SqliteConnection.ClearAllPools();
+            TestSqlitePools.ClearUnder(dbPath);
             foreach (var ext in new[] { "", "-wal", "-shm" }) { try { File.Delete(dbPath + ext); } catch { } }
         }
 
@@ -198,7 +198,7 @@ namespace Omnipotent.Tests.KliveMail
                         INSERT INTO attachments(id,message_id,file_name,storage_path) VALUES ('att1','old1','a.txt','');";
                     seed.ExecuteNonQuery();
                 }
-                SqliteConnection.ClearAllPools();
+                TestSqlitePools.ClearUnder(path);
 
                 var upgraded = new KliveMailDb(path);
                 await upgraded.InitialiseAsync();
@@ -222,7 +222,7 @@ namespace Omnipotent.Tests.KliveMail
             }
             finally
             {
-                SqliteConnection.ClearAllPools();
+                TestSqlitePools.ClearUnder(path);
                 foreach (var ext in new[] { "", "-wal", "-shm" }) { try { File.Delete(path + ext); } catch { } }
             }
         }

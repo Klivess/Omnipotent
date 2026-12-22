@@ -100,10 +100,13 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest.Media
         public const string ModuleId = "media.visual";
         public const string EmbedKind = "embed";
         public const string SweepKind = "sweep";
+        public const string IndexKind = "ivf";
         public const string EnabledSetting = "media.visual.enabled";
         public const string SweepBatchSetting = "media.visual.sweep_batch";
         public const string ThreadsSetting = "media.visual.threads";
         private const int PageSize = 500, MaxScope = 20_000, Rrf = 60;
+        /// <summary>From this many images on, searches use a vector index instead of scoring every image.</summary>
+        internal const int IndexFrom = 20_000;
 
         private readonly IImageTextEmbedder? fixedEmbedder;
         private IImageTextEmbedder? embedder;
@@ -231,6 +234,12 @@ CREATE TABLE media_unembeddable(
                     string id = job.Job.SubjectId ?? throw new JobFailureException(ErrorClass.Permanent, "The job names no attachment.");
                     return JsonSerializer.Serialize(new { outcome = await EmbedAsync(id, job.Cancellation).ConfigureAwait(false) }, KernelJson.Options);
                 }
+                case IndexKind:
+                {
+                    if (embedder == null || Context.Vectors == null) return null;
+                    int moved = await Context.Vectors.BuildIndexAsync(VectorSpaces.Image, embedder.ModelVersion, n => job.ReportProgressAsync(new { moved = n }), job.Cancellation).ConfigureAwait(false);
+                    return JsonSerializer.Serialize(new { moved }, KernelJson.Options);
+                }
                 case SweepKind:
                     return JsonSerializer.Serialize(await SweepAsync(job.Cancellation).ConfigureAwait(false), KernelJson.Options);
                 default:
@@ -339,6 +348,8 @@ CREATE TABLE media_unembeddable(
                     wrapped = true;
                 }
             }
+            if (Context.Vectors.IndexDue(VectorSpaces.Image, embedder.ModelVersion, IndexFrom))
+                await Context.Jobs.EnqueueAsync(Job(IndexKind, "space", VectorSpaces.Image, priority: 70), ct).ConfigureAwait(false);
             return new { queued };
         }
 

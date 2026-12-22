@@ -25,7 +25,7 @@ public sealed class DemiurgeRenameCompatibilityTests : IDisposable
 
     public void Dispose()
     {
-        SqliteConnection.ClearAllPools();
+        TestSqlitePools.ClearUnder(root);
         try { Directory.Delete(root, recursive: true); } catch { }
     }
 

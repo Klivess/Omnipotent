@@ -27,7 +27,7 @@ INSERT INTO conversations(conversation_id,platform,kind,channel_id,title) VALUES
 
     public void Dispose()
     {
-        SqliteConnection.ClearAllPools();
+        TestSqlitePools.ClearUnder(dbPath);
         try { File.Delete(dbPath); } catch { }
     }
 

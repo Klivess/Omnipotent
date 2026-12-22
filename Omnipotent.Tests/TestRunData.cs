@@ -29,7 +29,7 @@ internal static class TestRunData
         OmniPaths.GlobalPaths.DemiurgeDirectory = Path.Combine(Root, "Demiurge");
         AppDomain.CurrentDomain.ProcessExit += (_, _) =>
         {
-            SqliteConnection.ClearAllPools();
+            TestSqlitePools.ClearUnder(Root);
             TryDelete(Root);
         };
     }

@@ -180,7 +180,7 @@ public sealed class TelemetryPayloadDump
         File.WriteAllText(Path.Combine(dir, "traces.json"), TelemetryRoutes.BuildTraceListJson(rows, now, now - 86_400_000, now));
         foreach (var row in rows.Take(40)) File.WriteAllText(Path.Combine(dir, $"trace_{row.Id:x16}.json"), TelemetryRoutes.BuildTraceJson(row));
 
-        SqliteConnection.ClearAllPools();
+        TestSqlitePools.ClearUnder(dbPath);
         foreach (string suffix in new[] { "", "-wal", "-shm" }) { try { File.Delete(dbPath + suffix); } catch { } }
     }
 }

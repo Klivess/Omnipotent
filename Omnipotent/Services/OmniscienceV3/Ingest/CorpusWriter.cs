@@ -4,6 +4,7 @@ using System.Text.Json;
 using Microsoft.Data.Sqlite;
 using Omnipotent.Services.OmniscienceV3.Ingest.Media;
 using Omnipotent.Services.OmniscienceV3.Kernel.Jobs;
+using Omnipotent.Services.OmniscienceV3.Modules.DataControls;
 using Omnipotent.Services.OmniscienceV3.Storage;
 using Omnipotent.Services.OmniscienceV3.Storage.Legacy;
 using Omnipotent.Services.OmniscienceV3.Storage.Sqlite;
@@ -34,6 +35,7 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest
         private readonly string sourceKind;
         private readonly long now;
         private readonly ForgottenSet forgotten;
+        private readonly HashSet<string> forgottenUserIds;
 
         private readonly Dictionary<string, IdentityState> identities = new(StringComparer.Ordinal);
         private readonly Dictionary<string, List<NameInterval>> names = new(StringComparer.Ordinal);
@@ -73,6 +75,7 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest
             this.sourceKind = sourceKind;
             now = nowMs;
             this.forgotten = forgotten ?? ForgottenSet.None;
+            forgottenUserIds = this.forgotten.UserIds();
 
             c.Exec(tx, """
                 INSERT INTO sources(source_id, platform, kind, label, status, rank, created_at_ms, updated_at_ms) VALUES($s,$p,$k,$l,'active',$r,$n,$n)
@@ -149,6 +152,8 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest
                 stats += new IngestStats { Forgotten = 1 };
                 return false;
             }
+            // Somebody else's message is stored, but not the user objects and quoted text of a forgotten person its payload carries.
+            if (RawPayloadScrub.Scrub(m.RawJson, forgottenUserIds) is { } scrubbed) m = m with { RawJson = scrubbed };
             var author = Identity(m.Author, m.SentAtMs);
             var (conversationId, guildId) = Conversation(m.Conversation, m.SentAtMs);
             Member(conversationId, authorId, m.SentAtMs);

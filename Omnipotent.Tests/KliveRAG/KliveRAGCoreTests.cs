@@ -25,7 +25,7 @@ namespace Omnipotent.Tests.KliveRAG
 
         public void Dispose()
         {
-            SqliteConnection.ClearAllPools();
+            TestSqlitePools.ClearUnder(dbPath);
             try { File.Delete(dbPath); } catch { }
         }
 

@@ -24,7 +24,7 @@ public sealed class OmniDefenceFingerprintAuditTests : IDisposable
 
     public void Dispose()
     {
-        SqliteConnection.ClearAllPools();
+        TestSqlitePools.ClearUnder(dir);
         try { Directory.Delete(dir, recursive: true); } catch { }
     }
 

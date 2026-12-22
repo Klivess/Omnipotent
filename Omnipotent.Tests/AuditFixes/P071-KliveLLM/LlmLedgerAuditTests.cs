@@ -21,7 +21,7 @@ namespace Omnipotent.Tests.AuditFixes.P071KliveLLM
 
         public void Dispose()
         {
-            SqliteConnection.ClearAllPools();
+            TestSqlitePools.ClearUnder(dir);
             try { Directory.Delete(dir, true); } catch { }
         }
 

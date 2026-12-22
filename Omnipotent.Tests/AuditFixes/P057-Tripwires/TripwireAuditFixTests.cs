@@ -220,7 +220,7 @@ public sealed class TripwireAuditFixTests : IDisposable
 
     public void Dispose()
     {
-        SqliteConnection.ClearAllPools();
+        TestSqlitePools.ClearUnder(directory);
         try { Directory.Delete(directory, true); } catch { }
     }
 }

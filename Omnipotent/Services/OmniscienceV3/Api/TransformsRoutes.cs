@@ -37,7 +37,7 @@ namespace Omnipotent.Services.OmniscienceV3.Api
                 string id = q.Required("id", 80), format = (q.Str("format", 16) ?? "markdown").ToLowerInvariant();
                 try
                 {
-                    string content = Transforms.ExportBundle(id, format);
+                    string content = Transforms.ExportBundle(id, format, messageText: req.Can(OmnisciencePerms.MessagesRead));
                     return ApiResponses.OkAsync(req, new BundleExportDto(id, format, "bundle-" + id + (format == "json" ? ".json" : ".md"), content));
                 }
                 catch (KeyNotFoundException ex) { throw ApiException.NotFound(ex.Message); }
