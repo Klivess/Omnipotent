@@ -125,6 +125,50 @@ namespace Omnipotent.Tests.AuditFixes.F5_OmniTrader
             Assert.NotNull(await RefusalAsync(0.5m));
             Assert.Null(await RefusalAsync(0.1m));
         }
+
+        [Fact]
+        public async Task AnEntryIsNotCountedAgainstItself_WhenItsAdmissionTakesTheReading()
+        {
+            var rows = new DeploymentRepository(Db);
+            await rows.InsertAsync(new DeploymentRow
+            {
+                Id = "dep", StrategyClass = "test", Mode = SessionMode.Live, Status = DeploymentStatus.Running,
+                Config = new DeploymentConfig { StrategyClass = "test", Symbol = "BTCUSDT", Interval = TimeInterval.OneHour, Mode = SessionMode.Live },
+                CreatedUtc = DateTime.UtcNow, EquityInitial = 10_000m, EquityCurrent = 10_000m
+            });
+            var venue = new FakeVenue();
+            LiveOrderDesk desk = null!;
+            int readings = 0;
+            SessionExposureGuard NewGuard()
+            {
+                SessionExposureGuard reader = null!;
+                return reader = new(() => limits, instruments, (_, _) => Task.FromResult(100m), _ =>
+                {
+                    readings++;
+                    LiveBook now;
+                    lock (desk.BookLock) now = new LiveBook { Desk = desk.Capture() };
+                    var view = new FirmPortfolioView { ReportingCurrency = "USD", AsOfUtc = DateTime.UtcNow };
+                    reader.Observe(new RiskPortfolioState { RatesToReporting = new() { ["USD"] = 1m } }, SessionLimitsTests.KrakenRead(),
+                        Array.Empty<VenueMarginPosition>(), PlatformExposure.From(view, ledger, instruments, new[] { now }));
+                    return Task.CompletedTask;
+                });
+            }
+            var current = NewGuard();
+            var gate = new FirmGatedOrderRouter(venue, () => new EmergencyControls(), _ => _ => 0m, null, _ => Task.FromResult<SessionExposureGuard?>(current));
+            desk = new LiveOrderDesk("dep", gate, new OrderRepository(Db), new FillRepository(Db), _ => { }, (_, _) => { }, venue);
+
+            venue.LoseReply = _ => true;
+            await desk.PlaceAsync(Buy(21m), CancellationToken.None); // 2,100 of 4,000
+            Assert.Single(venue.Placed);
+            Assert.Equal((1, 1), (readings, desk.UnknownCount));
+            OrderRequest Another() => new() { IntentId = Guid.NewGuid().ToString("N"), Side = OrderSide.Buy, Type = OrderType.Limit, Symbol = "ETHUSDT", Qty = 21m, LimitPrice = 100m };
+            Assert.Contains("4200.00", (await desk.PlaceAsync(Another(), CancellationToken.None)).Error);
+
+            // After a restart nothing is remembered: the order whose answer was lost still counts, the new one once.
+            current = NewGuard();
+            Assert.Contains("4200.00", (await desk.PlaceAsync(Another(), CancellationToken.None)).Error);
+            Assert.Equal((2, 1), (readings, venue.Placed.Count));
+        }
     }
 
     /// <summary>The remaining problems of the package.</summary>

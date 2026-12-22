@@ -114,7 +114,7 @@ namespace Omnipotent.Tests.AuditFixes.F5_OmniTrader
             Assert.True(controls.IsBlocked(VenueId.Kraken, null, null, out _));
             Assert.True(await EntersAsync());
 
-            controls.EvaluateAutomaticTriggers(Down16, new RiskOperationalState { UnknownOrders = 1 }, limits);
+            controls.EvaluateAutomaticTriggers(Down16, new RiskOperationalState { UnknownOrders = 1, UnknownOrdersHoldingSessions = 1 }, limits);
             var refused = await SendAsync();
             Assert.Equal(OrderStatus.Rejected, refused.Status);
             Assert.Contains("unproven outcome", refused.Error);
@@ -131,7 +131,7 @@ namespace Omnipotent.Tests.AuditFixes.F5_OmniTrader
         [Fact]
         public void ARestartKeepsWhatHolds()
         {
-            controls.EvaluateAutomaticTriggers(Down16, new RiskOperationalState { UnknownOrders = 1 }, limits);
+            controls.EvaluateAutomaticTriggers(Down16, new RiskOperationalState { UnknownOrders = 1, UnknownOrdersHoldingSessions = 1 }, limits);
             var after = new EmergencyControls();
             after.RestoreState(controls.ExportState());
             Assert.True(after.IsSessionBlocked(VenueId.Kraken, null, null, out _));

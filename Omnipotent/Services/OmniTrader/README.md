@@ -744,8 +744,12 @@ sent, and with no stop or target attached) passes them, and is measured again wh
 when it is sent. For live sessions:
 
 - **Safe mode a check tripped** leaves a session armed. Entries are refused, exits and stops go out, and
-  entries resume when safe mode clears (`Execution/FirmGatedOrderRouter.cs`). A drawdown alone does not refuse
-  them: it is measured on everything Klives owns, and sessions have their own loss and size caps.
+  entries resume as soon as nothing that holds sessions is left, even while safe mode still stops firm orders
+  (`Execution/FirmGatedOrderRouter.cs`). A daily loss, repeated rejections, a firm order of unknown outcome at
+  Kraken Live and a position or balance break there hold them. These do not: a drawdown (it is measured on
+  everything Klives owns, and sessions have their own loss and size caps), an order Klives placed himself at any
+  venue, and unknown orders or breaks at any other venue or environment. The unknown order ends by itself (section
+  23); a position break ends when the difference is gone or Klives resolves it.
 - **A kill switch, or safe mode set by hand,** disarms the sessions it covers; they stay disarmed until
   armed again. Stops resting at Kraken stay, but the strategy's own exits no longer go out, so a session that
   still holds something raises an alert naming the deployment and what it holds.
@@ -792,7 +796,9 @@ invariants hold the whole thing together:
    deal-reference rule and doubles as Kraken's `cl_ord_id`.
 3. **`Unknown` is never retried.** A submission whose outcome cannot be proven parks in `Unknown`,
    trips safe mode, raises a Critical alert, and can only leave via reconciliation proving what the
-   broker actually did. Absence of a confirmation is *not* proof of rejection.
+   broker actually did. Absence of a confirmation is *not* proof of rejection. Kraken can prove it: it finds any
+   order, open or closed, by its `cl_ord_id`, so three answers without it, from five minutes after the submission
+   on, close the order as rejected ("never reached the venue") with an alert. A lookup that failed is no answer.
 
 Fills are booked to the ledger **only as increments** (`newlyFilled = venueFilled - alreadyBooked`), so
 replaying a reconciliation pass cannot double-count.
@@ -830,7 +836,8 @@ Every difference becomes a classified `ReconciliationBreak`:
 | `Unexplained` | needs a human | yes |
 
 A `Timing` row that is found again once timing no longer explains it is closed and replaced by a
-material break. Material breaks block new automated exposure and trip safe mode. Resolving a position break accepts the
+material break. Material breaks block new firm orders and trip safe mode; which of them also hold live sessions
+is in section 22. Resolving a position break accepts the
 venue's quantity: it is booked as a new entry that carries the explanation and who gave it, so the next
 sweep finds no difference. Existing entries are never edited.
 

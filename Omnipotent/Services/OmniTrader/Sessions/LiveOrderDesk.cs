@@ -327,7 +327,10 @@ namespace Omnipotent.Services.OmniTrader.Sessions
                         BookedQty = t.BookedQty, BookedFee = t.BookedFee, Cancelled = t.Cancelled, Closes = t.IsCloseLeg ? t.Bracket?.ParentId : null,
                     });
                 foreach (var u in outgoing.Concat(unresolved))
-                    state.Unknown.Add(new LiveOrderState { Id = u.Order.Id, PlacedUtc = u.Order.PlacedUtc, Request = u.Order.Request, Closes = u.Closes?.ParentId });
+                    state.Unknown.Add(new LiveOrderState
+                    {
+                        Id = u.Order.Id, PlacedUtc = u.Order.PlacedUtc, Request = u.Order.Request, Closes = u.Closes?.ParentId, OnItsWay = outgoing.Contains(u),
+                    });
                 foreach (var b in brackets.Where(b => !b.Done))
                 {
                     var copy = b.Clone();

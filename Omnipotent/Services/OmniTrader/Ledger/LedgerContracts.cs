@@ -229,6 +229,11 @@ namespace Omnipotent.Services.OmniTrader.Ledger
         /// <summary>Timing differences are expected to clear; anything else blocks new automated
         /// exposure until it is resolved.</summary>
         public bool Material => Open && Classification != BreakClassification.Timing;
+        /// <summary>Whether it holds live engine sessions back too. An order break never does: it is either an order
+        /// Klives placed himself, which can rest for months, or a firm order of unknown outcome, which counts
+        /// as that.</summary>
+        [Newtonsoft.Json.JsonIgnore]
+        public bool HoldsSessions => Material && Kind != BreakKind.Order && Risk.EmergencyControls.IsSessionVenue(Venue, Environment);
     }
 
     public sealed class ReconciliationRun

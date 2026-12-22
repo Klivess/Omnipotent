@@ -75,6 +75,11 @@ namespace Omnipotent.Services.OmniTrader.OrderFlow
         /// <summary>How long an acknowledged IG deal counts as pending. IG deals are fill-or-kill, so
         /// after a few reconciliation sweeps its holding is in the book whether or not the order settled.</summary>
         private static readonly TimeSpan IgDealPendingWindow = TimeSpan.FromMinutes(15);
+        /// <summary>How long after its submission an order Kraken says it does not have can count as never placed,
+        /// and how many such answers that takes.</summary>
+        internal TimeSpan AbsentAfter { get; set; } = TimeSpan.FromMinutes(5);
+        private const int AbsentAnswers = 3;
+        private readonly ConcurrentDictionary<string, int> absent = new();
 
         public OrderService(
             VenueRegistry venues,
@@ -396,14 +401,18 @@ namespace Omnipotent.Services.OmniTrader.OrderFlow
 
         private async Task ReportUnknownAsync(FirmOrder order, string? reason, string actor, CancellationToken ct)
         {
+            bool holdsSessions = HoldsSessions(order);
             emergency.EnterSafeMode(
                 $"Order {order.ClientReference} has an unproven outcome at {order.Venue}",
-                "order-service", automatic: true, trigger: EmergencyControls.UnknownOrders);
+                "order-service", automatic: true, trigger: EmergencyControls.UnknownOrders, holdsSessions: holdsSessions);
             await alerts.CriticalAsync("orders", "Unknown live order outcome",
                 $"{order.Side} {order.Quantity} {order.VenueSymbol} at {order.Venue} could not be resolved: {reason}. "
-                + "Automation is blocked and this order will NOT be retried.",
+                + (holdsSessions ? "Firm orders and new entries of live bots are blocked" : "Firm orders are blocked, live bots go on trading,")
+                + " and this order will NOT be retried.",
                 dedupeKey: $"unknown:{order.Id}",
-                recoveryHint: "Reconcile against the broker, then resolve the order on the Execution page.",
+                recoveryHint: holdsSessions
+                    ? "It is looked up at Kraken every few minutes. The block ends once it is found, or once Kraken has shown that it never got the order."
+                    : "It is looked up every few minutes. If that does not settle it, check at the broker whether the order exists.",
                 ct: ct);
             await audit.AppendAsync(actor, "order.unknown_outcome", order.InstrumentId, reason, null, ct);
         }
@@ -878,20 +887,24 @@ namespace Omnipotent.Services.OmniTrader.OrderFlow
             }
 
             VenueOrderSnapshot? snapshot = null;
+            bool answered = false;
             try
             {
                 if (adapter != null)
+                {
                     foreach (var key in LookupKeys(order))
                     {
                         snapshot = (await adapter.QueryOrdersAsync(new[] { key }, ct)).FirstOrDefault();
                         if (snapshot != null) break;
                     }
+                    answered = true;
+                }
             }
             catch (Exception ex) { log?.Invoke($"reconcile {order.Id} failed: {ex.Message}"); }
 
             if (snapshot == null)
             {
-                // Absence is not proof. An unknown order stays unknown.
+                // Absence is not proof, so an unknown order stays unknown, unless Kraken goes on showing it has none.
                 if (interrupted)
                 {
                     order.Error = interruption;
@@ -899,9 +912,13 @@ namespace Omnipotent.Services.OmniTrader.OrderFlow
                     await ReportUnknownAsync(order, interruption, "order-service", ct);
                 }
                 else if (order.State == FirmOrderState.Unknown)
-                    log?.Invoke($"order {order.ClientReference} still unresolved at {order.Venue}");
+                {
+                    if (answered && IsShownAbsent(order)) await CloseAsNeverPlacedAsync(order, ct);
+                    else log?.Invoke($"order {order.ClientReference} still unresolved at {order.Venue}");
+                }
                 return order;
             }
+            absent.TryRemove(order.Id, out _);
 
             decimal previouslyFilled = order.FilledQuantity;
             decimal? previousAverage = order.AverageFillPrice;
@@ -961,18 +978,52 @@ namespace Omnipotent.Services.OmniTrader.OrderFlow
             }
             finally { bookingLock.Release(); }
 
-            if (wasUnknown && order.State != FirmOrderState.Unknown)
-            {
-                await alerts.ResolveByDedupeAsync($"unknown:{order.Id}", ct);
-                await audit.AppendAsync("reconciliation", "order.unknown_resolved", order.InstrumentId,
-                    $"{order.ClientReference} resolved to {order.State}", null, ct);
-                // Automation stays blocked until *every* unknown clears, not just this one.
-                var remaining = await orderRepo.ListUnknownAsync(ct);
-                if (remaining.Count == 0) emergency.ConditionCleared(EmergencyControls.UnknownOrders, "reconciliation");
-            }
+            if (wasUnknown && order.State != FirmOrderState.Unknown) await NoteResolvedAsync(order, ct);
 
             return order;
         }
+
+        private async Task NoteResolvedAsync(FirmOrder order, CancellationToken ct)
+        {
+            await alerts.ResolveByDedupeAsync($"unknown:{order.Id}", ct);
+            await audit.AppendAsync("reconciliation", "order.unknown_resolved", order.InstrumentId,
+                $"{order.ClientReference} resolved to {order.State}", null, ct);
+            // Automation stays blocked until *every* unknown clears, not just this one.
+            var remaining = await orderRepo.ListUnknownAsync(ct);
+            if (remaining.Count == 0) emergency.ConditionCleared(EmergencyControls.UnknownOrders, "reconciliation");
+        }
+
+        /// <summary>
+        /// Whether Kraken, which has just answered that it does not have this order, has now shown that it never got
+        /// it: it finds an order, open or closed, by the reference it was sent with, so enough such answers
+        /// well after the submission are proof. No other venue can be asked that way for good. Counts the answer.
+        /// </summary>
+        private bool IsShownAbsent(FirmOrder order)
+            => order.Venue == VenueId.Kraken && string.IsNullOrWhiteSpace(order.VenueOrderId) && KrakenVenueAdapter.IsClientOrderId(order.ClientReference)
+                && DateTime.UtcNow - (order.AcknowledgedUtc ?? order.SubmittedUtc ?? order.CreatedUtc) >= AbsentAfter
+                && absent.AddOrUpdate(order.Id, 1, (_, n) => n + 1) >= AbsentAnswers;
+
+        private async Task CloseAsNeverPlacedAsync(FirmOrder order, CancellationToken ct)
+        {
+            const string reason = "it never reached the venue: Kraken has no order with its reference";
+            order.Error = reason;
+            OrderStateMachine.Apply(order, FirmOrderState.Rejected, $"reconcile:{order.Venue}", reason);
+            await orderRepo.UpsertAsync(order, ct);
+            absent.TryRemove(order.Id, out _);
+            await NoteResolvedAsync(order, ct);
+            await alerts.RaiseAsync(AlertSeverity.Medium, "orders", "Order never reached Kraken",
+                $"{order.Side} {order.Quantity} {order.InstrumentId} had no known outcome. Kraken has shown that it never got the order, so it is closed "
+                + "as rejected. Place it again if it is still wanted."
+                + (order.ReducesHolding.HasValue ? " It was an emergency reduction, so the stops and targets of that holding may already be cancelled: check it." : ""),
+                dedupeKey: $"never-placed:{order.Id}", venue: order.Venue.ToString(), environment: order.Environment.ToString(), ct: ct);
+        }
+
+        /// <summary>Whether an order of unknown outcome holds live engine sessions back too: only at the account they
+        /// trade. One with a reference Kraken refuses does not either: Kraken cannot have taken it, and cannot be
+        /// asked for it, so nothing would ever end the hold.</summary>
+        private static bool HoldsSessions(FirmOrder order)
+            => EmergencyControls.IsSessionVenue(order.Venue, order.Environment)
+                && (!string.IsNullOrWhiteSpace(order.VenueOrderId) || KrakenVenueAdapter.IsClientOrderId(order.ClientReference));
 
         /// <summary>Reconcile everything that is open or unknown. Called at startup, after reconnects,
         /// after ambiguous outcomes and on a schedule.</summary>
@@ -996,11 +1047,13 @@ namespace Omnipotent.Services.OmniTrader.OrderFlow
         {
             var unknown = await orderRepo.ListUnknownAsync(ct);
             int rejections = await orderRepo.CountRejectionsSinceAsync(DateTime.UtcNow.AddHours(-1), ct);
-            int breaks = await ledger.CountMaterialBreaksAsync(ct);
+            var breaks = await ledger.ListMaterialBreaksAsync(ct);
             return new RiskOperationalState
             {
                 UnknownOrders = unknown.Count,
-                UnreconciledBreaks = breaks,
+                UnreconciledBreaks = breaks.Count,
+                UnknownOrdersHoldingSessions = unknown.Count(HoldsSessions),
+                BreaksHoldingSessions = breaks.Count(b => b.HoldsSessions),
                 RecentRejections = rejections,
                 VenueOrderPathHealthy = adapter?.Health.OrderPathHealthy ?? false,
                 SafeModeActive = emergency.SafeModeActive,

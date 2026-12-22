@@ -31,6 +31,8 @@ namespace Omnipotent.Services.OmniTrader.Risk
         public List<string> SafeModeKinds { get; set; } = new();
         /// <summary>The automatic checks still breached, and why.</summary>
         public Dictionary<string, string> SafeModeConditions { get; set; } = new();
+        /// <summary>Those of them that hold live sessions back too, and why. Null when it was stored before this was kept.</summary>
+        public Dictionary<string, string>? SafeModeSessionHolds { get; set; }
     }
 
     /// <summary>
@@ -59,11 +61,15 @@ namespace Omnipotent.Services.OmniTrader.Risk
         public const string DailyLoss = "daily_loss", Drawdown = "drawdown", UnknownOrders = "unknown_orders",
             ReconciliationBreaks = "reconciliation_breaks", RepeatedRejections = "repeated_rejections";
 
-        private sealed record Condition(string Reason, string By, DateTime SeenUtc);
+        /// <param name="SessionReason">Why it holds live sessions back too; null when it does not (see <see cref="IsSessionBlocked"/>).</param>
+        private sealed record Condition(string Reason, string By, DateTime SeenUtc, string? SessionReason);
         /// <summary>The automatic checks breached right now. <see cref="SafeModeReason"/> names only one of them.</summary>
         private readonly Dictionary<string, Condition> conditions = new(StringComparer.OrdinalIgnoreCase);
-        /// <summary>Whether one of them stops live sessions too (see <see cref="IsSessionBlocked"/>); stored when it changes.</summary>
-        private bool HoldsSessions => conditions.Keys.Any(k => !string.Equals(k, Drawdown, StringComparison.OrdinalIgnoreCase));
+        /// <summary>Whether one of them holds live sessions back too; stored when it changes.</summary>
+        private bool HoldsSessions => conditions.Values.Any(c => c.SessionReason != null);
+        /// <summary>Where live sessions trade. An unknown order or a break anywhere else is no reason to hold them back.</summary>
+        public static bool IsSessionVenue(VenueId venue, TradingEnvironment environment) => venue == VenueId.Kraken && environment == TradingEnvironment.Live;
+        private static bool IsDrawdown(string? kind) => string.Equals(kind, Drawdown, StringComparison.OrdinalIgnoreCase);
         private readonly object safeModeLock = new();
 
         /// <summary>
@@ -88,7 +94,8 @@ namespace Omnipotent.Services.OmniTrader.Risk
                     SafeModeTriggeredBy = SafeModeTriggeredBy,
                     SafeModeTrigger = SafeModeTrigger,
                     SafeModeKinds = safeModeKinds.ToList(),
-                    SafeModeConditions = conditions.ToDictionary(c => c.Key, c => c.Value.Reason)
+                    SafeModeConditions = conditions.ToDictionary(c => c.Key, c => c.Value.Reason),
+                    SafeModeSessionHolds = conditions.Where(c => c.Value.SessionReason != null).ToDictionary(c => c.Key, c => c.Value.SessionReason!)
                 };
         }
 
@@ -107,10 +114,13 @@ namespace Omnipotent.Services.OmniTrader.Risk
                     SafeModeTriggeredBy = state.SafeModeTriggeredBy;
                     SafeModeTrigger = state.SafeModeTrigger;
                     safeModeKinds.UnionWith(state.SafeModeKinds);
-                    foreach (var (kind, reason) in state.SafeModeConditions)
-                        conditions.TryAdd(kind, new Condition(reason, state.SafeModeTriggeredBy ?? "", DateTime.MinValue));
-                    if (state.SafeModeTrigger != null) // stored before the conditions were
-                        conditions.TryAdd(state.SafeModeTrigger, new Condition(state.SafeModeReason ?? "", state.SafeModeTriggeredBy ?? "", DateTime.MinValue));
+                    var stored = new Dictionary<string, string>(state.SafeModeConditions);
+                    if (state.SafeModeTrigger != null) stored.TryAdd(state.SafeModeTrigger, state.SafeModeReason ?? ""); // stored before the conditions were
+                    foreach (var (kind, reason) in stored)
+                    {
+                        string? holds = state.SafeModeSessionHolds is { } known ? known.GetValueOrDefault(kind) : IsDrawdown(kind) ? null : reason;
+                        conditions.TryAdd(kind, new Condition(reason, state.SafeModeTriggeredBy ?? "", DateTime.MinValue, holds));
+                    }
                 }
             }
             if (state.Switches.Count > 0 || state.SafeModeActive)
@@ -145,7 +155,15 @@ namespace Omnipotent.Services.OmniTrader.Risk
         /// mode is cleared, and none of them moves the time it was first tripped. A hold set by hand
         /// keeps its own reason.
         /// </summary>
-        public void EnterSafeMode(string reason, string triggeredBy, bool automatic = false, string? trigger = null)
+        /// <param name="holdsSessions">Whether what an automatic check found is a reason to hold live sessions back
+        /// too: not when it is at a venue they do not trade (<see cref="IsSessionVenue"/>).</param>
+        public void EnterSafeMode(string reason, string triggeredBy, bool automatic = false, string? trigger = null, bool holdsSessions = true)
+            => EnterSafeMode(reason, triggeredBy, automatic, trigger, holdsSessions && !IsDrawdown(trigger) ? reason : null, DateTime.MinValue);
+
+        /// <param name="sessionReason">Why it holds live sessions back too, or null.</param>
+        /// <param name="measuredFromUtc">For a check that measured everything, when that began. Whoever reports one
+        /// thing it found knows nothing of the rest and gives <see cref="DateTime.MinValue"/>.</param>
+        private void EnterSafeMode(string reason, string triggeredBy, bool automatic, string? trigger, string? sessionReason, DateTime measuredFromUtc)
         {
             lock (safeModeLock)
             {
@@ -153,7 +171,8 @@ namespace Omnipotent.Services.OmniTrader.Risk
                 if (kind != null)
                 {
                     bool held = HoldsSessions;
-                    conditions[kind] = new Condition(reason, triggeredBy, DateTime.UtcNow);
+                    if (conditions.TryGetValue(kind, out var known) && known.SeenUtc >= measuredFromUtc) sessionReason ??= known.SessionReason;
+                    conditions[kind] = new Condition(reason, triggeredBy, DateTime.UtcNow, sessionReason);
                     if (SafeModeActive && held != HoldsSessions) QueuePersist();
                 }
                 // Set by hand over an automatic hold, the same words still make it a hold that stays.
@@ -277,8 +296,10 @@ namespace Omnipotent.Services.OmniTrader.Risk
 
         /// <summary>
         /// Whether a live engine session may not open or add exposure. As <see cref="IsBlocked(VenueId, string?, string?, out string?)"/>,
-        /// except that drawdown alone does not stop one: it is measured on everything Klives owns, his own coins
-        /// and shares included, and can last for months, while a session has its own loss and size caps.
+        /// except that some automatic checks do not stop one. Drawdown is measured on everything Klives owns, his own
+        /// coins and shares included, and can last for months, while a session has its own loss and size caps. An
+        /// unknown order or a break counts only at Kraken Live (see <see cref="IsSessionVenue"/>), and an order Klives
+        /// placed there himself not at all: it can rest as long.
         /// </summary>
         public bool IsSessionBlocked(VenueId venue, string? accountId, string? strategyId, out string? reason)
         {
@@ -286,8 +307,8 @@ namespace Omnipotent.Services.OmniTrader.Risk
                 if (SafeModeActive)
                 {
                     if (SafeModeTrigger == null || conditions.Count == 0) { reason = SafeModeReason ?? "safe mode active"; return true; }
-                    foreach (var (kind, condition) in conditions)
-                        if (!string.Equals(kind, Drawdown, StringComparison.OrdinalIgnoreCase)) { reason = condition.Reason; return true; }
+                    foreach (var condition in conditions.Values)
+                        if (condition.SessionReason != null) { reason = condition.SessionReason; return true; }
                 }
             return IsSwitchedOff(venue, accountId, strategyId, out reason);
         }
@@ -331,25 +352,31 @@ namespace Omnipotent.Services.OmniTrader.Risk
         /// is not in them, so it stays.</param>
         public void EvaluateAutomaticTriggers(RiskPortfolioState portfolio, RiskOperationalState ops, RiskLimits limits, DateTime? measuredFromUtc = null)
         {
-            var breached = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var breached = new Dictionary<string, (string Reason, string? ForSessions)>(StringComparer.OrdinalIgnoreCase);
+            static string Unproven(int orders) => $"{orders} order(s) with an unproven outcome";
+            static string Unresolved(int breaks) => $"{breaks} unresolved reconciliation break(s)";
             if (portfolio.DailyRealizedPnL <= -Math.Abs(limits.MaxFirmDailyLoss))
-                breached[DailyLoss] = $"Daily loss {portfolio.DailyRealizedPnL:F2} breached the {limits.MaxFirmDailyLoss:F2} firm limit";
+                Both(DailyLoss, $"Daily loss {portfolio.DailyRealizedPnL:F2} breached the {limits.MaxFirmDailyLoss:F2} firm limit");
             if (portfolio.DrawdownPercent > limits.MaxDrawdownPercent)
-                breached[Drawdown] = $"Drawdown {portfolio.DrawdownPercent:F2}% breached the {limits.MaxDrawdownPercent:F2}% limit";
+                breached[Drawdown] = ($"Drawdown {portfolio.DrawdownPercent:F2}% breached the {limits.MaxDrawdownPercent:F2}% limit", null);
             if (ops.UnknownOrders > limits.MaxUnresolvedUnknownOrders)
-                breached[UnknownOrders] = $"{ops.UnknownOrders} order(s) with an unproven outcome";
+                breached[UnknownOrders] = (Unproven(ops.UnknownOrders),
+                    ops.UnknownOrdersHoldingSessions > limits.MaxUnresolvedUnknownOrders ? Unproven(ops.UnknownOrdersHoldingSessions) + " at Kraken" : null);
             if (ops.UnreconciledBreaks > limits.MaxUnreconciledBreaks)
-                breached[ReconciliationBreaks] = $"{ops.UnreconciledBreaks} unresolved reconciliation break(s)";
+                breached[ReconciliationBreaks] = (Unresolved(ops.UnreconciledBreaks),
+                    ops.BreaksHoldingSessions > limits.MaxUnreconciledBreaks ? Unresolved(ops.BreaksHoldingSessions) + " at Kraken" : null);
             if (ops.RecentRejections >= limits.RepeatedRejectionThreshold)
-                breached[RepeatedRejections] = $"{ops.RecentRejections} repeated broker rejections";
+                Both(RepeatedRejections, $"{ops.RecentRejections} repeated broker rejections");
 
-            foreach (var (trigger, reason) in breached)
-                EnterSafeMode(reason, "risk-engine", automatic: true, trigger: trigger);
+            foreach (var (trigger, (reason, forSessions)) in breached)
+                EnterSafeMode(reason, "risk-engine", automatic: true, trigger, forSessions, measuredFromUtc ?? DateTime.MaxValue);
 
             DropConditions((kind, condition) => !breached.ContainsKey(kind)
                 && (measuredFromUtc == null || condition.SeenUtc < measuredFromUtc)
                 // A drawdown that cannot be measured reads as none.
-                && (portfolio.DrawdownMeasured || !string.Equals(kind, Drawdown, StringComparison.OrdinalIgnoreCase)), "risk-engine");
+                && (portfolio.DrawdownMeasured || !IsDrawdown(kind)), "risk-engine");
+
+            void Both(string trigger, string reason) => breached[trigger] = (reason, reason);
         }
     }
 }

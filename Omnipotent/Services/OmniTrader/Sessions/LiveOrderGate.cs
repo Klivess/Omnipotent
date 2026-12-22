@@ -13,7 +13,8 @@ namespace Omnipotent.Services.OmniTrader.Sessions
     /// safe mode set by hand.
     /// <para>Safe mode a check tripped does not disarm anything. It clears itself once its cause is gone, and a
     /// disarmed deployment can neither exit nor resume. <see cref="Execution.FirmGatedOrderRouter"/> holds back
-    /// what adds exposure while it lasts, except for a drawdown of the whole firm, which stops no session.</para>
+    /// what adds exposure while it lasts, except for causes that are none of the sessions' (a drawdown of the whole
+    /// firm, trouble at a venue they do not trade; see <see cref="EmergencyControls.IsSessionBlocked"/>).</para>
     /// <para>The firm layer attaches its controls when it is built; until then nothing is blocked, as before.</para>
     /// </summary>
     public static class LiveOrderGate

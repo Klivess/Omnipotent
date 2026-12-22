@@ -538,9 +538,13 @@ namespace Omnipotent.Tests.AuditFixes.R04_FirmCore
             var before = new EmergencyControls();
             await new EmergencyStateStore(before, settings).RestoreAsync();
             Assert.False(before.SafeModeActive);
+            // Its last save must be done before the next start, or it could land on top of what that one stores.
+            int saved = 0;
+            var save = before.Persist!;
+            before.Persist = async state => { await save(state); Interlocked.Increment(ref saved); };
             before.Engage(new KillSwitch { Kind = KillScopeKind.Venue, Scope = "Kraken", Reason = "stop it", TriggeredBy = "klives" });
             before.EnterSafeMode("breach", "klives");
-            await UntilAsync(async () => await settings.GetAsync<EmergencyControlsState>(EmergencyStateStore.SettingKey) is { SafeModeActive: true, Switches.Count: 1 });
+            await UntilAsync(async () => await settings.GetAsync<EmergencyControlsState>(EmergencyStateStore.SettingKey) is { SafeModeActive: true, Switches.Count: 1 } && Volatile.Read(ref saved) == 2);
 
             var after = new EmergencyControls();
             await new EmergencyStateStore(after, settings).RestoreAsync();

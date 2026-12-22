@@ -350,7 +350,8 @@ namespace Omnipotent.Services.OmniTrader.Venues
         /// <summary>
         /// Orders by Kraken txid, or — for a submission whose outcome is unknown and so has no txid —
         /// by the client reference sent as <c>cl_ord_id</c>, looked up in the open and closed order
-        /// lists. A reference match must equal the order's own <c>cl_ord_id</c> exactly.
+        /// lists. A match must be the order's own <c>cl_ord_id</c>, which Kraken may give back with dashes. An empty
+        /// answer means Kraken said it has no such order; when it did not say, this throws.
         /// </summary>
         public async Task<IReadOnlyList<VenueOrderSnapshot>> QueryOrdersAsync(IEnumerable<string> venueOrderIds, CancellationToken ct = default)
         {
@@ -358,14 +359,16 @@ namespace Omnipotent.Services.OmniTrader.Venues
             if (ids.Count == 0) return Array.Empty<VenueOrderSnapshot>();
             var txids = ids.Where(IsTxid).ToList();
             var list = new List<VenueOrderSnapshot>();
+            static string Bare(string? id) => (id ?? "").Replace("-", "").ToLowerInvariant();
+            static JObject Result(string call, JObject? answer)
+                => answer?["error"] is JArray { Count: > 0 } errors ? throw new InvalidOperationException($"Kraken {call}: {string.Join(", ", errors)}")
+                    : answer?["result"] as JObject ?? throw new InvalidOperationException($"Kraken {call}: the answer has no result");
             try
             {
                 if (txids.Count > 0)
                 {
-                    var resp = await pacer.ReadAsync(() => router.QueryOrdersAsync(txids, ct)!, ct);
-                    if (resp?["result"] is JObject result)
-                        foreach (var p in result.Properties())
-                            if (p.Value is JObject o) list.Add(ToSnapshot(p.Name, o));
+                    foreach (var p in Result("QueryOrders", await pacer.ReadAsync(() => router.QueryOrdersAsync(txids, ct)!, ct)).Properties())
+                        if (p.Value is JObject o) list.Add(ToSnapshot(p.Name, o));
                 }
 
                 foreach (var reference in ids.Except(txids))
@@ -373,9 +376,9 @@ namespace Omnipotent.Services.OmniTrader.Venues
                     foreach (var (path, key) in new[] { ("/0/private/OpenOrders", "open"), ("/0/private/ClosedOrders", "closed") })
                     {
                         var resp = await ReadAsync(path, new Dictionary<string, string> { ["cl_ord_id"] = reference }, ct);
-                        if (resp["result"]?[key] is not JObject found) continue;
+                        if (Result(path, resp)[key] is not JObject found) continue;
                         var match = found.Properties()
-                            .Where(p => p.Value is JObject o && string.Equals((string?)o["cl_ord_id"], reference, StringComparison.Ordinal))
+                            .Where(p => p.Value is JObject o && Bare((string?)o["cl_ord_id"]) == Bare(reference))
                             .Select(p => ToSnapshot(p.Name, (JObject)p.Value))
                             .FirstOrDefault();
                         if (match != null) { list.Add(match); break; }
@@ -386,6 +389,11 @@ namespace Omnipotent.Services.OmniTrader.Venues
             catch (Exception ex) { MarkChannel(privateHealth, false, ex.Message); throw; }
             return list;
         }
+
+        /// <summary>Whether Kraken takes this as a <c>cl_ord_id</c>: a UUID, or free text of at most 18 characters.
+        /// It refuses an order that carries anything else.</summary>
+        internal static bool IsClientOrderId(string? id)
+            => id is { Length: > 0 and <= 18 } || Guid.TryParseExact(id, "N", out _) || Guid.TryParseExact(id, "D", out _);
 
         /// <summary>Kraken order ids look like <c>OQCLML-BW3P3-BUCMWZ</c>.</summary>
         private static bool IsTxid(string id)

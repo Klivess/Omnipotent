@@ -201,6 +201,9 @@ namespace Omnipotent.Services.OmniTrader.Risk
     {
         public int UnknownOrders { get; init; }
         public int UnreconciledBreaks { get; init; }
+        /// <summary>Those of the two that are at Kraken Live, where the live sessions trade, and are not Klives's own doing.</summary>
+        public int UnknownOrdersHoldingSessions { get; init; }
+        public int BreaksHoldingSessions { get; init; }
         public int RecentRejections { get; init; }
         public bool VenueOrderPathHealthy { get; init; } = true;
         public bool SafeModeActive { get; init; }

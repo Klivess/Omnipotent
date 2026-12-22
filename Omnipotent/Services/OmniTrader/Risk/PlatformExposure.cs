@@ -66,7 +66,8 @@ namespace Omnipotent.Services.OmniTrader.Risk
         /// <summary>
         /// What sessions hold beyond the positions counted already, by asset, with a unit's value (0 when not known).
         /// A fill a session has not booked yet counts as held: single-symbol sessions book once a bar, and Kraken's
-        /// balance does not say whose the coins are.
+        /// balance does not say whose the coins are. One still on its way out does not: the guard charges it when it
+        /// is admitted and goes on counting it, and the reading may be the one its admission waits for.
         /// </summary>
         /// <param name="stillCounted">Whether the guard goes on counting the order with this client id in full.</param>
         /// <param name="excessCounted">Instruments whose holding at Kraken beyond the book is counted separately.</param>
@@ -84,7 +85,7 @@ namespace Omnipotent.Services.OmniTrader.Risk
             foreach (var book in sessions)
             {
                 foreach (var p in book.Positions.Values) Add(p.Symbol, p.Qty);
-                foreach (var o in book.Desk.Orders.Concat(book.Desk.Unknown).Where(o => o.Request.Side == OrderSide.Buy))
+                foreach (var o in book.Desk.Orders.Concat(book.Desk.Unknown).Where(o => o.Request.Side == OrderSide.Buy && !o.OnItsWay))
                 {
                     var resting = working.FirstOrDefault(w => o.ExchangeOrderId != null ? w.VenueOrderId == o.ExchangeOrderId
                         : Bare(w.ClientReference) == Bare(o.Request.IntentId));
