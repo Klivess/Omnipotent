@@ -4,6 +4,7 @@ using Omnipotent.Services.OmniscienceV3.Knowledge.Evidence;
 using Omnipotent.Services.OmniscienceV3.Knowledge.Retrieval;
 using Omnipotent.Services.OmniscienceV3.Knowledge.Store;
 using Omnipotent.Services.OmniscienceV3.Ml;
+using Omnipotent.Services.OmniscienceV3.Modules;
 using Omnipotent.Services.OmniscienceV3.Storage.Sqlite;
 
 namespace Omnipotent.Services.OmniscienceV3.Knowledge
@@ -15,6 +16,15 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge
     public interface IModalityOracle
     {
         ModalityOpinion? Get(string messageId, int version);
+
+        /// <summary>Opinions for many messages; messages no model labelled are left out. Oracles that can read in bulk override this.</summary>
+        IReadOnlyDictionary<string, ModalityOpinion> GetMany(IReadOnlyCollection<(string MessageId, int Version)> messages)
+        {
+            var result = new Dictionary<string, ModalityOpinion>(StringComparer.Ordinal);
+            foreach (var (id, version) in messages)
+                if (!result.ContainsKey(id) && Get(id, version) is { } opinion) result[id] = opinion;
+            return result;
+        }
     }
 
     /// <summary>NLI over (quote, claim): does the quoted text entail, contradict or say nothing about the claim?</summary>
@@ -38,6 +48,10 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge
     public interface IPersonZoneOracle
     {
         TimeZoneInfo? ZoneAt(string canonicalPersonId, long atMs);
+
+        /// <summary>One person's zone as a function of the instant, for a caller with many of their messages: an oracle that
+        /// must look the person up overrides this to do so once.</summary>
+        Func<long, TimeZoneInfo?> ZoneOf(string canonicalPersonId) => atMs => ZoneAt(canonicalPersonId, atMs);
     }
 
     /// <summary>Whether a conversation is fiction (roleplay channel, A2 channel classifier). 0 when unknown.</summary>
@@ -111,15 +125,30 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge
 
         public LabelTableModalityOracle(SqliteStore intel) => this.intel = intel;
 
-        public ModalityOpinion? Get(string messageId, int version)
+        public ModalityOpinion? Get(string messageId, int version) => GetMany(new[] { (messageId, version) }).GetValueOrDefault(messageId);
+
+        public IReadOnlyDictionary<string, ModalityOpinion> GetMany(IReadOnlyCollection<(string MessageId, int Version)> messages)
         {
+            var result = new Dictionary<string, ModalityOpinion>(StringComparer.Ordinal);
+            if (messages.Count == 0) return result;
             using var c = intel.OpenRead();
-            var rows = c.Query(null, """
-                SELECT task, label, probability, abstained, model_version FROM labels
-                WHERE item_kind='message' AND item_id=$i AND item_version=$v AND task IN ($m,$d)
+            var rows = c.QueryInWith("""
+                SELECT item_id, item_version, task, label, probability, abstained, model_version FROM labels
+                WHERE item_kind='message' AND item_id IN ({keys}) AND task IN ($m,$d)
                 ORDER BY as_of_ms DESC
-                """, r => (Task: r.GetString(0), Label: r.GetStringOrNull(1), P: r.GetDoubleOrNull(2) ?? 0, Abstained: r.GetInt32(3) == 1, Version: r.GetString(4)),
-                ("$i", messageId), ("$v", version), ("$m", ModalityTask), ("$d", DialogueActTask));
+                """, messages.Select(m => m.MessageId).ToList(),
+                r => (Item: (r.GetString(0), r.GetInt32(1)), Row: new LabelRow(r.GetString(2), r.GetStringOrNull(3), r.GetDoubleOrNull(4) ?? 0, r.GetInt32(5) == 1, r.GetString(6))),
+                ("$m", ModalityTask), ("$d", DialogueActTask)).ToLookup(r => r.Item, r => r.Row);
+            foreach (var item in messages)
+                if (!result.ContainsKey(item.MessageId) && Opinion(rows[item].ToList()) is { } opinion) result[item.MessageId] = opinion;
+            return result;
+        }
+
+        private readonly record struct LabelRow(string Task, string? Label, double P, bool Abstained, string Version);
+
+        /// <summary>The opinion of one message version's labels, newest first.</summary>
+        private static ModalityOpinion? Opinion(IReadOnlyList<LabelRow> rows)
+        {
             if (rows.Count == 0) return null;
             var modality = rows.FirstOrDefault(r => r.Task == ModalityTask && !r.Abstained);
             var act = rows.FirstOrDefault(r => r.Task == DialogueActTask && !r.Abstained);
@@ -161,5 +190,11 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge
         }
 
         public TimeZoneInfo? ZoneAt(string canonicalPersonId, long atMs) => corpus.IsSelf(canonicalPersonId) ? klivesZone() : null;
+
+        public Func<long, TimeZoneInfo?> ZoneOf(string canonicalPersonId)
+        {
+            var zone = ZoneAt(canonicalPersonId, 0); // the same at every instant
+            return _ => zone;
+        }
     }
 }

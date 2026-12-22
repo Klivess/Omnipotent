@@ -44,6 +44,15 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Evidence
             return sb.ToString();
         }
 
+        /// <summary>Most cells one alignment may fill; longer texts are aligned in windows around the quote's words.</summary>
+        private const long MaxCells = 8_000_000;
+
+        /// <summary>
+        /// Longest quote aligned in one piece: a window is at most three quote-lengths, so this keeps every window inside
+        /// <see cref="MaxCells"/>. Longer inexact quotes are scored piece by piece.
+        /// </summary>
+        private const int MaxAlignedQuote = 1_600;
+
         /// <summary>Similarity in [0,1] of the best alignment of <paramref name="quote"/> anywhere inside <paramref name="text"/>.</summary>
         public static double BestSubstringSimilarity(string quote, string text)
         {
@@ -52,9 +61,20 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Evidence
             if (q.Length == 0) return 0;
             if (t.Contains(q, StringComparison.Ordinal)) return 1;
             if (t.Length == 0) return 0;
-            // Semi-global edit distance: a free start and end in the text. O(|q|·|t|) with two rows.
+            return q.Length > MaxAlignedQuote ? PiecewiseSimilarity(q, t) : Similarity(q, t);
+        }
+
+        /// <summary>Normalised quote of at most <see cref="MaxAlignedQuote"/> characters against normalised text.</summary>
+        private static double Similarity(string q, string t)
+        {
+            if (t.Contains(q, StringComparison.Ordinal)) return 1;
+            return (long)q.Length * t.Length > MaxCells ? LongTextFallback(q, t) : Align(q, t);
+        }
+
+        /// <summary>Semi-global edit distance: a free start and end in the text. O(|q|·|t|) with two rows.</summary>
+        private static double Align(string q, string t)
+        {
             int m = q.Length, n = t.Length;
-            if ((long)m * n > 8_000_000) return LongTextFallback(q, t);
             var prev = new int[n + 1];
             var cur = new int[n + 1];
             for (int i = 1; i <= m; i++)
@@ -85,12 +105,28 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Evidence
                 {
                     int start = Math.Max(0, at - q.Length);
                     int len = Math.Min(t.Length - start, q.Length * 3);
-                    best = Math.Max(best, BestSubstringSimilarity(q, t.Substring(start, len)));
+                    // Aligned directly, never by recursion: with q capped at MaxAlignedQuote a window always fits.
+                    best = Math.Max(best, Align(q, t.Substring(start, len)));
                     if (best >= 1) return 1;
                     at = t.IndexOf(w, at + w.Length, StringComparison.Ordinal);
                 }
             }
             return best;
+        }
+
+        /// <summary>A long inexact quote: each piece is aligned on its own and the scores are weighted by piece length.</summary>
+        private static double PiecewiseSimilarity(string q, string t)
+        {
+            int pieces = (q.Length + MaxAlignedQuote - 1) / MaxAlignedQuote;
+            int size = (q.Length + pieces - 1) / pieces;
+            double weighted = 0;
+            for (int at = 0; at < q.Length; at += size)
+            {
+                int len = Math.Min(size, q.Length - at);
+                string piece = q.Substring(at, len).Trim();
+                if (piece.Length > 0) weighted += Similarity(piece, t) * len;
+            }
+            return Math.Min(1, weighted / q.Length);
         }
 
         public static bool QuoteFound(string? quote, string? text) =>

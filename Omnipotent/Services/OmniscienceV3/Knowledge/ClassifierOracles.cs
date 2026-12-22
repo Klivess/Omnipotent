@@ -22,17 +22,37 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge
             this.fallback = fallback;
         }
 
-        public ModalityOpinion? Get(string messageId, int version)
+        public ModalityOpinion? Get(string messageId, int version) =>
+            From(ClassificationReader.ForMessages(stores, new[] { messageId }), messageId, version) ?? fallback.Get(messageId, version);
+
+        /// <summary>One read of the classifier's labels for all the messages; and one of the fallback for those it said nothing about.</summary>
+        public IReadOnlyDictionary<string, ModalityOpinion> GetMany(IReadOnlyCollection<(string MessageId, int Version)> messages)
         {
-            var found = ClassificationReader.ForMessages(stores, new[] { messageId });
-            if (!found.TryGetValue(messageId, out var labels) || labels.ItemVersion != version) return fallback.Get(messageId, version);
+            var result = new Dictionary<string, ModalityOpinion>(StringComparer.Ordinal);
+            if (messages.Count == 0) return result;
+            var found = ClassificationReader.ForMessages(stores, messages.Select(m => m.MessageId).Distinct(StringComparer.Ordinal).ToList());
+            var unlabelled = new List<(string MessageId, int Version)>();
+            foreach (var (id, version) in messages)
+            {
+                if (From(found, id, version) is { } opinion) result.TryAdd(id, opinion);
+                else unlabelled.Add((id, version));
+            }
+            if (unlabelled.Count > 0)
+                foreach (var (id, opinion) in fallback.GetMany(unlabelled)) result.TryAdd(id, opinion);
+            return result;
+        }
+
+        /// <summary>The classifier's own opinion; null when it has none of this version of the message.</summary>
+        private static ModalityOpinion? From(IReadOnlyDictionary<string, MessageLabels> found, string messageId, int version)
+        {
+            if (!found.TryGetValue(messageId, out var labels) || labels.ItemVersion != version) return null;
             string model = "classifier/ls" + labels.Labelset.ToString(System.Globalization.CultureInfo.InvariantCulture);
             // Copypasta and the like are not the poster's own words (the classifier's gate): never a literal claim.
             if (labels.NonAuthored && labels.Gate == "copypasta") return new ModalityOpinion(Store.Modality.LyricsCopypasta, 1, 0, model);
             PackedLabel? Answered(string task) => labels.Labels.Where(l => l.Task == task && !l.Abstained).Select(l => (PackedLabel?)l).FirstOrDefault();
             var modality = Answered(LabelTableModalityOracle.ModalityTask);
             var act = Answered(LabelTableModalityOracle.DialogueActTask);
-            if (modality == null && act == null) return fallback.Get(messageId, version);
+            if (modality == null && act == null) return null;
             double nonLiteral = modality is not { } m ? 0 : m.Label == Store.Modality.Literal ? 1 - m.Probability : m.Probability;
             double question = act is not { } a ? 0 : a.Label == "question" ? a.Probability : 1 - a.Probability;
             return new ModalityOpinion(modality?.Label, nonLiteral, question, model);
