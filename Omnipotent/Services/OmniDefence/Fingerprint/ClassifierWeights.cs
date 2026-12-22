@@ -89,7 +89,7 @@ namespace Omnipotent.Services.OmniDefence.Fingerprint
         public const double TlsUaMismatch = 3.0;
         public const double KnownHumanJa4 = 1.0;
 
-        // ── scoring deltas applied once per class transition ──
+        // ── scoring deltas, applied once per IP and class ──
         public static double ScoreDelta(IpClass cls) => cls switch
         {
             IpClass.VulnScanner => 40,

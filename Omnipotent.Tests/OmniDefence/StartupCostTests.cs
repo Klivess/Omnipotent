@@ -104,7 +104,7 @@ namespace Omnipotent.Tests.OmniDefence
             Assert.Equal("latest", reloaded.Get("203.0.113.7")!.AssociatedProfileId);
             Assert.Equal("name-latest", reloaded.Get("203.0.113.7")!.AssociatedProfileName);
             Assert.Equal(300, reloaded.Get("203.0.113.7")!.AssociatedProfileLastSeenUtc);
-            Assert.True(reloaded.IsLinkedToKlives("203.0.113.7"));
+            Assert.Equal(5, reloaded.Get("203.0.113.7")!.AssociatedProfileRank);
             Assert.Equal("other", reloaded.Get("203.0.113.8")!.AssociatedProfileId);
         }
 

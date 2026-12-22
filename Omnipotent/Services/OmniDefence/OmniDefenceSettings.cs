@@ -31,6 +31,9 @@ namespace Omnipotent.Services.OmniDefence
         };
         public double AutoActionMinConfidence = 0.8;
 
+        /// <summary>Days an unremarkable IP's record is kept after its last request (<see cref="IpThreatTracker.EvictIdleAsync"/>). 0 keeps them.</summary>
+        public int IdleIpRecordDays = 90;
+
         // Robots trap
         public bool RobotsTrapEnabled = true;
         public string? RobotsTrapPath;

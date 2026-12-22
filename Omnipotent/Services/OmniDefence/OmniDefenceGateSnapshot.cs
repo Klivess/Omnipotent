@@ -45,13 +45,14 @@ namespace Omnipotent.Services.OmniDefence
         public static string Build(IEnumerable<IpRecord> records, IEnumerable<KeyValuePair<string, string>> honeypots)
         {
             var contents = new Contents();
+            long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
             foreach (var rec in records)
             {
                 if (rec == null) continue;
                 string ip, status;
                 int? rank;
-                lock (rec) { ip = rec.Ip; status = rec.Status; rank = rec.AssociatedProfileRank; }
-                bool klives = rank >= IpThreatTracker.KlivesRank;
+                bool klives;
+                lock (rec) { ip = rec.Ip; status = rec.Status; rank = rec.AssociatedProfileRank; klives = IpThreatTracker.IsCurrentlyKlives(rec, now); }
                 if (string.IsNullOrWhiteSpace(ip) || !(ActsAtTheGate(status) || klives)) continue;
                 contents.Ips.Add(new Entry { Ip = ip, Status = status, Rank = klives ? rank : null });
             }

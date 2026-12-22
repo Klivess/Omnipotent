@@ -225,6 +225,7 @@ namespace Omnipotent.Services.OmniDefence
             abuseIpDbDailyBudget = st.AbuseIpDbDailyBudget,
             greyNoiseDailyBudget = st.GreyNoiseDailyBudget,
             beaconEnabled = st.BeaconEnabled,
+            idleIpRecordDays = st.IdleIpRecordDays,
             // Only whether a key is set; never the key.
             abuseIpDbKeySet = await parent.HasIntelApiKeyAsync("AbuseIPDBKey"),
             greyNoiseKeySet = await parent.HasIntelApiKeyAsync("GreyNoiseKey"),
@@ -248,6 +249,7 @@ namespace Omnipotent.Services.OmniDefence
             if (fp["autoActionMinConfidence"] is JValue conf && conf.Type is JTokenType.Float or JTokenType.Integer) next.AutoActionMinConfidence = conf.Value<double>();
             if (fp["abuseIpDbDailyBudget"] is JValue ab && ab.Type == JTokenType.Integer) next.AbuseIpDbDailyBudget = ab.Value<int>();
             if (fp["greyNoiseDailyBudget"] is JValue gb && gb.Type == JTokenType.Integer) next.GreyNoiseDailyBudget = gb.Value<int>();
+            if (fp["idleIpRecordDays"] is JValue idle && idle.Type == JTokenType.Integer) next.IdleIpRecordDays = idle.Value<int>();
             if (fp["autoActions"] is JObject actions)
             {
                 foreach (var prop in actions.Properties())
