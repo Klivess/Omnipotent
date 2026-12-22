@@ -32,7 +32,7 @@ namespace Omnipotent.Services.Demiurge
                 && agent.WorkStatus == StewardAgentWorkStatus.Completed) return 1; // finished, report still fresh
             if (StewardSubAgentManager.IsIdle(agent)) return 2;                  // holding a slot, doing nothing
             if (agent.LastWakeAt == null) return 3;                              // spawned, never started
-            if (nowUtc - LastActivity(agent) >= StewardSubAgentManager.SilenceThreshold) return 4; // probably stalled
+            if (nowUtc - StewardSubAgentManager.LastActivity(agent) >= StewardSubAgentManager.SilenceThreshold) return 4; // probably stalled
             if (agent.MissionKind == StewardAgentMissionKind.Task) return 5;     // live bounded work
             return 6;                                                            // live standing beat
         }
@@ -136,8 +136,5 @@ namespace Omnipotent.Services.Demiurge
             }
             return depth;
         }
-
-        private static DateTime LastActivity(StewardAgentRecord a) =>
-            a.LastReportAt ?? a.LastWakeAt ?? a.CreatedAt;
     }
 }

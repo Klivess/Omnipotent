@@ -182,6 +182,8 @@ public sealed class StewardTokenUsageStore
                 sw.Flush();
                 fs.Flush(flushToDisk: true);
                 sequenceCache[record.StewardID] = record.Sequence;
+                // GetLastSequenceLocked above has read the journal (or this process already appended
+                // to it), so an absent cutover means this is truly the Steward's first charge.
                 if (IsUsageCharge(record))
                 {
                     cutoverCache.TryAdd(record.StewardID, record.OccurredAt);
@@ -268,6 +270,11 @@ public sealed class StewardTokenUsageStore
     {
         if (sequenceCache.TryGetValue(stewardID, out long cached)) return cached;
         long last = 0;
+        // The same pass finds the cutover (first journalled charge). Append caches a charge as the
+        // cutover only when none is known; before this, the first charge after a restart became the
+        // cutover whenever it was booked before anyone had asked for one.
+        long firstChargeSequence = long.MaxValue;
+        DateTime? firstChargeAt = null;
         string path = PathFor(stewardID);
         if (File.Exists(path))
         {
@@ -277,11 +284,18 @@ public sealed class StewardTokenUsageStore
                 try
                 {
                     var record = JsonConvert.DeserializeObject<StewardTokenUsageRecord>(line);
-                    if (record != null && record.Sequence > last) last = record.Sequence;
+                    if (record == null) continue;
+                    if (record.Sequence > last) last = record.Sequence;
+                    if (IsUsageCharge(record) && record.Sequence < firstChargeSequence)
+                    {
+                        firstChargeSequence = record.Sequence;
+                        firstChargeAt = NormalizeUtc(record.OccurredAt);
+                    }
                 }
                 catch { }
             }
         }
+        if (firstChargeAt.HasValue) cutoverCache[stewardID] = firstChargeAt.Value;
         sequenceCache[stewardID] = last;
         return last;
     }

@@ -64,6 +64,7 @@ public static class StewardToolContract
     public const string TypeMismatch = "type_mismatch";
     public const string EnumMismatch = "enum_mismatch";
     public const string AliasConflict = "alias_conflict";
+    public const string NormalizationFailed = "normalization_failed";
 
     public static CommanderToolResult AttachWarnings(StewardToolContractResult contract, CommanderToolResult result)
         => AttachWarnings(contract.Warnings, result);
@@ -150,8 +151,19 @@ public static class StewardToolContract
         if (aliasError != null) return StewardToolContractResult.Invalid(aliasError);
 
         var warnings = new List<string>();
-        ApplyToolSpecificNormalizations(toolName, arguments, schema, warnings);
-        NormalizeSafeScalarTypes(arguments, schema);
+        try
+        {
+            ApplyToolSpecificNormalizations(toolName, arguments, schema, warnings);
+            NormalizeSafeScalarTypes(arguments, schema);
+        }
+        catch (Exception ex) when (ex is InvalidCastException or FormatException or ArgumentException
+            or InvalidOperationException or JsonException)
+        {
+            // A shape the repairs did not anticipate is the model's to correct, not a failed wake.
+            return Fail(NormalizationFailed, "$",
+                "Tool arguments could not be read: " + Truncate(FirstLine(ex.Message), 140) +
+                " Pass each argument with the type the schema declares.");
+        }
 
         var error = ValidateToken(arguments, schema, "$", schemaIsToolRoot: true);
         return error == null
@@ -290,6 +302,9 @@ public static class StewardToolContract
         bool Allowed(string value) => allowed == null ||
             allowed.Values<string>().Any(v => string.Equals(v, value, StringComparison.Ordinal));
 
+        // Only scalar values are repaired; an object or array (e.g. waitFor:{"text":...}) is left for
+        // the validator to reject with a type error the model can act on.
+        if (arguments["condition"] is JContainer || arguments["waitFor"] is JContainer) return;
         string? condition = arguments["condition"]?.Value<string>()?.Trim();
         string? waitFor = arguments["waitFor"]?.Value<string>()?.Trim();
 

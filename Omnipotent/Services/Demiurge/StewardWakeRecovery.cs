@@ -14,22 +14,56 @@ internal sealed class StewardWakeRecovery
     /// <summary>Close an orphan once. A process can stop after the outcome was committed but
     /// before releasing its lease; that completed/deferred outcome must survive recovery.</summary>
     internal static string RecordInterruption(StewardEventLogStore events, string stewardID,
-        string wakeID, string? agentID)
+        string wakeID, string? agentID) =>
+        RecordInterruptions(events, stewardID, new[] { (wakeID, agentID) })[wakeID];
+
+    /// <summary>
+    /// <see cref="RecordInterruption"/> for several wakes of one Steward with a single read of its
+    /// event log. The log is never truncated, so reading it once for the terminal event and again for
+    /// the tool calls of every orphaned lease made restart recovery scale with leases x log size.
+    /// Returns each wake's outcome by wake ID.
+    /// </summary>
+    internal static IReadOnlyDictionary<string, string> RecordInterruptions(StewardEventLogStore events,
+        string stewardID, IReadOnlyCollection<(string WakeID, string? AgentID)> wakes)
     {
-        var terminal = events.EnumerateRange(stewardID, null, null).LastOrDefault(e => e.WakeID == wakeID
-            && e.Type is StewardEventTypes.WakeCompleted or StewardEventTypes.WakeDeferred
-                or StewardEventTypes.WakeFailed or StewardEventTypes.WakeCancelled);
-        if (terminal != null) return terminal.Type;
-        int uncertain = StewardToolCallJournal.ReconcileInterruptedWake(events, stewardID, wakeID, agentID);
-        events.Append(new StewardEvent
+        var wanted = wakes.Select(w => w.WakeID).Where(id => !string.IsNullOrWhiteSpace(id))
+            .ToHashSet(StringComparer.Ordinal);
+        var terminal = new Dictionary<string, string>(StringComparer.Ordinal);
+        var toolEvents = new Dictionary<string, List<StewardEvent>>(StringComparer.Ordinal);
+        if (wanted.Count > 0)
         {
-            StewardID = stewardID, WakeID = wakeID, AgentID = agentID, Author = "system",
-            Type = StewardEventTypes.WakeCancelled,
-            Text = "Omnipotent restarted mid-wake. Committed work was preserved for recovery." +
-                (uncertain > 0 ? $" {uncertain} interrupted tool outcome(s) require inspection before retry." : ""),
-            PayloadJson = System.Text.Json.JsonSerializer.Serialize(new { reason = "process-restart", uncertainToolCalls = uncertain }),
-        });
-        return StewardEventTypes.WakeCancelled;
+            foreach (var e in events.EnumerateRange(stewardID, null, null))
+            {
+                if (e.WakeID == null || !wanted.Contains(e.WakeID)) continue;
+                if (e.Type is StewardEventTypes.WakeCompleted or StewardEventTypes.WakeDeferred
+                    or StewardEventTypes.WakeFailed or StewardEventTypes.WakeCancelled)
+                    terminal[e.WakeID] = e.Type; // the last one wins
+                else if (e.Type is StewardEventTypes.ToolCall or StewardEventTypes.ToolResult)
+                {
+                    if (!toolEvents.TryGetValue(e.WakeID, out var list)) toolEvents[e.WakeID] = list = new List<StewardEvent>();
+                    list.Add(e);
+                }
+            }
+        }
+
+        var outcomes = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var (wakeID, agentID) in wakes)
+        {
+            if (outcomes.ContainsKey(wakeID)) continue;
+            if (terminal.TryGetValue(wakeID, out string? type)) { outcomes[wakeID] = type; continue; }
+            int uncertain = StewardToolCallJournal.ReconcileInterruptedWake(events, stewardID, wakeID, agentID,
+                toolEvents.GetValueOrDefault(wakeID) ?? new List<StewardEvent>());
+            events.Append(new StewardEvent
+            {
+                StewardID = stewardID, WakeID = wakeID, AgentID = agentID, Author = "system",
+                Type = StewardEventTypes.WakeCancelled,
+                Text = "Omnipotent restarted mid-wake. Committed work was preserved for recovery." +
+                    (uncertain > 0 ? $" {uncertain} interrupted tool outcome(s) require inspection before retry." : ""),
+                PayloadJson = System.Text.Json.JsonSerializer.Serialize(new { reason = "process-restart", uncertainToolCalls = uncertain }),
+            });
+            outcomes[wakeID] = StewardEventTypes.WakeCancelled;
+        }
+        return outcomes;
     }
 
     internal async Task<bool> WaitForAdmissionAsync(Func<DateTime?> blockedUntil,

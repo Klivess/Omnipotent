@@ -33,6 +33,7 @@ namespace Omnipotent.Services.Demiurge
         private readonly string rootKeyPath;
         private readonly Action<string> log;
         private readonly ConcurrentDictionary<string, object> locks = new(StringComparer.Ordinal);
+        private readonly ConcurrentDictionary<string, byte> quarantined = new(StringComparer.Ordinal);
         private byte[]? rootKey;
         private readonly object rootKeyGate = new();
 
@@ -86,7 +87,10 @@ namespace Omnipotent.Services.Demiurge
 
         private bool HasEncryptedSecretsOnDisk()
         {
-            foreach (string path in Directory.EnumerateFiles(vaultsDir, "*.vault.json", SearchOption.TopDirectoryOnly))
+            // A .bak counts only where it stands in for a missing vault (see MissingLocked).
+            foreach (string path in Directory.EnumerateFiles(vaultsDir, "*.vault.json", SearchOption.TopDirectoryOnly)
+                .Concat(Directory.EnumerateFiles(vaultsDir, "*.vault.json.bak", SearchOption.TopDirectoryOnly)
+                    .Where(backup => !File.Exists(backup[..^".bak".Length]))))
             {
                 var file = JsonConvert.DeserializeObject<VaultFile>(File.ReadAllText(path))
                     ?? new VaultFile();
@@ -177,7 +181,7 @@ namespace Omnipotent.Services.Demiurge
             if (string.IsNullOrWhiteSpace(name)) throw new ArgumentException("Vault entry name is required.", nameof(name));
             lock (LockFor(stewardID))
             {
-                var file = LoadLocked(stewardID);
+                var file = LoadLocked(stewardID, forWrite: true);
                 file.Entries.RemoveAll(e => string.Equals(e.Name, name, StringComparison.OrdinalIgnoreCase));
                 file.Entries.Add(new VaultEntry { Name = name, CipherB64 = Encrypt(stewardID, value ?? "") });
                 SaveLocked(stewardID, file);
@@ -211,7 +215,7 @@ namespace Omnipotent.Services.Demiurge
         {
             lock (LockFor(stewardID))
             {
-                var file = LoadLocked(stewardID);
+                var file = LoadLocked(stewardID, forWrite: true);
                 int removed = file.Entries.RemoveAll(e => string.Equals(e.Name, name, StringComparison.OrdinalIgnoreCase));
                 if (removed > 0) SaveLocked(stewardID, file);
                 return removed > 0;
@@ -233,20 +237,108 @@ namespace Omnipotent.Services.Demiurge
             });
         }
 
-        private VaultFile LoadLocked(string stewardID)
+        /// <summary>
+        /// Reads a Steward's vault. A vault that exists but cannot be read is never taken for an empty
+        /// one when it is about to be written: the save would replace every other secret with just the
+        /// new one. Transient IO errors (an antivirus or backup lock) are retried; a torn or unparseable
+        /// file falls back to the .bak kept by the previous save, after the bad copy is set aside. With
+        /// neither readable, reads see no secrets and writes are refused until the file is repaired.
+        /// A missing vault beside a .bak is an interrupted File.Replace, not an empty vault.
+        /// </summary>
+        private VaultFile LoadLocked(string stewardID, bool forWrite = false)
         {
             string path = VaultPath(stewardID);
-            if (!File.Exists(path)) return new VaultFile();
-            try { return JsonConvert.DeserializeObject<VaultFile>(File.ReadAllText(path)) ?? new VaultFile(); }
-            catch (Exception ex) { log($"StewardVault: load failed for {stewardID} ({ex.Message})."); return new VaultFile(); }
+            if (!File.Exists(path)) return MissingLocked(stewardID, forWrite);
+            string failure;
+            try
+            {
+                var loaded = TryParse(ReadWithRetry(path));
+                if (loaded != null) return loaded;
+                failure = "the file is empty or not a vault";
+            }
+            catch (FileNotFoundException) { return MissingLocked(stewardID, forWrite); }
+            catch (IOException ex) { return Unreadable(stewardID, $"it could not be read ({ex.Message})", forWrite); }
+            catch (UnauthorizedAccessException ex) { return Unreadable(stewardID, $"it could not be read ({ex.Message})", forWrite); }
+            catch (JsonException ex) { failure = $"it is corrupt ({ex.Message})"; }
+
+            // Corrupt, not locked: keep the bad bytes aside and recover from the previous save.
+            string quarantine = $"{path}.corrupt-{DateTime.UtcNow:yyyyMMddHHmmss}";
+            try
+            {
+                // Once per version of the bad file, not once per read.
+                if (quarantined.TryAdd(path + "|" + File.GetLastWriteTimeUtc(path).Ticks, 0) && !File.Exists(quarantine))
+                    File.Copy(path, quarantine);
+            }
+            catch { }
+            try
+            {
+                string backup = path + ".bak";
+                var restored = File.Exists(backup) ? TryParse(ReadWithRetry(backup)) : null;
+                if (restored != null)
+                {
+                    log($"StewardVault: vault for {stewardID} is unreadable — {failure}; using the previous save (.bak). The bad copy is at {Path.GetFileName(quarantine)}.");
+                    return restored;
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException) { }
+            return Unreadable(stewardID, failure + "; no readable backup", forWrite);
+        }
+
+        private VaultFile MissingLocked(string stewardID, bool forWrite)
+        {
+            string backup = VaultPath(stewardID) + ".bak";
+            if (!File.Exists(backup)) return new VaultFile();
+            string why = "it is empty or not a vault";
+            try
+            {
+                var restored = TryParse(ReadWithRetry(backup));
+                if (restored != null)
+                {
+                    if (quarantined.TryAdd(backup + "|" + File.GetLastWriteTimeUtc(backup).Ticks, 0))
+                        log($"StewardVault: vault for {stewardID} is missing; using the previous save (.bak).");
+                    return restored;
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException) { why = ex.Message; }
+            return Unreadable(stewardID, $"the file is missing and its backup could not be read ({why})", forWrite);
+        }
+
+        private VaultFile Unreadable(string stewardID, string why, bool forWrite)
+        {
+            log($"StewardVault: vault for {stewardID} is unreadable — {why}.");
+            if (forWrite)
+                throw new InvalidOperationException(
+                    "The Steward vault could not be read, so it was not changed (saving now would erase the other stored secrets). Try again shortly; if it persists, Klives must repair the vault file.");
+            return new VaultFile();
+        }
+
+        private static VaultFile? TryParse(string json) =>
+            string.IsNullOrWhiteSpace(json) ? null : JsonConvert.DeserializeObject<VaultFile>(json);
+
+        private static string ReadWithRetry(string path)
+        {
+            for (int attempt = 1; ; attempt++)
+            {
+                try { return File.ReadAllText(path); }
+                catch (IOException) when (attempt < 4 && File.Exists(path)) { Thread.Sleep(100 * attempt); }
+            }
         }
 
         private void SaveLocked(string stewardID, VaultFile file)
         {
             string path = VaultPath(stewardID);
             string tmp = path + ".tmp";
-            File.WriteAllText(tmp, JsonConvert.SerializeObject(file, Formatting.Indented));
-            File.Move(tmp, path, overwrite: true);
+            // Flushed to disk before the swap, and the previous file kept as .bak, so a crash can leave
+            // neither a torn vault nor no way back to the last good one.
+            using (var stream = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
+            using (var writer = new StreamWriter(stream))
+            {
+                writer.Write(JsonConvert.SerializeObject(file, Formatting.Indented));
+                writer.Flush();
+                stream.Flush(true);
+            }
+            if (File.Exists(path)) File.Replace(tmp, path, path + ".bak", ignoreMetadataErrors: true);
+            else File.Move(tmp, path);
         }
     }
 }

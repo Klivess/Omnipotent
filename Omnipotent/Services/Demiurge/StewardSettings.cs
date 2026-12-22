@@ -221,6 +221,11 @@ namespace Omnipotent.Services.Demiurge
         /// script wait for Klives' approval card; an approval covers that exact script for a day.
         /// </summary>
         public bool HostCodeRequiresApproval { get; set; }
+        /// The same host tools (and script stimulus hooks) for WORKERS, on top of AllowHostShell. Off by
+        /// default: workers read web pages and inbound mail, and text there must not be able to steer one
+        /// into running code as Omnipotent on the host. Workers keep their own desktop's terminal.
+        /// </summary>
+        public bool AllowWorkerHostShell { get; set; } = false;
         /// <summary>klivemail op:send. Off means agents draft mail for Klives instead of sending it.</summary>
         public bool AllowOutboundEmail { get; set; } = true;
         /// <summary>Registering new external accounts. Off means agents reuse the registry or ask.</summary>
@@ -354,6 +359,7 @@ namespace Omnipotent.Services.Demiurge
                 case "askfirstdomains": AskFirstDomains = StewardAutonomyPolicy.ParseDomains(value); break;
                 case "allowhostshell": AllowHostShell = ParseBool(Text(value)); break;
                 case "hostcoderequiresapproval": HostCodeRequiresApproval = ParseBool(Text(value)); break;
+                case "allowworkerhostshell": AllowWorkerHostShell = ParseBool(Text(value)); break;
                 case "allowoutboundemail": AllowOutboundEmail = ParseBool(Text(value)); break;
                 case "allowaccountcreation": AllowAccountCreation = ParseBool(Text(value)); break;
                 case "liveactivitystreaming": LiveActivityStreaming = ParseBool(Text(value)); break;

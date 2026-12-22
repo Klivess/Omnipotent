@@ -106,11 +106,19 @@ public sealed class StewardCostSimulatorService
         this.agents = agents;
     }
 
+    /// <summary>The roster only labels agents here, so a Steward whose roster cannot be read is priced
+    /// without labels instead of failing the snapshot of the whole fleet.</summary>
+    private IReadOnlyList<StewardAgentRecord> RosterOrEmpty(string stewardID)
+    {
+        try { return agents.ListActive(stewardID); }
+        catch { return Array.Empty<StewardAgentRecord>(); }
+    }
+
     /// <summary>One journal read per Steward builds every standard range. Only background workers call this.</summary>
     internal IReadOnlyDictionary<string, CostSimulationSnapshot> BuildDefaultSnapshots()
         => BuildDefaultSnapshots(stewards.ListStewards(),
             (stewardID, from, to) => usage.EnumerateRange(stewardID, from, to),
-            stewardID => agents.ListActive(stewardID), DateTime.UtcNow);
+            RosterOrEmpty, DateTime.UtcNow);
 
     internal static IReadOnlyDictionary<string, CostSimulationSnapshot> BuildDefaultSnapshots(
         IReadOnlyList<Steward> allStewards,
@@ -184,7 +192,7 @@ public sealed class StewardCostSimulatorService
             var steward = allStewards[index];
             rows[index] = StewardCostSimulatorCalculator.BuildSteward(steward,
                 usage.EnumerateRange(steward.StewardID, range.FromUtc, range.ToUtc),
-                agents.ListActive(steward.StewardID));
+                RosterOrEmpty(steward.StewardID));
         });
         stopwatch.Stop();
         var snapshot = StewardCostSimulatorCalculator.BuildSnapshot(rows, range, now);

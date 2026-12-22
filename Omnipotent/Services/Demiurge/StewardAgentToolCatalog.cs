@@ -17,11 +17,11 @@ public static class StewardAgentToolCatalog
     }
 
     public static List<HFWrapper.HFTool> BuildWorkerCanonical(
-        StewardTierRouter router, StewardAgentTier tier, bool visionEnabled)
+        StewardTierRouter router, StewardAgentTier tier, bool visionEnabled, bool hostCodeAllowed = false)
     {
         ArgumentNullException.ThrowIfNull(router);
         var tools = StewardCommanderAgent.BuildCoreToolDefinitions()
-            .Where(t => router.IsToolAllowed(tier, t.function.name, visionEnabled)
+            .Where(t => router.IsToolAllowed(tier, t.function.name, visionEnabled, hostCodeAllowed)
                      && !StewardTierRouter.IsCommanderOnly(t.function.name))
             .ToList();
         tools.AddRange(StewardCommanderAgent.BuildComputerToolDefinitions(visionEnabled)

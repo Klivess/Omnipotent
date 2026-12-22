@@ -153,7 +153,12 @@ namespace Omnipotent.Tests.Demiurge
         {
             var r = Router();
             foreach (var tier in Enum.GetValues<StewardAgentTier>())
-                Assert.True(r.IsToolAllowed(tier, "run_script"));
+            {
+                Assert.True(r.IsToolAllowed(tier, "http_request"));
+                // Host code is off for workers unless the Steward enables it.
+                Assert.False(r.IsToolAllowed(tier, "run_script"));
+                Assert.True(r.IsToolAllowed(tier, "run_script", visionEnabled: false, hostCodeAllowed: true));
+            }
         }
 
         [Fact]
