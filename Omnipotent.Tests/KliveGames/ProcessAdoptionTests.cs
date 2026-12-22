@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using Omnipotent.Services.KliveGames.Models;
 using Omnipotent.Services.KliveGames.Runtime;
+using Omnipotent.Tests.AuditFixes.P103;
 
 namespace Omnipotent.Tests.KliveGames;
 
@@ -11,7 +12,7 @@ namespace Omnipotent.Tests.KliveGames;
 /// </summary>
 public sealed class ProcessAdoptionTests
 {
-    [Fact]
+    [WindowsFact]
     public async Task Adopt_TakesOverALiveProcessWithoutStdioAndStillDetectsItsExit()
     {
         using var live = StartLongRunningProcess();
@@ -45,7 +46,7 @@ public sealed class ProcessAdoptionTests
         }
     }
 
-    [Fact]
+    [WindowsFact]
     public void AppendConsoleLine_ExplainsTheAdoptionInTheLiveConsoleAndItsReplayBuffer()
     {
         using var live = StartLongRunningProcess();
@@ -69,7 +70,7 @@ public sealed class ProcessAdoptionTests
 
     /// <summary>Windows recycles PIDs. Adopting on a PID alone would eventually hand a stranger's process
     /// this instance's stop and kill buttons.</summary>
-    [Fact]
+    [WindowsFact]
     public void IsRecordedProcess_AcceptsTheRecordedProcessAndRejectsARecycledPid()
     {
         using var live = StartLongRunningProcess();
@@ -95,7 +96,7 @@ public sealed class ProcessAdoptionTests
 
     /// <summary>Instances written before the creation time was recorded still have to be adoptable, or the
     /// first restart after this change would strand every running server.</summary>
-    [Fact]
+    [WindowsFact]
     public void IsRecordedProcess_FallsBackToTheRuntimeNameForInstancesWithoutARecordedStartTime()
     {
         using var live = StartLongRunningProcess();
@@ -128,10 +129,11 @@ public sealed class ProcessAdoptionTests
         Port = 28015,
     };
 
-    /// <summary>A harmless stand-in for a game server: something that stays alive until it is killed.</summary>
+    /// <summary>A harmless stand-in for a game server: one process with no children, which stays alive until it is
+    /// killed and ends by itself within a minute should a test ever fail to.</summary>
     private static Process StartLongRunningProcess()
     {
-        var process = Process.Start(new ProcessStartInfo("cmd.exe", "/c ping -n 60 127.0.0.1")
+        var process = Process.Start(new ProcessStartInfo("ping.exe", "-n 60 127.0.0.1")
         {
             UseShellExecute = false,
             CreateNoWindow = true,
@@ -142,6 +144,6 @@ public sealed class ProcessAdoptionTests
 
     private static void TryKill(Process process)
     {
-        try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch { }
+        try { if (!process.HasExited) process.Kill(); } catch { }
     }
 }

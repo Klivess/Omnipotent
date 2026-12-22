@@ -1,4 +1,5 @@
 using Omnipotent.Services.KliveAgent;
+using Omnipotent.Tests.AuditFixes.P103;
 
 namespace Omnipotent.Tests.KliveAgent;
 
@@ -129,7 +130,8 @@ public sealed class KliveAgentToolSpeedTests
         Assert.Equal("exit 0 (pwsh, 200ms): (no output)", silent);
     }
 
-    [Fact]
+    // Runs a real PowerShell: every Windows host has one, another system may not.
+    [WindowsFact]
     public async Task RunPowerShell_RunsWithoutAScript_AndCanRunInTheBackground()
     {
         var globals = new ScriptGlobals(null!);

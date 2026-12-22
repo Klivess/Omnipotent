@@ -154,7 +154,7 @@ public sealed class KliveAgentVoiceSessionTests
         // The rest of the cancelled run stays unsaid.
         h.Session.OnSpeakable("Here is everything I found so far. ");
         h.Session.OnModelTurnEnded(false);
-        await Task.Delay(400);
+        await h.EndRunAsync(success: false);
         Assert.DoesNotContain(h.Live.Commands, c => c.Content.Contains("everything I found"));
     }
 
@@ -174,7 +174,7 @@ public sealed class KliveAgentVoiceSessionTests
         int before = h.Live.Commands.Count(c => c.Type == "session.commentary.append");
         h.Session.OnSpeakable("Three of them are paused, and one is waiting for approval. ");
         h.Session.OnModelTurnEnded(false);
-        await Task.Delay(400);
+        await h.EndRunAsync(success: true);
         Assert.Equal(before, h.Live.Commands.Count(c => c.Type == "session.commentary.append"));
     }
 
@@ -334,6 +334,18 @@ public sealed class KliveAgentVoiceSessionTests
             h.Live.Push(new JObject { ["type"] = "session.started", ["event_id"] = "evt_start", ["session"] = new JObject { ["id"] = "live_test" } });
             await h.WaitForAsync("live");
             return h;
+        }
+
+        /// <summary>
+        /// Ends the run and waits for GPT-Live to be told so. The end of a run hands over whatever speech is still
+        /// waiting and is then announced behind it, and commands arrive in order, so once the announcement is here
+        /// nothing more of the reply can be on its way.
+        /// </summary>
+        internal async Task EndRunAsync(bool success)
+        {
+            Session.OnRunEnded(success);
+            string announced = success ? "finished this request" : "stopped on this request";
+            await UntilAsync(() => Live.Commands.Any(c => c.Type == "session.thinking.append" && c.Content.Contains(announced)));
         }
 
         internal Task OfferAsync(string? voice = null) => SendAsync(new { t = "offer", sdp = "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\n", voice });

@@ -10,7 +10,9 @@ namespace Omnipotent.Tests.KliveAgent
     /// The chat page's long-poll of a running agent (12 Nov 2026): each wake returned the whole run, and one
     /// run of 6,535 changes made the page's polls carry 4.27 GB in four hours. The page keeps its last value for
     /// any of response / scriptsExecuted / activity / ledger a snapshot leaves out, so those it already holds
-    /// are now left out. These tests play the page's merge (useAgentChat.applyPendingFields) against the server.
+    /// are now left out. These tests hold every answer to the contract the trimmer documents for its readers: a
+    /// null part is unchanged since the sequence the reader named, activity with activityFrom is the lines from
+    /// there on, and any other part is the run's part as it is now.
     /// </summary>
     public class KliveAgentRunTrimmerTests
     {
@@ -56,15 +58,16 @@ namespace Omnipotent.Tests.KliveAgent
             Assert.Equal(4, whole.Activity.Count);
         }
 
-        /// <summary>A 600-step run polled after every step, merged the way the page does. Returns the bytes the
-        /// whole run would have been and the bytes sent; asserts the page holds the server's run every step.</summary>
+        /// <summary>A 600-step run polled after every step. Returns the bytes the whole run would have been and the
+        /// bytes sent; asserts at every step that the answer keeps the contract, and so that a reader who held the
+        /// run at the last poll holds it at this one.</summary>
         private static (long Full, long Sent) Simulate(bool appendActivity)
         {
             var trimmer = new KliveAgentRunTrimmer();
             // Shaped like the live runs: a long brief (Alpha Lab's was 35 KB), scripts of a few KB, short activity lines.
             var run = new AgentPendingChatResponse { RequestId = "r1", Status = AgentTaskStatus.Running, Response = "", Activity = new(), ScriptsExecuted = new(),
                 UserMessage = "Research batch. " + new string('b', 20_000) };
-            JObject page = new();
+            JObject? lastPoll = null; // the server's own run at the sequence the page names next
             long pageSequence = 0, fullBytes = 0, sentBytes = 0;
             var rng = new Random(7);
 
@@ -87,11 +90,10 @@ namespace Omnipotent.Tests.KliveAgent
                 string json = body.ToString(Formatting.None);
                 sentBytes += json.Length;
 
-                Merge(page, JObject.Parse(json));
-                pageSequence = page.Value<long>("sequence");
                 var server = JObject.FromObject(run);
-                foreach (string part in Parts)
-                    Assert.True(JToken.DeepEquals(server[part], page[part]), $"step {step}: the page's {part} differs from the run's");
+                AssertKeepsTheContract(JObject.Parse(json), server, lastPoll, appendActivity, $"step {step}");
+                lastPoll = server;
+                pageSequence = server.Value<long>("sequence");
             }
             return (fullBytes, sentBytes);
         }
@@ -158,22 +160,57 @@ namespace Omnipotent.Tests.KliveAgent
         private static AgentPendingChatResponse Copy(AgentPendingChatResponse run) =>
             JsonConvert.DeserializeObject<AgentPendingChatResponse>(JsonConvert.SerializeObject(run))!;
 
-        /// <summary>The page's merge (useAgentChat.applyPendingFields): a part left out (null) keeps the page's last
-        /// value; activity with activityFrom is appended there.</summary>
-        private static void Merge(JObject page, JObject data)
+        [Fact]
+        public void APartThatBecameEmpty_IsSentEmpty_BecauseNullMeansUnchanged()
         {
-            if (data.Value<long>("sequence") < page.Value<long?>("sequence").GetValueOrDefault()) return;
-            page["sequence"] = data["sequence"];
+            var trimmer = new KliveAgentRunTrimmer();
+            var run = Run(sequence: 3, scripts: 2);
+            trimmer.Trim(Copy(run), "r1|reveal", 0);
+            var before = JObject.FromObject(run);
+
+            run.Response = "";
+            run.ScriptsExecuted = new List<AgentScriptResult>();
+            run.Activity = new List<AgentActivityEvent>();
+            lock (run) run.AdvanceRevision();
+            var view = Copy(run);
+            Assert.Null(trimmer.Trim(view, "r1|reveal", afterSequence: 3, appendActivity: true).ActivityFrom);
+
+            var answer = JObject.Parse(JsonConvert.SerializeObject(view));
+            Assert.Equal("", (string?)answer["response"]);
+            Assert.Empty(Assert.IsType<JArray>(answer["scriptsExecuted"]));
+            Assert.Empty(Assert.IsType<JArray>(answer["activity"]));
+            AssertKeepsTheContract(answer, JObject.FromObject(run), before, appendActivity: true, "emptied");
+        }
+
+        /// <summary>Checks one answer, as it goes over the wire, against the run it describes and the run as it was at
+        /// the sequence the reader named (null on a first poll).</summary>
+        private static void AssertKeepsTheContract(JObject answer, JObject run, JObject? atReadersSequence, bool appendActivity, string when)
+        {
+            Assert.Equal(run.Value<long>("sequence"), answer.Value<long>("sequence"));
+            if (!appendActivity) Assert.False(answer.ContainsKey("activityFrom"), $"{when}: activityFrom for a reader that did not ask to append");
             foreach (string part in Parts)
             {
-                if (data[part] is not { Type: not JTokenType.Null } value) continue;
-                if (part == "activity" && data.Value<int?>("activityFrom") is int from)
+                JToken? sent = answer[part];
+                if (sent is null or { Type: JTokenType.Null })
                 {
-                    var have = (page["activity"] as JArray ?? new JArray()).Take(from).Select(t => t.DeepClone());
-                    page["activity"] = new JArray(have.Concat(((JArray)value).Select(t => t.DeepClone())));
+                    Assert.True(SameValue(run[part], atReadersSequence?[part]), $"{when}: {part} was left out although it changed");
                 }
-                else page[part] = value.DeepClone();
+                else if (part == "activity" && answer.Value<int?>("activityFrom") is int from)
+                {
+                    var now = (JArray)run[part]!;
+                    var held = Assert.IsType<JArray>(atReadersSequence?[part]);
+                    Assert.True(from > 0 && from <= held.Count, $"{when}: activity starts at {from}, and the reader holds {held.Count} lines");
+                    Assert.True(JToken.DeepEquals(new JArray(now.Take(from)), new JArray(held.Take(from))), $"{when}: a line before activityFrom changed");
+                    Assert.True(JToken.DeepEquals(new JArray(now.Skip(from)), sent), $"{when}: the lines from activityFrom on are not the run's");
+                }
+                else
+                {
+                    Assert.True(JToken.DeepEquals(run[part], sent), $"{when}: {part} is not the run's");
+                }
             }
         }
+
+        private static bool SameValue(JToken? a, JToken? b) =>
+            a is null or { Type: JTokenType.Null } ? b is null or { Type: JTokenType.Null } : JToken.DeepEquals(a, b);
     }
 }

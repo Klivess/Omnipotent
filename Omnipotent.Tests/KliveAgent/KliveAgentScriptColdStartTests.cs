@@ -18,6 +18,13 @@ namespace Omnipotent.Tests.KliveAgent
             + "var flags = BindingFlags.Public | BindingFlags.Instance;\n"
             + "Log(text + flags + Path.GetFileName(\"a/b.txt\"));";
 
+        /// <summary>As much work for the compiler as <see cref="Typical"/>, for a session that already ran it.</summary>
+        private const string LaterScript =
+            "var others = new List<int> { 4, 5, 6 };\n"
+            + "var joined = string.Join(\",\", others.Select(x => x * 3));\n"
+            + "var wanted = BindingFlags.NonPublic | BindingFlags.Static;\n"
+            + "Log(joined + wanted + Path.GetFileName(\"c/d.txt\"));";
+
         private static KliveAgentScriptEngine.ScriptExecutionSession NewSession() =>
             new KliveAgentScriptEngine(null!).CreateSession(new ScriptGlobals(null!));
 
@@ -41,6 +48,7 @@ namespace Omnipotent.Tests.KliveAgent
             Assert.False(continued.ColdStart);
 
             var firstCompiles = new List<long>();
+            var laterCompiles = new List<long>(); // the next script of each session: what a compile costs on this machine right now
             for (int i = 0; i < 4; i++)
             {
                 warm = null!;
@@ -50,11 +58,19 @@ namespace Omnipotent.Tests.KliveAgent
                 Assert.True(first.Success, first.ErrorMessage);
                 Assert.True(first.ColdStart);
                 firstCompiles.Add(first.CompileMs!.Value);
+                var later = await session.ExecuteAsync(LaterScript + " // run " + i, TimeSpan.FromMinutes(2));
+                Assert.True(later.Success, later.ErrorMessage);
+                Assert.False(later.ColdStart);
+                laterCompiles.Add(later.CompileMs!.Value);
             }
 
             long median = firstCompiles.OrderBy(x => x).ElementAt(firstCompiles.Count / 2);
-            // Generous for a loaded test machine; the server's old median was 4,505 ms.
-            Assert.True(median < 1500, $"first-script compiles after a full GC: {string.Join(", ", firstCompiles)} ms");
+            long laterMedian = laterCompiles.OrderBy(x => x).ElementAt(laterCompiles.Count / 2);
+            // On the server the old medians were 4,505 ms for the first script and 132 ms for the ones after it, 34
+            // times as long. A busy machine or a debugger slows both alike, so a slow first script only counts
+            // against the engine when it is also slow beside the script that follows it.
+            Assert.True(median < 1500 || median < laterMedian * 10,
+                $"first-script compiles after a full GC: {string.Join(", ", firstCompiles)} ms; the scripts after them: {string.Join(", ", laterCompiles)} ms");
         }
 
         [Fact]

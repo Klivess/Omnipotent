@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using Microsoft.Data.Sqlite;
 using Omnipotent.Services.KliveRAG;
+using Omnipotent.Tests.AuditFixes.P103;
 
 namespace Omnipotent.Tests.KliveRAG
 {
@@ -107,7 +108,7 @@ namespace Omnipotent.Tests.KliveRAG
             await writer.UpsertAsync(Doc("repodoc:old", "The quokka migration notes from long ago."));
             for (int i = 0; i < 10; i++)
                 await writer.UpsertAsync(Doc($"repodoc:new{i}", $"Fresh operational note number {i} about the scheduler."));
-            var retriever = new HybridRetriever(db, new RagEmbedQueue(db, new HttpClient(), _ => { }));
+            var retriever = new HybridRetriever(db, new RagEmbedQueue(db, OfflineHttp.Refused(), _ => { }));
 
             var windowed = await retriever.SearchAsync("quokka migration",
                 new RagSearchOptions { MaxResults = 5, RecentWindow = 5, Deadline = TimeSpan.FromSeconds(5) });
@@ -122,9 +123,9 @@ namespace Omnipotent.Tests.KliveRAG
         public async Task Search_WithADeadline_ReturnsOnTime_WithWhateverTheLegsFound()
         {
             await writer.UpsertAsync(Doc("repodoc:trader", "The OmniTrader backtester runs a single multi-asset BacktestSession."));
-            // The embedder is cold here (it would load or download the model), so the vector leg cannot
-            // finish inside the deadline; the search must not wait for it.
-            var retriever = new HybridRetriever(db, new RagEmbedQueue(db, new HttpClient(), _ => { }));
+            // The embedder is cold here (it would load the model, or hang downloading it), so the vector leg
+            // cannot finish inside the deadline; the search must not wait for it.
+            var retriever = new HybridRetriever(db, new RagEmbedQueue(db, OfflineHttp.Stalled(), _ => { }));
 
             var timer = Stopwatch.StartNew();
             var hits = await retriever.SearchAsync("OmniTrader backtester",

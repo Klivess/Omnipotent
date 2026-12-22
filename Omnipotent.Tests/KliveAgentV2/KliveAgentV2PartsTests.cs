@@ -1,8 +1,12 @@
+using System.Reflection;
 using Newtonsoft.Json.Linq;
 using Omnipotent.Profiles.Permissions;
 using Omnipotent.Services.KliveAgent;
 using Omnipotent.Services.KliveAgent.Models;
 using Omnipotent.Services.KliveAgent.V2;
+using Omnipotent.Services.OmniTrader.Api;
+using ApiService = Omnipotent.Services.KliveAPI.KliveAPI;
+using TraderService = Omnipotent.Services.OmniTrader.OmniTrader;
 
 namespace Omnipotent.Tests.KliveAgentV2;
 
@@ -76,6 +80,38 @@ public sealed class KliveAgentV2PartsTests
     public void Routes_AreClassedByWhatCallingThemDoes(string method, string path, string expected) =>
         Assert.Equal(Enum.Parse<ActionSafety>(expected), RouteCatalog.Classify(method, path, path.Contains("omnitrader") ? PermissionTier.Critical : PermissionTier.Act,
             path.Contains("omnitrader") ? "omnitrader.orders.place" : "x.y.z"));
+
+    [Theory]
+    // A word about money needs a permission that is about money too: a page order is not a purchase.
+    [InlineData("/omniblox/orders/sort", PermissionTier.Act, "omniblox.games.edit", "Write")]
+    [InlineData("/klivecloud/transfer", PermissionTier.Manage, "klivecloud.files.write", "Write")]
+    // Either half of the rule is enough by itself: the critical tier, or a trading service's permission.
+    [InlineData("/somewhere/orders/place", PermissionTier.Critical, "somewhere.orders.place", "Money")]
+    [InlineData("/api/omnitrader/firm/order/propose", PermissionTier.Act, "omnitrader.signals.submit", "Money")]
+    [InlineData("/cs2/listing/relist", PermissionTier.Manage, "cs2.positions.manage", "Money")]
+    public void AMoneyWord_CountsWithACriticalOrTradingPermission(string path, PermissionTier tier, string key, string expected) =>
+        Assert.Equal(Enum.Parse<ActionSafety>(expected), RouteCatalog.Classify("POST", path, tier, key));
+
+    [Fact]
+    public async Task OmniTradersRealOrderRoutes_AreClassedAsMoney()
+    {
+        // The table OmniTrader really registers, so a route or permission renamed there is caught here.
+        var api = new ApiService();
+        var trader = new TraderService();
+        typeof(TraderService).GetField("routeApi", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(trader, api);
+        await new FirmRoutes(trader).RegisterAsync();
+        var catalog = RouteCatalog.Build(api.DescribeRoutes(), source: null);
+
+        var orders = catalog.Where(r => r.Method != "GET" && r.PermissionKey == OmniTraderPerms.OrdersPlace.Key).ToList();
+        foreach (string id in new[] { "POST /api/omnitrader/firm/order/propose", "POST /api/omnitrader/firm/order/approve", "POST /api/omnitrader/firm/order/cancel" })
+            Assert.Contains(orders, r => r.Id.Equals(id, StringComparison.OrdinalIgnoreCase));
+        Assert.All(orders, r => Assert.True(r.Safety == ActionSafety.Money, $"{r.Id} is classed {r.Safety}"));
+
+        // Looking at orders is not spending.
+        var reading = catalog.Where(r => r.Method == "GET" && r.PermissionKey == OmniTraderPerms.OrdersRead.Key).ToList();
+        Assert.NotEmpty(reading);
+        Assert.All(reading, r => Assert.Equal(ActionSafety.Read, r.Safety));
+    }
 
     [Fact]
     public void AHandlersParameters_AreReadFromItsSource()

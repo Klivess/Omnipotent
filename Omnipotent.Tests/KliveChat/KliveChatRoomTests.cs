@@ -214,7 +214,7 @@ public class KliveChatRoomTests
 
         // Anything that isn't signalling is not relayed peer-to-peer.
         a.Socket.ClientSend(new { type = "participant-removed", targetId = b.Id, payload = new { id = b.Id } });
-        await b.Socket.AssertNothingAsync("participant-removed");
+        await b.Socket.AssertNothingAsync("participant-removed", causedBy: a.Socket);
     }
 
     [Fact]
@@ -245,7 +245,7 @@ public class KliveChatRoomTests
         Assert.Equal((string)mine["payload"]!["id"]!, (string)theirs["payload"]!["id"]!);
 
         a.Socket.ClientSend(new { type = "chat-message", payload = new { text = "   " } });
-        await b.Socket.AssertNothingAsync("chat-message");
+        await b.Socket.AssertNothingAsync("chat-message", causedBy: a.Socket);
 
         var late = await JoinAsync(room, Guest("Alex", "alex-secret-0123456789"));
         var history = (JArray)late.Info["payload"]!["chat"]!;

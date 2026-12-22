@@ -22,6 +22,7 @@ internal sealed class FakeWebSocket : WebSocket
     private readonly HashSet<int> consumed = new();
     private Frame? partial;
     private int partialOffset;
+    private static int pings;
     private volatile WebSocketState state = WebSocketState.Open;
 
     public WebSocketCloseStatus? ServerCloseStatus { get; private set; }
@@ -75,9 +76,24 @@ internal sealed class FakeWebSocket : WebSocket
         }
     }
 
-    public async Task AssertNothingAsync(string type, int withinMs = 150)
+    /// <summary>
+    /// Returns once the room has handled everything this browser sent before the call, and everything the room had
+    /// sent it by then has arrived: the room handles a browser's messages one at a time and sends to it in order, so
+    /// the answer to a ping sent now comes after both.
+    /// </summary>
+    public async Task CatchUpAsync()
     {
-        await Task.Delay(withinMs);
+        int t = Interlocked.Increment(ref pings);
+        ClientSend(new { type = "ping", payload = new { t } });
+        await ExpectAsync("pong", m => (int?)m["payload"]?["t"] == t, timeoutMs: 15_000);
+    }
+
+    /// <summary>No unread message of <paramref name="type"/> was sent here. When another browser's message is what must
+    /// not have caused one, name it in <paramref name="causedBy"/>: the room is let finish with that one first.</summary>
+    public async Task AssertNothingAsync(string type, FakeWebSocket? causedBy = null)
+    {
+        if (causedBy != null) await causedBy.CatchUpAsync();
+        await CatchUpAsync();
         lock (sync)
         {
             for (int i = 0; i < sent.Count; i++)

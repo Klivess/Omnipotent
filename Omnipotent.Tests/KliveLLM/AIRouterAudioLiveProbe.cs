@@ -50,6 +50,12 @@ namespace Omnipotent.Tests.KliveLLM
                 {
                     var (status, ttfb, total, bytes, chunked) = await TimeSpeechAsync(http, input, format, speed: null, stream: false);
                     output.WriteLine($"tts {format,-4} {input.Split(' ').Length,3} words: {(int)status} first byte {ttfb,5} ms, total {total,5} ms, {bytes,8:N0} bytes, chunked={chunked}");
+                    // The two formats the client uses. The others are only measured: being refused one is an answer.
+                    if (format is "wav" or "mp3")
+                    {
+                        Assert.True((int)status is >= 200 and < 300, $"{format} was refused: {(int)status}");
+                        Assert.True(bytes > 1_000, $"{format} came back with only {bytes} bytes of audio");
+                    }
                 }
             }
             var (speedStatus, _, _, _, _) = await TimeSpeechAsync(http, inputs[1], "wav", speed: 1.2, stream: false);
@@ -65,10 +71,14 @@ namespace Omnipotent.Tests.KliveLLM
             var voices = await client.ListVoicesAsync();
             output.WriteLine($"voices: {voices.Count} (e.g. {string.Join(", ", voices.Take(5).Select(v => v.Id))})");
 
-            foreach (string phrase in new[] { "Restart OmniTrader please.", "Klives wants the MemeScraper logs from yesterday, and then check KliveRAG." })
+            Assert.NotEmpty(voices);
+
+            // Each phrase with an ordinary word from it, which must survive the round trip whatever happens to the names.
+            foreach (var (phrase, word) in new[] { ("Restart OmniTrader please.", "please"), ("Klives wants the MemeScraper logs from yesterday, and then check KliveRAG.", "yesterday") })
             {
                 var (speech, format) = await client.SynthesizeAsync(phrase, "bm_george", 1.0, "wav");
                 output.WriteLine($"synthesised '{phrase}' as {format}, {speech.Length:N0} bytes, {WavDurationMs(speech)} ms");
+                Assert.True(speech.Length > 1_000, $"only {speech.Length} bytes of speech");
 
                 var clock = Stopwatch.StartNew();
                 var plain = await client.TranscribeAsync(speech, "speech.wav", "audio/wav", "en", null);
@@ -78,9 +88,11 @@ namespace Omnipotent.Tests.KliveLLM
                 long biasedMs = clock.ElapsedMilliseconds;
                 output.WriteLine($"  stt {plainMs} ms: '{plain.Text}' (detailed={plain.Detailed}, no_speech={plain.NoSpeechProbability:0.00})");
                 output.WriteLine($"  stt+vocabulary {biasedMs} ms: '{biased.Text}'");
+                Assert.Contains(word, plain.Text, StringComparison.OrdinalIgnoreCase);
+                Assert.Contains(word, biased.Text, StringComparison.OrdinalIgnoreCase);
             }
 
-            // Silence: what Whisper invents from nothing.
+            // Silence: what Whisper invents from nothing. Only measured: it may answer with nothing or with a phantom.
             var silence = Wav(new byte[16000 * 2]);
             var phantom = await client.TranscribeAsync(silence, "silence.wav", "audio/wav", "en", null);
             output.WriteLine($"silence → '{phantom.Text}', no_speech={phantom.NoSpeechProbability:0.00}");

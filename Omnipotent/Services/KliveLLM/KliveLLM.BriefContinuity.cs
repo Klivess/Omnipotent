@@ -36,9 +36,12 @@ public partial class KliveLLM
     /// No circularity with <see cref="PrefixSurvivalMeter.LifetimeCeiling"/>, which is pinned to the
     /// constant above rather than to this: the measurement bounds the rotation, never the reverse.
     /// </summary>
-    internal static TimeSpan EffectiveBriefIdleLimit()
+    internal static TimeSpan EffectiveBriefIdleLimit() => EffectiveBriefIdleLimit(AIRouterMeasuredPrefixLifetime());
+
+    /// <summary>The limit for a given measured prefix lifetime, null while nothing has measured one.</summary>
+    internal static TimeSpan EffectiveBriefIdleLimit(TimeSpan? measuredLifetime)
     {
-        if (AIRouterMeasuredPrefixLifetime() is not { } measured) return BriefSessionIdleLimit;
+        if (measuredLifetime is not { } measured) return BriefSessionIdleLimit;
         if (measured < MinimumBriefSessionIdleLimit) measured = MinimumBriefSessionIdleLimit;
         return measured < BriefSessionIdleLimit ? measured : BriefSessionIdleLimit;
     }

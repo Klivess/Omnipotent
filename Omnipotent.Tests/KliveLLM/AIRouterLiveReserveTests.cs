@@ -12,25 +12,25 @@ namespace Omnipotent.Tests.KliveLLM
         [Fact]
         public async Task Reserve_HoldsTheLastSlotBackFromBackgroundWork_ButNotFromKlives()
         {
-            var limiter = new AIRouterFairUseLimiter(maxParallelRequests: 3);
+            var clock = new LimiterClock();
+            var limiter = new AIRouterFairUseLimiter(maxParallelRequests: 3, nowUtc: clock.Now, delay: clock.DelayAsync);
             limiter.EngageInteractiveReserve("talk:test", TimeSpan.FromMinutes(5));
             Assert.Equal(1, limiter.Describe().ReservedSlots);
 
             var a = await limiter.AcquireAsync(10, Ticket("demiurge-agent-a", AIRouterWorkClass.Agent));
             var b = await limiter.AcquireAsync(10, Ticket("demiurge-agent-b", AIRouterWorkClass.Agent));
-            var c = limiter.AcquireAsync(10, Ticket("demiurge-agent-c", AIRouterWorkClass.Agent));
-            await Task.Delay(150);
-            Assert.False(c.IsCompleted); // the fleet waits; it does not take the reserved slot
+            var c = clock.Enqueue(limiter, 10, Ticket("demiurge-agent-c", AIRouterWorkClass.Agent));
+            Assert.Empty(clock.Settle()); // the fleet waits; it does not take the reserved slot
 
             var live = await limiter.AcquireAsync(10, Ticket("kliveagent-conv", AIRouterWorkClass.Interactive))
                 .WaitAsync(TimeSpan.FromSeconds(2));
             Assert.Equal(3, limiter.Describe().InFlight);
             live.Dispose();
-            await Task.Delay(150);
-            Assert.False(c.IsCompleted); // the free slot is still the reserved one
+            Assert.Empty(clock.Settle()); // the free slot is still the reserved one
 
             limiter.ReleaseInteractiveReserve("talk:test");
-            var third = await c.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Same(c, Assert.Single(clock.Settle()));
+            var third = await c.Lease;
             Assert.Equal(0, limiter.Describe().ReservedSlots);
 
             third.Dispose();
@@ -74,7 +74,8 @@ namespace Omnipotent.Tests.KliveLLM
         [Fact]
         public async Task Reserve_NeverPreemptsWorkAlreadyInFlight()
         {
-            var limiter = new AIRouterFairUseLimiter(maxParallelRequests: 3);
+            var clock = new LimiterClock();
+            var limiter = new AIRouterFairUseLimiter(maxParallelRequests: 3, nowUtc: clock.Now, delay: clock.DelayAsync);
             var held = new List<AIRouterFairUseLease>();
             for (int i = 0; i < 3; i++)
                 held.Add(await limiter.AcquireAsync(10, Ticket($"demiurge-agent-{i}", AIRouterWorkClass.Agent)));
@@ -82,16 +83,16 @@ namespace Omnipotent.Tests.KliveLLM
             limiter.EngageInteractiveReserve("talk:test", TimeSpan.FromMinutes(5));
             Assert.Equal(3, limiter.Describe().InFlight); // nobody was evicted
 
-            var live = limiter.AcquireAsync(10, Ticket("kliveagent-conv", AIRouterWorkClass.Interactive));
-            var background = limiter.AcquireAsync(10, Ticket("demiurge-agent-x", AIRouterWorkClass.Agent));
+            var live = clock.Enqueue(limiter, 10, Ticket("kliveagent-conv", AIRouterWorkClass.Interactive));
+            var background = clock.Enqueue(limiter, 10, Ticket("demiurge-agent-x", AIRouterWorkClass.Agent));
             held[0].Dispose();
-            var admitted = await live.WaitAsync(TimeSpan.FromSeconds(5));
-            await Task.Delay(150);
-            Assert.False(background.IsCompleted); // the freed slot went to Klives, and the fleet stays at two
+            Assert.Same(live, Assert.Single(clock.Settle())); // the freed slot went to Klives, and the fleet stays at two
 
-            admitted.Dispose();
+            (await live.Lease).Dispose();
+            Assert.Empty(clock.Settle());
             limiter.ReleaseInteractiveReserve("talk:test");
-            (await background.WaitAsync(TimeSpan.FromSeconds(5))).Dispose();
+            Assert.Same(background, Assert.Single(clock.Settle()));
+            (await background.Lease).Dispose();
             held[1].Dispose();
             held[2].Dispose();
         }

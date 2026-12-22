@@ -11,11 +11,15 @@ namespace Omnipotent.Tests.KliveLLM
     /// So it is reproduced here instead. A discrete-event model of the real traffic shape — wakes of
     /// many turns seconds apart, separated by keepalive-length idle gaps, three parallel slots, a
     /// service time that grows when a prefix misses — run twice over an identical trace, once with
-    /// arrival-order dispatch and once with the scheduler. Deterministic: virtual clock, seeded RNG,
-    /// no real waiting.
+    /// arrival-order dispatch and once with the scheduler. Both are the limiter production uses, in Fifo and
+    /// in Enforce, so its evidence gate, ordering and slot reservations are what is being measured.
+    /// Deterministic: virtual clock, seeded RNG, no real waiting.
     /// </summary>
     public class AIRouterSchedulerSimulationTests
     {
+        /// <summary>The default trace under the scheduler. Every run of it is the same, so the tests share one.</summary>
+        private static readonly Lazy<Result> Scheduled = new(() => Simulation.Run(SimulationOptions.Default, AIRouterSchedulerMode.Enforce));
+
         private readonly ITestOutputHelper output;
 
         public AIRouterSchedulerSimulationTests(ITestOutputHelper output) => this.output = output;
@@ -23,8 +27,8 @@ namespace Omnipotent.Tests.KliveLLM
         [Fact]
         public void ArrivalOrderCollapses_TheSchedulerDoesNot()
         {
-            var fifo = Simulation.Run(SimulationOptions.Default, useScheduler: false);
-            var scheduled = Simulation.Run(SimulationOptions.Default, useScheduler: true);
+            var fifo = Simulation.Run(SimulationOptions.Default, AIRouterSchedulerMode.Fifo);
+            var scheduled = Scheduled.Value;
 
             output.WriteLine($"arrival-order : {fifo}");
             output.WriteLine($"scheduler     : {scheduled}");
@@ -52,7 +56,7 @@ namespace Omnipotent.Tests.KliveLLM
         [Fact]
         public void EveryConversationGetsAFairShareAndTheCohortSettles()
         {
-            var result = Simulation.Run(SimulationOptions.Default, useScheduler: true);
+            var result = Scheduled.Value;
 
             output.WriteLine($"K={result.FinalK}, least-served conversation {result.LeastServedConversation} turns " +
                 $"vs mean {result.MeanTurnsPerConversation:0.0}, longest silence {result.LongestSilence:g}");
@@ -83,7 +87,7 @@ namespace Omnipotent.Tests.KliveLLM
             // The common case must not pay for the uncommon one. One conversation on three slots should
             // behave exactly as it did before any of this existed.
             var options = SimulationOptions.Default with { Conversations = 1, Hours = 2 };
-            var solo = Simulation.Run(options, useScheduler: true);
+            var solo = Simulation.Run(options, AIRouterSchedulerMode.Enforce);
 
             output.WriteLine($"single conversation: {solo}");
             Assert.Equal(0, solo.ParkedDispatches);
@@ -162,6 +166,7 @@ namespace Omnipotent.Tests.KliveLLM
         private sealed class Pending
         {
             internal Conversation Conversation = null!;
+            internal LimiterClock.Waiter Request = null!;
             internal DateTime EnqueuedAt;
             internal bool Reusable;   // fixed at ASSEMBLY time, exactly as the real client fixes it
         }
@@ -169,20 +174,35 @@ namespace Omnipotent.Tests.KliveLLM
         private sealed class Slot
         {
             internal Conversation? Occupant;
+            internal AIRouterFairUseLease Lease = null!;
+            internal bool Hit;
             internal DateTime FreeAt = DateTime.MinValue;
-            internal bool WasResident;
         }
 
         private static class Simulation
         {
             private static readonly DateTime Start = new(2026, 9, 14, 0, 0, 0, DateTimeKind.Utc);
+            private const long PromptTokens = 50_000;
 
-            internal static Result Run(SimulationOptions options, bool useScheduler)
+            /// <summary>
+            /// Plays the trace against a real <see cref="AIRouterFairUseLimiter"/>: the conversations queue in it, and
+            /// what it admits, and when, is the only thing that decides the order of dispatch. Nothing here chooses.
+            /// </summary>
+            internal static Result Run(SimulationOptions options, AIRouterSchedulerMode mode)
             {
                 var rng = new Random(20260914);
                 var result = new Result();
+                var clock = new LimiterClock(Start);
                 var meter = new PrefixSurvivalMeter();
-                var scheduler = new AIRouterResidencyScheduler();
+                // The limiter schedules on the curve only once it has this many outcomes, so start as a process that
+                // has been up for a few minutes does. These are first dispatches with no timing: they open that gate
+                // and say nothing about the cache lifetime or the service time.
+                for (int i = 0; i < PrefixSurvivalMeter.MinSamplesToSchedule; i++)
+                    meter.RecordOutcome($"earlier-{i}", null, PromptTokens, 0, wasResident: false,
+                        outsideCohort: false, TimeSpan.Zero, Start);
+                var limiter = new AIRouterFairUseLimiter(options.Slots, AIRouterFairUseLimiter.PolicyMaxRequestsPerMinute,
+                    AIRouterFairUseLimiter.PolicyMaxTokensPerMinute, clock.Now, clock.DelayAsync, meter);
+                limiter.SetMode(mode);
 
                 // The provider's radix cache: when each prefix was last written, and therefore whether
                 // it is still there. Nothing tells us this in production, which is the whole reason the
@@ -203,32 +223,48 @@ namespace Omnipotent.Tests.KliveLLM
                 for (int i = 0; i < slots.Length; i++) slots[i] = new Slot();
                 var queue = new List<Pending>();
 
-                DateTime now = Start;
                 DateTime end = Start.AddHours(options.Hours);
-                int coldInFlight = 0;
                 int lastK = -1;
 
-                while (now < end)
+                // Each change is followed by letting the queue settle, so the requests see one change at a time and
+                // the run does not depend on which thread looked first.
+                void Settle()
                 {
+                    foreach (LimiterClock.Waiter admitted in clock.Settle())
+                    {
+                        Pending pending = queue.Single(p => ReferenceEquals(p.Request, admitted));
+                        queue.Remove(pending);
+                        Slot free = Array.Find(slots, s => s.Occupant == null)
+                            ?? throw new Xunit.Sdk.XunitException("the limiter admitted more requests than it has slots");
+                        Dispatch(pending, free, providerCache, options, clock.UtcNow, result);
+                    }
+                }
+
+                while (clock.UtcNow < end)
+                {
+                    DateTime now = clock.UtcNow;
+                    bool settled = false;
+
                     // 1. Return finished slots.
                     foreach (Slot slot in slots)
                     {
                         if (slot.Occupant == null || slot.FreeAt > now) continue;
                         Conversation done = slot.Occupant;
                         done.InFlight = false;
-                        done.LastCompletedAt = slot.FreeAt;
+                        done.LastCompletedAt = now;
                         result.CompletedTurns++;
                         done.Served++;
-                        if (useScheduler) scheduler.OnRelease(done.Key, slot.FreeAt);
-                        if (!slot.WasResident && coldInFlight > 0) coldInFlight--;
-
                         done.TurnsLeft--;
                         done.ReadyAt = done.TurnsLeft > 0
-                            ? slot.FreeAt + options.ThinkTime
-                            : slot.FreeAt + RandomGap(rng, options);
+                            ? now + options.ThinkTime
+                            : now + RandomGap(rng, options);
                         if (done.TurnsLeft <= 0) done.TurnsLeft = options.TurnsPerWake;
 
                         slot.Occupant = null;
+                        slot.Lease.ReportCacheOutcome(PromptTokens, slot.Hit ? PromptTokens - 1_000 : 0);
+                        slot.Lease.Dispose();
+                        Settle();
+                        settled = true;
                     }
 
                     // 2. Assemble any turn whose conversation is ready. The rotation decision happens
@@ -244,42 +280,27 @@ namespace Omnipotent.Tests.KliveLLM
                             conversation.LastDispatchAt = null; // a fresh prefix: nothing to reuse
                         }
                         conversation.Queued = true;
+                        var ticket = new AIRouterWorkTicket(conversation.Key, AIRouterWorkClass.Agent, AIRouterSlotIntent.Turn);
+                        LimiterClock.Waiter request = clock.Enqueue(limiter, PromptTokens, ticket);
                         queue.Add(new Pending
                         {
                             Conversation = conversation,
-                            EnqueuedAt = now,
+                            Request = request,
+                            EnqueuedAt = clock.UtcNow,
                             Reusable = conversation.LastDispatchAt.HasValue,
                         });
+                        Settle();
+                        settled = true;
                     }
 
-                    // 3. Dispatch into free slots.
-                    if (useScheduler)
-                        scheduler.Maintain(now, meter.EffectiveLifetime(), meter.WarmServiceTime(),
-                            meter.NonResidentSlotShare(), options.Slots,
-                            queue.Select(q => q.Conversation.Key));
+                    // 3. Whatever only the passing of time allows: a reservation or a residency that ran out.
+                    if (!settled) Settle();
 
-                    while (queue.Count > 0)
-                    {
-                        Slot? free = Array.Find(slots, s => s.Occupant == null);
-                        if (free == null) break;
+                    int k = limiter.Describe().WarmCohortSize;
+                    if (lastK >= 0 && k != lastK) result.CohortChanges++;
+                    lastK = k;
 
-                        Pending? pick = useScheduler
-                            ? PickScheduled(queue, scheduler, meter, now, coldInFlight)
-                            : queue[0];
-                        if (pick == null) break;
-
-                        queue.Remove(pick);
-                        Dispatch(pick, free, scheduler, meter, providerCache, options, now, useScheduler,
-                            result, ref coldInFlight);
-                    }
-
-                    if (useScheduler)
-                    {
-                        if (lastK >= 0 && scheduler.K != lastK) result.CohortChanges++;
-                        lastK = scheduler.K;
-                    }
-
-                    now = NextInstant(now, end, slots, queue, conversations, useScheduler, scheduler, meter);
+                    clock.MoveTo(NextInstant(clock, end, slots, conversations));
                 }
 
                 result.LeastServedConversation = int.MaxValue;
@@ -292,7 +313,7 @@ namespace Omnipotent.Tests.KliveLLM
                         result.LeastServedConversation = conversation.Served;
                 }
                 result.MeanTurnsPerConversation = (double)result.CompletedTurns / conversations.Count;
-                result.FinalK = useScheduler ? scheduler.K : options.Conversations;
+                result.FinalK = limiter.Describe().WarmCohortSize;
                 var curve = meter.Describe();
                 result.Curve = $"T_eff={curve.Lifetime.TotalSeconds:0}s ({curve.LifetimeSource}), " +
                     $"S_warm={curve.WarmServiceTime.TotalSeconds:0}s, S_cold={curve.ColdServiceTime.TotalSeconds:0}s, " +
@@ -300,41 +321,11 @@ namespace Omnipotent.Tests.KliveLLM
                 return result;
             }
 
-            private static Pending? PickScheduled(List<Pending> queue, AIRouterResidencyScheduler scheduler,
-                PrefixSurvivalMeter meter, DateTime now, int coldInFlight)
-            {
-                TimeSpan lifetime = meter.EffectiveLifetime();
-                TimeSpan warmService = meter.WarmServiceTime();
-
-                Pending? best = null;
-                DateTime bestDeadline = DateTime.MaxValue;
-                foreach (Pending candidate in queue)
-                {
-                    var ticket = new AIRouterWorkTicket(candidate.Conversation.Key,
-                        AIRouterWorkClass.Agent, AIRouterSlotIntent.Turn);
-                    DateTime deadline = scheduler.Deadline(ticket, candidate.EnqueuedAt, lifetime);
-                    bool pastDeadline = now >= deadline;
-                    if (!scheduler.MayDispatch(ticket, now, pastDeadline, coldInFlight, 0, warmService, out _))
-                        continue;
-                    if (best != null && deadline >= bestDeadline) continue;
-                    best = candidate;
-                    bestDeadline = deadline;
-                }
-                return best;
-            }
-
-            private static void Dispatch(Pending pending, Slot slot, AIRouterResidencyScheduler scheduler,
-                PrefixSurvivalMeter meter, Dictionary<string, DateTime> providerCache,
-                SimulationOptions options, DateTime now, bool useScheduler, Result result, ref int coldInFlight)
+            private static void Dispatch(Pending pending, Slot slot, Dictionary<string, DateTime> providerCache,
+                SimulationOptions options, DateTime now, Result result)
             {
                 Conversation conversation = pending.Conversation;
                 string key = conversation.Key;
-                var ticket = new AIRouterWorkTicket(key, AIRouterWorkClass.Agent, AIRouterSlotIntent.Turn);
-
-                bool wasResident = useScheduler && scheduler.IsResident(key);
-                TimeSpan? gap = pending.Reusable && conversation.LastDispatchAt is { } last
-                    ? now - last
-                    : null;
 
                 bool providerHasIt = providerCache.TryGetValue(key, out DateTime writtenAt)
                     && now - writtenAt <= options.ProviderCacheLifetime;
@@ -344,21 +335,10 @@ namespace Omnipotent.Tests.KliveLLM
                 {
                     result.ReusableSamples++;
                     if (hit) result.ReusableHits++;
-                    else if (gap is { } g && g < Omnipotent.Services.KliveLLM.KliveLLM.BriefSessionIdleLimit)
+                    else if (now - conversation.LastDispatchAt < Omnipotent.Services.KliveLLM.KliveLLM.BriefSessionIdleLimit)
                         result.DeadZoneDispatches++;
                 }
                 if (now - pending.EnqueuedAt > TimeSpan.FromSeconds(5)) result.ParkedDispatches++;
-
-                TimeSpan service = hit ? options.BaseService : options.BaseService + options.PrefillPenalty;
-
-                if (useScheduler)
-                {
-                    bool pastDeadline = now >= scheduler.Deadline(ticket, pending.EnqueuedAt, meter.EffectiveLifetime());
-                    scheduler.OnDispatch(ticket, now, pastDeadline);
-                    if (!wasResident) coldInFlight++;
-                }
-                meter.RecordOutcome(key, gap, promptTokens: 50_000, cachedTokens: hit ? 49_000 : 0,
-                    wasResident: wasResident, outsideCohort: false, slotOccupancy: service, nowUtc: now);
 
                 providerCache[key] = now;
                 conversation.LastDispatchAt = now;
@@ -366,31 +346,24 @@ namespace Omnipotent.Tests.KliveLLM
                 conversation.InFlight = true;
 
                 slot.Occupant = conversation;
-                slot.WasResident = wasResident;
-                slot.FreeAt = now + service;
+                slot.Lease = pending.Request.Lease.GetAwaiter().GetResult();
+                slot.Hit = hit;
+                slot.FreeAt = now + (hit ? options.BaseService : options.BaseService + options.PrefillPenalty);
             }
 
-            private static DateTime NextInstant(DateTime now, DateTime end, Slot[] slots, List<Pending> queue,
-                List<Conversation> conversations, bool useScheduler,
-                AIRouterResidencyScheduler scheduler, PrefixSurvivalMeter meter)
+            private static DateTime NextInstant(LimiterClock clock, DateTime end, Slot[] slots, List<Conversation> conversations)
             {
+                DateTime now = clock.UtcNow;
                 DateTime next = end;
                 foreach (Slot slot in slots)
-                    if (slot.Occupant != null && slot.FreeAt > now && slot.FreeAt < next) next = slot.FreeAt;
+                    if (slot.Occupant != null && slot.FreeAt < next) next = slot.FreeAt;
                 // The moment a conversation next wants a turn. Without this the clock skips straight
                 // over every think-time and idle gap, which silently turns the whole model into noise.
                 foreach (Conversation conversation in conversations)
-                    if (!conversation.Queued && !conversation.InFlight
-                        && conversation.ReadyAt > now && conversation.ReadyAt < next) next = conversation.ReadyAt;
-                foreach (Pending pending in queue)
-                {
-                    if (!useScheduler) continue;
-                    var ticket = new AIRouterWorkTicket(pending.Conversation.Key,
-                        AIRouterWorkClass.Agent, AIRouterSlotIntent.Turn);
-                    DateTime deadline = scheduler.Deadline(ticket, pending.EnqueuedAt, meter.EffectiveLifetime());
-                    if (deadline > now && deadline < next) next = deadline;
-                }
-                return next > now ? next : now.AddSeconds(1);
+                    if (!conversation.Queued && !conversation.InFlight && conversation.ReadyAt < next) next = conversation.ReadyAt;
+                // And the moment the limiter would look at its queue again by itself.
+                if (clock.NextLookAt is { } look && look < next) next = look;
+                return next > now ? next : now.AddMilliseconds(1);
             }
 
             private static TimeSpan RandomGap(Random rng, SimulationOptions options)
