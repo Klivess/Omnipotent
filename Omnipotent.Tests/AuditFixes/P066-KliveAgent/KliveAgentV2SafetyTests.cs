@@ -223,6 +223,24 @@ public sealed class KliveAgentV2SafetyTests
     [InlineData("Ask Klives if he wants to delete the old videos", "check the videos")]
     [InlineData("Prepare a draft reply to the landlord for Klives to look over", "help me with the landlord")]
     [InlineData("Order the results by date and give Klives the top five", "top five please")]
+    [InlineData("Send a GET request to the OmniTrader health endpoint and report", "is omnitrader up?")]
+    [InlineData("Send a request to the KliveAPI health route and note the status", "is the site up?")]
+    [InlineData("Send a query to OmniTrader and note the answer", "is omnitrader up?")]
+    [InlineData("Retry the upload and post the result to the log", "keep the upload going")]
+    [InlineData("Transfer the results into a table for Klives", "table please")]
+    [InlineData("Remove duplicates from the results and report", "check the feed")]
+    [InlineData("Email the link to the report to Klives", "weekly report please")]
+    [InlineData("Reply with a link to the dashboard", "is the site up?")]
+    [InlineData("Wire 3 sensors to the board in the diagram and show Klives", "draw the diagram")]
+    [InlineData("Use call_route with method POST and path /omniblox/game/build", "build the game tonight")]
+    [InlineData("POST http://127.0.0.1:5000/omniblox/game/build and report the result", "build the game tonight")]
+    [InlineData("Call /omnitrader/orders and note any that failed", "check orders")]
+    [InlineData("Check how fast POST /klivemail/send is and report its p95", "why is mail slow?")]
+    [InlineData("If POST /klivemail/send is still slow, tell Klives", "why is mail slow?")]
+    [InlineData("Read the queue. Do not call POST /KliveCloud/DeleteItem.", "check the queue")]
+    [InlineData("Use omnitrader_research op=paper_get id=3 and summarise it for Klives", "read that paper")]
+    [InlineData("Use omnitrader_lab op=backtest with strategy X and report", "test strategy X")]
+    [InlineData("Use service_op omnitrader op=orders and note any that failed", "check orders")]
     public void AReadOnlyFollowUp_IsScheduled(string instruction, string goal) =>
         Assert.Equal(PolicyDecision.Allowed, V2ToolRunner.ForScheduledInstruction(instruction, goal));
 
@@ -250,12 +268,66 @@ public sealed class KliveAgentV2SafetyTests
     [InlineData("Say hello in the general channel", "message someone")]
     [InlineData("Post on Tumblr", "message someone")]
     [InlineData("Use KliveBot to message Bob on Discord", "message someone")]
+    [InlineData("Email it to Bob", "message someone")]
+    [InlineData("Email it to bob@example.com", "message someone")]
+    [InlineData("email this to bob@example.com", "message someone")]
+    [InlineData("Email it to the landlord", "message someone")]
+    [InlineData("Email the report to Bob", "message someone")]
+    [InlineData("message it to Bob", "message someone")]
+    [InlineData("First check the page. Then email it to the landlord", "message someone")]
+    [InlineData("Reply saying yes to the landlord", "message someone")]
+    [InlineData("Post this to the server", "message someone")]
+    [InlineData("Send a message to the gaming server", "message someone")]
+    [InlineData("Send a request to the landlord", "message someone")]
+    [InlineData("wire 500 pounds to Bob", "spend or move money")]
+    [InlineData("Wire the money to Bob", "spend or move money")]
+    [InlineData("Transfer the money to account number 12345678", "spend or move money")]
+    [InlineData("Remove the rows from the trades database", "delete data")]
+    [InlineData("Call POST /KliveCloud/DeleteItem with {\"path\":\"X\"}", "delete data")]
+    [InlineData("Use call_route with method POST and path /KliveCloud/DeleteItem", "delete data")]
+    [InlineData("call_route {\"method\":\"POST\",\"path\":\"/KliveCloud/DeleteItem\"}", "delete data")]
+    [InlineData("call_route {\"path\":\"/KliveCloud/DeleteItem\",\"method\":\"POST\"}", "delete data")]
+    [InlineData("method: POST, path: /KliveCloud/DeleteItem", "delete data")]
+    [InlineData("Call /KliveCloud/DeleteItem with path X", "delete data")]
+    [InlineData("Check the disk, then POST /KliveCloud/DeleteItem", "delete data")]
+    [InlineData("Check the disk with POST /KliveCloud/DeleteItem", "delete data")]
+    [InlineData("Use call_route POST /klivemail/messages/bulk-delete with ids 1,2", "delete data")]
+    [InlineData("Use call_route DELETE /omniblox/games/7", "delete data")]
+    [InlineData("POST /api/omnitrader/firm/order with {\"symbol\":\"BTC\",\"qty\":1}", "spend or move money")]
+    [InlineData("Use call_route POST /klivemail/send with {\"to\":\"bob@x.com\"}", "message someone")]
+    [InlineData("Send a POST request to https://example.com/hook with the result", "message someone")]
+    [InlineData("Use service_op omnitrader op=close_position id=3", "spend or move money")]
+    [InlineData("omnitrader op=close_position id=3", "spend or move money")]
+    [InlineData("service_op {\"service\":\"omnitrader\",\"op\":\"close_position\"}", "spend or move money")]
     public void AnActionNobodyAskedFor_IsHeld(string instruction, string what)
     {
         var decision = V2ToolRunner.ForScheduledInstruction(instruction, "look into this for me");
         Assert.Equal(PolicyVerdict.Hold, decision.Verdict);
         Assert.Contains(what, decision.Reason);
         Assert.Equal(PolicyDecision.Allowed, V2ToolRunner.ForScheduledInstruction(instruction, instruction));
+    }
+
+    [Fact]
+    public void ARouteInAScheduledInstruction_CountsAsTheLiveCatalogClassesIt()
+    {
+        static RouteEntry Route(string method, string path, ActionSafety safety) => new(path, method, "http", "", "", "", "", "",
+            Omnipotent.Profiles.Permissions.PermissionTier.Act, false, safety, Array.Empty<RouteParameter>(), false, null, null, null, null, null);
+        var catalog = new OmniCatalog(new[]
+        {
+            Route("POST", "/omnitrader/deployments/start", ActionSafety.Money),
+            Route("POST", "/omniblox/orders/sort", ActionSafety.Write),
+            Route("GET", "/klivemail/send", ActionSafety.Read),
+            Route("POST", "/omnigram/share", ActionSafety.Messaging),
+        }, Array.Empty<ServiceEntry>(), Array.Empty<System.Reflection.Assembly>());
+        PolicyVerdict Schedule(string instruction, string goal = "look into this for me") => V2ToolRunner.ForScheduledInstruction(instruction, goal, catalog).Verdict;
+
+        // Its class comes from its permission, which the path's words don't show.
+        Assert.Equal(PolicyVerdict.Hold, Schedule("Call POST /omnitrader/deployments/start?id=3"));
+        Assert.Equal(PolicyVerdict.Allow, Schedule("Call POST /omnitrader/deployments/start?id=3", "Call POST /omnitrader/deployments/start?id=3 in an hour"));
+        Assert.Equal(PolicyVerdict.Allow, Schedule("Call POST /omniblox/orders/sort and report"));
+        // Named without a method, it is the one the route has.
+        Assert.Equal(PolicyVerdict.Hold, Schedule("Call /omnigram/share"));
+        Assert.Equal(PolicyVerdict.Allow, Schedule("Call /klivemail/send and note the status"));
     }
 
     [Fact]

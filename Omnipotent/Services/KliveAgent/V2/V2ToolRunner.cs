@@ -437,21 +437,21 @@ internal sealed class V2ToolRunner
         "search_knowledge", "read_knowledge_doc", "read_file", "list_directory", "grep", "find_files", "list_data_directory", "read_data_file", "get_global_path",
     };
 
-    private Task<ToolOutcome> AgentToolAsync(JObject a, Stopwatch timer)
+    private async Task<ToolOutcome> AgentToolAsync(JObject a, Stopwatch timer)
     {
         string name = S(a, "name") ?? "";
         if (!V2Tools.AgentToolNames.Contains(name))
-            return Task.FromResult(new ToolOutcome(false, $"agent_tool has no helper \"{name}\". Helpers: {string.Join(", ", V2Tools.AgentToolNames)}.", 0));
+            return new ToolOutcome(false, $"agent_tool has no helper \"{name}\". Helpers: {string.Join(", ", V2Tools.AgentToolNames)}.", 0);
         var args = a["args"] as JObject ?? new JObject();
         var decision = name switch
         {
             "notify_klives" => PolicyDecision.Allowed,   // messages Klives himself, who is always named
-            "schedule_task" => ForScheduledInstruction(S(args, "instruction") ?? "", goal()),
+            "schedule_task" => ForScheduledInstruction(S(args, "instruction") ?? "", goal(), runtime == null ? null : await runtime.GetCatalogAsync(cancellationToken)),
             "cancel_scheduled_task" => ForCancelling(S(args, "id") ?? "", agent?.Scheduler?.ListActive(), conversationId, goal()),
             _ when ReadOnlyHelpers.Contains(name) => PolicyDecision.Allowed,
             _ => ActionPolicy.ForOperation("agent_tool", name, mutating: true, destructive: false, goal()),
         };
-        return Stopped(decision, timer) is { } stopped ? Task.FromResult(stopped) : NativeAsync(name, args, timer);
+        return Stopped(decision, timer) is { } stopped ? stopped : await NativeAsync(name, args, timer);
     }
 
     private static readonly Regex AsksToCancel = new(@"\b(cancel\w*|unschedul\w*|reschedul\w*|forget\w*|stop\w*|mov\w*|chang\w*|replac\w*|updat\w*|correct\w*|postpon\w*|tid(y|ied|ying))\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
@@ -493,14 +493,14 @@ internal sealed class V2ToolRunner
     /// <summary>
     /// A scheduled instruction becomes the request of the run that fires it, so its own words would approve
     /// whatever it asks for. It may only carry a delete, a payment or a message the current request asked for,
-    /// and passes the same command checks as shell and C#.
+    /// passes the same command checks as shell and C#, and a route or operation it names counts as what that call does.
     /// </summary>
-    internal static PolicyDecision ForScheduledInstruction(string instruction, string goal)
+    internal static PolicyDecision ForScheduledInstruction(string instruction, string goal, OmniCatalog? catalog = null)
     {
         foreach (var check in new[] { ActionPolicy.ForShell(instruction, goal), ActionPolicy.ForScript(instruction, goal) })
             if (check.Verdict != PolicyVerdict.Allow) return check;
-        var later = V2ScheduledInstruction.Read(instruction);
-        var now = V2ScheduledInstruction.Read(goal);
+        var later = V2ScheduledInstruction.Read(instruction) | V2ScheduledInstruction.ReadCalls(instruction, catalog);
+        var now = V2ScheduledInstruction.Read(goal) | V2ScheduledInstruction.ReadCalls(goal, catalog);
         foreach (var (action, safety, what) in new[]
                  {
                      (InstructedActions.Delete, ActionSafety.Destructive, "delete data"),
