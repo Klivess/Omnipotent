@@ -182,17 +182,50 @@ namespace Omnipotent.Data_Handling
             /// the payload (60s floor, then ~1s per 4MB, capped at an hour).
             /// </summary>
             public CancellationTokenSource deadline = new(TimeSpan.FromSeconds(60));
+            public TimeSpan budget = TimeSpan.FromSeconds(60);
 
             public void ExtendDeadlineForPayload(long payloadBytes)
             {
                 if (payloadBytes <= 0) return;
                 double seconds = 60 + (payloadBytes / (4.0 * 1024 * 1024));
-                deadline.CancelAfter(TimeSpan.FromSeconds(Math.Min(seconds, 3600)));
+                budget = TimeSpan.FromSeconds(Math.Min(seconds, 3600));
+                deadline.CancelAfter(budget);
             }
         }
 
+        /// <summary>One gate per file, kept only while an operation on that file is queued or
+        /// running, so the map does not grow by one entry for every path ever touched.</summary>
+        private sealed class PathLock
+        {
+            public readonly SemaphoreSlim Gate = new(1, 1);
+            public int Users;
+        }
+
         private readonly Channel<FileOperation> _queue = Channel.CreateUnbounded<FileOperation>();
-        private readonly ConcurrentDictionary<string, SemaphoreSlim> _fileLocks = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, PathLock> _fileLocks = new(StringComparer.OrdinalIgnoreCase);
+
+        // Relative and full spellings of one file must share a gate.
+        private static string LockKey(string path)
+        {
+            try { return Path.GetFullPath(path); }
+            catch { return path; }
+        }
+
+        /// <summary>
+        /// Errors a retry cannot fix: the file or folder is missing, the path is invalid, or the
+        /// disk is full. Retrying those only filled the log every 100 ms and held the file's gate
+        /// until the deadline. Anything else (a sharing or lock violation from another process)
+        /// may clear, so it is retried.
+        /// </summary>
+        internal static bool IsPermanentIOFailure(IOException exception)
+        {
+            if (exception is FileNotFoundException or DirectoryNotFoundException
+                or PathTooLongException or DriveNotFoundException or EndOfStreamException)
+                return true;
+            int code = exception.HResult & 0xFFFF;
+            return code is 39 /* ERROR_HANDLE_DISK_FULL */ or 112 /* ERROR_DISK_FULL */
+                or 123 /* ERROR_INVALID_NAME */ or 161 /* ERROR_BAD_PATHNAME */;
+        }
 
         // This method processes operations concurrently per file, but sequentially for the same file.
         protected override async void ServiceMain()
@@ -226,14 +259,23 @@ namespace Omnipotent.Data_Handling
                 return;
             }
 
-            var fileLock = _fileLocks.GetOrAdd(task.path, _ => new SemaphoreSlim(1, 1));
-            using var operationCancellation = CancellationTokenSource.CreateLinkedTokenSource(
-                cancellationToken.Token, task.deadline.Token);
-            var operationToken = operationCancellation.Token;
+            string lockKey = LockKey(task.path);
+            PathLock pathLock;
+            lock (_fileLocks)
+            {
+                if (_fileLocks.TryGetValue(lockKey, out var existing)) pathLock = existing;
+                else _fileLocks[lockKey] = pathLock = new PathLock();
+                pathLock.Users++;
+            }
+            var fileLock = pathLock.Gate;
             bool lockAcquired = false;
+            IOException? lastRetriedFailure = null;
 
             try
             {
+                using var operationCancellation = CancellationTokenSource.CreateLinkedTokenSource(
+                    cancellationToken.Token, task.deadline.Token);
+                var operationToken = operationCancellation.Token;
                 await fileLock.WaitAsync(operationToken);
                 lockAcquired = true;
                 bool success = false;
@@ -245,6 +287,9 @@ namespace Omnipotent.Data_Handling
                         {
                             await WriteTextAtomicallyAsync(
                                 task.path, task.content ?? string.Empty, operationToken);
+                            // Bumped where the write lands, before the caller resumes, so responses
+                            // cached from the old contents are dropped even if the caller gave up.
+                            CacheDeps.Bump(FileKey(task.path));
                             task.result.TrySetResult("Successful");
                         }
                         else if (task.operation == ReadWrite.Read)
@@ -259,22 +304,26 @@ namespace Omnipotent.Data_Handling
                         else if (task.operation == ReadWrite.AppendToFile)
                         {
                             await File.AppendAllTextAsync(task.path, task.content, operationToken);
+                            CacheDeps.Bump(FileKey(task.path));
                             task.result.TrySetResult("Successful");
                         }
                         else if (task.operation == ReadWrite.DeleteFile)
                         {
                             if (File.Exists(task.path)) File.Delete(task.path);
+                            CacheDeps.Bump(FileKey(task.path));
                             task.result.TrySetResult("Successful");
                         }
                         else if (task.operation == ReadWrite.DeleteDirectory)
                         {
                             if (Directory.Exists(task.path)) Directory.Delete(task.path, true);
+                            CacheDeps.Bump(FileKey(task.path));
                             task.result.TrySetResult("Successful");
                         }
                         else if (task.operation == ReadWrite.WriteBytes)
                         {
                             await WriteBytesAtomicallyAsync(
                                 task.path, task.bytes ?? Array.Empty<byte>(), operationToken);
+                            CacheDeps.Bump(FileKey(task.path));
                             task.result.TrySetResult("Successful");
                         }
                         else if (task.operation == ReadWrite.ReadBytes)
@@ -283,11 +332,18 @@ namespace Omnipotent.Data_Handling
                         }
                         success = true;
                     }
-                    catch (IOException exception)
+                    catch (IOException exception) when (IsPermanentIOFailure(exception))
                     {
                         await ServiceLogError(exception);
-                        // Original logic was an infinite retry loop.
-                        // We wait a bit before retrying to avoid CPU spinning.
+                        task.result.TrySetException(exception);
+                        task.resultBytes?.TrySetException(exception);
+                        return;
+                    }
+                    catch (IOException exception)
+                    {
+                        // Logged once per operation, not on every 100 ms retry.
+                        if (lastRetriedFailure == null) await ServiceLogError(exception);
+                        lastRetriedFailure = exception;
                         await Task.Delay(100, operationToken);
                     }
                     catch (OperationCanceledException) when (operationToken.IsCancellationRequested)
@@ -310,7 +366,8 @@ namespace Omnipotent.Data_Handling
             catch (OperationCanceledException)
             {
                 Exception failure = task.deadline.IsCancellationRequested
-                    ? new TimeoutException($"File operation timed out after 60 seconds: {task.path}")
+                    ? new TimeoutException($"File operation timed out after {task.budget.TotalSeconds:0} seconds: {task.path}"
+                        + (lastRetriedFailure != null ? " (last error: " + lastRetriedFailure.Message + ")" : ""), lastRetriedFailure)
                     : new OperationCanceledException("Data service stopped before the file operation completed.");
                 task.result.TrySetException(failure);
                 task.resultBytes?.TrySetException(failure);
@@ -318,6 +375,10 @@ namespace Omnipotent.Data_Handling
             finally
             {
                 if (lockAcquired) fileLock.Release();
+                lock (_fileLocks)
+                {
+                    if (--pathLock.Users == 0) _fileLocks.Remove(lockKey);
+                }
                 task.deadline.Dispose();
             }
         }
@@ -358,27 +419,32 @@ namespace Omnipotent.Data_Handling
             return fileOperation;
         }
 
+        // The worker bumps the file's version when the write lands, but it runs outside the caller's
+        // execution context. Bumping here as well marks the caller's response fill as having
+        // written, so a GET with a hidden write is never cached, even if the write failed.
+        private static async Task AwaitWrite(string path, Task operation)
+        {
+            try { await operation; }
+            finally { CacheDeps.Bump(FileKey(path)); }
+        }
+
         public async Task WriteToFile(string path, string content, bool requeueIfFailed = true)
         {
-            await CreateNewOperation(path, ReadWrite.Write, content).result.Task;
-            CacheDeps.Bump(FileKey(path));
+            await AwaitWrite(path, CreateNewOperation(path, ReadWrite.Write, content).result.Task);
         }
         public async Task WriteBytesToFile(string path, byte[] content, bool requeueIfFailed = true)
         {
-            await CreateNewByteOperation(path, ReadWrite.WriteBytes, content).result.Task;
-            CacheDeps.Bump(FileKey(path));
+            await AwaitWrite(path, CreateNewByteOperation(path, ReadWrite.WriteBytes, content).result.Task);
         }
 
         public async Task DeleteFile(string path, bool requeueIfFailed = true)
         {
-            await CreateNewOperation(path, ReadWrite.DeleteFile).result.Task;
-            CacheDeps.Bump(FileKey(path));
+            await AwaitWrite(path, CreateNewOperation(path, ReadWrite.DeleteFile).result.Task);
         }
 
         public async Task DeleteDirectory(string path, bool requeueIfFailed = true)
         {
-            await CreateNewOperation(path, ReadWrite.DeleteDirectory).result.Task;
-            CacheDeps.Bump(FileKey(path));
+            await AwaitWrite(path, CreateNewOperation(path, ReadWrite.DeleteDirectory).result.Task);
         }
 
         public async Task CreateDirectory(string path, bool requeueIfFailed = true)
@@ -386,17 +452,20 @@ namespace Omnipotent.Data_Handling
             await CreateNewOperation(path, ReadWrite.CreateDirectory).result.Task.WaitAsync(TimeSpan.FromSeconds(60));
         }
 
+        // The caller waits past the operation's own deadline, which grows with the payload: a flat
+        // 60 s here reported large writes as failed while they still landed afterwards.
+        private static Task<string> AwaitPastDeadline(FileOperation operation)
+            => operation.result.Task.WaitAsync(operation.budget + TimeSpan.FromSeconds(30));
+
         public async Task AppendContentToFile(string path, string content, bool requeueIfFailed = true)
         {
-            await CreateNewOperation(path, ReadWrite.AppendToFile, content).result.Task.WaitAsync(TimeSpan.FromSeconds(60));
-            CacheDeps.Bump(FileKey(path));
+            await AwaitWrite(path, AwaitPastDeadline(CreateNewOperation(path, ReadWrite.AppendToFile, content)));
         }
 
         public async Task SerialiseObjectToFile(string path, object data, bool requeueIfFailed = true)
         {
             string serialisedData = JsonConvert.SerializeObject(data, settings: new JsonSerializerSettings() { ReferenceLoopHandling = ReferenceLoopHandling.Ignore });
-            await CreateNewOperation(path, ReadWrite.Write, serialisedData).result.Task.WaitAsync(TimeSpan.FromSeconds(60));
-            CacheDeps.Bump(FileKey(path));
+            await AwaitWrite(path, AwaitPastDeadline(CreateNewOperation(path, ReadWrite.Write, serialisedData)));
         }
 
         public async Task<string> ReadDataFromFile(string path, bool NonQueued = false)

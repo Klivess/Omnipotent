@@ -10,11 +10,11 @@ namespace Omnipotent.Data_Handling
     {
         public static string GenerateRandomLengthOfNumbers(int length)
         {
-            Random rnd = new Random();
             StringBuilder sb = new StringBuilder();
             for (int i = 0; i < length; i++)
             {
-                sb.Append(rnd.Next(0, 9));
+                // Upper bound is exclusive: 10 gives every digit 0-9.
+                sb.Append(System.Security.Cryptography.RandomNumberGenerator.GetInt32(0, 10));
             }
             return sb.ToString();
         }

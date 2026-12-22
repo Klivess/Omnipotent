@@ -66,12 +66,23 @@ namespace Omnipotent.Profiles.Credentials
         /// Detects a regenerated key. <see cref="AtomicSecretRootKey"/> only reports a <i>corrupt</i>
         /// key; a deleted key file is silently recreated, which would orphan every stored lookup. A
         /// small check value written beside the key makes that case visible too.
+        /// <para>The stale state is kept in a marker file beside the check, not only in memory:
+        /// the check is rewritten to the new key at once, so without the marker a restart before
+        /// every profile had signed in again would lose the PBKDF2 fallback, and each profile still
+        /// holding an old-key lookup could never sign in.</para>
         /// </summary>
         public void VerifyKeyCheck(string checkFilePath)
         {
             string current = Convert.ToHexString(HMACSHA256.HashData(Key(), Encoding.UTF8.GetBytes("km-lookup-check-v1")));
+            string staleMarkerPath = checkFilePath + ".stale";
             try
             {
+                if (File.Exists(staleMarkerPath))
+                {
+                    // With no lookups left there is nothing an old key could have made.
+                    if (hasLookups()) LookupsStale = true;
+                    else File.Delete(staleMarkerPath);
+                }
                 if (File.Exists(checkFilePath))
                 {
                     string stored = File.ReadAllText(checkFilePath).Trim();
@@ -87,11 +98,29 @@ namespace Omnipotent.Profiles.Credentials
                     // Lookups exist but no check was ever written: be conservative.
                     LookupsStale = true;
                 }
-                File.WriteAllText(checkFilePath, current);
+                // The marker goes down before the check moves to the new key, so a crash between
+                // the two still leaves the stale state recorded.
+                if (LookupsStale && !File.Exists(staleMarkerPath))
+                    WriteSmallFileAtomically(staleMarkerPath, DateTime.UtcNow.ToString("O"));
+                WriteSmallFileAtomically(checkFilePath, current);
             }
             catch (Exception ex)
             {
                 log("KMProfiles: could not verify the credential lookup key check: " + ex.Message);
+            }
+        }
+
+        private static void WriteSmallFileAtomically(string path, string content)
+        {
+            string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                File.WriteAllText(temp, content);
+                File.Move(temp, path, overwrite: true);
+            }
+            finally
+            {
+                try { if (File.Exists(temp)) File.Delete(temp); } catch { }
             }
         }
 
