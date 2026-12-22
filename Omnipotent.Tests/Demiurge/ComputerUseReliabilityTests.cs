@@ -35,13 +35,12 @@ namespace Omnipotent.Tests.Demiurge
         /// <summary>
         /// The test that would have caught the outage: the real browser-service.py, spoken to by the
         /// real client. Until October 2026 the client streamed a chunked body and the service
-        /// answered every single /run with 400. Skips silently where Python is not installed.
+        /// answered every single /run with 400. Reported as skipped where Python is not installed.
         /// </summary>
-        [Fact]
+        [PythonFact]
         public async Task RealBrowserService_AcceptsTheClientsRequests_AndChunkedBodies()
         {
-            string? python = FindPython();
-            if (python == null) return;
+            string python = PythonFactAttribute.Interpreter;
             string directory = Path.Combine(Path.GetTempPath(), "klive-svc-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(directory);
             string stub = Path.Combine(directory, "stub_helper.py");
@@ -778,23 +777,6 @@ namespace Omnipotent.Tests.Demiurge
             int port = ((IPEndPoint)probe.LocalEndpoint).Port;
             probe.Stop();
             return port;
-        }
-
-        private static string? FindPython()
-        {
-            foreach (string candidate in new[] { "python3", "python" })
-            {
-                try
-                {
-                    using var probe = Process.Start(new ProcessStartInfo(candidate, "-c \"import http.server\"")
-                    {
-                        UseShellExecute = false, RedirectStandardError = true, RedirectStandardOutput = true, CreateNoWindow = true,
-                    });
-                    if (probe != null && probe.WaitForExit(15000) && probe.ExitCode == 0) return candidate;
-                }
-                catch { }
-            }
-            return null;
         }
 
         /// <summary>The in-container browser helper, answered per mode with canned JSON.</summary>

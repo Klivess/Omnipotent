@@ -94,12 +94,22 @@ namespace Omnipotent.Tests.Demiurge
         }
     }
 
-    public class ContainerRegistryTests
+    public class ContainerRegistryTests : IDisposable
     {
+        private readonly string folder = Path.Combine(Path.GetTempPath(), "container-registry-" + Guid.NewGuid().ToString("N"));
+
+        private ContainerRegistry NewRegistry() => new(_ => { }, Path.Combine(folder, "containers.json"));
+
+        public void Dispose()
+        {
+            try { if (Directory.Exists(folder)) Directory.Delete(folder, recursive: true); } catch { }
+            GC.SuppressFinalize(this);
+        }
+
         [Fact]
         public void ResolveForAgent_PrefersOwnContainerThenShared()
         {
-            var reg = new ContainerRegistry(_ => { });
+            var reg = NewRegistry();
             string pid = "test_" + Guid.NewGuid().ToString("N");
             reg.Add(new DesktopContainerRecord { ContainerID = "shared1", StewardID = pid, AgentID = null, VncHostPort = 5901 });
             reg.Add(new DesktopContainerRecord { ContainerID = "ownA", StewardID = pid, AgentID = "agentA", VncHostPort = 5902 });
@@ -111,7 +121,7 @@ namespace Omnipotent.Tests.Demiurge
         [Fact]
         public void LostContainers_AreExcludedFromResolution()
         {
-            var reg = new ContainerRegistry(_ => { });
+            var reg = NewRegistry();
             string pid = "test_" + Guid.NewGuid().ToString("N");
             var rec = new DesktopContainerRecord { ContainerID = "ownA", StewardID = pid, AgentID = "agentA", VncHostPort = 5902, Lost = true };
             reg.Add(rec);
@@ -121,7 +131,7 @@ namespace Omnipotent.Tests.Demiurge
         [Fact]
         public void Add_IsIdempotentForAReconciledContainer()
         {
-            var reg = new ContainerRegistry(_ => { });
+            var reg = NewRegistry();
             string pid = "test_" + Guid.NewGuid().ToString("N");
             string containerID = "container_" + Guid.NewGuid().ToString("N");
             reg.Add(new DesktopContainerRecord

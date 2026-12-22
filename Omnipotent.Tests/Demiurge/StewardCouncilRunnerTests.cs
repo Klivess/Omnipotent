@@ -214,11 +214,18 @@ namespace Omnipotent.Tests.Demiurge
         public async Task PerDayCap_LeavesStewardFreeToProceed()
         {
             var h = new Harness();
-            string pid = NewStewardId();
-            h.Store.Create(new CouncilSession { StewardID = pid, WakeID = "wX", Topic = "prior" });
+            CouncilSession session;
+            DateTime day;
+            do   // again if UTC midnight passed in between: the prior council is then yesterday's
+            {
+                day = DateTime.UtcNow.Date;
+                string pid = NewStewardId();
+                h.Store.Create(new CouncilSession { StewardID = pid, WakeID = "wX", Topic = "prior" });
 
-            var session = await h.Runner.ConveneAsync(NewSteward(pid), "w1", "T", "B", null, "routine", "decision",
-                "m", maxPerWake: 5, maxPerDay: 1, CancellationToken.None);
+                session = await h.Runner.ConveneAsync(NewSteward(pid), "w1", "T", "B", null, "routine", "decision",
+                    "m", maxPerWake: 5, maxPerDay: 1, CancellationToken.None);
+            }
+            while (DateTime.UtcNow.Date != day);
 
             Assert.Equal(CouncilStatus.Failed, session.Status);
             Assert.Contains("daily", session.Error!, StringComparison.OrdinalIgnoreCase);

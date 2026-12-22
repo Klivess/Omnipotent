@@ -58,15 +58,27 @@ namespace Omnipotent.Tests.Demiurge
         public void CountForWake_And_CountToday()
         {
             var store = NewStore();
-            string pid = NewStewardId();
-            store.Create(NewSession(pid, "wakeA"));
-            store.Create(NewSession(pid, "wakeA"));
-            store.Create(NewSession(pid, "wakeB"));
+            string pid;
+            int today;
+            DateTime day;
+            do   // again if UTC midnight passed in between: the first sessions are then yesterday's
+            {
+                day = DateTime.UtcNow.Date;
+                pid = NewStewardId();
+                store.Create(NewSession(pid, "wakeA"));
+                store.Create(NewSession(pid, "wakeA"));
+                store.Create(NewSession(pid, "wakeB"));
+                var yesterdays = NewSession(pid, "wakeOld");
+                yesterdays.CreatedAt = day.AddSeconds(-1);
+                store.Create(yesterdays);
+                today = store.CountToday(pid);
+            }
+            while (DateTime.UtcNow.Date != day);
 
             Assert.Equal(2, store.CountForWake(pid, "wakeA"));
             Assert.Equal(1, store.CountForWake(pid, "wakeB"));
             Assert.Equal(0, store.CountForWake(pid, null));
-            Assert.Equal(3, store.CountToday(pid));
+            Assert.Equal(3, today);
         }
 
         [Fact]
@@ -74,8 +86,9 @@ namespace Omnipotent.Tests.Demiurge
         {
             var store = NewStore();
             string pid = NewStewardId();
-            var a = store.Create(NewSession(pid));
-            Thread.Sleep(5);
+            var older = NewSession(pid);
+            older.CreatedAt = DateTime.UtcNow.AddMinutes(-1);
+            var a = store.Create(older);
             var b = store.Create(NewSession(pid));
             var list = store.List(pid);
             Assert.Equal(b.CouncilID, list[0].CouncilID);

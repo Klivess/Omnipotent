@@ -135,18 +135,40 @@ public class StewardContextRetentionTests
     }
 
     [Fact]
+    public void Compaction_KeepsTheCarriedWakeTailInAShortSession()
+    {
+        // The Commander keeps the default 28 recent messages, so a wake can cross the trigger while it
+        // is still shorter than that. A limit on the protect count must not reach what it protects.
+        string carriedTail = "── HOW YOUR PREVIOUS WAKE ENDED ──\n" + new string('t', 400) + " PREVIOUS-WAKE-TAIL-MUST-SURVIVE";
+        string seed = Seed(padChars: 8_000);
+        var session = BuildSession(seed, exchanges: 9);
+        session.structuredMessages.Insert(2, new HFWrapper.HFMessage { role = "user", content = carriedTail });
+        int before = session.structuredMessages.Count;
+
+        Assert.True(LlmService.CompactToolSessionIfNeeded(
+            session, CompactBudget, keepRecent: 28, protectPrefixMessages: 2));
+
+        Assert.True(session.structuredMessages.Count < before, "nothing was summarised");
+        Assert.Equal(seed, HFWrapper.ContentToText(session.structuredMessages[1].content));
+        Assert.Equal(carriedTail, HFWrapper.ContentToText(session.structuredMessages[2].content));
+    }
+
+    [Fact]
     public void Compaction_NeverProtectsAwayTheEntireConversation()
     {
         // A caller passing an absurd protect count must not be able to disable compaction outright,
         // which would silently reintroduce unbounded context growth.
         string seed = Seed(padChars: 8_000);
         var session = BuildSession(seed, exchanges: 20);
-        int before = session.structuredMessages.Count;
+        // Measured in tokens: with this much protected the reduction comes from clipping long results,
+        // which leaves the number of messages as it was.
+        int before = LlmService.EstimateToolSessionTokens(session.structuredMessages);
 
-        LlmService.CompactToolSessionIfNeeded(
-            session, aboveTokens: 4_000, keepRecent: 4, protectPrefixMessages: 9_999);
+        Assert.True(LlmService.CompactToolSessionIfNeeded(
+            session, aboveTokens: 4_000, keepRecent: 4, protectPrefixMessages: 9_999));
 
-        Assert.True(session.structuredMessages.Count <= before);
+        int after = LlmService.EstimateToolSessionTokens(session.structuredMessages);
+        Assert.True(after < before / 2, $"the session still holds {after} of its {before} tokens");
     }
 
     [Fact]

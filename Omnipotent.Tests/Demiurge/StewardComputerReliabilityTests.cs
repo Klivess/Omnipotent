@@ -38,15 +38,13 @@ public class StewardComputerReliabilityTests
         }));
     }
 
-    [Theory]
+    [BashTheory]
     [InlineData("/definitely-not-an-installed-application", 127)]
     [InlineData("/usr/bin/false", 1)]
     [InlineData("/usr/bin/true", 0)]
     public async Task ApplicationLauncherReportsMissingAndImmediatelyFailingApplications(string app, int exit)
     {
-        string bash = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Git", "bin", "bash.exe");
-        if (!File.Exists(bash)) return;
-        var result = await ContainerDependencyBootstrapper.RunProcessAsync(bash,
+        var result = await ContainerDependencyBootstrapper.RunProcessAsync(BashTheoryAttribute.Bash,
             new[] { "-lc", ContainerOrchestrator.ApplicationLaunchScriptForExec, "desktop-launch", app },
             TimeSpan.FromSeconds(15), CancellationToken.None);
         Assert.Equal(exit, result.ExitCode);

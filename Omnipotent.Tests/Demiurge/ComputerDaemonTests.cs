@@ -18,6 +18,8 @@ namespace Omnipotent.Tests.Demiurge
     [Collection("DemiurgeSerial")]
     public class ComputerDaemonTests : IDisposable
     {
+        private readonly string registryFolder = Path.Combine(Path.GetTempPath(), "computerd-registry-" + Guid.NewGuid().ToString("N"));
+
         public ComputerDaemonTests()
         {
             ComputerDaemonToken.KeyOverride = () => Encoding.UTF8.GetBytes("unit-test-host-key-0123456789abcd");
@@ -29,16 +31,16 @@ namespace Omnipotent.Tests.Demiurge
         {
             ComputerDaemonToken.KeyOverride = null;
             ComputerDaemonClient.ResetForTests();
+            try { if (Directory.Exists(registryFolder)) Directory.Delete(registryFolder, recursive: true); } catch { }
             GC.SuppressFinalize(this);
         }
 
         // ── the real daemon ──────────────────────────────────────────────────────────────────────
 
-        [Fact]
+        [PythonFact]
         public async Task RealDaemon_ServesHealthAndExec_ToTheRealClient()
         {
-            string? python = FindPython();
-            if (python == null) return;
+            string python = PythonFactAttribute.Interpreter;
             const string containerID = "real-daemon-container";
             int port = FreePort();
             using var daemonProcess = StartDaemon(python, port, ComputerDaemonToken.For(containerID));
@@ -69,11 +71,10 @@ namespace Omnipotent.Tests.Demiurge
             }
         }
 
-        [Fact]
+        [PythonFact]
         public async Task RealDaemon_WithAnotherContainersToken_IsNotReached_SoExecFallsBack()
         {
-            string? python = FindPython();
-            if (python == null) return;
+            string python = PythonFactAttribute.Interpreter;
             int port = FreePort();
             using var daemonProcess = StartDaemon(python, port, ComputerDaemonToken.For("some-other-container"));
             try
@@ -284,9 +285,9 @@ namespace Omnipotent.Tests.Demiurge
 
         // ── helpers ──────────────────────────────────────────────────────────────────────────────
 
-        private static ContainerOrchestrator OrchestratorWith(FakeDaemon daemon)
+        private ContainerOrchestrator OrchestratorWith(FakeDaemon daemon)
         {
-            string registryPath = Path.Combine(Path.GetTempPath(), "computerd-registry-" + Guid.NewGuid().ToString("N") + ".json");
+            string registryPath = Path.Combine(registryFolder, Guid.NewGuid().ToString("N") + ".json");
             var registry = new ContainerRegistry(_ => { }, registryPath);
             registry.Add(new DesktopContainerRecord { ContainerID = "c1", StewardID = "p", BrowserServiceHostPort = daemon.Port });
             // A Docker endpoint nobody listens on: any docker-exec fallback fails fast and visibly.
@@ -319,23 +320,6 @@ namespace Omnipotent.Tests.Demiurge
             int port = ((IPEndPoint)probe.LocalEndpoint).Port;
             probe.Stop();
             return port;
-        }
-
-        private static string? FindPython()
-        {
-            foreach (string candidate in new[] { "python3", "python" })
-            {
-                try
-                {
-                    using var probe = Process.Start(new ProcessStartInfo(candidate, "-c \"import http.server\"")
-                    {
-                        UseShellExecute = false, RedirectStandardError = true, RedirectStandardOutput = true, CreateNoWindow = true,
-                    });
-                    if (probe != null && probe.WaitForExit(15000) && probe.ExitCode == 0) return candidate;
-                }
-                catch { }
-            }
-            return null;
         }
 
         /// <summary>A stand-in klive-computerd speaking the real wire format.</summary>
