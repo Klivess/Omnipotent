@@ -111,6 +111,33 @@ namespace Omnipotent.Tests.OmniTumblr
             Assert.Equal(1, h.Api.CreateCalls);
         }
 
+        [Fact]
+        public async Task AnUncertainPostOnAMissingBlog_IsLookedUpHourly_AndAlertsOnce()
+        {
+            var (h, _, blogId) = Setup();
+            using var _h = h;
+            h.Api.OnCreate = (_, _) => throw Timeout();
+            h.Api.OnGetPosts = _ => throw new TumblrApiException(TumblrErrorKind.NotFound, 404, null, "Not Found");
+            string postId = h.AddReadyPost(blogId);
+            await h.Publisher.PublishDueAsync(CancellationToken.None);
+            Assert.True(h.Post(postId).NeedsReconcile);
+            Assert.Empty(h.Alerts);
+
+            for (int i = 0; i < 3; i++)
+            {
+                h.Clock.Now = h.Publisher.NextDueUtc()!.Value;
+                await h.Publisher.PublishDueAsync(CancellationToken.None);
+                var held = h.Post(postId);
+                Assert.Equal(PostStatus.Ready, held.Status);
+                Assert.True(held.NeedsReconcile);
+                Assert.Equal(1, held.Attempts);
+                Assert.Equal(h.Clock.Now.AddHours(1), held.NextAttemptUtc);
+            }
+            Assert.Equal(1, h.Api.CreateCalls);
+            Assert.Contains("not found", Assert.Single(h.Alerts));
+            Assert.Contains(h.Store.Read(s => s.Events.Select(e => e.Kind).ToList()), k => k == "publish.blog-missing");
+        }
+
         [Theory]
         [InlineData(true)]
         [InlineData(false)]
@@ -459,6 +486,25 @@ namespace Omnipotent.Tests.OmniTumblr
             // Finished lookups are forgotten: asking again on purpose looks again.
             await research.GetAsync("football", CancellationToken.None, force: true);
             Assert.Equal(2, slow.Lookups);
+        }
+
+        [Fact]
+        public async Task ATagsSecondPageRunningOutOfTime_KeepsTheFirst()
+        {
+            // Two calls at the widest spacing the setting allows (300 s) must fit in the shared limit.
+            var client = new TumblrApiClient();
+            Assert.True(OmniTumblrTagResearch.LookUpTimeout > 2 * (TimeSpan.FromSeconds(300) + client.RequestTimeout));
+
+            var (h, _, _) = Setup();
+            using var _h = h;
+            h.SeedTag("memes", 20, TimeSpan.FromMinutes(2), notes: 3);
+            h.Api.OnTagged = (tag, before) => before == null ? h.Api.Tagged[tag] : throw new OperationCanceledException();
+
+            var found = await h.TagResearch.GetAsync("memes", CancellationToken.None);
+
+            Assert.Equal(2, h.Api.Calls.Count(c => c.StartsWith("tagged:memes")));
+            Assert.Equal(TagVerdict.Crowded, found!.Verdict);
+            Assert.Null(h.TagResearch.Known("memes")!.Error);
         }
     }
 }

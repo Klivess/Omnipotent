@@ -417,6 +417,12 @@ namespace Omnipotent.Services.OmniTumblr.Engine
                     ApplySuccess(c, existing.Id, existing.PostUrl, sw.ElapsedMilliseconds, reconciled: true);
                     return true;
                 }
+                if (lookupError is TumblrApiException { Kind: TumblrErrorKind.NotFound } missing)
+                {
+                    // The blog itself is gone: the hourly retry and the alert of a refused upload, without the upload.
+                    await ApplyFailureAsync(c, missing, sw.ElapsedMilliseconds);
+                    return false;
+                }
                 if (WaitBeforeResending(c, lookupError) is var (reason, retryAt))
                 {
                     if (lookupError is TumblrApiException { Kind: TumblrErrorKind.Unauthorized }) auth.MarkNeedsReauth(c.ConnectionId, lookupError.Message);
