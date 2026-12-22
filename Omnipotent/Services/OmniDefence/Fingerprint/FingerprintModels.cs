@@ -166,7 +166,10 @@ namespace Omnipotent.Services.OmniDefence.Fingerprint
         public const double BurstGapSeconds = 1.0;
         public const double SessionGapSeconds = 30 * 60;
 
+        /// <summary>The address, or for public IPv6 its /64 (<see cref="IpThreatTracker.NetworkKey"/>).</summary>
         public string Ip = "";
+        /// <summary>For a /64: the full address seen last, which is what rDNS and reputation lookups need.</summary>
+        [JsonProperty(NullValueHandling = NullValueHandling.Ignore)] public string? LastAddress;
         public long FirstSeenMs;
         public long LastSeenMs;
         public long Requests;
@@ -196,6 +199,8 @@ namespace Omnipotent.Services.OmniDefence.Fingerprint
         public long DirectRequests;
         public long ProfileRequests;
         public int MaxProfileRank = -1;
+        /// <summary>When a Klives-rank profile last used this IP. The highest rank ever seen would call a shared address his for good.</summary>
+        public long KlivesSeenMs;
         public string? LastProfileId;
         public long ViaBatch;
 
@@ -251,6 +256,8 @@ namespace Omnipotent.Services.OmniDefence.Fingerprint
         public string? ManualClass;
         public long ClassifiedMs;
         public long ClassChangedMs;
+        /// <summary>Malicious classes whose one-off score delta this IP has already had.</summary>
+        public HashSet<string> PenalisedClasses = new();
 
         [JsonIgnore] public bool Dirty;
         [JsonIgnore] public bool PendingClassify;

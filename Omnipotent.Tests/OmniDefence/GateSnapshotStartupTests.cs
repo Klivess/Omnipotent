@@ -38,6 +38,7 @@ public sealed class GateSnapshotStartupTests : IDisposable
     {
         Ip = ip, Status = status, AssociatedProfileRank = rank, ThreatScore = score,
         AssociatedProfileId = rank == null ? null : "profile-" + ip,
+        AssociatedProfileLastSeenUtc = rank == null ? null : DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
         // Geolocated already, so scoring never reaches out to the geo service.
         Country = "Private", Asn = "Local",
     };

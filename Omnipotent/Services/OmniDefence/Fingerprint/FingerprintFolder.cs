@@ -25,6 +25,7 @@ namespace Omnipotent.Services.OmniDefence.Fingerprint
         public static void Fold(IpFingerprint fp, RequestSignals s, Func<string, bool> isHoneypotRoute, string? robotsTrapRoute)
         {
             fp.Requests++;
+            if (!string.Equals(s.Ip, fp.Ip, StringComparison.OrdinalIgnoreCase)) fp.LastAddress = s.Ip;
             if (fp.FirstSeenMs == 0 || s.UtcMs < fp.FirstSeenMs) fp.FirstSeenMs = s.UtcMs;
             FoldTiming(fp, s.UtcMs);
 
@@ -90,6 +91,7 @@ namespace Omnipotent.Services.OmniDefence.Fingerprint
                 fp.ProfileRequests++;
                 fp.LastProfileId = s.ProfileId;
                 if (s.ProfileRank.HasValue && s.ProfileRank.Value > fp.MaxProfileRank) fp.MaxProfileRank = s.ProfileRank.Value;
+                if (s.ProfileRank >= IpThreatTracker.KlivesRank && s.UtcMs > fp.KlivesSeenMs) fp.KlivesSeenMs = s.UtcMs;
             }
             if (s.ViaBatch) fp.ViaBatch++;
 
@@ -183,7 +185,10 @@ namespace Omnipotent.Services.OmniDefence.Fingerprint
             if (s.Has(HeaderFlags.SecChUa) && !string.IsNullOrEmpty(s.SecChUa))
             {
                 bool claimsNonChromium = ua.Family is "Firefox" or "Safari";
-                bool versionMissing = chromium && v > 0 && !s.SecChUa!.Contains($"v=\"{v}\"", StringComparison.Ordinal);
+                // Samsung Internet sends its version as "25.0"; its Chromium number is another one.
+                bool versionMissing = chromium && v > 0
+                    && !s.SecChUa!.Contains($"v=\"{v}\"", StringComparison.Ordinal)
+                    && !s.SecChUa.Contains($"v=\"{v}.", StringComparison.Ordinal);
                 if (claimsNonChromium || versionMissing) fp.SecChUaMismatch++;
             }
         }

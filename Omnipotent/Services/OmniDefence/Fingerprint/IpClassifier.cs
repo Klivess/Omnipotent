@@ -21,6 +21,7 @@ namespace Omnipotent.Services.OmniDefence.Fingerprint
             "Censys", "Shodan", "InternetMeasurement", "Palo Alto Expanse", "LeakIX", "ODIN", "Modat", "Scanner"
         };
 
+        /// <param name="associatedProfileRank">Rank of the profile linked to the IP, while that link is current.</param>
         public static Classification Classify(IpFingerprint fp, IpIntel? intel, int? associatedProfileRank)
         {
             intel ??= new IpIntel();
@@ -34,8 +35,9 @@ namespace Omnipotent.Services.OmniDefence.Fingerprint
                 return Decide(result, manual, 1.0, new Evidence(manual, 99, "Manually labelled by Klives"), manualLabel: true);
             }
 
-            int rank = Math.Max(fp.MaxProfileRank, associatedProfileRank ?? -1);
-            if (rank >= 5)
+            bool klivesRecently = fp.KlivesSeenMs > 0
+                && fp.LastSeenMs - fp.KlivesSeenMs <= (long)IpThreatTracker.ProfileLinkWindow.TotalMilliseconds;
+            if (klivesRecently || associatedProfileRank >= IpThreatTracker.KlivesRank)
             {
                 return Decide(result, IpClass.Owner, 1.0, new Evidence(IpClass.Owner, 99, "Linked to a Klives-rank profile"));
             }

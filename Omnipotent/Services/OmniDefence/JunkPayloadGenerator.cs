@@ -1,10 +1,15 @@
+using System.Buffers.Binary;
+using System.Collections.Concurrent;
+using System.Globalization;
+using System.Security.Cryptography;
 using System.Text;
 
 namespace Omnipotent.Services.OmniDefence
 {
     /// <summary>
     /// Generates plausible-but-fake JSON payloads to feed honeypot IPs.
-    /// All values are deterministic-pseudorandom from the IP for ease of detection.
+    /// Every value is pseudorandom from the IP alone, the same after a restart, so leaked junk can be
+    /// matched to the IP it was served to; only lastSeen also moves with the date, to stay plausible.
     /// </summary>
     public static class JunkPayloadGenerator
     {
@@ -19,10 +24,43 @@ namespace Omnipotent.Services.OmniDefence
             "/internal/users/sensitive", "/internal/network/topology"
         };
 
-        public static string GenerateJunkJson(string seedIp, int targetSizeBytes = 65536)
+        private const int FullBodyBytes = 65536;
+        private const int ShortBodyBytes = 1024;
+        internal const int FullBodiesPerWindow = 10;
+        private const long WindowSeconds = 600;
+        private const int MaxTrackedIps = 10_000;
+        private static readonly ConcurrentDictionary<string, (long Window, int Count)> fullBodies = new(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>
+        /// The body for one trap hit: full-sized for an IP's first few in ten minutes, then the short
+        /// opening of the same data, so a scanner looping on a trap cannot spend the server's upload
+        /// at 64 KB per tiny request.
+        /// </summary>
+        public static string GenerateJunkJson(string seedIp) => ForHit(seedIp, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+
+        internal static string ForHit(string seedIp, long nowUtc) =>
+            GenerateJunkJson(seedIp, TakeFullBody(IpThreatTracker.NetworkKey(seedIp), nowUtc / WindowSeconds) ? FullBodyBytes : ShortBodyBytes);
+
+        private static bool TakeFullBody(string key, long window)
         {
-            int seed = unchecked(seedIp.GetHashCode());
+            if (fullBodies.Count >= MaxTrackedIps && !fullBodies.ContainsKey(key))
+            {
+                foreach (var kv in fullBodies)
+                {
+                    if (kv.Value.Window != window) fullBodies.TryRemove(kv);
+                }
+                if (fullBodies.Count >= MaxTrackedIps) return false;
+            }
+            return fullBodies.AddOrUpdate(key, (window, 1), (_, cur) => cur.Window == window ? (window, cur.Count + 1) : (window, 1)).Count <= FullBodiesPerWindow;
+        }
+
+        public static string GenerateJunkJson(string seedIp, int targetSizeBytes)
+        {
+            // Not GetHashCode: .NET randomises it per process.
+            int seed = BinaryPrimitives.ReadInt32LittleEndian(SHA256.HashData(Encoding.UTF8.GetBytes(seedIp)));
             var rng = new Random(seed);
+            var today = new DateTimeOffset(DateTime.UtcNow.Date, TimeSpan.Zero);
+            var invariant = CultureInfo.InvariantCulture; // a decimal comma would make the body invalid JSON
             var sb = new StringBuilder(targetSizeBytes + 1024);
             sb.Append("{\"status\":\"ok\",\"data\":{");
             sb.Append("\"server\":\"omnipotent-prod-edge-7\",");
@@ -34,12 +72,12 @@ namespace Omnipotent.Services.OmniDefence
                 if (!first) sb.Append(',');
                 first = false;
                 sb.Append('{');
-                sb.Append($"\"id\":{rng.Next(100000, 9999999)},");
+                sb.Append(invariant, $"\"id\":{rng.Next(100000, 9999999)},");
                 sb.Append($"\"name\":\"{FakeNames[rng.Next(FakeNames.Length)]}\",");
-                sb.Append($"\"email\":\"user{rng.Next(1, 100000)}@klive.dev\",");
-                sb.Append($"\"balance\":{rng.NextDouble() * 10000:F2},");
+                sb.Append(invariant, $"\"email\":\"user{rng.Next(1, 100000)}@klive.dev\",");
+                sb.Append(invariant, $"\"balance\":{rng.NextDouble() * 10000:F2},");
                 sb.Append($"\"sessionToken\":\"{Convert.ToHexString(BitConverter.GetBytes(rng.NextInt64()))}\",");
-                sb.Append($"\"lastSeen\":{DateTimeOffset.UtcNow.AddMinutes(-rng.Next(0, 5000)).ToUnixTimeSeconds()},");
+                sb.Append(invariant, $"\"lastSeen\":{today.AddMinutes(-rng.Next(0, 5000)).ToUnixTimeSeconds()},");
                 sb.Append($"\"role\":\"{(rng.NextDouble() < 0.05 ? "admin" : "user")}\"");
                 sb.Append('}');
             }

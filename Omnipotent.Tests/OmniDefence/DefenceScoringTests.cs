@@ -110,12 +110,12 @@ namespace Omnipotent.Tests.OmniDefence
         }
 
         [Fact]
-        public async Task ProvenPerson_IsNeverAutoEscalated_UntilTheClassifierChangesItsMind()
+        public async Task Owner_IsNeverAutoEscalated_UntilTheClassifierChangesItsMind()
         {
             var (_, tracker) = await NewAsync();
             const string ip = "203.0.113.41";
             var rec = tracker.GetOrCreate(ip);
-            lock (rec) rec.Classification = nameof(IpClass.Human);
+            lock (rec) rec.Classification = nameof(IpClass.Owner);
             for (int i = 0; i < 40; i++) tracker.RecordOutcome(ip, RequestOutcome.InvalidPassword);
             Assert.Equal(nameof(IpThreatTracker.IpStatus.Normal), rec.Status);
 

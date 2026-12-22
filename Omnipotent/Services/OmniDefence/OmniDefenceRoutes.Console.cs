@@ -88,7 +88,8 @@ namespace Omnipotent.Services.OmniDefence
                 p["$kind"] = kind;
             }
             string? ip = input.Get("ip")?.Trim();
-            if (!string.IsNullOrEmpty(ip)) { sb.Append(" AND ip = $ip"); p["$ip"] = ip; }
+            if (IpThreatTracker.NetworkFilterSql(ip, p) is { } network) sb.Append(" AND ").Append(network);
+            else if (!string.IsNullOrEmpty(ip)) { sb.Append(" AND ip = $ip"); p["$ip"] = ip; }
             if (long.TryParse(input.Get("before"), out long before) && before > 0) { sb.Append(" AND id < $before"); p["$before"] = before; }
             int limit = int.TryParse(input.Get("limit"), out int l) ? Math.Clamp(l, 1, MaxEvents) : 100;
             sb.Append(" ORDER BY id DESC LIMIT $lim");

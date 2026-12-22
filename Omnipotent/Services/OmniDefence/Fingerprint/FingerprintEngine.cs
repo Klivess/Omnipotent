@@ -80,7 +80,7 @@ namespace Omnipotent.Services.OmniDefence.Fingerprint
                     fp.PendingClassify = true;
                     if (urgent) fp.Urgent = true;
                 }
-                _pending.Add(ip);
+                _pending.Add(fp.Ip);
             });
         }
 
@@ -90,10 +90,44 @@ namespace Omnipotent.Services.OmniDefence.Fingerprint
             if (string.IsNullOrEmpty(ip)) return;
             _commands.Writer.TryWrite(() =>
             {
-                if (!_fps.TryGetValue(ip, out var fp)) return;
+                if (Get(ip) is not { } fp) return;
                 lock (fp) { fp.PendingClassify = true; if (urgent) fp.Urgent = true; }
-                _pending.Add(ip);
+                _pending.Add(fp.Ip);
             });
+        }
+
+        /// <summary>
+        /// Drops the fingerprints of IPs whose records were evicted (their stored rows are already
+        /// gone). One with changes not yet written has had a request since, so it stays.
+        /// </summary>
+        public void Forget(IReadOnlyCollection<string> ips)
+        {
+            if (ips.Count == 0) return;
+            _commands.Writer.TryWrite(() =>
+            {
+                foreach (var ip in ips)
+                {
+                    if (!_fps.TryGetValue(ip, out var fp)) continue;
+                    lock (fp) if (fp.Dirty) continue;
+                    _fps.TryRemove(ip, out _);
+                    _pending.Remove(ip);
+                }
+            });
+        }
+
+        /// <summary>
+        /// True the first time an IP is penalised for a class. Traffic that mixes a browser and a
+        /// script moves an IP in and out of a class; every return used to add the class's score again.
+        /// </summary>
+        public bool TakeClassPenalty(string ip, IpClass cls)
+        {
+            if (Get(ip) is not { } fp) return true;
+            lock (fp)
+            {
+                if (!fp.PenalisedClasses.Add(cls.ToString())) return false;
+                fp.Dirty = true;
+                return true;
+            }
         }
 
         /// <summary>Reclassifies everything (weights or feeds changed). Spread over pumps.</summary>
@@ -119,20 +153,20 @@ namespace Omnipotent.Services.OmniDefence.Fingerprint
 
         // ── readers ──
 
-        public IpFingerprint? Get(string ip) => _fps.TryGetValue(ip, out var fp) ? fp : null;
+        public IpFingerprint? Get(string ip) => _fps.TryGetValue(IpThreatTracker.NetworkKey(ip), out var fp) ? fp : null;
 
         public IEnumerable<IpFingerprint> All() => _fps.Values;
 
         /// <summary>A consistent JSON snapshot of one fingerprint (for routes).</summary>
         public string? SnapshotJson(string ip)
         {
-            if (!_fps.TryGetValue(ip, out var fp)) return null;
+            if (Get(ip) is not { } fp) return null;
             lock (fp) return JsonConvert.SerializeObject(fp);
         }
 
         public T? Read<T>(string ip, Func<IpFingerprint, T> read)
         {
-            if (!_fps.TryGetValue(ip, out var fp)) return default;
+            if (Get(ip) is not { } fp) return default;
             lock (fp) return read(fp);
         }
 
@@ -148,9 +182,21 @@ namespace Omnipotent.Services.OmniDefence.Fingerprint
                 {
                     var fp = JsonConvert.DeserializeObject<IpFingerprint>(row.Json);
                     if (fp == null) continue;
-                    fp.Ip = row.Ip;
+                    fp.Ip = IpThreatTracker.NetworkKey(row.Ip);
                     if (fp.HourHistogram == null || fp.HourHistogram.Length != 24) fp.HourHistogram = new int[24];
-                    _fps[row.Ip] = fp;
+                    fp.PenalisedClasses ??= new();
+                    // Counted against every real Samsung phone before its version format was accepted.
+                    // Cleared at each load; a spoofed one is counted again on its next request.
+                    if (fp.SecChUaMismatch > 0 && fp.UaFamilies.Keys.Any(f => f.StartsWith("Samsung", StringComparison.Ordinal))) fp.SecChUaMismatch = 0;
+                    if (!string.Equals(fp.Ip, row.Ip, StringComparison.OrdinalIgnoreCase))
+                    {
+                        // Written when every IPv6 address had its own: the /64 keeps the fullest one.
+                        fp.LastAddress = row.Ip;
+                        fp.Dirty = true;
+                    }
+                    if (_fps.TryGetValue(fp.Ip, out var other)
+                        && (other.ManualClass != null, other.Requests).CompareTo((fp.ManualClass != null, fp.Requests)) >= 0) continue;
+                    _fps[fp.Ip] = fp;
                 }
                 catch (Exception ex) { LogError?.Invoke(ex, $"Fingerprint for {row.Ip} failed to load; it will rebuild."); }
             }
@@ -212,13 +258,13 @@ namespace Omnipotent.Services.OmniDefence.Fingerprint
             return work;
         }
 
-        private IpFingerprint GetOrCreate(string ip) => _fps.GetOrAdd(ip, key => new IpFingerprint { Ip = key });
+        private IpFingerprint GetOrCreate(string ip) => _fps.GetOrAdd(IpThreatTracker.NetworkKey(ip), key => new IpFingerprint { Ip = key });
 
         private void FoldOne(RequestSignals s)
         {
             var fp = GetOrCreate(s.Ip);
             lock (fp) FingerprintFolder.Fold(fp, s, IsHoneypotRoute, RobotsTrapRoute);
-            _pending.Add(s.Ip);
+            _pending.Add(fp.Ip);
         }
 
         private int ClassifyPending(bool fromBackfill)
@@ -254,7 +300,10 @@ namespace Omnipotent.Services.OmniDefence.Fingerprint
             lock (fp) intel = GetIntel(fp.Ip, rec, fp);
 
             int? associatedRank = null;
-            if (rec != null) lock (rec) associatedRank = rec.AssociatedProfileRank;
+            if (rec != null)
+            {
+                lock (rec) if (IpThreatTracker.HasCurrentProfile(rec, NowMs() / 1000)) associatedRank = rec.AssociatedProfileRank;
+            }
 
             lock (fp)
             {
@@ -379,7 +428,7 @@ namespace Omnipotent.Services.OmniDefence.Fingerprint
                             r.Origin, r.ProfileId, r.ProfileRank, r.Matched, r.DenyReason, r.HeadersJson);
                         var fp = GetOrCreate(s.Ip);
                         lock (fp) FingerprintFolder.Fold(fp, s, IsHoneypotRoute, RobotsTrapRoute);
-                        _pending.Add(s.Ip);
+                        _pending.Add(fp.Ip);
                         BackfillRowsFolded++;
                     }
                     if (rows.Count < chunk) break;

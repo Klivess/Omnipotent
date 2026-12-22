@@ -90,10 +90,10 @@ namespace Omnipotent.Services.OmniDefence
                     intel = engine.Read(ip, fp => intelSvc.Compose(ip, record, fp));
                 }
 
-                var devices = await parent.Store.DevicesForIpAsync(ip);
+                var devices = await DevicesForNetworkAsync(parent.Store, ip);
                 var deviceIds = devices.Select(d => d["device_id"] as string).Where(d => d != null).Select(d => d!).ToList();
                 var linked = (await parent.Store.IpsForDevicesAsync(deviceIds))
-                    .Where(r => !string.Equals(r["ip"] as string, ip, StringComparison.OrdinalIgnoreCase))
+                    .Where(r => !string.Equals(IpThreatTracker.NetworkKey(r["ip"] as string ?? ""), IpThreatTracker.NetworkKey(ip), StringComparison.OrdinalIgnoreCase))
                     .ToList();
 
                 await req.ReturnResponse(JsonConvert.SerializeObject(new
@@ -183,6 +183,15 @@ namespace Omnipotent.Services.OmniDefence
 
         // ── helpers ──
 
+        /// <summary>Devices seen on an address: on public IPv6 those of its whole /64, which older rows hold under full addresses.</summary>
+        internal static Task<List<Dictionary<string, object?>>> DevicesForNetworkAsync(OmniDefenceStore store, string ip)
+        {
+            var p = new Dictionary<string, object?>();
+            return IpThreatTracker.NetworkFilterSql(ip, p) is { } network
+                ? store.QueryAsync($"SELECT device_id, ip, first_seen, last_seen, beacons, beacon_json FROM fp_devices WHERE {network} ORDER BY last_seen DESC LIMIT 50", p)
+                : store.DevicesForIpAsync(ip);
+        }
+
         private static Dictionary<string, int> ClassBreakdown(IEnumerable<IpRecord> records)
         {
             var counts = IpClassInfo.All.ToDictionary(i => i.Class.ToString(), _ => 0);
@@ -228,6 +237,7 @@ namespace Omnipotent.Services.OmniDefence
             abuseIpDbDailyBudget = st.AbuseIpDbDailyBudget,
             greyNoiseDailyBudget = st.GreyNoiseDailyBudget,
             beaconEnabled = st.BeaconEnabled,
+            idleIpRecordDays = st.IdleIpRecordDays,
             // Only whether a key is set; never the key.
             abuseIpDbKeySet = await parent.HasIntelApiKeyAsync("AbuseIPDBKey"),
             greyNoiseKeySet = await parent.HasIntelApiKeyAsync("GreyNoiseKey"),
@@ -251,6 +261,7 @@ namespace Omnipotent.Services.OmniDefence
             if (fp["autoActionMinConfidence"] is JValue conf && conf.Type is JTokenType.Float or JTokenType.Integer) next.AutoActionMinConfidence = conf.Value<double>();
             if (fp["abuseIpDbDailyBudget"] is JValue ab && ab.Type == JTokenType.Integer) next.AbuseIpDbDailyBudget = ab.Value<int>();
             if (fp["greyNoiseDailyBudget"] is JValue gb && gb.Type == JTokenType.Integer) next.GreyNoiseDailyBudget = gb.Value<int>();
+            if (fp["idleIpRecordDays"] is JValue idle && idle.Type == JTokenType.Integer) next.IdleIpRecordDays = idle.Value<int>();
             if (fp["autoActions"] is JObject actions)
             {
                 foreach (var prop in actions.Properties())

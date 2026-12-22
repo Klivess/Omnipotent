@@ -53,6 +53,7 @@ namespace Omnipotent.Services.OmniDefence
             next.AutoActionMinConfidence = Math.Clamp(next.AutoActionMinConfidence, 0.5, 1.0);
             next.AbuseIpDbDailyBudget = Math.Clamp(next.AbuseIpDbDailyBudget, 0, 1000);
             next.GreyNoiseDailyBudget = Math.Clamp(next.GreyNoiseDailyBudget, 0, 1000);
+            next.IdleIpRecordDays = next.IdleIpRecordDays <= 0 ? 0 : Math.Clamp(next.IdleIpRecordDays, 7, 3650);
             next.RobotsTrapPath ??= settings.RobotsTrapPath;
 
             bool trapToggled = next.RobotsTrapEnabled != settings.RobotsTrapEnabled;
@@ -130,9 +131,12 @@ namespace Omnipotent.Services.OmniDefence
                 intel.FeedsUpdated = membershipChanged => fingerprints.ReclassifyWhere(membershipChanged);
 
                 await fingerprints.LoadAsync();
+                // One per start: a restart runs this again on the same instance, and the token the last
+                // stop cancelled would end the new loops before their first pass.
+                var runCts = new CancellationTokenSource();
                 ServiceQuitRequest += () =>
                 {
-                    try { intelCts.Cancel(); } catch { }
+                    try { runCts.Cancel(); } catch { }
                     try { fingerprints?.Dispose(); } catch { }
                 };
 
@@ -156,12 +160,49 @@ namespace Omnipotent.Services.OmniDefence
                             $"{intel.DatacenterRanges} datacenter / {intel.CrawlerRanges} crawler ranges, {intel.TorExits} Tor exits.");
                     }
                 });
-                _ = intel.RunFeedLoopAsync(intelCts.Token);
+                _ = intel.RunFeedLoopAsync(runCts.Token);
+                _ = IdleSweepLoopAsync(runCts.Token);
             }
             catch (Exception ex)
             {
                 await ServiceLogError(ex, "OmniDefence fingerprinting failed to start; request recording is unaffected.");
             }
+        }
+
+        private static readonly TimeSpan IdleSweepInterval = TimeSpan.FromMinutes(15);
+
+        /// <summary>Keeps what is held per IP bounded: every address that ever connected used to stay for good.</summary>
+        private async Task IdleSweepLoopAsync(CancellationToken ct)
+        {
+            while (true)
+            {
+                try { await Task.Delay(IdleSweepInterval, ct); }
+                catch (OperationCanceledException) { return; }
+                try
+                {
+                    int dropped = await SweepIdleAsync();
+                    if (dropped > 0) await ServiceLog($"OmniDefence dropped {dropped} idle IP records; {tracker.All().Count()} kept.");
+                }
+                catch (Exception ex) { await ServiceLogError(ex, "OmniDefence idle record sweep failed; it runs again in 15 minutes."); }
+            }
+        }
+
+        internal async Task<int> SweepIdleAsync()
+        {
+            // A label Klives gave an IP by hand lives in its fingerprint.
+            var dropped = await tracker.EvictIdleAsync(settings.IdleIpRecordDays,
+                keep: ip => fingerprints?.Read(ip, fp => fp.ManualClass) != null);
+            fingerprints?.Forget(dropped);
+            intel?.Forget(dropped);
+            foreach (var kv in geoLookupCooldown)
+            {
+                if (DateTime.UtcNow - kv.Value > TimeSpan.FromHours(6)) geoLookupCooldown.TryRemove(kv);
+            }
+            foreach (var kv in lastScanByIp)
+            {
+                if (DateTime.UtcNow - kv.Value > TimeSpan.FromHours(1)) lastScanByIp.TryRemove(kv);
+            }
+            return dropped.Count;
         }
 
         private readonly ConcurrentDictionary<string, (string? Value, DateTime At)> apiKeyCache = new();
@@ -225,14 +266,14 @@ namespace Omnipotent.Services.OmniDefence
 
             if (rec == null) return;
             bool protectedIp;
-            lock (rec) protectedIp = !string.IsNullOrWhiteSpace(rec.AssociatedProfileId);
-            if (protectedIp || tracker.IsLinkedToKlives(change.Ip)) return;
+            lock (rec) protectedIp = IpThreatTracker.HasCurrentProfile(rec, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+            if (protectedIp) return;
 
             var s = settings;
             if (s.ClassScoreDeltas)
             {
                 double delta = ClassifierWeights.ScoreDelta(change.Current);
-                if (delta > 0) tracker.ApplyClassDelta(change.Ip, delta);
+                if (delta > 0 && fingerprints?.TakeClassPenalty(change.Ip, change.Current) != false) tracker.ApplyClassDelta(change.Ip, delta);
             }
 
             string action = s.ActionFor(change.Current);
@@ -282,19 +323,27 @@ namespace Omnipotent.Services.OmniDefence
         public bool TryTakeBeaconSlot(string ip)
         {
             long minute = DateTimeOffset.UtcNow.ToUnixTimeSeconds() / 60;
-            var next = beaconRate.AddOrUpdate(ip, (minute, 1), (_, cur) => cur.Minute == minute ? (minute, cur.Count + 1) : (minute, 1));
-            if (beaconRate.Count > 50_000) beaconRate.Clear();
+            var next = beaconRate.AddOrUpdate(IpThreatTracker.NetworkKey(ip), (minute, 1), (_, cur) => cur.Minute == minute ? (minute, cur.Count + 1) : (minute, 1));
+            if (beaconRate.Count > 50_000)
+            {
+                foreach (var kv in beaconRate)
+                {
+                    if (kv.Value.Minute != minute) beaconRate.TryRemove(kv);
+                }
+                if (beaconRate.Count > 50_000) beaconRate.Clear();
+            }
             return next.Count <= BeaconsPerMinute;
         }
 
         /// <summary>
         /// Folds a validated beacon into the IP's fingerprint. Returns false when the payload
         /// is unusable. Evidence, not proof: a forged "perfect human" beacon still loses to
-        /// header and TLS contradictions.
+        /// header and TLS contradictions, and never exempts the IP from score escalation.
         /// </summary>
         public bool IngestBeacon(string ip, string? headerUserAgent, JObject payload)
         {
             if (fingerprints == null || !settings.BeaconEnabled) return false;
+            ip = IpThreatTracker.NetworkKey(ip);
             var parsed = BeaconAnalyzer.Analyze(payload, headerUserAgent, tracker.Get(ip)?.Timezone);
             if (parsed == null) return false;
 

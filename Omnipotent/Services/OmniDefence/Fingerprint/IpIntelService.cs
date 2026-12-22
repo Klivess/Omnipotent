@@ -106,6 +106,8 @@ namespace Omnipotent.Services.OmniDefence.Fingerprint
             public string? Host;
             public bool ForwardConfirmed;
             public long FetchedUtc;
+            /// <summary>DNS answered, "no such name" included. Results stored before this existed may be a timeout read as "no PTR".</summary>
+            public bool Answered;
         }
 
         public sealed class AbuseResult
@@ -157,6 +159,10 @@ namespace Omnipotent.Services.OmniDefence.Fingerprint
         public Action<Func<string, bool>>? FeedsUpdated { get; set; }
         public Action<Exception, string>? LogError { get; set; }
         public Action<string>? Log { get; set; }
+        // Network calls, replaceable so tests need no network.
+        internal Func<IPAddress, Task<string?>> ReverseLookup { get; set; } = async addr => (await Dns.GetHostEntryAsync(addr)).HostName;
+        internal Func<string, Task<IPAddress[]>> ForwardLookup { get; set; } = host => Dns.GetHostAddressesAsync(host);
+        internal Func<string, CancellationToken, Task<string>> FetchFeed { get; set; } = (url, ct) => Http.GetStringAsync(url, ct);
 
         public int DatacenterRanges => _datacenter.Count;
         public int CrawlerRanges => _crawlers.Count;
@@ -168,6 +174,7 @@ namespace Omnipotent.Services.OmniDefence.Fingerprint
 
         public IpIntel Compose(string ip, IpRecord? rec, IpFingerprint fp)
         {
+            ip = IpThreatTracker.NetworkKey(ip);
             var intel = new IpIntel();
             if (rec != null)
             {
@@ -214,13 +221,15 @@ namespace Omnipotent.Services.OmniDefence.Fingerprint
             }
             if (claimed != null && intel.VerifiedCrawler == null && IsVerifiable(claimed))
             {
-                // Only call it a fake once the check that could have proven it has actually run.
+                // Only call it a fake once the check that could have proven it has run and got an answer.
                 bool rangeOnly = !CrawlerRdnsSuffixes.ContainsKey(claimed);
                 intel.CrawlerVerificationFailed = rangeOnly ? CrawlerFeedsLoaded : rdns != null;
             }
 
-            // Survey scanners by rDNS, then by network owner.
-            string? host = intel.ReverseDns;
+            // Survey scanners by rDNS, then by network owner. Forward-confirmed only, as for crawlers:
+            // anyone can name their own address x.shodan.io, and a prober called a survey scanner
+            // skips the VulnScanner score and the review list.
+            string? host = rdns?.ForwardConfirmed == true ? rdns.Host : null;
             if (host != null)
             {
                 foreach (var (suffix, org) in ResearchRdns)
@@ -256,9 +265,20 @@ namespace Omnipotent.Services.OmniDefence.Fingerprint
 
         public static bool IsVerifiable(string crawler) => CrawlerRdnsSuffixes.ContainsKey(crawler) || RangeVerifiedCrawlers.Contains(crawler);
 
-        public RdnsResult? GetRdns(string ip) => _rdns.TryGetValue(ip, out var r) ? r : null;
-        public AbuseResult? GetAbuse(string ip) => _abuse.TryGetValue(ip, out var r) ? r : null;
-        public GreyNoiseResult? GetGreyNoise(string ip) => _greyNoise.TryGetValue(ip, out var r) ? r : null;
+        public RdnsResult? GetRdns(string ip) => _rdns.TryGetValue(IpThreatTracker.NetworkKey(ip), out var r) ? r : null;
+        public AbuseResult? GetAbuse(string ip) => _abuse.TryGetValue(IpThreatTracker.NetworkKey(ip), out var r) ? r : null;
+        public GreyNoiseResult? GetGreyNoise(string ip) => _greyNoise.TryGetValue(IpThreatTracker.NetworkKey(ip), out var r) ? r : null;
+
+        /// <summary>Drops what is cached about IPs whose records were evicted.</summary>
+        public void Forget(IEnumerable<string> ips)
+        {
+            foreach (var ip in ips)
+            {
+                _rdns.TryRemove(ip, out _);
+                _abuse.TryRemove(ip, out _);
+                _greyNoise.TryRemove(ip, out _);
+            }
+        }
 
         // ── scheduling (engine thread → async lookups) ──
 
@@ -266,7 +286,9 @@ namespace Omnipotent.Services.OmniDefence.Fingerprint
         public void Consider(IpFingerprint fp, IpRecord? rec, bool allowKeyed = true)
         {
             string ip = fp.Ip;
-            if (!IPAddress.TryParse(ip, out var addr) || IsPrivate(addr)) return;
+            // A /64 is cached under its network but looked up by an address actually in use.
+            string address = fp.LastAddress ?? ip;
+            if (!IPAddress.TryParse(address, out var addr) || IsPrivate(addr)) return;
             var settings = Settings();
             long nowUtc = NowMs() / 1000;
 
@@ -284,9 +306,9 @@ namespace Omnipotent.Services.OmniDefence.Fingerprint
             if (!allowKeyed || !relevant || benignKnown) return;
 
             if (settings.IntelAbuseIpDb && (!_abuse.TryGetValue(ip, out var a) || nowUtc - a.FetchedUtc > KeyedTtl.TotalSeconds))
-                Start(ip, "abuseipdb", () => LookupAbuseIpDbAsync(ip));
+                Start(ip, "abuseipdb", () => LookupAbuseIpDbAsync(ip, address));
             if (settings.IntelGreyNoise && (!_greyNoise.TryGetValue(ip, out var g) || nowUtc - g.FetchedUtc > KeyedTtl.TotalSeconds))
-                Start(ip, "greynoise", () => LookupGreyNoiseAsync(ip));
+                Start(ip, "greynoise", () => LookupGreyNoiseAsync(ip, address));
         }
 
         private void Start(string ip, string provider, Func<Task<bool>> work)
@@ -310,39 +332,48 @@ namespace Omnipotent.Services.OmniDefence.Fingerprint
             });
         }
 
-        private async Task<bool> LookupRdnsAsync(string ip, IPAddress addr)
+        internal async Task<bool> LookupRdnsAsync(string ip, IPAddress addr)
         {
-            var result = new RdnsResult { FetchedUtc = NowMs() / 1000 };
-            try
+            var result = new RdnsResult { FetchedUtc = NowMs() / 1000, Answered = true };
+            // A timeout or a failing server is no answer: caching it as "no PTR" called real crawlers
+            // fakes for a week. Whatever was known stays, and the IP is asked about again once Start
+            // lets the key go (10 minutes).
+            var (ptrAnswered, name) = await AskDnsAsync(() => ReverseLookup(addr));
+            if (!ptrAnswered) return false;
+            string host = name?.TrimEnd('.') ?? "";
+            if (host.Length > 0 && !IPAddress.TryParse(host, out _))
             {
-                var ptr = Dns.GetHostEntryAsync(addr);
-                if (await Task.WhenAny(ptr, Task.Delay(DnsTimeout)) == ptr && ptr.IsCompletedSuccessfully)
-                {
-                    string host = ptr.Result.HostName?.TrimEnd('.') ?? "";
-                    if (!string.IsNullOrEmpty(host) && !IPAddress.TryParse(host, out _))
-                    {
-                        result.Host = host.Length > 253 ? host.Substring(0, 253) : host;
-                        var fwd = Dns.GetHostAddressesAsync(result.Host);
-                        if (await Task.WhenAny(fwd, Task.Delay(DnsTimeout)) == fwd && fwd.IsCompletedSuccessfully)
-                        {
-                            result.ForwardConfirmed = fwd.Result.Any(a => a.Equals(addr) || (a.IsIPv4MappedToIPv6 && a.MapToIPv4().Equals(addr)));
-                        }
-                    }
-                }
+                result.Host = host.Length > 253 ? host.Substring(0, 253) : host;
+                var (fwdAnswered, addresses) = await AskDnsAsync(() => ForwardLookup(result.Host));
+                // Only a name that would prove something waits for a real answer; for the rest the
+                // name's owner could keep the verdict open for good with a DNS server that never replies.
+                if (!fwdAnswered && ProvesIdentity(result.Host)) return false;
+                result.ForwardConfirmed = addresses?.Any(a => a.Equals(addr) || (a.IsIPv4MappedToIPv6 && a.MapToIPv4().Equals(addr))) == true;
             }
-            catch { /* NXDOMAIN etc.: "no PTR" is itself the answer */ }
             _rdns[ip] = result;
             await PersistAsync(ip, "rdns", result);
             return true;
         }
 
-        private async Task<bool> LookupAbuseIpDbAsync(string ip)
+        /// <summary>One DNS question. Answered covers "no such name"; a timeout or any other failure is no answer.</summary>
+        private static async Task<(bool Answered, T? Value)> AskDnsAsync<T>(Func<Task<T>> ask) where T : class?
+        {
+            try { return (true, await ask().WaitAsync(DnsTimeout)); }
+            catch (SocketException ex) when (ex.SocketErrorCode is SocketError.HostNotFound or SocketError.NoData) { return (true, null); }
+            catch { return (false, null); }
+        }
+
+        private static bool ProvesIdentity(string host) =>
+            CrawlerRdnsSuffixes.Values.Any(suffixes => suffixes.Any(s => host.EndsWith(s, StringComparison.OrdinalIgnoreCase)))
+            || ResearchRdns.Any(r => host.EndsWith(r.Suffix, StringComparison.OrdinalIgnoreCase));
+
+        private async Task<bool> LookupAbuseIpDbAsync(string ip, string address)
         {
             string? key = await GetApiKey("AbuseIPDBKey");
             if (string.IsNullOrWhiteSpace(key)) return false;
             if (!TryConsumeBudget("abuseipdb", Settings().AbuseIpDbDailyBudget)) return false;
 
-            using var request = new HttpRequestMessage(HttpMethod.Get, $"https://api.abuseipdb.com/api/v2/check?ipAddress={Uri.EscapeDataString(ip)}&maxAgeInDays=90");
+            using var request = new HttpRequestMessage(HttpMethod.Get, $"https://api.abuseipdb.com/api/v2/check?ipAddress={Uri.EscapeDataString(address)}&maxAgeInDays=90");
             request.Headers.Add("Key", key);
             request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
             using var response = await Http.SendAsync(request);
@@ -363,13 +394,13 @@ namespace Omnipotent.Services.OmniDefence.Fingerprint
             return true;
         }
 
-        private async Task<bool> LookupGreyNoiseAsync(string ip)
+        private async Task<bool> LookupGreyNoiseAsync(string ip, string address)
         {
             string? key = await GetApiKey("GreyNoiseKey");
             if (string.IsNullOrWhiteSpace(key)) return false;
             if (!TryConsumeBudget("greynoise", Settings().GreyNoiseDailyBudget)) return false;
 
-            using var request = new HttpRequestMessage(HttpMethod.Get, $"https://api.greynoise.io/v3/community/{Uri.EscapeDataString(ip)}");
+            using var request = new HttpRequestMessage(HttpMethod.Get, $"https://api.greynoise.io/v3/community/{Uri.EscapeDataString(address)}");
             request.Headers.Add("key", key);
             request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
             using var response = await Http.SendAsync(request);
@@ -423,7 +454,10 @@ namespace Omnipotent.Services.OmniDefence.Fingerprint
                 {
                     switch (provider)
                     {
-                        case "rdns": _rdns[ip] = JsonConvert.DeserializeObject<RdnsResult>(json)!; break;
+                        case "rdns":
+                            var rdns = JsonConvert.DeserializeObject<RdnsResult>(json)!;
+                            if (rdns.Answered || rdns.ForwardConfirmed) _rdns[ip] = rdns; // else ask again
+                            break;
                         case "abuseipdb": _abuse[ip] = JsonConvert.DeserializeObject<AbuseResult>(json)!; break;
                         case "greynoise": _greyNoise[ip] = JsonConvert.DeserializeObject<GreyNoiseResult>(json)!; break;
                     }
@@ -460,14 +494,16 @@ namespace Omnipotent.Services.OmniDefence.Fingerprint
                         if (_feedLoadedUtc.TryGetValue(feed.Name, out var at) && DateTime.UtcNow - at < feed.Refresh) continue;
                         try
                         {
-                            string body = await Http.GetStringAsync(feed.Url, ct);
+                            string body = await FetchFeed(feed.Url, ct);
                             if (IngestFeed(feed, body, fromCache: false) > 0)
                             {
                                 WriteFeedCache(feed, body);
                                 changed = true;
                             }
                         }
-                        catch (OperationCanceledException) { return; }
+                        // HttpClient's own timeout is an OperationCanceledException too; it is a failed
+                        // download, not a shutdown, and used to end the loop for good.
+                        catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
                         catch (Exception ex)
                         {
                             // Retry after a short backoff rather than on every loop.

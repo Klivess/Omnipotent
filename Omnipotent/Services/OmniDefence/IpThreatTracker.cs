@@ -1,10 +1,15 @@
+using Microsoft.Data.Sqlite;
+using Omnipotent.Services.OmniDefence.Fingerprint;
 using System.Collections.Concurrent;
+using System.Net;
+using System.Net.Sockets;
 
 namespace Omnipotent.Services.OmniDefence
 {
     /// <summary>
     /// In-memory cache of IP records keyed by IP. Hot-path lookups for the
     /// request pipeline; persists writes back to <see cref="OmniDefenceStore"/>.
+    /// A public IPv6 address is keyed by its /64 (<see cref="NetworkKey"/>).
     /// </summary>
     public class IpThreatTracker
     {
@@ -42,6 +47,77 @@ namespace Omnipotent.Services.OmniDefence
         /// <summary>The profile rank that makes an IP Klives's: the gate never acts on it.</summary>
         public const int KlivesRank = 5;
 
+        /// <summary>
+        /// How long a profile seen on an IP vouches for it. Addresses are shared and re-assigned: a
+        /// link that never lapsed left a hotel's or mobile carrier's IP exempt from every block, trap
+        /// and score for whoever used it after one Klives login.
+        /// </summary>
+        public static readonly TimeSpan ProfileLinkWindow = TimeSpan.FromDays(7);
+
+        /// <summary>Whether a profile was seen on this IP recently enough to vouch for it. Caller holds lock(rec).</summary>
+        public static bool HasCurrentProfile(IpRecord rec, long nowUtc) =>
+            !string.IsNullOrWhiteSpace(rec.AssociatedProfileId)
+            && rec.AssociatedProfileLastSeenUtc is long seen && nowUtc - seen <= (long)ProfileLinkWindow.TotalSeconds;
+
+        /// <summary>Whether that profile is Klives's. Caller holds lock(rec).</summary>
+        public static bool IsCurrentlyKlives(IpRecord rec, long nowUtc) =>
+            rec.AssociatedProfileRank >= KlivesRank && HasCurrentProfile(rec, nowUtc);
+
+        /// <summary>
+        /// The key an address is judged under. One subscriber holds a whole IPv6 /64 and can use a new
+        /// address for every request, so public IPv6 is keyed by its /64, written as that network's
+        /// first address; everything else is keyed as it is.
+        /// </summary>
+        public static string NetworkKey(string ip)
+        {
+            if (string.IsNullOrEmpty(ip) || !ip.Contains(':') || !IPAddress.TryParse(ip, out var address)) return ip;
+            if (address.IsIPv4MappedToIPv6) return address.MapToIPv4().ToString();
+            if (address.AddressFamily != AddressFamily.InterNetworkV6 || IpIntelService.IsPrivate(address)) return ip;
+            byte[] bytes = address.GetAddressBytes();
+            Array.Clear(bytes, 8, 8);
+            return new IPAddress(bytes).ToString();
+        }
+
+        /// <summary>
+        /// SQL condition matching the <c>ip</c> column against every address of the /64 a public IPv6
+        /// address is judged under, its key included; null for any other address, which has only its
+        /// own rows. Records and IP events are kept under the key, but the request and sign-in logs keep
+        /// each caller's full address, so "ip = $ip" finds none of them for a record opened by its key.
+        /// Ranges on the text, so an index on ip serves them.
+        /// </summary>
+        internal static string? NetworkFilterSql(string? ip, IDictionary<string, object?> parameters)
+        {
+            if (string.IsNullOrEmpty(ip) || !IPAddress.TryParse(NetworkKey(ip), out var network)
+                || network.AddressFamily != AddressFamily.InterNetworkV6 || IpIntelService.IsPrivate(network)) return null;
+            byte[] bytes = network.GetAddressBytes();
+            var groups = new string[4];
+            for (int i = 0; i < 4; i++) groups[i] = ((bytes[i * 2] << 8) | bytes[i * 2 + 1]).ToString("x");
+            if (groups[0] == "0") return null; // ::/16 is not assigned to anyone
+
+            var ranges = new List<string>();
+            void StartingWith(string prefix, string extra = "")
+            {
+                string from = "$net" + ranges.Count, to = from + "End";
+                parameters[from] = prefix;
+                parameters[to] = prefix[..^1] + ";"; // the character after ':'
+                ranges.Add($"(ip >= {from} AND ip < {to}{extra})");
+            }
+            StartingWith(string.Join(':', groups) + ":");
+            // The shortened forms, where "::" stands for zeros that begin inside the network's four groups.
+            if (groups[3] == "0")
+            {
+                int zerosFrom = 3;
+                while (groups[zerosFrom - 1] == "0") zerosFrom--;
+                // Five groups after "a::" leave it only two zeros: the fourth group is then not zero.
+                StartingWith(string.Join(':', groups[..zerosFrom]) + "::", zerosFrom == 1 ? " AND ip NOT GLOB '*::*:*:*:*:*'" : "");
+            }
+            else if (groups[1] == "0" && groups[2] == "0")
+            {
+                StartingWith($"{groups[0]}::{groups[3]}:", " AND ip GLOB '*::*:*:*:*:*'");
+            }
+            return "(" + string.Join(" OR ", ranges) + ")";
+        }
+
         /// <summary>Whether every stored IP record has loaded. Until then only the preloaded gate is known.</summary>
         public bool Loaded => loaded;
 
@@ -59,13 +135,23 @@ namespace Omnipotent.Services.OmniDefence
         public Action<IpRecord, string, string>? AutoEscalated { get; set; }
 
         /// <summary>
-        /// Classes the fingerprint engine only assigns on strong evidence that a person (or Klives)
-        /// is behind the IP: a Klives-rank profile, or trusted input events from the browser beacon.
-        /// Accumulated score never auto-escalates these; a probe or credential attack reclassifies
-        /// the IP first (hard rules), which lifts the protection.
+        /// Classes that say a person (or Klives) is behind the IP: a Klives-rank profile, or input
+        /// events from the browser beacon. They keep alerts quiet. Only Owner is exempt from score
+        /// escalation: the beacon is public and its input counts come from the client, so Human can be
+        /// forged and only raises the scores that escalate (<see cref="HumanLeniency"/>).
         /// </summary>
         public static bool IsProvenPerson(string? classification) =>
             classification is "Owner" or "Human";
+
+        /// <summary>How much more score a Human-class IP may collect before it is watched or blocked.</summary>
+        internal const int HumanLeniency = 2;
+        private const double MaxThreatScore = 1000;
+
+        /// <summary>The score at which <paramref name="threshold"/> applies to this IP. Never past the score's ceiling, or it could not be reached.</summary>
+        private static double ThresholdFor(IpRecord rec, int threshold) =>
+            rec.Classification == nameof(IpClass.Human)
+                ? Math.Max(threshold, Math.Min(threshold * (double)HumanLeniency, MaxThreatScore))
+                : threshold;
 
         public IpThreatTracker(OmniDefenceStore store)
         {
@@ -76,15 +162,95 @@ namespace Omnipotent.Services.OmniDefence
         public async Task<OmniDefenceStore.ReadCost> LoadAsync()
         {
             var (all, cost) = await store.LoadAllIpRecordsMeasuredAsync();
+            bool exemptScoresDropped = await store.GetSettingAsync(ExemptScoresDroppedKey) != null;
+            long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            // Rows written when every IPv6 address had its own record fold into their /64's.
+            var networks = new Dictionary<string, IpRecord>(StringComparer.OrdinalIgnoreCase);
+            var folded = new List<string>();
             foreach (var r in all)
             {
-                cache[r.Ip] = r;
+                string key = NetworkKey(r.Ip);
+                bool renamed = !string.Equals(key, r.Ip, StringComparison.OrdinalIgnoreCase);
+                if (renamed)
+                {
+                    folded.Add(r.Ip);
+                    r.Ip = key;
+                }
+                // A row still under a full IPv6 address is as old as those the setting stands for.
+                bool dropped = (renamed || !exemptScoresDropped) && DropScoreFromPermanentLink(r, now);
+                bool shared = networks.TryGetValue(key, out var other);
+                networks[key] = shared ? Fold(other!, r) : r;
+                if (renamed || shared || dropped) MarkDirty(key);
             }
+            foreach (var (key, r) in networks) cache[key] = r;
+            lock (foldedRows) foldedRows.AddRange(folded);
             // The database is the truth: an IP the file still had as blocked, but which was unblocked
             // after the file was last written, is judged by its record from here on.
             loaded = true;
             preloadedGate = null;
+            if (!exemptScoresDropped)
+            {
+                try
+                {
+                    // Scores first: a crash between the two only repeats the pass.
+                    await PersistAllDirtyAsync();
+                    await store.SetSettingAsync(ExemptScoresDroppedKey, now.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                }
+                catch { /* the records have loaded and stay flagged for the next flush; a start must not fail over this */ }
+            }
             return cost;
+        }
+
+        /// <summary>od_settings key, set once <see cref="DropScoreFromPermanentLink"/> has run over the stored records.</summary>
+        internal const string ExemptScoresDroppedKey = "permanent_link_scores_dropped";
+
+        /// <summary>
+        /// For records written when a profile link never lapsed: requests kept adding score long after
+        /// the profile was last seen, with the IP exempt all the while, so the date of the last request
+        /// does not show that the score is exempt. Returns true if it dropped one.
+        /// </summary>
+        private static bool DropScoreFromPermanentLink(IpRecord rec, long nowUtc)
+        {
+            if (rec.ThreatScore <= 0 || string.IsNullOrWhiteSpace(rec.AssociatedProfileId) || HasCurrentProfile(rec, nowUtc)) return false;
+            if (rec.Status != nameof(IpStatus.Normal) && rec.Status != nameof(IpStatus.Watch)) return false;
+            rec.ThreatScore = 0;
+            return true;
+        }
+
+        // Stored rows whose address now belongs to a /64 record; removed by the next EvictIdleAsync,
+        // once that record has been written.
+        private readonly List<string> foldedRows = new();
+
+        /// <summary>
+        /// One record for two of the same network: the later one, with the stricter status and the
+        /// higher counts. Highest, not summed, so folding the same rows again changes nothing.
+        /// </summary>
+        private static IpRecord Fold(IpRecord a, IpRecord b)
+        {
+            var (rec, older) = a.LastSeen >= b.LastSeen ? (a, b) : (b, a);
+            if (Severity(older.Status) > Severity(rec.Status))
+            {
+                rec.Status = older.Status;
+                rec.LastBlockReason = older.LastBlockReason;
+            }
+            rec.FirstSeen = Math.Min(rec.FirstSeen, older.FirstSeen);
+            rec.TotalRequests = Math.Max(rec.TotalRequests, older.TotalRequests);
+            rec.SuccessfulRequests = Math.Max(rec.SuccessfulRequests, older.SuccessfulRequests);
+            rec.UnauthAttempts = Math.Max(rec.UnauthAttempts, older.UnauthAttempts);
+            rec.DenyCount = Math.Max(rec.DenyCount, older.DenyCount);
+            rec.ThreatScore = Math.Max(rec.ThreatScore, older.ThreatScore);
+            rec.FirstAlertedUtc ??= older.FirstAlertedUtc;
+            rec.LastAlertedUtc ??= older.LastAlertedUtc;
+            rec.EscalationLevel = Math.Max(rec.EscalationLevel, older.EscalationLevel);
+            if (string.IsNullOrWhiteSpace(rec.Notes)) rec.Notes = older.Notes;
+            if ((older.AssociatedProfileLastSeenUtc ?? 0) > (rec.AssociatedProfileLastSeenUtc ?? 0))
+            {
+                rec.AssociatedProfileId = older.AssociatedProfileId;
+                rec.AssociatedProfileName = older.AssociatedProfileName;
+                rec.AssociatedProfileRank = older.AssociatedProfileRank;
+                rec.AssociatedProfileLastSeenUtc = older.AssociatedProfileLastSeenUtc;
+            }
+            return rec;
         }
 
         /// <summary>
@@ -97,7 +263,9 @@ namespace Omnipotent.Services.OmniDefence
             var map = new Dictionary<string, OmniDefenceGateSnapshot.Entry>(StringComparer.OrdinalIgnoreCase);
             foreach (var entry in entries)
             {
-                if (entry != null && !string.IsNullOrWhiteSpace(entry.Ip)) map[entry.Ip] = entry;
+                if (entry == null || string.IsNullOrWhiteSpace(entry.Ip)) continue;
+                string key = NetworkKey(entry.Ip);
+                if (!map.TryGetValue(key, out var had) || Severity(entry.Status) > Severity(had.Status)) map[key] = entry;
             }
             if (!loaded) preloadedGate = map;
             return map.Count;
@@ -105,7 +273,7 @@ namespace Omnipotent.Services.OmniDefence
 
         /// <summary>The preloaded gate entry for an IP, while the records are still loading.</summary>
         private OmniDefenceGateSnapshot.Entry? Preloaded(string ip) =>
-            !loaded && preloadedGate is { } early && early.TryGetValue(ip, out var entry) ? entry : null;
+            !loaded && preloadedGate is { } early && early.TryGetValue(NetworkKey(ip), out var entry) ? entry : null;
 
         /// <summary>Audit-row ids covered by one read of a profile-link pass, so no read holds a read slot for long.</summary>
         internal const int ProfileLinkSpan = 5_000;
@@ -149,7 +317,7 @@ namespace Omnipotent.Services.OmniDefence
 
         public IpRecord GetOrCreate(string ip)
         {
-            return cache.GetOrAdd(ip, key =>
+            return cache.GetOrAdd(NetworkKey(ip), key =>
             {
                 // A brand-new IP must be persisted at least once.
                 MarkDirty(key);
@@ -166,10 +334,17 @@ namespace Omnipotent.Services.OmniDefence
         /// <summary>Flags an IP's record as needing to be written back on the next flush.</summary>
         public void MarkDirty(string? ip)
         {
-            if (!string.IsNullOrEmpty(ip)) dirty[ip] = 0;
+            if (!string.IsNullOrEmpty(ip)) dirty[NetworkKey(ip)] = 0;
         }
 
-        public IpRecord? Get(string ip) => cache.TryGetValue(ip, out var r) ? r : null;
+        /// <summary>Flags a changed record, and puts it back if <see cref="EvictIdleAsync"/> dropped it between the caller getting it and changing it.</summary>
+        private void MarkChanged(IpRecord rec)
+        {
+            cache.TryAdd(rec.Ip, rec);
+            MarkDirty(rec.Ip);
+        }
+
+        public IpRecord? Get(string ip) => cache.TryGetValue(NetworkKey(ip), out var r) ? r : null;
 
         public IEnumerable<IpRecord> All() => cache.Values;
 
@@ -178,7 +353,7 @@ namespace Omnipotent.Services.OmniDefence
         /// </summary>
         public GateDecision Evaluate(string ip)
         {
-            string? status = cache.TryGetValue(ip, out var rec) ? rec.Status : Preloaded(ip)?.Status;
+            string? status = Get(ip) is { } rec ? rec.Status : Preloaded(ip)?.Status;
             return status switch
             {
                 nameof(IpStatus.Blocked) => GateDecision.Block,
@@ -199,7 +374,7 @@ namespace Omnipotent.Services.OmniDefence
             if (string.IsNullOrEmpty(ip)) return 0;
             long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
             long cutoff = now - (long)window.TotalSeconds;
-            var queue = recentAuthFailures.GetOrAdd(ip, _ => new ConcurrentQueue<long>());
+            var queue = recentAuthFailures.GetOrAdd(NetworkKey(ip), _ => new ConcurrentQueue<long>());
             queue.Enqueue(now);
             // Prune expired entries and cap length so a hammering scanner can't grow memory.
             while (queue.TryPeek(out long oldest) && (oldest < cutoff || queue.Count > 100))
@@ -220,7 +395,9 @@ namespace Omnipotent.Services.OmniDefence
             lock (rec)
             {
                 before = rec.Status;
-                rec.LastSeen = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                DropScoreOfLapsedLink(rec, now);
+                rec.LastSeen = now;
                 rec.TotalRequests++;
                 switch (outcome)
                 {
@@ -277,11 +454,11 @@ namespace Omnipotent.Services.OmniDefence
                         rec.ThreatScore += 1;
                         break;
                 }
-                rec.ThreatScore = Math.Clamp(rec.ThreatScore, 0, 1000);
-                ApplyAutoEscalation(rec);
+                rec.ThreatScore = Math.Clamp(rec.ThreatScore, 0, MaxThreatScore);
+                ApplyAutoEscalation(rec, now);
                 after = rec.Status;
             }
-            MarkDirty(ip);
+            MarkChanged(rec);
             ReportEscalation(rec, before, after);
             return rec;
         }
@@ -293,19 +470,38 @@ namespace Omnipotent.Services.OmniDefence
         }
 
         /// <summary>Auto-escalation of status: only escalates, never downgrades away from manual states. Caller holds lock(rec).</summary>
-        private void ApplyAutoEscalation(IpRecord rec)
+        private void ApplyAutoEscalation(IpRecord rec, long nowUtc)
         {
-            if (!string.IsNullOrWhiteSpace(rec.AssociatedProfileId) || rec.Status == nameof(IpStatus.Blocked) || rec.Status == nameof(IpStatus.Honeypot)) return;
-            if (IsProvenPerson(rec.Classification)) return;
-            if (rec.ThreatScore >= AutoBlockScore)
+            if (HasCurrentProfile(rec, nowUtc) || rec.Status == nameof(IpStatus.Blocked) || rec.Status == nameof(IpStatus.Honeypot)) return;
+            if (rec.Classification == nameof(IpClass.Owner)) return;
+            if (rec.ThreatScore >= ThresholdFor(rec, AutoBlockScore))
             {
                 rec.Status = nameof(IpStatus.Blocked);
                 rec.LastBlockReason = $"Auto: threat score reached {rec.ThreatScore:F0}";
             }
-            else if (rec.ThreatScore >= AutoWatchScore && rec.Status == nameof(IpStatus.Normal))
+            else if (rec.ThreatScore >= ThresholdFor(rec, AutoWatchScore) && rec.Status == nameof(IpStatus.Normal))
             {
                 rec.Status = nameof(IpStatus.Watch);
             }
+        }
+
+        /// <summary>
+        /// The score an IP collected while a profile exempted it says nothing about who uses it now, and
+        /// may stand far past the block mark: kept, it would block a returning user on the first request
+        /// after the link lapsed, before they could sign in. So it starts again from zero at the first
+        /// request after the link lapsed. From then on the score was earned without an exemption and is
+        /// never dropped here, however high it stands: a Human-class IP may pass the block mark
+        /// unblocked (<see cref="HumanLeniency"/>). Returns true while no request has come in since the
+        /// lapse. Caller holds lock(rec).
+        /// </summary>
+        private static bool DropScoreOfLapsedLink(IpRecord rec, long nowUtc)
+        {
+            if (string.IsNullOrWhiteSpace(rec.AssociatedProfileId) || HasCurrentProfile(rec, nowUtc)) return false;
+            if (rec.Status != nameof(IpStatus.Normal) && rec.Status != nameof(IpStatus.Watch)) return false;
+            long lapsedAt = (rec.AssociatedProfileLastSeenUtc ?? 0) + (long)ProfileLinkWindow.TotalSeconds;
+            if (rec.LastSeen > lapsedAt) return false;
+            rec.ThreatScore = 0;
+            return true;
         }
 
         /// <summary>
@@ -321,11 +517,13 @@ namespace Omnipotent.Services.OmniDefence
             lock (rec)
             {
                 before = rec.Status;
-                rec.ThreatScore = Math.Clamp(rec.ThreatScore + delta, 0, 1000);
-                ApplyAutoEscalation(rec);
+                long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                // With no request since the lapse, the class describes traffic the profile vouched for.
+                if (!DropScoreOfLapsedLink(rec, now)) rec.ThreatScore = Math.Clamp(rec.ThreatScore + delta, 0, MaxThreatScore);
+                ApplyAutoEscalation(rec, now);
                 after = rec.Status;
             }
-            MarkDirty(ip);
+            MarkChanged(rec);
             ReportEscalation(rec, before, after);
             return rec;
         }
@@ -350,14 +548,18 @@ namespace Omnipotent.Services.OmniDefence
                 rec.Status = status.ToString();
                 if (status == IpStatus.Blocked) rec.LastBlockReason = reason;
             }
-            MarkDirty(ip);
+            MarkChanged(rec);
             return true;
         }
 
         public Task PersistAsync(IpRecord rec)
         {
             // This record is being written now, so it no longer needs a flush.
-            if (rec != null) dirty.TryRemove(rec.Ip, out _);
+            if (rec != null)
+            {
+                cache.TryAdd(rec.Ip, rec); // see MarkChanged
+                dirty.TryRemove(rec.Ip, out _);
+            }
             return store.UpsertIpRecordAsync(rec);
         }
 
@@ -389,6 +591,98 @@ namespace Omnipotent.Services.OmniDefence
             }
         }
 
+        /// <summary>Records kept at most; past it the longest-idle ones nobody has acted on go first, whatever their age.</summary>
+        public const int MaxRecords = 50_000;
+        private const int EvictionBatch = 500;
+        private const long AuthFailureMemorySeconds = 3600;
+
+        /// <summary>
+        /// Drops the records of IPs not seen for <paramref name="idleDays"/> days (0 or less keeps them)
+        /// that nothing hangs on: status Normal, a score below the watch mark, no note, no linked
+        /// profile. Every address that ever connected used to stay in memory, in the database and in
+        /// each pass over the records for good. The request log and IP events keep the history, and an
+        /// IP that returns starts a new record. Beyond <paramref name="maxRecords"/> the longest idle go
+        /// too, Normal before Watch; IPs the gate acts on are never dropped. Returns the IPs dropped.
+        /// </summary>
+        public async Task<IReadOnlyList<string>> EvictIdleAsync(int idleDays, Func<string, bool>? keep = null, int maxRecords = MaxRecords)
+        {
+            if (!loaded) return Array.Empty<string>();
+            long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            foreach (var kv in recentAuthFailures)
+            {
+                if (kv.Value.All(t => t < now - AuthFailureMemorySeconds)) recentAuthFailures.TryRemove(kv);
+            }
+
+            await PersistAllDirtyAsync();
+            var rows = new List<(string Ip, long SeenAtMost)>();
+            lock (foldedRows)
+            {
+                rows.AddRange(foldedRows.Select(ip => (ip, long.MaxValue)));
+                foldedRows.Clear();
+            }
+
+            var dropped = new List<string>();
+            bool TryDrop(IpRecord rec, bool idleOnly)
+            {
+                if (keep?.Invoke(rec.Ip) == true) return false;
+                lock (rec)
+                {
+                    if (!IsForgettable(rec) || dirty.ContainsKey(rec.Ip)) return false;
+                    if (idleOnly && (rec.LastSeen > now - idleDays * 86_400L || rec.Status != nameof(IpStatus.Normal) || rec.ThreatScore >= AutoWatchScore)) return false;
+                    if (!cache.TryRemove(new KeyValuePair<string, IpRecord>(rec.Ip, rec))) return false;
+                    rows.Add((rec.Ip, rec.LastSeen));
+                    dropped.Add(rec.Ip);
+                    return true;
+                }
+            }
+
+            if (idleDays > 0)
+            {
+                foreach (var rec in cache.Values) TryDrop(rec, idleOnly: true);
+            }
+            int over = cache.Count - maxRecords;
+            if (over > 0)
+            {
+                foreach (var rec in cache.Values.Where(IsForgettable)
+                    .Select(r => (Rec: r, Watched: r.Status == nameof(IpStatus.Watch), r.LastSeen))
+                    .OrderBy(r => r.Watched).ThenBy(r => r.LastSeen).Select(r => r.Rec))
+                {
+                    if (TryDrop(rec, idleOnly: false) && --over <= 0) break;
+                }
+            }
+
+            foreach (var batch in rows.Chunk(EvictionBatch)) await DeleteRowsAsync(batch);
+            return dropped;
+        }
+
+        private static bool IsForgettable(IpRecord rec) =>
+            rec.Status is nameof(IpStatus.Normal) or nameof(IpStatus.Watch)
+            && string.IsNullOrWhiteSpace(rec.Notes) && string.IsNullOrWhiteSpace(rec.AssociatedProfileId);
+
+        /// <summary>Deletes the stored rows of these IPs, except where a request has come in since (its row is newer).</summary>
+        private Task DeleteRowsAsync(IReadOnlyCollection<(string Ip, long SeenAtMost)> rows) => store.WithLockAsync(async conn =>
+        {
+            using var transaction = (SqliteTransaction)await conn.BeginTransactionAsync();
+            using var record = conn.CreateCommand();
+            record.Transaction = transaction;
+            record.CommandText = "DELETE FROM ip_records WHERE ip=$ip AND last_seen<=$seen";
+            var recordIp = record.Parameters.Add("$ip", SqliteType.Text);
+            var seenAtMost = record.Parameters.Add("$seen", SqliteType.Integer);
+            using var derived = conn.CreateCommand();
+            derived.Transaction = transaction;
+            derived.CommandText = "DELETE FROM ip_fingerprints WHERE ip=$ip; DELETE FROM ip_intel WHERE ip=$ip;";
+            var derivedIp = derived.Parameters.Add("$ip", SqliteType.Text);
+            foreach (var (ip, seen) in rows)
+            {
+                recordIp.Value = ip;
+                seenAtMost.Value = seen;
+                if (await record.ExecuteNonQueryAsync() == 0) continue;
+                derivedIp.Value = ip;
+                await derived.ExecuteNonQueryAsync();
+            }
+            await transaction.CommitAsync();
+        });
+
         public void SetStatus(string ip, IpStatus status, string? reason)
         {
             var rec = GetOrCreate(ip);
@@ -397,14 +691,14 @@ namespace Omnipotent.Services.OmniDefence
                 rec.Status = status.ToString();
                 if (status == IpStatus.Blocked) rec.LastBlockReason = reason;
             }
-            MarkDirty(ip);
+            MarkChanged(rec);
         }
 
         public void SetNotes(string ip, string? notes)
         {
             var rec = GetOrCreate(ip);
             lock (rec) { rec.Notes = notes; }
-            MarkDirty(ip);
+            MarkChanged(rec);
         }
 
         public void LinkProfile(IpRecord rec, string? profileId, string? profileName, int? profileRank, long seenUtc)
@@ -420,14 +714,18 @@ namespace Omnipotent.Services.OmniDefence
                 rec.AssociatedProfileRank = profileRank;
                 rec.AssociatedProfileLastSeenUtc = seenUtc;
             }
-            MarkDirty(rec.Ip);
+            MarkChanged(rec);
         }
 
+        /// <summary>Whether Klives was seen on this IP within <see cref="ProfileLinkWindow"/>.</summary>
         public bool IsLinkedToKlives(string ip)
         {
             if (string.IsNullOrWhiteSpace(ip)) return false;
             var rec = Get(ip);
-            if (rec != null) return rec.AssociatedProfileRank >= KlivesRank;
+            if (rec != null)
+            {
+                lock (rec) return IsCurrentlyKlives(rec, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+            }
             return Preloaded(ip)?.Rank >= KlivesRank;
         }
     }
