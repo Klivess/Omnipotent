@@ -28,13 +28,17 @@ namespace Omnipotent.Services.Demiurge
 
         /// <summary>Reads a document for which <see cref="Exists"/> is true. Throws when the live file is
         /// missing or holds no document: Newtonsoft reads a zero-length or all-NUL file as null without
-        /// an error, and that must not pass for an empty store.</summary>
-        public static T ReadJson<T>(string path) where T : class
+        /// an error, and that must not pass for an empty store. With <paramref name="ensureBackup"/> a file
+        /// that reads well and has no .bak gets one.</summary>
+        public static T ReadJson<T>(string path, bool ensureBackup = false) where T : class
         {
             if (!File.Exists(path))
                 throw new InvalidDataException($"the file is missing although its backup {Path.GetFileName(BackupPath(path))} exists");
-            return JsonConvert.DeserializeObject<T>(File.ReadAllText(path))
+            string text = File.ReadAllText(path);
+            T document = JsonConvert.DeserializeObject<T>(text)
                 ?? throw new InvalidDataException("the file holds no document (empty or zeroed)");
+            if (ensureBackup) EnsureBackup(path, text);
+            return document;
         }
 
         /// <summary>Atomically replaces <paramref name="path"/> with <paramref name="content"/>.

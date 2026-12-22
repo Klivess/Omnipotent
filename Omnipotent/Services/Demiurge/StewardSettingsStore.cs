@@ -151,8 +151,9 @@ namespace Omnipotent.Services.Demiurge
         }
 
         /// <summary>
-        /// Reads settings that have been saved before. When the live file cannot be read, its .bak is
-        /// used, which holds the same content as the last completed save. If the live file is the newer
+        /// Reads settings that have been saved before. A healthy live file without a .bak (last saved by a
+        /// build that kept none) gets one, so it can be restored although Klives never saves it again.
+        /// When the live file cannot be read, its .bak is used, which holds the same content as the last completed save. If the live file is the newer
         /// of the two, a save may have committed without reaching the .bak, so host shell, outbound mail
         /// and account creation are switched off on what the .bak says; they are off too when neither
         /// file can be read. Older or default values would silently hand back what Klives had restricted.
@@ -165,7 +166,7 @@ namespace Omnipotent.Services.Demiurge
             Exception? failure;
             for (int attempt = 0; ; attempt++)
             {
-                if (TryRead(path, out settings, out failure)) return settings!;
+                if (TryRead(path, live: true, out settings, out failure)) return settings!;
                 if (!forUpdate || failure is not (IOException or UnauthorizedAccessException)
                     || failure is FileNotFoundException or DirectoryNotFoundException) break;
                 if (attempt >= 4)
@@ -175,7 +176,7 @@ namespace Omnipotent.Services.Demiurge
             string error = failure!.Message;
             string? kept = StewardDurableFile.PreserveUnreadable(path, log, "StewardSettingsStore");
             string backup = StewardDurableFile.BackupPath(path);
-            if (TryRead(backup, out settings, out _))
+            if (TryRead(backup, live: false, out settings, out _))
             {
                 // A missing live file reports 1601 here, so it never counts as newer.
                 bool mayBeStale = File.GetLastWriteTimeUtc(path) > File.GetLastWriteTimeUtc(backup);
@@ -205,13 +206,13 @@ namespace Omnipotent.Services.Demiurge
             return restricted;
         }
 
-        private static bool TryRead(string path, out StewardSettings? settings, out Exception? error)
+        private static bool TryRead(string path, bool live, out StewardSettings? settings, out Exception? error)
         {
             settings = null;
             error = null;
             try
             {
-                settings = StewardDurableFile.ReadJson<StewardSettings>(path);
+                settings = StewardDurableFile.ReadJson<StewardSettings>(path, ensureBackup: live);
                 settings.NormalizeRoutes();
                 return true;
             }

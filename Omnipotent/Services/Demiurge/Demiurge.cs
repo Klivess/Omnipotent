@@ -662,6 +662,8 @@ namespace Omnipotent.Services.Demiurge
             {
                 _ = Task.Run(() =>
                 {
+                    try { Settings.GetSystemDefaults(); }
+                    catch (Exception ex) { _ = ServiceLogError(ex, "Demiurge: the system default settings could not be read at start"); }
                     foreach (var existing in Store.ListStewards()) LoadStewardStateFiles(existing.StewardID);
                     try { Files.CleanupExpiredUploads(); }
                     catch (Exception ex) { _ = ServiceLogError(ex, "Demiurge: expired upload cleanup failed during startup"); }
@@ -686,6 +688,7 @@ namespace Omnipotent.Services.Demiurge
                 try { read(); }
                 catch (Exception ex) { _ = ServiceLogError(ex, $"Demiurge: the {what} of {stewardID} could not be read at start"); }
             }
+            Load("settings", () => Settings.Get(stewardID));
             Load("instructions", () => Directives.List(stewardID));
             Load("stimulus hooks", () => Hooks.List(stewardID));
             Load("approvals", () => Gates.ListPending(stewardID));

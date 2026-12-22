@@ -2,6 +2,7 @@ using System.Reflection;
 using Newtonsoft.Json;
 using Omnipotent.Services.Demiurge;
 using Omnipotent.Services.Demiurge.Stimulus;
+using DemiurgeService = Omnipotent.Services.Demiurge.Demiurge;
 
 namespace Omnipotent.Tests.AuditFixes.F3_Demiurge
 {
@@ -273,6 +274,103 @@ namespace Omnipotent.Tests.AuditFixes.F3_Demiurge
                 Assert.Single(Agents().ListActive(pid));
                 File.WriteAllText(roster, "[{");
                 Assert.Equal("commander", Assert.Single(Agents().ListActive(pid)).AgentID);
+            }
+            finally { Directory.Delete(dir, recursive: true); }
+        }
+
+        /// <summary>A settings store in its own folder: the system defaults file is shared by the whole test run.</summary>
+        private static StewardSettingsStore SettingsIn(string dir)
+        {
+            var store = new StewardSettingsStore(_ => { });
+            void Set(string field, string value) => typeof(StewardSettingsStore).GetField(field, BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(store, value);
+            Set("dir", dir);
+            Set("systemDefaultsPath", Path.Combine(dir, "_system-defaults.json"));
+            return store;
+        }
+
+        /// <summary>Damages a file the way a failing disk does: the time of its last save stays.</summary>
+        private static void DamageInPlace(string path, string content)
+        {
+            DateTime saved = File.GetLastWriteTimeUtc(path);
+            File.WriteAllText(path, content);
+            File.SetLastWriteTimeUtc(path, saved);
+        }
+
+        [Theory]
+        [InlineData("{\"AllowHostShell\":")]
+        [InlineData("")]
+        [InlineData("\0\0\0\0")]
+        public void SettingsSavedByAnOlderBuildSurviveDamageOnceTheyHaveBeenRead(string damaged)
+        {
+            string dir = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "f3-settings-" + Guid.NewGuid().ToString("N"))).FullName;
+            try
+            {
+                static void Change(StewardSettings s)
+                {
+                    s.AllowHostShell = s.AllowOutboundEmail = s.AllowAccountCreation = true;
+                    s.CommanderModel = "custom/commander";
+                    s.BlockedDomains = new List<string> { "example.com" };
+                    s.CouncilMaxPerDay = 7;
+                }
+                SettingsIn(dir).Update(pid, Change);
+                SettingsIn(dir).UpdateSystemDefaults(Change);
+                string own = Path.Combine(dir, pid + ".settings.json"), defaults = Path.Combine(dir, "_system-defaults.json");
+                foreach (var (path, read) in new (string, Func<StewardSettings>)[]
+                    { (own, () => SettingsIn(dir).Get(pid)), (defaults, () => SettingsIn(dir).GetSystemDefaults()) })
+                {
+                    File.Delete(path + ".bak");
+                    string saved = File.ReadAllText(path);
+                    read();
+                    Assert.Equal(saved, File.ReadAllText(path + ".bak"));
+
+                    DamageInPlace(path, damaged);
+                    var settings = read();
+                    Assert.True(settings.AllowHostShell && settings.AllowOutboundEmail && settings.AllowAccountCreation);
+                    Assert.Equal(("custom/commander", 7), (settings.CommanderModel, settings.CouncilMaxPerDay));
+                    Assert.Equal("example.com", Assert.Single(settings.BlockedDomains));
+                    Assert.Equal(saved, File.ReadAllText(path + ".bak")); // reading a damaged file never touches its backup
+                }
+            }
+            finally { Directory.Delete(dir, recursive: true); }
+        }
+
+        [Fact]
+        public void DamagedSettingsThatNeverHadABackupStayRestrictedAndMakeNone()
+        {
+            string dir = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "f3-settings-" + Guid.NewGuid().ToString("N"))).FullName;
+            try
+            {
+                string path = Path.Combine(dir, pid + ".settings.json");
+                File.WriteAllText(path, "{\"AllowHostShell\":");
+                var settings = SettingsIn(dir).Get(pid);
+                Assert.False(settings.AllowHostShell || settings.AllowOutboundEmail || settings.AllowAccountCreation);
+                Assert.False(File.Exists(path + ".bak"));
+            }
+            finally { Directory.Delete(dir, recursive: true); }
+        }
+
+        [Fact]
+        public void TheReadAtStartGivesTheSettingsOfAStewardTheirBackup()
+        {
+            string dir = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "f3-settings-" + Guid.NewGuid().ToString("N"))).FullName;
+            try
+            {
+                var svc = new DemiurgeService();
+                void Set(string name, object value) => typeof(DemiurgeService).GetProperty(name)!.SetValue(svc, value);
+                Set(nameof(DemiurgeService.Settings), SettingsIn(dir));
+                Set(nameof(DemiurgeService.Directives), new StewardDirectiveStore(_ => { }, dir));
+                Set(nameof(DemiurgeService.Hooks), new StimulusHookStore(log));
+                Set(nameof(DemiurgeService.Gates), new StewardGateManager(log, _ => { }));
+                Set(nameof(DemiurgeService.GrandPlans), new StewardGrandPlanStore(_ => { }));
+                Set(nameof(DemiurgeService.Observables), new StewardObservableStore(_ => { }));
+                Set(nameof(DemiurgeService.SubAgents), new StewardSubAgentManager(new StewardStore(_ => { }, Path.Combine(dir, "stewards.json")), log));
+                svc.Settings.EnsureCreated(pid);
+                string backup = Path.Combine(dir, pid + ".settings.json.bak");
+                File.Delete(backup);
+
+                typeof(DemiurgeService).GetMethod("LoadStewardStateFiles", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(svc, new object[] { pid });
+
+                Assert.True(File.Exists(backup));
             }
             finally { Directory.Delete(dir, recursive: true); }
         }
