@@ -1,4 +1,5 @@
 using Newtonsoft.Json;
+using Omnipotent.Data_Handling;
 using Omnipotent.Services.KliveAPI;
 using System.Net;
 using static Omnipotent.Profiles.KMProfileManager;
@@ -13,6 +14,9 @@ namespace Omnipotent.Services.Stratum
     public class StratumRoutes
     {
         private readonly Stratum parent;
+
+        // Upload bodies are buffered in memory by KliveAPI, so each upload route caps them.
+        private const long MaxUploadBytes = 100L * 1024 * 1024;
 
         public StratumRoutes(Stratum parent)
         {
@@ -104,7 +108,7 @@ namespace Omnipotent.Services.Stratum
 
             // ── Artifacts ──
             // Upload binary as raw body. Query params: projectID, revisionID, kind, fileName, contentType.
-            await parent.CreateAPIRoute("/stratum/artifacts/upload", async req =>
+            await parent.CreateBufferedAPIRoute("/stratum/artifacts/upload", async req =>
             {
                 try
                 {
@@ -126,12 +130,18 @@ namespace Omnipotent.Services.Stratum
                         await req.ReturnResponse("empty body", code: HttpStatusCode.BadRequest);
                         return;
                     }
+                    string? overQuota = await StorageQuotaExceeded(user.UserID, data.LongLength);
+                    if (overQuota != null)
+                    {
+                        await req.ReturnResponse(overQuota, code: HttpStatusCode.RequestEntityTooLarge);
+                        return;
+                    }
 
                     var art = parent.Storage.AddArtifact(project.ProjectID, revisionID, kind, fileName, contentType, data);
                     await req.ReturnResponse(JsonConvert.SerializeObject(art));
                 }
                 catch (Exception ex) { await Err(req, ex); }
-            }, HttpMethod.Post, StratumPerms.DesignRun);
+            }, HttpMethod.Post, StratumPerms.DesignRun, MaxUploadBytes);
 
             await parent.CreateAPIRoute("/stratum/artifacts/download", async req =>
             {
@@ -178,7 +188,7 @@ namespace Omnipotent.Services.Stratum
             }, HttpMethod.Get, StratumPerms.ProjectsRead);
 
             // ── Attachments ──
-            await parent.CreateAPIRoute("/stratum/attachments/upload", async req =>
+            await parent.CreateBufferedAPIRoute("/stratum/attachments/upload", async req =>
             {
                 try
                 {
@@ -198,12 +208,18 @@ namespace Omnipotent.Services.Stratum
                         await req.ReturnResponse("empty body", code: HttpStatusCode.BadRequest);
                         return;
                     }
+                    string? overQuota = await StorageQuotaExceeded(user.UserID, data.LongLength);
+                    if (overQuota != null)
+                    {
+                        await req.ReturnResponse(overQuota, code: HttpStatusCode.RequestEntityTooLarge);
+                        return;
+                    }
 
                     var att = parent.Storage.AddAttachment(project.ProjectID, fileName, contentType, data, user.UserID, caption);
                     await req.ReturnResponse(JsonConvert.SerializeObject(att));
                 }
                 catch (Exception ex) { await Err(req, ex); }
-            }, HttpMethod.Post, StratumPerms.DesignRun);
+            }, HttpMethod.Post, StratumPerms.DesignRun, MaxUploadBytes);
 
             await parent.CreateAPIRoute("/stratum/attachments/download", async req =>
             {
@@ -494,6 +510,27 @@ namespace Omnipotent.Services.Stratum
                 return false;
             }
             return true;
+        }
+
+        /// <summary>
+        /// Per-user disk quota for uploads (OmniSetting StratumUserStorageQuotaMB, 0 = unlimited).
+        /// Counts what the user's blob folders hold on disk, because a blob can outlive the
+        /// attachment or project that referenced it.
+        /// </summary>
+        private async Task<string?> StorageQuotaExceeded(string userID, long incomingBytes)
+        {
+            int quotaMb = await parent.GetIntOmniSetting("StratumUserStorageQuotaMB", 5120);
+            if (quotaMb <= 0) return null;
+            long used = BytesOnDisk(Path.Combine(OmniPaths.GetPath(OmniPaths.GlobalPaths.StratumArtifactsDirectory), userID))
+                + BytesOnDisk(Path.Combine(OmniPaths.GetPath(OmniPaths.GlobalPaths.StratumAttachmentsDirectory), userID));
+            if (used + incomingBytes <= quotaMb * 1024L * 1024L) return null;
+            return $"Stratum storage quota reached ({used / (1024 * 1024)} MB on disk of {quotaMb} MB). Ask the administrator to raise StratumUserStorageQuotaMB or clear old files.";
+        }
+
+        public static long BytesOnDisk(string folder)
+        {
+            var dir = new DirectoryInfo(folder);
+            return dir.Exists ? dir.EnumerateFiles("*", SearchOption.AllDirectories).Sum(f => f.Length) : 0;
         }
 
         /// <summary>

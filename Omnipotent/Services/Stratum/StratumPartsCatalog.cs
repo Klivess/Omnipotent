@@ -1,5 +1,6 @@
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
+using System.Collections.Concurrent;
 using System.Net.Http.Headers;
 using System.Text;
 
@@ -25,7 +26,9 @@ namespace Omnipotent.Services.Stratum
 
         private readonly string? mouserApiKey;
         private readonly Action<string>? logger;
-        private readonly Dictionary<string, List<DistributorPart>> cache = new(StringComparer.OrdinalIgnoreCase);
+        // Successful lookups only (failures are retried next time); shared by concurrent enrich_bom calls.
+        private readonly ConcurrentDictionary<string, (DateTime fetchedAt, List<DistributorPart> parts)> cache = new(StringComparer.OrdinalIgnoreCase);
+        private static readonly TimeSpan CacheTtl = TimeSpan.FromHours(12);
 
         public bool MouserEnabled => !string.IsNullOrWhiteSpace(mouserApiKey);
 
@@ -37,8 +40,8 @@ namespace Omnipotent.Services.Stratum
 
         /// <summary>
         /// Lookup live distributor candidates for a curated module. Returns empty list if no
-        /// API key is configured or the request fails (caller decides how to surface it). Cached
-        /// in-memory for the lifetime of this catalog instance.
+        /// API key is configured or the request fails (caller decides how to surface it). Successful
+        /// answers are cached in memory for <see cref="CacheTtl"/>; cancellation is rethrown.
         /// </summary>
         public async Task<List<DistributorPart>> LookupAsync(ModuleSpec module, int maxResults = 3, CancellationToken ct = default)
         {
@@ -46,7 +49,7 @@ namespace Omnipotent.Services.Stratum
             if (string.IsNullOrWhiteSpace(module.MouserKeyword)) return new List<DistributorPart>();
 
             string cacheKey = $"{module.Id}|{module.MouserKeyword}|{maxResults}";
-            if (cache.TryGetValue(cacheKey, out var cached)) return cached;
+            if (cache.TryGetValue(cacheKey, out var cached) && DateTime.UtcNow - cached.fetchedAt < CacheTtl) return cached.parts;
 
             try
             {
@@ -73,32 +76,39 @@ namespace Omnipotent.Services.Stratum
                 if (!resp.IsSuccessStatusCode)
                 {
                     logger?.Invoke($"Mouser lookup '{module.MouserKeyword}' failed: HTTP {(int)resp.StatusCode}: {Truncate(payload, 200)}");
-                    cache[cacheKey] = new List<DistributorPart>();
-                    return cache[cacheKey];
+                    return new List<DistributorPart>();
                 }
 
-                var parsed = ParseMouserResponse(payload, maxResults);
-                cache[cacheKey] = parsed;
+                var (parsed, answered) = ParseMouserResponse(payload, maxResults);
+                if (answered) cache[cacheKey] = (DateTime.UtcNow, parsed);
+                else logger?.Invoke($"Mouser lookup '{module.MouserKeyword}' returned no search results: {Truncate(payload, 200)}");
                 return parsed;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
             }
             catch (Exception ex)
             {
                 logger?.Invoke($"Mouser lookup '{module.MouserKeyword}' threw: {ex.Message}");
-                cache[cacheKey] = new List<DistributorPart>();
-                return cache[cacheKey];
+                return new List<DistributorPart>();
             }
         }
 
-        private static List<DistributorPart> ParseMouserResponse(string payload, int maxResults)
+        // answered = Mouser returned search results without errors (an empty match counts); a
+        // rate-limit or error body (HTTP 200 with Errors[]) is not an answer and is not cached.
+        private static (List<DistributorPart> parts, bool answered) ParseMouserResponse(string payload, int maxResults)
         {
             var result = new List<DistributorPart>();
             JObject root;
             try { root = JObject.Parse(payload); }
-            catch { return result; }
+            catch { return (result, false); }
 
             // Mouser shape: { Errors: [...], SearchResults: { NumberOfResult, Parts: [ {...}, ... ] } }
+            if (root["Errors"] is JArray errs && errs.Count > 0) return (result, false);
+            if (root["SearchResults"] is not JObject) return (result, false);
             var parts = root["SearchResults"]?["Parts"] as JArray;
-            if (parts == null) return result;
+            if (parts == null) return (result, true);
 
             foreach (var part in parts.Take(maxResults))
             {
@@ -128,7 +138,7 @@ namespace Omnipotent.Services.Stratum
                     Availability = (string?)part["Availability"] ?? "",
                 });
             }
-            return result;
+            return (result, true);
         }
 
         private static string Truncate(string s, int n) =>

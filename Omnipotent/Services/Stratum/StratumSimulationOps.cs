@@ -65,21 +65,74 @@ namespace Omnipotent.Services.Stratum
             return (solved, outputs, summary, combinedLog);
         }
 
-        /// <summary>First ~80 lines of the mesh (reveals the *NSET/*ELSET names the deck can target).</summary>
+        /// <summary>
+        /// Summary of the mesh for deck authoring: node count and bounding box, then every
+        /// keyword block (*ELEMENT with its ELSET, *ELSET, *NSET, …) with its entry count. gmsh
+        /// writes all node coordinates first, so the set names only appear after the whole
+        /// *NODE block and the file has to be read to the end.
+        /// </summary>
         public static string ReadMeshIntro(string meshInp)
         {
+            const int MaxBlocks = 80;
             try
             {
-                using var sr = new StreamReader(meshInp);
-                var sb = new StringBuilder();
-                int lines = 0;
-                string? l;
-                while ((l = sr.ReadLine()) != null && lines < 80)
+                var inv = System.Globalization.CultureInfo.InvariantCulture;
+                long nodes = 0;
+                double[] min = { double.MaxValue, double.MaxValue, double.MaxValue };
+                double[] max = { double.MinValue, double.MinValue, double.MinValue };
+                var blocks = new List<(string header, long count)>();
+                string? header = null;
+                bool isNode = false, generate = false;
+                long count = 0;
+
+                void Flush()
                 {
-                    sb.AppendLine(l);
-                    lines++;
+                    if (header != null && !isNode) blocks.Add((header, count));
                 }
-                sb.AppendLine("# … (mesh continues; full file lives at mesh.inp)");
+
+                foreach (var raw in File.ReadLines(meshInp))
+                {
+                    string l = raw.Trim();
+                    if (l.Length == 0 || l.StartsWith("**")) continue;
+                    if (l.StartsWith("*"))
+                    {
+                        Flush();
+                        header = l.Length > 160 ? l.Substring(0, 160) + "…" : l;
+                        string kw = l.Split(',')[0].Trim();
+                        isNode = kw.Equals("*NODE", StringComparison.OrdinalIgnoreCase);
+                        generate = l.Contains("GENERATE", StringComparison.OrdinalIgnoreCase);
+                        count = 0;
+                        continue;
+                    }
+                    if (header == null) continue;
+                    var parts = l.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+                    if (isNode)
+                    {
+                        nodes++;
+                        for (int i = 0; i < 3 && i + 1 < parts.Length; i++)
+                            if (double.TryParse(parts[i + 1], System.Globalization.NumberStyles.Float, inv, out var v))
+                            { min[i] = Math.Min(min[i], v); max[i] = Math.Max(max[i], v); }
+                    }
+                    else if (header.StartsWith("*ELEMENT", StringComparison.OrdinalIgnoreCase)) count++;
+                    else if (generate && parts.Length >= 2
+                        && long.TryParse(parts[0], out var a) && long.TryParse(parts[1], out var b))
+                    {
+                        long step = parts.Length >= 3 && long.TryParse(parts[2], out var st) && st > 0 ? st : 1;
+                        count += b >= a ? (b - a) / step + 1 : 0;
+                    }
+                    else count += parts.Length;
+                }
+                Flush();
+
+                var sb = new StringBuilder();
+                sb.AppendLine($"mesh.inp: {nodes} nodes (no NSET on *NODE unless listed below).");
+                if (nodes > 0 && min[0] <= max[0])
+                    sb.AppendLine(string.Format(inv, "Node bounding box (mm): x {0:0.###}..{1:0.###}, y {2:0.###}..{3:0.###}, z {4:0.###}..{5:0.###}",
+                        min[0], max[0], min[1], max[1], min[2], max[2]));
+                sb.AppendLine("Keyword blocks (set names the deck can target) with entry counts:");
+                foreach (var (h, c) in blocks.Take(MaxBlocks))
+                    sb.AppendLine($"{h}   [{c}]");
+                if (blocks.Count > MaxBlocks) sb.AppendLine($"… {blocks.Count - MaxBlocks} more blocks not shown.");
                 return sb.ToString();
             }
             catch { return ""; }

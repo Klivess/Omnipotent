@@ -15,6 +15,8 @@ namespace Omnipotent.Services.Stratum
 
         private static readonly TimeSpan MaxTurnWallClock = TimeSpan.FromMinutes(30);
         private const int StuckIdenticalCallThreshold = 3;
+        // Serialises the ActiveTurnID check-and-set so two near-simultaneous sends cannot both start a turn.
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<string, object> startLocks = new(StringComparer.Ordinal);
 
         public StratumEngineerTurnRunner(Stratum parent, StratumTimelineStore timeline)
         {
@@ -28,6 +30,12 @@ namespace Omnipotent.Services.Stratum
         /// is already active on this project (409 at the route layer).
         /// </summary>
         public StratumAgentRun StartTurn(StratumProject project, string userID, string userText)
+        {
+            lock (startLocks.GetOrAdd(project.ProjectID, _ => new object()))
+                return StartTurnLocked(project, userID, userText);
+        }
+
+        private StratumAgentRun StartTurnLocked(StratumProject project, string userID, string userText)
         {
             var meta = timeline.GetMeta(project.ProjectID);
             if (!string.IsNullOrWhiteSpace(meta.ActiveTurnID))
@@ -51,7 +59,7 @@ namespace Omnipotent.Services.Stratum
                 Status = StratumRunStatus.Pending,
             };
 
-            timeline.Append(new StratumTimelineEvent
+            var userEvt = timeline.Append(new StratumTimelineEvent
             {
                 ProjectID = project.ProjectID,
                 Type = StratumTimelineEventTypes.UserMessage,
@@ -70,16 +78,21 @@ namespace Omnipotent.Services.Stratum
             meta.ActiveTurnID = run.RunID;
             timeline.SaveMeta(meta);
 
-            parent.AgentManager.StartRun(run, ctx => ExecuteTurnAsync(ctx, userText));
+            long userMessageSeq = userEvt.Sequence;
+            parent.AgentManager.StartRun(run, ctx => ExecuteTurnAsync(ctx, userText, userMessageSeq));
             return run;
         }
 
         // ───────────────────────── turn body ─────────────────────────
 
-        private async Task ExecuteTurnAsync(StratumAgentContext ctx, string userText)
+        private async Task ExecuteTurnAsync(StratumAgentContext ctx, string userText, long userMessageSeq)
         {
             string projectID = ctx.Run.ProjectID;
-            long turnStartSeq = timeline.GetLastSequence(projectID);
+            // Everything after this belongs to the turn, starting with the user's own message.
+            long turnStartSeq = userMessageSeq - 1;
+            KliveLLM.KliveLLM? llm = null;
+            string sessionId = $"stratum-engineer-{projectID}-{ctx.Run.RunID}";
+            string summarySession = $"stratum-engineer-summary-{ctx.Run.RunID}";
             var turnOutcome = StratumTimelineEventTypes.TurnCompleted;
             string turnOutcomeText = "Turn completed.";
 
@@ -88,7 +101,7 @@ namespace Omnipotent.Services.Stratum
                 var llmServices = await ctx.Parent.GetServicesByType<KliveLLM.KliveLLM>();
                 if (llmServices == null || llmServices.Length == 0)
                     throw new InvalidOperationException("KliveLLM service not available.");
-                var llm = (KliveLLM.KliveLLM)llmServices[0];
+                llm = (KliveLLM.KliveLLM)llmServices[0];
                 if (!await llm.SupportsNativeToolCallingAsync())
                     throw new InvalidOperationException("The Stratum Engineer requires a remote LLM provider with native tool calling (the local provider has no tool channel).");
 
@@ -107,7 +120,6 @@ namespace Omnipotent.Services.Stratum
                     .TakeLast(StratumEngineerAgent.RecentMessagesVerbatim)
                     .ToList();
 
-                string sessionId = $"stratum-engineer-{projectID}-{ctx.Run.RunID}";
                 llm.StartToolSession(sessionId, StratumEngineerAgent.BuildSystemPrompt());
                 llm.AppendUserMessageToToolSession(sessionId, StratumEngineerAgent.BuildTurnSeed(tc, meta, recent, userText));
 
@@ -160,6 +172,8 @@ namespace Omnipotent.Services.Stratum
                         recentCallSignatures[sig] = recentCallSignatures.TryGetValue(sig, out var n) ? n + 1 : 1;
                         if (recentCallSignatures[sig] >= StuckIdenticalCallThreshold)
                         {
+                            // Counts toward the tool budget, or a model repeating one call never hits it.
+                            tc.ToolCallsThisTurn++;
                             llm.AppendToolResult(sessionId, call.id, toolName,
                                 $"LOOP DETECTED: you have called {toolName} with identical arguments {recentCallSignatures[sig]} times. The result will not change. Change your approach or report the blocker to the user.");
                             continue;
@@ -168,13 +182,16 @@ namespace Omnipotent.Services.Stratum
                         Append(projectID, ctx.Run.RunID, StratumTimelineEventTypes.ToolCall, "agent",
                             DescribeCall(toolName, argsJson), toolName: toolName, toolCallId: call.id, payloadJson: argsJson);
 
-                        var callSw = System.Diagnostics.Stopwatch.StartNew();
-                        var outcome = await StratumEngineerTools.DispatchAsync(tc, toolName, argsJson);
-                        callSw.Stop();
+                        // The wall-clock budget is for the engineer's own work: time spent waiting
+                        // for the user to decide an approval gate does not count against it.
+                        bool waitsOnUser = toolName == "request_user_approval";
+                        if (waitsOnUser) sw.Stop();
+                        StratumEngineerToolOutcome outcome;
+                        try { outcome = await StratumEngineerTools.DispatchAsync(tc, toolName, argsJson); }
+                        finally { if (waitsOnUser) sw.Start(); }
 
-                        var resultEvt = Append(projectID, ctx.Run.RunID, StratumTimelineEventTypes.ToolResult, "agent",
-                            outcome.ResultText, toolName: toolName, toolCallId: call.id);
-                        resultEvt.ArtifactIDs.AddRange(outcome.ArtifactIDs);
+                        Append(projectID, ctx.Run.RunID, StratumTimelineEventTypes.ToolResult, "agent",
+                            outcome.ResultText, toolName: toolName, toolCallId: call.id, artifactIDs: outcome.ArtifactIDs);
 
                         llm.AppendToolResult(sessionId, call.id, toolName, outcome.ResultText);
 
@@ -186,17 +203,12 @@ namespace Omnipotent.Services.Stratum
                                 $"Render produced by your last {toolName} call (isometric + top/front/right, mm axes). Inspect it: does the geometry match the intent (shape, orientation, features)? If wrong, fix it before anything else.",
                                 outcome.Images.Select(i => (i.data, i.mime)).ToList());
                             foreach (var artID in outcome.ArtifactIDs.TakeLast(1))
-                            {
-                                var imgEvt = Append(projectID, ctx.Run.RunID, StratumTimelineEventTypes.Image, "agent",
-                                    $"Render from {toolName}.", toolName: toolName);
-                                imgEvt.ArtifactIDs.Add(artID);
-                            }
+                                Append(projectID, ctx.Run.RunID, StratumTimelineEventTypes.Image, "agent",
+                                    $"Render from {toolName}.", toolName: toolName, artifactIDs: new[] { artID });
                         }
                         foreach (var artID in outcome.ArtifactIDs)
-                        {
-                            var artEvt = Append(projectID, ctx.Run.RunID, StratumTimelineEventTypes.ArtifactAdded, "agent", "", toolName: toolName);
-                            artEvt.ArtifactIDs.Add(artID);
-                        }
+                            Append(projectID, ctx.Run.RunID, StratumTimelineEventTypes.ArtifactAdded, "agent", "", toolName: toolName,
+                                artifactIDs: new[] { artID });
                     }
                 }
 
@@ -206,7 +218,6 @@ namespace Omnipotent.Services.Stratum
                     var turnEvents = timeline.ReadSince(projectID, turnStartSeq, max: 2000);
                     var meta2 = timeline.GetMeta(projectID);
                     string prompt = StratumEngineerAgent.BuildSummaryPrompt(meta2.RollingSummary, turnEvents);
-                    string summarySession = $"stratum-engineer-summary-{ctx.Run.RunID}";
                     llm.StartToolSession(summarySession, null, KliveLLM.LlmConsumerCatalog.Callers.StratumSummary);
                     llm.AppendUserMessageToToolSession(summarySession, prompt);
                     // One query, then the session is dropped. It shares an id-space with the real
@@ -237,6 +248,9 @@ namespace Omnipotent.Services.Stratum
             }
             finally
             {
+                // Tool sessions are per-run ids: nothing reuses them, so drop them or they stay resident.
+                llm?.ResetSession(sessionId);
+                llm?.ResetSession(summarySession);
                 try
                 {
                     Append(projectID, ctx.Run.RunID, turnOutcome, "system", turnOutcomeText);
@@ -269,8 +283,9 @@ namespace Omnipotent.Services.Stratum
         }
 
         private StratumTimelineEvent Append(string projectID, string? turnID, string type, string author, string text,
-            string? toolName = null, string? toolCallId = null, string? payloadJson = null)
+            string? toolName = null, string? toolCallId = null, string? payloadJson = null, IEnumerable<string>? artifactIDs = null)
         {
+            // ArtifactIDs must be set before Append: the store serialises the event immediately.
             var evt = new StratumTimelineEvent
             {
                 ProjectID = projectID,
@@ -282,6 +297,7 @@ namespace Omnipotent.Services.Stratum
                 ToolCallId = toolCallId,
                 PayloadJson = payloadJson,
             };
+            if (artifactIDs != null) evt.ArtifactIDs.AddRange(artifactIDs);
             return timeline.Append(evt);
         }
 
