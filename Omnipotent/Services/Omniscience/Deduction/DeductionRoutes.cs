@@ -36,6 +36,13 @@ namespace Omnipotent.Services.Omniscience.Deduction
             OmniscienceRoutes.RegisterWarmTarget("radar/alerts", TimeSpan.FromSeconds(30), BuildRadarAlertsPayload);
             OmniscienceRoutes.RegisterWarmTarget("targets/suggestions", TimeSpan.FromSeconds(60), BuildTargetSuggestionsPayload);
 
+            // In the background: the routes must not wait for the write lock.
+            _ = Task.Run(async () =>
+            {
+                try { await CloseOrphanedMergeSuggestionsAsync(service.Db); }
+                catch (Exception ex) { _ = service.ServiceLogError(ex, "[Omniscience] Closing orphaned merge suggestions failed"); }
+            });
+
             await service.CreateAPIRoute("/omniscience/persons/facts", async req =>
             {
                 try
@@ -854,10 +861,39 @@ namespace Omnipotent.Services.Omniscience.Deduction
                     mark.Parameters.AddWithValue("$id", suggestionId);
                     mark.ExecuteNonQuery();
                 }
+                CloseOrphanedMergeSuggestions(conn, tx);
                 tx.Commit();
                 return mergeable;
             }
             finally { db.WriteLock.Release(); }
+        }
+
+        /// <summary>
+        /// Rejects pending suggestions with a missing entity. The review queue cannot show them, so they
+        /// could never be answered, but they would still count as open reviews.
+        /// </summary>
+        internal static async Task CloseOrphanedMergeSuggestionsAsync(OmniscienceDb db)
+        {
+            await db.WriteLock.WaitAsync();
+            try
+            {
+                using var conn = db.Open();
+                using var tx = conn.BeginTransaction();
+                CloseOrphanedMergeSuggestions(conn, tx);
+                tx.Commit();
+            }
+            finally { db.WriteLock.Release(); }
+        }
+
+        private static void CloseOrphanedMergeSuggestions(Microsoft.Data.Sqlite.SqliteConnection conn, Microsoft.Data.Sqlite.SqliteTransaction tx)
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = @"UPDATE entity_merge_suggestions SET status='rejected'
+                WHERE status='pending'
+                  AND (NOT EXISTS (SELECT 1 FROM entities e WHERE e.entity_id=entity_id_a)
+                    OR NOT EXISTS (SELECT 1 FROM entities e WHERE e.entity_id=entity_id_b))";
+            cmd.ExecuteNonQuery();
         }
 
         // The other pending suggestions that name the merged-away entity now concern the entity that

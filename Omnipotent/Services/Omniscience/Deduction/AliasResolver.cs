@@ -77,7 +77,8 @@ namespace Omnipotent.Services.Omniscience.Deduction
         /// <summary>
         /// One active fact per person and name. Its text and confidence follow from the current
         /// evidence, so a run without new evidence changes nothing. Extra copies left by earlier
-        /// versions, and facts for generic terms, are marked superseded. Returns the rows changed.
+        /// versions are marked superseded, and so is every alias fact whose name has no conclusion:
+        /// <paramref name="conclusions"/> must be the full set, for all persons. Returns the rows changed.
         /// </summary>
         internal static int WriteNameFacts(SqliteConnection conn, SqliteTransaction tx,
             IReadOnlyList<AliasConclusion> conclusions, CancellationToken ct = default)
@@ -113,9 +114,10 @@ namespace Omnipotent.Services.Omniscience.Deduction
                 changed += cmd.ExecuteNonQuery();
             }
 
+            var concluded = conclusions.Select(c => (c.PersonId, c.Name.ToLowerInvariant())).ToHashSet();
             foreach (var (key, list) in facts)
             {
-                if (!GenericVocatives.Contains(key.Name)) continue;
+                if (concluded.Contains(key)) continue;
                 foreach (var fact in list.Where(f => f.Status == "active")) Supersede(fact);
             }
 

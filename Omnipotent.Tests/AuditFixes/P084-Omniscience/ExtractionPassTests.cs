@@ -130,9 +130,59 @@ public sealed class ExtractionPassTests : OmniscienceFixture
         // "d" has the same latest time as "c"; whichever comes first, the model answers only for "d".
         Exec("UPDATE messages SET content = content || ' dee' WHERE conversation_id='d'");
         for (int night = 0; night < 4; night++)
+        {
+            // Only a pass in which the model answers something shows that "c" is the problem.
+            Talk("d", 40 * (night + 1), "dee");
             await Run(_ => prompts[^1].Contains("dee") ? Reply() : throw Remote(RemoteLLMFailureKind.Timeout));
+        }
         Assert.Equal(Start + 39_000, Cursor());
         Assert.Equal(ExtractionJob.MaxWindowAttempts, Number("SELECT COUNT(*) FROM extraction_results WHERE conversation_id='c' AND status LIKE 'failed:%'"));
+    }
+
+    // 40 more messages, marked so that the model stand-in can tell the conversations apart.
+    private void Talk(string conversation, int from, string mark)
+    {
+        for (int i = from; i < from + 40; i++)
+            Message($"{conversation}-{i}", conversation, i % 2 == 0 ? "ann" : "bob", Start + i * 1000L, $"line{i} my school is here? {mark}");
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task WindowsThatNeverGetAReply_AreGivenUp_AndDoNotHideOlderConversations(bool timeout)
+    {
+        Person("ann", "tracked"); Person("bob");
+        // Oldest first: the backlog the model answers, seven silent conversations, the active one.
+        for (int i = 0; i < 12; i++) { Conversation("old" + i); Talk("old" + i, i * 40, "fine"); }
+        for (int i = 0; i < 7; i++) { Conversation("silent" + i); Talk("silent" + i, 1_000 + i * 40, "mute"); }
+        Conversation("active");
+
+        // Five silent windows at most are tried in a row, so seven need more than three nights.
+        string summary = "";
+        for (int night = 0; night < 6; night++)
+        {
+            Talk("active", 2_000 + night * 40, "fine");
+            summary = await Run(_ => prompts[^1].Contains("mute")
+                ? timeout ? throw Remote(RemoteLLMFailureKind.Timeout) : Ok("")
+                : Reply());
+            if (night == 1) // the first night stops at five silent windows, the second gets past them
+                Assert.Equal(12, Number("SELECT COUNT(*) FROM extraction_results WHERE status='ok' AND conversation_id LIKE 'old%'"));
+        }
+
+        Assert.DoesNotContain("stopped early", summary);
+        for (int i = 0; i < 7; i++) Assert.Equal(Start + (1_000 + i * 40 + 39) * 1000L, Cursor("silent" + i));
+        Assert.Equal(7 * ExtractionJob.MaxWindowAttempts, prompts.Count(p => p.Contains("mute")));
+        Assert.Equal(6, Number("SELECT COUNT(*) FROM extraction_results WHERE status='ok' AND conversation_id='active'"));
+    }
+
+    [Fact]
+    public async Task ShortOutage_WithFewConversations_CountsNothing()
+    {
+        Seed("c", 40);
+        for (int night = 0; night < 5; night++) await Run(_ => throw Remote(RemoteLLMFailureKind.Timeout));
+        Assert.Equal(0, Cursor());
+        await Run(_ => Reply());
+        Assert.Equal(Start + 39_000, Cursor());
     }
 
     [Fact]

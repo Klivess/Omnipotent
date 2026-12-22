@@ -71,10 +71,34 @@ public sealed class AliasFactTests : OmniscienceFixture
         Use("a", "d", "mate");
         Write();
 
-        Assert.Equal(new[] { "1", "5" }, Column("SELECT fact_id FROM person_facts WHERE status='active' ORDER BY fact_id"));
+        // Fact 5 has no usages behind it any more.
+        Assert.Equal(new[] { "1" }, Column("SELECT fact_id FROM person_facts WHERE status='active' ORDER BY fact_id"));
         Assert.Equal("Goes by 'jim'", Scalar("SELECT fact_text FROM person_facts WHERE fact_id='1'"));
         Assert.Equal(0.45, Convert.ToDouble(Scalar("SELECT confidence FROM person_facts WHERE fact_id='1'")), 6);
         Assert.Equal("o'brien", AliasResolver.NameInFact("Goes by 'o'brien' (2 uses)"));
+    }
+
+    [Fact]
+    public void LegacyFactWithoutAConclusionToday_IsSuperseded()
+    {
+        LegacyFact("1", "d", "Goes by 'jimbo' (2 uses)", 0.98);
+        Use("a", "d", "jimbo", evidence: "same"); // one message, reported by two overlapping windows
+        Use("a", "d", "jimbo", evidence: "same");
+        LegacyFact("2", "d", "Identified themselves as 'dave'", 0.98);
+        Use("a", "d", "dave", "self_identification"); // somebody else said it
+        LegacyFact("3", "c", "Goes by 'jim'", 0.98); // the name has a conclusion, but for another person
+        Use("a", "d", "jim");
+        Use("a", "d", "jim");
+        Exec("INSERT INTO person_facts(fact_id, person_id, category, fact_text, confidence, status, extracted_by, created_at, updated_at) VALUES('own','d','name','Goes by ''jimbo''',0.8,'active','graph',0,0)");
+        Write();
+
+        Assert.Equal(new[] { "1", "2", "3" }, Column("SELECT fact_id FROM person_facts WHERE status='superseded' ORDER BY fact_id"));
+        Assert.Equal("active", Scalar("SELECT status FROM person_facts WHERE fact_id='own'")); // not this class's fact
+        Assert.Equal(0, Write());
+
+        Use("a", "d", "jimbo"); // a second message brings the name back, at what the evidence is worth
+        Write();
+        Assert.Equal(0.45, Convert.ToDouble(Scalar("SELECT confidence FROM person_facts WHERE status='active' AND extracted_by='alias' AND fact_text='Goes by ''jimbo'''")), 6);
     }
 
     [Fact]

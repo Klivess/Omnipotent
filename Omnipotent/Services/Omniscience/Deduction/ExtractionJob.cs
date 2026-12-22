@@ -94,13 +94,18 @@ namespace Omnipotent.Services.Omniscience.Deduction
         {
             int callsUsed = 0, windowsExtracted = 0, windowsSkipped = 0, windowsFailed = 0, windowsGivenUp = 0, pairsHarvested = 0, convsTouched = 0;
             int silentCalls = 0; // calls in a row that got no reply
+            bool modelReplied = false; // at least once in this pass
             var undecided = new List<string>(); // NoReply records waiting to see whether the model is up
             string? stopped = null;
 
-            foreach (var convId in LoadTrackedConversations())
+            var (untried, retries) = LoadTrackedConversations();
+            while (callsUsed < budget && stopped == null)
             {
                 ct.ThrowIfCancellationRequested();
-                if (callsUsed >= budget || stopped != null) break;
+                // A window that got no result before is only tried right after a reply. Windows that never
+                // get one would otherwise end up next to each other and stop every pass at the same place.
+                bool retry = untried.Count == 0 || (modelReplied && silentCalls == 0 && retries.Count > 0);
+                if (!(retry ? retries : untried).TryDequeue(out var convId)) break;
 
                 var fresh = LoadFreshMessages(convId);
                 if (fresh.Count == 0) continue;
@@ -147,6 +152,7 @@ namespace Omnipotent.Services.Omniscience.Deduction
                         {
                             // The model is up, so the calls it left unanswered were about their windows.
                             silentCalls = 0;
+                            modelReplied = true;
                             await CountAsFailuresAsync(undecided, ct);
                             undecided.Clear();
                         }
@@ -184,9 +190,10 @@ namespace Omnipotent.Services.Omniscience.Deduction
                 if (done > 0 && (caughtUp || done >= fresh.Count)) await ClearPriorityAsync(convId, ct);
             }
 
-            // The pass went through without the model proving down. Left open, a window that always
-            // times out would block its conversation when there are few others to compare with.
-            if (stopped == null) await CountAsFailuresAsync(undecided, ct);
+            // The model answered others in this pass, so these tries count, also when the pass stopped
+            // early: a window that never gets a reply must reach its last try. A pass without any reply
+            // may be an outage and counts nothing.
+            if (modelReplied) await CountAsFailuresAsync(undecided, ct);
 
             return $"{convsTouched} conversations, {windowsExtracted} windows extracted, {windowsSkipped} low-density skipped, {callsUsed}/{budget} LLM calls, {pairsHarvested} stimulus pairs"
                 + (windowsFailed > 0 ? $", {windowsFailed} windows failed and will be tried again" : "")
@@ -208,10 +215,21 @@ namespace Omnipotent.Services.Omniscience.Deduction
 
         // ── Conversation + message loading ──
 
-        private List<string> LoadTrackedConversations()
+        /// <summary>Tracked conversations in reading order. Retries are those whose next window was tried before without a result.</summary>
+        private (Queue<string> Untried, Queue<string> Retries) LoadTrackedConversations()
         {
-            var list = new List<string>();
+            var (untried, retries) = (new Queue<string>(), new Queue<string>());
             using var conn = db.Open();
+            var tried = new HashSet<string>();
+            using (var open = conn.CreateCommand())
+            {
+                open.CommandText = @"SELECT DISTINCT er.conversation_id FROM extraction_results er
+                    LEFT JOIN extraction_cursors ec ON ec.conversation_id = er.conversation_id
+                    WHERE er.window_end_sent_at > COALESCE(ec.last_extracted_sent_at, 0)
+                      AND (er.status LIKE 'failed%' OR er.status LIKE 'unavailable%')";
+                using var t = open.ExecuteReader();
+                while (t.Read()) tried.Add(t.GetString(0));
+            }
             using var cmd = conn.CreateCommand();
             // Conversations where a Tracked person speaks. Self-disclosure-flagged
             // conversations jump the queue (priority from extraction_cursors), then
@@ -225,8 +243,12 @@ namespace Omnipotent.Services.Omniscience.Deduction
                 GROUP BY m.conversation_id
                 ORDER BY prio DESC, latest DESC";
             using var r = cmd.ExecuteReader();
-            while (r.Read()) list.Add(r.GetString(0));
-            return list;
+            while (r.Read())
+            {
+                string convId = r.GetString(0);
+                (tried.Contains(convId) ? retries : untried).Enqueue(convId);
+            }
+            return (untried, retries);
         }
 
         /// <summary>

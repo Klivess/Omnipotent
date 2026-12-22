@@ -54,6 +54,23 @@ public sealed class ReviewResolutionTests : OmniscienceFixture
     }
 
     [Fact]
+    public async Task OldOrphanSuggestions_AreClosed_AtStartUpAndWithEveryAnswer()
+    {
+        Entity("x", 1); Entity("y", 2); Entity("z", 4);
+        Suggest("xy", "x", "y"); Suggest("xz", "x", "z"); Suggest("orphan-a", "gone", "x"); Suggest("orphan-b", "x", "gone");
+        await DeductionRoutes.CloseOrphanedMergeSuggestionsAsync(Db);
+        Assert.Equal(new[] { "xy", "xz" }, Column("SELECT suggestion_id FROM entity_merge_suggestions WHERE status='pending' ORDER BY suggestion_id"));
+
+        foreach (var (id, accept) in new[] { ("xy", true), ("xz", false) })
+        {
+            Suggest("orphan-" + id, "gone", "z");
+            Assert.True(await DeductionRoutes.ResolveMergeSuggestionAsync(Db, id, accept));
+            Assert.Equal("rejected", Status("orphan-" + id));
+        }
+        Assert.Equal(("accepted", "rejected"), (Status("xy"), Status("xz")));
+    }
+
+    [Fact]
     public async Task AcceptedIdentityLink_MovesTheMessageCountsToo()
     {
         Person("keep"); Person("zdrop");
