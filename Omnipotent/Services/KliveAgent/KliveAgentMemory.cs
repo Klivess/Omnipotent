@@ -53,12 +53,26 @@ namespace Omnipotent.Services.KliveAgent
         }
 
         /// <summary>The run whose tool or script is saving, so that everything it saves is marked once it holds outside
-        /// text, a script's call to this store included.</summary>
-        internal static readonly AsyncLocal<ScriptGlobals> SavingFor = new();
+        /// text, a script's call to this store included. Work a script starts inherits this and can outlive it (a Steward's
+        /// wakes, one after another), so it counts only until the script or save it was set for is over.</summary>
+        internal sealed class SavingRun(ScriptGlobals run) : IDisposable
+        {
+            private volatile bool over;
+            internal bool Marks => !over && run.ReadOutside;
+            public void Dispose() => over = true;
+        }
+
+        private static readonly AsyncLocal<SavingRun?> saving = new();
+
+        /// <summary>Set in an async method, which it ends with; dispose it there.</summary>
+        internal static SavingRun SavingFor(ScriptGlobals run) => saving.Value = new SavingRun(run);
+
+        /// <summary>What the calling async method saves is not the script's that may have started it.</summary>
+        internal static void SavingForNoRun() => saving.Value = null;
 
         public async Task<AgentMemoryEntry> SaveMemoryAsync(string content, string[] tags = null, string source = "agent", int importance = 1, string memoryType = "general", string title = null)
         {
-            if (SavingFor.Value is { ReadOutside: true } && !string.IsNullOrWhiteSpace(content))
+            if (saving.Value is { Marks: true } && !string.IsNullOrWhiteSpace(content))
             {
                 (content, tags) = V2.V2Knowledge.Unreviewed(content, tags, title);
                 (memoryType, title) = (V2.V2Knowledge.UnreviewedTag, null);

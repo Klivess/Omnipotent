@@ -1946,7 +1946,7 @@ namespace Omnipotent.Services.KliveAgent
         /// is orchestrated here on the native-tool path.
         /// </summary>
         private async Task<(bool ok, string text)> RunWaitForAsync(string? argsJson, KliveAgentComputerTarget computerTarget,
-            CancellationToken ct, Action<string> heartbeat, bool readOutside)
+            CancellationToken ct, Action<string> heartbeat, ScriptGlobals run)
         {
             System.Text.Json.JsonElement a;
             try
@@ -1994,8 +1994,8 @@ namespace Omnipotent.Services.KliveAgent
             }
 
             // Probe via a DEDICATED throwaway script session so it can't pollute the agent's main session.
-            KliveAgentJsSession? probe =
-                string.IsNullOrWhiteSpace(check) ? null : jsEngine.CreateSession(new ScriptGlobals(agentService, ct) { ReadOutside = readOutside });
+            var probeGlobals = new ScriptGlobals(agentService, ct) { ReadOutside = run.ReadOutside };
+            KliveAgentJsSession? probe = string.IsNullOrWhiteSpace(check) ? null : jsEngine.CreateSession(probeGlobals);
             using var http = string.IsNullOrWhiteSpace(url) ? null : new System.Net.Http.HttpClient { Timeout = TimeSpan.FromSeconds(25) };
 
             async Task<string> Observe()
@@ -2007,6 +2007,7 @@ namespace Omnipotent.Services.KliveAgent
                     catch (Exception ex) { return "HTTP_ERROR: " + ex.Message; }
                 }
                 var r = await probe!.ExecuteAsync(check!, TimeSpan.FromSeconds(25));
+                if (probeGlobals.ReadOutside) run.ReadOutside = true;   // the run is given what the check saw
                 return r.Success ? (r.Output ?? string.Empty) : ("PROBE_ERROR: " + r.ErrorMessage);
             }
 
@@ -3453,7 +3454,7 @@ namespace Omnipotent.Services.KliveAgent
                                     if (waitReadsOutside) outsideReads.NoteRead(KliveAgentOutsideContent.SourceLabel("wait_for", segment.Content));
                                     using (performance.Measure("waitTool"))
                                         waitResult = await RunWaitForAsync(segment.Content, computerTarget, cancellationToken, note =>
-                                            ReportProgress("waiting", note, new AgentActivityEvent { Iteration = iteration + 1, Kind = "wait", Text = note }), sharedGlobals.ReadOutside);
+                                            ReportProgress("waiting", note, new AgentActivityEvent { Iteration = iteration + 1, Kind = "wait", Text = note }), sharedGlobals);
                                 }
                                 var (wok, wtext) = waitResult;
                                 if (!wok) errorCountThisIter++;

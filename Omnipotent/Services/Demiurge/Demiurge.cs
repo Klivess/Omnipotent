@@ -1052,6 +1052,7 @@ namespace Omnipotent.Services.Demiurge
 
         private async Task<string> SaveKliveAgentMemoryAsync(string content, string[] tags)
         {
+            KliveAgent.KliveAgentMemory.SavingForNoRun();   // a Steward's own note, also while the chat script that woke it still runs
             try
             {
                 var svc = await GetServicesByType<KliveAgent.KliveAgent>();

@@ -224,8 +224,10 @@ internal sealed class KliveAgentV2Engine
                 Budgets = budgets,
                 Background = background,
                 RunControl = runControl,
+                IsKlives = IsKlives,
                 OnSteeringApplied = steer =>
                 {
+                    if (!IsKlives(steer.SenderName)) tools.NoteOutsideContent();
                     // What Klives says while it works widens what was asked; a "yes" after a held action approves it.
                     if (HearKlives(steer.SenderName, steer.Message) is { } yes) llm.AppendUserMessageToToolSession(sessionId, yes);
                     onSteeringApplied?.Invoke(steer);

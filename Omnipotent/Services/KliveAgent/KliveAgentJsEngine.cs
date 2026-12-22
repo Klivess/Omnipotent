@@ -108,6 +108,7 @@ public sealed class KliveAgentJsSession
     public KliveAgentJsSession(ScriptGlobals globals)
     {
         this.globals = globals;
+        globals.MarksOutsideReads = true;
         engine = new Engine(options =>
         {
             options.ExperimentalFeatures = ExperimentalFeature.TaskInterop;
@@ -120,8 +121,9 @@ public sealed class KliveAgentJsSession
             options.AllowClr(ClrAssemblies);
             // JSON.stringify asks every object for "toJSON"; on a .NET object that lookup threw (with
             // ThrowOnUnresolvedMember) before JSON.stringify could do anything, so a script that printed a
-            // .NET list died. A .NET object simply has no toJSON.
-            options.SetMemberAccessor((_, _, member) => member == "toJSON" ? JsValue.Undefined : null);
+            // .NET list died. A .NET object simply has no toJSON. Nor a "then", which await looks for on what it
+            // waited for: every await of a service call or Route that returned an object died on it.
+            options.SetMemberAccessor((_, _, member) => member is "toJSON" or "then" ? JsValue.Undefined : null);
         });
         engine.SetValue("G", globals);
         engine.SetValue("__host", new KliveAgentJsHost(globals));
@@ -188,7 +190,7 @@ public sealed class KliveAgentJsSession
         var result = new AgentScriptResult { Code = code, ColdStart = !ran };
         var total = Stopwatch.StartNew();
         var stop = globals.CancellationToken;
-        KliveAgentMemory.SavingFor.Value = globals;   // for this script only: set in an async method, it ends with it
+        using var saving = KliveAgentMemory.SavingFor(globals);
 
         AgentScriptResult Finish(string? failureKind, string? error = null)
         {

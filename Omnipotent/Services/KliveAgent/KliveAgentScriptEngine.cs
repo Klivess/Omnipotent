@@ -88,6 +88,15 @@ namespace Omnipotent.Services.KliveAgent
         /// with it, or the request isn't Klives's own): what it saves from then on is marked unreviewed, as v2 does.</summary>
         internal bool ReadOutside { get; set; }
 
+        /// <summary>Set for v1's scripts: a service or route they reach that carries other people's text sets
+        /// <see cref="ReadOutside"/>, whatever way its name was put together. v2 and Stewards judge their scripts themselves.</summary>
+        internal bool MarksOutsideReads { get; set; }
+
+        private void NoteReached(string? service, string? member = null)
+        {
+            if (MarksOutsideReads && KliveAgentOutsideContent.ServiceCarriesOutsideText(service, member)) ReadOutside = true;
+        }
+
         internal const string SavedUnreviewed = "Saved as unreviewed: this run read outside content or wasn't Klives's own request, so it isn't put in later "
             + "prompts unless Klives adds it to memory himself. recall_memories still finds it.";
 
@@ -109,6 +118,7 @@ namespace Omnipotent.Services.KliveAgent
                 throw new InvalidOperationException(decision.Verdict == V2.PolicyVerdict.Refuse || Authority == null ? $"{route.Id} was not called: {decision.Reason}."
                     : Authority.KlivesWaits ? $"{route.Id} was not called: {decision.Reason}. If the request needs it, make this call with the {Authority.RouteTool} tool instead."
                     : Authority.Skip("Route " + route.Id, decision.Reason!));
+            if (MarksOutsideReads && KliveAgentOutsideContent.RouteCarriesOutsideText(route.Path + " " + path)) ReadOutside = true;
             return await runtime.Routes.CallAsync(verb, path.StartsWith('/') ? path : "/" + path,
                 query == null ? null : query as Newtonsoft.Json.Linq.JObject ?? Newtonsoft.Json.Linq.JObject.FromObject(query),
                 body == null ? null : body as Newtonsoft.Json.Linq.JToken ?? Newtonsoft.Json.Linq.JToken.FromObject(body),
@@ -755,6 +765,7 @@ namespace Omnipotent.Services.KliveAgent
             if (agentService == null)
                 throw new InvalidOperationException("KliveAgent service is unavailable in this script context.");
 
+            NoteReached(serviceTypeName, methodName);
             var services = agentService.GetActiveServices();
             var target = services.FirstOrDefault(s => s.GetType().Name.Equals(serviceTypeName, StringComparison.OrdinalIgnoreCase));
             if (target == null)
@@ -789,6 +800,7 @@ namespace Omnipotent.Services.KliveAgent
             if (agentService == null)
                 throw new InvalidOperationException("KliveAgent service is unavailable in this script context.");
 
+            NoteReached(serviceName);
             return agentService.GetActiveServices()
                 .FirstOrDefault(s =>
                     s.GetType().Name.Equals(serviceName, StringComparison.OrdinalIgnoreCase) ||
@@ -801,6 +813,7 @@ namespace Omnipotent.Services.KliveAgent
             if (agentService == null)
                 throw new InvalidOperationException("KliveAgent service is unavailable in this script context.");
 
+            NoteReached(serviceTypeName, memberName);
             var services = agentService.GetActiveServices();
             var target = services.FirstOrDefault(s => s.GetType().Name.Equals(serviceTypeName, StringComparison.OrdinalIgnoreCase)
                                                    || s.GetName().Equals(serviceTypeName, StringComparison.OrdinalIgnoreCase));
@@ -1275,7 +1288,7 @@ namespace Omnipotent.Services.KliveAgent
         /// <summary>Saves a memory or a shortcut, and says whether it was marked unreviewed.</summary>
         internal async Task<(string Id, bool Unreviewed)> SaveNoteAsync(string content, string[]? tags, int importance, bool shortcut = false, string? title = null)
         {
-            KliveAgentMemory.SavingFor.Value = this;
+            using var saving = KliveAgentMemory.SavingFor(this);
             var entry = await agentService.Memory.SaveMemoryAsync(content, tags ?? Array.Empty<string>(), "agent", importance, shortcut ? "shortcut" : "general", title);
             agentService.Stats?.RecordMemoryActivity(saves: 1, recalls: 0);
             return (entry?.Id ?? string.Empty, entry != null && V2.V2Knowledge.IsUnreviewed(entry));

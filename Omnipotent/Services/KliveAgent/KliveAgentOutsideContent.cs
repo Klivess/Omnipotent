@@ -203,16 +203,40 @@ internal static class KliveAgentOutsideContent
         if (!KliveAgentServiceTools.IsParallelSafe(tool, argsJson)) return false;   // not a service call, or one that changes something
         string Arg(string name) => ReadString(argsJson, name) ?? "";
         if (tool == OmniToolCatalog.UniversalApiTool)
-            return V2.V2ToolRunner.ReadsOutside(V2.V2Tools.CallRoute, new JObject { ["path"] = Arg("path") });
+            return RouteCarriesOutsideText(Arg("path"));
         if (tool == OmniToolCatalog.UniversalServiceTool)
             return string.Equals(Arg("op"), "call", StringComparison.OrdinalIgnoreCase)
-                   && V2.V2ToolRunner.ReadsOutside(V2.V2Tools.ServiceOp, new JObject { ["service"] = Arg("service"), ["op"] = Arg("method") });
-        return V2.V2ToolRunner.ReadsOutside(V2.V2Tools.ServiceOp, new JObject { ["service"] = tool, ["op"] = Arg("op") });
+                   && ServiceCarriesOutsideText(Arg("service"), Arg("method"));
+        return ServiceCarriesOutsideText(tool, Arg("op"));
     }
 
-    /// <summary>The same for a script's text.</summary>
-    internal static bool ScriptBringsOutsideText(string? code) =>
-        ScriptMayReadOutside(code) || FetchesFromTheWeb.IsMatch(code ?? "") || ScriptSearchesKnowledge.IsMatch(code ?? "");
+    /// <summary>Whether a route, or a service and its member, carries text other people wrote, by the sources v2 goes by.</summary>
+    internal static bool RouteCarriesOutsideText(string? path) =>
+        V2.V2ToolRunner.ReadsOutside(V2.V2Tools.CallRoute, new JObject { ["path"] = path ?? "" });
+
+    internal static bool ServiceCarriesOutsideText(string? service, string? member = null) =>
+        V2.V2ToolRunner.ReadsOutside(V2.V2Tools.ServiceOp, new JObject { ["service"] = service ?? "", ["op"] = member ?? "" });
+
+    // A quote may be escaped: a script that starts a background task carries that task's script as a string.
+    private const string Quote = @"\\?[""'`]", Quoted = Quote + @"([^""'`\\]+)" + Quote;
+    private static readonly Regex ScriptRoute = new(@"\bRoute\s*\(\s*" + Quote + @"\w+" + Quote + @"\s*,\s*" + Quote + @"([^""'`\\]+)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex ScriptService = new(
+        @"\b(?:Svc|GetService|GetServiceMember|GetServiceObject|ExecuteServiceMethod)\s*\(\s*" + Quoted + @"(?:\s*,\s*" + Quoted + ")?",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    // A method called on any object, or a .NET member (they start with a capital). An exception's Message is neither.
+    private static readonly Regex ScriptMember = new(@"\.(?!Message\b(?!\s*\())([A-Z]\w*|\w+(?=\s*\())", RegexOptions.Compiled);
+
+    /// <summary>The same for a script's text: also the routes, services and members it names, judged as native calls to
+    /// them are. Its other words and strings are not judged.</summary>
+    internal static bool ScriptBringsOutsideText(string? code)
+    {
+        code ??= "";
+        return ScriptMayReadOutside(code) || FetchesFromTheWeb.IsMatch(code) || ScriptSearchesKnowledge.IsMatch(code)
+            || ScriptRoute.Matches(code).Any(m => RouteCarriesOutsideText(m.Groups[1].Value))
+            || ScriptService.Matches(code).Any(m => ServiceCarriesOutsideText(m.Groups[1].Value, m.Groups[2].Value))
+            || ScriptMember.Matches(code).Any(m => ServiceCarriesOutsideText(m.Groups[1].Value));
+    }
 
     /// <summary>Whether a result shows outside text that was read earlier: a fenced page collected from a background job,
     /// or a memory that was itself saved unreviewed.</summary>

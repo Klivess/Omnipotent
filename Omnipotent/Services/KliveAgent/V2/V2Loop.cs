@@ -80,6 +80,8 @@ internal sealed class V2LoopContext
     public bool StartsWithOutsideContent { get; init; }
     public AgentChatRunControl? RunControl { get; init; }
     public Action<AgentSteeringMessage>? OnSteeringApplied { get; init; }
+    /// <summary>Whether a steering message's sender is Klives. What anyone else sends is outside text, shown under their name.</summary>
+    public Func<string?, bool>? IsKlives { get; init; }
     public Action<string>? OnSteeringText { get; init; }
     public Action<string>? OnHeld { get; init; }
     /// <summary>The answer to ask_klives (its reason, the question) when nobody is waiting on the run, which then goes on; null to ask him.</summary>
@@ -122,7 +124,11 @@ internal static class V2Loop
         {
             foreach (var steer in messages)
             {
-                ctx.Model.AppendUser($"[Klives, while you work] {steer.Message}");
+                bool his = ctx.IsKlives?.Invoke(steer.SenderName) ?? true;
+                if (!his) state.ReadOutsideContent = true;
+                string who = his ? "Klives" : string.IsNullOrWhiteSpace(steer.SenderName) || steer.SenderName.Trim().Equals("Klives", StringComparison.OrdinalIgnoreCase)
+                    ? "Someone else" : steer.SenderName.Trim();
+                ctx.Model.AppendUser($"[{who}, while you work] {steer.Message}");
                 ctx.OnSteeringText?.Invoke(steer.Message);
                 try { ctx.OnSteeringApplied?.Invoke(steer); } catch { }
             }

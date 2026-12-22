@@ -2636,8 +2636,8 @@ namespace Omnipotent.Services.KliveAgent
             if (steering.Count > 0)
             {
                 sb.AppendLine();
-                sb.AppendLine("Guidance he added while you worked:");
-                foreach (var s in steering) sb.AppendLine("- " + Clip(s.Message, 600));
+                sb.AppendLine("Guidance added while you worked:");
+                foreach (var s in steering) sb.AppendLine("- " + (string.IsNullOrWhiteSpace(s.SenderName) ? "" : OneLine(s.SenderName) + ": ") + Clip(s.Message, 600));
             }
             if (run.Ledger is { IsEmpty: false } ledger)
             {

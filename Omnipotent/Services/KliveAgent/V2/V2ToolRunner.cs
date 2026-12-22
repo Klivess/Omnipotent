@@ -50,6 +50,9 @@ internal sealed class V2ToolRunner
     /// text), so the run counts as having read outside content before its first call.</summary>
     public bool StartsWithOutsideContent { init => readOutside |= value; }
 
+    /// <summary>Outside text reached the run without a call of its own (someone else wrote to it while it works).</summary>
+    internal void NoteOutsideContent() => readOutside = true;
+
     private static JObject Args(string? json)
     {
         if (string.IsNullOrWhiteSpace(json)) return new JObject();
