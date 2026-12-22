@@ -131,6 +131,7 @@ namespace Omnipotent.Services.OmniTrader.Ledger
             // material; dropping it from the count read as "all clear" and resolved the alert.
             run.CarriedMaterialBreaks = openHere.Count(o => o.Material && detected.Contains(BreakIdentity(o)));
             int freshMaterial = run.Breaks.Count(b => b.Material);
+            bool holdsSessions = run.Breaks.Any(b => b.HoldsSessions) || openHere.Any(o => o.HoldsSessions && detected.Contains(BreakIdentity(o)));
 
             foreach (var stale in openHere.Where(b => ShouldRetire(b, run.CheckedKinds, detected)))
             {
@@ -148,7 +149,8 @@ namespace Omnipotent.Services.OmniTrader.Ledger
             {
                 await alerts.CriticalAsync("reconciliation", "Material reconciliation mismatch",
                     $"{run.MaterialBreaks} unexplained difference(s) between the internal ledger and {adapter.Venue}. "
-                    + "New automated exposure is blocked until they are resolved.",
+                    + (holdsSessions ? "New automated exposure is blocked until they are resolved."
+                        : "New firm orders are blocked until they are resolved. They do not hold live bots back."),
                     dedupeKey: $"recon-break:{adapter.Venue}:{adapter.Environment}",
                     recoveryHint: "Review the breaks on the Portfolio page and resolve or explain each one.",
                     ct: ct);
@@ -156,7 +158,7 @@ namespace Omnipotent.Services.OmniTrader.Ledger
                 // found; if the operator has since cleared safe mode, that was their decision.
                 if (freshMaterial > 0)
                     emergency.EnterSafeMode($"{run.MaterialBreaks} unresolved reconciliation break(s) at {adapter.Venue}",
-                        "reconciliation", automatic: true);
+                        "reconciliation", automatic: true, trigger: EmergencyControls.ReconciliationBreaks, holdsSessions: holdsSessions);
             }
             else
             {
@@ -594,9 +596,7 @@ namespace Omnipotent.Services.OmniTrader.Ledger
         {
             await repo.ResolveBreakAsync(breakId, $"{resolution} (by {who})", ct);
             int remaining = await ledger.CountMaterialBreaksAsync(ct);
-            if (remaining == 0 && emergency.SafeModeActive
-                && (emergency.SafeModeReason?.Contains("reconciliation break", StringComparison.OrdinalIgnoreCase) ?? false))
-                emergency.ExitSafeMode(who);
+            if (remaining == 0) emergency.ConditionCleared(EmergencyControls.ReconciliationBreaks, who);
             return true;
         }
 

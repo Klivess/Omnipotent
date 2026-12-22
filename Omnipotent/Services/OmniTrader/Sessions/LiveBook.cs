@@ -61,6 +61,8 @@ namespace Omnipotent.Services.OmniTrader.Sessions
         /// <summary>The entry (its exchange id) whose bracket this order closes; null for the strategy's own orders.</summary>
         public string? Closes { get; set; }
         public bool Cancelled { get; set; }
+        /// <summary>Still on its way out: not answered, and perhaps not admitted by the firm's limits yet.</summary>
+        [Newtonsoft.Json.JsonIgnore] public bool OnItsWay { get; set; }
     }
 
     /// <summary>An entry's stop and take-profit, and how far they have been carried out.</summary>

@@ -308,7 +308,7 @@ namespace Omnipotent.Tests.AuditFixes.P002_OmniTrader
                 controls.EnterSafeMode($"{pass} unresolved reconciliation break(s) at Kraken", "reconciliation", automatic: true);
                 since ??= controls.SafeModeSinceUtc;
                 Thread.Sleep(5);
-                controls.EvaluateAutomaticTriggers(portfolio, new RiskOperationalState { UnreconciledBreaks = pass }, limits);
+                controls.EvaluateAutomaticTriggers(portfolio, new RiskOperationalState { UnreconciledBreaks = pass, BreaksHoldingSessions = pass }, limits);
             }
             Assert.Equal(2, changes.Count(c => c == "safe_mode_entered"));
             Assert.Equal(since, controls.SafeModeSinceUtc);

@@ -733,7 +733,9 @@ proves which controls ran.
 
 `EmergencyControls` owns **safe mode** (firm-wide stop on new automated proposals) and scoped
 **kill switches** (`Firm | Venue | Account | Strategy`). `EvaluateAutomaticTriggers` trips safe mode on
-daily loss, drawdown, unknown orders, unresolved breaks or repeated rejections. Both are stored
+daily loss, drawdown, unknown orders, unresolved breaks or repeated rejections, and clears a safe mode it
+tripped once none of them is measured any more (a drawdown that cannot be measured stays). Safe mode set by
+hand, and every kill switch, stays until it is cleared by hand. Both are stored
 (`Risk/EmergencyStateStore.cs`) and put back as the first step of a start; when they cannot be read, the
 firm starts in safe mode.
 
@@ -742,15 +744,23 @@ sent, and with no stop or target attached) passes them, and is measured again wh
 when it is sent. For live sessions:
 
 - **Safe mode a check tripped** leaves a session armed. Entries are refused, exits and stops go out, and
-  entries resume when safe mode clears (`Execution/FirmGatedOrderRouter.cs`).
+  entries resume as soon as nothing that holds sessions is left, even while safe mode still stops firm orders
+  (`Execution/FirmGatedOrderRouter.cs`). A daily loss, repeated rejections, a firm order of unknown outcome at
+  Kraken Live and a position or balance break there hold them. These do not: a drawdown (it is measured on
+  everything Klives owns, and sessions have their own loss and size caps), an order Klives placed himself at any
+  venue, and unknown orders or breaks at any other venue or environment. The unknown order ends by itself (section
+  23); a position break ends when the difference is gone or Klives resolves it.
 - **A kill switch, or safe mode set by hand,** disarms the sessions it covers; they stay disarmed until
   armed again. Stops resting at Kraken stay, but the strategy's own exits no longer go out, so a session that
   still holds something raises an alert naming the deployment and what it holds.
 - **An order that turns a position over** sends only the part that closes it when a limit, or a safe mode a
-  check tripped, refuses the rest. A close already sent and not booked yet is not closed again.
+  check tripped, refuses the rest, and sends it reduce-only. A close already sent and not booked yet is not
+  closed again.
 - **Firm gross and Kraken exposure limits** cover session orders that add exposure, by the net increase
-  (`Risk/SessionExposureGuard.cs`; setting `OmniTrader.FirmLimitsCoverLiveSessions`, on by default). Kraken
-  margin positions and session orders resting at Kraken are counted too. While Kraken cannot be read, what
+  (`Risk/SessionExposureGuard.cs`; setting `OmniTrader.FirmLimitsCoverLiveSessions`, on by default). They count
+  positions the platform has booked fills on and what live sessions hold (`Risk/PlatformExposure.cs`), not the
+  coins and shares Klives owns anyway. Kraken margin positions and session orders resting at Kraken are counted
+  too. While Kraken cannot be read, what
   sessions sent keeps counting, and after 20 minutes entries are refused until it can be.
 
 It deliberately **does not close positions**. Killing automation and unwinding a book are different
@@ -782,11 +792,15 @@ invariants hold the whole thing together:
 2. **Idempotency is structural.** `OrderService.BuildClientReference` hashes the proposal's identity
    (not a clock or an RNG), so resubmitting the same proposal yields the same key — and
    `firm_orders.client_reference` is `UNIQUE`, making a duplicate broker order impossible rather than
-   merely unlikely. The key is 24 characters of `[A-Za-z0-9]`, which fits IG's 30-character
+   merely unlikely. The key is 18 characters of `[A-Za-z0-9]`, which fits IG's 30-character
    deal-reference rule and doubles as Kraken's `cl_ord_id`.
 3. **`Unknown` is never retried.** A submission whose outcome cannot be proven parks in `Unknown`,
    trips safe mode, raises a Critical alert, and can only leave via reconciliation proving what the
-   broker actually did. Absence of a confirmation is *not* proof of rejection.
+   broker actually did. Absence of a confirmation is *not* proof of rejection. Kraken can prove it: it finds any
+   order, open or closed, by its `cl_ord_id`, so three answers without it, from five minutes after the submission
+   on, close the order as rejected ("never reached the venue") with an alert. A lookup that failed is no answer.
+   An order an earlier version sent with a reference Kraken refuses (longer than 18 characters and no UUID) needs
+   no answer: it was never placed, and is closed the same way.
 
 Fills are booked to the ledger **only as increments** (`newlyFilled = venueFilled - alreadyBooked`), so
 replaying a reconciliation pass cannot double-count.
@@ -824,7 +838,8 @@ Every difference becomes a classified `ReconciliationBreak`:
 | `Unexplained` | needs a human | yes |
 
 A `Timing` row that is found again once timing no longer explains it is closed and replaced by a
-material break. Material breaks block new automated exposure and trip safe mode. Resolving a position break accepts the
+material break. Material breaks block new firm orders and trip safe mode; which of them also hold live sessions
+is in section 22. Resolving a position break accepts the
 venue's quantity: it is booked as a new entry that carries the explanation and who gave it, so the next
 sweep finds no difference. Existing entries are never edited.
 

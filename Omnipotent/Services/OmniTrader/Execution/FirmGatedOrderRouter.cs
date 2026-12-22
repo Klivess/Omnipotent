@@ -69,11 +69,17 @@ namespace Omnipotent.Services.OmniTrader.Execution
         private async Task<OrderIntent> PlaceAsync(string deploymentId, OrderRequest request, decimal closing, CancellationToken ct)
         {
             string? cut = null;
-            if (BlockReason(deploymentId) is { } reason && !OnlyReduces(request, closing))
+            if (BlockReason(deploymentId) is { } reason)
             {
-                if (closing <= 0m || !LeavesArmed(deploymentId)) return Refuse(deploymentId, request, "Blocked by firm controls", reason);
-                cut = reason;
-                request = ClosingPart(request, closing);
+                if (!OnlyReduces(request, closing))
+                {
+                    if (closing <= 0m || !LeavesArmed(deploymentId)) return Refuse(deploymentId, request, "Blocked by firm controls", reason);
+                    cut = reason;
+                    request = ClosingPart(request, closing);
+                }
+                // A resting stop or limit goes as it is: one more reason for Kraken to refuse it could leave a
+                // position without its stop.
+                else if (request.Type == OrderType.Market) request = ClosingPart(request, request.Qty);
             }
 
             var guard = exposure == null ? null : await exposure(ct);
@@ -106,11 +112,12 @@ namespace Omnipotent.Services.OmniTrader.Execution
             return intent;
         }
 
-        // An attached stop or target would rest on the opening side once the close has filled.
+        // An attached stop or target would rest on the opening side once the close has filled. Reduce-only, because the
+        // session's book lags Kraken: where a stop has just filled, a margin order would open a position the other way.
         private static OrderRequest ClosingPart(OrderRequest request, decimal closing) => new()
         {
             IntentId = request.IntentId, Side = request.Side, Type = request.Type, Symbol = request.Symbol, Qty = closing,
-            LimitPrice = request.LimitPrice, StopPrice = request.StopPrice, Leverage = request.Leverage
+            LimitPrice = request.LimitPrice, StopPrice = request.StopPrice, Leverage = request.Leverage, ReduceOnly = true
         };
 
         private OrderIntent Refuse(string deploymentId, OrderRequest request, string by, string reason)
@@ -155,7 +162,7 @@ namespace Omnipotent.Services.OmniTrader.Execution
         {
             var emergency = controls();
             if (emergency == null) return "the firm layer is not running, so safe mode and kill switches cannot be checked";
-            return emergency.IsBlocked(VenueId.Kraken, KrakenAccountId, deploymentId, out var reason)
+            return emergency.IsSessionBlocked(VenueId.Kraken, KrakenAccountId, deploymentId, out var reason)
                 ? reason ?? "an emergency control is engaged"
                 : null;
         }
@@ -177,11 +184,13 @@ namespace Omnipotent.Services.OmniTrader.Execution
         /// <summary>How long after its fills were reported a close may take to reach the session's book.</summary>
         private static readonly TimeSpan BookingTime = TimeSpan.FromMinutes(1);
         /// <summary>How long a close with no answer holds. The session looks it up by its client id, under an
-        /// exchange id this router never hears of, and sends no other market order on that side meanwhile.</summary>
+        /// exchange id this router never hears of, and sends no other market order on that side meanwhile. Once it
+        /// finds the close was never placed it says so (<see cref="NeverPlaced"/>).</summary>
         private static readonly TimeSpan UnansweredTime = TimeSpan.FromMinutes(3);
 
         private sealed class SentClose
         {
+            public required string IntentId { get; init; }
             public required OrderSide Side { get; init; }
             /// <summary>How much of the order closes.</summary>
             public required decimal Quantity { get; init; }
@@ -220,14 +229,14 @@ namespace Omnipotent.Services.OmniTrader.Execution
                         decimal closable = Math.Max(0m, request.Side == OrderSide.Sell ? state.Position : -state.Position)
                             - state.Sent.Where(s => s.Side == request.Side).Sum(s => s.Unbooked);
                         closing = Math.Min(request.Qty, Math.Max(0m, closable));
-                        var close = new SentClose { Side = request.Side, Quantity = closing, Unbooked = closing };
+                        var close = new SentClose { IntentId = request.IntentId, Side = request.Side, Quantity = closing, Unbooked = closing };
                         if (closing > 0m && request.Type == OrderType.Market) state.Sent.Add(close);
                         return close;
                     }
                 }
                 catch (Exception ex) { log?.Invoke($"[{deploymentId}] position in {request.Symbol} could not be read: {ex.Message}"); }
             }
-            return new SentClose { Side = request.Side, Quantity = closing };
+            return new SentClose { IntentId = request.IntentId, Side = request.Side, Quantity = closing };
         }
 
         // Take what the position moved by since the last look off the closes on that side, oldest first, and drop
@@ -256,6 +265,13 @@ namespace Omnipotent.Services.OmniTrader.Execution
                 if (answer?.Status is OrderStatus.Rejected or OrderStatus.Cancelled) close.Unbooked = 0m;
                 else close.ExchangeOrderId = string.IsNullOrEmpty(answer?.ExchangeOrderId) ? null : answer.ExchangeOrderId;
             }
+        }
+
+        /// <summary>The session looked an unanswered order up and the venue never got it, so it closes nothing.</summary>
+        internal void NeverPlaced(string intentId)
+        {
+            lock (closes)
+                foreach (var close in closes.Values.SelectMany(c => c.Sent).Where(s => s.IntentId == intentId)) close.Unbooked = 0m;
         }
 
         /// <summary>A close the venue reports as finished can still book what it filled, and no more.</summary>

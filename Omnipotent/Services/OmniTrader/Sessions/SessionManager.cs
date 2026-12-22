@@ -254,6 +254,15 @@ namespace Omnipotent.Services.OmniTrader.Sessions
             => liveSessions.TryGetValue(id, out var live) ? live
              : multiSessions.TryGetValue(id, out var multi) && multi.Mode == SessionMode.Live ? multi : null;
 
+        /// <summary>False until the deployments from before the restart have their sessions back, so what they hold
+        /// is not known yet.</summary>
+        public bool Recovered { get; private set; }
+
+        /// <summary>The books of every live session that trades without leverage.</summary>
+        internal IReadOnlyList<LiveBook> SpotBooks()
+            => liveSessions.Values.Cast<ILiveSession>().Concat(multiSessions.Values.Where(m => m.Mode == SessionMode.Live))
+                .Where(s => s.Leverage <= 1m).Select(s => s.CaptureBook()).ToList();
+
         public async Task<bool> ArmLiveAsync(string id, CancellationToken ct = default)
         {
             if (recoveryHolds.TryGetValue(id, out var hold))
@@ -522,6 +531,13 @@ namespace Omnipotent.Services.OmniTrader.Sessions
 
         public async Task RecoverAsync(CancellationToken ct = default)
         {
+            try { await RecoverSessionsAsync(ct); }
+            finally { Recovered = true; }
+            await CheckRecoveredAsync(ct);
+        }
+
+        private async Task RecoverSessionsAsync(CancellationToken ct)
+        {
             var runnable = await deploymentRepo.ListRunnableAsync(ct);
             // A live one that errored (a flatten that failed, a loop that crashed) with something still open needs
             // its session back, or nothing can close it.
@@ -577,9 +593,12 @@ namespace Omnipotent.Services.OmniTrader.Sessions
                 }
             }
             CacheDeps.Bump(CacheKey);
+        }
 
-            // Once all are back: a stop that filled while the process was down is booked, and a book Kraken bears
-            // out has its exits looked after again. One that cannot be checked now is tried again on its next bar.
+        // Once all are back: a stop that filled while the process was down is booked, and a book Kraken bears
+        // out has its exits looked after again. One that cannot be checked now is tried again on its next bar.
+        private async Task CheckRecoveredAsync(CancellationToken ct)
+        {
             using var checkCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             checkCts.CancelAfter(TimeSpan.FromMinutes(1));
             foreach (string id in liveSessions.Keys.Concat(multiSessions.Keys).ToList())

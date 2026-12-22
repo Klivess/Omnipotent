@@ -312,7 +312,10 @@ namespace Omnipotent.Services.OmniTrader.Ledger
             => repo.DailyPnLByStrategyAsync(DateTime.UtcNow.Date, ct);
 
         public async Task<int> CountMaterialBreaksAsync(CancellationToken ct = default)
-            => (await reconRepo.ListOpenBreaksAsync(ct)).Count(b => b.Material);
+            => (await ListMaterialBreaksAsync(ct)).Count;
+
+        public async Task<List<ReconciliationBreak>> ListMaterialBreaksAsync(CancellationToken ct = default)
+            => (await reconRepo.ListOpenBreaksAsync(ct)).Where(b => b.Material).ToList();
 
         /// <summary>Apply the latest marks so unrealized P&amp;L and exposure are current.</summary>
         public void ApplyMarks(IReadOnlyDictionary<string, decimal> marksByInstrument)

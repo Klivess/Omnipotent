@@ -80,7 +80,7 @@ namespace Omnipotent.Services.OmniTrader.Execution
             }
         }
 
-        // Market and limit orders keep their own price (limit, else mark). Stops and take-profits
+        // Market and buy limit orders keep their own price (limit, else mark). Stops and take-profits
         // execute at a price the gate cannot know, so they are sized at the highest of their
         // trigger/limit price and the mark.
         private static decimal PriceFor(OrderRequest request, decimal markPrice)
@@ -90,7 +90,8 @@ namespace Omnipotent.Services.OmniTrader.Execution
                 case OrderType.Market:
                     return markPrice;
                 case OrderType.Limit:
-                    return request.LimitPrice ?? markPrice;
+                    // A sell limit is a floor: below the mark it fills at about the mark.
+                    return request.Side == OrderSide.Sell ? Math.Max(request.LimitPrice ?? 0m, markPrice) : request.LimitPrice ?? markPrice;
                 default:
                     decimal p = markPrice;
                     if (request.StopPrice is decimal sp && sp > p) p = sp;
