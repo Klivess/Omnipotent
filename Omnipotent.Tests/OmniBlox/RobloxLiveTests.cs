@@ -6,7 +6,7 @@ namespace Omnipotent.Tests.OmniBlox
     /// <summary>
     /// Checks the no-key Roblox endpoints against the real servers, through RobloxPublicClient and the production
     /// HttpClient, so a change in Roblox's responses cannot silently starve the asset harvester or blind research.
-    /// Off unless OMNIBLOX_LIVE=1; a run makes ten requests and spends nothing:
+    /// Skipped unless OMNIBLOX_LIVE=1; a run makes ten requests and spends nothing:
     /// OMNIBLOX_LIVE=1 DOTNET_ROLL_FORWARD=Major dotnet test Omnipotent.Tests --filter FullyQualifiedName~RobloxLiveTests
     /// RobloxSampleTests keeps the parsers covered offline with trimmed real responses.
     /// </summary>
@@ -16,14 +16,11 @@ namespace Omnipotent.Tests.OmniBlox
         private static readonly long[] FreeModels = { 580221169, 125459331 };
         private static readonly long[] Universes = { 5203828273, 383310974, 1686885941 };
 
-        private static bool Live => Environment.GetEnvironmentVariable("OMNIBLOX_LIVE") == "1";
-
         private static RobloxPublicClient Client() => new(new RobloxHttp(RobloxHttp.CreateDefaultClient()));
 
-        [Fact]
+        [RobloxLiveFact]
         public async Task CreatorStoreSearch_FindsFreeModels_AndPages()
         {
-            if (!Live) return;
             var api = Client();
             // The harvester's own query: its first vocabulary word, 50 free models a page.
             var query = new CreatorStoreQuery { Query = AssetHarvester.Vocabulary[0], PageSize = 50, FreeOnly = true };
@@ -56,10 +53,9 @@ namespace Omnipotent.Tests.OmniBlox
             Assert.Empty(next.Assets.Select(a => a.AssetId).Intersect(page.Assets.Select(a => a.AssetId)));
         }
 
-        [Fact]
+        [RobloxLiveFact]
         public async Task Thumbnails_AreReady_AndDownloadAsPng()
         {
-            if (!Live) return;
             var api = Client();
             var thumbs = await api.GetAssetThumbnailsAsync(FreeModels, CancellationToken.None);
             var icons = await api.GetGameIconsAsync(Universes, CancellationToken.None);
@@ -76,10 +72,9 @@ namespace Omnipotent.Tests.OmniBlox
             Assert.Equal(new byte[] { 0x89, 0x50, 0x4E, 0x47 }, png[..4]); // PNG, though the CDN labels it image/Png
         }
 
-        [Fact]
+        [RobloxLiveFact]
         public async Task Charts_ListGamesWithPlayers()
         {
-            if (!Live) return;
             var sorts = await Client().GetChartsAsync(CancellationToken.None);
 
             // A page holds six sorts, five of them game sorts on the first, so more than six means paging works.
@@ -104,10 +99,9 @@ namespace Omnipotent.Tests.OmniBlox
             Assert.True(sorts.Single(s => s.SortId == "top-playing-now").Games[0].PlayerCount > 10_000);
         }
 
-        [Fact]
+        [RobloxLiveFact]
         public async Task GameDetails_HaveVisitsPlayersAndVotes()
         {
-            if (!Live) return;
             var details = await Client().GetGameDetailsAsync(Universes, CancellationToken.None);
 
             Assert.Equal(Universes.Order(), details.Select(d => d.UniverseId).Order());
@@ -131,10 +125,9 @@ namespace Omnipotent.Tests.OmniBlox
         /// was checked, so no old product could be taken off sale. With a made-up key every form must reach the key
         /// check (401 "Invalid API Key"); nothing is changed on Roblox.
         /// </summary>
-        [Fact]
+        [RobloxLiveFact]
         public async Task EveryMultipartForm_GetsPastRobloxsFirewall_ToTheKeyCheck()
         {
-            if (!Live) return;
             var cloud = new RobloxCloudClient(new RobloxHttp(RobloxHttp.CreateDefaultClient()), () => "not-a-real-key");
             const long universe = 1_000_000_001, product = 1_000_000_002;
             byte[] png = { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A };
@@ -155,10 +148,9 @@ namespace Omnipotent.Tests.OmniBlox
         }
 
         /// <summary>The Creator Dashboard routes the session client uses exist, answer the CSRF handshake, and refuse a made-up session as signed out.</summary>
-        [Fact]
+        [RobloxLiveFact]
         public async Task TheSessionRoutes_AskForASignedInSession()
         {
-            if (!Live) return;
             var session = new RobloxSessionClient(new RobloxHttp(RobloxHttp.CreateDefaultClient()), () => "not-a-real-session");
             var icon = await Assert.ThrowsAsync<RobloxSessionException>(() => session.UploadGameIconAsync(1_000_000_001, new byte[] { 0x89, 0x50, 0x4E, 0x47 }, CancellationToken.None));
             Assert.False(icon.Missing);

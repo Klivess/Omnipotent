@@ -10,10 +10,13 @@ namespace Omnipotent.Tests.OmniTrader
 {
     /// <summary>
     /// Studies end to end, offline: the candle cache is seeded with synthetic bars that end at the last
-    /// closed bar, so the router serves them as fresh without touching the network.
+    /// closed bar of a fixed clock the router shares, so it serves them as fresh without touching the
+    /// network, whatever the time of day.
     /// </summary>
     public class StudyTests : IDisposable
     {
+        private static readonly DateTime Now = new(2026, 11, 13, 14, 0, 0, DateTimeKind.Utc);
+
         private readonly string dbPath;
         private readonly OmniTraderDb db;
         private readonly StrategyRegistry registry = new();
@@ -29,7 +32,7 @@ namespace Omnipotent.Tests.OmniTrader
             db = new OmniTraderDb(dbPath);
             db.InitialiseAsync().GetAwaiter().GetResult();
             var cache = new CandleCacheRepository(db);
-            router = new MarketDataRouter(cache);
+            router = new MarketDataRouter(cache, clock: () => Now);
             var jobs = new BacktestJobRepository(db);
             queue = new BacktestJobQueue(jobs, router, registry, new UniverseRepository(db), _ => { }, (_, _) => { });
             studio = new StudioService(db, registry, queue, router, _ => { });
@@ -48,7 +51,7 @@ namespace Omnipotent.Tests.OmniTrader
 
         private static async Task Seed(CandleCacheRepository cache, string symbol, int seed, int n = 900)
         {
-            var last = CandleClock.LastClosedOpen(DateTime.UtcNow, TimeInterval.OneDay);
+            var last = CandleClock.LastClosedOpen(Now, TimeInterval.OneDay);
             var rng = new Random(seed);
             double price = 100;
             var bars = new List<OHLCCandle>(n);
@@ -142,16 +145,17 @@ namespace Omnipotent.Tests.OmniTrader
         public async Task Monte_Carlo_Percentiles_Are_Ordered()
         {
             var config = await BaseConfigAsync();
+            // The template's own averages are too slow for these bars: they leave too few trades to resample.
+            config.Parameters!["fast"] = 5;
+            config.Parameters["slow"] = 15;
             var record = await runner.EnqueueAsync(new StudyRequest { Kind = StudyKind.MonteCarlo, Base = config, Iterations = 500 }, "test");
             var done = await WaitAsync(record.Id);
             Assert.Equal(StudyStatus.Done, done.Status);
             var mc = done.Result!.MonteCarlo!;
-            if (mc.Trades >= 3)
-            {
-                Assert.True(mc.FinalReturnPct["p5"] <= mc.FinalReturnPct["p50"] && mc.FinalReturnPct["p50"] <= mc.FinalReturnPct["p95"]);
-                Assert.True(mc.MaxDrawdownPct["p5"] <= mc.MaxDrawdownPct["p95"]);
-                Assert.NotEmpty(mc.SamplePaths);
-            }
+            Assert.True(mc.Trades >= 3, $"the seeded bars gave only {mc.Trades} trades");
+            Assert.True(mc.FinalReturnPct["p5"] <= mc.FinalReturnPct["p50"] && mc.FinalReturnPct["p50"] <= mc.FinalReturnPct["p95"]);
+            Assert.True(mc.MaxDrawdownPct["p5"] <= mc.MaxDrawdownPct["p95"]);
+            Assert.NotEmpty(mc.SamplePaths);
         }
 
         [Fact]

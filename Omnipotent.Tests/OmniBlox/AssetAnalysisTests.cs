@@ -89,11 +89,10 @@ namespace Omnipotent.Tests.OmniBlox
             Save("tree", views);
         }
 
-        [Fact]
+        [InstalledRobloxFact("characterR15.rbxm")]
         public void Renderer_DrawsTheRobloxCharacterRig()
         {
-            string? path = RbxFormatTests.FindInstalled("characterR15.rbxm");
-            if (path == null) { output.WriteLine("characterR15.rbxm not installed; skipped."); return; }
+            string path = RbxFormatTests.FindInstalled("characterR15.rbxm")!;
             var a = AssetAnalyzer.Analyze(RbxFile.Read(File.ReadAllBytes(path)), 0, "Character");
             output.WriteLine($"size {a.Measurements.SizeX}×{a.Measurements.SizeY}×{a.Measurements.SizeZ}, parts {a.Measurements.PartCount}");
             Assert.InRange(a.Measurements.SizeY, 4.5f, 6.5f); // an R15 character is about 5.3 studs tall

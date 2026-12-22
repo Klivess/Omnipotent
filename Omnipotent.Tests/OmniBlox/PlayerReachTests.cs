@@ -243,20 +243,27 @@ namespace Omnipotent.Tests.OmniBlox
         {
             var cache = new SingleFlightCache(TimeSpan.FromMinutes(10), 48, 2);
             var gate = new TaskCompletionSource();
+            var entered = new SemaphoreSlim(0);
             int running = 0, peak = 0;
             object Build()
             {
                 int now = Interlocked.Increment(ref running);
                 lock (cache) peak = Math.Max(peak, now);
+                entered.Release();
                 gate.Task.Wait();
                 Interlocked.Decrement(ref running);
                 return new object();
             }
 
             var all = Enumerable.Range(0, 6).Select(i => cache.GetAsync("render|g1|" + i, Build)).ToList();
-            await Task.Delay(200);
-            Assert.Equal(2, cache.Computing);
-            gate.SetResult();
+            try
+            {
+                // Both slots really building (a busy thread pool may take its time to start them) before the gate opens.
+                for (int i = 0; i < 2; i++) Assert.True(await entered.WaitAsync(TimeSpan.FromSeconds(30)), $"only {i} of 2 computations started");
+                Assert.False(await entered.WaitAsync(200), "a third computation started");
+                Assert.Equal(2, cache.Computing);
+            }
+            finally { gate.SetResult(); }
             await Task.WhenAll(all);
             Assert.Equal(2, peak);
         }

@@ -23,13 +23,10 @@ namespace Omnipotent.Tests.OmniBlox
         private static readonly DateTime Now = new(2026, 10, 20, 12, 0, 0, DateTimeKind.Utc);
         private static readonly DateTime LaunchDay = new(2026, 10, 2, 9, 0, 0, DateTimeKind.Utc);
 
-        [Fact]
+        [FixtureExportFact("OMNIBLOX_FIXTURES", "omniblox")]
         public async Task ExportWebsiteFixtures()
         {
-            string? output = Environment.GetEnvironmentVariable("OMNIBLOX_FIXTURES");
-            if (string.IsNullOrWhiteSpace(output)) return;
-            if (Directory.Exists(output)) Directory.Delete(output, recursive: true);
-            Directory.CreateDirectory(output);
+            string output = FixtureFolder.Recreate(Environment.GetEnvironmentVariable("OMNIBLOX_FIXTURES")!, "omniblox");
 
             using var h = new StudioHarness();
             var ctx = h.Ctx;

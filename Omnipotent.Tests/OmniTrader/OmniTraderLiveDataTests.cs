@@ -214,11 +214,16 @@ namespace Omnipotent.Tests.OmniTrader
             var session = new Omnipotent.Services.OmniTrader.MarketData.YahooSession();
             var yahoo = new Omnipotent.Services.OmniTrader.Data.Equities.YahooData(session);
             var macro = new Omnipotent.Services.OmniTrader.Data.Macro.MacroData();
+            var failures = new List<string>();
             async Task T(string label, Func<Task> f)
             {
                 var sw = System.Diagnostics.Stopwatch.StartNew();
                 try { await f(); output.WriteLine($"{label}: {sw.ElapsedMilliseconds} ms"); }
-                catch (Exception ex) { output.WriteLine($"{label}: FAIL {sw.ElapsedMilliseconds} ms {ex.Message}"); }
+                catch (Exception ex)
+                {
+                    output.WriteLine($"{label}: FAIL {sw.ElapsedMilliseconds} ms {ex.Message}");
+                    failures.Add($"{label}: {ex.Message}"); // the rest are still timed
+                }
             }
             await T("yahoo quotes (first, incl crumb)", () => yahoo.GetQuotesAsync(new[] { "AAPL" }));
             await T("yahoo quotes (warm)", () => yahoo.GetQuotesAsync(new[] { "MSFT" }));
@@ -229,6 +234,7 @@ namespace Omnipotent.Tests.OmniTrader
             await T("bls", () => macro.GetBlsAsync(new[] { "CUUR0000SA0" }, 10));
             await T("dbnomics fedfunds", () => macro.GetDbnomicsAsync("FED/H15/RIFSPFF_N.B"));
             await T("cboe vix", () => macro.GetCboeAsync("VIX"));
+            Assert.Empty(failures);
         }
     }
 }

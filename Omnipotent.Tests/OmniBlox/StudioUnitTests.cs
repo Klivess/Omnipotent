@@ -94,10 +94,11 @@ namespace Omnipotent.Tests.OmniBlox
             }
         }
 
-        private static (RobloxCloudClient Cloud, Recorder Rec) Cloud(string? key = "k")
+        /// <summary><paramref name="waits"/> collects what the transport waited between attempts (nothing really sleeps).</summary>
+        private static (RobloxCloudClient Cloud, Recorder Rec) Cloud(string? key = "k", List<TimeSpan>? waits = null)
         {
             var rec = new Recorder();
-            var http = new RobloxHttp(new HttpClient(rec), () => DateTime.UtcNow, (_, _) => Task.CompletedTask);
+            var http = new RobloxHttp(new HttpClient(rec), () => DateTime.UtcNow, (wait, _) => { waits?.Add(wait); return Task.CompletedTask; });
             return (new RobloxCloudClient(http, () => key, (_, _) => Task.CompletedTask), rec);
         }
 
@@ -159,13 +160,48 @@ namespace Omnipotent.Tests.OmniBlox
         public async Task Throttled_CallsRetryWithBackoff()
         {
             int calls = 0;
-            var (cloud, rec) = Cloud();
+            var waits = new List<TimeSpan>();
+            var (cloud, rec) = Cloud(waits: waits);
             rec.Respond = _ => ++calls < 3
                 ? new HttpResponseMessage(HttpStatusCode.TooManyRequests) { Content = new StringContent("{}") }
                 : new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"displayName\":\"x\"}", Encoding.UTF8, "application/json") };
             var info = await cloud.GetUniverseAsync(5, CancellationToken.None);
             Assert.Equal("x", info.DisplayName);
             Assert.Equal(3, calls);
+            Assert.Equal(new[] { TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(2) }, waits);
+        }
+
+        [Theory]
+        [InlineData(7, 7)]
+        [InlineData(3600, 120)] // an hour is not worth holding a cycle for: two minutes at most
+        public async Task Throttled_CallsWaitAsLongAsRobloxAsks(int retryAfter, int expected)
+        {
+            int calls = 0;
+            var waits = new List<TimeSpan>();
+            var (cloud, rec) = Cloud(waits: waits);
+            rec.Respond = _ =>
+            {
+                if (++calls > 1) return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"displayName\":\"x\"}", Encoding.UTF8, "application/json") };
+                var busy = new HttpResponseMessage(HttpStatusCode.TooManyRequests) { Content = new StringContent("{}") };
+                busy.Headers.RetryAfter = new System.Net.Http.Headers.RetryConditionHeaderValue(TimeSpan.FromSeconds(retryAfter));
+                return busy;
+            };
+            await cloud.GetUniverseAsync(5, CancellationToken.None);
+            Assert.Equal(2, calls);
+            Assert.Equal(TimeSpan.FromSeconds(expected), Assert.Single(waits));
+        }
+
+        [Fact]
+        public async Task AThrottleThatNeverLifts_StopsAfterFourAttempts()
+        {
+            int calls = 0;
+            var waits = new List<TimeSpan>();
+            var (cloud, rec) = Cloud(waits: waits);
+            rec.Respond = _ => { calls++; return new HttpResponseMessage(HttpStatusCode.TooManyRequests) { Content = new StringContent("{}") }; };
+            var ex = await Assert.ThrowsAsync<RobloxApiException>(() => cloud.GetUniverseAsync(5, CancellationToken.None));
+            Assert.Equal(HttpStatusCode.TooManyRequests, ex.Status);
+            Assert.Equal(4, calls);
+            Assert.Equal(new[] { 1.0, 2, 4 }, waits.Select(w => w.TotalSeconds));
         }
 
         [Fact]
@@ -664,11 +700,16 @@ namespace Omnipotent.Tests.OmniBlox
             var tc = (tmin + tmax) * 0.5f;
             float tr = MathF.Max(2, (tmax - tmin).Magnitude * 0.5f);
             byte[] sticker = SchematicRenderer.RenderPng(tree, new RenderCamera { Eye = tc + new RbxVector3(tr * 1.9f, tr * 1.5f, -tr * 2.3f), Target = tc, FieldOfView = 38 }, new RenderOptions { Width = 256, Height = 256, Grid = false });
-            byte[] icon = studio.MakeIcon(new ArtSpec { Headline = "Lava Obby", SceneRender = render, Featured = { sticker }, Badge = "NEW" });
-            byte[] thumb = studio.MakeThumbnail(new ArtSpec { Headline = "Lava Forest Obby", Subtitle = "Can you reach the finish?", SceneRender = SceneRenderer.Render(result.Parts, scene, "iso", 1920, 1080, caption: false), Featured = { sticker } });
+            byte[] wide = SceneRenderer.Render(result.Parts, scene, "iso", 1920, 1080, caption: false);
+            ArtSpec Icon(byte[]? world) => new() { Headline = "Lava Obby", SceneRender = world, Featured = { sticker }, Badge = "NEW" };
+            ArtSpec Thumbnail(byte[]? world) => new() { Headline = "Lava Forest Obby", Subtitle = "Can you reach the finish?", SceneRender = world, Featured = { sticker } };
+            byte[] icon = studio.MakeIcon(Icon(render));
+            byte[] thumb = studio.MakeThumbnail(Thumbnail(wide));
             using (var bmp = SkiaSharp.SKBitmap.Decode(icon)) Assert.Equal((512, 512), (bmp.Width, bmp.Height));
             using (var bmp = SkiaSharp.SKBitmap.Decode(thumb)) Assert.Equal((1920, 1080), (bmp.Width, bmp.Height));
             Assert.False(studio.CanMakeVideo);
+            AssertShowsTheWorld(icon, studio.MakeIcon(Icon(null)), render);
+            AssertShowsTheWorld(thumb, studio.MakeThumbnail(Thumbnail(null)), wide);
 
             string? outDir = Environment.GetEnvironmentVariable("OMNIBLOX_RENDER_OUT");
             if (!string.IsNullOrEmpty(outDir))
@@ -679,6 +720,33 @@ namespace Omnipotent.Tests.OmniBlox
                 File.WriteAllBytes(Path.Combine(outDir, "scene_overview.png"), SceneRenderer.Render(result.Parts, scene, "overview"));
                 File.WriteAllBytes(Path.Combine(outDir, "scene_spawn.png"), SceneRenderer.Render(result.Parts, scene, "spawn"));
             }
+        }
+
+        /// <summary>
+        /// The world is behind the lettering: a good part of the art differs from the same art drawn without it, and
+        /// there it is as light and dark as the render is.
+        /// </summary>
+        private static void AssertShowsTheWorld(byte[] art, byte[] withoutWorld, byte[] render)
+        {
+            using var a = SKBitmap.Decode(art);
+            using var blank = SKBitmap.Decode(withoutWorld);
+            using var world = SKBitmap.Decode(render);
+            static double Light(SKColor c) => 0.2126 * c.Red + 0.7152 * c.Green + 0.0722 * c.Blue;
+            var points = new List<(double Art, double World)>();
+            int total = 0;
+            for (int y = 4; y < a.Height; y += 8)
+                for (int x = 4; x < a.Width; x += 8)
+                {
+                    total++;
+                    var here = a.GetPixel(x, y);
+                    if (Math.Abs(Light(here) - Light(blank.GetPixel(x, y))) < 8) continue;
+                    points.Add((Light(here), Light(world.GetPixel(x * world.Width / a.Width, y * world.Height / a.Height))));
+                }
+            Assert.True(points.Count > total * 0.2, $"the world changes only {points.Count} of {total} points");
+            double ma = points.Average(p => p.Art), mw = points.Average(p => p.World);
+            double match = points.Sum(p => (p.Art - ma) * (p.World - mw)) /
+                Math.Sqrt(points.Sum(p => (p.Art - ma) * (p.Art - ma)) * points.Sum(p => (p.World - mw) * (p.World - mw)));
+            Assert.True(match > 0.6, $"the art does not look like the render behind it (correlation {match:0.00} over {points.Count} points)");
         }
     }
 }

@@ -68,7 +68,7 @@ public sealed class RouteSnapshotTests
                 _ => Task.CompletedTask,
                 TimeSpan.FromHours(1), TimeSpan.FromHours(1));
             worker.Start(cts.Token);
-            await firstStarted.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            await firstStarted.Task.WaitAsync(TimeSpan.FromSeconds(15));
             for (int i = 0; i < 100; i++) Assert.Null(worker.GetBody(DateTime.UtcNow));
             Assert.Equal(1, Volatile.Read(ref builds));
 
@@ -81,7 +81,7 @@ public sealed class RouteSnapshotTests
         finally
         {
             cts.Cancel();
-            Directory.Delete(directory, recursive: true);
+            await DeleteOnceReleasedAsync(directory);
         }
     }
 
@@ -143,9 +143,25 @@ public sealed class RouteSnapshotTests
         }
     }
 
+    /// <summary>
+    /// A body is served as soon as it is in memory, while the worker is still writing it to disk, so the folder can
+    /// be in use for a moment after the last assertion.
+    /// </summary>
+    private static async Task DeleteOnceReleasedAsync(string directory)
+    {
+        for (int attempt = 0; ; attempt++)
+        {
+            try { Directory.Delete(directory, recursive: true); return; }
+            catch (DirectoryNotFoundException) { return; }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException && attempt < 100) { await Task.Delay(50); }
+        }
+    }
+
     private static async Task WaitUntilAsync(Func<bool> predicate)
     {
-        for (int i = 0; i < 100; i++)
+        // Generous: a loaded machine can take seconds to schedule the worker and write its files.
+        var waited = System.Diagnostics.Stopwatch.StartNew();
+        while (waited.Elapsed < TimeSpan.FromSeconds(15))
         {
             if (predicate()) return;
             await Task.Delay(20);

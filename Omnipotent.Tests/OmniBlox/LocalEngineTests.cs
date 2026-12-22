@@ -23,7 +23,7 @@ namespace Omnipotent.Tests.OmniBlox
         private readonly ITestOutputHelper output;
         public LocalEngineTests(ITestOutputHelper output) => this.output = output;
 
-        private static string? Lune() => Environment.GetEnvironmentVariable("OMNIBLOX_LUNE") is { Length: > 0 } lune && File.Exists(lune) ? lune : null;
+        private static string Lune() => Environment.GetEnvironmentVariable("OMNIBLOX_LUNE")!; // checked by [LuneFact]
 
         /// <summary>A new game in Build (the kit alone and an empty world; the test models in the library).</summary>
         private static string GameInBuild(StudioHarness h, GameBrief? brief = null)
@@ -49,10 +49,9 @@ namespace Omnipotent.Tests.OmniBlox
         // ─────────────── in Lune ───────────────
 
         /// <summary>The studio's own install, from the real release (off unless OMNIBLOX_LIVE=1): the pinned zip downloads, matches its hash and runs.</summary>
-        [Fact]
+        [RobloxLiveFact]
         public async Task ThePinnedLune_Downloads_MatchesItsHash_AndRuns()
         {
-            if (Environment.GetEnvironmentVariable("OMNIBLOX_LIVE") != "1") return;
             using var tools = new TempDir();
             var lune = new LuneToolchain(tools.Path);
             Assert.True(await lune.EnsureInstalledAsync(CancellationToken.None), lune.Problem);
@@ -63,11 +62,11 @@ namespace Omnipotent.Tests.OmniBlox
             Assert.Equal("lune " + LuneToolchain.Version, printed.Trim());
         }
 
-        [Theory]
+        [LuneTheory]
         [MemberData(nameof(LiveMapTests.Briefs), MemberType = typeof(LiveMapTests))]
         public async Task ANewGame_BootsAndPassesTheKitsOwnEngineTest(string name, GameBrief brief)
         {
-            if (Lune() is not { } lune) return;
+            string lune = Lune();
             using var h = new StudioHarness(apiKey: false);
             string? live = Environment.GetEnvironmentVariable("OMNIBLOX_LIVE_DIR");
             if (!string.IsNullOrEmpty(live) && Directory.Exists(live)) LiveLibrary.ImportInto(h.Ctx.Library, live);
@@ -91,10 +90,10 @@ namespace Omnipotent.Tests.OmniBlox
         }
 
         /// <summary>The local engine is no rubber stamp: a system that crashes at start and a failing spec are caught and located.</summary>
-        [Fact]
+        [LuneFact]
         public async Task ABrokenSystemAndAFailingSpec_AreCaught_WithTheirFileAndLine()
         {
-            if (Lune() is not { } lune) return;
+            string lune = Lune();
             using var h = new StudioHarness(apiKey: false);
             string id = GameInBuild(h);
             var ws = h.Ctx.Workspace(id);
@@ -116,10 +115,10 @@ namespace Omnipotent.Tests.OmniBlox
         }
 
         /// <summary>Code that never yields hangs the engine: the local engine stops it at its time limit and fails the run, as Roblox fails a task that times out.</summary>
-        [Fact]
+        [LuneFact]
         public async Task AGameThatNeverYields_IsStoppedAtTheTimeLimit_AndFails()
         {
-            if (Lune() is not { } lune) return;
+            string lune = Lune();
             using var h = new StudioHarness(apiKey: false);
             string id = GameInBuild(h);
             h.Ctx.Workspace(id).WriteFile("src/server/systems/Spinner.luau", "local Spinner = {}\nfunction Spinner.Start()\n\tlocal turns = 0\n\twhile true do\n\t\tturns += 1\n\tend\nend\nreturn Spinner\n");
@@ -137,10 +136,10 @@ namespace Omnipotent.Tests.OmniBlox
         }
 
         /// <summary>A game's own system using server services Lune has nothing for (collision groups, badges, filtering, paths, messaging) runs on their stand-ins, so a correct game is not failed for them.</summary>
-        [Fact]
+        [LuneFact]
         public async Task CommonServerServices_HaveStandIns_SoACorrectGameIsNotFailedForThem()
         {
-            if (Lune() is not { } lune) return;
+            string lune = Lune();
             using var h = new StudioHarness(apiKey: false);
             string id = GameInBuild(h);
             var ws = h.Ctx.Workspace(id);
@@ -202,10 +201,10 @@ return {
         /// local engine through the builder's own run_tests, recorded in the dossier, shown on the Tests tab, and
         /// enough to leave Build — but not to launch.
         /// </summary>
-        [Fact]
+        [LuneFact]
         public async Task AGameBuiltWithoutAKey_GetsTheKitsBootAndPlaythrough_FromTheLocalEngine()
         {
-            if (Lune() is not { } lune) return;
+            string lune = Lune();
             using var h = new StudioHarness(apiKey: false, localEngine: new LuneEngine(LuneToolchain.At(lune)));
             string id = GameInBuild(h);
             Assert.False(EngineCriterion(h, id)!.Met);
