@@ -1,6 +1,8 @@
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using Newtonsoft.Json.Linq;
 using Omnipotent.Data_Handling;
+using Omnipotent.Service_Manager;
 using Omnipotent.Services.Demiurge;
 using DemiurgeService = Omnipotent.Services.Demiurge.Demiurge;
 
@@ -19,6 +21,10 @@ public sealed class PurchaseRecordDispatchTests : IDisposable
     public PurchaseRecordDispatchTests()
     {
         void Set(string name, object value) => typeof(DemiurgeService).GetProperty(name)!.SetValue(svc, value);
+        // No other service is running.
+        var manager = (OmniServiceManager)RuntimeHelpers.GetUninitializedObject(typeof(OmniServiceManager));
+        manager.activeServices = new List<OmniService>();
+        typeof(OmniService).GetField("serviceManager", Private | BindingFlags.Public)!.SetValue(svc, manager);
         Set(nameof(DemiurgeService.Store), new StewardStore(_ => { }));
         Set(nameof(DemiurgeService.EventLog), new StewardEventLogStore(_ => { }));
         Set(nameof(DemiurgeService.Settings), new StewardSettingsStore());
@@ -53,6 +59,23 @@ public sealed class PurchaseRecordDispatchTests : IDisposable
         Assert.Empty(svc.Gates.ListPending(steward.StewardID));
         Assert.True((await Record(agent, 45, id)).Succeeded);
         Assert.Equal(45, svc.Budget.GetSpend(steward.StewardID).MoneySpendUsd);
+    }
+
+    [Fact]
+    public async Task ASpendMarkedNew_IsRecordedBesideAPressThatWaits()
+    {
+        (steward.MoneyBudgetUsd, steward.MoneyAutonomousThresholdUsd) = (500, 300);
+        svc.Store.SaveSteward(steward);
+        string id = purchases.Hold(steward.StewardID, new("commander", "shop.example", "t"), 0, false, "a press", new() { TabID = "t" }, DateTime.UtcNow);
+        Assert.False((await Record("commander", 200)).Succeeded);
+        Assert.Equal(0, svc.Budget.GetSpend(steward.StewardID).MoneySpendUsd);
+        Assert.True((await Record("commander", 200, "new")).Succeeded);
+        Assert.Equal(200, svc.Budget.GetSpend(steward.StewardID).MoneySpendUsd);
+        var waiting = purchases.Find(steward.StewardID, id)!;
+        Assert.Equal(0, waiting.ChargedUsd);
+        Assert.NotNull(waiting.Watch);
+        Assert.True((await Record("commander", 50, id)).Succeeded);
+        Assert.Equal(250, svc.Budget.GetSpend(steward.StewardID).MoneySpendUsd);
     }
 
     [Fact]

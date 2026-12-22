@@ -51,6 +51,8 @@ namespace Omnipotent.Services.Demiurge
         internal sealed class Attempt
         {
             internal string? Label;
+            /// <summary>What the call itself calls the control, for when nothing says what it pressed.</summary>
+            internal string? Named;
             internal int Sure;
             internal BrowserTab? Tab;
             internal List<BrowserTab>? Tabs;
@@ -72,7 +74,7 @@ namespace Omnipotent.Services.Demiurge
         public async Task<Attempt?> BeforeAsync(Call call)
         {
             if (!IsCommitInput(call.ToolName, call.Args)) return null;
-            var attempt = new Attempt { Label = PurchaseTarget(call.ToolName, call.Args) };
+            var attempt = new Attempt { Label = PurchaseTarget(call.ToolName, call.Args), Named = NamedTarget(call.ToolName, call.Args) };
             attempt.Tabs = await call.ReadTabs();
             attempt.Tab = ActedTab(call.ToolName, call.Args, attempt.Tabs);
             if (IsTestShop(attempt.Tab?.Url)) return null;
@@ -144,13 +146,21 @@ namespace Omnipotent.Services.Demiurge
         private static bool IsCommander(Call call) => string.Equals(call.AgentID, "commander", StringComparison.OrdinalIgnoreCase);
 
         /// <summary>
-        /// Whether the page could take a payment. Always true on a real checkout. An address like /payments or
-        /// /billing also lists payments made long ago, so there the page itself has to ask for one.
+        /// Whether the press could have paid. Always true on a real checkout. An address like /payments or
+        /// /billing also lists payments made long ago, so there the page itself has to ask for one. If it does and
+        /// lists old ones too, only a control that reads like one of those is left out.
         /// </summary>
-        private static bool TakesPayment(Attempt attempt, bool openOrder = false) =>
-            !MayOnlyListPayments(attempt.Tab?.Url)
-            || !TellsOfPastPayments(attempt.Label) && !TellsOfPastPayments(attempt.Page?.Text)
-                && (attempt.Page is { OffersCommit: true } or { PaymentFrame: true } || openOrder || IsPaymentStep(attempt.Label));
+        private static bool TakesPayment(Attempt attempt, bool openOrder = false)
+        {
+            if (!MayOnlyListPayments(attempt.Tab?.Url)) return true;
+            string? label = attempt.Label ?? attempt.Named;
+            if (TellsOfPastPayments(label)) return false;
+            bool listsPayments = TellsOfPastPayments(attempt.Page?.Text);
+            return AsksForPayment(attempt, openOrder) ? !listsPayments || !OnlyLooks(label) : !listsPayments && IsPaymentStep(label);
+        }
+
+        private static bool AsksForPayment(Attempt attempt, bool openOrder) =>
+            attempt.Page is { OffersCommit: true } or { PaymentFrame: true } || openOrder;
 
         private static StewardPurchaseLedger.Press PressOf(Call call, Attempt attempt, IReadOnlyList<BrowserTab>? after = null) =>
             new(call.AgentID, HostOf(attempt.Tab?.Url) ?? "", attempt.Tab?.ID ?? "", attempt.Tabs, after);
@@ -216,10 +226,12 @@ namespace Omnipotent.Services.Demiurge
             if (IsTestPayment(tab?.Url) || ShowsTestMode(page) || attempt.Tab == null && IsTestShop(tab?.Url)) return null;
             bool nowCheckout = IsCheckoutUrl(tab?.Url);
             var press = PressOf(call, attempt, tabs);
-            if (sure is Sureness.CheckoutStep or Sureness.Unclear && !TakesPayment(attempt, ledger.HasOpenOrder(call.StewardID, press, DateTime.UtcNow)))
-                return confirmed && IsPaymentStep(attempt.Label)
-                    ? "MONEY: nothing was charged to the money budget for that press, because the page only seemed to list payments. "
-                        + IfItWasBought(ledger.SetAside(call.StewardID, press, Describe(call, attempt.Label, press.Site, null, ""), DateTime.UtcNow))
+            bool openOrder = ledger.HasOpenOrder(call.StewardID, press, DateTime.UtcNow);
+            // Silent only when a control known to be no step of a payment was pressed on a page that asked for none.
+            if (sure is Sureness.CheckoutStep or Sureness.Unclear && !TakesPayment(attempt, openOrder))
+                return confirmed && ((attempt.Label ?? attempt.Named) is not { } pressed || IsPaymentStep(pressed) || AsksForPayment(attempt, openOrder))
+                    ? "MONEY: nothing was charged to the money budget for that press, because it only seemed to open a payment made earlier. "
+                        + IfItWasBought(ledger.SetAside(call.StewardID, press, Describe(call, attempt.Label ?? attempt.Named, press.Site, null, ""), DateTime.UtcNow))
                     : null;
             string? Free()
             {

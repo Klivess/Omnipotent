@@ -2537,7 +2537,7 @@ namespace Omnipotent.Services.Demiurge
             var recorded = await tools.DispatchAsync(toolName, argsJson, ct);
             if (StewardPurchaseRecorder.Read(argsJson) is { } record
                 && Budget.GetSpend(steward.StewardID).MoneySpendUsd - spentBefore >= record.Usd - 0.005)
-                PurchaseLedger.RememberRecorded(steward.StewardID, actingAgentID, record.Usd, record.Description, DateTime.UtcNow);
+                PurchaseLedger.RememberRecorded(steward.StewardID, actingAgentID, record.Usd, record.Description, DateTime.UtcNow, record.Separate);
             return recorded;
         }
 
@@ -2616,7 +2616,6 @@ namespace Omnipotent.Services.Demiurge
                 Budget.TakeBackMoneySpend(id, usd, text);
                 TellKlives(id, "🧾 Money charge corrected", text);
             },
-            IsAutonomous = Budget.IsMoneySpendAutonomous,
             DescribeBudget = Budget.DescribeState,
         };
 
@@ -3114,7 +3113,11 @@ namespace Omnipotent.Services.Demiurge
                             FindAccounts = service => reg?.List(service) ?? new List<Omnipotent.Services.AccountRegistry.RegisteredAccount>(),
                             ReadTabs = async () => await ReadBrowserTabsAsync(steward, actingAgentID, ct) ?? await InspectBrowserTabsAsync(adapter, ct),
                             ReadFrontWindow = async () => adapter == null ? null : FrontWindow.ClassOf((await adapter.ExecuteAsync("computer_window_state", "{}", ct)).Text),
-                            OnUnboundSecretTyped = (use, host, app) => NoteSecretTyped(steward, actingAgentID, use, host, app),
+                            OnUnboundSecretTyped = (use, host, app) =>
+                            {
+                                if (app != null && adapter != null) adapter.SecretIsForApplication = true;
+                                NoteSecretTyped(steward, actingAgentID, use, host, app);
+                            },
                         };
                         return secrets.ResolveAsync(text);
                     },

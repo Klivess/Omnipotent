@@ -238,6 +238,13 @@ namespace Omnipotent.Services.Demiurge
         /// <summary>A control that takes a payment one step further, where the label alone does not commit it.</summary>
         internal static bool IsPaymentStep(string? label) => StepWords.IsMatch(label ?? "");
 
+        private static readonly Regex LookWords = new(@"\b(view|see|show|open|details?|invoices?|receipts?|statements?|history|download|export|print)\b|\d",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        /// <summary>A control that reads like one row of a list or a link to it, or that has no name. Not one whose
+        /// label could not be read (null).</summary>
+        internal static bool OnlyLooks(string? label) => label != null && !IsPaymentStep(label) && (label.Trim().Length == 0 || LookWords.IsMatch(label));
+
         /// <summary>How surely a control's label is the one that spends the money.</summary>
         internal enum PurchaseLabel
         {
@@ -314,6 +321,13 @@ namespace Omnipotent.Services.Demiurge
         {
             (string?)args["name"], (string?)args["text"], (string?)args["label"], (string?)args["testId"], (string?)args["css"], (string?)args["selector"],
         };
+
+        /// <summary>The words a click names its control by, or null when it names none.</summary>
+        internal static string? NamedTarget(string toolName, JObject args) =>
+            toolName is "computer_click_text" or "computer_click_browser_control"
+                || toolName == "computer_browser_action" && Lower(args["op"]) == "click"
+                || toolName == "computer_cdp" && Lower(args["action"]) == "click"
+                ? TargetLabels(args).Take(3).FirstOrDefault(label => !string.IsNullOrWhiteSpace(label)) : null;
 
         /// <summary>True for a click that picks its control through the browser helper, so the helper
         /// can also say what that control is called before it is pressed.</summary>

@@ -62,6 +62,9 @@ namespace Omnipotent.Services.Demiurge
             public bool Confirmed { get; set; }
             /// <summary>The agent's own record_money_spend for it has been seen.</summary>
             public bool Recorded { get; set; }
+            /// <summary>For a bare record: the presses the agent said it is not about, by passing "new" while they
+            /// waited. Should one of them turn out to have bought something, that is charged besides.</summary>
+            public List<string> NotFor { get; set; } = new();
             /// <summary>Set while the page may still show that this press placed the order after all, or, when it is
             /// charged already, that the order is confirmed.</summary>
             public Watch? Watch { get; set; }
@@ -184,7 +187,8 @@ namespace Omnipotent.Services.Demiurge
                 ?? document.Entries.LastOrDefault(e => Open(e) && Continues(e, press, usd, approximate))
                 ?? document.Entries.LastOrDefault(e => Open(e) && OnItsSite(e));
             if (pressed != null && Holds(pressed)) return (pressed, 0);
-            var recorded = document.Entries.LastOrDefault(e => !e.Pressed && now - e.AtUtc <= RecordedAheadWindow && Holds(e));
+            var recorded = document.Entries.LastOrDefault(e => !e.Pressed && now - e.AtUtc <= RecordedAheadWindow && Holds(e)
+                && (pressed == null || !e.NotFor.Any(id => id == pressed.ID || pressed.FormerIDs.Contains(id))));
             if (recorded != null) return (recorded, 0);
             return (pressed, Math.Max(0, Math.Round(usd - (pressed?.ChargedUsd ?? 0), 2)));
         }
@@ -438,18 +442,20 @@ namespace Omnipotent.Services.Demiurge
             }
         }
 
-        /// <summary>Remembers a spend the agent recorded itself: for a press that was not charged because
-        /// the order did not look placed, or in case it records before it presses.</summary>
-        public void RememberRecorded(string stewardID, string agentID, double usd, string description, DateTime nowUtc)
+        /// <summary>Remembers a spend the agent recorded itself: for a press of that amount that was not charged
+        /// because the order did not look placed, or in case it records before it presses. A press that is settled,
+        /// or whose amount is not known, is never taken for it. <paramref name="separate"/>: the agent said it is
+        /// for none of its presses.</summary>
+        public void RememberRecorded(string stewardID, string agentID, double usd, string description, DateTime nowUtc, bool separate = false)
         {
             lock (gate)
             {
                 var document = LoadLocked(stewardID);
                 UseUpApproval(document, agentID, usd, false, nowUtc);
-                var entry = document.Entries.LastOrDefault(e => e.Pressed && e.ChargedUsd <= 0 && !e.Unpriced && !e.Aside && nowUtc - e.AtUtc <= SameOrderWindow
-                    && string.Equals(e.AgentID, agentID, StringComparison.OrdinalIgnoreCase)
-                    && (e.Usd <= 0 || SameAmount(e.Usd, usd, e.Approximate)));
+                var held = document.Entries.Where(e => IsHeld(e, agentID, nowUtc)).ToList();
+                var entry = separate ? null : held.LastOrDefault(e => e.Usd > 0 && SameAmount(e.Usd, usd, e.Approximate));
                 if (entry == null) document.Entries.Add(entry = new Entry { AgentID = agentID, AtUtc = nowUtc });
+                if (separate) entry.NotFor = held.Select(e => e.ID).ToList();
                 entry.Usd = entry.ChargedUsd = usd;
                 entry.Approximate = false;
                 entry.Description = description;
@@ -475,12 +481,15 @@ namespace Omnipotent.Services.Demiurge
                     && nowUtc - e.AtUtc <= RecordLaterWindow).ToList();
         }
 
+        /// <summary>A recent press of this agent that placed no order as far as its page showed, and is not charged.</summary>
+        private static bool IsHeld(Entry e, string agentID, DateTime nowUtc) => e.Pressed && e.ChargedUsd <= 0 && !e.Unpriced && !e.Aside
+            && !e.Confirmed && SameAgent(e, agentID) && nowUtc - e.AtUtc <= SameOrderWindow;
+
         /// <summary>The agent's last press that placed no order as far as its page showed, if this amount could be its.</summary>
         public Entry? HeldFor(string stewardID, string agentID, double usd, DateTime nowUtc)
         {
             lock (gate)
-                return LoadLocked(stewardID).Entries.LastOrDefault(e => e.Pressed && e.ChargedUsd <= 0 && !e.Unpriced && !e.Aside && !e.Confirmed
-                    && SameAgent(e, agentID) && nowUtc - e.AtUtc <= SameOrderWindow && (e.Usd <= 0 || SameAmount(e.Usd, usd, true)));
+                return LoadLocked(stewardID).Entries.LastOrDefault(e => IsHeld(e, agentID, nowUtc) && (e.Usd <= 0 || SameAmount(e.Usd, usd, true)));
         }
 
         /// <summary>
