@@ -52,6 +52,22 @@ namespace Omnipotent.Services.OmniTrader.Sessions
         // Why the last attempt to arm was refused because the book and Kraken disagree; asked again each time.
         private readonly ConcurrentDictionary<string, string> disagreements = new();
 
+        // Arming, pausing and stopping one live deployment take turns. A pause or stop disarms before it waits for
+        // its turn, and an arm that began before that disarm does not go through.
+        private readonly ConcurrentDictionary<string, SemaphoreSlim> turns = new();
+
+        private async Task<IDisposable> TurnAsync(string id, CancellationToken ct)
+        {
+            var turn = turns.GetOrAdd(id, _ => new SemaphoreSlim(1, 1));
+            await turn.WaitAsync(ct);
+            return new Turn(turn);
+        }
+
+        private sealed class Turn(SemaphoreSlim held) : IDisposable
+        {
+            public void Dispose() => held.Release();
+        }
+
         /// <summary>Prices for the holdings check of a recovery; null uses the market data router (tests replace it).</summary>
         internal Func<string, CancellationToken, Task<decimal>>? HoldingPriceSource { get; set; }
 
@@ -246,16 +262,28 @@ namespace Omnipotent.Services.OmniTrader.Sessions
                 return false;
             }
             if (LiveOf(id) is not { } session) return false;
+            int disarms = session.Disarms;
             if (await CheckAgainstVenueAsync(id, session, ct) is { } reason)
             {
                 err($"Refused to arm live deployment {id}: {reason}", null);
                 return false;
             }
-            session.MarkVerified();
-            session.Arm();
-            await deploymentRepo.SetArmedLiveAsync(id, DateTime.UtcNow, ct);
-            CacheDeps.Bump(CacheKey);
-            return true;
+            using var turn = await TurnAsync(id, ct);
+            if (!ReferenceEquals(LiveOf(id), session)) return false;   // stopped or deleted meanwhile
+            // A pause already under way when this began may have sent its closing order since the check.
+            if (session.Disarms == disarms && !session.StillClosing)
+            {
+                session.MarkVerified();
+                // The row first: whatever disarms it from here on writes its own status after this one.
+                await deploymentRepo.SetArmedLiveAsync(id, DateTime.UtcNow, ct);
+                bool armed = session.ArmUnlessDisarmedSince(disarms);
+                if (!armed) await deploymentRepo.SetPausedAsync(id, DateTime.UtcNow, CancellationToken.None);
+                CacheDeps.Bump(CacheKey);
+                if (armed) return true;
+            }
+            disagreements[id] = "It was paused or stopped while Kraken was being checked, so it was not armed.";
+            err($"Live deployment {id} was not armed: it was paused or stopped meanwhile", null);
+            return false;
         }
 
         /// <summary>
@@ -282,6 +310,7 @@ namespace Omnipotent.Services.OmniTrader.Sessions
             if (session.UnknownOrders > 0)
                 return $"The outcome of {session.UnknownOrders} order(s) sent to Kraken is still unknown. They are being looked up; try again in a couple of minutes.";
 
+            if (session.StillClosing) return "The order closing its position is still working on Kraken. Try again in a moment.";
             var held = session.Holdings;
             if (held.Count == 0) return null;
             if (krakenFactory() is not { } exchange || LiveOrderDesk.HoldingsFor(exchange) is not { } venue) return null;
@@ -311,14 +340,14 @@ namespace Omnipotent.Services.OmniTrader.Sessions
         /// <summary>
         /// Close everything a live session holds and wait briefly for the fills. When that cannot be shown done
         /// the deployment is marked errored, its session stays (disarmed) so it can be tried again, and this throws
-        /// <see cref="LiveFlattenException"/>.
+        /// <see cref="LiveFlattenException"/>. Only a stop needs it flat now (<paramref name="mustBeFlat"/>): after a
+        /// pause the session goes on watching a closing order that has not filled yet.
         /// </summary>
         private async Task FlattenOrRecordAsync(string id, ILiveSession live, bool mustBeFlat, CancellationToken ct)
         {
             try
             {
                 await live.FlattenAsync(ct);
-                await live.SettleOrdersAsync(ct);
                 if (mustBeFlat && live.Holdings.Count > 0)
                     throw new LiveFlattenException("the closing order was accepted but Kraken has not shown it filled yet ("
                         + string.Join(", ", live.Holdings.Select(h => $"{h.Value:0.########} {h.Key}")) + "); try again in a moment");
@@ -330,18 +359,22 @@ namespace Omnipotent.Services.OmniTrader.Sessions
                 err($"[{id}] disarmed, but not closed. {message}", ex is LiveFlattenException ? null : ex);
                 await deploymentRepo.UpdateStatusAsync(id, DeploymentStatus.Errored, message, CancellationToken.None);
                 CacheDeps.Bump(CacheKey);
-                throw new LiveFlattenException(message);
+                throw new LiveFlattenException(mustBeFlat
+                    ? message + ". Try again, or send keepposition=true to stop it and leave what it holds on Kraken as it is." : message);
             }
         }
 
         /// <summary>Pause a deployment; a live one is disarmed and its positions closed. Throws
-        /// <see cref="LiveFlattenException"/> when they could not be, and it is then marked errored, not paused.</summary>
-        public async Task<bool> PauseAsync(string id, CancellationToken ct = default)
+        /// <see cref="LiveFlattenException"/> when they could not be, and it is then marked errored, not paused.
+        /// With <paramref name="closePositions"/> false a live one is only disarmed.</summary>
+        public async Task<bool> PauseAsync(string id, CancellationToken ct = default, bool closePositions = true)
         {
             if (LiveOf(id) is { } live)
             {
                 live.Disarm();
-                await FlattenOrRecordAsync(id, live, mustBeFlat: false, ct);
+                using var turn = await TurnAsync(id, ct);
+                if (!ReferenceEquals(LiveOf(id), live)) return false;   // stopped meanwhile
+                if (closePositions) await FlattenOrRecordAsync(id, live, mustBeFlat: false, ct);
                 await deploymentRepo.SetPausedAsync(id, DateTime.UtcNow, ct);
                 CacheDeps.Bump(CacheKey);
                 return true;
@@ -407,13 +440,16 @@ namespace Omnipotent.Services.OmniTrader.Sessions
         {
             bool killed = false;
             // What stays behind on Kraken, for the row: a stopped deployment is not watched any more.
-            string? note = null;
+            string? note = null, tooSmall = null;
+            var toStop = LiveOf(id);
+            toStop?.Disarm();
+            using var turn = toStop == null ? null : await TurnAsync(id, ct);
             if (LiveOf(id) is { } running)
             {
-                running.Disarm();
                 if (closePositions) await FlattenOrRecordAsync(id, running, mustBeFlat: true, ct);
                 if (recoveryHolds.TryGetValue(id, out var hold)) note = "Stopped without closing what it may have held: " + hold;
                 else if (Leftover(running) is { } left) note = "Stopped with this left on Kraken: " + left;
+                if (closePositions && running.LeftBehind is { } rest) tooSmall = $"Stopped with {rest} left on Kraken: below its minimum order size, so it could not be closed.";
                 if (liveSessions.TryRemove(id, out var live)) { await live.DisposeAsync(); killed = true; }
             }
             else if (await SavedLeftoverAsync(id, ct) is { } saved) note = "Stopped with no session to close it, so this is left on Kraken: " + saved;
@@ -445,7 +481,7 @@ namespace Omnipotent.Services.OmniTrader.Sessions
                 if (row == null) return false;
                 if (row.Status == DeploymentStatus.Stopped) return true;
             }
-            await deploymentRepo.UpdateStatusAsync(id, DeploymentStatus.Stopped, note, ct);
+            await deploymentRepo.UpdateStatusAsync(id, DeploymentStatus.Stopped, note ?? tooSmall, ct);
             CacheDeps.Bump(CacheKey);
             return true;
         }

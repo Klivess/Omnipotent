@@ -285,7 +285,7 @@ namespace Omnipotent.Services.OmniTrader.Api
                 if (string.IsNullOrWhiteSpace(id)) { await req.ReturnResponse("Missing id", code: HttpStatusCode.BadRequest); return; }
                 bool mayClose = req.Can(OmniTraderPerms.OrdersPlace) || req.Can(OmniTraderPerms.RiskManage);
                 bool ok, keptPosition;
-                try { (ok, keptPosition) = await PauseAsync(parent.SessionManager, parent.DeploymentRepo, id, mayClose); }
+                try { (ok, keptPosition) = await PauseAsync(parent.SessionManager, id, mayClose); }
                 catch (Sessions.LiveFlattenException ex)
                 {
                     NotifyDeploymentMutation();
@@ -435,13 +435,10 @@ namespace Omnipotent.Services.OmniTrader.Api
         /// Pause a deployment. Pausing a live one also sells or buys back its Kraken positions at
         /// market, which is a real order: a caller who may not place orders only disarms it.
         /// </summary>
-        internal static async Task<(bool Ok, bool KeptPosition)> PauseAsync(Sessions.SessionManager sessions,
-            Persistence.DeploymentRepository deployments, string id, bool mayClosePositions)
+        internal static async Task<(bool Ok, bool KeptPosition)> PauseAsync(Sessions.SessionManager sessions, string id, bool mayClosePositions)
         {
-            if (mayClosePositions || sessions.LiveOf(id) is not { } live) return (await sessions.PauseAsync(id), false);
-            live.Disarm();
-            await deployments.SetPausedAsync(id, DateTime.UtcNow);
-            return (true, live.Holdings.Count > 0);
+            bool ok = await sessions.PauseAsync(id, closePositions: mayClosePositions);
+            return (ok, ok && !mayClosePositions && sessions.LiveOf(id)?.Holdings.Count > 0);
         }
 
         /// <summary>

@@ -43,7 +43,8 @@ namespace Omnipotent.Services.OmniTrader.Sessions
         /// <summary>Orders on their way to the venue, or sent with no answer: looked up after a restart, never re-sent.</summary>
         public List<LiveOrderState> Unknown { get; set; } = new();
         public List<LiveBracketState> Brackets { get; set; } = new();
-
+        /// <summary>A pause or trip left its closing order working; what comes of it is still to be judged.</summary>
+        public bool Closing { get; set; }
 
         public bool HasWork => Orders.Count + Unknown.Count + Brackets.Count > 0;
     }

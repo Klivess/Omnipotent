@@ -115,8 +115,13 @@ namespace Omnipotent.Services.OmniTrader.Sessions
             SymbolsTracked = 1,
         };
 
-        public void Arm() { IsArmed = true; Risk.Reset(); }
-        public void Disarm() => IsArmed = false;
+        // Counted, so an arm that was still being checked when a disarm came does not undo it.
+        private readonly object armLock = new();
+        private int disarms;
+        public int Disarms { get { lock (armLock) return disarms; } }
+        public void Arm() { lock (armLock) { IsArmed = true; Risk.Reset(); desk.ForgetClosing(); } }
+        public bool ArmUnlessDisarmedSince(int seen) { lock (armLock) { if (disarms != seen) return false; Arm(); return true; } }
+        public void Disarm() { lock (armLock) { disarms++; IsArmed = false; } }
 
         public async Task StartAsync(CancellationToken externalToken = default)
         {
@@ -153,7 +158,7 @@ namespace Omnipotent.Services.OmniTrader.Sessions
         {
             if (!isRunning) return;
             isRunning = false;
-            IsArmed = false;
+            Disarm();
             cts?.Cancel();
             if (loopTask != null) { try { await loopTask; } catch { } }
             try { await Strategy.OnStop(CancellationToken.None); } catch { }
@@ -176,6 +181,8 @@ namespace Omnipotent.Services.OmniTrader.Sessions
             }
         }
         public bool HasOpenOrders => desk.HasWork;
+        public string? LeftBehind => desk.LeftBehind;
+        public bool StillClosing => desk.StillClosing(Holdings);
         public int UnknownOrders => desk.UnknownCount;
         public bool Unverified { get; private set; }
         public void MarkVerified() => Unverified = false;
@@ -203,7 +210,8 @@ namespace Omnipotent.Services.OmniTrader.Sessions
         /// <summary>
         /// Cancel everything resting at the venue and close the position at market. Throws
         /// <see cref="LiveFlattenException"/> when that could not be shown done (a refused close, a cancel
-        /// not confirmed), after logging and alerting: the position may still be open.
+        /// not confirmed, a close that ended short), after logging and alerting: the position may still be open.
+        /// A closing order that is accepted but still working is watched on the next bars.
         /// </summary>
         public async Task FlattenAsync(CancellationToken ct = default)
         {
@@ -264,7 +272,7 @@ namespace Omnipotent.Services.OmniTrader.Sessions
         }
 
         // A market order's fill can take a moment to show.
-        public Task SettleOrdersAsync(CancellationToken ct) => desk.SettleAsync(BookFillAsync, ct);
+        private Task SettleOrdersAsync(CancellationToken ct) => desk.SettleAsync(BookFillAsync, ct);
 
         // Inject the deployment's leverage so the exchange opens/closes on margin. No-op at 1x.
         private OrderRequest WithLeverage(OrderRequest req)
@@ -281,6 +289,7 @@ namespace Omnipotent.Services.OmniTrader.Sessions
                 LimitPrice = req.LimitPrice,
                 StopPrice = req.StopPrice,
                 Leverage = lev,
+                ReduceOnly = req.ReduceOnly,
                 // The bracket is the only exit IBS, FlowSignal, TCN and many scripts have; dropping it sent
                 // every leveraged entry to Kraken with no stop.
                 TakeProfitPrice = req.TakeProfitPrice,
@@ -335,6 +344,7 @@ namespace Omnipotent.Services.OmniTrader.Sessions
             // The exit just sent must be booked before the strategy sees the position, or a bar that is both
             // target and exit signal sells it twice. One still open after this is refused by the desk.
             if (desk.HasUnsettledOrder) await SettleOrdersAsync(ct);
+            await desk.WatchClosingAsync(Holdings, deploymentRepo);
             await HonourFirmBlockAsync();
 
             using var stratCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -389,7 +399,7 @@ namespace Omnipotent.Services.OmniTrader.Sessions
             decimal mark = lastMarkPrice > 0m ? lastMarkPrice : await PriceNowAsync(req.Symbol, ct);
             // The row is written before the order is sent (see LiveOrderDesk), so dedupe and cancel see it.
             return await desk.PlaceAsync(WithLeverage(req), ct, () => ledger.Position?.Qty ?? 0m,
-                held => Risk.Check(req, mark, held, out string? reason) == RiskCheckOutcome.Allow ? null : reason ?? "refused");
+                held => Risk.Check(req, mark, held, out string? reason) == RiskCheckOutcome.Allow ? null : reason ?? "refused", () => IsArmed);
         }
 
         private async Task<decimal> PriceNowAsync(string symbol, CancellationToken ct)

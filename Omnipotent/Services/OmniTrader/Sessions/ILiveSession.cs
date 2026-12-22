@@ -5,12 +5,19 @@ namespace Omnipotent.Services.OmniTrader.Sessions
     /// <summary>What the session manager needs of a real-money session, single- or multi-asset.</summary>
     internal interface ILiveSession
     {
-        void Arm();
+        /// <summary>How often this session has been disarmed.</summary>
+        int Disarms { get; }
+        /// <summary>Arm, unless it was disarmed since <see cref="Disarms"/> read <paramref name="seen"/>.</summary>
+        bool ArmUnlessDisarmedSince(int seen);
         void Disarm();
         Task StartAsync(CancellationToken externalToken = default);
+        /// <summary>See <see cref="LiveOrderDesk.FlattenAsync"/>.</summary>
         Task FlattenAsync(CancellationToken ct = default);
+        /// <summary>What the last flatten had to leave on Kraken as too small to trade; null when nothing.</summary>
+        string? LeftBehind { get; }
+        /// <summary>The closing order of an earlier flatten is still working.</summary>
+        bool StillClosing { get; }
         Task ReconcileFillsAsync(CancellationToken ct);
-        Task SettleOrdersAsync(CancellationToken ct);
         /// <summary>Signed quantity held by symbol; flat symbols are left out.</summary>
         IReadOnlyDictionary<string, decimal> Holdings { get; }
         bool HasOpenOrders { get; }

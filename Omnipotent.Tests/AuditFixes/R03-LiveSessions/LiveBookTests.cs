@@ -18,16 +18,19 @@ namespace Omnipotent.Tests.AuditFixes.R03LiveSessions
         public readonly FakeVenue Orders = new();
         public Func<string, decimal>? Holds;
         public int Reads;
+        public Func<Task>? BeforeRead;
+        public bool LegLookupDown;
 
         public Task<OrderIntent> PlaceOrderAsync(string deploymentId, OrderRequest request, CancellationToken ct = default) => Orders.PlaceOrderAsync(deploymentId, request, ct);
         public Task CancelOrderAsync(OrderIntent intent, CancellationToken ct = default) => Orders.CancelOrderAsync(intent, ct);
         public Task<IReadOnlyList<ExchangeFill>> QueryFillsAsync(IEnumerable<string> ids, CancellationToken ct = default) => Orders.QueryFillsAsync(ids, ct);
-        public Task<IReadOnlyList<string>> FindCloseLegsAsync(string parent, DateTime placedUtc, CancellationToken ct) => Orders.FindCloseLegsAsync(parent, placedUtc, ct);
+        public Task<IReadOnlyList<string>> FindCloseLegsAsync(string parent, DateTime placedUtc, CancellationToken ct) => LegLookupDown ? throw new HttpRequestException("Kraken is down") : Orders.FindCloseLegsAsync(parent, placedUtc, ct);
         public Task<string?> FindByClientIdAsync(string id, CancellationToken ct) => Orders.FindByClientIdAsync(id, ct);
-        public Task<Func<string, decimal>> ReadHoldingsAsync(bool margin, CancellationToken ct)
+        public async Task<Func<string, decimal>> ReadHoldingsAsync(bool margin, CancellationToken ct)
         {
             Reads++;
-            return Holds == null ? throw new HttpRequestException("Kraken is down") : Task.FromResult(Holds);
+            if (BeforeRead != null) await BeforeRead();
+            return Holds ?? throw new HttpRequestException("Kraken is down");
         }
     }
 
@@ -41,7 +44,7 @@ namespace Omnipotent.Tests.AuditFixes.R03LiveSessions
     }
 
     /// <summary>I0369, I0372, I0407, I0307: flattening, the saved live book, working orders and the position cap.</summary>
-    public class LiveBookTests : IDisposable
+    public partial class LiveBookTests : IDisposable
     {
         private readonly string dbPath = Path.Combine(Path.GetTempPath(), $"ot-r03-{Guid.NewGuid():N}.db");
         private readonly OmniTraderDb db;
@@ -90,10 +93,10 @@ namespace Omnipotent.Tests.AuditFixes.R03LiveSessions
                 () => venue, _ => { }, (m, e) => { lock (errors) errors.Add(e == null ? m : $"{m}: {e.Message}"); }, liveBooks: books);
         }
 
-        private static DeploymentConfig Config(decimal cap = 100_000m) => new()
+        private static DeploymentConfig Config(decimal cap = 100_000m, decimal leverage = 1m) => new()
         {
             StrategyClass = "test:r03", Symbol = "AAAUSDT", Interval = TimeInterval.OneDay, Mode = SessionMode.Live,
-            Caps = new RiskCaps { MaxPositionQuoteUsd = cap, MaxDailyLossUsd = 1_000m },
+            Caps = new RiskCaps { MaxPositionQuoteUsd = cap, MaxDailyLossUsd = 1_000m }, Margin = new MarginSettings { Leverage = leverage },
         };
 
         private static OrderRequest Order(OrderSide side, decimal qty, OrderType type = OrderType.Market, decimal? stop = null, decimal? limit = null,
@@ -104,10 +107,10 @@ namespace Omnipotent.Tests.AuditFixes.R03LiveSessions
         };
 
         /// <summary>An armed deployment that bought 2 at 100 with its stop resting as C1.</summary>
-        private async Task<(SessionManager Manager, string Id)> HoldingAsync(bool basket = false)
+        private async Task<(SessionManager Manager, string Id)> HoldingAsync(bool basket = false, decimal leverage = 1m)
         {
             var manager = Manager(basket);
-            string id = await manager.CreateDeploymentAsync(Config());
+            string id = await manager.CreateDeploymentAsync(Config(leverage: leverage));
             Assert.True(await manager.ArmLiveAsync(id));
             Kraken.FillMarketsAt = 100m;
             await Strategy.Host.SubmitOrderAsync(Order(OrderSide.Buy, 2m, sl: 90m, tp: 120m));
@@ -211,7 +214,7 @@ namespace Omnipotent.Tests.AuditFixes.R03LiveSessions
         {
             var (manager, id) = await HoldingAsync(basket: true);
             int sent = Kraken.Placed.Count;
-            Assert.Equal((true, true), await OmniTraderRoutes.PauseAsync(manager, deployments, id, mayClosePositions: false));
+            Assert.Equal((true, true), await OmniTraderRoutes.PauseAsync(manager, id, mayClosePositions: false));
             Assert.Equal(sent, Kraken.Placed.Count);
             Assert.False(manager.IsDeploymentArmed(id));
             await manager.ShutdownAsync();

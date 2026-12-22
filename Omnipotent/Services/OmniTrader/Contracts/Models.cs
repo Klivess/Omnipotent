@@ -47,6 +47,9 @@ namespace Omnipotent.Services.OmniTrader.Contracts
         /// <summary>Margin leverage for this order (1 = spot). Live sessions inject the
         /// deployment's leverage; the simulated router uses its State.Leverage instead.</summary>
         public decimal Leverage { get; init; } = 1m;
+        /// <summary>A closing order: on margin the venue may only shrink the open position with it, never open
+        /// one the other way. Means nothing on spot.</summary>
+        public bool ReduceOnly { get; init; }
 
         /// <summary>Optional protective bracket attached to an entry. When set, the engine registers a
         /// take-profit and/or stop-loss for the resulting position (OCO — one fills, the other cancels).

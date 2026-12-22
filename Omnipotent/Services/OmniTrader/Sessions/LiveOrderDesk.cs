@@ -178,6 +178,8 @@ namespace Omnipotent.Services.OmniTrader.Sessions
             /// <summary>The venue confirmed the cancel; its last fills may still have to be read.</summary>
             public bool Cancelled { get; set; }
             public bool Closed { get; set; }
+            /// <summary>The latest query about it was answered, and showed it still open.</summary>
+            public bool ShownOpen { get; set; }
             /// <summary>Restored from a saved book: its next fill may already be in the fills table.</summary>
             public bool Restored { get; set; }
             public Bracket? Bracket { get; init; }
@@ -251,8 +253,8 @@ namespace Omnipotent.Services.OmniTrader.Sessions
         internal static IVenueHoldings? HoldingsFor(IOrderRouter router)
             => Unwrap(router) switch { IVenueHoldings own => own, KrakenOrderRouter kraken => new KrakenCloseLegs(kraken), _ => null };
 
-        /// <summary>Orders or brackets still being followed at the venue.</summary>
-        public bool HasWork { get { lock (sync) return tracked.Count > 0 || brackets.Count > 0 || unresolved.Count > 0; } }
+        /// <summary>Orders or brackets still being followed at the venue, or an order on its way there.</summary>
+        public bool HasWork { get { lock (sync) return tracked.Count > 0 || brackets.Count > 0 || unresolved.Count > 0 || outgoing.Count > 0; } }
 
         /// <summary>A market order is out whose fill has not been seen, or an order's outcome is unknown: worth
         /// asking about again within seconds.</summary>
@@ -263,8 +265,8 @@ namespace Omnipotent.Services.OmniTrader.Sessions
 
         public int TrackedCount { get { lock (sync) return tracked.Count; } }
 
-        /// <summary>Orders whose outcome the venue has not been able to tell yet.</summary>
-        public int UnknownCount { get { lock (sync) return unresolved.Count; } }
+        /// <summary>Orders whose outcome is not known yet: on their way out, or the venue could not tell.</summary>
+        public int UnknownCount { get { lock (sync) return unresolved.Count + outgoing.Count; } }
 
         /// <summary>
         /// What the deployment has working, as the backtester reports it: market orders not filled yet and
@@ -317,7 +319,7 @@ namespace Omnipotent.Services.OmniTrader.Sessions
             lock (sync)
             {
                 var all = tracked.Values.Concat(inBooking).ToList();
-                var state = new LiveDeskState();
+                var state = new LiveDeskState { Closing = closing };
                 foreach (var t in all)
                     state.Orders.Add(new LiveOrderState
                     {
@@ -343,6 +345,7 @@ namespace Omnipotent.Services.OmniTrader.Sessions
         {
             lock (sync)
             {
+                closing = state.Closing;
                 foreach (var b in state.Brackets ?? new()) brackets.Add(b.Clone());
 
                 Bracket? Of(string? parent) => parent == null ? null : brackets.FirstOrDefault(b => b.ParentId == parent);
@@ -403,11 +406,13 @@ namespace Omnipotent.Services.OmniTrader.Sessions
 
         /// <summary>
         /// Place a strategy's order. Refused while an order on that side of the symbol is unsettled in a way the
-        /// strategy cannot see (see <see cref="UnsettledOnSide"/>); no row is written, so it may be sent again.
+        /// strategy cannot see (see <see cref="UnsettledOnSide"/>), and once <paramref name="armed"/> says no: a
+        /// flatten that follows a disarm finds every order that got through. No row is written, so it may be sent again.
         /// <paramref name="admit"/> is the risk check: given the position this order would act on
         /// (<paramref name="held"/> plus what is already on its way) it returns why not, or null.
         /// </summary>
-        public async Task<OrderIntent> PlaceAsync(OrderRequest req, CancellationToken ct, Func<decimal>? held = null, Func<decimal, string?>? admit = null)
+        public async Task<OrderIntent> PlaceAsync(OrderRequest req, CancellationToken ct, Func<decimal>? held = null, Func<decimal, string?>? admit = null,
+            Func<bool>? armed = null)
         {
             Unresolved going;
             string? unsettled, refused = null;
@@ -415,7 +420,7 @@ namespace Omnipotent.Services.OmniTrader.Sessions
                 lock (sync)
                 {
                     going = new Unresolved { Order = NewRow(req) };   // stamped under the lock: a saved book has every order placed before it
-                    unsettled = UnsettledOnSide(req);
+                    unsettled = armed?.Invoke() == false ? "the deployment was disarmed" : UnsettledOnSide(req);
                     if (unsettled == null && admit != null) refused = admit(Exposure(req, held?.Invoke() ?? 0m));
                     if (unsettled == null && refused == null) outgoing.Add(going);
                 }
@@ -600,7 +605,11 @@ namespace Omnipotent.Services.OmniTrader.Sessions
         private async Task ProcessFillsAsync(IReadOnlyCollection<string>? only, Func<LiveFill, Task> book, CancellationToken ct)
         {
             List<string> ids;
-            lock (sync) ids = (only ?? (IEnumerable<string>)tracked.Keys).Where(tracked.ContainsKey).ToList();
+            lock (sync)
+            {
+                ids = (only ?? (IEnumerable<string>)tracked.Keys).Where(tracked.ContainsKey).ToList();
+                foreach (var id in ids) tracked[id].ShownOpen = false;
+            }
             if (ids.Count == 0) return;
 
             var fills = new List<ExchangeFill>();
@@ -631,6 +640,7 @@ namespace Omnipotent.Services.OmniTrader.Sessions
                 lock (sync)
                 {
                     if (!tracked.TryGetValue(ef.ExchangeOrderId, out order)) continue;
+                    order.ShownOpen = !ef.Closed;
                     incQty = ef.CumulativeQty - order.SeenQty;
                     incFee = Math.Max(0m, ef.CumulativeFee - order.SeenFee);
                     if (incQty > 1e-12m)
@@ -849,6 +859,7 @@ namespace Omnipotent.Services.OmniTrader.Sessions
                 // The strategy's own closing market order is still settling: what is left to close is not known yet.
                 if (exiting && StrategyClosing(b)) return;
                 if (!exiting && !resize && !b.StopPending && (openLegs.Count > 0 || parentOpen)) return;      // protected
+                if (!exiting && b.StopPending && openLegs.Count == 0 && StrategyClosing(b)) return;           // a flatten took the stop off to close
                 b.ExitUnderWay = exiting;
             }
 
@@ -897,7 +908,7 @@ namespace Omnipotent.Services.OmniTrader.Sessions
             var placed = await PlaceAsync(prepare(new OrderRequest
             {
                 // Sent as Kraken's cl_ord_id, which is a UUID or at most 18 characters: no prefix.
-                IntentId = Guid.NewGuid().ToString("N"), Side = b.ExitSide, Type = OrderType.Market, Symbol = b.Symbol, Qty = qty,
+                IntentId = Guid.NewGuid().ToString("N"), Side = b.ExitSide, Type = OrderType.Market, Symbol = b.Symbol, Qty = qty, ReduceOnly = true,
             }), b, CancellationToken.None);
             NoteAttempt(b, placed.Status != OrderStatus.Rejected);
             if (placed.Status != OrderStatus.Rejected)
@@ -912,7 +923,7 @@ namespace Omnipotent.Services.OmniTrader.Sessions
                 + (protectedAgain ? "Its stop is back in place" : "The position is open with no stop") + "; the exit is tried again on the next pass.");
         }
 
-        // A market order of the strategy's own that closes this bracket's position is on its way: going out,
+        // A market order that closes this bracket's position, the strategy's own or a flatten's, is on its way: going out,
         // waiting for its fill, or of unknown outcome. Call under the lock.
         private bool StrategyClosing(Bracket b)
         {
@@ -991,84 +1002,255 @@ namespace Omnipotent.Services.OmniTrader.Sessions
         // ── flattening ───────────────────────────────────────────────────────────
 
         /// <summary>
-        /// Leave the deployment with no position and nothing resting at the venue: book what has executed,
-        /// cancel every open order (entries and close legs alike, or a resting stop sells again after the
-        /// position is gone), book again, then close what is held at market. Throws
-        /// <see cref="LiveFlattenException"/> naming everything that could not be shown done.
-        /// When a close is refused and the account holds less than the ledger says (it was sold by hand), what is
-        /// there is closed and the rest is reported to <paramref name="writeOff"/>: nothing is left to close it with.
+        /// Leave the deployment with no position and nothing resting at the venue: wait for orders on their way
+        /// out, book what has executed, cancel every open order (entries and close legs alike, or a resting stop
+        /// sells again after the position is gone), book again, close what is held at market and wait briefly for
+        /// the fills. Throws <see cref="LiveFlattenException"/> naming everything that could not be shown done. A closing
+        /// order that is only slow to fill is not a failure: <see cref="WatchClosingAsync"/> follows it from there.
+        /// What the account no longer has (it was closed by hand) and a rest too small for the venue to trade are
+        /// reported to <paramref name="writeOff"/>. While a position stays open its stop is put back.
         /// </summary>
         public async Task FlattenAsync(Func<IReadOnlyDictionary<string, decimal>> positions, Func<OrderRequest, OrderRequest> prepare,
             Func<LiveFill, Task> book, CancellationToken ct, Action<string, decimal>? writeOff = null)
         {
+            var closes = new HashSet<string>(StringComparer.Ordinal);                         // intents sent here
+            var notClosed = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase); // why, by symbol
+            LeftBehind = null;
             await gate.WaitAsync(ct);
             try
             {
+                lock (sync) closing = false;
+                await OutgoingAnsweredAsync(ct);
                 await ResolveUnknownAsync(ct);
                 await ProcessFillsAsync(null, book, ct);
                 if (await DiscoverLegsAsync(ct)) await ProcessFillsAsync(null, book, ct);
-
-                List<string> open;
-                lock (sync) open = tracked.Keys.ToList();
-                foreach (var id in open) await CancelTrackedAsync(id);
-                await ProcessFillsAsync(null, book, ct);
-
-                var problems = new List<string>();
-                List<OrderRequest> unknown;
-                lock (sync)
-                {
-                    unknown = unresolved.Select(u => u.Order.Request).ToList();
-                    problems.AddRange(unknown.Select(r => $"the outcome of {r.IntentId} ({r.Side} {r.Qty} {r.Symbol}) is unknown and it may be working at the venue"));
-                    problems.AddRange(tracked.Select(kv => $"{kv.Value.IntentId} ({kv.Key}) is still open at the venue"));
-                    problems.AddRange(brackets.Where(b => !b.Done && !b.LegMissing && b.FilledQty > 0m && b.LegIds.Count == 0)
-                        .Select(b => $"the close order for {b.ParentIntentId} was not found and may still rest at the venue"));
-                    brackets.Clear();
-                }
-
+                await CancelAllAsync(closes, book, ct);
+                // Before the close is sent and the gate opens: a restart, or a bar's pass while the fills are waited
+                // for, would take a stop that came off here for one that failed at the venue.
+                lock (sync) BareBrackets();
                 foreach (var (symbol, qty) in positions())
-                {
-                    if (qty == 0m) continue;
-                    var side = qty > 0m ? OrderSide.Sell : OrderSide.Buy;
-                    if (unknown.Any(r => r.Side == side && string.Equals(r.Symbol, symbol, StringComparison.OrdinalIgnoreCase)))
-                    {
-                        problems.Add($"{Math.Abs(qty)} {symbol} was not closed, because an earlier closing order may already have executed");
-                        continue;
-                    }
-                    OrderRequest Close(decimal amount) => prepare(new OrderRequest
-                    {
-                        IntentId = Guid.NewGuid().ToString("N"), Side = side, Type = OrderType.Market, Symbol = symbol, Qty = amount,
-                    });
-                    var placed = await PlaceAsync(Close(Math.Abs(qty)), null, CancellationToken.None);
-                    if (placed.Status == OrderStatus.Rejected && writeOff != null && await AtVenueAsync(symbol, qty, placed.Request.Leverage > 1m, ct) is { } there)
-                    {
-                        if (there > Dust) placed = await PlaceAsync(Close(there), null, CancellationToken.None);
-                        if (there <= Dust || placed.Status != OrderStatus.Rejected)
-                        {
-                            string msg = $"The account holds {there} {symbol} of the {Math.Abs(qty)} this deployment had, so the rest was closed elsewhere and is written off.";
-                            err($"[{deploymentId}] {msg}", null);
-                            await LiveOrderGate.AlertAsync("Live holding was not at the venue", $"{deploymentId}: {msg}", $"written-off:{deploymentId}:{symbol}");
-                            writeOff(symbol, Math.Sign(qty) * (Math.Abs(qty) - there));
-                        }
-                        if (there <= Dust) continue;
-                    }
-                    if (placed.Status == OrderStatus.Rejected)
-                        problems.Add($"closing {Math.Abs(qty)} {symbol} was refused: {placed.Error}");
-                    else if (string.IsNullOrEmpty(placed.ExchangeOrderId))
-                        problems.Add($"the outcome of closing {Math.Abs(qty)} {symbol} is unknown: {placed.Error}");
-                }
-                if (problems.Count > 0) throw new LiveFlattenException(string.Join("; ", problems));
+                    if (qty != 0m && await CloseAsync(symbol, qty, prepare, closes, writeOff, ct) is { } why) notClosed[symbol] = why;
             }
             finally { gate.Release(); await SaveAsync(); }
+
+            await SettleAsync(book, ct);
+
+            var problems = new List<string>();
+            await gate.WaitAsync(ct);
+            try
+            {
+                await CancelAllAsync(closes, book, ct);   // a close leg the venue has only shown by now
+                var held = new Dictionary<string, decimal>(positions(), StringComparer.OrdinalIgnoreCase);
+                decimal PositionOf(string symbol) => held.GetValueOrDefault(symbol);
+                List<Bracket> bare;
+                lock (sync)
+                {
+                    CutToPosition(brackets.Where(b => !b.Done).ToList(), PositionOf);
+                    brackets.RemoveAll(IsOver);
+                    problems.AddRange(outgoing.Concat(unresolved).Select(u => u.Order.Request)
+                        .Select(r => $"the outcome of {r.IntentId} ({r.Side} {r.Qty} {r.Symbol}) is unknown and it may be working at the venue"));
+                    problems.AddRange(tracked.Values.Where(t => !closes.Contains(t.IntentId)).Select(t => $"{t.IntentId} ({t.ExchangeOrderId}) is still open at the venue"));
+                    problems.AddRange(brackets.Where(b => !b.LegMissing && b.FilledQty > 0m && b.LegIds.Count == 0)
+                        .Select(b => $"the close order for {b.ParentIntentId} was not found and may still rest at the venue"));
+                    bool working = false;
+                    foreach (var (symbol, qty) in held.Where(h => h.Value != 0m))
+                    {
+                        if (notClosed.TryGetValue(symbol, out var why)) problems.Add(why);
+                        else if (MarketOrderOut(symbol, ExitSideOf(qty))) working = true;
+                        else problems.Add($"{qty} {symbol} is still held and no order is closing it");
+                    }
+                    closing = working && problems.Count == 0;
+
+                    // The stops came off for the close. Where nothing is closing the position after all, they go back.
+                    bare = BareBrackets();
+                    bare.RemoveAll(StrategyClosing);
+                }
+                foreach (var b in bare)
+                {
+                    decimal qty = Math.Min(b.Remaining, Held(PositionOf(b.Symbol), b.EntrySide));
+                    lock (sync) b.LegReducedBy = b.ReducedBy;
+                    if (qty > Dust) NoteAttempt(b, await PlaceStopAsync(b, qty, prepare));
+                }
+            }
+            finally { gate.Release(); await SaveAsync(); }
+            if (problems.Count > 0) throw new LiveFlattenException(string.Join("; ", problems));
         }
 
-        // How much of a holding the account really has when that is less than the holding; null when it is all there or the account could not be read.
+        // Brackets with something left to close whose stop was taken off are marked to have it placed again;
+        // returned are those where that can be done now. Call under the lock.
+        private List<Bracket> BareBrackets()
+        {
+            var off = brackets.Where(b => !b.Done && b.LegIds.Count > 0 && b.Remaining > Dust && !unresolved.Any(u => u.Closes == b)
+                && !b.LegIds.Any(id => tracked.TryGetValue(id, out var leg) && !leg.Cancelled)).ToList();
+            foreach (var b in off) b.StopPending = true;
+            return off.Where(b => !b.LegIds.Any(tracked.ContainsKey)).ToList();
+        }
+
+        /// <summary>How long a flatten waits for the venue's answer to orders already going out.</summary>
+        internal TimeSpan AnswerWait { get; set; } = TimeSpan.FromSeconds(15);
+
+        // An order between the check that let it through and the venue's answer is in neither the followed orders
+        // nor the position. Called under the gate, where only the strategy's own orders can be going out.
+        private async Task OutgoingAnsweredAsync(CancellationToken ct)
+        {
+            for (var until = DateTime.UtcNow + AnswerWait; ;)
+            {
+                lock (sync) if (outgoing.Count == 0) return;
+                if (DateTime.UtcNow >= until) return;
+                await Task.Delay(50, ct);
+            }
+        }
+
+        // Cancel what is followed, except the orders in keep, and read its last fills; a few tries, since the
+        // venue may be refusing calls for a moment.
+        private async Task CancelAllAsync(IReadOnlySet<string> keep, Func<LiveFill, Task> book, CancellationToken ct)
+        {
+            for (int attempt = 0; attempt < 3; attempt++)
+            {
+                List<Tracked> open;
+                lock (sync) open = tracked.Values.Where(t => !keep.Contains(t.IntentId)).ToList();
+                if (open.Count == 0) return;
+                if (attempt > 0) await Task.Delay(TimeSpan.FromSeconds(1), ct);
+                foreach (var t in open) if (!t.Cancelled) await CancelTrackedAsync(t.ExchangeOrderId);
+                await ProcessFillsAsync(null, book, ct);
+            }
+        }
+
+        // Close one holding at market. Returns why no closing order is out for it, or null: one is, its outcome
+        // is unknown (and it is followed as such), or nothing is left to close.
+        private async Task<string?> CloseAsync(string symbol, decimal qty, Func<OrderRequest, OrderRequest> prepare, HashSet<string> closes,
+            Action<string, decimal>? writeOff, CancellationToken ct)
+        {
+            var side = ExitSideOf(qty);
+            decimal amount = Math.Abs(qty);
+            lock (sync)
+                if (ExitUnsettled(symbol, side)) return $"{amount} {symbol} was not closed, because an earlier closing order may already have executed";
+
+            // Reduce-only: Kraken takes a margin order for more than is open and opens a position the other way with the rest.
+            OrderRequest Close() => prepare(new OrderRequest
+            {
+                IntentId = Guid.NewGuid().ToString("N"), Side = side, Type = OrderType.Market, Symbol = symbol, Qty = amount, ReduceOnly = true,
+            });
+            Task<OrderIntent> SendCloseAsync()
+            {
+                var req = Close();
+                closes.Add(req.IntentId);
+                return PlaceAsync(req, null, CancellationToken.None);
+            }
+            bool margin = Close().Leverage > 1m;
+            // Cuts the amount to what the account holds; the rest was closed elsewhere and comes off the ledger.
+            async Task<bool> CutToAccountAsync()
+            {
+                if (writeOff == null || await AtVenueAsync(symbol, Math.Sign(qty) * amount, margin, ct) is not { } there) return false;
+                if (there <= Dust) there = 0m;
+                await ReportAsync("Live holding was not at the venue", $"written-off:{deploymentId}:{symbol}",
+                    $"The account holds {there} {symbol} of the {amount} this deployment had, so the rest was closed elsewhere and is written off.");
+                writeOff(symbol, Math.Sign(qty) * (amount - there));
+                amount = there;
+                return true;
+            }
+
+            if (margin) await CutToAccountAsync();
+            if (amount == 0m) return null;
+            var placed = await SendCloseAsync();
+            if (placed.Status == OrderStatus.Rejected && !BelowMinimum(placed.Error) && await CutToAccountAsync())
+            {
+                if (amount == 0m) return null;
+                placed = await SendCloseAsync();
+            }
+            if (placed.Status != OrderStatus.Rejected) return null;
+            if (writeOff == null || !BelowMinimum(placed.Error)) return $"closing {amount} {symbol} was refused: {placed.Error}";
+
+            // No order can ever close this, so it must not keep the deployment from being paused or stopped.
+            string rest = $"{amount} {symbol}";
+            LeftBehind = LeftBehind == null ? rest : $"{LeftBehind}, {rest}";
+            await ReportAsync("Live rest too small to close", $"below-minimum:{deploymentId}:{symbol}",
+                $"{rest} is below Kraken's minimum order size, so it cannot be closed ({placed.Error}). It is left on Kraken and taken off this deployment's book.");
+            writeOff(symbol, Math.Sign(qty) * amount);
+            return null;
+        }
+
+        /// <summary>What the last flatten had to leave at the venue as too small to trade; null when nothing.</summary>
+        public string? LeftBehind { get; private set; }
+
+        // "EOrder:Order minimum not met", "EOrder:Cost minimum not met", "EGeneral:Invalid arguments:volume minimum not met".
+        private static bool BelowMinimum(string? error) => error?.Contains("minimum not met", StringComparison.OrdinalIgnoreCase) == true;
+
+        private async Task ReportAsync(string title, string dedupeKey, string message)
+        {
+            err($"[{deploymentId}] {message}", null);
+            await LiveOrderGate.AlertAsync(title, $"{deploymentId}: {message}", dedupeKey);
+        }
+
+        private static OrderSide ExitSideOf(decimal position) => position > 0m ? OrderSide.Sell : OrderSide.Buy;
+
+        private static bool Is(OrderRequest r, string symbol, OrderSide side) => r.Side == side && string.Equals(r.Symbol, symbol, StringComparison.OrdinalIgnoreCase);
+
+        // An order on this side may have executed without the ledger knowing, so the position it shows is not to
+        // be closed again. A stop the venue has just shown open has not. Call under the lock.
+        private bool ExitUnsettled(string symbol, OrderSide side)
+            => outgoing.Concat(unresolved).Any(u => Is(u.Order.Request, symbol, side))
+                || tracked.Values.Any(t => Is(t.Request, symbol, side) && (t.Type == OrderType.Market || t.Cancelled || !t.ShownOpen));
+
+        // A market order on this side is on its way, waiting for its fill or of unknown outcome. Call under the lock.
+        private bool MarketOrderOut(string symbol, OrderSide side)
+            => tracked.Values.Select(t => t.Request).Concat(outgoing.Concat(unresolved).Select(u => u.Order.Request))
+                .Any(r => r.Type == OrderType.Market && Is(r, symbol, side));
+
+        // Nothing of the bracket is left to close, and nothing of it can still be at the venue. Call under the lock.
+        private bool IsOver(Bracket b)
+            => b.Done || b.Remaining <= Dust && !tracked.ContainsKey(b.ParentId) && !b.LegIds.Any(tracked.ContainsKey) && !unresolved.Any(u => u.Closes == b)
+                && (b.FilledQty <= 0m || b.LegIds.Count > 0 || b.LegMissing);
+
+        // The last flatten's closing orders were accepted, but had not closed everything when it returned.
+        private bool closing;
+
+        /// <summary>The deployment is trading again, so an earlier flatten is no longer followed.</summary>
+        internal void ForgetClosing() { lock (sync) closing = false; }
+
+        /// <summary>A flatten's closing order is still working.</summary>
+        internal bool StillClosing(IReadOnlyDictionary<string, decimal> held)
+        {
+            lock (sync) return closing && held.Any(h => MarketOrderOut(h.Key, ExitSideOf(h.Value)));
+        }
+
+        /// <summary>
+        /// Follow up a flatten that returned while its closing order was still working: once that order has ended
+        /// with something still held, the deployment is marked errored and an alert goes out, because it reads as
+        /// paused with a position open. Called on each pass, after reconciling.
+        /// </summary>
+        internal async Task WatchClosingAsync(IReadOnlyDictionary<string, decimal> held, DeploymentRepository deployments)
+        {
+            string left;
+            lock (sync)
+            {
+                if (!closing) return;
+                var open = held.Where(h => !MarketOrderOut(h.Key, ExitSideOf(h.Value))).Select(h => $"{h.Value:0.########} {h.Key}").ToList();
+                if (held.Count > 0 && open.Count == 0) return;
+                closing = false;
+                if (held.Count == 0) return;
+                left = string.Join(", ", open);
+            }
+            string message = $"The closing order ended with {left} still held, so the position is open on Kraken. Pause or stop the deployment again to close it.";
+            await ReportAsync("Live position was not closed", $"flatten-failed:{deploymentId}", message);
+            try { await deployments.UpdateStatusAsync(deploymentId, DeploymentStatus.Errored, message, CancellationToken.None); }
+            catch (Exception ex) { err($"[{deploymentId}] could not record that the position is still open", ex); }
+        }
+
+        // How much of a holding the account really has when that is less than the holding; null when it is all there or
+        // the account could not be read. Asked twice, since a fill of a moment ago may not show there yet.
         private async Task<decimal?> AtVenueAsync(string symbol, decimal qty, bool margin, CancellationToken ct)
         {
             if (holdings == null) return null;
             try
             {
-                decimal there = Math.Max(0m, (await holdings.ReadHoldingsAsync(margin, ct))(symbol) * Math.Sign(qty));
-                return there < Math.Abs(qty) ? there : null;
+                for (int i = 0; ; i++)
+                {
+                    decimal there = Math.Max(0m, (await holdings.ReadHoldingsAsync(margin, ct))(symbol) * Math.Sign(qty));
+                    if (there >= Math.Abs(qty)) return null;
+                    if (i > 0) return there;
+                    await Task.Delay(TimeSpan.FromSeconds(1), ct);
+                }
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch (Exception ex) { err($"[{deploymentId}] what the account holds of {symbol} could not be read", ex); return null; }

@@ -176,8 +176,13 @@ namespace Omnipotent.Services.OmniTrader.Sessions
         public bool IsBasket => basket != null;
         public IReadOnlyList<string> Universe => universe;
 
-        public void Arm() { IsArmed = true; risk.Reset(); }
-        public void Disarm() => IsArmed = false;
+        // Counted, so an arm that was still being checked when a disarm came does not undo it.
+        private readonly object armLock = new();
+        private int disarms;
+        public int Disarms { get { lock (armLock) return disarms; } }
+        public void Arm() { lock (armLock) { IsArmed = true; risk.Reset(); desk?.ForgetClosing(); } }
+        public bool ArmUnlessDisarmedSince(int seen) { lock (armLock) { if (disarms != seen) return false; Arm(); return true; } }
+        public void Disarm() { lock (armLock) { disarms++; IsArmed = false; } }
 
         public SessionPulse Pulse()
         {
@@ -218,12 +223,13 @@ namespace Omnipotent.Services.OmniTrader.Sessions
         public decimal Leverage => Config.Margin.ClampedLeverage;
         public IReadOnlyDictionary<string, decimal> Holdings => PortfolioPositions();
         public bool HasOpenOrders => desk?.HasWork == true;
+        public string? LeftBehind => desk?.LeftBehind;
+        public bool StillClosing => desk?.StillClosing(Holdings) == true;
         public int UnknownOrders => desk?.UnknownCount ?? 0;
         public bool Unverified { get; private set; }
         public void MarkVerified() => Unverified = false;
         public Func<CancellationToken, Task<string?>>? Verify { get; set; }
         public Task ReconcileFillsAsync(CancellationToken ct) => desk?.ReconcileAsync(BookLiveFillAsync, ct) ?? Task.CompletedTask;
-        public Task SettleOrdersAsync(CancellationToken ct) => desk?.SettleAsync(BookLiveFillAsync, ct) ?? Task.CompletedTask;
         public int AdoptUnknownRows(IEnumerable<OrderRecord> rows, DateTime savedUtc)
         {
             int adopted = desk?.AdoptUnknownRows(rows, savedUtc) ?? 0;
@@ -272,7 +278,7 @@ namespace Omnipotent.Services.OmniTrader.Sessions
         {
             if (!isRunning) return;
             isRunning = false;
-            IsArmed = false;
+            Disarm();
             cts?.Cancel();
             if (loopTask != null) { try { await loopTask; } catch { } }
             try { await Strategy.OnStop(CancellationToken.None); } catch { }
@@ -398,6 +404,7 @@ namespace Omnipotent.Services.OmniTrader.Sessions
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch (Exception ex) { err($"[{DeploymentId}] bracket management failed", ex); }
 
+            await desk.WatchClosingAsync(Holdings, deploymentRepo);
             await HonourFirmBlockAsync();
 
             if (risk.Tripped && IsArmed)
@@ -561,7 +568,7 @@ namespace Omnipotent.Services.OmniTrader.Sessions
             if (mark <= 0m) mark = await PriceNowAsync(req.Symbol, ct);   // the cap cannot size an order without a price
             // Written before it is sent; the book moves when the venue reports fills (TendLiveAsync).
             return await desk.PlaceAsync(WithLeverage(req), ct, () => livePositions.TryGetValue(req.Symbol, out var q) ? q : 0m,
-                held => risk.Check(req, mark, held, out string? reason) == RiskCheckOutcome.Allow ? null : reason ?? "refused");
+                held => risk.Check(req, mark, held, out string? reason) == RiskCheckOutcome.Allow ? null : reason ?? "refused", () => IsArmed);
         }
 
         private async Task<decimal> PriceNowAsync(string symbol, CancellationToken ct)
@@ -606,7 +613,7 @@ namespace Omnipotent.Services.OmniTrader.Sessions
             return new OrderRequest
             {
                 IntentId = req.IntentId, Side = req.Side, Type = req.Type, Symbol = req.Symbol, Qty = req.Qty,
-                LimitPrice = req.LimitPrice, StopPrice = req.StopPrice, Leverage = lev,
+                LimitPrice = req.LimitPrice, StopPrice = req.StopPrice, Leverage = lev, ReduceOnly = req.ReduceOnly,
                 TakeProfitPrice = req.TakeProfitPrice, StopLossPrice = req.StopLossPrice,
             };
         }
