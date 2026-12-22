@@ -1,4 +1,5 @@
 using Omnipotent.Services.OmniscienceV3.Kernel.Jobs;
+using Omnipotent.Services.OmniscienceV3.Knowledge.Policy;
 using Omnipotent.Services.OmniscienceV3.Replica;
 using Omnipotent.Services.OmniscienceV3.Storage.Sqlite;
 
@@ -164,12 +165,18 @@ namespace Omnipotent.Tests.OmniscienceV3.Replica
             var chat = await h.R.Chat.CreateAsync(new ReplicaChatCreateRequest(Personas.Sofia), "tester", CancellationToken.None);
             await h.Runtime.Stores.Operator.WriteAsync((c, tx) => c.Exec(tx, "INSERT INTO person_settings(person_id, minor_marked, updated_at_ms) VALUES($p,1,0)", ("$p", Personas.Sofia)));
             var reply = await h.R.Chat.SendAsync(chat.ChatId, "hola", "tester", CancellationToken.None);
-            Assert.False(string.IsNullOrWhiteSpace(reply.TurnId));
+            Assert.Equal(AgeBand.Minor, h.Runtime.Host.Policy.BandOf(Personas.Sofia, h.Clock.NowMs)); // the mark is in force
+            await h.DrainAsync();
+            Assert.Equal(TurnStatuses.Answered, h.R.Chat.Turn(chat.ChatId, reply.TurnId).Status);
+            Assert.Contains(h.R.Chat.Chats.Lines(chat.ChatId), l => l.Role == "assistant" && l.Meta.TurnId == reply.TurnId && !string.IsNullOrWhiteSpace(l.Content));
         }
 
         [Fact]
-        public void AdultFrom_FindsWhenSomeoneStoppedBeingAMinor()
+        public void AdultFrom_RestrictsNobody_WhateverTheirAgeBand()
         {
+            // No band is restricted (MinorGuard), so there is no day to search for. If a band ever is again,
+            // the day found for this person, who turns 18 within the range, needs its own assertion here.
+            Assert.All(Enum.GetValues<AgeBand>(), band => Assert.False(MinorGuard.IsRestricted(band)));
             long eighteen = Personas.Start + 200L * 86_400_000L;
             var oracle = new TimeOracle(at => at < eighteen ? Omnipotent.Services.OmniscienceV3.Knowledge.Policy.AgeBand.Minor : Omnipotent.Services.OmniscienceV3.Knowledge.Policy.AgeBand.Adult);
             var (restricted, adultFrom) = People.AdultFrom(oracle, "p", Personas.Start, Personas.End);

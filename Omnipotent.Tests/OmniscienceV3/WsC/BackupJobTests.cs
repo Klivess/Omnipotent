@@ -23,10 +23,9 @@ namespace Omnipotent.Tests.OmniscienceV3.WsC
             return c.Scalar<long>(null, sql);
         }
 
-        [Fact]
+        [WindowsDpapiFact] // the key is protected with Windows DPAPI
         public async Task WithNoRoom_TheBackupIsNotStarted_TheJobEnds_AndTheHealthCheckSaysWhatItNeeds()
         {
-            if (!OperatingSystem.IsWindows()) return; // the key is protected with Windows DPAPI
             await using var h = await SignalsHarness.StartAsync(datacontrols: true, monitors: true);
             var data = h.Data!;
             var stores = h.Runtime.Stores;
@@ -77,10 +76,9 @@ namespace Omnipotent.Tests.OmniscienceV3.WsC
             Assert.Equal(1 * Gb + 2 * 15 * Gb + margin, DataControlsModule.BytesNeeded(new[] { 1 * Gb, 15 * Gb }));
         }
 
-        [Fact]
+        [WindowsDpapiFact]
         public async Task TheCopyIsOneMoment_HoweverManyStepsItTakes_AndSaysHowFarItIs()
         {
-            if (!OperatingSystem.IsWindows()) return;
             await using var h = await SignalsHarness.StartAsync(datacontrols: true);
             var data = h.Data!;
             var stores = h.Runtime.Stores;
@@ -120,10 +118,9 @@ namespace Omnipotent.Tests.OmniscienceV3.WsC
             }
         }
 
-        [Fact]
+        [WindowsDpapiFact]
         public async Task ABackupToldToStop_Stops_AndLeavesNoCopyBehind()
         {
-            if (!OperatingSystem.IsWindows()) return;
             await using var h = await SignalsHarness.StartAsync(datacontrols: true);
             var data = h.Data!;
             var stores = h.Runtime.Stores;
@@ -151,10 +148,9 @@ namespace Omnipotent.Tests.OmniscienceV3.WsC
             }
         }
 
-        [Fact]
+        [WindowsDpapiFact]
         public async Task BackupsGoToTheFolderKlivesNames_AndTheOnesTakenBeforeAreStillListed()
         {
-            if (!OperatingSystem.IsWindows()) return;
             await using var h = await SignalsHarness.StartAsync(datacontrols: true);
             var data = h.Data!;
             var stores = h.Runtime.Stores;

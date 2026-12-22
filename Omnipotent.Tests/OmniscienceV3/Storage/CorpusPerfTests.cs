@@ -10,13 +10,13 @@ using Xunit.Abstractions;
 
 namespace Omnipotent.Tests.OmniscienceV3.Storage
 {
-    /// <summary>Runs only with OMNISCIENCE_PERF=1 (the multi-million-message harness takes minutes).</summary>
+    /// <summary>Runs only with OMNISCIENCE_PERF=1 (wall-clock budgets; the multi-million-message harness takes minutes).</summary>
     public sealed class PerfFactAttribute : FactAttribute
     {
         public PerfFactAttribute()
         {
             if (Environment.GetEnvironmentVariable("OMNISCIENCE_PERF") != "1")
-                Skip = "Set OMNISCIENCE_PERF=1 to run the multi-million-message perf harness (OMNISCIENCE_PERF_MESSAGES overrides the size).";
+                Skip = "Set OMNISCIENCE_PERF=1 to run the latency checks and the multi-million-message perf harness (OMNISCIENCE_PERF_MESSAGES overrides the size).";
         }
     }
 
@@ -199,7 +199,8 @@ namespace Omnipotent.Tests.OmniscienceV3.Storage
             }
         }
 
-        [Fact]
+        /// <summary>A wall-clock budget, so it only runs with the perf harness: every run checks the query plans above instead.</summary>
+        [PerfFact]
         public async Task CoreReadPaths_AreFastOnASmallCorpus()
         {
             await using var stores = await OpenAsync();

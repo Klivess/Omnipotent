@@ -20,10 +20,9 @@ public sealed class OmniSettingsBoardTests
 
     public OmniSettingsBoardTests(ITestOutputHelper output) => this.output = output;
 
-    [Fact]
+    [WindowsDpapiFact]
     public async Task Board_ShowsTheCodeDefault_AndWhetherTheStoredValueStillMatchesIt()
     {
-        if (!OperatingSystem.IsWindows()) return;
         using var fixture = new Fixture();
         var manager = fixture.Manager;
         await manager.InitializeAsync();
@@ -62,10 +61,9 @@ public sealed class OmniSettingsBoardTests
         Assert.False(OmniGlobalSettingsManager.SameSettingValue(OmniSettingType.String, "Medium", "medium"));
     }
 
-    [Fact]
+    [WindowsDpapiFact]
     public async Task Board_NeverCarriesASecretOrItsDefault()
     {
-        if (!OperatingSystem.IsWindows()) return;
         using var fixture = new Fixture();
         var manager = fixture.Manager;
         await manager.InitializeAsync();
@@ -87,10 +85,9 @@ public sealed class OmniSettingsBoardTests
         Assert.True((bool)row["ReadThisSession"]!);
     }
 
-    [Fact]
+    [WindowsDpapiFact]
     public async Task ReadThisSession_CountsServiceReads_NotSavesFromThePage()
     {
-        if (!OperatingSystem.IsWindows()) return;
         using var fixture = new Fixture();
         var manager = fixture.Manager;
         await manager.InitializeAsync();
@@ -109,10 +106,9 @@ public sealed class OmniSettingsBoardTests
         Assert.False((bool)row["MatchesDefault"]!);
     }
 
-    [Fact]
+    [WindowsDpapiFact]
     public async Task ReadTimes_AreWrittenCoarsely_AndOutliveARestart()
     {
-        if (!OperatingSystem.IsWindows()) return;
         using var fixture = new Fixture();
         var t0 = new DateTime(2026, 11, 1, 9, 0, 0, DateTimeKind.Utc);
         var clock = t0;
@@ -147,10 +143,9 @@ public sealed class OmniSettingsBoardTests
         Assert.Equal(t0, Board(reloaded)["ReadTrackingSinceUtc"]!.Value<DateTime>());
     }
 
-    [Fact]
+    [WindowsDpapiFact]
     public async Task AServiceWaitingForASecret_IsShownUntilTheValueArrives()
     {
-        if (!OperatingSystem.IsWindows()) return;
         using var fixture = new Fixture();
         var manager = fixture.Manager;
         var notices = new List<string>();
@@ -171,10 +166,9 @@ public sealed class OmniSettingsBoardTests
         Assert.DoesNotContain("supplied-secret-value", manager.BuildBoardJson());
     }
 
-    [Fact]
+    [WindowsDpapiFact]
     public async Task ChangeStamps_ArePersistedBesideProtectedValues_WithoutTouchingTheirEncryption()
     {
-        if (!OperatingSystem.IsWindows()) return;
         using var fixture = new Fixture();
         var manager = fixture.Manager;
         await manager.InitializeAsync();
@@ -199,10 +193,9 @@ public sealed class OmniSettingsBoardTests
         Assert.Null(legacyRow["LastReadUtc"]);
     }
 
-    [Fact]
+    [WindowsDpapiFact]
     public async Task ASave_IsTimedStepByStepOnItsRequestTrace()
     {
-        if (!OperatingSystem.IsWindows()) return;
         // The real key directory and ACLs, as on the server.
         using var fixture = new Fixture(useDpapi: true);
         var manager = fixture.Manager;

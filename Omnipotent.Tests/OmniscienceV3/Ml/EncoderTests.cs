@@ -111,13 +111,24 @@ namespace Omnipotent.Tests.OmniscienceV3.Ml
         }
 
         [Fact]
-        public void HostCpuMonitor_ReportsAFractionOrUnknown()
+        public void HostCpuMonitor_ReportsAFractionWhereTheCountersExist()
         {
             var monitor = new HostCpuMonitor { MinInterval = TimeSpan.Zero };
-            monitor.CpuLoad();
-            Thread.Sleep(50);
-            var load = monitor.CpuLoad();
-            if (load is double l) Assert.InRange(l, 0, 1);
+            // The first reading only sets the baseline; the counters move in ticks of about 16 ms.
+            Assert.Null(monitor.CpuLoad());
+            double? load = null;
+            for (int i = 0; i < 40 && load == null; i++)
+            {
+                Thread.Sleep(50);
+                load = monitor.CpuLoad();
+            }
+            if (OperatingSystem.IsWindows() || OperatingSystem.IsLinux())
+            {
+                // Null means "never throttle": a monitor that always said so would switch the encoder's back-off off.
+                Assert.NotNull(load);
+                Assert.InRange(load.Value, 0, 1);
+            }
+            else Assert.Null(load);
         }
 
         [Fact]

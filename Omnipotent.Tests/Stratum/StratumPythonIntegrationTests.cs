@@ -2,16 +2,26 @@ using Omnipotent.Services.Stratum;
 
 namespace Omnipotent.Tests.Stratum
 {
+    /// <summary>Runs only with STRATUM_PY_TESTS=1; reported as skipped otherwise.</summary>
+    public sealed class StratumPyFactAttribute : FactAttribute
+    {
+        public StratumPyFactAttribute()
+        {
+            if (Environment.GetEnvironmentVariable("STRATUM_PY_TESTS") != "1")
+                Skip = "Set STRATUM_PY_TESTS=1 to run the real CadQuery tests (the first run installs about 1 GB).";
+        }
+    }
+
     /// <summary>
     /// Real CadQuery/OCC integration tests. Gated behind STRATUM_PY_TESTS=1 because the first
     /// run bootstraps a Python venv + CadQuery (several minutes, ~1 GB). Run with:
     ///   $env:STRATUM_PY_TESTS='1'; dotnet test --filter Category=PythonIntegration
     /// </summary>
     [Trait("Category", "PythonIntegration")]
-    public class StratumPythonIntegrationTests
+    public class StratumPythonIntegrationTests : IDisposable
     {
-        private static bool Enabled => Environment.GetEnvironmentVariable("STRATUM_PY_TESTS") == "1";
         private static readonly TimeSpan ScriptTimeout = TimeSpan.FromMinutes(3);
+        private readonly List<string> workDirs = new();
 
         private static async Task<StratumPythonRunner> RunnerAsync()
         {
@@ -21,17 +31,26 @@ namespace Omnipotent.Tests.Stratum
             return runner;
         }
 
-        private static string NewWorkDir(string label)
+        private string NewWorkDir(string label)
         {
             string dir = Path.Combine(Path.GetTempPath(), "stratum_pytests", $"{label}_{Guid.NewGuid():N}");
             Directory.CreateDirectory(dir);
+            workDirs.Add(dir);
             return dir;
         }
 
-        [Fact]
+        public void Dispose()
+        {
+            foreach (var dir in workDirs)
+            {
+                try { Directory.Delete(dir, true); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { /* a handle of the finished Python process may linger */ }
+            }
+        }
+
+        [StratumPyFact]
         public async Task Verifier_PlateWithContractHole_PassesProbes()
         {
-            if (!Enabled) return;
             var runner = await RunnerAsync();
             var registry = StratumDimensionRegistry.CreateDefault();
             var slot = new MechanicalBlueprintSlot
@@ -64,10 +83,9 @@ namespace Omnipotent.Tests.Stratum
             Assert.Null(StratumGeometryVerifier.CheckBBox(slot, report.Bbox));
         }
 
-        [Fact]
+        [StratumPyFact]
         public async Task Verifier_HoleOutsideMaterial_FailsRingProbe()
         {
-            if (!Enabled) return;
             var runner = await RunnerAsync();
             var registry = StratumDimensionRegistry.CreateDefault();
             // The hole is expected at x=100 — entirely outside the 60mm plate. The bore-clear
@@ -99,10 +117,9 @@ namespace Omnipotent.Tests.Stratum
             Assert.Contains(report.Features, f => f.Id == "bc_B1_ring" && !f.Pass);
         }
 
-        [Fact]
+        [StratumPyFact]
         public async Task Collision_OverlappingBoxes_ReportIntersectionVolume()
         {
-            if (!Enabled) return;
             var runner = await RunnerAsync();
             string workDir = NewWorkDir("collide");
 
@@ -140,10 +157,9 @@ namespace Omnipotent.Tests.Stratum
             Assert.InRange(pair.IntersectionMm3, 1900, 2100);
         }
 
-        [Fact]
+        [StratumPyFact]
         public async Task Render_ProducesAFourViewPng()
         {
-            if (!Enabled) return;
             var runner = await RunnerAsync();
             string workDir = NewWorkDir("render");
 

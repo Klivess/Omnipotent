@@ -312,7 +312,7 @@ public sealed class ActivityRollupTests : IDisposable
     public void Hourly_SplitsTheLastDayByHour()
     {
         using var store = NewStore();
-        long now = Ms(DateTimeOffset.UtcNow);
+        long now = Ms(Now.AddMinutes(-30)); // half past: the buckets are clock hours, so the seconds before it stay in its hour
         store.WriteBatch(new object[]
         {
             new ActivityRequest { ProfileId = "p", TsMs = now - 1_000, Route = "/a", Status = 200 },
