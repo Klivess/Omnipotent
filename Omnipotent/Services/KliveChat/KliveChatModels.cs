@@ -141,6 +141,8 @@ namespace Omnipotent.Services.KliveChat
         public string Name { get; set; } = "Guest";
         public string? UserId { get; set; }
         public ProfileRank Rank { get; set; } = ProfileRank.None;
+        /// <summary>klivechat.rooms.manage right now: a creator who lost it (suspended, read-only) is no longer the host.</summary>
+        public bool HoldsManagePermission { get; set; }
         public bool HoldsModeratePermission { get; set; }
         public bool HoldsDeleteAnyPermission { get; set; }
         public string IdentityKey { get; set; } = string.Empty;

@@ -162,9 +162,9 @@ public class KliveChatIceTests
     [Fact]
     public void FixedCredentials_AreUsedWhenThereIsNoSecret()
     {
-        var servers = KliveChatIce.Build("turn:relay.example.net:80", null, "user", "pass", "abc", Now);
+        var servers = KliveChatIce.Build("turn:relay.example.net:80", null, "user", "pass", "abc", Now, shareFixedCredentials: true);
         Assert.Equal("user", servers[1].Username);
         Assert.Equal("pass", servers[1].Credential);
-        Assert.Single(KliveChatIce.Build("turn:relay.example.net:80", null, "user", null, "abc", Now));
+        Assert.Single(KliveChatIce.Build("turn:relay.example.net:80", null, "user", null, "abc", Now, shareFixedCredentials: true));
     }
 }
