@@ -72,7 +72,7 @@ namespace Omnipotent.Services.OmniTrader.Persistence
         public Task SetArmedLiveAsync(string id, DateTime utc, CancellationToken ct = default) => db.WithWriteLockAsync(async conn =>
         {
             await using var cmd = conn.CreateCommand();
-            cmd.CommandText = "UPDATE deployments SET armed_live_utc=$t, status='running' WHERE id=$id";
+            cmd.CommandText = "UPDATE deployments SET armed_live_utc=$t, status='running', error=NULL WHERE id=$id";
             cmd.Parameters.AddWithValue("$t", utc.ToString("o"));
             cmd.Parameters.AddWithValue("$id", id);
             await cmd.ExecuteNonQueryAsync(ct);
@@ -82,7 +82,7 @@ namespace Omnipotent.Services.OmniTrader.Persistence
         public Task SetPausedAsync(string id, DateTime utc, CancellationToken ct = default) => db.WithWriteLockAsync(async conn =>
         {
             await using var cmd = conn.CreateCommand();
-            cmd.CommandText = "UPDATE deployments SET paused_utc=$t, status='paused' WHERE id=$id";
+            cmd.CommandText = "UPDATE deployments SET paused_utc=$t, status='paused', error=NULL WHERE id=$id";
             cmd.Parameters.AddWithValue("$t", utc.ToString("o"));
             cmd.Parameters.AddWithValue("$id", id);
             await cmd.ExecuteNonQueryAsync(ct);

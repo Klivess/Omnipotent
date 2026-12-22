@@ -10,7 +10,7 @@ namespace Omnipotent.Services.OmniTrader.Sessions
     /// Live session: real Kraken order execution behind a RiskGate. Starts in armed=false state;
     /// only places orders after Arm() is called.
     /// </summary>
-    public sealed class LiveSession : IAsyncDisposable
+    public sealed class LiveSession : ILiveSession, IAsyncDisposable
     {
         public string DeploymentId { get; }
         public DeploymentConfig Config { get; }
@@ -38,6 +38,10 @@ namespace Omnipotent.Services.OmniTrader.Sessions
         // Placing, fill reconciliation, bracket legs and flattening; thread-safe, since Pause/Kill and
         // webhook submits arrive on request threads while the loop reconciles.
         private readonly LiveOrderDesk desk;
+        private readonly LiveBookKeeper? keeper;
+
+        /// <summary>Price for sizing an order before any bar has come in; null uses the market data router (tests replace it).</summary>
+        internal Func<string, CancellationToken, Task<decimal>>? PriceSource { get; set; }
 
         /// <summary>Historical candles to seed so indicator strategies have warmup immediately.</summary>
         private const int PreloadCandles = 500;
@@ -55,7 +59,9 @@ namespace Omnipotent.Services.OmniTrader.Sessions
             Action<string> log,
             Action<string, Exception?> err,
             decimal? startingQuote = null,
-            decimal? startingBase = null)
+            decimal? startingBase = null,
+            LiveBookStore? books = null,
+            LiveBook? restore = null)
         {
             DeploymentId = deploymentId;
             Config = config;
@@ -70,8 +76,17 @@ namespace Omnipotent.Services.OmniTrader.Sessions
             this.err = err;
 
             Risk = new RiskGate(config.Caps ?? new RiskCaps());
-            ledger = new LiveLedger(startingQuote ?? config.InitialQuoteBalance, startingBase ?? config.InitialBaseBalance);
+            ledger = restore != null
+                ? new LiveLedger(restore.Quote, restore.Base, LiveBook.ToPosition(restore.Positions.Values.FirstOrDefault()))
+                : new LiveLedger(startingQuote ?? config.InitialQuoteBalance, startingBase ?? config.InitialBaseBalance);
             desk = new LiveOrderDesk(deploymentId, exchange, orderRepo, fillRepo, log, err);
+            if (restore != null) desk.Restore(restore.Desk);
+            Unverified = restore?.HasExposure == true;
+            if (books != null)
+            {
+                keeper = new LiveBookKeeper(books, CaptureBook, (m, e) => err($"[{deploymentId}] {m}", e));
+                desk.Persist = keeper.SaveAsync;
+            }
 
             // Equity = cash + base at the last mark (the host used to report cash alone; see PaperSession).
             var host = new StrategyHost(deploymentId, config.Mode, config.Symbol, config.Interval,
@@ -79,7 +94,8 @@ namespace Omnipotent.Services.OmniTrader.Sessions
                 () => ledger.Position, () => ledger.QuoteBalance, () => ledger.BaseBalance,
                 m => log($"[{deploymentId}] {m}"), (m, e) => err($"[{deploymentId}] {m}", e),
                 config.Margin.ClampedLeverage,
-                equityFunc: GetEquity);
+                equityFunc: GetEquity,
+                workingOrdersFunc: desk.WorkingOrders);
             context = new StrategyContext { Host = host };
             strategy.Attach(context);
         }
@@ -99,14 +115,20 @@ namespace Omnipotent.Services.OmniTrader.Sessions
             SymbolsTracked = 1,
         };
 
-        public void Arm() { IsArmed = true; Risk.Reset(); }
-        public void Disarm() => IsArmed = false;
+        // Counted, so an arm that was still being checked when a disarm came does not undo it.
+        private readonly object armLock = new();
+        private int disarms;
+        public int Disarms { get { lock (armLock) return disarms; } }
+        public void Arm() { lock (armLock) { IsArmed = true; Risk.Reset(); desk.ForgetClosing(); } }
+        public bool ArmUnlessDisarmedSince(int seen) { lock (armLock) { if (disarms != seen) return false; Arm(); return true; } }
+        public void Disarm() { lock (armLock) { disarms++; IsArmed = false; } }
 
         public async Task StartAsync(CancellationToken externalToken = default)
         {
             if (isRunning) return;
             isRunning = true;
             cts = CancellationTokenSource.CreateLinkedTokenSource(externalToken);
+            if (keeper != null) await keeper.SaveAsync();
             await PreloadHistoryAsync(cts.Token);
             try { await Strategy.OnStart(cts.Token); } catch (Exception ex) { err($"[{DeploymentId}] OnStart failed", ex); }
             loopTask = Task.Run(() => RunLoopAsync(cts.Token));
@@ -136,7 +158,7 @@ namespace Omnipotent.Services.OmniTrader.Sessions
         {
             if (!isRunning) return;
             isRunning = false;
-            IsArmed = false;
+            Disarm();
             cts?.Cancel();
             if (loopTask != null) { try { await loopTask; } catch { } }
             try { await Strategy.OnStop(CancellationToken.None); } catch { }
@@ -147,13 +169,49 @@ namespace Omnipotent.Services.OmniTrader.Sessions
         public decimal GetQuoteBalance() => ledger.QuoteBalance;
         public decimal GetBaseBalance() => ledger.BaseBalance;
 
+        // ── the saved book, and checking it after a restart ──────────────────────
+
+        public decimal Leverage => Config.Margin.ClampedLeverage;
+        public IReadOnlyDictionary<string, decimal> Holdings
+        {
+            get
+            {
+                lock (desk.BookLock)
+                    return ledger.Position is { Qty: not 0m } p ? new Dictionary<string, decimal> { [p.Symbol] = p.Qty } : new Dictionary<string, decimal>();
+            }
+        }
+        public bool HasOpenOrders => desk.HasWork;
+        public string? LeftBehind => desk.LeftBehind;
+        public bool StillClosing => desk.StillClosing(Holdings);
+        public int UnknownOrders => desk.UnknownCount;
+        public bool Unverified { get; private set; }
+        public void MarkVerified() => Unverified = false;
+        public Func<CancellationToken, Task<string?>>? Verify { get; set; }
+        public int AdoptUnknownRows(IEnumerable<OrderRecord> rows, DateTime savedUtc)
+        {
+            int adopted = desk.AdoptUnknownRows(rows, savedUtc);
+            if (adopted > 0) Unverified = true;
+            return adopted;
+        }
+
+        internal LiveBook CaptureBook()
+        {
+            lock (desk.BookLock)
+            {
+                var book = new LiveBook { DeploymentId = DeploymentId, Quote = ledger.QuoteBalance, Base = ledger.BaseBalance, Desk = desk.Capture() };
+                if (ledger.Position is { Qty: not 0m } p) book.Positions[p.Symbol] = LiveBook.Copy(p);
+                return book;
+            }
+        }
+
         /// <summary>Why the last flatten could not finish; null once one has.</summary>
         public string? FlattenFailure { get; private set; }
 
         /// <summary>
         /// Cancel everything resting at the venue and close the position at market. Throws
         /// <see cref="LiveFlattenException"/> when that could not be shown done (a refused close, a cancel
-        /// not confirmed), after logging and alerting: the position may still be open.
+        /// not confirmed, a close that ended short), after logging and alerting: the position may still be open.
+        /// A closing order that is accepted but still working is watched on the next bars.
         /// </summary>
         public async Task FlattenAsync(CancellationToken ct = default)
         {
@@ -162,7 +220,7 @@ namespace Omnipotent.Services.OmniTrader.Sessions
                 // Bypasses the RiskGate: an emergency flatten must not be refused by a tripped gate.
                 await desk.FlattenAsync(
                     () => ledger.Position is { Qty: not 0m } pos ? new Dictionary<string, decimal> { [Config.Symbol] = pos.Qty } : new Dictionary<string, decimal>(),
-                    WithLeverage, BookFillAsync, ct);
+                    WithLeverage, BookFillAsync, ct, (_, missing) => { lock (desk.BookLock) ledger.WriteOff(missing); });
                 FlattenFailure = null;
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
@@ -179,18 +237,27 @@ namespace Omnipotent.Services.OmniTrader.Sessions
         private async Task BookFillAsync(LiveFill f)
         {
             var fill = f.Fill;
-            decimal realized = ledger.ApplyFill(f.Side, fill.Qty, fill.Price, fill.Fee, string.IsNullOrEmpty(fill.Symbol) ? Config.Symbol : fill.Symbol, fill.FilledUtc);
+            decimal realized;
+            lock (desk.BookLock)
+            {
+                realized = ledger.ApplyFill(f.Side, fill.Qty, fill.Price, fill.Fee, string.IsNullOrEmpty(fill.Symbol) ? Config.Symbol : fill.Symbol, fill.FilledUtc);
+                f.Booked();
+            }
             if (realized != 0m) Risk.RecordRealizedPnL(realized);
+            if (keeper != null) await keeper.SaveAsync();
             try { await Strategy.OnOrderFilled(fill, CancellationToken.None); } catch (Exception ex) { err($"[{DeploymentId}] OnOrderFilled failed", ex); }
             log($"[{DeploymentId}] live fill {f.Side} {fill.Qty} {fill.Symbol} @ {fill.Price:F2} (realized {realized:F2})");
         }
 
         // Poll the exchange and book any incremental fills, including the venue's bracket close orders.
-        internal Task ReconcileFillsAsync(CancellationToken ct) => desk.ReconcileAsync(BookFillAsync, ct);
+        public Task ReconcileFillsAsync(CancellationToken ct) => desk.ReconcileAsync(BookFillAsync, ct);
 
         // Keep the bracket legs in step with the position; a bar also has the take-profits judged on it.
         private async Task TendBracketsAsync(OHLCCandle? bar, CancellationToken ct)
         {
+            // Nothing is sold on the word of a restored book that Kraken has not borne out yet; the stop there still rests.
+            if (Unverified && Verify != null && bar != null && await Verify(ct) == null) MarkVerified();
+            if (Unverified) return;
             try { await desk.ManageBracketsAsync(_ => bar, Config.Interval, _ => ledger.Position?.Qty ?? 0m, WithLeverage, BookFillAsync, ct); }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch (Exception ex) { err($"[{DeploymentId}] bracket management failed", ex); }
@@ -205,15 +272,7 @@ namespace Omnipotent.Services.OmniTrader.Sessions
         }
 
         // A market order's fill can take a moment to show.
-        private async Task SettleOrdersAsync(CancellationToken ct)
-        {
-            await ReconcileFillsAsync(ct);
-            for (int i = 0; i < 3 && desk.HasUnsettledOrder; i++)
-            {
-                await Task.Delay(TimeSpan.FromSeconds(1), ct);
-                await ReconcileFillsAsync(ct);
-            }
-        }
+        private Task SettleOrdersAsync(CancellationToken ct) => desk.SettleAsync(BookFillAsync, ct);
 
         // Inject the deployment's leverage so the exchange opens/closes on margin. No-op at 1x.
         private OrderRequest WithLeverage(OrderRequest req)
@@ -230,6 +289,7 @@ namespace Omnipotent.Services.OmniTrader.Sessions
                 LimitPrice = req.LimitPrice,
                 StopPrice = req.StopPrice,
                 Leverage = lev,
+                ReduceOnly = req.ReduceOnly,
                 // The bracket is the only exit IBS, FlowSignal, TCN and many scripts have; dropping it sent
                 // every leveraged entry to Kraken with no stop.
                 TakeProfitPrice = req.TakeProfitPrice,
@@ -284,6 +344,7 @@ namespace Omnipotent.Services.OmniTrader.Sessions
             // The exit just sent must be booked before the strategy sees the position, or a bar that is both
             // target and exit signal sells it twice. One still open after this is refused by the desk.
             if (desk.HasUnsettledOrder) await SettleOrdersAsync(ct);
+            await desk.WatchClosingAsync(Holdings, deploymentRepo);
             await HonourFirmBlockAsync();
 
             using var stratCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -334,15 +395,17 @@ namespace Omnipotent.Services.OmniTrader.Sessions
             if (!IsArmed) return Reject(req, "Deployment not armed for live trading");
             if (await HonourFirmBlockAsync() is { } blocked) return Reject(req, $"Blocked by the firm's emergency controls: {blocked}");
             if (await orderRepo.ExistsByIntentAsync(DeploymentId, req.IntentId, ct)) return Reject(req, "duplicate intent_id");
-            var outcome = Risk.Check(req, lastMarkPrice, out string? reason);
-            if (outcome != RiskCheckOutcome.Allow)
-            {
-                var intent = Reject(req, $"Blocked by RiskGate: {reason}");
-                try { await orderRepo.InsertAsync(intent, ct); } catch { }
-                return intent;
-            }
+            // The cap cannot size an order without a price, and a webhook can arrive before the first bar.
+            decimal mark = lastMarkPrice > 0m ? lastMarkPrice : await PriceNowAsync(req.Symbol, ct);
             // The row is written before the order is sent (see LiveOrderDesk), so dedupe and cancel see it.
-            return await desk.PlaceAsync(WithLeverage(req), ct);
+            return await desk.PlaceAsync(WithLeverage(req), ct, () => ledger.Position?.Qty ?? 0m,
+                held => Risk.Check(req, mark, held, out string? reason) == RiskCheckOutcome.Allow ? null : reason ?? "refused", () => IsArmed);
+        }
+
+        private async Task<decimal> PriceNowAsync(string symbol, CancellationToken ct)
+        {
+            try { return await (PriceSource ?? marketData.GetLatestPriceAsync)(symbol, ct); }
+            catch (Exception ex) when (!ct.IsCancellationRequested) { err($"[{DeploymentId}] no price for {symbol}", ex); return 0m; }
         }
 
         private OrderIntent Reject(OrderRequest req, string error) => new()

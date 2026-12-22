@@ -18,12 +18,16 @@ namespace Omnipotent.Tests.AuditFixes.P004OmniTrader
         public readonly Dictionary<string, List<string>> Legs = new();
         public Func<OrderRequest, Task>? BeforePlace;
         public Func<OrderRequest, bool> Refuse = _ => false;
+        /// <summary>The words of a refusal; null refuses nothing.</summary>
+        public Func<OrderRequest, string?> RefuseWith = _ => null;
         public Func<OrderRequest, bool> LoseReply = _ => false;
         /// <summary>Orders the venue has although its reply was lost, by client id.</summary>
         public readonly Dictionary<string, string> ByClientId = new();
         public bool RefuseCancel;
         /// <summary>Market orders execute in full at this price as they arrive; null leaves them open.</summary>
         public decimal? FillMarketsAt;
+        /// <summary>How much of each such market order executes before it ends.</summary>
+        public decimal FillShare = 1m;
         public int LargestQuery = 50;
         private int next;
 
@@ -35,7 +39,8 @@ namespace Omnipotent.Tests.AuditFixes.P004OmniTrader
             if (BeforePlace != null) await BeforePlace(request);
             Placed.Add(request);
             bool badId = !ValidClientId(request.IntentId);
-            bool refused = badId || Refuse(request);
+            string? words = RefuseWith(request);
+            bool refused = badId || words != null || Refuse(request);
             string id = "O" + (++next);
             if (!refused && LoseReply(request))
                 return new OrderIntent
@@ -44,12 +49,12 @@ namespace Omnipotent.Tests.AuditFixes.P004OmniTrader
                     Status = OrderStatus.Pending, PlacedUtc = DateTime.UtcNow, Error = "timeout",
                 };
             if (!refused) Orders[id] = Report(id, request.Side, 0m, 0m, closed: false, request.Symbol);
-            if (!refused && request.Type == OrderType.Market && FillMarketsAt is { } price) Fill(id, request.Qty, price);
+            if (!refused && request.Type == OrderType.Market && FillMarketsAt is { } price) Fill(id, request.Qty * FillShare, price);
             return new OrderIntent
             {
                 Id = Guid.NewGuid().ToString("N"), IntentId = request.IntentId, DeploymentId = deploymentId, Request = request,
                 Status = refused ? OrderStatus.Rejected : OrderStatus.Open, PlacedUtc = DateTime.UtcNow,
-                ExchangeOrderId = refused ? null : id, Error = badId ? "EGeneral:Invalid arguments:cl_ord_id" : refused ? "EOrder:Insufficient funds" : null,
+                ExchangeOrderId = refused ? null : id, Error = badId ? "EGeneral:Invalid arguments:cl_ord_id" : refused ? words ?? "EOrder:Insufficient funds" : null,
             };
         }
 
@@ -154,7 +159,8 @@ namespace Omnipotent.Tests.AuditFixes.P004OmniTrader
             string id = await InsertRowAsync(config);
             var venue = new FakeVenue();
             var strategy = new HostProbe();
-            var session = new LiveSession(id, config, strategy, router, venue, orders, fills, equity, deployments, Log, Err);
+            // No bars are loaded here, and the risk gate refuses an order it has no price to size.
+            var session = new LiveSession(id, config, strategy, router, venue, orders, fills, equity, deployments, Log, Err) { PriceSource = (_, _) => Task.FromResult(100m) };
             return (session, strategy, venue, id);
         }
 
@@ -691,7 +697,7 @@ namespace Omnipotent.Tests.AuditFixes.P004OmniTrader
             var venue = new FakeVenue();
             var strategy = new HostProbe();
             var session = new MultiAssetSession(id, config, strategy, SessionMode.Live, router, new BinanceUniverseProvider(), venue,
-                orders, fills, equity, deployments, Log, Err, basket: new[] { "ETHUSDT", "BTCUSDT" });
+                orders, fills, equity, deployments, Log, Err, basket: new[] { "ETHUSDT", "BTCUSDT" }) { PriceSource = (_, _) => Task.FromResult(100m) };
             return (session, strategy, venue, id);
         }
 

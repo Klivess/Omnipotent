@@ -271,6 +271,11 @@ namespace Omnipotent.Services.OmniTrader.Api
                 }
                 bool ok = await parent.SessionManager.ArmLiveAsync(id);
                 if (ok) NotifyDeploymentMutation();
+                else if (parent.SessionManager.RecoveryHoldOf(id) is { } reason)
+                {
+                    await req.ReturnResponse(JsonConvert.SerializeObject(new { Armed = false, Error = reason }), code: HttpStatusCode.Conflict);
+                    return;
+                }
                 await req.ReturnResponse(JsonConvert.SerializeObject(new { Armed = ok }), code: ok ? HttpStatusCode.OK : HttpStatusCode.NotFound);
             }, HttpMethod.Post, OmniTraderPerms.DeploymentsGoLive);
 
@@ -279,7 +284,14 @@ namespace Omnipotent.Services.OmniTrader.Api
                 string? id = req.userParameters.Get("id");
                 if (string.IsNullOrWhiteSpace(id)) { await req.ReturnResponse("Missing id", code: HttpStatusCode.BadRequest); return; }
                 bool mayClose = req.Can(OmniTraderPerms.OrdersPlace) || req.Can(OmniTraderPerms.RiskManage);
-                var (ok, keptPosition) = await PauseAsync(parent.SessionManager, parent.DeploymentRepo, id, mayClose);
+                bool ok, keptPosition;
+                try { (ok, keptPosition) = await PauseAsync(parent.SessionManager, id, mayClose); }
+                catch (Sessions.LiveFlattenException ex)
+                {
+                    NotifyDeploymentMutation();
+                    await req.ReturnResponse(JsonConvert.SerializeObject(new { Paused = false, Disarmed = true, Error = "Disarmed, but not closed. " + ex.Message }), code: HttpStatusCode.Conflict);
+                    return;
+                }
                 if (ok) NotifyDeploymentMutation();
                 await req.ReturnResponse(JsonConvert.SerializeObject(new
                 {
@@ -302,7 +314,15 @@ namespace Omnipotent.Services.OmniTrader.Api
             {
                 string? id = req.userParameters.Get("id");
                 if (string.IsNullOrWhiteSpace(id)) { await req.ReturnResponse("Missing id", code: HttpStatusCode.BadRequest); return; }
-                bool ok = await parent.SessionManager.KillAsync(id);
+                bool ok;
+                // keepposition=true stops a live deployment as it stands, leaving its Kraken position and orders alone.
+                try { ok = await parent.SessionManager.KillAsync(id, closePositions: req.userParameters.Get("keepposition") != "true"); }
+                catch (Sessions.LiveFlattenException ex)
+                {
+                    NotifyDeploymentMutation();
+                    await req.ReturnResponse(JsonConvert.SerializeObject(new { Killed = false, Disarmed = true, Error = "Disarmed, but not stopped. " + ex.Message }), code: HttpStatusCode.Conflict);
+                    return;
+                }
                 if (ok) NotifyDeploymentMutation();
                 await req.ReturnResponse(JsonConvert.SerializeObject(new { Killed = ok }), code: ok ? HttpStatusCode.OK : HttpStatusCode.NotFound);
             }, HttpMethod.Post, OmniTraderPerms.DeploymentsManage);
@@ -311,7 +331,13 @@ namespace Omnipotent.Services.OmniTrader.Api
             {
                 string? id = req.userParameters.Get("id");
                 if (string.IsNullOrWhiteSpace(id)) { await req.ReturnResponse("Missing id", code: HttpStatusCode.BadRequest); return; }
-                await parent.SessionManager.DeleteAsync(id);
+                try { await parent.SessionManager.DeleteAsync(id, closePositions: req.userParameters.Get("keepposition") != "true"); }
+                catch (Sessions.LiveFlattenException ex)
+                {
+                    NotifyDeploymentMutation();
+                    await req.ReturnResponse(JsonConvert.SerializeObject(new { Deleted = false, Disarmed = true, Error = "Disarmed, but not deleted. " + ex.Message }), code: HttpStatusCode.Conflict);
+                    return;
+                }
                 NotifyDeploymentMutation();
                 await req.ReturnResponse(JsonConvert.SerializeObject(new { Deleted = true }));
             }, HttpMethod.Post, OmniTraderPerms.DeploymentsManage);
@@ -406,16 +432,13 @@ namespace Omnipotent.Services.OmniTrader.Api
         }
 
         /// <summary>
-        /// Pause a deployment. Pausing a live single-symbol one also sells or buys back its Kraken position at
+        /// Pause a deployment. Pausing a live one also sells or buys back its Kraken positions at
         /// market, which is a real order: a caller who may not place orders only disarms it.
         /// </summary>
-        internal static async Task<(bool Ok, bool KeptPosition)> PauseAsync(Sessions.SessionManager sessions,
-            Persistence.DeploymentRepository deployments, string id, bool mayClosePositions)
+        internal static async Task<(bool Ok, bool KeptPosition)> PauseAsync(Sessions.SessionManager sessions, string id, bool mayClosePositions)
         {
-            if (mayClosePositions || !sessions.TryGetLive(id, out var live)) return (await sessions.PauseAsync(id), false);
-            live!.Disarm();
-            await deployments.SetPausedAsync(id, DateTime.UtcNow);
-            return (true, live.GetPosition() is { Qty: not 0m });
+            bool ok = await sessions.PauseAsync(id, closePositions: mayClosePositions);
+            return (ok, ok && !mayClosePositions && sessions.LiveOf(id)?.Holdings.Count > 0);
         }
 
         /// <summary>

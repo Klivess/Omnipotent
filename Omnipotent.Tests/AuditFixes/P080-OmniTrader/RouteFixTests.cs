@@ -77,7 +77,7 @@ namespace Omnipotent.Tests.AuditFixes.P080OmniTrader
                 return Task.FromResult(new OrderIntent
                 {
                     Id = Guid.NewGuid().ToString("N"), IntentId = request.IntentId, DeploymentId = deploymentId, Request = request,
-                    Status = OrderStatus.Open, PlacedUtc = DateTime.UtcNow,
+                    Status = OrderStatus.Open, PlacedUtc = DateTime.UtcNow, ExchangeOrderId = "O" + Placed.Count,   // no id would mean the outcome is unknown
                 });
             }
             public Task CancelOrderAsync(OrderIntent intent, CancellationToken ct = default) => Task.CompletedTask;
@@ -114,7 +114,7 @@ namespace Omnipotent.Tests.AuditFixes.P080OmniTrader
                 var ledger = (LiveLedger)typeof(LiveSession).GetField("ledger", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(session)!;
                 ledger.ApplyFill(OrderSide.Buy, 2m, 100m, 0m, "AAAUSDT", DateTime.UtcNow);
 
-                var (ok, kept) = await OmniTraderRoutes.PauseAsync(manager, deployments, id, mayClose);
+                var (ok, kept) = await OmniTraderRoutes.PauseAsync(manager, id, mayClose);
 
                 Assert.True(ok);
                 Assert.Equal(!mayClose, kept);
@@ -155,7 +155,7 @@ namespace Omnipotent.Tests.AuditFixes.P080OmniTrader
             var deployments = new DeploymentRepository(db);
             var manager = new SessionManager(new MarketDataRouter(new CandleCacheRepository(db)), new StrategyRegistry(), deployments, new OrderRepository(db),
                 new FillRepository(db), new EquityRepository(db), () => null, _ => { }, (_, _) => { });
-            Assert.Equal((false, false), await OmniTraderRoutes.PauseAsync(manager, deployments, "nope", false));
+            Assert.Equal((false, false), await OmniTraderRoutes.PauseAsync(manager, "nope", false));
         }
     }
 }

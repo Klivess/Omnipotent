@@ -219,7 +219,7 @@ namespace Omnipotent.Services.OmniTrader
                     DeploymentRepo, OrderRepo, FillRepo, EquityRepo,
                     () => sessionRouter,
                     Log, Err,
-                    new PaperBookStore(Db));
+                    new PaperBookStore(Db), new LiveBookStore(Db));
 
                 BacktestQueue = new BacktestJobQueue(BacktestJobRepo, MarketData, StrategyRegistry,
                     UniverseRepo, Log, Err);
