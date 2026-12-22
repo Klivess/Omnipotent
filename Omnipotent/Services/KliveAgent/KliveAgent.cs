@@ -927,6 +927,7 @@ namespace Omnipotent.Services.KliveAgent
                         ServiceToken = serviceToken, ResumesAfterShutdown = resumesAfterShutdown,
                         // A continuation keeps the notes of the run it continues.
                         Ledger = resumedFrom?.Ledger?.Copy() ?? new AgentRunLedger(),
+                        ReadOutside = messageAttachments is { Count: > 0 } || resumedFrom != null && ContinuesOutsideText(resumedFrom),
                         FiredTask = firedTask,
                     },
                     Ledger = resumedFrom?.Ledger?.Copy(),
@@ -1358,6 +1359,8 @@ namespace Omnipotent.Services.KliveAgent
                     ConversationId = pending.ConversationId,
                     Reason = "Run is finalizing; send this as the next turn."
                 };
+            // Its continuation is shown the message even when a restart comes before this run reads it.
+            if (!V2Engine.IsKlives(steering.SenderName)) pending.Control.ReadOutside = true;
 
             AgentConversation conversation = null;
             try
@@ -1835,6 +1838,7 @@ namespace Omnipotent.Services.KliveAgent
                     AutoResumeAllowed = source.AutoResumeAllowed,
                     Background = source.Background,
                     Ledger = source.Ledger,
+                    ReadOutside = source.ReadOutside,
                     LastObservedAt = source.LastObservedAt
                 };
             }
@@ -2600,6 +2604,11 @@ namespace Omnipotent.Services.KliveAgent
         /// <summary>The count a continuation of <paramref name="resumedFrom"/> starts with.</summary>
         internal static int NextResumeCount(AgentPendingChatResponse? resumedFrom) =>
             resumedFrom == null ? 0 : MadeProgress(resumedFrom) && resumedFrom.ResumeCount > 0 ? resumedFrom.ResumeCount : resumedFrom.ResumeCount + 1;
+
+        /// <summary>Whether a continuation of <paramref name="run"/> starts as having read outside text: the run had, someone
+        /// else asked for it, or its record is from before that was kept.</summary>
+        private bool ContinuesOutsideText(AgentPendingChatResponse run) =>
+            run.ReadOutside != false || run.ResumedFromRequestId == null && !V2Engine.IsKlives(run.SenderName);
 
         /// <summary>How long a continuation waits for the interrupted run to finish unwinding.</summary>
         private static readonly TimeSpan InterruptedRunUnwindWait = TimeSpan.FromMinutes(3);

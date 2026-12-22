@@ -86,8 +86,19 @@ namespace Omnipotent.Services.KliveAgent
 
         /// <summary>Set by v1's brain once text other people may have written has reached the run (it read some, files came
         /// with it, or the request isn't Klives's own): what it saves from then on is marked unreviewed, as v2 does.</summary>
-        internal bool ReadOutside { get => readOutside || OthersRequest; set => readOutside = value; }
+        internal bool ReadOutside
+        {
+            get => readOutside || OthersRequest;
+            set
+            {
+                readOutside = value;
+                if (value && RunControl is { } run) run.ReadOutside = true;
+            }
+        }
         private volatile bool readOutside;
+
+        /// <summary>The run these globals serve, whose record keeps that it read outside text for a continuation after a restart.</summary>
+        internal AgentChatRunControl? RunControl { get; set; }
 
         /// <summary>The request isn't Klives's own (v1). Part of <see cref="ReadOutside"/>, which a script's result is not marked by.</summary>
         internal bool OthersRequest { get; set; }
@@ -1359,7 +1370,7 @@ namespace Omnipotent.Services.KliveAgent
         public async Task<string> ScheduleTask(string instruction, string dueAt, string? repeatEvery = null, string? endsAt = null, int? maxFires = null)
         {
             if (agentService.Scheduler == null) return "Scheduler unavailable.";
-            return await agentService.Scheduler.ScheduleAsync(Authority?.TaskGrant(ReadOutside) ?? V2.ActionKinds.None, klivesWroteIt: false,
+            return await agentService.Scheduler.ScheduleAsync(Authority?.TaskGrant(HasReadOutside) ?? V2.ActionKinds.None, klivesWroteIt: false,
                 instruction, dueAt, repeatEvery, ConversationId, endsAtText: endsAt, maxFires: maxFires);
         }
 
@@ -1483,7 +1494,7 @@ namespace Omnipotent.Services.KliveAgent
         /// <summary>Spawn a long-running background task with its own script.</summary>
         public string SpawnBackgroundTask(string description, string code)
         {
-            return agentService.BackgroundTasks.SpawnTask(description, code, Authority, ReadOutside, EarlierOutside);
+            return agentService.BackgroundTasks.SpawnTask(description, code, Authority, HasReadOutside, SavesUnreviewed);
         }
 
         // ── Utilities ──

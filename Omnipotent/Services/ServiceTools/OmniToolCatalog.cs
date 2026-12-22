@@ -213,8 +213,9 @@ public static class OmniToolCatalog
                     + "Prefer a dedicated tool or omniservice when one exists: those are typed, validated and return "
                     + "compact results. Reach for this when the capability is only exposed as a route.\n"
                     + "Paths are server-relative and must start with '/', e.g. \"/omniscience/stats/overview\". This is "
-                    + "NOT for the public internet — use web_fetch for that. Routes that answer Klives' approvals, reveal "
-                    + "stored secrets or change your own controls are refused.",
+                    + "NOT for the public internet — use web_fetch for that. Approving an OmniTrader order or your own pending "
+                    + "actions, revealing stored secrets and changing your own controls are refused. What another service "
+                    + "holds for Klives (a queued post, a launch, a Demiurge gate) may be answered when he asks for it.",
                 parameters = new JObject
                 {
                     ["type"] = "object",

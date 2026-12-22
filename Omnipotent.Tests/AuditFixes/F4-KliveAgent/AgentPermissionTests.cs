@@ -1,9 +1,12 @@
+using System.Reflection;
+using Newtonsoft.Json;
 using Omnipotent.Profiles.Permissions;
 using Omnipotent.Services.KliveAgent;
 using Omnipotent.Services.KliveAgent.Models;
 using Omnipotent.Services.KliveAgent.V2;
 using Omnipotent.Services.ServiceTools;
 using Omnipotent.Tests.AuditFixes.R02KliveAgent;
+using AgentService = Omnipotent.Services.KliveAgent.KliveAgent;
 using ApiService = Omnipotent.Services.KliveAPI.KliveAPI;
 
 namespace Omnipotent.Tests.AuditFixes.F4KliveAgent;
@@ -107,6 +110,78 @@ public class AgentPermissionTests
         Assert.Equal(expected, TaskGrants.Of(Assert.Single(bench.Agent.Scheduler.ListActive())));
     }
 
+    /// <summary>A finished run's record as a restart reads it back from its file.</summary>
+    private static AgentPendingChatResponse Saved(AgentBench bench, string requestId) => JsonConvert.DeserializeObject<AgentPendingChatResponse>(
+        JsonConvert.SerializeObject(AgentService.SnapshotRun(bench.Agent.GetPendingApiResponse(requestId)!, includeFrame: false)))!;
+
+    /// <summary>Continues a run as a restart does, and waits for the continuation to end.</summary>
+    private static async Task<string> Continue(AgentBench bench, AgentPendingChatResponse run)
+    {
+        var receipt = await bench.Agent.QueueIncomingApiMessageAsync(AgentService.BuildContinuationMessage(run), run.ConversationId, "System",
+            "resume_" + run.RequestId, resumedFrom: run, background: run.Background);
+        Assert.True(receipt.IsPending, receipt.ErrorMessage);
+        var until = DateTime.UtcNow + Limit;
+        while (bench.Agent.GetPendingApiResponse(receipt.PendingRequestId)!.CompletedAt == null)
+        {
+            Assert.True(DateTime.UtcNow < until, "the continuation didn't end");
+            await Task.Delay(50);
+        }
+        return receipt.PendingRequestId;
+    }
+
+    [Theory]
+    [InlineData("v1", "nothing", ActionKinds.All)]
+    [InlineData("v1", "a page", ActionKinds.Delete)]
+    [InlineData("v1", "unknown", ActionKinds.Delete)]
+    [InlineData("v2", "nothing", ActionKinds.All)]
+    [InlineData("v2", "a page", ActionKinds.Delete)]
+    [InlineData("v2", "unknown", ActionKinds.Delete)]
+    public async Task AContinuationAfterARestart_GivesItsTaskWhatTheInterruptedRunWould(string engine, string read, ActionKinds expected)
+    {
+        using var bench = await AgentBench.StartAsync(engine);
+        void Work(string tool, object v1, object v2) =>
+            bench.Model.Say("", engine == "v1" ? (tool, v1) : tool == "web_fetch" ? (V2Tools.Web, v2) : (V2Tools.AgentTool, v2));
+        void End() { if (engine == "v1") bench.Model.Say("Done so far."); else bench.Model.Say("", (V2Tools.Finish, new { outcome = "blocked", summary = "Nothing more to do." })); }
+
+        if (read == "a page") Work("web_fetch", new { url = "https://example.test/page" }, new { action = "fetch", url = "https://example.test/page" });
+        End();
+        var first = await bench.Agent.RunDurableAsync("clear out the old exports every night", Id(), "Klives", background: false).WaitAsync(Limit);
+        var run = Saved(bench, first.PendingRequestId);
+        Assert.Equal(read == "a page", run.ReadOutside);
+        if (read == "unknown") run.ReadOutside = null;   // saved before the record kept it
+        run.Ledger = new AgentRunLedger();
+        run.Ledger.SetPlan(new[] { "schedule it" });   // notes alone don't limit the grant
+
+        // It can be cut off again before it gets to the task.
+        End();
+        run = Saved(bench, await Continue(bench, run));
+        Assert.Equal(read != "nothing", run.ReadOutside);
+        var task = new { instruction = "do it", dueAt = "in 1h" };
+        Work("schedule_task", task, new { name = "schedule_task", args = task });
+        End();
+        await Continue(bench, run);
+        Assert.Equal(expected, TaskGrants.Of(Assert.Single(bench.Agent.Scheduler.ListActive())));
+    }
+
+    [Fact]
+    public void WhatWasSaidToAContinuation_DoesNotHideWhoStartedTheRun()
+    {
+        V2RunAuthority Third(string startedBy, string steeredBy, bool background = false)
+        {
+            AgentMessage Said(string from, string text, string request) => new() { Role = AgentMessageRole.User, SenderName = from, Content = text, RequestId = request };
+            var conversation = new AgentConversation { Messages = new()
+            {
+                Said("Klives", "sell the lot", "r0"), Said(startedBy, "clear out the exports", "r1"), Said("System", "carry on", "r2"),
+                Said(steeredBy, "email me when it is done", "r2"), Said("System", "carry on", "r3"),
+            } };
+            return new V2RunAuthority(conversation, "carry on", "System", background, IsKlives, _ => { });
+        }
+        Assert.Equal(ActionKinds.All, Third("Klives", "Sam").TaskGrant(false));
+        Assert.Equal(ActionKinds.Delete, Third("Klives", "Sam").Allowed);
+        Assert.Equal(ActionKinds.Message, Third("KliveMail", "Klives", background: true).TaskGrant(false));
+        Assert.Equal(ActionKinds.None, Third("Sam", "Sam").TaskGrant(false));
+    }
+
     // ── I0483 ──
 
     [Fact]
@@ -171,6 +246,11 @@ public class AgentPermissionTests
         Assert.False(Run("approve the queued posts", "KliveMail", true).MaySignOff);
         Assert.False(Run("approve the queued posts", "Sam").MaySignOff);
 
+        // Continued after a restart, his chat run still may.
+        Assert.True(Run("carry on", "System", false, ("Klives", "look at the launch")).MaySignOff);
+        Assert.False(Run("carry on", "System", true, ("Klives", "look at the launch")).MaySignOff);
+        Assert.False(Run("carry on", "System", false, ("Sam", "approve the launch")).MaySignOff);
+
         V2RunAuthority Fired(List<string>? grant) => new(null, "FIRED", "Scheduler", true, IsKlives, _ => { }, new AgentScheduledTask { Instruction = "look after the queue", AllowedActions = grant });
         var task = new AgentScheduledTask { Instruction = "look after the queue" };
         TaskGrants.Give(task, Run("look after the queue every day").TaskGrant(false), false);
@@ -197,6 +277,40 @@ public class AgentPermissionTests
         string told = Assert.Single(bench.Model.Results).Result;
         Assert.Equal(!reachesTheRoute, told.Contains("answers something held for Klives"));
         Assert.Contains("Finished the rest.", response.Response);
+
+        // Its continuation after a restart is judged the same.
+        bench.Model.Say("", ("omni_api", new { method = "POST", path })).Say("Finished the rest.");
+        await Continue(bench, Saved(bench, response.PendingRequestId));
+        Assert.Equal(!reachesTheRoute, Assert.Single(bench.Model.Results).Result.Contains("answers something held for Klives"));
+    }
+
+    [Theory]
+    [InlineData("Klives", false, true)]
+    [InlineData("KliveMail", true, false)]
+    public async Task OnV1_AWaitForCheck_IsHeldToTheRunsOwnPermission(string sender, bool background, bool reachesTheRoute)
+    {
+        using var bench = await AgentBench.StartAsync("v1");
+        const string path = "/f4-test/launch/approve";
+        typeof(KliveAgentV2Runtime).GetField("catalog", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(bench.Agent.V2,
+            new OmniCatalog(new[] { Route("POST", path, "x.y.z") }, Array.Empty<ServiceEntry>(), Array.Empty<Assembly>()));
+        // The bench has no profile manager, so a call that is let through ends at the missing owner token.
+        string expected = reachesTheRoute ? "profile manager has not loaded" : "answers something held for Klives";
+        bench.Model.Say("", ("wait_for", new { check = $"Log((await Route('POST', '{path}')).Text)", until = "contains", target = expected, intervalSeconds = 2, maxMinutes = 1 }))
+            .Say("Finished the rest.");
+        var response = await bench.Agent.RunDurableAsync("look at the launch", Id(), sender, background: background).WaitAsync(Limit);
+        string told = Assert.Single(bench.Model.Results).Result;
+        Assert.True(told.Contains(expected), told);
+        Assert.Equal(!reachesTheRoute, told.Contains("Klives is told about it when the run ends"));
+        Assert.Contains("Finished the rest.", response.Response);
+    }
+
+    [Fact]
+    public void TheApiToolsDescription_SaysWhichApprovalsItMayAnswer()
+    {
+        string description = OmniToolCatalog.BuildUniversalTools(includeApi: true).Single(t => t.function.name == OmniToolCatalog.UniversalApiTool).function.description;
+        Assert.DoesNotContain("Routes that answer Klives' approvals", description);
+        Assert.Contains("Approving an OmniTrader order or your own pending actions", description);
+        Assert.Contains("(a queued post, a launch, a Demiurge gate) may be answered when he asks for it", description);
     }
 
     // ── I0500 ──

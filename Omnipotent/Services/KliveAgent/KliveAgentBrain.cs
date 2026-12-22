@@ -1995,7 +1995,7 @@ namespace Omnipotent.Services.KliveAgent
             }
 
             // Probe via a DEDICATED throwaway script session so it can't pollute the agent's main session.
-            var probeGlobals = new ScriptGlobals(agentService, ct) { ReadOutside = run.HasReadOutside, OthersRequest = run.OthersRequest, EarlierOutside = run.EarlierOutside };
+            var probeGlobals = new ScriptGlobals(agentService, ct) { Authority = run.Authority, SkipsUnasked = run.SkipsUnasked, ReadOutside = run.HasReadOutside, OthersRequest = run.OthersRequest, EarlierOutside = run.EarlierOutside };
             KliveAgentJsSession? probe = string.IsNullOrWhiteSpace(check) ? null : jsEngine.CreateSession(probeGlobals);
             using var http = string.IsNullOrWhiteSpace(url) ? null : new System.Net.Http.HttpClient { Timeout = TimeSpan.FromSeconds(25) };
 
@@ -2273,12 +2273,13 @@ namespace Omnipotent.Services.KliveAgent
                 // after a compaction, and a continuation after a restart starts from them.
                 var ledger = runControl?.Ledger ?? new AgentRunLedger();
                 sharedGlobals.RunLedger = ledger;
-                // A continued spoken session still shows the model what the turn before it read, and the prompt below replays
-                // what earlier scripts printed.
-                sharedGlobals.EarlierOutside = continueTalk && sharedGlobals.SavesUnreviewed || KliveAgentOutsideContent.ShowedOutsideText(conversation);
-                // What came with the request: files, someone else's words, or the notes of the run it continues.
+                sharedGlobals.RunControl = runControl;
+                // A continued spoken session still shows the model what the turn before it read, the prompt below replays
+                // what earlier scripts printed, and the notes of the run it continues can quote what that one read.
+                sharedGlobals.EarlierOutside = continueTalk && sharedGlobals.SavesUnreviewed || !ledger.IsEmpty || KliveAgentOutsideContent.ShowedOutsideText(conversation);
+                // What came with the request: files, someone else's words, or what the run it continues had read.
                 sharedGlobals.OthersRequest = !agentService.V2Engine.IsKlives(senderName);
-                sharedGlobals.ReadOutside = messageAttachments is { Count: > 0 } || !ledger.IsEmpty;
+                sharedGlobals.ReadOutside = messageAttachments is { Count: > 0 } || runControl?.ReadOutside == true;
                 int ledgerVersionSent = ledger.Version;
                 bool ledgerDue = false;
                 bool ledgerNudged = false;

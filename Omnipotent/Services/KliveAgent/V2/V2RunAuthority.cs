@@ -68,7 +68,7 @@ internal sealed class V2RunAuthority
         klivesIsHere = task == null && isKlives(sender);
         klivesStarted = task == null && asked.Count > 0 && isKlives(asked[0].Sender);
         if (klivesStarted) recentWords = RecentWords(conversation, klivesIsHere ? message ?? "" : null);
-        signsOff = task != null && TaskGrants.Predates(task);
+        signsOff = task != null ? TaskGrants.Predates(task) : klivesStarted && !background;
         ResearchOnly = researchOnly || asked.Count > 0 && asked.All(m => string.Equals(m.Sender, AlphaLab, StringComparison.OrdinalIgnoreCase));
     }
 
@@ -111,8 +111,8 @@ internal sealed class V2RunAuthority
         return words;
     }
 
-    /// <summary>Whether the run may answer what another service holds for Klives: he is in the run, it was asked to, or it
-    /// is a task saved before tasks stored this.</summary>
+    /// <summary>Whether the run may answer what another service holds for Klives: he is in the run, or was in the one
+    /// it continues after a restart, it was asked to, or it is a task saved before tasks stored this.</summary>
     public bool MaySignOff => signsOff || KlivesWaits || Allowed.HasFlag(ActionKinds.Approve);
 
     /// <summary>What a route is judged by: <see cref="AllowedNow"/>, and signing off where the run may.</summary>
@@ -139,15 +139,18 @@ internal sealed class V2RunAuthority
     private static List<(string? Sender, string Text)> AskedBy(AgentConversation? conversation, string message, string? sender)
     {
         if (!string.Equals(sender, Continuation, StringComparison.OrdinalIgnoreCase)) return new() { (sender, message ?? "") };
-        List<AgentMessage> earlier;
+        List<AgentMessage> said;
         if (conversation == null) return new();
         lock (conversation.SyncRoot)
-            earlier = (conversation.Messages ?? new List<AgentMessage>())
-                .Where(m => m.Role == AgentMessageRole.User && !string.Equals(m.SenderName, Continuation, StringComparison.OrdinalIgnoreCase)).ToList();
+            said = (conversation.Messages ?? new List<AgentMessage>()).Where(m => m.Role == AgentMessageRole.User).ToList();
+        bool Continues(AgentMessage m) => string.Equals(m.SenderName, Continuation, StringComparison.OrdinalIgnoreCase);
+        var continuations = said.Where(Continues).Select(m => m.RequestId).ToHashSet();
+        var earlier = said.Where(m => !Continues(m)).ToList();
         if (earlier.Count == 0) return new();
-        var last = earlier[^1];
-        return (string.IsNullOrEmpty(last.RequestId) ? new List<AgentMessage> { last } : earlier.Where(m => m.RequestId == last.RequestId))
-            .Select(m => ((string?)m.SenderName, m.Content ?? "")).ToList();
+        // What was said to a continuation that was cut off too belongs with the request before it.
+        int from = earlier.Count - 1;
+        while (from > 0 && earlier[from].RequestId is { Length: > 0 } id && (continuations.Contains(id) || earlier[from - 1].RequestId == id)) from--;
+        return earlier.Skip(from).Select(m => ((string?)m.SenderName, m.Content ?? "")).ToList();
     }
 
     // ── A yes ──

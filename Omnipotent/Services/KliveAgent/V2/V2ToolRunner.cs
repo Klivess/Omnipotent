@@ -35,6 +35,7 @@ internal sealed class V2ToolRunner
     {
         readOutside = true;
         if (globals?.Authority is { } authority) authority.ReadOutside = true;   // what a task it schedules may do goes by this
+        if (globals?.RunControl is { } run) run.ReadOutside = true;   // and so does the run that continues it after a restart
     }
 
     public V2ToolRunner(KliveAgent agent, KliveAgentV2Runtime runtime, ScriptGlobals globals, KliveAgentScriptEngine.ScriptExecutionSession? scripts,
@@ -49,12 +50,12 @@ internal sealed class V2ToolRunner
         this.conversationId = conversationId;
         this.cancellationToken = cancellationToken;
         // A continuation starts with the notes of the interrupted run, which can quote what that run read.
-        if (globals?.RunLedger is { IsEmpty: false }) MarkOutside();
+        readOutside = globals?.RunLedger is { IsEmpty: false };
     }
 
     /// <summary>Whether outside text came with the request itself (files attached to it, a brief that quotes scraped
-    /// text), so the run counts as having read outside content before its first call.</summary>
-    public bool StartsWithOutsideContent { init { if (value) MarkOutside(); } }
+    /// text), so what the run saves is unreviewed from its first call.</summary>
+    public bool StartsWithOutsideContent { init => readOutside |= value; }
 
     /// <summary>Outside text reached the run without a call of its own (someone else wrote to it while it works).</summary>
     internal void NoteOutsideContent() => MarkOutside();

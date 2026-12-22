@@ -123,8 +123,9 @@ public sealed class KliveAgentJsSession
             // JSON.stringify asks every object for "toJSON"; on a .NET object that lookup threw (with
             // ThrowOnUnresolvedMember) before JSON.stringify could do anything, so a script that printed a
             // .NET list died. A .NET object simply has no toJSON. Nor a "then", which await looks for on what it
-            // waited for: every await of a service call or Route that returned an object died on it.
-            options.SetMemberAccessor((_, _, member) => member is "toJSON" or "then" ? JsValue.Undefined : null);
+            // waited for: every await of a service call or Route that returned an object died on it. A "stack" is looked for
+            // on what a failed await threw, and that lookup's own error replaced the one the call failed with.
+            options.SetMemberAccessor((_, target, member) => member is "toJSON" or "then" || member == "stack" && target is Exception ? JsValue.Undefined : null);
         });
         engine.SetValue("G", globals);
         engine.SetValue("__host", new KliveAgentJsHost(globals));
@@ -419,6 +420,9 @@ internal static class KliveAgentJsScript
     /// <summary>A runtime error, with its line and, for a wrong member name, the nearest real ones.</summary>
     internal static string DescribeError(Exception ex, string code)
     {
+        // A .NET call that failed inside an await: its own exception says what went wrong.
+        var thrown = ex is PromiseRejectedException rejected ? rejected.RejectedValue : (ex as JavaScriptException)?.Error;
+        if (thrown is Jint.Runtime.Interop.IObjectWrapper { Target: Exception failed }) ex = failed is AggregateException { InnerExceptions.Count: 1 } one ? one.InnerExceptions[0] : failed;
         string message = ex is JavaScriptException js ? js.Message : $"{ex.GetType().Name}: {ex.Message}";
         int? line = ex is JavaScriptException located && located.Location.Start.Line > 0 ? located.Location.Start.Line : null;
         var sb = new StringBuilder(message.Trim());

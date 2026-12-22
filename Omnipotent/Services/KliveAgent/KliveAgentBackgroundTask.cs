@@ -79,8 +79,8 @@ namespace Omnipotent.Services.KliveAgent
         public string SpawnTask(string description, string code) => SpawnTask(description, code, null);
 
         /// <param name="startedBy">The run whose script starts this one, which may do and schedule what that run may.</param>
-        /// <param name="readOutside">Whether that run had read outside content, so what this script saves is unreviewed too.</param>
-        /// <param name="earlierOutside">The run's <see cref="ScriptGlobals.EarlierOutside"/>.</param>
+        /// <param name="readOutside">Whether that run had read outside content, which what this script schedules goes by.</param>
+        /// <param name="earlierOutside">Whether what that run saves is unreviewed, so that what this script saves is too.</param>
         internal string SpawnTask(string description, string code, V2.V2RunAuthority? startedBy, bool readOutside = false, bool earlierOutside = false)
         {
             var authority = startedBy?.ForSpawnedScript(description);
