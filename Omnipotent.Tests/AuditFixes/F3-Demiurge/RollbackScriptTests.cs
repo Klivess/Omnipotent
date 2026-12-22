@@ -84,6 +84,25 @@ namespace Omnipotent.Tests.AuditFixes.F3_Demiurge
         }
 
         [WindowsFact]
+        public void ARunThatFoundAFileLocked_LosesNoRecordOnTheNext()
+        {
+            File.WriteAllText(Path.Combine(data, "stewards.json"), "[]");
+            File.WriteAllLines(Path.Combine(Artifacts, "s1.degraded.jsonl"), new[] { Artifact("a", "degraded a") });
+            File.WriteAllLines(Path.Combine(Artifacts, "s1.index.jsonl"), new[] { Artifact("b", "live b") });
+            using (new FileStream(Path.Combine(Artifacts, "s1.index.jsonl"), FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                var (exit, output) = Run();
+                Assert.NotEqual(0, exit);
+                Assert.Contains("run this script again", output);
+                Assert.Equal(2, Directory.GetFiles(Artifacts, "*.jsonl").Length);
+            }
+
+            Assert.Equal(0, Run().Exit);
+            Assert.Equal(new[] { "a", "b" }, JArray.Parse(File.ReadAllText(Path.Combine(Artifacts, "s1.index.json"))).Select(r => (string?)r["ArtifactID"]).Order());
+            Assert.Equal(2, Directory.GetFiles(Artifacts, "*.before-rollback-*").Length);
+        }
+
+        [WindowsFact]
         public void AFolderThatIsNotDemiurgesIsRefused()
         {
             File.WriteAllLines(Path.Combine(Artifacts, "s1.index.jsonl"), new[] { Artifact("a", "a") });

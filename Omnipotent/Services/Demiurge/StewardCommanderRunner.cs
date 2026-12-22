@@ -148,7 +148,8 @@ namespace Omnipotent.Services.Demiurge
         /// <summary>
         /// Delivers a sub-agent report to the current Commander wake when possible. Returning the
         /// active wake ID lets the durable stimulus queue claim the message instead of retrying it
-        /// until the Commander sleeps. If the Commander is asleep, this starts a fresh wake.
+        /// until the Commander sleeps. If the Commander is asleep, this starts a fresh wake; null means
+        /// that wake does not carry the message (see <see cref="WakeForStimulus"/>).
         /// </summary>
         public string? DeliverAgentMessage(Steward steward, string trigger)
         {
@@ -157,7 +158,7 @@ namespace Omnipotent.Services.Demiurge
             {
                 var digest = parent.Digests.GetDigest(steward.StewardID);
                 if (string.IsNullOrWhiteSpace(digest.ActiveWakeID))
-                    return WakeLocked(steward, trigger, queueIfBusy: false);
+                    return WakeForStimulusLocked(steward, trigger);
 
                 var q = agentSteerQueue.GetOrAdd(steward.StewardID, _ => new ConcurrentQueue<string>());
                 if (q.Contains(trigger)) return digest.ActiveWakeID;
@@ -245,14 +246,48 @@ namespace Omnipotent.Services.Demiurge
                 return WakeLocked(steward, triggerDescription, queueIfBusy, urgent);
         }
 
+        /// <summary>
+        /// Wakes the Commander for a stimulus the queue keeps until a wake has taken it. The wake ID returned
+        /// is the queue's receipt, so it is null when the wake that started runs an older inbox item instead:
+        /// the queue then offers the stimulus again.
+        /// </summary>
+        public string? WakeForStimulus(Steward steward, string trigger)
+        {
+            if (steward.Status is not (StewardStatus.Active or StewardStatus.Planning)) return null;
+            lock (WakeGate(steward.StewardID))
+                return WakeForStimulusLocked(steward, trigger);
+        }
+
+        private string? WakeForStimulusLocked(Steward steward, string trigger)
+        {
+            string? wakeID = WakeLocked(steward, trigger, queueIfBusy: false, out string ranTrigger);
+            return wakeID != null && SameStimulus(ranTrigger, trigger) ? wakeID : null;
+        }
+
+        // The age in a stimulus's header ("received 2026-12-01 09:00 UTC (5m ago)") is written at each attempt, so the
+        // inbox copy of a message left over from a failed wake differs from the queue's only there.
+        private static readonly System.Text.RegularExpressions.Regex StimulusAge = new(
+            @"(?<=^(?:\[undeliverable stimulus for [^\]]*\] )?\[[^\]\n]* · received [^()\]\n]*)\([^()\n]*\)");
+
+        internal static bool SameStimulus(string left, string right) =>
+            string.Equals(left, right, StringComparison.Ordinal)
+            || string.Equals(StimulusAge.Replace(left, "", 1), StimulusAge.Replace(right, "", 1), StringComparison.Ordinal);
+
+        private string? WakeLocked(Steward steward, string triggerDescription, bool queueIfBusy, bool urgent = false,
+            bool fromKlives = false) =>
+            WakeLocked(steward, triggerDescription, queueIfBusy, out _, urgent, fromKlives);
+
+        /// <param name="ranTrigger">What the started wake was given. An older item of the durable inbox goes before
+        /// <paramref name="triggerDescription"/>, which that wake then never sees.</param>
         /// <param name="fromKlives">
         /// Set only by the paths that carry Klives' own words (<see cref="Steer"/> and inbox items stored
         /// as <see cref="StewardWakeTriggerKind.HumanMessage"/>). Never inferred from the trigger text,
         /// which embeds Discord messages, webhook bodies and sub-agent reports verbatim.
         /// </param>
-        private string? WakeLocked(Steward steward, string triggerDescription, bool queueIfBusy, bool urgent = false,
-            bool fromKlives = false)
+        private string? WakeLocked(Steward steward, string triggerDescription, bool queueIfBusy, out string ranTrigger,
+            bool urgent = false, bool fromKlives = false)
         {
+            ranTrigger = triggerDescription;
             if (retired)
             {
                 if (queueIfBusy) HoldTrigger(steward.StewardID, triggerDescription, fromKlives);
@@ -351,6 +386,7 @@ namespace Omnipotent.Services.Demiurge
             string effectiveTrigger = claimed.Claimed && claimed.Trigger != null
                 ? claimed.Trigger.Payload
                 : triggerDescription;
+            ranTrigger = effectiveTrigger;
             string? claimedTriggerID = claimed.Claimed ? claimed.Trigger?.TriggerID : null;
             // The claimed item may not be the one passed in; its stored kind says who it came from.
             bool klivesTrigger = claimed.Claimed && claimed.Trigger != null

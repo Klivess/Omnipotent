@@ -737,7 +737,7 @@ namespace Omnipotent.Services.Demiurge
             {
                 if (env.SourceKind == "inter-agent")
                     return Task.FromResult(CommanderRunner.DeliverAgentMessage(steward, trigger));
-                return Task.FromResult(CommanderRunner.Wake(steward, trigger, queueIfBusy: false));
+                return Task.FromResult(CommanderRunner.WakeForStimulus(steward, trigger));
             }
 
             var agent = SubAgents.ListActive(steward.StewardID)
@@ -750,8 +750,8 @@ namespace Omnipotent.Services.Demiurge
             if (agent == null)
             {
                 // Target retired/unknown — surface to the Commander instead of dropping.
-                return Task.FromResult(CommanderRunner.Wake(steward,
-                    $"[undeliverable stimulus for {env.DestinationAgentID}] {trigger}", queueIfBusy: false));
+                return Task.FromResult(CommanderRunner.WakeForStimulus(steward,
+                    $"[undeliverable stimulus for {env.DestinationAgentID}] {trigger}"));
             }
             // Directed messages are live steering: if the worker is already running, fold the
             // message into that wake and return its receipt so the durable envelope is claimed.
@@ -3153,6 +3153,7 @@ namespace Omnipotent.Services.Demiurge
                                 if (app != null && adapter != null) adapter.SecretIsForApplication = true;
                                 NoteSecretTyped(steward, actingAgentID, use, host, app);
                             },
+                            OnPageChecked = tabID => { if (adapter != null) adapter.SecretCheckedTabID = tabID; },
                         };
                         return secrets.ResolveAsync(text);
                     },
