@@ -31,6 +31,7 @@ namespace Omnipotent.Services.KliveMail
 
         private KliveMailRoutes routes = null!;
         private SmtpServer.SmtpServer? smtpServer;
+        private readonly KliveMailSenderCheck senderCheck = new(new KliveMailDns());
         private readonly SemaphoreSlim statsRefreshRequested = new(0, 1);
         private MailSummarySnapshot? currentSummary;
         private readonly string? statsSnapshotPathOverride;
@@ -136,7 +137,7 @@ namespace Omnipotent.Services.KliveMail
                 var startedUtc = DateTime.UtcNow;
                 try
                 {
-                    var server = CreateSmtpServer(SmtpPort, cert, new KliveMailMessageStore(this, Repo) { MinFreeBytes = MinFreeDiskBytesAsync });
+                    var server = CreateSmtpServer(SmtpPort, cert, new KliveMailMessageStore(this, Repo) { MinFreeBytes = MinFreeDiskBytesAsync, SenderCheck = senderCheck });
                     server.SessionCreated += (_, _) => Health.SessionStarted();
                     server.SessionFaulted += (_, _) => Health.SessionFaulted();
                     smtpServer = server;
@@ -456,6 +457,13 @@ namespace Omnipotent.Services.KliveMail
                 // turn a successful send into a reported failure.
                 await ServiceLogError(ex, "KliveMail: could not file a copy of a sent message.", false);
             }
+        }
+
+        // The mail itself is stored: it only stays marked as not checked.
+        internal async Task LogSenderCheckErrorAsync(Exception ex)
+        {
+            try { await ServiceLogError(ex, "KliveMail: could not record a message's sender check.", false); }
+            catch { }
         }
 
         internal async Task LogAttachmentsDroppedAsync(int offered, int kept)

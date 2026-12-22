@@ -115,6 +115,12 @@ namespace Omnipotent.Services.KliveMail.Persistence
                 -- holds it, the others name that row here and leave body_text/body_html NULL. Anything
                 -- that ever hard-deletes a message must move its body to a row that names it first.
                 ALTER TABLE messages ADD COLUMN body_of TEXT;
+            "),
+            (5, @"
+                -- Whether SPF or DKIM confirms the From domain, written shortly after the message is
+                -- stored. With the digest, so a list shows it without reading the message's row further.
+                ALTER TABLE message_digest ADD COLUMN sender_check TEXT;
+                ALTER TABLE message_digest ADD COLUMN sender_detail TEXT;
             ")
         };
     }

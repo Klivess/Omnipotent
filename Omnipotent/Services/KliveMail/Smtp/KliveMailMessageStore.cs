@@ -32,6 +32,8 @@ namespace Omnipotent.Services.KliveMail.Smtp
         /// and that volume also holds every other service's data. Mail already stored is never deleted.</summary>
         internal Func<Task<long>> MinFreeBytes { get; init; } = () => Task.FromResult(DefaultMinFreeBytes);
         internal const long DefaultMinFreeBytes = 2L * 1024 * 1024 * 1024;
+        /// <summary>Checks who really sent a stored message; without one, mail is stored unchecked.</summary>
+        internal KliveMailSenderCheck? SenderCheck { get; init; }
         /// <summary>Free bytes on the volume that holds the given folder, or null when it cannot be read.</summary>
         internal Func<string, long?> FreeBytes { get; init; } = ReadFreeBytes;
 
@@ -183,6 +185,7 @@ namespace Omnipotent.Services.KliveMail.Smtp
                 // stored now: nothing after this may turn the reply into a retry and a duplicate.
                 foreach (var stored in rows)
                     service.RaiseMailStored(stored);
+                StartSenderCheck(message, rawSize, context, transaction.From, rows.Select(r => r.Id).ToList());
                 try { await service.NotifyMailReceived(recipients, fromAddress, subject ?? "(no subject)"); }
                 catch { }
                 return SmtpResponse.Ok;
@@ -198,6 +201,25 @@ namespace Omnipotent.Services.KliveMail.Smtp
                 if (attachmentsDir != null)
                     try { if (Directory.Exists(attachmentsDir)) Directory.Delete(attachmentsDir, recursive: true); } catch { }
             }
+        }
+
+        /// <summary>Runs on its own, after the message is stored and read out: a slow DNS server holds up
+        /// neither the reply to the sender nor the mail. The tools that wait for mail allow for it.</summary>
+        private void StartSenderCheck(MimeMessage message, long size, ISessionContext context, SmtpServer.Mail.IMailbox? envelopeFrom, List<string> ids)
+        {
+            if (SenderCheck == null) return;
+            var client = context.Properties.TryGetValue(SmtpServer.Net.EndpointListener.RemoteEndPointKey, out var remote)
+                ? (remote as System.Net.IPEndPoint)?.Address : null;
+            string? sender = string.IsNullOrEmpty(envelopeFrom?.Host) ? null : $"{envelopeFrom.User}@{envelopeFrom.Host}";
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    var result = await SenderCheck.CheckAsync(message, size, client, sender);
+                    await repo.SetSenderCheckAsync(ids, result.Verdict, Clip(result.Detail, MaxHeaderChars)!);
+                }
+                catch (Exception ex) { await service.LogSenderCheckErrorAsync(ex); }
+            });
         }
 
         private static string? Clip(string? text, int max) => text != null && text.Length > max ? text[..max] : text;

@@ -6,6 +6,7 @@ using Omnipotent.Data_Handling;
 using Omnipotent.Services.Demiurge.Stimulus;
 using Omnipotent.Services.ComputerControl;
 using Omnipotent.Services.KliveAgent;
+using Omnipotent.Services.KliveMail;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -1746,7 +1747,7 @@ namespace Omnipotent.Services.Demiurge
                             return new CommanderToolResult(mb == null ? "No messages in KliveMail." : $"No messages for {mb} yet.");
                         var sb = new StringBuilder();
                         foreach (var m in msgs)
-                            sb.AppendLine($"- id={m.Id} | {m.ReceivedUtc:yyyy-MM-dd HH:mm}Z | from {m.FromAddress} → {m.ToAddress} | {(m.IsRead ? "" : "[unread] ")}{Trunc(m.Subject ?? "(no subject)", 80)} — {Trunc(m.Snippet ?? "", 100)}");
+                            sb.AppendLine($"- id={m.Id} | {m.ReceivedUtc:yyyy-MM-dd HH:mm}Z | from {m.FromAddress} → {m.ToAddress} | {KliveMailSenderTrust.Tag(m.SenderCheck)} | {(m.IsRead ? "" : "[unread] ")}{Trunc(m.Subject ?? "(no subject)", 80)} — {Trunc(m.Snippet ?? "", 100)}");
                         return new CommanderToolResult($"{msgs.Count} message(s){(mb == null ? "" : " for " + mb)} (newest first):\n" +
                             FenceUntrusted("email list", sb.ToString().TrimEnd()))
                         {
@@ -1786,7 +1787,8 @@ namespace Omnipotent.Services.Demiurge
                         sb.AppendLine();
                         sb.Append(bodyText);
                         return new CommanderToolResult(FenceUntrusted("email",
-                            DemiurgeContextBudget.TruncateToTokens(sb.ToString(), DemiurgeContextBudget.ToolResultBudget)))
+                            DemiurgeContextBudget.TruncateToTokens(sb.ToString(), DemiurgeContextBudget.ToolResultBudget))
+                            + "\n" + KliveMailSenderTrust.Describe(m.SenderCheck, m.FromAddress))
                         {
                             AuditText = $"KliveMail message read: id={m.Id}, from={m.FromAddress}, to={m.ToAddress}; subject and body omitted from durable history.",
                         };
@@ -1891,26 +1893,42 @@ namespace Omnipotent.Services.Demiurge
                         if (await MailboxAccessRefusalAsync(repo, mb, DateTime.UtcNow.AddSeconds(-Math.Max(lookbackSeconds, MailboxClaimGraceSeconds)), ct) is { } notOwned)
                             return FailedResult(notOwned);
                         ClaimMailbox(mb);
-                        while (DateTime.UtcNow < deadline)
+                        while (true)
                         {
-                            var msgs = await repo.ListMessagesAsync(mb, false, false, false, 1, 20, ct);
-                            foreach (var summary in msgs)
+                            bool last = DateTime.UtcNow >= deadline;
+                            var codes = new Dictionary<string, string>(StringComparer.Ordinal);
+                            async Task<List<Omnipotent.Services.KliveMail.Models.MessageSummary>> WithCodeAsync(
+                                IEnumerable<Omnipotent.Services.KliveMail.Models.MessageSummary> mails)
                             {
-                                if (summary.ReceivedUtc < floor || !SenderMatches(summary, senderContains)
-                                    || WasCodeHandedOut(summary.Id)) continue;
-                                string? code = await VerificationCodeOfAsync(repo, summary, examined, ct);
-                                if (code != null)
+                                var found = new List<Omnipotent.Services.KliveMail.Models.MessageSummary>();
+                                foreach (var summary in mails)
                                 {
-                                    MarkCodeHandedOut(summary.Id);
-                                    RecordMailboxAvailable(mb, purpose);
-                                    RecordMailboxDelivery(mb, true, "VerificationCodeReceived",
-                                        $"A verification message from {summary.FromAddress} arrived at {mb}.");
-                                    return new CommanderToolResult($"Verification code {code} (message id={summary.Id}).\n" +
-                                        FenceUntrusted("email header", $"From: {summary.FromAddress}\nSubject: {Trunc(summary.Subject ?? "", 80)}"))
-                                    {
-                                        AuditText = $"Verification code retrieved from {summary.FromAddress}, message id={summary.Id}; subject and code redacted from durable history.",
-                                    };
+                                    if (summary.ReceivedUtc < floor || !SenderMatches(summary, senderContains)
+                                        || WasCodeHandedOut(summary.Id)) continue;
+                                    if (await VerificationCodeOfAsync(repo, summary, examined, ct) is not { } code) continue;
+                                    codes[summary.Id] = code;
+                                    found.Add(summary);
                                 }
+                                return found;
+                            }
+
+                            // Mail whose sender is confirmed comes first. Any other match is held only until
+                            // it is a few seconds old (its check may still run, or the real one be right
+                            // behind it) and then returned, labelled: a code that did arrive is never lost.
+                            var own = await WithCodeAsync(await repo.ListMessagesAsync(mb, false, false, false, 1, 20, ct));
+                            var hit = KliveMailSenderTrust.Best(own, senderContains);
+                            if (hit != null && (last || KliveMailSenderTrust.Ready(hit, senderContains, DateTime.UtcNow)))
+                            {
+                                MarkCodeHandedOut(hit.Id);
+                                RecordMailboxAvailable(mb, purpose);
+                                RecordMailboxDelivery(mb, true, "VerificationCodeReceived",
+                                    $"A verification message from {hit.FromAddress} arrived at {mb}.");
+                                return new CommanderToolResult($"Verification code {codes[hit.Id]} (message id={hit.Id}).\n" +
+                                    SenderNote(hit, own, senderContains) + "\n" +
+                                    FenceUntrusted("email header", $"From: {hit.FromAddress}\nSubject: {Trunc(hit.Subject ?? "", 80)}"))
+                                {
+                                    AuditText = $"Verification code retrieved from {hit.FromAddress} ({KliveMailSenderTrust.Tag(hit.SenderCheck)}), message id={hit.Id}; subject and code redacted from durable history.",
+                                };
                             }
 
                             // Catch the exact dotted/undotted or one-character mailbox typo that
@@ -1918,31 +1936,36 @@ namespace Omnipotent.Services.Demiurge
                             // in the same catch-all inbox. Never search arbitrary mailboxes: only a
                             // near-identical local part at the same @klive.dev domain qualifies, and
                             // only one this Steward may read.
-                            var nearby = await repo.ListMessagesAsync(null, false, false, false, 1, 100, ct);
-                            foreach (var summary in nearby.Where(x => x.ReceivedUtc >= floor &&
-                                         !string.Equals(x.ToAddress, mb, StringComparison.OrdinalIgnoreCase) &&
-                                         LikelyMailboxVariant(mb, x.ToAddress)))
+                            if (hit == null)
                             {
-                                if (!SenderMatches(summary, senderContains) || WasCodeHandedOut(summary.Id)) continue;
-                                string? code = await VerificationCodeOfAsync(repo, summary, examined, ct);
-                                if (code == null) continue;
-                                string variant = Omnipotent.Services.KliveMail.Persistence.KliveMailRepository.NormalizeAddress(summary.ToAddress);
-                                if (await MailboxAccessRefusalAsync(repo, variant, floor, ct) != null) continue;
-                                MarkCodeHandedOut(summary.Id);
-                                RecordMailboxDelivery(mb, false, "MailboxAddressMismatch",
-                                    $"The requested mailbox was {mb}, but matching mail arrived at {variant}.");
-                                RecordMailboxDelivery(variant, true, "VerificationCodeReceived",
-                                    $"A verification message from {summary.FromAddress} arrived at this address.");
-                                // Deliberately neither claimed nor bound to the purpose: a near-miss address
-                                // is evidence of a typo, not proof of which address the signup used.
-                                return new CommanderToolResult(
-                                    $"Verification code {code}. ADDRESS MISMATCH: mail arrived at {variant}, not requested {mb} (message id={summary.Id}). " +
-                                    $"If the signup form really used {variant}, make it canonical with klivemail_create_mailbox (address {variant}{(purpose.Length == 0 ? "" : $", purpose '{purpose}'")}).")
+                                var readable = new List<Omnipotent.Services.KliveMail.Models.MessageSummary>();
+                                foreach (var summary in await WithCodeAsync((await repo.ListMessagesAsync(null, false, false, false, 1, 100, ct))
+                                             .Where(x => !string.Equals(x.ToAddress, mb, StringComparison.OrdinalIgnoreCase) && LikelyMailboxVariant(mb, x.ToAddress))))
+                                    if (await MailboxAccessRefusalAsync(repo, Omnipotent.Services.KliveMail.Persistence.KliveMailRepository.NormalizeAddress(summary.ToAddress), floor, ct) == null)
+                                        readable.Add(summary);
+                                hit = KliveMailSenderTrust.Best(readable, senderContains);
+                                if (hit != null && (last || KliveMailSenderTrust.Ready(hit, senderContains, DateTime.UtcNow)))
                                 {
-                                    AuditText = $"Verification code retrieved with ADDRESS MISMATCH: mail arrived at {variant}, not requested {mb}; message id={summary.Id}; code redacted from durable history.",
-                                };
+                                    string variant = Omnipotent.Services.KliveMail.Persistence.KliveMailRepository.NormalizeAddress(hit.ToAddress);
+                                    MarkCodeHandedOut(hit.Id);
+                                    RecordMailboxDelivery(mb, false, "MailboxAddressMismatch",
+                                        $"The requested mailbox was {mb}, but matching mail arrived at {variant}.");
+                                    RecordMailboxDelivery(variant, true, "VerificationCodeReceived",
+                                        $"A verification message from {hit.FromAddress} arrived at this address.");
+                                    // Deliberately neither claimed nor bound to the purpose: a near-miss address
+                                    // is evidence of a typo, not proof of which address the signup used.
+                                    return new CommanderToolResult(
+                                        $"Verification code {codes[hit.Id]}. ADDRESS MISMATCH: mail arrived at {variant}, not requested {mb} (message id={hit.Id}). " +
+                                        $"If the signup form really used {variant}, make it canonical with klivemail_create_mailbox (address {variant}{(purpose.Length == 0 ? "" : $", purpose '{purpose}'")}).\n" +
+                                        SenderNote(hit, readable, senderContains))
+                                    {
+                                        AuditText = $"Verification code retrieved with ADDRESS MISMATCH: mail arrived at {variant}, not requested {mb} ({KliveMailSenderTrust.Tag(hit.SenderCheck)}); message id={hit.Id}; code redacted from durable history.",
+                                    };
+                                }
                             }
-                            await Task.Delay(TimeSpan.FromSeconds(5), ct);
+                            if (last) break;
+                            var left = deadline - DateTime.UtcNow;
+                            if (left > TimeSpan.Zero) await Task.Delay(left < TimeSpan.FromSeconds(5) ? left : TimeSpan.FromSeconds(5), ct);
                         }
                         RecordMailboxDelivery(mb, false, "NoVerificationMessage",
                             $"KliveMail was queried successfully, but no matching code was observed within {timeoutSeconds}s. This observation does not identify whether the sender, Internet mail route, or receiver caused the absence.");
@@ -4077,6 +4100,18 @@ namespace Omnipotent.Services.Demiurge
         private static bool SenderMatches(Omnipotent.Services.KliveMail.Models.MessageSummary summary, string senderContains) =>
             senderContains.Length == 0
             || (summary.FromAddress ?? "").Contains(senderContains, StringComparison.OrdinalIgnoreCase);
+
+        /// <summary>What is known about the sender of the mail a code came from, and which newer match was passed over for it.</summary>
+        private static string SenderNote(Omnipotent.Services.KliveMail.Models.MessageSummary mail,
+            List<Omnipotent.Services.KliveMail.Models.MessageSummary> matches, string senderContains)
+        {
+            string note = KliveMailSenderTrust.Describe(mail.SenderCheck, mail.FromAddress, senderContains);
+            if (mail.SenderCheck != KliveMailSenderTrust.Pass)
+                note += " If the site rejects this code, wait again: mail already returned is skipped.";
+            var newer = matches.Where(m => m.ReceivedUtc > mail.ReceivedUtc).MaxBy(m => m.ReceivedUtc);
+            return newer == null ? note
+                : note + $" A newer matching mail (id={newer.Id}, {KliveMailSenderTrust.Tag(newer.SenderCheck)}) was left aside for this one; waiting again returns it.";
+        }
 
         // Steward|message id → when its code was handed out by klivemail_wait_for_code.
         private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, DateTime> handedOutCodes = new(StringComparer.Ordinal);

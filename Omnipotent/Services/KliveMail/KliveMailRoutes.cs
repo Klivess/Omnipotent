@@ -151,6 +151,8 @@ namespace Omnipotent.Services.KliveMail
                     IsRead = !peek || wasRead,
                     WasRead = wasRead,
                     msg.IsDeleted,
+                    msg.SenderCheck,
+                    msg.SenderCheckDetail,
                     Code = code,
                     Links = links,
                     Attachments = msg.Attachments.Select(a => new

@@ -776,7 +776,7 @@ namespace Omnipotent.Services.KliveAgent
                     }, required = new[] { "address" } }),
 
                 Tool("klivemail_wait_for_email",
-                    "Block (no LLM cost) until an email arrives at a @klive.dev inbox, then return it with its verification CODE and its LINKS ranked verification-first (open the link with computer_navigate). Also accepts mail that arrived up to lookbackSeconds before the call, and notices if the site sent it to a slightly different @klive.dev address. Use right after submitting a signup or clicking 'send code'.",
+                    "Block (no LLM cost) until an email arrives at a @klive.dev inbox, then return it with its verification CODE and its LINKS ranked verification-first (open the link with computer_navigate). Also accepts mail that arrived up to lookbackSeconds before the call, and notices if the site sent it to a slightly different @klive.dev address. Mail whose sender SPF or DKIM confirms comes back first; any other match about 20 s after it arrived, labelled. Use right after submitting a signup or clicking 'send code'.",
                     new { type = "object", properties = new {
                         mailbox = new { type = "string", description = "The @klive.dev address you used on the site." },
                         fromContains = new { type = "string", description = "Optional sender filter, e.g. \"tumblr\"." },
