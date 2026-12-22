@@ -6,12 +6,30 @@ namespace Omnipotent.Tests.Stratum
 {
     /// <summary>
     /// Timeline store tests run against the test bin's SavedData directory (OmniPaths roots
-    /// under AppDomain.BaseDirectory). Each test uses a unique project ID so runs are isolated.
+    /// under AppDomain.BaseDirectory). Each test uses a unique project ID so runs are isolated,
+    /// and deletes the files of the projects it made.
     /// </summary>
-    public class StratumTimelineStoreTests
+    public sealed class StratumTimelineStoreTests : IDisposable
     {
         private static StratumTimelineStore NewStore() => new(_ => { });
-        private static string NewProjectId() => "test_" + Guid.NewGuid().ToString("N");
+        private static string Root => OmniPaths.GetPath(OmniPaths.GlobalPaths.StratumConversationsDirectory);
+
+        private readonly List<string> projectIds = new();
+
+        private string NewProjectId()
+        {
+            string pid = "test_" + Guid.NewGuid().ToString("N");
+            projectIds.Add(pid);
+            return pid;
+        }
+
+        public void Dispose()
+        {
+            if (!Directory.Exists(Root)) return;
+            foreach (string pid in projectIds)
+                foreach (string file in Directory.GetFiles(Root, pid + "*"))
+                    File.Delete(file);
+        }
 
         [Fact]
         public void Append_AssignsMonotonicSequences()
@@ -88,8 +106,7 @@ namespace Omnipotent.Tests.Stratum
         public void LegacyChat_IsImportedOnFirstAccess()
         {
             string pid = NewProjectId();
-            string root = OmniPaths.GetPath(OmniPaths.GlobalPaths.StratumConversationsDirectory);
-            Directory.CreateDirectory(root);
+            Directory.CreateDirectory(Root);
             var legacy = new
             {
                 Conversation = new StratumConversation { ConversationID = "c1", ProjectID = pid, AgentRole = StratumAgentRoles.MechanicalEngineer, NextSequence = 3 },
@@ -99,7 +116,7 @@ namespace Omnipotent.Tests.Stratum
                     new StratumChatMessage { MessageID = "m2", ProjectID = pid, Author = "agent", Text = "hello back", Sequence = 2, CreatedAt = DateTime.UtcNow.AddMinutes(-1) },
                 },
             };
-            File.WriteAllText(Path.Combine(root, $"{pid}_{StratumAgentRoles.MechanicalEngineer}.json"), JsonConvert.SerializeObject(legacy));
+            File.WriteAllText(Path.Combine(Root, $"{pid}_{StratumAgentRoles.MechanicalEngineer}.json"), JsonConvert.SerializeObject(legacy));
 
             var store = NewStore();
             var events = store.ReadSince(pid, 0);
