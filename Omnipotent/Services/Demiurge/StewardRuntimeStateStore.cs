@@ -487,6 +487,7 @@ namespace Omnipotent.Services.Demiurge
         /// <summary>Retirement removes a sub-agent's success history; this bounds what a missed or late
         /// removal leaves behind. Three times the default agent cap.</summary>
         public const int MaxTrackedActors = 36;
+        /// <summary>Not counting the facts that record a Steward's own mailboxes, which are all kept.</summary>
         public const int MaxVerifiedFacts = 256;
 
         private readonly string root;
@@ -2176,13 +2177,18 @@ namespace Omnipotent.Services.Demiurge
                     .Where(x => !string.IsNullOrWhiteSpace(x)).Distinct(StringComparer.Ordinal).TakeLast(128).ToList();
             }
             PruneRetiredActors(state.Checkpoint);
-            if (state.Checkpoint.VerifiedFacts.Count > MaxVerifiedFacts)
+            // Mailbox facts are the only record of which addresses are this Steward's, so none is ever dropped:
+            // without one it could no longer send from or read its own mailbox.
+            static bool IsMailbox(StewardVerifiedFact? f) =>
+                f?.Key?.StartsWith(StewardCommanderTools.MailboxFactPrefix, StringComparison.OrdinalIgnoreCase) == true;
+            if (state.Checkpoint.VerifiedFacts.Count(f => !IsMailbox(f)) > MaxVerifiedFacts)
             {
                 DateTime now = DateTime.UtcNow;
+                int others = 0;
                 state.Checkpoint.VerifiedFacts = state.Checkpoint.VerifiedFacts
                     .OrderByDescending(f => f != null && f.IsFreshAt(now))
                     .ThenByDescending(f => f?.VerifiedAt ?? DateTime.MinValue)
-                    .Take(MaxVerifiedFacts).ToList();
+                    .Where(f => IsMailbox(f) || ++others <= MaxVerifiedFacts).ToList();
             }
             state.ActiveAgentWakeLeases ??= new(StringComparer.Ordinal);
             state.PendingTriggers ??= new();

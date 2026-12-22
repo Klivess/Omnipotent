@@ -269,6 +269,35 @@ namespace Omnipotent.Tests.AuditFixes.P003Demiurge
         }
 
         [Fact]
+        public async Task AMailboxStaysItsOwn_HoweverManyFactsAreRecordedLater()
+        {
+            Assert.True((await CallAsync("klivemail_create_mailbox", new { address = "outreach" })).Succeeded);
+            Assert.True((await CallAsync("klivemail_create_mailbox", new { address = "dropped" })).Succeeded);
+            runtime.InvalidateVerifiedFact(steward.StewardID, "klivemail.mailbox.dropped@klive.dev", "Invalidated by Steward agent.");
+            foreach (string mailbox in new[] { "outreach", "dropped" })
+                await MailAsync("in-" + mailbox, mailbox + "@klive.dev", TimeSpan.FromDays(60)); // inbound first
+
+            DateTime later = DateTime.UtcNow.AddMinutes(1);
+            for (int i = 0; i < StewardRuntimeStateStore.MaxVerifiedFacts + 20; i++)
+                runtime.UpsertVerifiedFact(steward.StewardID, new StewardVerifiedFact { Key = "fact-" + i, Value = "x", VerifiedAt = later.AddSeconds(i) });
+
+            var reloaded = new StewardRuntimeStateStore(_ => { }, Path.Combine(root, "runtime"));
+            tools.RuntimeState = reloaded;
+            var facts = reloaded.Get(steward.StewardID).Checkpoint.VerifiedFacts;
+            Assert.Equal(StewardRuntimeStateStore.MaxVerifiedFacts, facts.Count(f => f.Key.StartsWith("fact-")));
+            Assert.DoesNotContain(facts, f => f.Key == "fact-0");
+            Assert.Contains(facts, f => f.Key == "fact-" + (StewardRuntimeStateStore.MaxVerifiedFacts + 19));
+            foreach (string mailbox in new[] { "outreach", "dropped" })
+            {
+                var sent = await SendAsync(mailbox + "@klive.dev");
+                Assert.True(sent.Succeeded, sent.ResultText);
+                var list = await CallAsync("klivemail_list_messages", new { mailbox });
+                Assert.True(list.Succeeded, list.ResultText);
+                Assert.Contains("id=in-" + mailbox, list.ResultText);
+            }
+        }
+
+        [Fact]
         public async Task AddressUsedBeforeSendsClaimedIt_OpensOnlyForTheStewardThatSentFromIt()
         {
             // The ledger entry a send writes, moved to when the old send happened.

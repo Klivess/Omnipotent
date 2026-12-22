@@ -2645,8 +2645,10 @@ namespace Omnipotent.Services.Demiurge.Containers
 
         private async Task TryReleaseAsync()
         {
+            // Both routes press on the same display, and VNC may have dropped or come back since a key went down.
             try { await input.ReleaseAllAsync(CancellationToken.None); } catch { }
-            if (!ReferenceEquals(input, transport) && transport.Connected)
+            if (ReferenceEquals(input, transport)) await ReleaseDaemonInputsAsync(containerID);
+            else if (transport.Connected)
                 try { await transport.ReleaseAllAsync(CancellationToken.None); } catch { }
         }
 

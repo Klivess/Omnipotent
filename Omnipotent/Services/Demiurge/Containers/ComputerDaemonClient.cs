@@ -480,7 +480,7 @@ namespace Omnipotent.Services.Demiurge.Containers
             }
             catch (Exception ex)
             {
-                return new InputOutcome(false, null, $"The desktop's control daemon did not confirm the input ({ex.GetType().Name}); it may have been applied.");
+                return new InputOutcome(false, null, $"The desktop's control daemon did not confirm the input ({ex.GetType().Name}); it may have been applied.", Unconfirmed: true);
             }
         }
 
@@ -578,7 +578,8 @@ namespace Omnipotent.Services.Demiurge.Containers
             catch { return null; }
         }
 
-        public readonly record struct InputOutcome(bool Ok, (int X, int Y)? Pointer, string? Error);
+        /// <param name="Unconfirmed">The request went out and no answer came back: the input may have been applied.</param>
+        public readonly record struct InputOutcome(bool Ok, (int X, int Y)? Pointer, string? Error, bool Unconfirmed = false);
 
         private sealed class ExecBody
         {

@@ -3903,7 +3903,7 @@ namespace Omnipotent.Services.Demiurge
             catch { }
         }
 
-        private const string MailboxFactPrefix = "klivemail.mailbox.";
+        internal const string MailboxFactPrefix = "klivemail.mailbox.";
         /// <summary>How recent a mailbox's oldest mail may be for a Steward to take it as its own: a
         /// signup's first mail can land a few minutes before the agent first looks.</summary>
         private const int MailboxClaimGraceSeconds = 600;
