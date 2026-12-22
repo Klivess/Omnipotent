@@ -135,6 +135,25 @@ public class StewardContextRetentionTests
     }
 
     [Fact]
+    public void Compaction_KeepsTheCarriedWakeTailInAShortSession()
+    {
+        // The Commander keeps the default 28 recent messages, so a wake can cross the trigger while it
+        // is still shorter than that. A limit on the protect count must not reach what it protects.
+        string carriedTail = "── HOW YOUR PREVIOUS WAKE ENDED ──\n" + new string('t', 400) + " PREVIOUS-WAKE-TAIL-MUST-SURVIVE";
+        string seed = Seed(padChars: 8_000);
+        var session = BuildSession(seed, exchanges: 9);
+        session.structuredMessages.Insert(2, new HFWrapper.HFMessage { role = "user", content = carriedTail });
+        int before = session.structuredMessages.Count;
+
+        Assert.True(LlmService.CompactToolSessionIfNeeded(
+            session, CompactBudget, keepRecent: 28, protectPrefixMessages: 2));
+
+        Assert.True(session.structuredMessages.Count < before, "nothing was summarised");
+        Assert.Equal(seed, HFWrapper.ContentToText(session.structuredMessages[1].content));
+        Assert.Equal(carriedTail, HFWrapper.ContentToText(session.structuredMessages[2].content));
+    }
+
+    [Fact]
     public void Compaction_NeverProtectsAwayTheEntireConversation()
     {
         // A caller passing an absurd protect count must not be able to disable compaction outright,
