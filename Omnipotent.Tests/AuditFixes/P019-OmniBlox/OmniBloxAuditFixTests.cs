@@ -371,6 +371,53 @@ namespace Omnipotent.Tests.AuditFixes.P019OmniBlox
             Assert.Equal(folder.Name + ".Main", folder.AddChild(new RbxInstance("Script", "Main")).FullName);
         }
 
+        private static byte[] ScriptFile(string source) => Rbxm(Chunk("INST", Inst("Script", 1)),
+            Chunk("PROP", I32(0).Concat(Utf8("Source")).Append((byte)0x01).Concat(Utf8(source)).ToArray()));
+
+        private static byte[] ScriptXml(string source) =>
+            Encoding.UTF8.GetBytes($"<roblox version=\"4\"><Item class=\"Script\"><Properties><ProtectedString name=\"Source\">{source}</ProtectedString></Properties></Item></roblox>");
+
+        [Fact]
+        public void AHugeScriptSource_IsRefused_InBothFormats_AndTheLargestAcceptedOneIsCheapToAnalyze()
+        {
+            string longest = string.Concat(Enumerable.Repeat("a\n", RbxDocument.MaxSource / 2));
+            foreach (var file in new[] { ScriptFile(longest + "a"), ScriptXml(longest + "a") })
+                Assert.Contains("source is 2000001", Assert.Throws<RbxLimitException>(() => RbxFile.Read(file)).Message);
+
+            foreach (var file in new[] { ScriptFile(longest), ScriptXml(longest) })
+            {
+                var doc = RbxFile.Read(file);
+                long before = GC.GetAllocatedBytesForCurrentThread();
+                var finding = Assert.Single(AssetAnalyzer.Analyze(doc, 7, "Packed").RemovedScripts);
+                long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+                Assert.Equal(RbxDocument.MaxSource, finding.Bytes);
+                Assert.Empty(finding.Flags);
+                Assert.True(allocated < 80_000_000, $"{allocated} bytes for one script");
+            }
+        }
+
+        [Fact]
+        public void AHugeNumberList_LeavesThePropertyUnread()
+        {
+            static RbxDocument Read(string numbers) => RbxFile.Read(Encoding.UTF8.GetBytes(
+                $"<roblox version=\"4\"><Item class=\"Trail\"><Properties><NumberSequence name=\"Size\">{numbers}</NumberSequence></Properties></Item></roblox>"));
+            Assert.Equal(2, Assert.IsType<List<RbxNumberKeypoint>>(Read("0 1 0 1 1 0").Roots[0].Get("Size")!.Value).Count);
+            var doc = Read(string.Concat(Enumerable.Repeat("0 ", 60_000)));
+            Assert.Null(doc.Roots[0].Get("Size"));
+            Assert.Contains("Trail.Size:NumberSequence (malformed)", doc.UndecodedProperties);
+        }
+
+        [Fact]
+        public void ALineOver2000Characters_IsFlagged_WhereverItIs()
+        {
+            static bool Flagged(string source) => AssetAnalyzer.Analyze(RbxFile.Read(ScriptFile(source)), 7, "Lines").RemovedScripts.Single().Suspicious;
+            string at = new string('a', 2000), over = new string('a', 2001);
+            Assert.False(Flagged(at + "\n" + at + "\n" + at));
+            Assert.True(Flagged(over));
+            Assert.True(Flagged(over + "\nend"));
+            Assert.True(Flagged("start\n" + over));
+        }
+
         [Fact]
         public void TooManyMetadataEntries_AreRefused()
         {

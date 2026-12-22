@@ -104,10 +104,12 @@ namespace Omnipotent.Services.OmniBlox.Rbx
                             continue;
                         }
                         var value = ReadValue(p, shared);
+                        if (name == "Source" && value?.Value is string { Length: > RbxDocument.MaxSource } source)
+                            throw new RbxLimitException($"A script's source is {source.Length} characters long.");
                         if (value != null) inst.Properties[name] = value;
                         else doc.UndecodedProperties.Add($"{inst.ClassName}.{name}:{p.Name.LocalName}");
                     }
-                    catch (Exception ex) when (ex is FormatException or OverflowException or InvalidCastException)
+                    catch (Exception ex) when (ex is (FormatException and not RbxLimitException) or OverflowException or InvalidCastException)
                     {
                         doc.UndecodedProperties.Add($"{inst.ClassName}.{name}:{p.Name.LocalName} (malformed)");
                     }
@@ -244,8 +246,12 @@ namespace Omnipotent.Services.OmniBlox.Rbx
             F(C(e, "R10")), F(C(e, "R11")), F(C(e, "R12")),
             F(C(e, "R20")), F(C(e, "R21")), F(C(e, "R22")));
 
-        private static List<float> Numbers(string text) =>
-            text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Select(F).ToList();
+        /// <summary>The longest number list read; Roblox's own sequences have at most 20 points. Every number costs a string of its own.</summary>
+        private const int MaxNumbersText = 100_000;
+
+        private static List<float> Numbers(string text) => text.Length > MaxNumbersText
+            ? throw new FormatException($"A number list is {text.Length} characters long.")
+            : text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Select(F).ToList();
     }
 
     /// <summary>Reads either format by sniffing the first bytes.</summary>

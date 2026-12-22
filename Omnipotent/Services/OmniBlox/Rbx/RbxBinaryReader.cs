@@ -234,6 +234,8 @@ namespace Omnipotent.Services.OmniBlox.Rbx
                     case 0x01: // String (also Content, ProtectedString, BinaryString)
                         for (int i = 0; i < n; i++)
                         {
+                            if (name == "Source" && r.PeekI32() > RbxDocument.MaxSource)
+                                throw new RbxLimitException($"A script's source is {r.PeekI32()} bytes long.");
                             byte[] raw = r.Bytes();
                             var kind = RbxPropertyKinds.ForStringProperty(name, raw);
                             targets[i].Properties[name] = kind == RbxType.BinaryString
@@ -457,7 +459,7 @@ namespace Omnipotent.Services.OmniBlox.Rbx
                         break;
                 }
             }
-            catch (FormatException)
+            catch (FormatException ex) when (ex is not RbxLimitException)
             {
                 // A malformed (or newer-than-us) property stays unread; the instances keep the rest.
                 doc.UndecodedProperties.Add($"{cls.Name}.{name}:0x{typeId:X2} (malformed)");
@@ -484,6 +486,7 @@ namespace Omnipotent.Services.OmniBlox.Rbx
             public void Skip(int count) { Need(count); pos += count; }
             public uint U32() { Need(4); uint v = BinaryPrimitives.ReadUInt32LittleEndian(buf.AsSpan(pos)); pos += 4; return v; }
             public int I32() { Need(4); int v = BinaryPrimitives.ReadInt32LittleEndian(buf.AsSpan(pos)); pos += 4; return v; }
+            public int PeekI32() { Need(4); return BinaryPrimitives.ReadInt32LittleEndian(buf.AsSpan(pos)); }
             public short I16Le() { Need(2); short v = BinaryPrimitives.ReadInt16LittleEndian(buf.AsSpan(pos)); pos += 2; return v; }
             public float F32Le() { Need(4); float v = BinaryPrimitives.ReadSingleLittleEndian(buf.AsSpan(pos)); pos += 4; return v; }
             public double F64Le() { Need(8); double v = BinaryPrimitives.ReadDoubleLittleEndian(buf.AsSpan(pos)); pos += 8; return v; }

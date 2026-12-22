@@ -372,6 +372,12 @@ namespace Omnipotent.Services.OmniBlox.Rbx
         public override string ToString() => $"{ClassName} \"{Name}\"";
     }
 
+    /// <summary>A property past a limit that refuses the whole file, where any other bad property is only left unread.</summary>
+    internal sealed class RbxLimitException : FormatException
+    {
+        public RbxLimitException(string message) : base(message) { }
+    }
+
     /// <summary>A model or place file: its top-level instances plus the file's metadata.</summary>
     public sealed class RbxDocument
     {
@@ -390,6 +396,11 @@ namespace Omnipotent.Services.OmniBlox.Rbx
         /// writer repeats it for every instance, so one huge name would add up to gigabytes.
         /// </summary>
         public const int MaxPropertyName = 128;
+        /// <summary>
+        /// The longest script source the readers accept, ten times what Roblox lets a script hold. The analyzer
+        /// splits a source into lines, so tens of megabytes of tiny lines would cost it gigabytes.
+        /// </summary>
+        public const int MaxSource = 2_000_000;
 
         public List<RbxInstance> Roots { get; } = new();
         public Dictionary<string, string> Metadata { get; } = new(StringComparer.Ordinal);
