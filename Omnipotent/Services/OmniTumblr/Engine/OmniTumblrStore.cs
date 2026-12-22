@@ -29,12 +29,13 @@ namespace Omnipotent.Services.OmniTumblr.Engine
 
         public OmniTumblrVault Vault => store.Vault;
 
+        /// <summary>The blog's posts. For an id that is no blog of ours, an empty list that is not kept: routes pass ids in as given.</summary>
         public List<OmniTumblrPost> PostsOf(string blogId)
         {
             if (!Posts.TryGetValue(blogId, out var list))
             {
                 list = new List<OmniTumblrPost>();
-                Posts[blogId] = list;
+                if (Blogs.ContainsKey(blogId)) Posts[blogId] = list;
             }
             return list;
         }
@@ -44,7 +45,7 @@ namespace Omnipotent.Services.OmniTumblr.Engine
             if (!Insights.TryGetValue(blogId, out var insights))
             {
                 insights = new BlogInsights();
-                Insights[blogId] = insights;
+                if (Blogs.ContainsKey(blogId)) Insights[blogId] = insights;
             }
             return insights;
         }
@@ -355,7 +356,7 @@ namespace Omnipotent.Services.OmniTumblr.Engine
             try
             {
                 var total = Stopwatch.StartNew();
-                List<(string Path, string Json)> writes = new();
+                List<(string Path, Func<string> Json)> writes = new();
                 List<OmniTumblrEvent> events;
                 Dictionary<string, MediaFingerprint>? fingerprints = null;
                 bool deferFingerprints = false;
@@ -366,7 +367,7 @@ namespace Omnipotent.Services.OmniTumblr.Engine
                     foreach (string key in dirty)
                     {
                         if (key == "fingerprints") continue;
-                        var write = Serialize(key);
+                        var write = Capture(key);
                         if (write != null) writes.Add(write.Value);
                     }
                     if (dirty.Contains("fingerprints"))
@@ -384,19 +385,23 @@ namespace Omnipotent.Services.OmniTumblr.Engine
                 }
 
                 double fingerprintMs = 0;
+                long? fingerprintBytes = null;
                 if (fingerprints != null)
                 {
                     var serialising = Stopwatch.StartNew();
-                    writes.Add((FingerprintsPath, JsonConvert.SerializeObject(fingerprints, Formatting.None, JsonSettings)));
+                    string json = JsonConvert.SerializeObject(fingerprints, Formatting.None, JsonSettings);
+                    writes.Add((FingerprintsPath, () => json));
+                    fingerprintBytes = json.Length;
                     fingerprintMs = serialising.Elapsed.TotalMilliseconds;
                     lastFingerprintSaveUtc = DateTime.UtcNow;
                 }
 
                 long bytes = 0;
-                foreach (var (path, json) in writes)
+                foreach (var (path, serialise) in writes)
                 {
                     try
                     {
+                        string json = serialise();
                         WriteAtomic(path, json);
                         bytes += json.Length;
                     }
@@ -411,7 +416,7 @@ namespace Omnipotent.Services.OmniTumblr.Engine
                 if (deferFingerprints) ScheduleDeferredFlush();
                 if (writes.Count > 0 || events.Count > 0)
                     stats.NoteFlush(total.Elapsed.TotalMilliseconds, gateMs, bytes, writes.Count,
-                        fingerprints?.Count, fingerprints != null ? writes[^1].Json.Length : null, fingerprintMs);
+                        fingerprints?.Count, fingerprintBytes, fingerprintMs);
             }
             finally
             {
@@ -435,14 +440,26 @@ namespace Omnipotent.Services.OmniTumblr.Engine
             });
         }
 
-        private (string Path, string Json)? Serialize(string key)
+        /// <summary>
+        /// A dirty document as it is now (lock held). The small ones are serialised at once. A blog's posts and
+        /// insights and the tag research grow for as long as the blog runs, so those are only copied here and
+        /// serialised when the result is called, outside the lock every route reads through.
+        /// </summary>
+        private (string Path, Func<string> Json)? Capture(string key)
         {
-            if (key == "app") return (AppPath, JsonConvert.SerializeObject(State.App, Formatting.Indented, JsonSettings));
-            if (key == "connections") return (ConnectionsPath, JsonConvert.SerializeObject(State.Connections.Values.ToList(), Formatting.Indented, JsonSettings));
-            if (key == "flows") return (FlowsPath, JsonConvert.SerializeObject(State.Flows.Values.ToList(), Formatting.Indented, JsonSettings));
-            if (key == "engine") return (EnginePath, JsonConvert.SerializeObject(State.Engine, Formatting.Indented, JsonSettings));
-            if (key == "fingerprints") return (FingerprintsPath, JsonConvert.SerializeObject(State.Fingerprints, Formatting.None, JsonSettings));
-            if (key == "tags") return (TagsPath, JsonConvert.SerializeObject(State.Tags, Formatting.None, JsonSettings));
+            static Func<string> Now(object value)
+            {
+                string json = JsonConvert.SerializeObject(value, Formatting.Indented, JsonSettings);
+                return () => json;
+            }
+            static Func<string> Later(object copy) => () => JsonConvert.SerializeObject(copy, Formatting.None, JsonSettings);
+
+            if (key == "app") return (AppPath, Now(State.App));
+            if (key == "connections") return (ConnectionsPath, Now(State.Connections.Values.ToList()));
+            if (key == "flows") return (FlowsPath, Now(State.Flows.Values.ToList()));
+            if (key == "engine") return (EnginePath, Now(State.Engine));
+            // A tag's research is replaced, never changed, so the references are enough.
+            if (key == "tags") return (TagsPath, Later(new Dictionary<string, TagResearch>(State.Tags, StringComparer.Ordinal)));
             int colon = key.IndexOf(':');
             if (colon < 0) return null;
             string kind = key[..colon], blogId = key[(colon + 1)..];
@@ -451,9 +468,9 @@ namespace Omnipotent.Services.OmniTumblr.Engine
             string dir = BlogDir(blogId);
             return kind switch
             {
-                "blog" => (Path.Combine(dir, "blog.json"), JsonConvert.SerializeObject(blog, Formatting.Indented, JsonSettings)),
-                "posts" => (Path.Combine(dir, "posts.json"), JsonConvert.SerializeObject(State.PostsOf(blogId), Formatting.None, JsonSettings)),
-                "insights" => (Path.Combine(dir, "insights.json"), JsonConvert.SerializeObject(State.InsightsOf(blogId), Formatting.None, JsonSettings)),
+                "blog" => (Path.Combine(dir, "blog.json"), Now(blog)),
+                "posts" => (Path.Combine(dir, "posts.json"), Later(State.PostsOf(blogId).Select(p => p.Copy()).ToList())),
+                "insights" => (Path.Combine(dir, "insights.json"), Later(State.InsightsOf(blogId).Copy())),
                 _ => null,
             };
         }
