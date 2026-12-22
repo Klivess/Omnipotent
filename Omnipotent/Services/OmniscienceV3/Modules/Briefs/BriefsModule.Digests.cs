@@ -5,6 +5,7 @@ using Omnipotent.Services.OmniscienceV3.Kernel;
 using Omnipotent.Services.OmniscienceV3.Kernel.Jobs;
 using Omnipotent.Services.OmniscienceV3.Kernel.Tactics;
 using Omnipotent.Services.OmniscienceV3.Knowledge.Policy;
+using Omnipotent.Services.OmniscienceV3.ReadModels;
 using Omnipotent.Services.OmniscienceV3.Storage;
 using Omnipotent.Services.OmniscienceV3.Storage.Sqlite;
 
@@ -15,14 +16,16 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Briefs
     public sealed record DigestSectionDto(string Kind, string Id, string Title, int Messages, int People, long LastMessageMs, IReadOnlyList<CitedPoint> Points,
         IReadOnlyList<DigestSectionDto> Children);
 
-    /// <summary>A fact Omniscience concluded in the digest's period (already filtered by MinorGuard and the sensitive-trait rule).</summary>
+    /// <summary>A fact Omniscience concluded in the digest's period (already filtered by MinorGuard and the sensitive-trait rule).
+    /// <c>objectPersonId</c>: the other person it names ("sibling of …"), when it names one.</summary>
     [Api.ApiContract]
-    public sealed record DigestFactDto(string AssertionId, string PersonId, string? PersonName, string Attribute, string? Value, long RecordedAtMs);
+    public sealed record DigestFactDto(string AssertionId, string PersonId, string? PersonName, string Attribute, string? Value, long RecordedAtMs, string? ObjectPersonId = null);
 
     /// <summary>
     /// A digest of one scope (<c>all</c>, <c>guild</c>, <c>conversation</c> or <c>person</c>) over [from, to).
     /// <c>state</c>: queued, running, done or failed. <c>nothingNew</c>: the period held no messages and the model was not asked.
     /// <c>messagesRead</c> below <c>messages</c> means the period was too large and the newest of each conversation were read.
+    /// <c>newFacts</c> is empty for a caller without <c>omniscience.persons.read</c>.
     /// </summary>
     [Api.ApiContract]
     public sealed record DigestDto(string DigestId, string ScopeKind, string? ScopeId, string? ScopeTitle, long FromMs, long ToMs, string State, string Trigger, int Messages,
@@ -64,12 +67,51 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Briefs
 
         internal static string ScopeKey(string kind, string? id) => kind == "all" ? "all" : kind + ":" + id;
 
+        // ── what may be served now ───────────────────────────────────────────────
+
+        /// <summary>Why a stored digest of this scope may not be shown any more; null when it may. The policy of the moment it is read decides, not that of the moment it was written.</summary>
+        private static string? Hidden(string scopeKind, string? scopeId, IPolicyOracle policy, AnalysisOffSet off, long nowMs)
+        {
+            if (scopeKind != "person" || scopeId == null) return null;
+            if (MinorGuard.IsRestricted(policy.BandOf(scopeId, nowMs))) return MinorRefusal;
+            return off.Person(scopeId) ? OffRefusal : null;
+        }
+
+        /// <summary>Stored digests as this caller may see them: facts only with the right to read people, and none about someone who is protected or off now, or naming someone who is off.</summary>
+        private List<DigestDto> Served(IEnumerable<DigestRow> rows, bool withFacts, AnalysisOffSet off, long nowMs)
+        {
+            var digests = rows.Select(ToDto).ToList();
+            if (!withFacts) return digests.Select(d => d.NewFacts.Count == 0 ? d : d with { NewFacts = Array.Empty<DigestFactDto>() }).ToList();
+            var facts = digests.SelectMany(d => d.NewFacts).ToList();
+            var bands = facts.Select(f => f.PersonId).Distinct(StringComparer.Ordinal).ToDictionary(p => p, p => Context.Policy.BandOf(p, nowMs), StringComparer.Ordinal);
+            // A digest written before the other person was kept with a fact does not say whom it names: its assertion does.
+            var objects = off.Any ? FactObjects(facts.Where(f => f.ObjectPersonId == null).Select(f => f.AssertionId)) : new Dictionary<string, string?>();
+            bool NamesSomeoneOff(DigestFactDto f) => off.Any && (f.ObjectPersonId != null ? off.Person(f.ObjectPersonId) : !objects.TryGetValue(f.AssertionId, out var other) || off.Person(other));
+            return digests.Select(d => d.NewFacts.Count == 0 ? d : d with
+            {
+                NewFacts = d.NewFacts.Where(f => !off.Person(f.PersonId) && !NamesSomeoneOff(f) && MinorGuard.AllowsAttribute(f.Attribute, bands[f.PersonId])).ToList(),
+            }).ToList();
+        }
+
+        public bool Handles(string modelId) => modelId == DigestModel;
+
+        /// <summary>The digest read model is read with messages.read alone, so it never carries facts about people, and one about a person who is protected or off now says so instead.</summary>
+        public string Filter(ReadModelRow row, IPolicyOracle policy, long nowMs)
+        {
+            if (Parse<DigestDto>(row.BodyJson) is not { } dto) return row.BodyJson;
+            string? hidden = dto.ScopeKind == "person" ? Hidden(dto.ScopeKind, dto.ScopeId, policy, AnalysisOff.Load(Context.Stores), nowMs) : null;
+            if (hidden != null)
+                return Json(dto with { Overall = Array.Empty<CitedPoint>(), Sections = Array.Empty<DigestSectionDto>(), Notable = Array.Empty<string>(), NewFacts = Array.Empty<DigestFactDto>(), Error = hidden });
+            return dto.NewFacts.Count == 0 ? row.BodyJson : Json(dto with { NewFacts = Array.Empty<DigestFactDto>() });
+        }
+
         // ── asking for a digest ──────────────────────────────────────────────────
 
         /// <summary>
         /// Queues a digest. Without a start it begins where Klives last looked at that scope (or
         /// <c>briefs.digest.default_hours</c> back when he never did); it never reaches further back than
-        /// <c>briefs.digest.max_days</c>. An identical digest that is still being written is returned instead of a second one.
+        /// <c>briefs.digest.max_days</c>. An identical digest that is still being written is returned instead of a second one;
+        /// one whose job has ended without writing it is closed as failed first, so it never stands in the way.
         /// </summary>
         public async Task<DigestDto> RequestDigestAsync(string scopeKind, string? scopeId, long? fromMs, long? toMs, string actor, string trigger, string? subscriptionId, bool interactive,
             CancellationToken ct)
@@ -111,6 +153,7 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Briefs
             if (from >= to) throw new ArgumentException("The period is empty: 'from' must be earlier than 'to'.");
             from = Math.Max(from, to - maxSpan);
 
+            await CloseAbandonedDigestsAsync(ct).ConfigureAwait(false);
             using (var c = Context.Stores.Intel.OpenRead())
             {
                 var pending = c.Query(null, $"SELECT {DigestColumns} FROM brief_digests WHERE scope_kind=$k AND COALESCE(scope_id,'')=$i AND from_ms=$f AND state IN ('queued','running') ORDER BY created_at_ms DESC LIMIT 1",
@@ -126,18 +169,30 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Briefs
                 ModuleId = ModuleId, Kind = DigestKind, SubjectKind = "digest", SubjectId = id, DedupeKey = JobRequest.KeyFor(ModuleId, DigestKind, "digest", id),
                 Priority = interactive ? 220 : 90, Lane = interactive ? Lane.LlmInteractive : Lane.LlmBackground, MaxAttempts = 3,
             }, ct).ConfigureAwait(false);
-            return Digest(id)!;
+            return ToDto(LoadDigest(id)!);
         }
 
-        public DigestDto? Digest(string digestId)
+        private DigestRow? LoadDigest(string digestId)
         {
             using var c = Context.Stores.Intel.OpenRead();
-            var row = c.Query(null, $"SELECT {DigestColumns} FROM brief_digests WHERE digest_id=$d", ReadDigest, ("$d", digestId)).FirstOrDefault();
-            return row == null ? null : ToDto(row);
+            return c.Query(null, $"SELECT {DigestColumns} FROM brief_digests WHERE digest_id=$d", ReadDigest, ("$d", digestId)).FirstOrDefault();
         }
 
-        /// <summary>Digests, newest first, keyset-paged; optionally of one scope.</summary>
-        public DigestPageDto Digests(string? scopeKind, string? scopeId, string? cursor, int limit)
+        /// <summary>One digest. A digest about a person who is protected or whose analysis is off now is refused, whenever it was written.</summary>
+        /// <param name="withFacts">Whether the caller may read facts about people (persons.read); without it <c>newFacts</c> is empty.</param>
+        public DigestDto? Digest(string digestId, bool withFacts = true)
+        {
+            var row = LoadDigest(digestId);
+            if (row == null) return null;
+            long now = Context.Clock.NowMs;
+            var off = AnalysisOff.Load(Context.Stores);
+            if (Hidden(row.ScopeKind, row.ScopeId, Context.Policy, off, now) is { } refusal) throw new TacticRefusedException(refusal);
+            return Served(new[] { row }, withFacts, off, now)[0];
+        }
+
+        /// <summary>Digests, newest first, keyset-paged; optionally of one scope. Those about a person who is protected or off now are
+        /// left out (so a page can be shorter than <paramref name="limit"/>), and without <paramref name="withFacts"/> none carries facts.</summary>
+        public DigestPageDto Digests(string? scopeKind, string? scopeId, string? cursor, int limit, bool withFacts = true)
         {
             limit = Math.Clamp(limit, 1, 100);
             var where = new List<string>();
@@ -157,7 +212,42 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Briefs
             var rows = c.Query(null, $"SELECT {DigestColumns} FROM brief_digests {(where.Count == 0 ? "" : "WHERE " + string.Join(" AND ", where))} ORDER BY created_at_ms DESC, digest_id DESC LIMIT $l",
                 ReadDigest, args.ToArray());
             var page = rows.Take(limit).ToList();
-            return new DigestPageDto(page.Select(ToDto).ToList(), rows.Count > limit ? page[^1].CreatedAt.ToString(CultureInfo.InvariantCulture) + "|" + page[^1].Id : null);
+            long now = Context.Clock.NowMs;
+            var off = AnalysisOff.Load(Context.Stores);
+            return new DigestPageDto(Served(page.Where(d => Hidden(d.ScopeKind, d.ScopeId, Context.Policy, off, now) == null), withFacts, off, now),
+                rows.Count > limit ? page[^1].CreatedAt.ToString(CultureInfo.InvariantCulture) + "|" + page[^1].Id : null);
+        }
+
+        /// <summary>How long a digest may wait for its job to be queued: the row and the job are two writes.</summary>
+        private const long EnqueueGraceMs = 60_000;
+
+        /// <summary>
+        /// Closes as failed every digest whose job has ended without writing it: stopped in the UI, stopped for making no
+        /// progress, or dead-lettered with its worker. None of those runs the digest's own failure handling, so such a digest
+        /// stayed "running" and was handed back to everyone who asked for that scope again.
+        /// </summary>
+        private async Task<int> CloseAbandonedDigestsAsync(CancellationToken ct)
+        {
+            const string Abandoned = """
+                state IN ('queued','running')
+                  AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.dedupe_key=$key || digest_id AND j.state IN ('queued','leased'))
+                  AND (created_at_ms < $grace OR EXISTS (SELECT 1 FROM jobs j WHERE j.module_id=$m AND j.kind=$kind AND j.subject_id=digest_id))
+                """;
+            long now = Context.Clock.NowMs;
+            var args = new (string, object?)[] { ("$key", JobRequest.KeyFor(ModuleId, DigestKind, "digest", "")), ("$grace", now - EnqueueGraceMs), ("$m", ModuleId), ("$kind", DigestKind) };
+            List<string> abandoned;
+            using (var c = Context.Stores.Intel.OpenRead()) abandoned = c.Query(null, $"SELECT digest_id FROM brief_digests WHERE {Abandoned}", r => r.GetString(0), args);
+            int closed = 0;
+            foreach (string id in abandoned)
+            {
+                // Asked again inside the write: a job put back in the meantime (a retry by hand) keeps its digest.
+                int n = await Context.Stores.Intel.WriteAsync((c, tx) => c.Exec(tx, $"UPDATE brief_digests SET state='failed', error=$e, finished_at_ms=$n WHERE digest_id=$d AND {Abandoned}",
+                    args.Concat(new (string, object?)[] { ("$e", "The digest was stopped before it was written."), ("$n", now), ("$d", id) }).ToArray()), ct).ConfigureAwait(false);
+                if (n == 0 || LoadDigest(id) is not { } row) continue;
+                closed++;
+                await Context.Events.PublishAsync("briefs.digest", new { digestId = id, scopeKind = row.ScopeKind, scopeId = row.ScopeId, state = "failed" }, ct).ConfigureAwait(false);
+            }
+            return closed;
         }
 
         /// <summary>Klives has looked at a scope up to an instant (default: now); the next digest of it starts there.</summary>
@@ -182,33 +272,48 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Briefs
         {
             var ct = job.Cancellation;
             string id = job.Job.SubjectId ?? throw new JobFailureException(ErrorClass.Permanent, "Digest job without an id.");
-            DigestRow? row;
-            using (var c = Context.Stores.Intel.OpenRead())
-                row = c.Query(null, $"SELECT {DigestColumns} FROM brief_digests WHERE digest_id=$d", ReadDigest, ("$d", id)).FirstOrDefault();
-            if (row == null || row.State is "done" or "failed") return Json(new { digestId = id, skipped = row?.State ?? "missing" });
-            await Context.Stores.Intel.WriteAsync((c, tx) => c.Exec(tx, "UPDATE brief_digests SET state='running' WHERE digest_id=$d", ("$d", id)), ct).ConfigureAwait(false);
+            var row = LoadDigest(id);
+            // A failed digest is written after all when its job is put back by hand.
+            if (row == null || row.State == "done") return Json(new { digestId = id, skipped = row?.State ?? "missing" });
+            await Context.Stores.Intel.WriteAsync((c, tx) => c.Exec(tx, "UPDATE brief_digests SET state='running', error=NULL, finished_at_ms=NULL WHERE digest_id=$d", ("$d", id)), ct).ConfigureAwait(false);
             try
             {
                 var (body, total, calls) = await WriteDigestAsync(row, job, ct).ConfigureAwait(false);
                 long now = Context.Clock.NowMs;
-                await Context.Stores.Intel.WriteAsync((c, tx) => c.Exec(tx, "UPDATE brief_digests SET state='done', messages=$m, body_json=$b, error=NULL, llm_calls=$l, finished_at_ms=$n WHERE digest_id=$d",
-                    ("$m", total), ("$b", Json(body)), ("$l", calls), ("$n", now), ("$d", id)), ct).ConfigureAwait(false);
-                var dto = Digest(id)!;
+                string json = Json(body);
+                var sources = SourcesOf(System.Text.Json.Nodes.JsonNode.Parse(json));
+                await Context.Stores.Intel.WriteAsync((c, tx) =>
+                {
+                    if (c.Exec(tx, "UPDATE brief_digests SET state='done', messages=$m, body_json=$b, error=NULL, llm_calls=$l, finished_at_ms=$n WHERE digest_id=$d",
+                            ("$m", total), ("$b", json), ("$l", calls), ("$n", now), ("$d", id)) > 0)
+                        PutSources(c, tx, id, sources);
+                }, ct).ConfigureAwait(false);
+                // Gone when its person was forgotten while it was being written.
+                if (LoadDigest(id) is not { } written) return Json(new { digestId = id, skipped = "missing" });
                 long seq;
                 using (var corpus = Context.Stores.Corpus.OpenRead()) seq = ChangeLog.MaxSeq(corpus);
-                await Context.ReadModels.PutAsync(DigestModel, ScopeKey(row.ScopeKind, row.ScopeId), 1, row.To, seq, dto, ct).ConfigureAwait(false);
+                if (Hidden(row.ScopeKind, row.ScopeId, Context.Policy, AnalysisOff.Load(Context.Stores), now) == null)
+                    await Context.ReadModels.PutAsync(DigestModel, ScopeKey(row.ScopeKind, row.ScopeId), 1, row.To, seq, ToDto(written) with { NewFacts = Array.Empty<DigestFactDto>() }, ct).ConfigureAwait(false);
                 await Context.Events.PublishAsync("briefs.digest", new { digestId = id, scopeKind = row.ScopeKind, scopeId = row.ScopeId, state = "done", nothingNew = body.NothingNew, messages = total }, ct).ConfigureAwait(false);
                 return Json(new { digestId = id, messages = total, read = body.MessagesRead, calls, nothingNew = body.NothingNew });
             }
-            catch (Exception ex) when (ex is not OperationCanceledException && (ex is not JobFailureException jf || jf.Class == ErrorClass.Permanent || job.Job.Attempts >= job.Job.MaxAttempts))
+            catch (Exception ex) when (!AmbientCancellation.IsStop(ex, ct) && IsFinal(job, ex))
             {
                 // The last attempt (or a failure a retry cannot fix): the digest says that it failed instead of staying "running" for ever.
+                // A job that was stopped is not judged here: it may be given back, and if it is not, CloseAbandonedDigestsAsync says so.
                 string message = ex is JobFailureException ? ex.Message : "The digest could not be written (" + ex.GetType().Name + ").";
                 await Context.Stores.Intel.WriteAsync((c, tx) => c.Exec(tx, "UPDATE brief_digests SET state='failed', error=$e, finished_at_ms=$n WHERE digest_id=$d",
                     ("$e", message), ("$n", Context.Clock.NowMs), ("$d", id)), CancellationToken.None).ConfigureAwait(false);
                 await Context.Events.PublishAsync("briefs.digest", new { digestId = id, scopeKind = row.ScopeKind, scopeId = row.ScopeId, state = "failed" }, CancellationToken.None).ConfigureAwait(false);
                 throw;
             }
+        }
+
+        /// <summary>Whether the kernel will not try the job again after this failure (the same rule as its workers': anything not known to be permanent is retried).</summary>
+        private static bool IsFinal(JobContext job, Exception ex)
+        {
+            bool last = job.Job.Attempts >= job.Job.MaxAttempts;
+            return ex is JobFailureException jf ? jf.DeferFor == null && (jf.Class == ErrorClass.Permanent || last) : last || LaneWorkers.Classify(ex) == ErrorClass.Permanent;
         }
 
         private async Task<(DigestBody Body, int Total, int Calls)> WriteDigestAsync(DigestRow row, JobContext job, CancellationToken ct)
@@ -257,9 +362,8 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Briefs
                     _ => null,
                 };
             }
-            var facts = NewFacts(row);
             if (messages.Count == 0)
-                return (new DigestBody(scopeTitle, 0, 0, 0, true, new(), new(), new(), facts), total, 0);
+                return (new DigestBody(scopeTitle, 0, 0, 0, true, new(), new(), new(), NewFacts(row)), total, 0);
 
             var zones = new PersonZones(Context.Stores, Context.Policy);
             var byConversation = messages.GroupBy(m => m.Conversation).ToDictionary(g => g.Key, g => g.ToList(), StringComparer.Ordinal);
@@ -321,8 +425,9 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Briefs
                 sections.Add(new DigestSectionDto("guild", g.Key, names.GuildName(g.Key), all.Count, all.Select(m => m.Person ?? m.AuthorIdentity).Distinct(StringComparer.Ordinal).Count(), all.Max(m => m.AtMs),
                     points, children));
             }
+            // The facts are read last: someone forgotten while the model was writing is not in them.
             var body = new DigestBody(scopeTitle, map.ItemsShown, byConversation.Count, messages.Select(m => m.Person ?? m.AuthorIdentity).Distinct(StringComparer.Ordinal).Count(), false, overall, sections,
-                map.Notable.ToList(), facts);
+                map.Notable.ToList(), NewFacts(row));
             return (body, total, calls);
         }
 
@@ -330,22 +435,24 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Briefs
         private List<DigestFactDto> NewFacts(DigestRow row)
         {
             if (row.ScopeKind is "guild" or "conversation") return new List<DigestFactDto>(); // facts belong to people, not places
-            List<(string Id, string Person, string Attribute, string? Value, long At, string? Source, string? Modality)> rows;
+            List<(string Id, string Person, string Attribute, string? Value, long At, string? Source, string? Modality, string? Object)> rows;
             using (var c = Context.Stores.Intel.OpenRead())
                 rows = c.Query(null, """
-                    SELECT assertion_id, subject_id, attribute, value_text, recorded_at_ms, source_kind, modality FROM assertions
+                    SELECT assertion_id, subject_id, attribute, value_text, recorded_at_ms, source_kind, modality,
+                      CASE WHEN object_kind='person' THEN object_id END FROM assertions
                     WHERE recorded_at_ms >= $f AND recorded_at_ms < $t AND subject_kind='person' AND superseded_at_ms IS NULL AND retracted_at_ms IS NULL AND status <> 'rejected'
                       AND ($p IS NULL OR subject_id=$p) ORDER BY recorded_at_ms DESC LIMIT 200
-                    """, r => (r.GetString(0), r.GetString(1), r.GetString(2), r.GetStringOrNull(3), r.GetInt64(4), r.GetStringOrNull(5), r.GetStringOrNull(6)),
+                    """, r => (r.GetString(0), r.GetString(1), r.GetString(2), r.GetStringOrNull(3), r.GetInt64(4), r.GetStringOrNull(5), r.GetStringOrNull(6), r.GetStringOrNull(7)),
                     ("$f", row.From), ("$t", row.To), ("$p", row.ScopeKind == "person" ? row.ScopeId : null));
             if (rows.Count == 0) return new List<DigestFactDto>();
             long now = Context.Clock.NowMs;
-            var kept = rows.Where(f => MinorGuard.AllowsAttribute(f.Attribute, Context.Policy.BandOf(f.Person, now)) && SensitiveTraits.AllowsAssertion(f.Attribute, f.Source, f.Modality)).Take(40).ToList();
+            var off = AnalysisOff.Load(Context.Stores);
+            var kept = rows.Where(f => !off.Person(f.Person) && !off.Person(f.Object) && MinorGuard.AllowsAttribute(f.Attribute, Context.Policy.BandOf(f.Person, now)) && SensitiveTraits.AllowsAssertion(f.Attribute, f.Source, f.Modality)).Take(40).ToList();
             Dictionary<string, string?> people;
             using (var corpus = Context.Stores.Corpus.OpenRead())
                 people = corpus.QueryIn(null, "SELECT person_id, display_name FROM persons WHERE person_id IN ({keys})", kept.Select(f => f.Person).Distinct(StringComparer.Ordinal).ToList(),
                     r => (r.GetString(0), r.GetStringOrNull(1))).ToDictionary(x => x.Item1, x => x.Item2, StringComparer.Ordinal);
-            return kept.Select(f => new DigestFactDto(f.Id, f.Person, people.GetValueOrDefault(f.Person), f.Attribute, f.Value, f.At)).ToList();
+            return kept.Select(f => new DigestFactDto(f.Id, f.Person, people.GetValueOrDefault(f.Person), f.Attribute, f.Value, f.At, f.Object)).ToList();
         }
 
         // ── scheduled digests (X52) ──────────────────────────────────────────────
@@ -429,6 +536,7 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Briefs
         {
             var ct = job.Cancellation;
             long now = Context.Clock.NowMs;
+            int closed = await CloseAbandonedDigestsAsync(ct).ConfigureAwait(false);
             Dictionary<string, long> runs;
             using (var c = Context.Stores.Intel.OpenRead())
                 runs = c.Query(null, "SELECT subscription_id, last_run_ms FROM brief_runs", r => (r.GetString(0), r.GetInt64(1))).ToDictionary(x => x.Item1, x => x.Item2, StringComparer.Ordinal);
@@ -468,7 +576,7 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Briefs
                 }
                 await MarkRunAsync(d.Id, now, ct).ConfigureAwait(false);
             }
-            return Json(new { due = due.Count, queued, refused });
+            return Json(new { due = due.Count, queued, refused, closed });
         }
 
         private Task MarkRunAsync(string id, long now, CancellationToken ct) =>

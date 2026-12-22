@@ -149,7 +149,7 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Classification
             // The outbox is a short-lived queue: a consumer more than a week behind rebuilds from the label sets instead.
             await Context.Stores.Intel.WriteAsync((c, tx) => c.Exec(tx, "DELETE FROM classify_outbox WHERE at_ms < $cut",
                 ("$cut", Context.Clock.NowMs - 7 * 86_400_000L)), ct).ConfigureAwait(false);
-            await RefreshHealthAsync(ct).ConfigureAwait(false);
+            await RefreshHealthIfStaleAsync(ct).ConfigureAwait(false);
             return System.Text.Json.JsonSerializer.Serialize(new { cursor, maxSeq, processed, embedded, labelled, caughtUp = cursor >= maxSeq });
         }
 
@@ -290,7 +290,11 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Classification
             return (stale.Count, labelled);
         }
 
-        /// <summary>Computes and writes the packed labels of <paramref name="ids"/> under each label set. Returns rows written.</summary>
+        /// <summary>
+        /// Computes and writes the packed labels of <paramref name="ids"/> under each label set. Returns rows written. Only the
+        /// labels that are served, those of the active set, are announced in the outbox and may ask for an adjudication: a set
+        /// that is being built is announced when it is activated (<see cref="AnnounceAsync"/>).
+        /// </summary>
         internal async Task<int> LabelAsync(IReadOnlyList<string> ids, IReadOnlyList<Labelset> labelsets, DrainContext dc, CancellationToken ct)
         {
             if (ids.Count == 0 || labelsets.Count == 0) return 0;
@@ -350,7 +354,7 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Classification
 
             long now = Context.Clock.NowMs;
             var adjudicate = new HashSet<string>(StringComparer.Ordinal);
-            int adjudicationSet = labelsets.FirstOrDefault(l => l.State == "active")?.Id ?? labelsets[0].Id;
+            int? adjudicationSet = ActiveLabelset();
             var writes = new List<(string Id, int Labelset, int Version, string Hash, string Codes, string? Gate, long Seq, IReadOnlyList<FusedLabel> Details, string? Lang)>();
             foreach (var m in rows)
             {
@@ -399,9 +403,12 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Classification
                 }
             }
             if (writes.Count == 0) return 0;
-            int priorSet = labelsets.FirstOrDefault(l => l.State == "active")?.Id ?? labelsets[0].Id;
             await Context.Stores.Intel.WriteAsync((c, tx) =>
             {
+                // Read here and not taken from the caller: it may hold only the set being built, and which set is active can have changed since.
+                long? active = c.Scalar<long?>(tx, "SELECT labelset FROM classify_labelsets WHERE state='active' ORDER BY labelset DESC LIMIT 1");
+                // The language prior counts the active set's answers; before there is one, those of the first set being built.
+                long? priorSet = active ?? c.Scalar<long?>(tx, "SELECT labelset FROM classify_labelsets WHERE state='building' ORDER BY labelset DESC LIMIT 1");
                 using var read = new PreparedStatement(c, tx, "SELECT codes FROM classify_message WHERE message_id=$m AND labelset=$l", "$m", "$l");
                 using var put = new PreparedStatement(c, tx, """
                     INSERT INTO classify_message(message_id, labelset, item_version, text_hash, codes, gate, as_of_ms, source_seq) VALUES($m,$l,$v,$h,$c,$g,$a,$s)
@@ -434,9 +441,9 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Classification
                         }
                     }
                     put.Run(w.Id, w.Labelset, w.Version, w.Hash, w.Codes, w.Gate, now, w.Seq);
-                    if (w.Labelset == priorSet) outbox.Run(w.Id, w.Labelset, now);
+                    if (w.Labelset == active) outbox.Run(w.Id, w.Labelset, now);
                     foreach (var f in w.Details)
-                        detail.Run(w.Id, w.Version, f.Task, f.Label ?? f.TopLabel, f.Probability, f.Abstained ? 1 : 0, LabelCodec.SignalsJson(f.Votes), $"a2.ls{w.Labelset}", now, w.Seq);
+                        detail.Run(w.Id, w.Version, f.Task, f.Label ?? f.TopLabel, f.Probability, f.Abstained ? 1 : 0, LabelCodec.SignalsJson(f.Votes), DetailVersion(w.Labelset), now, w.Seq);
                 }
             }, ct).ConfigureAwait(false);
             if (adjudicate.Count > 0) await EnqueueAdjudicationAsync(adjudicate, ct).ConfigureAwait(false);

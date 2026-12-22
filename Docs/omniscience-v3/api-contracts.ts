@@ -531,6 +531,7 @@ export interface DigestFactDto {
   attribute: string;
   value?: string | null;
   recordedAtMs: number;
+  objectPersonId?: string | null;
 }
 
 export interface DigestPageDto {
@@ -2735,6 +2736,7 @@ export interface RestoreDto {
   folder: string;
   files: string[];
   note: string;
+  jobId?: number | null;
 }
 
 export interface RetentionDto {

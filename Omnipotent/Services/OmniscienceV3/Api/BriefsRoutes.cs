@@ -54,13 +54,14 @@ namespace Omnipotent.Services.OmniscienceV3.Api
             await Get("digests", OmnisciencePerms.MessagesRead, req =>
             {
                 var q = ApiQuery.Of(req);
-                return ApiResponses.OkAsync(req, Guard(() => Briefs.Digests(q.Str("scopeKind", 16)?.ToLowerInvariant(), q.Str("scopeId", 200), q.Str("cursor", 200), q.Int("limit", 20, 1, 100))));
+                return ApiResponses.OkAsync(req, Guard(() => Briefs.Digests(q.Str("scopeKind", 16)?.ToLowerInvariant(), q.Str("scopeId", 200), q.Str("cursor", 200), q.Int("limit", 20, 1, 100),
+                    withFacts: req.Can(OmnisciencePerms.PersonsRead))));
             }, ct).ConfigureAwait(false);
 
             await Get("digests/item", OmnisciencePerms.MessagesRead, req =>
             {
                 string id = ApiQuery.Of(req).Required("id", 80);
-                return ApiResponses.OkAsync(req, Briefs.Digest(id) ?? throw ApiException.NotFound($"No digest '{id}'."));
+                return ApiResponses.OkAsync(req, Guard(() => Briefs.Digest(id, withFacts: req.Can(OmnisciencePerms.PersonsRead))) ?? throw ApiException.NotFound($"No digest '{id}'."));
             }, ct).ConfigureAwait(false);
 
             await Post("digests/run", OmnisciencePerms.AnalysisRun, async req =>

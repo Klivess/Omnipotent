@@ -183,8 +183,12 @@ Module id `briefs`, code in `Modules/Briefs/`. Tables `brief_digests`, `brief_pe
   `briefs.digest.max_days`. A period with no messages is "nothing new" and costs no model call. Normally two calls:
   one over the conversations, one that merges their points into server points and the overall points. A server with one
   active channel has that channel's points. `newFacts` lists assertions recorded in the period (person and `all` scopes),
-  with the dossier's filters (none beyond analysis-off). A digest that cannot be written ends as `failed`
-  with the reason (three attempts), never as "running" for ever.
+  with the dossier's filters (none beyond analysis-off); a caller without `persons.read` gets it empty. A digest that
+  cannot be written ends as `failed` with the reason (three attempts), and so does one whose job was stopped or died,
+  never as "running" for ever. The policy is asked again when a digest is read: one about a person whose analysis is off
+  now is refused, and facts about such a person are left out.
+- **Forgetting:** `brief_digest_sources` lists whose messages, which conversations and whose facts each digest holds, so
+  a forget opens only the digests the person is in, and takes out their points and their facts.
 - **Scheduled (X52):** a daily catch-up at `briefs.digest.daily_at` (07:30 in Klives's zone; empty switches it off) and
   subscriptions (daily or weekly at HH:mm). A tick every five minutes runs what came due since its last run; a missed
   occurrence runs once, late. A scheduled digest covers what happened since its previous run, or since Klives last looked
@@ -204,7 +208,7 @@ Module id `briefs`, code in `Modules/Briefs/`. Tables `brief_digests`, `brief_pe
 `POST digests/seen`, `GET digests/subscriptions`, `POST digests/subscriptions/save|delete`, `GET briefs/person`,
 `POST briefs/person` (202). Reading needs `messages.read` (digests) or `persons.read` (briefs); asking for one needs
 `analysis.run`; subscriptions need `alerts.manage`. The finished item is also read model `briefs.digest` (key `all`,
-`guild:<id>`, `conversation:<id>`, `person:<id>`) and `briefs.person` (key: person id), announced on the live stream.
+`guild:<id>`, `conversation:<id>`, `person:<id>`; without `newFacts`) and `briefs.person` (key: person id), announced on the live stream.
 
 ## Transforms without a model (X20–X22, X28, X29, X34, X37–X40)
 Module id `transforms`, code in `Modules/Transforms/`. No jobs and no intel tables: the tactics read the corpus, the
@@ -551,7 +555,8 @@ or altered file fails to open). The plain copy is deleted. The key is 256 random
 service account. `export-key` wraps it with a passphrase of at least 12 characters (PBKDF2-SHA256, 600,000 rounds) for
 another machine; `import-key` installs it there and refuses to replace a different key. `restore` decrypts into a folder
 beside the backup and checks the recorded hash and SQLite's integrity check; it never swaps the live files (that is done
-by hand with the service stopped). The newest `datacontrols.backup.keep` (7) are kept, so erased data ages out of the
+by hand with the service stopped). It runs as a job (`datacontrols/restore`): the route answers 202 with the folder and
+`jobId`, and `jobs/get` says how far it is and how it ended. The newest `datacontrols.backup.keep` (7) are kept, so erased data ages out of the
 backups; the erase preview says so.
 
 **Export** (`POST data/export/person`, answers with the file): accounts and their names over time, the facts recorded,

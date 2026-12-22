@@ -105,7 +105,8 @@ namespace Omnipotent.Services.OmniscienceV3.Api
             await Post("data/backups/restore", OmniscienceV3Perms.EngineManage, async req =>
             {
                 var body = ApiBody.Read<BackupRestoreRequest>(req);
-                await ApiResponses.OkAsync(req, await GuardAsync(() => Module.RestoreAsync(body.BackupId ?? "", host.Stopping)).ConfigureAwait(false)).ConfigureAwait(false);
+                // Decrypting and checking a corpus takes many minutes: longer than a request may, so it is a job.
+                await ApiResponses.OkAsync(req, await GuardAsync(() => Module.RequestRestoreAsync(body.BackupId ?? "", host.Stopping)).ConfigureAwait(false), HttpStatusCode.Accepted).ConfigureAwait(false);
             }, ct).ConfigureAwait(false);
 
             await Post("data/backups/export-key", OmniscienceV3Perms.EngineManage, req =>

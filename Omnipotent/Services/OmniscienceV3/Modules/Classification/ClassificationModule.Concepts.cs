@@ -41,10 +41,6 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Classification
 
         internal sealed record ConceptJudgement(string MessageId, bool Match, double Confidence);
 
-        /// <summary>The former sensitive-trait policy check. Removed: every concept is allowed.</summary>
-        internal Task<string?> SensitiveConceptAsync(string name, string? description, IReadOnlyList<string> examples, CancellationToken ct) =>
-            Task.FromResult<string?>(null);
-
         internal async Task<List<ConceptJudgement>> JudgeConceptAsync(string conceptId, string name, string? description, IReadOnlyList<string> positives,
             IReadOnlyList<string> negatives, IReadOnlyList<CandidateText> candidates, long? jobId, CancellationToken ct)
         {
@@ -292,8 +288,8 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Classification
     /// <summary>
     /// X19 "Teach a concept": ~20 labelled example messages or a description → a house classifier → applied corpus-wide →
     /// a new filterable dimension (plan X-catalogue; A2 #4 "distilled house models … their uncertain cases go back to the LLM").
+    /// Every concept is allowed, special-category ones (health, religion, ...) included.
     /// <list type="number">
-    /// <item>Policy: the concept is checked by the LLM against the special categories; one aimed at them is refused.</item>
     /// <item>Seed: given examples; with a description, the 300 messages nearest to it plus 100 random ones are candidates.</item>
     /// <item>Label: the LLM judges the candidates against the definition and the given examples (few-shot).</item>
     /// <item>Train: a binary head on the shared embedding; the threshold keeps precision ≥ 0.8 where possible.</item>
@@ -369,10 +365,6 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Classification
                     r => (r.GetString(0), r.GetStringOrNull(1) ?? "")).ToDictionary(x => x.Item1, x => x.Item2, StringComparer.Ordinal);
                 return Task.FromResult(rows);
             }).ConfigureAwait(false);
-
-            string? refusal = await context.StageAsync("policy", ct => module.SensitiveConceptAsync(name, description,
-                positives.Where(texts.ContainsKey).Select(p => texts[p]).ToList(), ct)).ConfigureAwait(false);
-            if (refusal != null) throw new TacticRefusedException(refusal);
 
             // Seed candidates from the description (nearest by meaning, plus random background).
             var candidates = await context.StageAsync("candidates", async ct =>

@@ -21,7 +21,7 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Briefs
     /// are kept. A period with nothing in it says so without asking the model. Text never contains "yesterday" or "last
     /// week": points carry message ids and instants, and the page words them relative to when it is read.
     /// </summary>
-    public sealed partial class BriefsModule : IntelModuleBase
+    public sealed partial class BriefsModule : IntelModuleBase, IReadModelServingFilter
     {
         private readonly Func<ITranslations?>? translations;
 
@@ -61,7 +61,7 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Briefs
             },
             ReadModels = new[]
             {
-                new ReadModelDescriptor(DigestModel, "Latest digest of a scope", "omniscience.messages.read", 1, 86_400_000, "The newest finished digest of a scope (key: all, guild:<id>, conversation:<id>, person:<id>)."),
+                new ReadModelDescriptor(DigestModel, "Latest digest of a scope", "omniscience.messages.read", 1, 86_400_000, "The newest finished digest of a scope (key: all, guild:<id>, conversation:<id>, person:<id>). Without the new facts about people: digests/item has them for callers with persons.read."),
                 new ReadModelDescriptor(PersonModel, "Person brief", "omniscience.persons.read", 1, 86_400_000, "The newest brief of a person."),
             },
         };
@@ -105,6 +105,18 @@ CREATE TABLE brief_runs(
   last_run_ms INTEGER NOT NULL
 );
 """),
+            // Whose words and facts each digest holds, so that forgetting someone opens only the digests they are in. Digests
+            // written before this are read once, by the next forget, and are listed from then on (sources_known).
+            new Migration(ModuleId, 2, "digest sources", """
+ALTER TABLE brief_digests ADD COLUMN sources_known INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE brief_digest_sources(
+  digest_id TEXT NOT NULL,
+  source_kind TEXT NOT NULL,
+  source_ref TEXT NOT NULL,
+  PRIMARY KEY(digest_id, source_kind, source_ref)
+) WITHOUT ROWID;
+CREATE INDEX ix_brief_digest_sources_ref ON brief_digest_sources(source_kind, source_ref);
+"""),
         };
 
         internal ModuleContext Ctx => Context;
@@ -133,36 +145,160 @@ CREATE TABLE brief_runs(
         /// <summary>
         /// A person was forgotten, or analysis was switched off for them: their brief and the digests about them go, and from
         /// every other digest every point that cites a message which no longer exists or which they wrote (a point about what
-        /// they said is their data too).
+        /// they said is their data too), and every fact about them or naming them ("sibling of …").
         /// </summary>
         private async Task<string?> ForgetAsync(JobContext job)
         {
             var ct = job.Cancellation;
             string person = job.Job.SubjectId ?? throw new JobFailureException(ErrorClass.Permanent, "Forget job without a person.");
-            List<(string Id, string Kind, string? Scope, string Body)> digests;
-            using (var c = Context.Stores.Intel.OpenRead())
-                digests = c.Query(null, "SELECT digest_id, scope_kind, scope_id, body_json FROM brief_digests WHERE body_json IS NOT NULL", r => (r.GetString(0), r.GetString(1), r.GetStringOrNull(2), r.GetString(3)));
-            static IEnumerable<string> Cited(System.Text.Json.Nodes.JsonNode? node)
-            {
-                if (node is System.Text.Json.Nodes.JsonObject o)
-                    foreach (var (name, value) in o)
-                    {
-                        if (name is "refs" or "notable" && value is System.Text.Json.Nodes.JsonArray ids)
-                            foreach (var id in ids)
-                                if (id is System.Text.Json.Nodes.JsonValue v && v.TryGetValue<string>(out var s)) yield return s;
-                        foreach (string s in Cited(value)) yield return s;
-                    }
-                else if (node is System.Text.Json.Nodes.JsonArray a)
-                    foreach (var item in a)
-                        foreach (string s in Cited(item)) yield return s;
-            }
-            var parsed = digests.Select(d => (d.Id, d.Kind, d.Scope, Node: System.Text.Json.Nodes.JsonNode.Parse(d.Body))).ToList();
-            var cited = parsed.SelectMany(d => Cited(d.Node)).Distinct(StringComparer.Ordinal).ToList();
-            HashSet<string> exists;
             var off = AnalysisOff.Load(Context.Stores);
+            var affected = AffectedDigests(person, off);
+            int removed = await Context.Stores.Intel.WriteAsync((c, tx) =>
+            {
+                int n = c.Exec(tx, "DELETE FROM brief_person WHERE person_id=$p", ("$p", person));
+                c.Exec(tx, "DELETE FROM brief_digest_sources WHERE digest_id IN (SELECT digest_id FROM brief_digests WHERE scope_kind='person' AND scope_id=$p)", ("$p", person));
+                return n + c.Exec(tx, "DELETE FROM brief_digests WHERE scope_kind='person' AND scope_id=$p", ("$p", person));
+            }, ct).ConfigureAwait(false);
+            await Context.ReadModels.DeleteAsync(PersonModel, person, ct).ConfigureAwait(false);
+            await Context.ReadModels.DeleteAsync(DigestModel, ScopeKey("person", person), ct).ConfigureAwait(false);
+            int rewritten = 0;
+            foreach (var page in affected.Chunk(50))
+            {
+                ct.ThrowIfCancellationRequested();
+                rewritten += await ScrubDigestsAsync(page, person, off, ct).ConfigureAwait(false);
+                await job.ReportProgressAsync(new { stage = "digests", rewritten, affected = affected.Count }).ConfigureAwait(false);
+            }
+            await Context.Stores.Operator.WriteAsync((c, tx) => c.Exec(tx, "DELETE FROM last_seen WHERE scope=$s", ("$s", ScopeKey("person", person))), ct).ConfigureAwait(false);
+            return Json(new { removed = removed + rewritten, rewritten });
+        }
+
+        private const string AuthorSource = "author", ConversationSource = "conversation", PersonSource = "person";
+
+        /// <summary>What a digest rests on: the authors and conversations of the messages it cites and the people its facts are
+        /// about or name. <c>Complete</c> is false when a cited message is not there any more, so whose it was cannot be said.</summary>
+        private sealed record DigestSources(bool Complete, IReadOnlyCollection<(string Kind, string Ref)> Items);
+
+        /// <summary>The digests that hold something of someone who is gone or off now, and those whose sources are not listed yet.</summary>
+        private List<string> AffectedDigests(string person, AnalysisOffSet off)
+        {
+            using var c = Context.Stores.Intel.OpenRead();
+            var ids = c.Query(null, "SELECT digest_id FROM brief_digests WHERE body_json IS NOT NULL AND sources_known=0", r => r.GetString(0)).ToHashSet(StringComparer.Ordinal);
+            var sources = c.Query(null, "SELECT DISTINCT source_kind, source_ref FROM brief_digest_sources", r => (Kind: r.GetString(0), Ref: r.GetString(1)));
+            List<string> Of(string kind) => sources.Where(s => s.Kind == kind).Select(s => s.Ref).ToList();
+            List<string> authors = Of(AuthorSource), conversations = Of(ConversationSource), people = Of(PersonSource);
+            HashSet<string> knownAuthors, knownConversations;
             using (var corpus = Context.Stores.Corpus.OpenRead())
-                exists = corpus.QueryIn(null, "SELECT message_id, author_identity_id FROM messages WHERE message_id IN ({keys})", cited, r => (r.GetString(0), r.GetString(1)))
-                    .Where(x => !off.Author(x.Item2)).Select(x => x.Item1).ToHashSet(StringComparer.Ordinal);
+            {
+                knownAuthors = corpus.QueryIn(null, "SELECT identity_id FROM identities WHERE identity_id IN ({keys})", authors, r => r.GetString(0)).ToHashSet(StringComparer.Ordinal);
+                knownConversations = corpus.QueryIn(null, "SELECT conversation_id FROM conversations WHERE conversation_id IN ({keys})", conversations, r => r.GetString(0)).ToHashSet(StringComparer.Ordinal);
+            }
+            var gonePeople = GonePeople(people, person, off);
+            foreach (var (kind, gone) in new[]
+                     {
+                         (AuthorSource, authors.Where(a => !knownAuthors.Contains(a) || off.Author(a)).ToList()),
+                         (ConversationSource, conversations.Where(x => !knownConversations.Contains(x)).ToList()),
+                         (PersonSource, people.Where(gonePeople.Contains).ToList()),
+                     })
+                ids.UnionWith(c.QueryInWith("SELECT digest_id FROM brief_digest_sources WHERE source_kind=$s AND source_ref IN ({keys})", gone, r => r.GetString(0), ("$s", kind)));
+            return ids.OrderBy(i => i, StringComparer.Ordinal).ToList();
+        }
+
+        /// <summary>Which of these people are the one being forgotten (or merged with them), are off, or are not in the archive any more.</summary>
+        private HashSet<string> GonePeople(IReadOnlyCollection<string> people, string forgotten, AnalysisOffSet off)
+        {
+            if (people.Count == 0) return new HashSet<string>(StringComparer.Ordinal);
+            HashSet<string> known;
+            using (var corpus = Context.Stores.Corpus.OpenRead())
+                known = corpus.QueryIn(null, "SELECT person_id FROM persons WHERE person_id IN ({keys})", people, r => r.GetString(0)).ToHashSet(StringComparer.Ordinal);
+            return people.Where(p => p == forgotten || off.Person(p) || !known.Contains(p) || Context.Policy.Canonical(p) == forgotten).ToHashSet(StringComparer.Ordinal);
+        }
+
+        private static IEnumerable<string> Cited(System.Text.Json.Nodes.JsonNode? node)
+        {
+            if (node is System.Text.Json.Nodes.JsonObject o)
+                foreach (var (name, value) in o)
+                {
+                    if (name is "refs" or "notable" && value is System.Text.Json.Nodes.JsonArray ids)
+                        foreach (var id in ids)
+                            if (id is System.Text.Json.Nodes.JsonValue v && v.TryGetValue<string>(out var s)) yield return s;
+                    foreach (string s in Cited(value)) yield return s;
+                }
+            else if (node is System.Text.Json.Nodes.JsonArray a)
+                foreach (var item in a)
+                    foreach (string s in Cited(item)) yield return s;
+        }
+
+        /// <summary>The field of a stored fact that holds the other person it names; absent in digests written before it was kept.</summary>
+        private const string FactObject = "objectPersonId";
+
+        private static string? Text(System.Text.Json.Nodes.JsonObject o, string name) =>
+            o[name] is System.Text.Json.Nodes.JsonValue v && v.TryGetValue<string>(out var s) ? s : null;
+
+        private static IEnumerable<System.Text.Json.Nodes.JsonObject> StoredFacts(System.Text.Json.Nodes.JsonNode? body) =>
+            body?["newFacts"] is System.Text.Json.Nodes.JsonArray facts ? facts.OfType<System.Text.Json.Nodes.JsonObject>() : Array.Empty<System.Text.Json.Nodes.JsonObject>();
+
+        /// <summary>Who a fact is about and the other person it names, when it names one.</summary>
+        private static IEnumerable<string> PeopleOf(System.Text.Json.Nodes.JsonObject fact) => new[] { Text(fact, "personId"), Text(fact, FactObject) }.OfType<string>();
+
+        private static List<string> FactPeople(System.Text.Json.Nodes.JsonNode? body) => StoredFacts(body).SelectMany(PeopleOf).Distinct(StringComparer.Ordinal).ToList();
+
+        /// <summary>The other person each of these assertions names (null: nobody). One that is gone is not in the result: it was
+        /// deleted with someone it was about or named.</summary>
+        private Dictionary<string, string?> FactObjects(IEnumerable<string> assertionIds)
+        {
+            using var c = Context.Stores.Intel.OpenRead();
+            return c.QueryIn(null, "SELECT assertion_id, CASE WHEN object_kind='person' THEN object_id END FROM assertions WHERE assertion_id IN ({keys})", assertionIds.Distinct(StringComparer.Ordinal).ToList(),
+                r => (r.GetString(0), r.GetStringOrNull(1))).ToDictionary(x => x.Item1, x => x.Item2, StringComparer.Ordinal);
+        }
+
+        /// <summary>The cited messages that are still in the archive, with their author and conversation.</summary>
+        private Dictionary<string, (string Author, string Conversation)> CitedMessages(IReadOnlyCollection<string> ids)
+        {
+            using var corpus = Context.Stores.Corpus.OpenRead();
+            return corpus.QueryIn(null, "SELECT message_id, author_identity_id, conversation_id FROM messages WHERE message_id IN ({keys})", ids, r => (r.GetString(0), r.GetString(1), r.GetString(2)))
+                .ToDictionary(x => x.Item1, x => (x.Item2, x.Item3), StringComparer.Ordinal);
+        }
+
+        private DigestSources SourcesOf(System.Text.Json.Nodes.JsonNode? body, Dictionary<string, (string Author, string Conversation)>? messages = null)
+        {
+            var cited = Cited(body).Distinct(StringComparer.Ordinal).ToList();
+            messages ??= CitedMessages(cited);
+            var items = new HashSet<(string, string)>();
+            bool complete = true;
+            foreach (string id in cited)
+            {
+                if (!messages.TryGetValue(id, out var m)) { complete = false; continue; }
+                items.Add((AuthorSource, m.Author));
+                items.Add((ConversationSource, m.Conversation));
+            }
+            foreach (string p in FactPeople(body)) items.Add((PersonSource, p));
+            return new DigestSources(complete, items);
+        }
+
+        private static void PutSources(SqliteConnection c, SqliteTransaction tx, string digestId, DigestSources sources)
+        {
+            c.Exec(tx, "DELETE FROM brief_digest_sources WHERE digest_id=$d", ("$d", digestId));
+            using var put = new PreparedStatement(c, tx, "INSERT INTO brief_digest_sources(digest_id, source_kind, source_ref) VALUES($d,$k,$r)", "$d", "$k", "$r");
+            foreach (var (kind, reference) in sources.Items) put.Run(digestId, kind, reference);
+            c.Exec(tx, "UPDATE brief_digests SET sources_known=$k WHERE digest_id=$d", ("$k", sources.Complete ? 1 : 0), ("$d", digestId));
+        }
+
+        /// <summary>Takes out of these digests what cites a message that is gone or whose author is off, and the facts about or naming people who are; lists their sources again. Returns how many changed.</summary>
+        private async Task<int> ScrubDigestsAsync(IReadOnlyCollection<string> ids, string person, AnalysisOffSet off, CancellationToken ct)
+        {
+            List<(string Id, string Kind, string? Scope, System.Text.Json.Nodes.JsonNode? Node)> digests;
+            using (var c = Context.Stores.Intel.OpenRead())
+                digests = c.QueryIn(null, "SELECT digest_id, scope_kind, scope_id, body_json FROM brief_digests WHERE body_json IS NOT NULL AND digest_id IN ({keys})", ids,
+                    r => (r.GetString(0), r.GetString(1), r.GetStringOrNull(2), System.Text.Json.Nodes.JsonNode.Parse(r.GetString(3))));
+            var messages = CitedMessages(digests.SelectMany(d => Cited(d.Node)).Distinct(StringComparer.Ordinal).ToList());
+            var exists = messages.Where(m => !off.Author(m.Value.Author)).Select(m => m.Key).ToHashSet(StringComparer.Ordinal);
+            // A fact stored without the other person it names gets them from its assertion, so that a later forget finds this digest by them.
+            var incomplete = digests.SelectMany(d => StoredFacts(d.Node).Where(f => !f.ContainsKey(FactObject)).Select(f => (Digest: d.Id, Fact: f, Assertion: Text(f, "assertionId") ?? ""))).ToList();
+            var objects = FactObjects(incomplete.Select(f => f.Assertion));
+            var completed = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var f in incomplete)
+                if (objects.TryGetValue(f.Assertion, out var other)) { f.Fact[FactObject] = other; completed.Add(f.Digest); }
+            var gone = GonePeople(digests.SelectMany(d => FactPeople(d.Node)).Distinct(StringComparer.Ordinal).ToList(), person, off);
             // Removes points (objects with "refs") that cite a message that is gone, and such ids from "notable" lists.
             bool Scrub(System.Text.Json.Nodes.JsonNode? node)
             {
@@ -192,20 +328,28 @@ CREATE TABLE brief_runs(
                 }
                 return changed;
             }
-            var rewritten = parsed.Where(d => !(d.Kind == "person" && d.Scope == person) && Scrub(d.Node)).ToList();
-            int removed = await Context.Stores.Intel.WriteAsync((c, tx) =>
+            // A fact cites no message: it goes with the person it is about and with the one it names. One that is still without
+            // the field has lost its assertion, which only happens with one of the two.
+            bool ScrubFacts(System.Text.Json.Nodes.JsonNode? body)
             {
-                int n = c.Exec(tx, "DELETE FROM brief_person WHERE person_id=$p", ("$p", person));
-                n += c.Exec(tx, "DELETE FROM brief_digests WHERE scope_kind='person' AND scope_id=$p", ("$p", person));
-                foreach (var d in rewritten) n += c.Exec(tx, "UPDATE brief_digests SET body_json=$b WHERE digest_id=$d", ("$b", d.Node!.ToJsonString()), ("$d", d.Id));
-                return n;
+                bool changed = false;
+                if (body?["newFacts"] is System.Text.Json.Nodes.JsonArray facts)
+                    for (int i = facts.Count - 1; i >= 0; i--)
+                        if (facts[i] is System.Text.Json.Nodes.JsonObject fact && (!fact.ContainsKey(FactObject) || PeopleOf(fact).Any(gone.Contains))) { facts.RemoveAt(i); changed = true; }
+                return changed;
+            }
+            var done = digests.Select(d => (d.Id, d.Kind, d.Scope, d.Node, Changed: Scrub(d.Node) | ScrubFacts(d.Node))).Select(d => (d.Id, d.Kind, d.Scope, d.Node, d.Changed, Sources: SourcesOf(d.Node, messages))).ToList();
+            await Context.Stores.Intel.WriteAsync((c, tx) =>
+            {
+                foreach (var d in done)
+                {
+                    if (d.Changed || completed.Contains(d.Id)) c.Exec(tx, "UPDATE brief_digests SET body_json=$b WHERE digest_id=$d", ("$b", d.Node!.ToJsonString()), ("$d", d.Id));
+                    PutSources(c, tx, d.Id, d.Sources);
+                }
             }, ct).ConfigureAwait(false);
-            await Context.ReadModels.DeleteAsync(PersonModel, person, ct).ConfigureAwait(false);
-            await Context.ReadModels.DeleteAsync(DigestModel, ScopeKey("person", person), ct).ConfigureAwait(false);
             // The served copy of a rewritten digest is dropped; the next digest of that scope puts a fresh one.
-            foreach (var d in rewritten) await Context.ReadModels.DeleteAsync(DigestModel, ScopeKey(d.Kind, d.Scope), ct).ConfigureAwait(false);
-            await Context.Stores.Operator.WriteAsync((c, tx) => c.Exec(tx, "DELETE FROM last_seen WHERE scope=$s", ("$s", ScopeKey("person", person))), ct).ConfigureAwait(false);
-            return Json(new { removed, rewritten = rewritten.Count });
+            foreach (var d in done.Where(d => d.Changed)) await Context.ReadModels.DeleteAsync(DigestModel, ScopeKey(d.Kind, d.Scope), ct).ConfigureAwait(false);
+            return done.Count(d => d.Changed);
         }
 
         public override async Task<string?> ExecuteAsync(JobContext job) => job.Job.Kind switch
