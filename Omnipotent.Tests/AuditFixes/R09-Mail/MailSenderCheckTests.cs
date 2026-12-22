@@ -40,7 +40,7 @@ namespace Omnipotent.Tests.AuditFixes.R09_Mail
         public void Dispose()
         {
             try { db.Dispose(); } catch { }
-            SqliteConnection.ClearAllPools();
+            TestSqlitePools.ClearUnder(dir);
             try { Directory.Delete(dir, recursive: true); } catch { }
         }
 

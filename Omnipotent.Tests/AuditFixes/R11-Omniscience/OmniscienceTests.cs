@@ -328,11 +328,19 @@ public sealed class OmniscienceTests : OmniscienceFixture
             cmd.ExecuteNonQuery();
         }
         string own = Path.Combine(mine, "a.db"), other = Path.Combine(beside, "a.db");
-        Touch(own); Touch(own, ";Default Timeout=5"); Touch(other);
-
-        TestSqlitePools.ClearUnder(mine);
-        File.Delete(own);
-        if (OperatingSystem.IsWindows()) Assert.ThrowsAny<IOException>(() => File.Delete(other)); // its pooled connection is still open
+        // Whether the other database's pooled connection is still open shows in its file being held (Windows only). Another
+        // test, or a store it closes, may empty every pool in the process at that moment, so one held file in a few tries is
+        // the proof; if ClearUnder let go of the other database too, no try would find it held.
+        bool leftAlone = false;
+        for (int i = 0; i < 20 && !leftAlone; i++)
+        {
+            Touch(own); Touch(own, ";Default Timeout=5"); Touch(other);
+            TestSqlitePools.ClearUnder(mine);
+            File.Delete(own);
+            try { File.Delete(other); }
+            catch (IOException) { leftAlone = true; }
+        }
+        if (OperatingSystem.IsWindows()) Assert.True(leftAlone, "clearing one folder's pools also closed another folder's database");
         TestSqlitePools.ClearUnder(other);
         Directory.Delete(root, true);
     }

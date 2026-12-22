@@ -73,7 +73,7 @@ public sealed class FrontDoorRequestTests : IAsyncLifetime
     {
         listener.Close();
         await store.ShutdownAsync();
-        SqliteConnection.ClearAllPools();
+        TestSqlitePools.ClearUnder(dir);
         try { File.Delete(owner.CreateProfilePath()); } catch { }
         try { Directory.Delete(dir, true); } catch { }
     }

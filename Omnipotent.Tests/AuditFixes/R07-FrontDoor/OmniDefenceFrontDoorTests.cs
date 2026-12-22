@@ -11,7 +11,7 @@ public sealed class OmniDefenceFrontDoorTests : IDisposable
 
     public void Dispose()
     {
-        SqliteConnection.ClearAllPools();
+        TestSqlitePools.ClearUnder(dbPath);
         foreach (var suffix in new[] { "", "-wal", "-shm" })
         {
             try { File.Delete(dbPath + suffix); } catch { }
@@ -65,7 +65,7 @@ public sealed class OmniDefenceFrontDoorTests : IDisposable
         var mark = await store.QueryAsync($"SELECT value FROM od_settings WHERE key='{OmniDefenceStore.BodyScrubWatermarkKey}'", new());
         Assert.Contains("8", Assert.Single(mark)["value"]!.ToString());
         await store.ShutdownAsync();
-        SqliteConnection.ClearAllPools();
+        TestSqlitePools.ClearUnder(dbPath);
         // Not only out of the rows: out of the files.
         foreach (string file in new[] { dbPath, dbPath + "-wal" }.Where(File.Exists))
         {

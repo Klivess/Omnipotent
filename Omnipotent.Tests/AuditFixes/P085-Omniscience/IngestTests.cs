@@ -110,7 +110,9 @@ public sealed class IngestTests : OmniscienceDbTest
             Assert.Same(client, feed.AttachedClient);
         }
         stop.Cancel();
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => following);
+        // The stop may come during the wait between checks (cancelled) or just after it (the loop ends): both are a stop.
+        try { await following.WaitAsync(TimeSpan.FromSeconds(30)); }
+        catch (OperationCanceledException) { }
         Assert.Null(feed.AttachedClient);
     }
 

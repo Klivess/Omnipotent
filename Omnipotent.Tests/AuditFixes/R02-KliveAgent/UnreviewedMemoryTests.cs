@@ -163,7 +163,7 @@ public class UnreviewedMemoryTests
         var writer = new RagIndexWriter(db);
         await new KliveAgentConnector(writer, _ => { }).RunIncrementalAsync(CancellationToken.None);
         var indexed = writer.GetDocIdsForSource(RagSource.AgentMemories);
-        SqliteConnection.ClearAllPools();
+        TestSqlitePools.ClearUnder(bench.File("rag.db"));
         Assert.Contains($"agentmem:{kept.Id}", indexed);
         Assert.DoesNotContain($"agentmem:{left.Id}", indexed);
     }

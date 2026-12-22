@@ -72,7 +72,7 @@ namespace Omnipotent.Tests.AuditFixes.R03LiveSessions
         public void Dispose()
         {
             db.Dispose();
-            SqliteConnection.ClearAllPools();
+            TestSqlitePools.ClearUnder(dbPath);
             try { File.Delete(dbPath); } catch { }
         }
 
