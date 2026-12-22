@@ -171,40 +171,119 @@ namespace Omnipotent.Services.KliveCloud
             }
         }
 
-        /// <summary>A write-only pass-through that counts what went out (a ZIP's size isn't known up front).</summary>
+        /// <summary>
+        /// A write-only pass-through that counts what went out (a ZIP's size isn't known up front) and
+        /// remembers whether a write to the client failed, which is the only failure that means the
+        /// client left: a source file that can't be read throws an IOException too.
+        /// </summary>
         internal sealed class CountingStream : Stream
         {
             private readonly Stream inner;
             private long written;
+            private int writeFailed;
 
             public CountingStream(Stream inner) => this.inner = inner;
 
             public long BytesWritten => Interlocked.Read(ref written);
+            public bool WriteFailed => Volatile.Read(ref writeFailed) != 0;
             public override bool CanRead => false;
             public override bool CanSeek => false;
             public override bool CanWrite => true;
             public override long Length => throw new NotSupportedException();
             public override long Position { get => BytesWritten; set => throw new NotSupportedException(); }
-            public override void Flush() => inner.Flush();
-            public override Task FlushAsync(CancellationToken cancellationToken) => inner.FlushAsync(cancellationToken);
+            public override void Flush()
+            {
+                try { inner.Flush(); }
+                catch { Volatile.Write(ref writeFailed, 1); throw; }
+            }
+
+            public override async Task FlushAsync(CancellationToken cancellationToken)
+            {
+                try { await inner.FlushAsync(cancellationToken); }
+                catch { Volatile.Write(ref writeFailed, 1); throw; }
+            }
+
             public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
             public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
             public override void SetLength(long value) => throw new NotSupportedException();
 
             public override void Write(byte[] buffer, int offset, int count)
             {
-                inner.Write(buffer, offset, count);
+                try { inner.Write(buffer, offset, count); }
+                catch { Volatile.Write(ref writeFailed, 1); throw; }
                 Interlocked.Add(ref written, count);
             }
 
             public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
             {
-                await inner.WriteAsync(buffer, cancellationToken);
+                try { await inner.WriteAsync(buffer, cancellationToken); }
+                catch { Volatile.Write(ref writeFailed, 1); throw; }
                 Interlocked.Add(ref written, buffer.Length);
             }
 
             public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
                 => WriteAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+        }
+
+        /// <summary>Why an upload was stopped: <see cref="Code"/> for the site, the message for the person.</summary>
+        internal sealed class UploadRefusedException : Exception
+        {
+            public UploadRefusedException(string code, string message) : base(message) => Code = code;
+
+            public string Code { get; }
+        }
+
+        /// <summary>
+        /// A read-only pass-through over an upload body that asks <c>check</c> again, with the total read
+        /// so far, every <c>checkEvery</c> bytes, and stops the upload by throwing the refusal it returns.
+        /// A limit checked only before the body arrives can't stop a body of unknown length.
+        /// </summary>
+        internal sealed class GuardedReadStream : Stream
+        {
+            private readonly Stream inner;
+            private readonly Func<long, UploadRefusedException?> check;
+            private readonly long checkEvery;
+            private long read;
+            private long nextCheck;
+
+            public GuardedReadStream(Stream inner, long checkEvery, Func<long, UploadRefusedException?> check)
+            {
+                this.inner = inner;
+                this.check = check;
+                this.checkEvery = Math.Max(1, checkEvery);
+                nextCheck = this.checkEvery;
+            }
+
+            public long BytesRead => read;
+            public override bool CanRead => true;
+            public override bool CanSeek => false;
+            public override bool CanWrite => false;
+            public override long Length => throw new NotSupportedException();
+            public override long Position { get => read; set => throw new NotSupportedException(); }
+            public override void Flush() { }
+            public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+            public override void SetLength(long value) => throw new NotSupportedException();
+            public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+            public override int Read(byte[] buffer, int offset, int count) => Counted(inner.Read(buffer, offset, count));
+
+            public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+                => Counted(await inner.ReadAsync(buffer, cancellationToken));
+
+            public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+                => ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+            private int Counted(int n)
+            {
+                read += n;
+                if (read >= nextCheck)
+                {
+                    nextCheck = read + checkEvery;
+                    var refusal = check(read);
+                    if (refusal != null) throw refusal;
+                }
+                return n;
+            }
         }
 
         /// <summary>Content-Disposition that survives a non-ASCII name (plain filename for old clients, RFC 5987 filename* for the rest).</summary>
