@@ -90,8 +90,10 @@ namespace Omnipotent.Profiles.Permissions
         public static readonly PermissionDef SchedulerRead = G.Define("scheduler.read", "Scheduler", PermissionTier.Read,
             "View scheduled tasks", "Every task waiting in the time manager.", ProfileRank.Guest);
 
+        // Owner-only: any service's task can be fired, including runs whose own route is owner-only
+        // (Omniscience's nightly analysis, KliveRAG's reindex). See KMProfileManager.WithdrawnRankGrants.
         public static readonly PermissionDef SchedulerRun = G.Define("scheduler.run", "Scheduler", PermissionTier.Manage,
-            "Fire scheduled tasks early", "Run a scheduled task now instead of at its due time.", ProfileRank.Associate,
+            "Fire scheduled tasks early", "Run any service's scheduled task now instead of at its due time.", ProfileRank.Klives,
             implies: new[] { "scheduler.read" });
 
         public static readonly PermissionDef ServicesControl = G.Define("services.control", "Services", PermissionTier.Critical,

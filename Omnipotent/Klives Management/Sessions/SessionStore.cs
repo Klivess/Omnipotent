@@ -148,6 +148,20 @@ namespace Omnipotent.Profiles.Sessions
                 .ToList();
         }
 
+        /// <summary>
+        /// Profiles with a browser session last seen at <paramref name="ip"/> within a session
+        /// lifetime. Ended sessions count: signing in again is needed exactly when they have ended.
+        /// </summary>
+        public IReadOnlyList<string> ProfilesSeenAt(string? ip, DateTime nowUtc)
+        {
+            if (string.IsNullOrEmpty(ip)) return Array.Empty<string>();
+            return byId.Values
+                .Where(s => s.Kind == SessionKind.Browser && string.Equals(s.Ip, ip, StringComparison.Ordinal) && nowUtc - s.LastSeenUtc < Lifetime)
+                .Select(s => s.ProfileId)
+                .Distinct(StringComparer.Ordinal)
+                .ToList();
+        }
+
         public int ActiveCount(string profileId)
         {
             DateTime now = DateTime.UtcNow;
@@ -166,12 +180,15 @@ namespace Omnipotent.Profiles.Sessions
             return true;
         }
 
-        /// <summary>Revokes every live session of a profile, optionally keeping one (the caller's own).</summary>
+        /// <summary>
+        /// Revokes every live sign-in of a profile, optionally keeping one (the caller's own). The
+        /// in-process <see cref="SessionKind.Internal"/> credential is not a sign-in and is kept.
+        /// </summary>
         public int RevokeAll(string profileId, string? revokedById, string reason, string? exceptSessionId = null)
         {
             DateTime now = DateTime.UtcNow;
             var targets = byId.Values
-                .Where(s => s.ProfileId == profileId && s.RevokedUtc == null && s.SessionId != exceptSessionId)
+                .Where(s => s.ProfileId == profileId && s.Kind != SessionKind.Internal && s.RevokedUtc == null && s.SessionId != exceptSessionId)
                 .ToList();
             foreach (var s in targets)
             {
