@@ -27,100 +27,266 @@ namespace Omnipotent.Services.KliveBot_Discord
             name = "KliveBot Discord Bot";
             threadAnteriority = ThreadAnteriority.Standard;
         }
+
+        private static readonly TimeSpan FirstRetryWait = TimeSpan.FromSeconds(30);
+        private static readonly TimeSpan LongestRetryWait = TimeSpan.FromMinutes(10);
+
         protected override async void ServiceMain()
         {
+            // A restart replaces the cancellationToken field, so each run keeps its own token.
+            CancellationToken stop = cancellationToken.Token;
             // TerminateService resets the quit handlers on the next start, so hook ours each run.
             ServiceQuitRequest += () =>
             {
-                var client = Client;
-                if (client != null) client.MessageCreated -= Client_MessageCreated;
+                var current = gatewayClient;
+                if (current != null) current.MessageCreated -= Client_MessageCreated;
             };
-
-            TimeSpan retryWait = TimeSpan.FromSeconds(30);
-            while (!cancellationToken.IsCancellationRequested)
-            {
-                try
-                {
-                    await StartClientAsync();
-                    break;
-                }
-                catch (Exception ex)
-                {
-                    ServiceLogError(ex, $"KliveBot couldn't start; trying again in {retryWait.Humanize()}.");
-                    try { await Task.Delay(retryWait, cancellationToken.Token); }
-                    catch (OperationCanceledException) { return; }
-                    retryWait = TimeSpan.FromTicks(Math.Min(retryWait.Ticks * 2, TimeSpan.FromMinutes(10).Ticks));
-                }
-            }
 
             try
             {
-                await LoadVariables();
+                TimeSpan retryWait = FirstRetryWait;
+                while (true)
+                {
+                    try
+                    {
+                        Task<int> gaveUp = await StartClientAsync(stop);
+                        var connectedFor = Stopwatch.StartNew();
+                        try
+                        {
+                            await LoadVariables();
+                        }
+                        catch (Exception ex)
+                        {
+                            // SendMessageToKlives looks Klives up again when it next needs him.
+                            ServiceLogError(ex, "KliveBot couldn't look Klives up yet; it will try again on the next message to him.");
+                        }
+
+                        int closeCode = await gaveUp.WaitAsync(stop);
+                        if (NeedsNewTokenOrSettings(closeCode)) return;
+                        if (connectedFor.Elapsed > LongestRetryWait) retryWait = FirstRetryWait;
+                        ServiceLog($"KliveBot will reconnect to Discord in {retryWait.Humanize()}.");
+                    }
+                    catch (Exception ex) when (!stop.IsCancellationRequested)
+                    {
+                        ServiceLogError(ex, $"KliveBot couldn't start; trying again in {retryWait.Humanize()}.");
+                    }
+                    await Task.Delay(retryWait, stop);
+                    retryWait = TimeSpan.FromTicks(Math.Min(retryWait.Ticks * 2, LongestRetryWait.Ticks));
+                }
+            }
+            catch (Exception) when (stop.IsCancellationRequested) { }
+        }
+
+        // The one Discord client. A restart keeps it, with the handlers other services attached,
+        // unless the token or the intents setting changed. Client publishes it to those services.
+        private DiscordClient? gatewayClient;
+        private string clientToken = "";
+        private bool clientPrivilegedIntents;
+        private bool clientHasConnected;
+        private CancellationTokenSource clientAbandoned = new();
+        // Its latest ConnectAsync. That loops inside DSharpPlus until Discord answers, outlives a
+        // stopped run and must never run twice at once, so a later run awaits this one instead.
+        private Task? connecting;
+        // Completes with the close code when Discord closes the gateway in a way DSharpPlus does not
+        // reconnect from; it reconnects by itself after every other close.
+        private TaskCompletionSource<int> gatewayGaveUp = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly SemaphoreSlim startLock = new SemaphoreSlim(1, 1);
+
+        /// <summary>Whether DSharpPlus 4.5.2 leaves the gateway closed after this close code.</summary>
+        internal static bool DSharpPlusGivesUpAfter(int closeCode) => closeCode >= 4001 && closeCode < 5000;
+
+        /// <summary>Close codes Discord documents as not worth reconnecting on: authentication failed,
+        /// bad shard or API version, and invalid or disallowed intents.</summary>
+        internal static bool NeedsNewTokenOrSettings(int closeCode) => closeCode is 4004 or (>= 4010 and <= 4014);
+
+        // The session can't be resumed, and only a new client starts a new one.
+        private const int InvalidSequenceCloseCode = 4007;
+
+        /// <summary>Brings the gateway up, whatever state the last run left it in. The returned task
+        /// completes with the close code once the gateway is down for good.</summary>
+        internal async Task<Task<int>> StartClientAsync(CancellationToken stop)
+        {
+            await startLock.WaitAsync(stop);
+            try
+            {
+                string token = clientToken;
+                bool privilegedIntents = clientPrivilegedIntents;
+                try
+                {
+                    (token, privilegedIntents) = await ReadConnectionSettingsAsync();
+                }
+                catch (Exception ex) when (gatewayClient != null)
+                {
+                    ServiceLogError(ex, "KliveBot couldn't re-read its Discord token and settings, so it keeps the ones it has.");
+                }
+                stop.ThrowIfCancellationRequested();
+
+                if (gatewayClient != null && (token != clientToken || privilegedIntents != clientPrivilegedIntents
+                    || (gatewayGaveUp.Task.IsCompleted && gatewayGaveUp.Task.Result == InvalidSequenceCloseCode)))
+                {
+                    if (Client != null)
+                        ServiceLog("KliveBot is replacing its Discord client. Services that were listening through the old one (such as Demiurge's approval buttons) need an Omnipotent restart to hear the new one.");
+                    await DropClientAsync();
+                    stop.ThrowIfCancellationRequested();
+                }
+
+                if (gatewayClient == null) BuildClient(token, privilegedIntents);
+                DiscordClient client = gatewayClient!;
+                client.MessageCreated -= Client_MessageCreated;
+                client.MessageCreated += Client_MessageCreated;
+                if (stop.IsCancellationRequested)
+                {
+                    // Stopped in between: the quit handler may already have run.
+                    client.MessageCreated -= Client_MessageCreated;
+                    stop.ThrowIfCancellationRequested();
+                }
+
+                bool newConnect = connecting == null || (connecting.IsCompleted && gatewayGaveUp.Task.IsCompleted);
+                if (newConnect)
+                {
+                    gatewayGaveUp = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                    connecting = ConnectClientAsync(client);
+                }
+                Task connect = connecting!;
+
+                if (Client != client)
+                {
+                    // A refused token fails within seconds. Publish only after that, so no service
+                    // attaches its handlers to a client about to be thrown away.
+                    await Task.WhenAny(connect, Task.Delay(TimeSpan.FromSeconds(15), stop));
+                    if (!connect.IsFaulted && !stop.IsCancellationRequested) Client = client;
+                }
+
+                try
+                {
+                    await connect.WaitAsync(stop);
+                }
+                catch (Exception) when (connect.IsFaulted)
+                {
+                    // The usual reason is a refused token, so the next try reads the file again.
+                    if (clientHasConnected) connecting = null;
+                    else await DropClientAsync();
+                    throw;
+                }
+                clientHasConnected = true;
+                ServiceLog(newConnect ? "KliveBot connected to Discord!" : "KliveBot is running on its existing Discord connection.");
+                return gatewayGaveUp.Task;
+            }
+            finally
+            {
+                startLock.Release();
+            }
+        }
+
+        internal virtual async Task<(string Token, bool PrivilegedIntents)> ReadConnectionSettingsAsync()
+        {
+            string tokenPath = OmniPaths.GetPath(OmniPaths.GlobalPaths.KliveBotDiscordTokenText);
+            string token = await GetDataHandler().ReadDataFromFile(tokenPath, true);
+            if (string.IsNullOrWhiteSpace(token))
+                throw new InvalidOperationException("KliveBot's Discord token file is empty or missing.");
+            // Privileged intents (message content, members, presences) let Omniscience use
+            // KliveBot as a full sensor. They must ALSO be enabled on the bot in the Discord
+            // developer portal; if they aren't, the gateway closes with code 4014 — flip
+            // this setting to false in that case.
+            return (token.Trim(), await GetBoolOmniSetting("KliveBotPrivilegedIntents", true));
+        }
+
+        internal virtual Task ConnectClientAsync(DiscordClient client) =>
+            client.ConnectAsync(new DiscordActivity("Ran by Omnipotent!", ActivityType.ListeningTo));
+
+        private void BuildClient(string token, bool privilegedIntents)
+        {
+            if (privilegedIntents)
+                ServiceLog("KliveBot requesting ALL intents (incl. privileged). Requires portal toggles; if the connection closes with code 4014, set KliveBotPrivilegedIntents=false and restart KliveBot.");
+            var abandoned = new CancellationTokenSource();
+            DiscordConfiguration connectionConfig = new DiscordConfiguration()
+            {
+                Token = token,
+                ReconnectIndefinitely = true,
+                AutoReconnect = true,
+                MinimumLogLevel = LogLevel.None,
+                Intents = privilegedIntents ? DiscordIntents.All : DiscordIntents.AllUnprivileged,
+                // ConnectAsync takes no cancellation token; this exception type is one it stops on,
+                // so a replaced client that is still trying never opens a second session.
+                WebSocketClientFactory = proxy => abandoned.IsCancellationRequested
+                    ? throw new PlatformNotSupportedException("This KliveBot client has been replaced.")
+                    : DSharpPlus.Net.WebSocket.WebSocketClient.CreateNew(proxy),
+            };
+            var client = new DiscordClient(connectionConfig);
+            var parent = this;
+            var slash = client.UseSlashCommands(new SlashCommandsConfiguration
+            {
+                Services = new ServiceCollection().AddSingleton(parent).BuildServiceProvider()
+            });
+            slash.RegisterCommands<KliveBotDiscordCommands>();
+            ServiceLog("Slash commands registered!");
+            client.SocketClosed += Client_SocketClosed;
+
+            gatewayClient = client;
+            clientToken = token;
+            clientPrivilegedIntents = privilegedIntents;
+            clientHasConnected = false;
+            clientAbandoned = abandoned;
+            connecting = null;
+        }
+
+        private Task Client_SocketClosed(DiscordClient sender, DSharpPlus.EventArgs.SocketCloseEventArgs args)
+        {
+            OnGatewayClosed(sender, args.CloseCode, args.CloseMessage);
+            return Task.CompletedTask;
+        }
+
+        internal void OnGatewayClosed(DiscordClient sender, int closeCode, string closeMessage)
+        {
+            if (sender != gatewayClient || !DSharpPlusGivesUpAfter(closeCode)) return;
+            string advice = closeCode switch
+            {
+                4004 => " Discord refused the token: correct the token file, then restart KliveBot.",
+                4014 => " The bot lacks the privileged intents: enable them in the Discord developer portal or set KliveBotPrivilegedIntents=false, then restart KliveBot.",
+                _ when NeedsNewTokenOrSettings(closeCode) => " KliveBot stays offline until it is restarted.",
+                _ => ""
+            };
+            ServiceLogError($"Discord closed KliveBot's gateway connection with code {closeCode} ({closeMessage}).{advice}");
+            gatewayGaveUp.TrySetResult(closeCode);
+        }
+
+        /// <summary>Unhooks and closes the current client so the next start builds a new one.</summary>
+        private async Task DropClientAsync()
+        {
+            var old = gatewayClient;
+            if (old == null) return;
+            var oldConnect = connecting;
+            clientAbandoned.Cancel();
+            old.MessageCreated -= Client_MessageCreated;
+            old.SocketClosed -= Client_SocketClosed;
+            gatewayClient = null;
+            connecting = null;
+            if (Client == old) Client = null;
+            KlivesMember = null;
+            GuildContainingKlives = null;
+
+            var closing = CloseClientAsync(old, oldConnect);
+            // A connect still waiting for Discord may take hours to notice; it closes in its own time.
+            if (oldConnect == null || oldConnect.IsCompleted)
+                await Task.WhenAny(closing, Task.Delay(TimeSpan.FromSeconds(10)));
+        }
+
+        private async Task CloseClientAsync(DiscordClient old, Task? oldConnect)
+        {
+            try { if (oldConnect != null) await oldConnect; }
+            catch { } // reported by the run that awaited it, or ended by clientAbandoned
+            try
+            {
+                // Dispose disconnects first, and blocks while it does.
+                await Task.Run(old.Dispose);
             }
             catch (Exception ex)
             {
-                // The gateway is up; SendMessageToKlives looks Klives up again when it next needs him.
-                ServiceLogError(ex, "KliveBot couldn't look Klives up yet; it will try again on the next message to him.");
+                ServiceLogError(ex, "KliveBot couldn't close its old Discord client cleanly.");
             }
         }
 
-        // Whether Client has connected once. DSharpPlus keeps a connected client connected
-        // (ReconnectIndefinitely), so a restart reuses it rather than opening a second session.
-        private bool clientConnected;
-
-        private async Task StartClientAsync()
-        {
-            if (Client == null)
-            {
-                string tokenPath = OmniPaths.GetPath(OmniPaths.GlobalPaths.KliveBotDiscordTokenText);
-                string token = await GetDataHandler().ReadDataFromFile(tokenPath, true);
-                if (string.IsNullOrWhiteSpace(token))
-                    throw new InvalidOperationException("KliveBot's Discord token file is empty or missing.");
-                // Privileged intents (message content, members, presences) let Omniscience use
-                // KliveBot as a full sensor. They must ALSO be enabled on the bot in the Discord
-                // developer portal; if they aren't, the gateway closes with code 4014 — flip
-                // this setting to false in that case.
-                bool privilegedIntents = await GetBoolOmniSetting("KliveBotPrivilegedIntents", true);
-                if (privilegedIntents)
-                    ServiceLog("KliveBot requesting ALL intents (incl. privileged). Requires portal toggles; set KliveBotPrivilegedIntents=false if connection fails with code 4014.");
-                DiscordConfiguration connectionConfig = new DiscordConfiguration()
-                {
-                    Token = token.Trim(),
-                    ReconnectIndefinitely = true,
-                    AutoReconnect = true,
-                    MinimumLogLevel = LogLevel.None,
-                    Intents = privilegedIntents ? DiscordIntents.All : DiscordIntents.AllUnprivileged,
-                };
-                var client = new DiscordClient(connectionConfig);
-                var parent = this;
-                var slash = client.UseSlashCommands(new SlashCommandsConfiguration
-                {
-                    Services = new ServiceCollection().AddSingleton(parent).BuildServiceProvider()
-                });
-                slash.RegisterCommands<KliveBotDiscordCommands>();
-                ServiceLog("Slash commands registered!");
-                Client = client;
-            }
-            else
-            {
-                // A restart keeps the one client (and the handlers other services attached to it);
-                // building another left two gateway sessions answering every DM and command.
-                // A new token or intents setting takes effect when Omnipotent restarts.
-                ServiceLog("KliveBot restarting on its existing Discord client.");
-            }
-
-            Client.MessageCreated -= Client_MessageCreated;
-            Client.MessageCreated += Client_MessageCreated;
-
-            if (!clientConnected)
-            {
-                await Client.ConnectAsync(new DiscordActivity("Ran by Omnipotent!", ActivityType.ListeningTo));
-                clientConnected = true;
-                ServiceLog("KliveBot connected to Discord!");
-            }
-        }
-
-        private async Task LoadVariables()
+        internal virtual async Task LoadVariables()
         {
             if (KlivesMember == null)
             {
@@ -356,8 +522,7 @@ namespace Omnipotent.Services.KliveBot_Discord
         {
             try
             {
-                // Use a TaskCompletionSource to avoid busy-waiting
-                await WaitForClientInitializationAsync();
+                await RequireClientAsync();
 
                 if (KlivesMember == null)
                 {
@@ -375,17 +540,17 @@ namespace Omnipotent.Services.KliveBot_Discord
             }
         }
 
-        private async Task WaitForClientInitializationAsync()
+        /// <summary>Waits for the client at startup. Bounded, because without a usable token there is
+        /// none, and callers (crash handling among them) wait on the message.</summary>
+        private async Task RequireClientAsync()
         {
-            while (Client == null)
-            {
-                await Task.Delay(50); // Avoid busy-waiting by yielding control
-            }
+            if (await WaitForClientAsync(TimeSpan.FromMinutes(1)) == null)
+                throw new InvalidOperationException("KliveBot has no Discord client yet; see its earlier log entries.");
         }
 
         /// <summary>
-        /// The client once ServiceMain has built it, or null if it isn't built within
-        /// <paramref name="timeout"/> (token missing, bot crashed). This service counts as started
+        /// The client once ServiceMain has built it and Discord hasn't refused its token, or null if
+        /// that takes longer than <paramref name="timeout"/>. This service counts as started
         /// before its client exists, because ServiceMain still has to read the token and settings,
         /// so a service that subscribes to client events at startup waits here instead of reading
         /// Client, which is null for those first seconds.
@@ -404,7 +569,7 @@ namespace Omnipotent.Services.KliveBot_Discord
         {
             try
             {
-                while (Client == null) { await Task.Delay(100); }
+                await RequireClientAsync();
                 var guildID = await Client.GetGuildAsync(OmniPaths.DiscordServerContainingKlives);
                 var member = await guildID.GetMemberAsync(OmniPaths.KlivesDiscordAccountID);
                 return await member.SendMessageAsync(builder);
@@ -420,7 +585,7 @@ namespace Omnipotent.Services.KliveBot_Discord
         {
             try
             {
-                while (Client == null) { await Task.Delay(100); }
+                await RequireClientAsync();
                 var channel = await Client.GetChannelAsync(channelId);
                 return await channel.SendMessageAsync(builder);
             }
