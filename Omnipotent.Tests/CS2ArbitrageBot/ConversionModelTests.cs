@@ -55,7 +55,7 @@ public class ConversionModelTests
         ConversionModel.ApplySteamBook(candidate, Book("107,100"), Fx, units: 5);
         double askBased = candidate.Coefficient;
         var graph = Enumerable.Range(0, 7).Select(d => new CSFloatWrapper.SalesGraphPoint { DayUtc = Now.Date.AddDays(-d), Count = 1000, AveragePriceCents = 97.5 }).ToList();
-        ConversionModel.ApplySalesGraph(candidate, graph, Fx, new ConversionModel.Options());
+        ConversionModel.ApplySalesGraph(candidate, graph, Fx, new ConversionModel.Options(), Now);
         Assert.True(candidate.VerifiedBySales);
         Assert.Equal(7000, candidate.CSFloatSales7d);
         Assert.InRange(candidate.Coefficient, 0.66, 0.69);

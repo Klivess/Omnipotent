@@ -91,7 +91,11 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
 
                 case RelistVerdict.SoldAndDelivered:
                 {
-                    if (p.ResaleSoldAtUtc == default) p.ResaleSoldAtUtc = nowUtc;
+                    if (p.ResaleSoldAtUtc == default)
+                    {
+                        if (nowUtc > p.RelistExposureUpdatedUtc) ExitManager.AccrueExposure(p, nowUtc);
+                        p.ResaleSoldAtUtc = nowUtc;
+                    }
                     int priceCents = facts.ListingPriceCents is > 0 ? facts.ListingPriceCents.Value : p.CSFloatResalePriceCents;
                     p.CSFloatResalePriceCents = priceCents;
                     double netPounds = ArbitrageMath.CSFloatNetProceedsCents(priceCents, sellerFee) * gbpPerUsd / 100.0;

@@ -73,6 +73,12 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
             }
         }
 
+        /// <summary>
+        /// An empty bucket whose reset time was never reported would stay shut for good (nothing is sent, so no
+        /// response can reopen it): one request is let through this long after the last report instead.
+        /// </summary>
+        public static readonly TimeSpan UnknownResetProbe = TimeSpan.FromMinutes(1);
+
         /// <summary>True when a request can be sent while keeping <paramref name="reserve"/> requests back.</summary>
         public bool CanSpend(string bucket, int reserve = 0)
         {
@@ -81,6 +87,7 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
             {
                 if (!state.Known) return true;
                 if (state.ResetUtc != default && utcNow() >= state.ResetUtc) return true; // window rolled over
+                if (state.ResetUtc == default && utcNow() - state.UpdatedUtc >= UnknownResetProbe) return true;
                 return state.Remaining > reserve;
             }
         }
@@ -92,6 +99,11 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
             lock (state)
             {
                 if (!state.Known || state.Remaining > reserve) return utcNow();
+                if (state.ResetUtc == default)
+                {
+                    DateTime probe = state.UpdatedUtc + UnknownResetProbe;
+                    return probe > utcNow() ? probe : utcNow();
+                }
                 return state.ResetUtc > utcNow() ? state.ResetUtc : utcNow();
             }
         }

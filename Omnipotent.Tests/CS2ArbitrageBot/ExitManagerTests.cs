@@ -34,15 +34,23 @@ internal sealed class FakeExitHost : IExitHost
     /// <summary>What the next Steam listing attempt returns (listed by default).</summary>
     public SteamSellResult SteamResult { get; set; } = SteamSellResult.Ok();
 
-    public Task<SteamSellResult> SellOnSteamAsync(PurchasedListing position, int pricePence)
+    /// <summary>When set, a Steam listing waits on it (plays Klives not having confirmed it in the Steam app yet).</summary>
+    public TaskCompletionSource? SteamConfirmation { get; set; }
+
+    public async Task<SteamSellResult> SellOnSteamAsync(PurchasedListing position, int pricePence)
     {
         Actions.Add(("steam", pricePence));
+        if (SteamConfirmation != null) await SteamConfirmation.Task;
         if (SteamResult.Listed) position.CurrentStrategicStage = StrategicStages.WaitingForMarketSaleOnSteam;
-        return Task.FromResult(SteamResult);
+        return SteamResult;
     }
+
+    /// <summary>When set, listing on CSFloat throws it (a refusal, a rate limit, a lost answer).</summary>
+    public Exception? ListException { get; set; }
 
     public Task<string?> ListOnCSFloatAsync(PurchasedListing position, int priceCents, CancellationToken ct)
     {
+        if (ListException != null) return Task.FromException<string?>(ListException);
         if (!Tradable) return Task.FromResult<string?>(null);
         Actions.Add(("list", priceCents));
         return Task.FromResult<string?>("relist-1");
@@ -71,6 +79,17 @@ internal sealed class FakeExitHost : IExitHost
     {
         Inspections++;
         return Task.FromResult(Relist);
+    }
+
+    /// <summary>Sales handed to the background; the fakes above complete at once, so each has run by the time it returns.</summary>
+    public List<Task> BackgroundSales { get; } = new();
+    public bool SaleClaimFree { get; set; } = true;
+
+    public bool TryStartSale(PurchasedListing position, Func<Task> sale)
+    {
+        if (!SaleClaimFree) return false;
+        BackgroundSales.Add(sale());
+        return true;
     }
 
     public Task SaveAsync(PurchasedListing position) { Saves++; return Task.CompletedTask; }

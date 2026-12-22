@@ -3,6 +3,18 @@ using static Omnipotent.Services.CS2ArbitrageBot.CS2ArbitrageBotLabs.Scanalytics
 
 namespace Omnipotent.Services.CS2ArbitrageBot.Engine
 {
+    /// <summary>The CSFloat inventory could not be read before a relist, so nothing was offered to CSFloat.</summary>
+    public sealed class InventoryUnreadableException : Exception
+    {
+        public InventoryUnreadableException(string message, Exception? inner = null) : base(message, inner) { }
+    }
+
+    /// <summary>The inventory was read and holds no unit that can be the position's, so nothing was offered to CSFloat.</summary>
+    public sealed class UnitNotInInventoryException : Exception
+    {
+        public UnitNotInInventoryException(string message) : base(message) { }
+    }
+
     /// <summary>What the exit manager needs from its owning service. Implemented by CS2ArbitrageBot (and fakes in tests).</summary>
     public interface IExitHost
     {
@@ -17,12 +29,21 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
         string? OwnSteamId { get; }
         /// <summary>Lists the unit on the Steam market (into the buy order), or says what stopped it.</summary>
         Task<SteamSellResult> SellOnSteamAsync(PurchasedListing position, int pricePence);
-        /// <summary>Lists the unit on CSFloat; null when it is not yet tradable in the CSFloat inventory.</summary>
+        /// <summary>
+        /// Lists the unit on CSFloat; null when it is not yet tradable in the CSFloat inventory. Throws
+        /// <see cref="InventoryUnreadableException"/> or <see cref="UnitNotInInventoryException"/> when it stopped before
+        /// offering anything; any other failure is the create-listing call's.
+        /// </summary>
         Task<string?> ListOnCSFloatAsync(PurchasedListing position, int priceCents, CancellationToken ct);
         Task<bool> RepriceOnCSFloatAsync(PurchasedListing position, int priceCents, CancellationToken ct);
         Task DelistFromCSFloatAsync(PurchasedListing position, CancellationToken ct);
         /// <summary>Reads what CSFloat says became of the position's relist and whether its unit is still in the inventory.</summary>
         Task<RelistFacts> InspectRelistAsync(PurchasedListing position, CancellationToken ct);
+        /// <summary>
+        /// Claims the position for a sale and runs <paramref name="sale"/> in the background: until it ends, the sale
+        /// scheduler and the inventory check leave the position alone. False (and nothing runs) when a sale already has it.
+        /// </summary>
+        bool TryStartSale(PurchasedListing position, Func<Task> sale);
         Task SaveAsync(PurchasedListing position);
         Task NotifyAsync(PurchasedListing position, string title, string message);
         Task AlertAsync(string key, string title, string message);
@@ -60,7 +81,7 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
         /// more than the gap to the next-best exit, so an available CSFloat relist is taken instead.
         /// </summary>
         public static readonly TimeSpan SteamOutageRelistAfter = TimeSpan.FromDays(2);
-        /// <summary>Steam's inventory could not be read (rate limit, server error): look again this much later.</summary>
+        /// <summary>The inventory (Steam's, or CSFloat's view of it) could not be read (rate limit, server error): look again this much later.</summary>
         public static readonly TimeSpan SteamInventoryRetry = TimeSpan.FromHours(1);
 
         private readonly IExitHost host;
@@ -145,42 +166,49 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
             int depthBid = signals.Book?.PriceAtBuyDepth(3) ?? 0;
             if (best.Route == ExitRoute.SteamMarket)
             {
-                // Counted before listing, so a sale that crashes mid-way still runs out of attempts; given back below
-                // when what stopped it was an outage rather than the position.
-                DateTime previousAttempt = p.LastSaleAttemptUtc;
-                p.SaleAttempts++;
-                p.LastSaleAttemptUtc = now;
                 p.RecordExitDecision(ExitDecision.From(plan, "sale", "steam", depthBid, anchor));
-                await host.SaveAsync(p);
-                var result = await host.SellOnSteamAsync(p, best.Price);
-                if (result.Listed)
-                {
-                    p.WaitingForSteamLoginSinceUtc = default;
-                    p.LastSaleFailure = "";
-                    await host.SaveAsync(p);
-                    return "steam";
-                }
-                if (!result.CountsAsFailedAttempt)
-                {
-                    p.SaleAttempts--;
-                    p.LastSaleAttemptUtc = previousAttempt;
-                    if (result.Outcome == SteamSellOutcome.LoginUnavailable) return await WaitForSteamLoginAsync(p, now, result.Detail);
-                    p.SaleDeferredUntilUtc = now + (result.Outcome == SteamSellOutcome.NotMarketableYet ? NotTradableRetry : SteamInventoryRetry);
-                    await host.SaveAsync(p);
-                    host.Log($"Sale of {p.ItemMarketHashName} on Steam postponed: {result.Detail}.");
-                    return result.Outcome == SteamSellOutcome.NotMarketableYet ? "not tradable" : "steam unavailable";
-                }
-                p.LastSaleFailure = result.Detail;
-                await host.SaveAsync(p);
-                host.Log($"Selling {p.ItemMarketHashName} on Steam failed ({p.SaleAttempts} of the allowed attempts): {result.Detail}.");
-                return "failed";
+                return await SellOnSteamCountedAsync(p, best.Price, now);
             }
 
-            string? listingId = await host.ListOnCSFloatAsync(p, best.Price, ct);
+            // Counted before listing, like the Steam sale: a listing CSFloat keeps refusing used to be retried every
+            // five minutes for ever, never reaching the attempt limit (so never reported, and never tried on Steam).
+            // Given back below when what stopped it was not the position (not tradable yet, an unreadable inventory, rate limit, the API key).
+            DateTime lastAttempt = p.LastSaleAttemptUtc;
+            p.SaleAttempts++;
+            p.LastSaleAttemptUtc = now;
+            await host.SaveAsync(p);
+            string? listingId;
+            try { listingId = await host.ListOnCSFloatAsync(p, best.Price, ct); }
+            catch (Exception ex) when (ex is CSFloatRateLimitedException or CSFloatAuthException or InventoryUnreadableException)
+            {
+                p.SaleAttempts--;
+                p.LastSaleAttemptUtc = lastAttempt;
+                p.SaleDeferredUntilUtc = ex is CSFloatRateLimitedException limited && limited.RetryAtUtc > now ? limited.RetryAtUtc : now + SteamInventoryRetry;
+                await host.SaveAsync(p);
+                host.Log($"Relisting {p.ItemMarketHashName} on CSFloat postponed: {ex.Message}");
+                return "deferred";
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+            {
+                // CSFloat refused it, or its answer never came and the listing may exist (a second listing of the unit is
+                // refused, so the attempts run out and the position is reported). Either way it counts.
+                // So does an inventory without the unit, where nothing was offered. A 5xx is not a refusal: it may have listed.
+                p.LastSaleFailure = ex switch
+                {
+                    UnitNotInInventoryException => ex.Message,
+                    HttpRequestException { StatusCode: < System.Net.HttpStatusCode.InternalServerError } => "CSFloat refused the relist: " + ex.Message,
+                    _ => "relist outcome unknown (check CSFloat for a listing of it): " + ex.Message,
+                };
+                await host.SaveAsync(p);
+                host.Log($"Relisting {p.ItemMarketHashName} on CSFloat failed ({p.SaleAttempts} of the allowed attempts): {ex.Message}");
+                return "failed";
+            }
             if (listingId == null)
             {
                 // CSFloat still sees the item inside Valve's trade protection (its inventory lags the unlock, or a new
                 // lock appeared). Look again shortly, and don't count it as a failed sale.
+                p.SaleAttempts--;
+                p.LastSaleAttemptUtc = lastAttempt;
                 p.SaleDeferredUntilUtc = now + NotTradableRetry;
                 await host.SaveAsync(p);
                 if (p.PredictedTimeToBeResoldOnSteam != default && now - p.PredictedTimeToBeResoldOnSteam.ToUniversalTime() > TimeSpan.FromDays(1))
@@ -189,8 +217,6 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
                         "A new lock (a trade reversal, or a Steam trade/Market restriction on the account)?");
                 return "not tradable";
             }
-            p.SaleAttempts++;
-            p.LastSaleAttemptUtc = now;
             p.WaitingForSteamLoginSinceUtc = default;
             p.LastSaleFailure = "";
             p.RecordExitDecision(ExitDecision.From(plan, "sale", "relist", depthBid, anchor));
@@ -297,21 +323,13 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
             }
             else
             {
-                await host.DelistFromCSFloatAsync(p, ct);
-                p.CSFloatResaleListingID = "";
-                p.CurrentStrategicStage = StrategicStages.JustRetrieved;
-                p.LastRelistChangeUtc = now;
-                host.ExitSignals.InvalidateCompetition(p.ItemMarketHashName);
-                p.RecordExitDecision(ExitDecision.From(plan, "review", "delist+steam", depthBid, anchor));
-                await host.SaveAsync(p);
-                await host.NotifyAsync(p, "CS2 relist withdrawn — selling on Steam",
-                    $"**{p.ItemMarketHashName}** didn't sell on CSFloat in {(now - p.ListedOnCSFloatAtUtc).TotalDays:F1} days.\n{Explain(plan)}");
-                var sold = await host.SellOnSteamAsync(p, best.Price);
-                if (sold.Listed) return "steam";
-                // Back with the sale scheduler, which handles it like any other sale (an outage waits and never counts).
-                p.LastSaleFailure = sold.Detail;
-                await host.SaveAsync(p);
-                return "failed";
+                // The Steam sale waits for Klives to confirm it in the Steam app (up to a day), so it runs as a claimed
+                // background sale: the review loop moves on to the other relists, and the sale scheduler can't pick the
+                // unit up and sell it a second time while it waits. If the withdrawal fails, the review looks again later.
+                p.NextExitReviewUtc = now + FailedChangeRetry;
+                int price = best.Price;
+                if (!host.TryStartSale(p, () => WithdrawAndSellOnSteamAsync(p, plan, price, depthBid, anchor, now, ct))) return "skip";
+                return "steam";
             }
 
             if (demand != null && p.CSFloatResalePriceCents > 0 && anchor > 0)
@@ -390,6 +408,56 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
                         $"The relist of **{p.ItemMarketHashName}** is {facts.ListingState} on CSFloat and the unit has left the inventory (sold or moved outside the bot).");
                     return "left-inventory";
             }
+        }
+
+        /// <summary>The review's switch to Steam: takes the relist down, then sells the unit like any other Steam sale.</summary>
+        private async Task WithdrawAndSellOnSteamAsync(PurchasedListing p, ExitPlan plan, int pricePence, int depthBid, int anchor, DateTime now, CancellationToken ct)
+        {
+            await host.DelistFromCSFloatAsync(p, ct);
+            p.CSFloatResaleListingID = "";
+            p.CurrentStrategicStage = StrategicStages.JustRetrieved;
+            p.LastRelistChangeUtc = now;
+            host.ExitSignals.InvalidateCompetition(p.ItemMarketHashName);
+            p.RecordExitDecision(ExitDecision.From(plan, "review", "delist+steam", depthBid, anchor));
+            await host.SaveAsync(p);
+            await host.NotifyAsync(p, "CS2 relist withdrawn — selling on Steam",
+                $"**{p.ItemMarketHashName}** didn't sell on CSFloat in {(now - p.ListedOnCSFloatAtUtc).TotalDays:F1} days.\n{Explain(plan)}");
+            // If it isn't listed, the sale scheduler takes it from here like any other sale (an outage waits and never counts).
+            string outcome = await SellOnSteamCountedAsync(p, pricePence, now);
+            host.Log($"Steam sale of the withdrawn relist of {p.ItemMarketHashName}: {outcome}.");
+        }
+
+        /// <summary>Lists the unit on Steam, counting the attempt towards the position's failed-sale limit unless an outage stopped it.</summary>
+        private async Task<string> SellOnSteamCountedAsync(PurchasedListing p, int pricePence, DateTime now)
+        {
+            // Counted before listing, so a sale that crashes mid-way still runs out of attempts; given back below
+            // when what stopped it was an outage rather than the position.
+            DateTime previousAttempt = p.LastSaleAttemptUtc;
+            p.SaleAttempts++;
+            p.LastSaleAttemptUtc = now;
+            await host.SaveAsync(p);
+            var result = await host.SellOnSteamAsync(p, pricePence);
+            if (result.Listed)
+            {
+                p.WaitingForSteamLoginSinceUtc = default;
+                p.LastSaleFailure = "";
+                await host.SaveAsync(p);
+                return "steam";
+            }
+            if (!result.CountsAsFailedAttempt)
+            {
+                p.SaleAttempts--;
+                p.LastSaleAttemptUtc = previousAttempt;
+                if (result.Outcome == SteamSellOutcome.LoginUnavailable) return await WaitForSteamLoginAsync(p, now, result.Detail);
+                p.SaleDeferredUntilUtc = now + (result.Outcome == SteamSellOutcome.NotMarketableYet ? NotTradableRetry : SteamInventoryRetry);
+                await host.SaveAsync(p);
+                host.Log($"Sale of {p.ItemMarketHashName} on Steam postponed: {result.Detail}.");
+                return result.Outcome == SteamSellOutcome.NotMarketableYet ? "not tradable" : "steam unavailable";
+            }
+            p.LastSaleFailure = result.Detail;
+            await host.SaveAsync(p);
+            host.Log($"Selling {p.ItemMarketHashName} on Steam failed ({p.SaleAttempts} of the allowed attempts): {result.Detail}.");
+            return "failed";
         }
 
         private async Task<string> PostponeAsync(PurchasedListing p, DateTime nextReviewUtc, string outcome)
