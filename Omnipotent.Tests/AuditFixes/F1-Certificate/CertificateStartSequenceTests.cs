@@ -22,6 +22,7 @@ public sealed class CertificateStartSequenceTests : IDisposable
     private readonly List<string> everBound = new();
     private bool netshBroken;
     private int orders;
+    private int netshCalls;
     private Func<CertificateInstaller, ApiService, Task<bool>> order = (_, _) => Task.FromResult(false);
 
     private string PfxPath => Path.Combine(dir, "KliveAPI.pfx");
@@ -151,6 +152,39 @@ public sealed class CertificateStartSequenceTests : IDisposable
         Assert.True(await third.CheckCertificateAsync());
         Assert.Equal(1, orders);
         Assert.True(Opens(PfxPath, Legacy)); // still there for a rollback
+    }
+
+    [WindowsDpapiTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_New_Certificate_That_Cannot_Be_Bound_At_Once_Is_Bound_Soon_Without_A_Start(bool fileLocked)
+    {
+        X509Certificate2 old = Issued(20), renewed = Issued(89);
+        WritePfx(PfxPath, Legacy, old);
+        var answered = new TaskCompletionSource();
+        FileStream? scanner = null;
+        order = async (_, api) =>
+        {
+            await answered.Task;
+            api.pfxStore.Save(PfxPath, password => renewed.Export(X509ContentType.Pfx, password)!);
+            if (fileLocked) scanner = new FileStream(Path.Combine(dir, "KliveAPI.machine.pfx"), FileMode.Open, FileAccess.Read, FileShare.None);
+            else lock (gate) netshBroken = true;
+            return true;
+        };
+        await StartAsync();
+        await Until(() => Volatile.Read(ref orders) == 1);
+        await Task.Delay(500); // the loop is asleep until tomorrow, its last check settled
+        int before = Volatile.Read(ref netshCalls);
+
+        answered.SetResult();
+        // The check after the order has run into the fault: one look at :443, or a whole failed bind.
+        await Until(() => Volatile.Read(ref netshCalls) >= before + (fileLocked ? 1 : 5));
+        Assert.Equal(old.Thumbprint, bound);
+        scanner?.Dispose();
+        lock (gate) netshBroken = false;
+
+        await Until(() => bound == renewed.Thumbprint);
+        Assert.Equal(1, orders);
     }
 
     [WindowsDpapiFact]
@@ -284,6 +318,7 @@ public sealed class CertificateStartSequenceTests : IDisposable
     {
         lock (gate)
         {
+            netshCalls++;
             string hash = Regex.Match(arguments, "certhash=(\\w+)").Groups[1].Value;
             if (arguments.StartsWith("http show")) return "Certificate Hash : " + bound?.ToLowerInvariant();
             if (arguments.StartsWith("http delete")) bound = null;

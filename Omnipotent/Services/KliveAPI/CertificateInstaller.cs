@@ -54,7 +54,8 @@ namespace Omnipotent.Services.KliveAPI
         private static int renewalLoopStarted;
         private static int acmeOrderRunning;
         internal static volatile CertificateInstaller? currentInstaller;
-        // Released by a start that finds the loop already running, so it is not left waiting for the daily check.
+        // Released by a start that finds the loop already running, and by an order whose certificate could not
+        // be put on :443 at once, so neither is left waiting for the daily check.
         private static readonly SemaphoreSlim renewalWake = new(0, 1);
 
         // What this class does to Windows and Let's Encrypt, replaceable in tests.
@@ -216,7 +217,7 @@ namespace Omnipotent.Services.KliveAPI
             currentInstaller = this;
             if (Interlocked.Exchange(ref renewalLoopStarted, 1) == 1)
             {
-                try { renewalWake.Release(); } catch (SemaphoreFullException) { }
+                WakeRenewalLoop();
                 return;
             }
             _ = Task.Run(async () =>
@@ -241,10 +242,15 @@ namespace Omnipotent.Services.KliveAPI
                     if (await renewalWake.WaitAsync(wait))
                     {
                         retry = FirstRenewalCheckDelay;
-                        await Task.Delay(FirstRenewalCheckDelay); // the start that asked is still binding
+                        await Task.Delay(FirstRenewalCheckDelay); // a start that asked is still binding
                     }
                 }
             });
+        }
+
+        private static void WakeRenewalLoop()
+        {
+            try { renewalWake.Release(); } catch (SemaphoreFullException) { }
         }
 
         /// <summary>
@@ -305,8 +311,7 @@ namespace Omnipotent.Services.KliveAPI
             {
                 if (await placeOrder())
                 {
-                    // KliveAPI may have restarted, with a new installer, while the order was waiting.
-                    await (currentInstaller ?? this).CheckCertificateAsync();
+                    await ServeNewCertificateAsync();
                 }
                 else
                 {
@@ -321,6 +326,21 @@ namespace Omnipotent.Services.KliveAPI
             {
                 Volatile.Write(ref acmeOrderRunning, 0);
             }
+        }
+
+        private async Task ServeNewCertificateAsync()
+        {
+            bool settled = false;
+            try
+            {
+                // KliveAPI may have restarted, with a new installer, while the order was waiting.
+                settled = await (currentInstaller ?? this).CheckCertificateAsync();
+            }
+            catch (Exception ex)
+            {
+                _ = parent.ServiceLogError(ex, "The new Let's Encrypt certificate is saved but could not be put on :443 yet; trying again shortly.");
+            }
+            if (!settled) WakeRenewalLoop();
         }
 
         internal static bool NeedsRenewal(DateTime? notAfterUtc, DateTime utcNow)
