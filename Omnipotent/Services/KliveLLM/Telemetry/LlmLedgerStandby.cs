@@ -32,6 +32,10 @@ namespace Omnipotent.Services.KliveLLM.Telemetry
         private long lastId;
         private bool fileTrouble;
 
+        /// <summary>What a token without a reported cost or a price counts at, as in <see cref="LlmTelemetry.AssumedPrice"/>.
+        /// For budgets only: the call is still kept, and handed over, as unpriced.</summary>
+        public LlmPriceEntry AssumedPrice { get; set; } = new() { InputPerMTok = 3, OutputPerMTok = 15 };
+
         public LlmLedgerStandby(string directory, Action<string>? log = null)
         {
             this.log = log ?? (_ => { });
@@ -152,7 +156,8 @@ namespace Omnipotent.Services.KliveLLM.Telemetry
                 foreach (string key in since.Keys.ToList()) since[key] = AsOf(since[key], sinceDay, today);
                 sinceDay = today;
             }
-            double cost = record.EstimatedCostUsd ?? record.CostUsd ?? 0;
+            double cost = record.EstimatedCostUsd ?? record.CostUsd
+                ?? AssumedPrice.Cost(record.PromptTokens, record.CachedTokens, record.CacheWriteTokens, record.CompletionTokens);
             long tokens = record.PromptTokens + record.CompletionTokens;
             var at = DateTimeOffset.FromUnixTimeMilliseconds(record.EndedMs).UtcDateTime.Date;
             var spent = AsOf(new LlmUsageSnapshot(cost, cost, tokens, tokens), at, today);

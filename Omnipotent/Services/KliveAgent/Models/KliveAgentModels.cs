@@ -286,6 +286,10 @@ namespace Omnipotent.Services.KliveAgent.Models
         [JsonProperty("executionTimeMs")]
         public long ExecutionTimeMs { get; set; }
 
+        /// <summary>Whether the result may hold text other people wrote (<see cref="KliveAgentOutsideContent.ShowedOutsideText"/>).</summary>
+        [JsonProperty("outsideText", DefaultValueHandling = DefaultValueHandling.Ignore)]
+        public bool OutsideText { get; set; }
+
         /// <summary>How long compiling took, repairs included. Null on records from before 2026-11-11.</summary>
         [JsonProperty("compileMs", NullValueHandling = NullValueHandling.Ignore)]
         public long? CompileMs { get; set; }

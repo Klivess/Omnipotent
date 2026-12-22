@@ -23,11 +23,11 @@ namespace Omnipotent.Services.KliveAgent
         public static readonly TimeSpan LatenessNoteThreshold = TimeSpan.FromMinutes(3);
         private static readonly TimeSpan LoopInterval = TimeSpan.FromSeconds(20);
         private const int MaxActiveTasks = 64;
-        /// <summary>Recurring runs allowed per UTC day across all tasks (OmniSettings; 0 = no limit), shared
-        /// out by <see cref="DailyAllowances"/>. Each run may spend up to the per-run token cap, so this
-        /// bounds what recurring work can cost. One-shot tasks always fire (MaxActiveTasks bounds them).</summary>
+        /// <summary>Recurring runs allowed per UTC day across all tasks (OmniSettings), shared out by
+        /// <see cref="DailyAllowances"/>, for when Klives wants to bound what recurring work can cost. Off (0)
+        /// unless he sets it: standing work is never held by default. One-shot tasks always fire.</summary>
         internal const string RunsPerDaySetting = "KliveAgent_ScheduledRunsPerDay";
-        internal const int DefaultRunsPerDay = 96;
+        internal const int DefaultRunsPerDay = 0;
         /// <summary>When above 0, a new recurring task given no end stops this many days after its first
         /// run (OmniSettings). 0 = it runs until cancelled.</summary>
         internal const string RecurringDaysSetting = "KliveAgent_RecurringTaskDefaultDays";

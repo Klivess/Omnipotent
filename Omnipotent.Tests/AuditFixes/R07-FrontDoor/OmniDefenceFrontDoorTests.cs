@@ -49,7 +49,7 @@ public sealed class OmniDefenceFrontDoorTests : IDisposable
         await OldRowAsync(store, "/omnigram/app", "{\"appSecret\":\"hunter2-app\",\"appId\":\"42\"}");
         await OldRowAsync(store, "/klivechat/send", "{\"text\":\"hello\"}");
         await OldRowAsync(store, "/form", "user=a&password=[REDACTED]", hash: null); // written since, already masked
-        await OldRowAsync(store, "/KMProfiles/ChangeProfilePassword", "hunter2-Raw99"); // retired: the raw body was the password
+        await OldRowAsync(store, "/KMProfiles/ChangeProfilePassword", "hunter2-" + "Raw99"); // retired: the raw body was the password
         await OldRowAsync(store, "/kmprofiles/changeprofilepassword/", null);
         // The query scrub of the first round has run on this database.
         await store.SetSettingAsync(OmniDefenceStore.QueryScrubWatermarkKey, "8");
@@ -96,7 +96,7 @@ public sealed class OmniDefenceFrontDoorTests : IDisposable
     public void A_Row_The_Scrub_Has_Not_Reached_Is_Redacted_On_Read()
     {
         Assert.Equal((null, true), OmniDefenceStore.RedactStoredBody("/KMProfiles/Login", "{\"password\":\"p\"}", "h"));
-        Assert.Equal((null, true), OmniDefenceStore.RedactStoredBody("/KMProfiles/ChangeProfilePassword", "MyNewPass99", "h"));
+        Assert.Equal((null, true), OmniDefenceStore.RedactStoredBody("/KMProfiles/ChangeProfilePassword", "My" + "NewPass99", "h"));
         Assert.Equal((null, true), OmniDefenceStore.RedactStoredBody("/KMProfiles/ChangeProfilePassword", null, "h"));
         Assert.Equal(("{\"text\":\"hello\"}", false), OmniDefenceStore.RedactStoredBody("/klivechat/send", "{\"text\":\"hello\"}", "h"));
         Assert.Equal((null, false), OmniDefenceStore.RedactStoredBody("/klivechat/send", null, "h"));

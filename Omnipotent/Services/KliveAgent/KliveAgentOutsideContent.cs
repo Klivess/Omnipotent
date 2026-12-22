@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Newtonsoft.Json.Linq;
+using Omnipotent.Services.KliveAgent.Models;
 using Omnipotent.Services.Demiurge.Containers;
 using Omnipotent.Services.HostControl;
 using Omnipotent.Services.ServiceTools;
@@ -242,6 +243,21 @@ internal static class KliveAgentOutsideContent
     /// or a memory that was itself saved unreviewed.</summary>
     internal static bool ShowsOutsideText(string? result) =>
         result != null && (result.Contains("<<<outside-", StringComparison.Ordinal) || result.Contains(V2.V2Knowledge.UnreviewedLabel, StringComparison.Ordinal));
+
+    /// <summary>Whether a stored script result put outside text in front of the model, which later turns of its conversation
+    /// are shown again. Results from before <see cref="AgentScriptResult.OutsideText"/> are judged by the script's text.</summary>
+    internal static bool ShowedOutsideText(AgentScriptResult script) => script.OutsideText
+        || ShowsSomething(script) && (ScriptBringsOutsideText(script.Code) || ShowsOutsideText(script.Output));
+
+    /// <summary>Whether a script printed anything, or failed with an error of its own (one that was held or didn't compile never ran).</summary>
+    internal static bool ShowsSomething(AgentScriptResult script) =>
+        !string.IsNullOrWhiteSpace(script.Output) || !string.IsNullOrWhiteSpace(script.ErrorMessage) && script.FailureKind is not ("held" or "compile");
+
+    internal static bool ShowedOutsideText(AgentConversation conversation)
+    {
+        lock (conversation.SyncRoot)
+            return conversation.Messages?.Any(m => m.ScriptResults?.Any(ShowedOutsideText) == true) == true;
+    }
 
     /// <summary>The route that saves a memory as Klives's own, which a run that read outside content doesn't use.</summary>
     internal static bool IsMemoryAddRoute(string? method, string? path) =>

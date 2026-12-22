@@ -303,7 +303,7 @@ internal static class V2Loop
                                 state.OutsideResults.Add(stored.Id);
                                 view = V2Prompt.AsData(view);
                             }
-                            state.Calls.Add(outcome.Script ?? new AgentScriptResult
+                            var shown = outcome.Script ?? new AgentScriptResult
                             {
                                 Code = KliveAgentV2Engine.Describe(name, args),
                                 Output = outcome.Text.Length > 20_000 ? outcome.Text[..20_000] + "…" : outcome.Text,
@@ -311,7 +311,9 @@ internal static class V2Loop
                                 ErrorMessage = outcome.Success ? null : FirstLine(outcome.Text),
                                 ExecutionTimeMs = outcome.ElapsedMs,
                                 FailureKind = outcome.Success ? null : outcome.HeldReason != null ? "held" : "runtime",
-                            });
+                            };
+                            shown.OutsideText = state.OutsideResults.Contains(stored.Id);
+                            state.Calls.Add(shown);
                             if (outcome.Success) anyEvidence = true;
 
                             if (outcome.HeldReason != null)

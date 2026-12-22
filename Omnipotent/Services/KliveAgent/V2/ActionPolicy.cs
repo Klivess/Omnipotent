@@ -44,8 +44,16 @@ internal static class ActionPolicy
     {
         if (route.Excluded != null) return PolicyDecision.RefuseFor(route.Excluded);
         if (TouchesOwnControls(route.Path)) return PolicyDecision.RefuseFor("it changes KliveAgent's own permissions, policy or audit");
-        return ForSafety(route.Safety, route.Id, "deletes or resets data", allowed);
+        return ForSignOff(route.Method, route.Path, allowed) ?? ForSafety(route.Safety, route.Id, "deletes or resets data", allowed);
     }
+
+    /// <summary>For a route that answers something held for Klives; null for any other. An OmniTrader order and KliveAgent's
+    /// own pending actions stay with him whatever the run was asked for: it could propose one and then approve it itself.</summary>
+    internal static PolicyDecision? ForSignOff(string method, string path, ActionKinds allowed) =>
+        !KliveAgentServiceTools.IsSignOffRoute(method, path) ? null
+        : KliveAgentServiceTools.RouteRefusal(method, path) is { } his ? PolicyDecision.RefuseFor(his.TrimEnd('.'))
+        : allowed.HasFlag(ActionKinds.Approve) ? PolicyDecision.Allowed
+        : PolicyDecision.HoldFor($"{method} {path} answers something held for Klives, and the request didn't ask for that (he can ask for it in chat)");
 
     /// <summary>For a typed service op: its tool and op words classify it as a route's path would, and one the
     /// registry marks irreversible is at least a delete. Reads always run.</summary>

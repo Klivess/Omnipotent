@@ -332,18 +332,21 @@ public sealed class AgentAuthorityTests : IDisposable
     }
 
     [Theory]
-    [InlineData("when the export finishes, delete the old backups every Friday", ActionKinds.Delete)]
-    [InlineData("check the export", ActionKinds.None)]
-    public async Task AScriptARunSpawns_SchedulesWithThatRunsPermission(string request, ActionKinds expected)
+    // Klives's own run that read nothing from outside gives a task everything; one that did, what his words name.
+    [InlineData("check the export", "Klives", false, ActionKinds.All)]
+    [InlineData("when the export finishes, delete the old backups every Friday", "Klives", true, ActionKinds.Delete)]
+    [InlineData("check the export", "Klives", true, ActionKinds.None)]
+    [InlineData("delete the old backups", "Sam", false, ActionKinds.None)]
+    public async Task AScriptARunSpawns_SchedulesWithThatRunsPermission(string request, string sender, bool outside, ActionKinds expected)
     {
         var scheduler = new KliveAgentScheduler(null!);
         var agent = Agent(scheduler);
         var tasks = new KliveAgentBackgroundTasks(agent);
         typeof(AgentService).GetProperty(nameof(AgentService.BackgroundTasks))!.SetValue(agent, tasks);
-        var globals = new ScriptGlobals(agent, CancellationToken.None) { Authority = new V2RunAuthority(null, request, "Klives", false, IsKlives, _ => { }) };
+        var globals = new ScriptGlobals(agent, CancellationToken.None) { Authority = new V2RunAuthority(null, request, sender, false, IsKlives, _ => { }), ReadOutside = outside };
         string id = globals.SpawnBackgroundTask("wait for the export", "await ScheduleTask('delete the old backups', 'in 1h');");
         for (int i = 0; i < 300 && scheduler.ListActive().Count == 0; i++) await Task.Delay(100);
-        Assert.Equal(expected, TaskGrants.Of(Assert.Single(scheduler.ListActive())) & ~ActionKinds.Cancel);
+        Assert.Equal(expected, TaskGrants.Of(Assert.Single(scheduler.ListActive())));
         Assert.NotEmpty(id);
     }
 

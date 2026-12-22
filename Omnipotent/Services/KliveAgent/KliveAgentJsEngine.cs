@@ -103,6 +103,7 @@ public sealed class KliveAgentJsSession
     private readonly OperationDeadlineConstraint deadline = new();
     private readonly SemaphoreSlim gate = new(1, 1);
     private readonly SortedSet<string> names = new(StringComparer.Ordinal);
+    private readonly HashSet<string> builtIn, outsideNames = new(StringComparer.Ordinal);
     private bool ran;
 
     public KliveAgentJsSession(ScriptGlobals globals)
@@ -128,6 +129,18 @@ public sealed class KliveAgentJsSession
         engine.SetValue("G", globals);
         engine.SetValue("__host", new KliveAgentJsHost(globals));
         engine.Execute(Prelude, "prelude.js");
+        builtIn = GlobalNames().ToHashSet(StringComparer.Ordinal);
+    }
+
+    private IEnumerable<string> GlobalNames() => engine.Global.GetOwnPropertyKeys().Where(k => k.IsString()).Select(k => k.ToString());
+
+    /// <summary>The last script used a variable an earlier one left holding outside text.</summary>
+    internal bool UsedKeptOutsideText { get; private set; }
+
+    /// <summary>After a script ran in a run that has read outside text: the variables it touched may hold some.</summary>
+    private void KeepOutsideNames(KliveAgentJsScript.Prepared script)
+    {
+        if (globals.HasReadOutside) outsideNames.UnionWith(GlobalNames().Where(n => !builtIn.Contains(n) && script.Uses.Contains(n)));
     }
 
     /// <summary>True once a script has run in this session (so it may hold variables).</summary>
@@ -186,6 +199,7 @@ public sealed class KliveAgentJsSession
     public async Task<AgentScriptResult> ExecuteAsync(string code, TimeSpan? timeout = null)
     {
         code ??= string.Empty;
+        UsedKeptOutsideText = false;
         var budget = timeout ?? KliveAgentJsEngine.DefaultRunBudget;
         var result = new AgentScriptResult { Code = code, ColdStart = !ran };
         var total = Stopwatch.StartNew();
@@ -200,6 +214,7 @@ public sealed class KliveAgentJsSession
             result.FailureKind = failureKind;
             if (error != null) result.ErrorMessage = error;
             result.Output = globals.TakeOutput();
+            result.OutsideText = globals.HasReadOutside && KliveAgentOutsideContent.ShowsSomething(result);
             return result;
         }
 
@@ -215,6 +230,8 @@ public sealed class KliveAgentJsSession
             var prepared = KliveAgentJsScript.Prepare(code);
             result.CompileMs = parse.ElapsedMilliseconds;
             if (prepared.Error != null) return Finish("compile", prepared.Error);
+            UsedKeptOutsideText = outsideNames.Any(n => prepared.Uses.Contains(n) && !prepared.Replaced.Contains(n));
+            if (UsedKeptOutsideText) globals.ReadOutside = true;
 
             var run = Stopwatch.StartNew();
             using var limit = CancellationTokenSource.CreateLinkedTokenSource(stop);
@@ -225,6 +242,7 @@ public sealed class KliveAgentJsSession
                 var value = await engine.EvaluateAsync(prepared.Code, "script.js", limit.Token).ConfigureAwait(false);
                 result.RunMs = run.ElapsedMilliseconds;
                 ran = true;
+                outsideNames.ExceptWith(prepared.Replaced);
                 var newNames = prepared.Names.Where(names.Add).ToList();
                 if (!value.IsUndefined() && !value.IsNull())
                 {
@@ -261,6 +279,7 @@ public sealed class KliveAgentJsSession
             finally
             {
                 deadline.End();
+                KeepOutsideNames(prepared);
             }
         }
         finally
@@ -292,7 +311,9 @@ public sealed class KliveAgentJsSession
 /// </summary>
 internal static class KliveAgentJsScript
 {
-    internal sealed record Prepared(string Code, IReadOnlyList<string> Names, string? Error);
+    /// <param name="Replaced">Of <paramref name="Names"/>, those given a new value before the script uses the old one.</param>
+    /// <param name="Uses">Every name the script mentions.</param>
+    internal sealed record Prepared(string Code, IReadOnlyList<string> Names, string? Error, IReadOnlyList<string> Replaced, IReadOnlySet<string> Uses);
 
     private static readonly ParserOptions ParseOptions = new() { AllowAwaitOutsideFunction = true, AllowReturnOutsideFunction = true };
 
@@ -306,10 +327,12 @@ internal static class KliveAgentJsScript
         catch (ParseErrorException ex)
         {
             return new Prepared("", Array.Empty<string>(),
-                $"SyntaxError at line {ex.LineNumber}:{ex.Column}: {StripPosition(ex.Message)}" + CSharpHint(code));
+                $"SyntaxError at line {ex.LineNumber}:{ex.Column}: {StripPosition(ex.Message)}" + CSharpHint(code), Array.Empty<string>(), new HashSet<string>());
         }
 
         var declared = new List<string>();
+        var replaced = new List<string>();
+        bool Mentions(int start, int end, string name) => Regex.IsMatch(code[start..end], $@"(?<![\w$]){Regex.Escape(name)}(?![\w$])");
         var edits = new List<(int Start, int End, string Text)>();
         var hoisted = new StringBuilder();
         var body = script.Body;
@@ -322,7 +345,10 @@ internal static class KliveAgentJsScript
                     var parts = new List<string>();
                     foreach (var d in declaration.Declarations)
                     {
-                        CollectNames(d.Id, declared);
+                        var names = new List<string>();
+                        CollectNames(d.Id, names);
+                        declared.AddRange(names);
+                        replaced.AddRange(names.Where(n => !Mentions(0, d.Id.Start, n) && !(d.Init is { } value && Mentions(value.Start, value.End, n))));
                         parts.Add($"{code[d.Id.Start..d.Id.End]} = {(d.Init is { } init ? code[init.Start..init.End] : "undefined")}");
                     }
                     edits.Add((declaration.Start, declaration.End, ";(" + string.Join(", ", parts) + ");"));
@@ -351,7 +377,8 @@ internal static class KliveAgentJsScript
         var rewritten = new StringBuilder(code);
         foreach (var (start, end, text) in edits.OrderByDescending(e => e.Start).ThenByDescending(e => e.End))
             rewritten.Remove(start, end - start).Insert(start, text);
-        return new Prepared("(async () => { " + hoisted + rewritten + "\n})()", declared.Distinct().ToList(), null);
+        return new Prepared("(async () => { " + hoisted + rewritten + "\n})()", declared.Distinct().ToList(), null, replaced,
+            script.DescendantNodes().OfType<Identifier>().Select(id => id.Name).ToHashSet(StringComparer.Ordinal));
     }
 
     /// <summary>An assignment or a Log/console call says what it did itself; anything else is worth showing.</summary>

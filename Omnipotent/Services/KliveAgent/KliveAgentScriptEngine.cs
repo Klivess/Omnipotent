@@ -86,7 +86,20 @@ namespace Omnipotent.Services.KliveAgent
 
         /// <summary>Set by v1's brain once text other people may have written has reached the run (it read some, files came
         /// with it, or the request isn't Klives's own): what it saves from then on is marked unreviewed, as v2 does.</summary>
-        internal bool ReadOutside { get; set; }
+        internal bool ReadOutside { get => readOutside || OthersRequest; set => readOutside = value; }
+        private volatile bool readOutside;
+
+        /// <summary>The request isn't Klives's own (v1). Part of <see cref="ReadOutside"/>, which a script's result is not marked by.</summary>
+        internal bool OthersRequest { get; set; }
+
+        /// <summary>Whether the run itself has read outside text, whoever asked for it.</summary>
+        internal bool HasReadOutside => readOutside;
+
+        /// <summary>A script of an earlier turn showed the conversation outside text (v1). For what is saved only: it takes
+        /// nothing from what the run, or a task it schedules, may do.</summary>
+        internal bool EarlierOutside { get; set; }
+
+        internal bool SavesUnreviewed => ReadOutside || EarlierOutside;
 
         /// <summary>Set for v1's scripts: a service or route they reach that carries other people's text sets
         /// <see cref="ReadOutside"/>, whatever way its name was put together. v2 and Stewards judge their scripts themselves.</summary>
@@ -97,7 +110,7 @@ namespace Omnipotent.Services.KliveAgent
             if (MarksOutsideReads && KliveAgentOutsideContent.ServiceCarriesOutsideText(service, member)) ReadOutside = true;
         }
 
-        internal const string SavedUnreviewed = "Saved as unreviewed: this run read outside content or wasn't Klives's own request, so it isn't put in later "
+        internal const string SavedUnreviewed = "Saved as unreviewed: this conversation read outside content or wasn't Klives's own request, so it isn't put in later "
             + "prompts unless Klives adds it to memory himself. recall_memories still finds it.";
 
         /// <summary>
@@ -112,8 +125,9 @@ namespace Omnipotent.Services.KliveAgent
             string verb = (method ?? "GET").Trim().ToUpperInvariant();
             var route = catalog.Route(verb, path)
                         ?? throw new InvalidOperationException($"No route {verb} {path}. Closest: {string.Join(", ", catalog.NearRoutes(path))}.");
-            if (ReadOutside && KliveAgentOutsideContent.IsMemoryAddRoute(verb, path)) throw new InvalidOperationException(KliveAgentOutsideContent.SaveItYourself);
-            var decision = V2.ActionPolicy.ForRoute(route, Authority?.AllowedNow ?? V2.ActionKinds.None);
+            if (SavesUnreviewed && KliveAgentOutsideContent.IsMemoryAddRoute(verb, path)) throw new InvalidOperationException(KliveAgentOutsideContent.SaveItYourself);
+            // No agent run behind it (a Steward's script): sign-off routes stay as reachable as other writes.
+            var decision = V2.ActionPolicy.ForRoute(route, Authority?.PolicyKinds ?? V2.ActionKinds.Approve);
             if (decision.Verdict != V2.PolicyVerdict.Allow)
                 throw new InvalidOperationException(decision.Verdict == V2.PolicyVerdict.Refuse || Authority == null ? $"{route.Id} was not called: {decision.Reason}."
                     : Authority.KlivesWaits ? $"{route.Id} was not called: {decision.Reason}. If the request needs it, make this call with the {Authority.RouteTool} tool instead."
@@ -1234,6 +1248,7 @@ namespace Omnipotent.Services.KliveAgent
         public async Task<string> RunPowerShell(string script, int timeoutSeconds = 120)
         {
             if (string.IsNullOrWhiteSpace(script)) return "Provide a PowerShell script.";
+            if (KliveAgentBrain.ShellHardLine(script, null) is { } refused) return $"Not run: {refused}.";
             var result = await HostShell.RunPowerShellAsync(script, TimeSpan.FromSeconds(Math.Clamp(timeoutSeconds, 1, 900)), ct: CancellationToken);
             return result.Format();
         }
@@ -1246,6 +1261,7 @@ namespace Omnipotent.Services.KliveAgent
         public async Task<string> RunBash(string script, int timeoutSeconds = 120)
         {
             if (string.IsNullOrWhiteSpace(script)) return "Provide a bash script.";
+            if (KliveAgentBrain.ShellHardLine(script, null) is { } refused) return $"Not run: {refused}.";
             var result = await HostShell.RunBashAsync(script, TimeSpan.FromSeconds(Math.Clamp(timeoutSeconds, 1, 900)), ct: CancellationToken);
             return result.Format();
         }
@@ -1343,8 +1359,7 @@ namespace Omnipotent.Services.KliveAgent
         public async Task<string> ScheduleTask(string instruction, string dueAt, string? repeatEvery = null, string? endsAt = null, int? maxFires = null)
         {
             if (agentService.Scheduler == null) return "Scheduler unavailable.";
-            // The task may do later what this run may do, not what its text says or a yes to one call allowed.
-            return await agentService.Scheduler.ScheduleAsync(Authority?.Allowed ?? V2.ActionKinds.None, klivesWroteIt: false,
+            return await agentService.Scheduler.ScheduleAsync(Authority?.TaskGrant(ReadOutside) ?? V2.ActionKinds.None, klivesWroteIt: false,
                 instruction, dueAt, repeatEvery, ConversationId, endsAtText: endsAt, maxFires: maxFires);
         }
 
@@ -1468,7 +1483,7 @@ namespace Omnipotent.Services.KliveAgent
         /// <summary>Spawn a long-running background task with its own script.</summary>
         public string SpawnBackgroundTask(string description, string code)
         {
-            return agentService.BackgroundTasks.SpawnTask(description, code, Authority, ReadOutside);
+            return agentService.BackgroundTasks.SpawnTask(description, code, Authority, ReadOutside, EarlierOutside);
         }
 
         // ── Utilities ──

@@ -58,7 +58,7 @@ namespace Omnipotent.Services.KliveAgent
         internal sealed class SavingRun(ScriptGlobals run) : IDisposable
         {
             private volatile bool over;
-            internal bool Marks => !over && run.ReadOutside;
+            internal bool Marks => !over && run.SavesUnreviewed;
             public void Dispose() => over = true;
         }
 
