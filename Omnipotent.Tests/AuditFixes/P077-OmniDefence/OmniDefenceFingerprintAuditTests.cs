@@ -126,6 +126,67 @@ public sealed class OmniDefenceFingerprintAuditTests : IDisposable
     }
 
     [Fact]
+    public async Task ScoreEarnedAfterTheLapse_BlocksOnceTheClassIsNoLongerHuman()
+    {
+        var (store, tracker) = await NewAsync(Linked("203.0.113.20", 5, Now - 30 * Day, score: 900));
+        var rec = tracker.Get("203.0.113.20")!;
+        rec.Classification = nameof(IpClass.Human);
+        for (int i = 0; i < 50; i++) tracker.RecordOutcome(rec.Ip, RequestOutcome.UnauthRoute);
+        Assert.Equal((250.0, nameof(Status.Watch)), (rec.ThreatScore, rec.Status));
+
+        // Neither a restart nor a class change wipes it.
+        await tracker.PersistAllDirtyAsync();
+        var restarted = new IpThreatTracker(store);
+        await restarted.LoadAsync();
+        rec = restarted.Get("203.0.113.20")!;
+        Assert.Equal(250, rec.ThreatScore);
+        rec.Classification = nameof(IpClass.Scraper);
+        restarted.RecordOutcome(rec.Ip, RequestOutcome.UnauthRoute);
+        Assert.Equal((255.0, nameof(Status.Blocked)), (rec.ThreatScore, rec.Status));
+    }
+
+    [Fact]
+    public async Task ScoreEarnedAfterTheLapse_SurvivesALowerBlockMark()
+    {
+        var (_, tracker) = await NewAsync(Linked("203.0.113.21", 2, Now - 30 * Day));
+        for (int i = 0; i < 20; i++) tracker.RecordOutcome("203.0.113.21", RequestOutcome.UnauthRoute);
+        tracker.AutoBlockScore = 80;
+        Assert.Equal(nameof(Status.Blocked), tracker.ApplyClassDelta("203.0.113.21", 25)!.Status);
+    }
+
+    [Fact]
+    public async Task ClassChange_BeforeAnyRequestSinceTheLapse_AddsNothing()
+    {
+        var (_, tracker) = await NewAsync(Linked("203.0.113.22", 5, Now - 30 * Day, score: 900));
+        Assert.Equal(0, tracker.ApplyClassDelta("203.0.113.22", 40)!.ThreatScore);
+        Assert.Equal(5, tracker.RecordOutcome("203.0.113.22", RequestOutcome.UnauthRoute).ThreatScore);
+    }
+
+    [Fact]
+    public async Task ScoresFromBeforeLinksLapsed_AreDroppedOnce_AndOnlyThose()
+    {
+        IpRecord Used(string ip, long linkSeen, string status = "Normal")
+        {
+            var r = Linked(ip, 5, linkSeen, score: 900);
+            r.LastSeen = Now - 60;
+            r.Status = status;
+            return r;
+        }
+        var unlinked = Rec("203.0.113.33", Now - 60, score: 150);
+        var (store, tracker) = await NewAsync(Used("203.0.113.30", Now - 30 * Day), Used("203.0.113.31", Now - Day),
+            Used("203.0.113.32", Now - 30 * Day, nameof(Status.Blocked)), unlinked);
+        Assert.Equal(new[] { 0.0, 900, 900, 150 }, new[] { 30, 31, 32, 33 }.Select(i => tracker.Get("203.0.113." + i)!.ThreatScore));
+        Assert.Equal(0, (await store.LoadAllIpRecordsMeasuredAsync()).Records.Single(r => r.Ip == "203.0.113.30").ThreatScore);
+
+        // From the second start on, such a row was earned after the lapse; a leftover full IPv6 row still was not.
+        await store.UpsertIpRecordsAsync(new[] { Used("203.0.113.34", Now - 30 * Day), Used("2001:db8:7:8::1", Now - 30 * Day) });
+        var restarted = new IpThreatTracker(store);
+        await restarted.LoadAsync();
+        Assert.Equal(900, restarted.Get("203.0.113.34")!.ThreatScore);
+        Assert.Equal(0, restarted.Get("2001:db8:7:8::")!.ThreatScore);
+    }
+
+    [Fact]
     public async Task CurrentLink_IsStillExempt()
     {
         var (_, tracker) = await NewAsync(Linked("203.0.113.5", 2, Now - Day));
@@ -345,6 +406,85 @@ public sealed class OmniDefenceFingerprintAuditTests : IDisposable
         var fp = engine.Get("2001:db8:1:2::77")!;
         Assert.Equal(5, fp.Requests);
         Assert.Equal("2001:db8:1:2::5", fp.LastAddress);
+    }
+
+    [Fact]
+    public void NetworkFilter_MatchesExactlyTheAddressesOfTheSameNetwork()
+    {
+        // Few values and many zeros, so every way "::" can shorten an address comes up.
+        var random = new Random(7);
+        var addresses = new HashSet<string> { "198.51.100.1", "fe80::1", "fd00::1", "::1" };
+        while (addresses.Count < 4000)
+        {
+            var bytes = new byte[16];
+            bytes[0] = 0x20;
+            bytes[1] = 1;
+            for (int g = 1; g < 8; g++) bytes[g * 2 + 1] = (byte)(random.Next(2) == 0 ? 0 : random.Next(1, g < 4 ? 3 : 20));
+            addresses.Add(new IPAddress(bytes).ToString());
+        }
+        using var conn = new SqliteConnection("Data Source=:memory:");
+        conn.Open();
+        using (var fill = conn.CreateCommand())
+        {
+            fill.CommandText = "CREATE TABLE t (ip TEXT); INSERT INTO t SELECT value FROM json_each($all)";
+            fill.Parameters.AddWithValue("$all", Newtonsoft.Json.JsonConvert.SerializeObject(addresses));
+            fill.ExecuteNonQuery();
+        }
+        var networks = addresses.Where(a => a.StartsWith("2001")).GroupBy(IpThreatTracker.NetworkKey).ToList();
+        Assert.Equal(27, networks.Count);
+        foreach (var network in networks)
+        {
+            foreach (string opened in new[] { network.Key, network.First() })
+            {
+                using var cmd = conn.CreateCommand();
+                var p = new Dictionary<string, object?>();
+                cmd.CommandText = "SELECT ip FROM t WHERE " + IpThreatTracker.NetworkFilterSql(opened, p);
+                foreach (var kv in p) cmd.Parameters.AddWithValue(kv.Key, kv.Value);
+                var found = new List<string>();
+                using var reader = cmd.ExecuteReader();
+                while (reader.Read()) found.Add(reader.GetString(0));
+                Assert.Equal(network.Order(StringComparer.Ordinal), found.Order(StringComparer.Ordinal));
+            }
+        }
+        foreach (string? other in new[] { "198.51.100.1", "::ffff:198.51.100.1", "fe80::1", "fd00::1", "::1", "2001:db8", "x", "", null })
+        {
+            Assert.Null(IpThreatTracker.NetworkFilterSql(other, new Dictionary<string, object?>()));
+        }
+    }
+
+    [Fact]
+    public async Task ANetworksRows_AreFoundByItsKey_FromTheIndex()
+    {
+        var (store, _) = await NewAsync();
+        const string key = "2001:db8:1::"; // the fourth group is 0
+        string[] inside = { "2001:db8:1::5", "2001:db8:1:0:a:b:c:d", key };
+        foreach (string ip in inside.Append("2001:db8:1:1::5"))
+        {
+            await store.InsertRequestAsync(new RequestRow { UtcTimestamp = Now, Ip = ip, Method = "GET", Route = "/x" });
+            await store.InsertAuthEventAsync(new AuthEventRow { UtcTimestamp = Now, Ip = ip, Type = "Login" });
+            await store.InsertIpEventAsync(new IpEventRow { UtcTimestamp = Now, Ip = ip, Kind = "Block" });
+            await store.UpsertDeviceAsync("device", ip, Now, null);
+        }
+        static IEnumerable<string?> Ips(List<Dictionary<string, object?>> rows) => rows.Select(r => r["ip"] as string).Order(StringComparer.Ordinal);
+        var expected = inside.Order(StringComparer.Ordinal);
+
+        var p = new Dictionary<string, object?>();
+        string filter = IpThreatTracker.NetworkFilterSql(key, p)!;
+        foreach (string table in new[] { "requests", "auth_events" })
+        {
+            string sql = $"SELECT * FROM {table} WHERE {filter} ORDER BY utc_ts DESC LIMIT 200";
+            Assert.Equal(expected, Ips(await store.QueryAsync(sql, p)));
+            var plan = (await store.QueryAsync("EXPLAIN QUERY PLAN " + sql, p)).Select(r => (string)r["detail"]!).ToList();
+            Assert.DoesNotContain(plan, d => d.StartsWith("SCAN"));
+        }
+
+        // Opened by the key or by an address from a request row, the network's events and devices show.
+        foreach (string opened in new[] { key, "2001:db8:1::5" })
+        {
+            var (sql, ep) = OmniDefenceRoutes.BuildEventsQuery(new System.Collections.Specialized.NameValueCollection { ["ip"] = opened });
+            Assert.Equal(expected, Ips(await store.QueryAsync(sql, ep)));
+            Assert.Equal(expected, Ips(await OmniDefenceRoutes.DevicesForNetworkAsync(store, opened)));
+        }
     }
 
     [Fact]

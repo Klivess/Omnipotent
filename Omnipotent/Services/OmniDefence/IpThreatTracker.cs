@@ -78,6 +78,46 @@ namespace Omnipotent.Services.OmniDefence
             return new IPAddress(bytes).ToString();
         }
 
+        /// <summary>
+        /// SQL condition matching the <c>ip</c> column against every address of the /64 a public IPv6
+        /// address is judged under, its key included; null for any other address, which has only its
+        /// own rows. Records and IP events are kept under the key, but the request and sign-in logs keep
+        /// each caller's full address, so "ip = $ip" finds none of them for a record opened by its key.
+        /// Ranges on the text, so an index on ip serves them.
+        /// </summary>
+        internal static string? NetworkFilterSql(string? ip, IDictionary<string, object?> parameters)
+        {
+            if (string.IsNullOrEmpty(ip) || !IPAddress.TryParse(NetworkKey(ip), out var network)
+                || network.AddressFamily != AddressFamily.InterNetworkV6 || IpIntelService.IsPrivate(network)) return null;
+            byte[] bytes = network.GetAddressBytes();
+            var groups = new string[4];
+            for (int i = 0; i < 4; i++) groups[i] = ((bytes[i * 2] << 8) | bytes[i * 2 + 1]).ToString("x");
+            if (groups[0] == "0") return null; // ::/16 is not assigned to anyone
+
+            var ranges = new List<string>();
+            void StartingWith(string prefix, string extra = "")
+            {
+                string from = "$net" + ranges.Count, to = from + "End";
+                parameters[from] = prefix;
+                parameters[to] = prefix[..^1] + ";"; // the character after ':'
+                ranges.Add($"(ip >= {from} AND ip < {to}{extra})");
+            }
+            StartingWith(string.Join(':', groups) + ":");
+            // The shortened forms, where "::" stands for zeros that begin inside the network's four groups.
+            if (groups[3] == "0")
+            {
+                int zerosFrom = 3;
+                while (groups[zerosFrom - 1] == "0") zerosFrom--;
+                // Five groups after "a::" leave it only two zeros: the fourth group is then not zero.
+                StartingWith(string.Join(':', groups[..zerosFrom]) + "::", zerosFrom == 1 ? " AND ip NOT GLOB '*::*:*:*:*:*'" : "");
+            }
+            else if (groups[1] == "0" && groups[2] == "0")
+            {
+                StartingWith($"{groups[0]}::{groups[3]}:", " AND ip GLOB '*::*:*:*:*:*'");
+            }
+            return "(" + string.Join(" OR ", ranges) + ")";
+        }
+
         /// <summary>Whether every stored IP record has loaded. Until then only the preloaded gate is known.</summary>
         public bool Loaded => loaded;
 
@@ -122,6 +162,8 @@ namespace Omnipotent.Services.OmniDefence
         public async Task<OmniDefenceStore.ReadCost> LoadAsync()
         {
             var (all, cost) = await store.LoadAllIpRecordsMeasuredAsync();
+            bool exemptScoresDropped = await store.GetSettingAsync(ExemptScoresDroppedKey) != null;
+            long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
             // Rows written when every IPv6 address had its own record fold into their /64's.
             var networks = new Dictionary<string, IpRecord>(StringComparer.OrdinalIgnoreCase);
             var folded = new List<string>();
@@ -134,9 +176,11 @@ namespace Omnipotent.Services.OmniDefence
                     folded.Add(r.Ip);
                     r.Ip = key;
                 }
+                // A row still under a full IPv6 address is as old as those the setting stands for.
+                bool dropped = (renamed || !exemptScoresDropped) && DropScoreFromPermanentLink(r, now);
                 bool shared = networks.TryGetValue(key, out var other);
                 networks[key] = shared ? Fold(other!, r) : r;
-                if (renamed || shared) MarkDirty(key);
+                if (renamed || shared || dropped) MarkDirty(key);
             }
             foreach (var (key, r) in networks) cache[key] = r;
             lock (foldedRows) foldedRows.AddRange(folded);
@@ -144,7 +188,33 @@ namespace Omnipotent.Services.OmniDefence
             // after the file was last written, is judged by its record from here on.
             loaded = true;
             preloadedGate = null;
+            if (!exemptScoresDropped)
+            {
+                try
+                {
+                    // Scores first: a crash between the two only repeats the pass.
+                    await PersistAllDirtyAsync();
+                    await store.SetSettingAsync(ExemptScoresDroppedKey, now.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                }
+                catch { /* the records have loaded and stay flagged for the next flush; a start must not fail over this */ }
+            }
             return cost;
+        }
+
+        /// <summary>od_settings key, set once <see cref="DropScoreFromPermanentLink"/> has run over the stored records.</summary>
+        internal const string ExemptScoresDroppedKey = "permanent_link_scores_dropped";
+
+        /// <summary>
+        /// For records written when a profile link never lapsed: requests kept adding score long after
+        /// the profile was last seen, with the IP exempt all the while, so the date of the last request
+        /// does not show that the score is exempt. Returns true if it dropped one.
+        /// </summary>
+        private static bool DropScoreFromPermanentLink(IpRecord rec, long nowUtc)
+        {
+            if (rec.ThreatScore <= 0 || string.IsNullOrWhiteSpace(rec.AssociatedProfileId) || HasCurrentProfile(rec, nowUtc)) return false;
+            if (rec.Status != nameof(IpStatus.Normal) && rec.Status != nameof(IpStatus.Watch)) return false;
+            rec.ThreatScore = 0;
+            return true;
         }
 
         // Stored rows whose address now belongs to a /64 record; removed by the next EvictIdleAsync,
@@ -418,16 +488,20 @@ namespace Omnipotent.Services.OmniDefence
         /// <summary>
         /// The score an IP collected while a profile exempted it says nothing about who uses it now, and
         /// may stand far past the block mark: kept, it would block a returning user on the first request
-        /// after the link lapsed, before they could sign in. So it starts again from zero once the link
-        /// has lapsed. A score past the mark on an unblocked IP can only date from the exemption.
-        /// Caller holds lock(rec).
+        /// after the link lapsed, before they could sign in. So it starts again from zero at the first
+        /// request after the link lapsed. From then on the score was earned without an exemption and is
+        /// never dropped here, however high it stands: a Human-class IP may pass the block mark
+        /// unblocked (<see cref="HumanLeniency"/>). Returns true while no request has come in since the
+        /// lapse. Caller holds lock(rec).
         /// </summary>
-        private void DropScoreOfLapsedLink(IpRecord rec, long nowUtc)
+        private static bool DropScoreOfLapsedLink(IpRecord rec, long nowUtc)
         {
-            if (string.IsNullOrWhiteSpace(rec.AssociatedProfileId) || HasCurrentProfile(rec, nowUtc)) return;
-            if (rec.Status != nameof(IpStatus.Normal) && rec.Status != nameof(IpStatus.Watch)) return;
+            if (string.IsNullOrWhiteSpace(rec.AssociatedProfileId) || HasCurrentProfile(rec, nowUtc)) return false;
+            if (rec.Status != nameof(IpStatus.Normal) && rec.Status != nameof(IpStatus.Watch)) return false;
             long lapsedAt = (rec.AssociatedProfileLastSeenUtc ?? 0) + (long)ProfileLinkWindow.TotalSeconds;
-            if (rec.LastSeen <= lapsedAt || rec.ThreatScore >= ThresholdFor(rec, AutoBlockScore)) rec.ThreatScore = 0;
+            if (rec.LastSeen > lapsedAt) return false;
+            rec.ThreatScore = 0;
+            return true;
         }
 
         /// <summary>
@@ -444,8 +518,8 @@ namespace Omnipotent.Services.OmniDefence
             {
                 before = rec.Status;
                 long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-                DropScoreOfLapsedLink(rec, now);
-                rec.ThreatScore = Math.Clamp(rec.ThreatScore + delta, 0, MaxThreatScore);
+                // With no request since the lapse, the class describes traffic the profile vouched for.
+                if (!DropScoreOfLapsedLink(rec, now)) rec.ThreatScore = Math.Clamp(rec.ThreatScore + delta, 0, MaxThreatScore);
                 ApplyAutoEscalation(rec, now);
                 after = rec.Status;
             }
