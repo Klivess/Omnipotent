@@ -2,6 +2,7 @@
 using Omnipotent.Service_Manager;
 using Omnipotent.Services.KliveAPI.Caching;
 using System;
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
@@ -58,6 +59,7 @@ namespace Omnipotent.Data_Handling
         private const long DurableFlushThresholdBytes = 4L * 1024 * 1024;
 
         private const int AtomicWriteBufferBytes = 1024 * 1024;
+        private static readonly UTF8Encoding AtomicWriteEncoding = new(encoderShouldEmitUTF8Identifier: false);
 
         private static FileStream CreateAtomicTempStream(string tempPath, long expectedLength)
         {
@@ -67,9 +69,10 @@ namespace Omnipotent.Data_Handling
                 options |= FileOptions.WriteThrough;
             }
 
+            // Unbuffered: both writers below hand over whole blocks from a buffer of their own.
             var stream = new FileStream(
                 tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None,
-                AtomicWriteBufferBytes, options);
+                bufferSize: 0, options);
 
             // Sizing the file up front keeps NTFS from repeatedly extending (and fragmenting)
             // it as a large payload streams in.
@@ -97,15 +100,7 @@ namespace Omnipotent.Data_Handling
                 long approximateLength = content.Length;
                 await using (var stream = CreateAtomicTempStream(tempPath, approximateLength))
                 {
-                    await using (var writer = new StreamWriter(
-                        stream,
-                        new UTF8Encoding(encoderShouldEmitUTF8Identifier: false),
-                        AtomicWriteBufferBytes,
-                        leaveOpen: true))
-                    {
-                        await writer.WriteAsync(content.AsMemory(), cancellationToken);
-                        await writer.FlushAsync(cancellationToken);
-                    }
+                    await EncodeToAsync(stream, content, cancellationToken);
                     // A preallocated file is truncated back to what was actually written.
                     if (stream.Length != stream.Position) stream.SetLength(stream.Position);
                     if (approximateLength <= DurableFlushThresholdBytes)
@@ -118,6 +113,38 @@ namespace Omnipotent.Data_Handling
             finally
             {
                 try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
+            }
+        }
+
+        /// <summary>
+        /// Writes the text as UTF-8 without a byte order mark, through one pooled buffer no larger
+        /// than the text needs. A StreamWriter with a fixed 1 MB buffer allocated about 6 MB on the
+        /// large object heap for every save, however small the file.
+        /// </summary>
+        internal static async Task EncodeToAsync(Stream stream, string content, CancellationToken cancellationToken)
+        {
+            // Before the empty case: a save given up on must not go on to empty the file.
+            cancellationToken.ThrowIfCancellationRequested();
+            if (content.Length == 0) return;
+            const int maxCharsPerBlock = AtomicWriteBufferBytes / 3 - 1; // its largest encoding fits the buffer
+            Encoder encoder = AtomicWriteEncoding.GetEncoder();
+            int charsPerBlock = Math.Min(content.Length, maxCharsPerBlock);
+            byte[] buffer = ArrayPool<byte>.Shared.Rent(AtomicWriteEncoding.GetMaxByteCount(charsPerBlock));
+            try
+            {
+                for (int offset = 0; offset < content.Length; offset += charsPerBlock)
+                {
+                    int count = Math.Min(charsPerBlock, content.Length - offset);
+                    // The encoder carries a surrogate pair split between two blocks over to the next one.
+                    int encoded = encoder.GetBytes(
+                        content.AsSpan(offset, count), buffer, flush: offset + count == content.Length);
+                    await stream.WriteAsync(buffer.AsMemory(0, encoded), cancellationToken);
+                }
+            }
+            finally
+            {
+                // Some callers save credentials, so the text is not left behind in the shared pool.
+                ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
             }
         }
 

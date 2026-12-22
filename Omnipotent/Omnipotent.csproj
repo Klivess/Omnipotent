@@ -28,6 +28,7 @@
 
 	<ItemGroup>
 		<InternalsVisibleTo Include="Omnipotent.Tests" />
+		<InternalsVisibleTo Include="Omnipotent.Benchmarks" />
 	</ItemGroup>
 
 	<ItemGroup>
