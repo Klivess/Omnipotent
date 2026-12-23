@@ -59,6 +59,7 @@ namespace Omnipotent.Services.Demiurge
             internal PageView? Page;
             internal Money? Amount;
             internal double Reserved;
+            internal StewardPurchaseLedger.PendingPress? Pending;
             /// <summary>The refusal to return instead of sending the input.</summary>
             public string? Refusal { get; internal set; }
         }
@@ -72,6 +73,24 @@ namespace Omnipotent.Services.Demiurge
 
         /// <summary>Null when this call cannot buy anything.</summary>
         public async Task<Attempt?> BeforeAsync(Call call)
+        {
+            var attempt = await CheckAsync(call);
+            // Settling takes some seconds after the input is sent. A stop in between must not lose the order.
+            if (attempt is { Refusal: null, Sure: (int)Sureness.Commit, Amount: not { Usd: <= 0 } })
+            {
+                var press = PressOf(call, attempt);
+                attempt.Pending = ledger.Begin(call.StewardID, new()
+                {
+                    AgentID = press.AgentID, Site = press.Site, TabID = press.TabID, Url = attempt.Tab?.Url ?? "", Label = attempt.Label ?? "",
+                    Usd = attempt.Amount?.Usd ?? 0, Approximate = attempt.Amount is { Currency: not "USD" }, Amount = attempt.Amount?.ToString(),
+                    Description = Pressed(call, attempt.Label, press.Site) + (attempt.Amount == null ? "" : $", where the page showed {attempt.Amount}"),
+                    AtUtc = DateTime.UtcNow,
+                });
+            }
+            return attempt;
+        }
+
+        private async Task<Attempt?> CheckAsync(Call call)
         {
             if (!IsCommitInput(call.ToolName, call.Args)) return null;
             var attempt = new Attempt { Label = PurchaseTarget(call.ToolName, call.Args), Named = NamedTarget(call.ToolName, call.Args) };
@@ -163,7 +182,7 @@ namespace Omnipotent.Services.Demiurge
             attempt.Page is { OffersCommit: true } or { PaymentFrame: true } || openOrder;
 
         private static StewardPurchaseLedger.Press PressOf(Call call, Attempt attempt, IReadOnlyList<BrowserTab>? after = null) =>
-            new(call.AgentID, HostOf(attempt.Tab?.Url) ?? "", attempt.Tab?.ID ?? "", attempt.Tabs, after);
+            new(call.AgentID, HostOf(attempt.Tab?.Url) ?? "", attempt.Tab?.ID ?? "", attempt.Tabs, after) { Pending = attempt.Pending };
 
         /// <summary>Settles a sent input and returns a line for the agent, or null when nothing was bought.</summary>
         public async Task<string?> AfterAsync(Call call, Attempt? attempt, bool succeeded,
@@ -175,6 +194,7 @@ namespace Omnipotent.Services.Demiurge
             {
                 if (attempt.Reserved > 0) ledger.Release(call.StewardID, attempt.Reserved);
                 attempt.Reserved = 0;
+                if (attempt.Pending != null) ledger.End(call.StewardID, attempt.Pending);
             }
         }
 
@@ -293,8 +313,11 @@ namespace Omnipotent.Services.Demiurge
             $"If it did buy something, call record_money_spend with purchase={purchase} and the exact amount: that is recorded at once, without an approval.";
 
         private static string Describe(Call call, string? label, string? host, Money? amount, string outcome) =>
-            $"charged automatically when {call.AgentID} pressed {Quoted(label)} on {(string.IsNullOrEmpty(host) ? "an unidentified page" : host)}"
+            "charged automatically when " + Pressed(call, label, host)
             + (amount == null ? "" : $" ({amount}{outcome})");
+
+        private static string Pressed(Call call, string? label, string? host) =>
+            $"{call.AgentID} pressed {Quoted(label)} on {(string.IsNullOrEmpty(host) ? "an unidentified page" : host)}";
 
         private string Charge(Call call, StewardPurchaseLedger.Press press, Money amount, bool approximate, bool confirmed, string description,
             StewardPurchaseLedger.Watch? watch, StewardPurchaseLedger.Entry? known = null)
@@ -336,7 +359,7 @@ namespace Omnipotent.Services.Demiurge
         /// for it; that never charges. Returns a line for the agent, or null when there is nothing to say. Once
         /// the agent has pressed something else, only a confirmation on a site of that order counts; once it
         /// leaves the page itself, nothing does. It also notes which tabs a press led to, so the payment page it
-        /// opened is known to be the same order.
+        /// opened is known to be the same order. A press the service stopped in the middle of is told of here.
         /// </summary>
         public async Task<string?> LookAgainAsync(Call call)
         {
@@ -344,7 +367,14 @@ namespace Omnipotent.Services.Demiurge
             bool leaves = LeavesPage(call.ToolName, call.Args);
             bool goesElsewhere = GoesToAnotherAddress(call.ToolName, call.Args);
             var follow = ledger.ToFollow(call.StewardID, call.AgentID, goesElsewhere, DateTime.UtcNow);
-            if (waiting.Count == 0 && follow.Count == 0) return null;
+            var lines = new List<string>();
+            string? Answer()
+            {
+                foreach (var (purchase, cut) in ledger.TakeInterrupted(call.StewardID, call.AgentID))
+                    lines.Add(Tell(call, purchase, cut.Label, cut.Url, "may have been placed (the service stopped during the press)", cut.Amount));
+                return lines.Count == 0 ? null : string.Join("\n", lines);
+            }
+            if (waiting.Count == 0 && follow.Count == 0) return Answer();
             var tabs = await call.ReadTabs();
             // Null: it cannot be told which.
             string? actedOn = leaves || goesElsewhere ? ActedTab(call.ToolName, call.Args, tabs)?.ID : null;
@@ -353,7 +383,6 @@ namespace Omnipotent.Services.Demiurge
                 ledger.Follow(call.StewardID, press, tabs);
                 if (goesElsewhere) ledger.WentElsewhere(call.StewardID, press, actedOn);
             }
-            var lines = new List<string>();
             foreach (var press in waiting)
             {
                 if (press.Watch is not { } watch) continue;
@@ -404,7 +433,7 @@ namespace Omnipotent.Services.Demiurge
                 else if (leaves || goesElsewhere || IsCommitInput(call.ToolName, call.Args) || HoldsShortcutKey(call.ToolName, call.Args))
                     ledger.MovedOn(call.StewardID, press, left: false);
             }
-            return lines.Count == 0 ? null : string.Join("\n", lines);
+            return Answer();
         }
 
         /// <summary>Whether another tab of an order, such as the shop's behind a payment window, says it went through.</summary>
@@ -419,9 +448,15 @@ namespace Omnipotent.Services.Demiurge
         private string Note(Call call, StewardPurchaseLedger.Press press, string? label, string? url, string what, Money? amount = null,
             bool confirmed = false, StewardPurchaseLedger.Entry? known = null)
         {
+            string purchase = ledger.NoteUnpriced(call.StewardID, press, confirmed, Pressed(call, label, HostOf(url)), DateTime.UtcNow, known);
+            return Tell(call, purchase, label, url, what, amount?.ToString());
+        }
+
+        /// <summary>Tells Klives, once per page, and the agent of an order without a price.</summary>
+        private string Tell(Call call, string purchase, string? label, string? url, string what, string? amount)
+        {
             string host = HostOf(url) ?? "an unidentified page";
             string path = Uri.TryCreate(url, UriKind.Absolute, out var uri) ? uri.AbsolutePath : "";
-            string purchase = ledger.NoteUnpriced(call.StewardID, press, confirmed, $"{call.AgentID} pressed {Quoted(label)} on {host}", DateTime.UtcNow, known);
             if (ledger.ShouldNotify(call.StewardID, host + path, DateTime.UtcNow))
                 call.Notify($"Purchase of unknown amount: {call.AgentID} pressed "
                     + (string.IsNullOrWhiteSpace(label) ? "a control" : $"'{Short(label)}'")
