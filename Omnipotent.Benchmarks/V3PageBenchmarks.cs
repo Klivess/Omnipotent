@@ -1,7 +1,11 @@
 using System.Text;
+using System.Text.Json;
+using Microsoft.Data.Sqlite;
 using Omnipotent.Services.OmniscienceV3;
 using Omnipotent.Services.OmniscienceV3.Kernel;
 using Omnipotent.Services.OmniscienceV3.Kernel.Modules;
+using Omnipotent.Services.OmniscienceV3.Knowledge;
+using Omnipotent.Services.OmniscienceV3.Knowledge.Api;
 using Omnipotent.Services.OmniscienceV3.Knowledge.Deduction;
 using Omnipotent.Services.OmniscienceV3.Knowledge.Entities;
 using Omnipotent.Services.OmniscienceV3.Knowledge.Store;
@@ -74,25 +78,61 @@ public sealed class V3InboxBenchmark : V3PageBenchmark
         page.Items.Select(i => FormattableString.Invariant($"{i.ItemId} {i.Strength:R} {i.Rank:R}"))))));
 }
 
-/// <summary>Five pages of open review items and five of account suggestions, where many share a priority. The named contexts
-/// that the review route adds to a page are not part of it.</summary>
-public sealed class V3ReviewPagesBenchmark : V3PageBenchmark
+/// <summary>Five pages of open review items and five of account suggestions, where many share a priority, each with the
+/// named contexts (people, places, quoted messages, accounts) that its route adds. Without <paramref name="contexts"/>
+/// only the pages are read: the difference is what the contexts cost.</summary>
+public sealed class V3ReviewPagesBenchmark(bool contexts = true) : V3PageBenchmark
 {
     private readonly IdentityModule identity = new();
-    private readonly StringBuilder seen = new();
+    private readonly List<object> seen = new();
 
-    public override string Name => "requests/v3-review/five-pages";
-    public override string DataSize => "60,000 review items, 25,000 open, in five priorities; 40,000 account suggestions";
+    public override string Name => contexts ? "requests/v3-review/five-pages" : "requests/v3-review/five-pages-without-contexts";
+    public override string DataSize => "60,000 review items on 60,000 names, 25,000 open, in five priorities; 40,000 account suggestions; 120,000 messages, 80,000 accounts";
     public override int WarmIterations => 20;
     protected override IReadOnlyList<IIntelModule> Modules => new IIntelModule[] { new DeductionModule(), identity };
 
-    protected override Task SeedRowsAsync() => Engine.Stores.Intel.WriteAsync((c, tx) =>
+    protected override async Task SeedRowsAsync()
+    {
+        await Engine.Stores.Corpus.WriteAsync((c, tx) => SeedCorpus(c, tx));
+        await Engine.Stores.Intel.WriteAsync((c, tx) => SeedIntel(c, tx));
+    }
+
+    private static void SeedCorpus(SqliteConnection c, SqliteTransaction tx)
+    {
+        void Rows(int count, string insert) => c.Exec(tx, $"WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < {count - 1}) {insert} FROM n");
+        Rows(3_000, "INSERT INTO persons(person_id, created_at_ms, display_name) SELECT 'person-' || i, 1, 'Person ' || i");
+        Rows(3_000, "INSERT INTO person_canonical(person_id, canonical_id) SELECT 'person-' || i, 'person-' || i");
+        Rows(20, "INSERT INTO guilds(guild_id, platform, name, first_seen_ms, last_seen_ms) SELECT 'guild-' || i, 'discord', 'Server ' || i, 1, 1");
+        Rows(500, "INSERT INTO conversations(conversation_id, platform, kind, guild_id, title, first_seen_ms) SELECT 'chat-' || i, 'discord', 'text', 'guild-' || (i % 20), 'chat ' || i, 1");
+        // The two sides of each account suggestion: discord:0.. and discord:100000...
+        const string account = "(i % 40000 + 100000 * (i / 40000))";
+        Rows(80_000, $"INSERT INTO identities(identity_id, platform, platform_user_id, person_id, kind, first_seen_ms, last_seen_ms) SELECT 'discord:' || {account}, 'discord', {account}, 'person-' || (i % 3000), 'user', 1, 1");
+        foreach (string kind in new[] { "username", "display" })
+            Rows(80_000, $"INSERT INTO identity_names(identity_id, name_kind, value, valid_from_ms, source_kind) SELECT 'discord:' || {account}, '{kind}', '{kind}-' || i, 1, 'import'");
+        Rows(120_000, $"""
+            INSERT INTO messages(message_id, platform, platform_message_id, conversation_id, guild_id, author_identity_id, sent_at_ms, time_quality, order_key, current_version, content,
+                first_source_kind, best_source_id, best_source_rank, ingested_at_ms, ingest_seq)
+            SELECT 'message-' || i, 'discord', i, 'chat-' || (i % 500), 'guild-' || (i % 20), 'discord:' || (i % 40000), {Now} - 86400000 + i, 0, i, 1,
+                'message ' || i || ' says something of ordinary length to somebody', 'import', 'seed', 0, 1, i
+            """);
+    }
+
+    private static void SeedIntel(SqliteConnection c, SqliteTransaction tx)
     {
         c.Exec(tx, """
             WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 59999)
             INSERT INTO kn_review_items(item_id, kind, subject_id, natural_key, title, detail_json, priority, state, created_at_ms, updated_at_ms, source_seq)
-            SELECT printf('rv_%08x', i * 2654435761 % 4294967296), 'alias', 'person-' || (i % 3000), 'key-' || i, 'Review item ' || i, '{"text":"' || hex(zeroblob(200)) || '"}',
+            SELECT printf('rv_%08x', i * 2654435761 % 4294967296), 'alias', 'person-' || (i % 3000), 'key-' || i, 'Review item ' || i, '{"aliasId":"alias-' || i || '","text":"' || hex(zeroblob(200)) || '"}',
                    CASE i % 5 WHEN 0 THEN 0.8 WHEN 1 THEN 0.7 WHEN 2 THEN 0.5 WHEN 3 THEN 0.4 ELSE 0.3 END, CASE WHEN i % 12 < 5 THEN 'open' ELSE 'resolved' END, i, i, i FROM n
+            """);
+        // Each name with where it is used and the three messages it was learned from.
+        c.Exec(tx, """
+            WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 59999)
+            INSERT INTO kn_aliases(alias_id, person_id, alias, alias_norm, name_kind, scope_kind, scope_id, valid_from_ms, first_seen_ms, last_seen_ms, usages, speakers, self_claims,
+                probability, status, evidence_json, updated_at_ms, source_seq)
+            SELECT 'alias-' || i, 'person-' || (i % 3000), 'Name ' || i, 'name ' || i, 'nickname', CASE i % 2 WHEN 0 THEN 'guild' ELSE 'conversation' END,
+                CASE i % 2 WHEN 0 THEN 'guild-' || (i % 20) ELSE 'chat-' || (i % 500) END, 1, 1, 1, 3, 2, 0, 0.8, 'candidate',
+                '[{"messageId":"message-' || (i * 2) || '","version":1},{"messageId":"message-' || (i * 2 + 1) || '","version":1},{"messageId":"message-' || (i * 7919 % 120000) || '","version":1}]', 1, i FROM n
             """);
         c.Exec(tx, """
             WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 39999)
@@ -100,7 +140,7 @@ public sealed class V3ReviewPagesBenchmark : V3PageBenchmark
             SELECT printf('ln_%08x', i * 2654435761 % 4294967296), 'discord:' || i, 'discord:' || (i + 100000), 'person-' || (i % 3000), 'person-' || (i % 2900 + 50), '[]', 2,
                    round(0.5 + (i * 7919 % 500) / 1000.0, 3), CASE i % 4 WHEN 0 THEN 'rejected' ELSE 'suggested' END, i, i, i FROM n
             """);
-    });
+    }
 
     public override Task RunAsync(int iteration)
     {
@@ -111,12 +151,16 @@ public sealed class V3ReviewPagesBenchmark : V3PageBenchmark
         {
             (var reviews, items) = queue.Page("open", null, null, byAge: false, items, 50);
             (var suggestions, links) = identity.Page("suggested", null, links, 50);
-            seen.AppendJoin(',', reviews.Select(i => i.ItemId)).Append(items).AppendJoin(',', suggestions.Select(l => l.LinkId)).Append(links);
+            seen.AddRange(new object[] { reviews, items ?? "", suggestions, links ?? "" });
+            if (!contexts) continue;
+            var named = new ReviewContexts(KnowledgeKit.For(Engine.Host.Context), Engine.Stores);
+            seen.Add(named.Dtos(reviews));
+            seen.Add(named.Accounts(suggestions.SelectMany(l => new[] { l.IdentityA, l.IdentityB }).ToList()));
         }
         return Task.CompletedTask;
     }
 
-    public override Task<string> OutputDigestAsync() => Task.FromResult(Harness.Digest(Encoding.UTF8.GetBytes(seen.ToString())));
+    public override Task<string> OutputDigestAsync() => Task.FromResult(Harness.Digest(JsonSerializer.SerializeToUtf8Bytes(seen)));
 }
 
 /// <summary>The first and last event number, as asked for by every status answer, stream connection and playbook tick.</summary>
