@@ -66,7 +66,7 @@ public sealed class PersonRouteTests : OmniscienceDbTest
 
         Exec(@"INSERT INTO person_message_counts(person_id,message_count,first_message_at,last_message_at,updated_at) VALUES('a',41,1,2,0),('old',1,1,2,0);
                INSERT INTO persons(person_id,display_name,created_at,updated_at,merged_into_person_id) VALUES('old','old',0,0,'a');
-               INSERT OR REPLACE INTO omniscience_meta(key,value) VALUES('activity_counts_v1_backfilled_at','1');");
+               INSERT OR REPLACE INTO omniscience_meta(key,value) VALUES('person_counts_v2_checked_at','1');");
         Assert.Equal(42, OmniscienceRoutes.CountMessages(conn, "a"));
         Assert.Equal(0, OmniscienceRoutes.CountMessages(conn, "unknown"));
     }

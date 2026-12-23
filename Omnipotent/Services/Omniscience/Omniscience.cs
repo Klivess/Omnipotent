@@ -229,6 +229,18 @@ namespace Omnipotent.Services.Omniscience
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
             catch { /* already logged; ingesters can still populate summaries incrementally */ }
             if (ct.IsCancellationRequested) { StopRuntime(lifetime); return; }
+            // Not awaited: the check of everyone's total runs beside ingest. If it fails, the daily maintenance tries again.
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    if (await ActivitySummaries.EnsurePersonCountsCheckedAsync(ct) is not > 0) return;
+                    OmniscienceRoutes.InvalidateCachePrefix("persons|");
+                    OmniscienceRoutes.InvalidateCachePrefix("profile-targets");
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+                catch (Exception ex) { _ = ServiceLogError(ex, "[Omniscience] The check of the people's message totals failed.", false); }
+            });
             Imports.Start();
 
             // Start Discord ingest (will start gateways for every saved source).

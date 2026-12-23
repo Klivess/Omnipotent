@@ -51,6 +51,16 @@ namespace Omnipotent.Services.Omniscience.Scheduling
 
         public string Compose() => Compose(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
 
+        /// <summary>
+        /// The day's best new facts. "created_at >= 0" lets it use idx_facts_created, where it read the whole
+        /// table; rowid keeps facts of equal confidence in the order that read gave them.
+        /// </summary>
+        internal const string NewFactsSql = @"SELECT COALESCE(p.display_name,'?'), f.category, f.fact_text, f.confidence, f.extracted_by
+                    FROM person_facts f
+                    LEFT JOIN persons p ON p.person_id = f.person_id
+                    WHERE f.created_at >= $since AND f.created_at >= 0 AND f.status='active'
+                    ORDER BY f.confidence DESC, f.rowid LIMIT 14";
+
         internal string Compose(long nowMs)
         {
             long since = nowMs - (long)TimeSpan.FromHours(24).TotalMilliseconds;
@@ -62,11 +72,7 @@ namespace Omnipotent.Services.Omniscience.Scheduling
             try
             {
                 using var cmd = conn.CreateCommand();
-                cmd.CommandText = @"SELECT COALESCE(p.display_name,'?'), f.category, f.fact_text, f.confidence, f.extracted_by
-                    FROM person_facts f
-                    LEFT JOIN persons p ON p.person_id = f.person_id
-                    WHERE f.created_at >= $since AND f.status='active'
-                    ORDER BY f.confidence DESC LIMIT 14";
+                cmd.CommandText = NewFactsSql;
                 cmd.Parameters.AddWithValue("$since", since);
                 using var r = cmd.ExecuteReader();
                 while (r.Read())

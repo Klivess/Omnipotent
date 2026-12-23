@@ -91,6 +91,68 @@ public sealed class BriefingCostTests : IDisposable
     }
 
     [Fact]
+    public void TheDaysFacts_AreTheOnesTheWholeTableReadGave_FromTheIndex()
+    {
+        const long now = 1_794_600_000_000;
+        const long since = now - 86_400_000;
+        SeedFacts(5_000, now);
+        const string wholeTable = @"SELECT COALESCE(p.display_name,'?'), f.category, f.fact_text, f.confidence, f.extracted_by
+            FROM person_facts f NOT INDEXED LEFT JOIN persons p ON p.person_id = f.person_id
+            WHERE f.created_at >= $since AND f.status='active' ORDER BY f.confidence DESC LIMIT 14";
+
+        List<string> old = new(), days = new();
+        int before = Pages(conn => old = Facts(conn, wholeTable, since));
+        int after = Pages(conn => days = Facts(conn, DailyBriefing.NewFactsSql, since));
+        output.WriteLine($"pages read: whole table {before}, idx_facts_created {after}");
+        Assert.Equal(14, days.Count);
+        Assert.Equal(old, days); // 14 of equal confidence, whose times run against their rowids
+        Assert.True(after * 5 < before, $"the new read took {after} pages against {before}");
+
+        string markdown = new DailyBriefing(null!, db).Compose(now);
+        Assert.Equal(14, markdown.Split('\n').Count(line => line.StartsWith("- **?** [misc]: fact ")));
+
+        Execute("UPDATE person_facts SET status='superseded'");
+        Assert.DoesNotContain("New facts learned", new DailyBriefing(null!, db).Compose(now));
+    }
+
+    private static List<string> Facts(SqliteConnection conn, string sql, long since)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = sql;
+        cmd.Parameters.AddWithValue("$since", since);
+        using var r = cmd.ExecuteReader();
+        var rows = new List<string>();
+        while (r.Read()) rows.Add($"{r.GetString(0)}|{r.GetString(1)}|{r.GetString(2)}|{r.GetDouble(3)}|{r.GetString(4)}");
+        return rows;
+    }
+
+    /// <summary>Facts a month old, but for every fiftieth: those are of today, the later rows the earlier times, a quarter of them inactive.</summary>
+    private void SeedFacts(int count, long now)
+    {
+        using var conn = db.Open();
+        using var tx = conn.BeginTransaction();
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = @"INSERT INTO person_facts(fact_id, person_id, category, fact_text, confidence, status, evidence_message_ids_json, extracted_by, created_at, updated_at)
+VALUES($id, 'p1', 'misc', 'fact ' || $id, $conf, $status, $evidence, 'extraction', $at, $at)";
+        var id = cmd.Parameters.Add("$id", SqliteType.Text);
+        var conf = cmd.Parameters.Add("$conf", SqliteType.Real);
+        var status = cmd.Parameters.Add("$status", SqliteType.Text);
+        var at = cmd.Parameters.Add("$at", SqliteType.Integer);
+        cmd.Parameters.AddWithValue("$evidence", new string('e', 600));
+        for (int i = 0; i < count; i++)
+        {
+            int today = i / 50;
+            id.Value = i.ToString("D6");
+            conf.Value = 0.5 + 0.1 * (today % 3);
+            status.Value = today % 4 == 3 ? "superseded" : "active";
+            at.Value = i % 50 == 0 ? now - 1_000 - i : now - 30L * 86_400_000 + i;
+            cmd.ExecuteNonQuery();
+        }
+        tx.Commit();
+    }
+
+    [Fact]
     public async Task ABuildSlowerThanItsMaxAge_IsReported_AtMostHourly()
     {
         DateTimeOffset clock = new(2026, 11, 13, 2, 0, 0, TimeSpan.Zero);

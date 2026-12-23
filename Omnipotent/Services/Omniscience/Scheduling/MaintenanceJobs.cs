@@ -12,7 +12,7 @@ namespace Omnipotent.Services.Omniscience.Scheduling
     /// Background maintenance: one-time reaction backfill out of stored raw_json (free
     /// historical data — message JSON carries reaction emoji+counts), nightly OCR
     /// backfill over historical image attachments, and retention pruning of high-volume
-    /// event streams. Runs shortly after startup and then daily.
+    /// event streams, and a daily check of the kept message totals. Runs shortly after startup and then daily.
     /// </summary>
     public class MaintenanceJobs
     {
@@ -25,6 +25,7 @@ namespace Omnipotent.Services.Omniscience.Scheduling
         private const string ReactionCursorKey = "reaction_backfill_cursor";
         private const string ReactionDoneKey = "reaction_backfill_done";
         private const int PruneBatchSize = 2000;
+        private const int CountCheckSample = 200;
 
         public MaintenanceJobs(Omniscience service, OmniscienceDb db, OcrService ocr)
         {
@@ -55,12 +56,54 @@ namespace Omnipotent.Services.Omniscience.Scheduling
             if (!await runLock.WaitAsync(0, ct)) return;
             try
             {
+                try { await CheckMessageCountsAsync(ct); }
+                catch (Exception ex) when (!ct.IsCancellationRequested) { _ = service.ServiceLogError(ex, "[Omniscience] The daily check of message totals failed."); }
                 await BackfillReactionsFromRawJsonAsync(ct);
                 int ocrDone = await ocr.BackfillBatchAsync(300, ct);
                 if (ocrDone > 0) await service.ServiceLog($"[Omniscience] OCR backfill: processed {ocrDone} images.");
                 await PruneEventsAsync(ct);
             }
             finally { runLock.Release(); }
+        }
+
+        // ── Message totals: kept by every insert and merge, compared here with the messages themselves ──
+        internal async Task CheckMessageCountsAsync(CancellationToken ct)
+        {
+            // If the check at start-up did not finish. Its failure is no reason to skip the daily one.
+            try { await service.ActivitySummaries.EnsurePersonCountsCheckedAsync(ct); }
+            catch (Exception ex) when (!ct.IsCancellationRequested) { _ = service.ServiceLogError(ex, "[Omniscience] The check of the people's message totals failed."); }
+
+            bool checkedOnce;
+            using (var conn = db.Open()) checkedOnce = Analytics.ActivitySummaryStore.PersonCountsReady(conn);
+            var (compared, wrong, failed, firstError) = await CheckMessageCountsAsync(db, CountCheckSample, ct);
+            if (failed > 0) _ = service.ServiceLogError(firstError!, $"[Omniscience] The message totals of {failed} of {compared} people could not be checked. The first:");
+            if (wrong == 0) return;
+            OmniscienceRoutes.InvalidateCachePrefix("persons|");
+            OmniscienceRoutes.InvalidateCachePrefix("profile-targets");
+            // Until everybody has been checked once, a wrong total can be one an older build left.
+            _ = service.ServiceLogError($"[Omniscience] The message totals of {wrong} of {compared} people checked were wrong and have been recounted"
+                + (checkedOnce ? ": something moved or stored messages without updating them." : "."));
+        }
+
+        /// <summary>
+        /// Compares, and where wrong recounts, the totals of every profile target and of <paramref name="sample"/>
+        /// people at random. Nobody while the first backfill has not finished: the totals are then expected to be short.
+        /// </summary>
+        internal static async Task<(int Compared, int Wrong, int Failed, Exception? FirstError)> CheckMessageCountsAsync(OmniscienceDb db, int sample, CancellationToken ct)
+        {
+            if (!new Analytics.ActivitySummaryStore(db).GetStatus().Ready) return (0, 0, 0, null);
+            var people = new List<string>();
+            using (var conn = db.Open())
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = @"SELECT person_id FROM person_profile_targets WHERE enabled=1
+                    UNION SELECT person_id FROM (SELECT person_id FROM persons ORDER BY random() LIMIT $n)";
+                cmd.Parameters.AddWithValue("$n", sample);
+                using var r = cmd.ExecuteReader();
+                while (r.Read()) people.Add(r.GetString(0));
+            }
+            var (wrong, failed, firstError) = await Analytics.ActivitySummaryStore.RecountDifferingAsync(db, people, ct);
+            return (people.Count, wrong, failed, firstError);
         }
 
         // ── Reaction backfill: mine reactions already sitting in messages.raw_json ──

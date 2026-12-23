@@ -151,10 +151,14 @@ namespace Omnipotent.Services.Omniscience
         // merged_into_person_id is a column so the count never has to visit the table.
         // idx_deletes_msg serves the event recorder's "delete already recorded" check, idx_merge_pair the
         // graph pass's "pair already suggested" check.
+        // idx_facts_created serves the briefing's "facts of the last day", which read all of person_facts every
+        // two minutes. "created_at >= 0" (true for any time) is there for the same reason as "tier >= ''":
+        // without it the alias pass's ORDER BY created_at walked this index with one row lookup per fact.
         private const string ReadIndexes = @"
 CREATE INDEX IF NOT EXISTS idx_persons_live_tier ON persons(tier, merged_into_person_id) WHERE merged_into_person_id IS NULL AND tier >= '';
 CREATE INDEX IF NOT EXISTS idx_deletes_msg ON message_deletes(message_id);
 CREATE INDEX IF NOT EXISTS idx_merge_pair ON entity_merge_suggestions(entity_id_a, entity_id_b);
+CREATE INDEX IF NOT EXISTS idx_facts_created ON person_facts(created_at) WHERE created_at >= 0;
 ";
 
         // ── Migration: v12 (O(1) directory activity summaries) ──

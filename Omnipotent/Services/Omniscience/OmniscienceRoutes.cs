@@ -1038,15 +1038,12 @@ namespace Omnipotent.Services.Omniscience
 
         /// <summary>
         /// The person's message total from the summaries every ingest keeps exact. Counting their rows in
-        /// messages took as long as their history is long; that stays only until the one-off backfill has run.
+        /// messages took as long as their history is long; that stays only until those totals have been checked once.
         /// </summary>
         internal static long CountMessages(SqliteConnection conn, string personId)
         {
-            using var ready = conn.CreateCommand();
-            ready.CommandText = "SELECT 1 FROM omniscience_meta WHERE key=$k";
-            ready.Parameters.AddWithValue("$k", Analytics.ActivitySummaryStore.BackfillMetaKey);
             using var cmd = conn.CreateCommand();
-            cmd.CommandText = ready.ExecuteScalar() != null
+            cmd.CommandText = Analytics.ActivitySummaryStore.PersonCountsReady(conn)
                 ? @"SELECT COALESCE(SUM(message_count),0) FROM person_message_counts
                     WHERE person_id=$p OR person_id IN (SELECT person_id FROM persons WHERE merged_into_person_id=$p)"
                 : @"SELECT COUNT(*) FROM messages m

@@ -334,13 +334,21 @@ namespace Omnipotent.Services.Omniscience.Scheduling
             finally { service.Db.WriteLock.Release(); }
         }
 
+        /// <summary>
+        /// The enabled targets with their message totals. The cache warmer rebuilds this all day, and counting
+        /// each target's messages took as long as their history is long; the total is now the one every insert
+        /// and merge keeps in its own transaction, and is counted only until those totals have been checked once.
+        /// </summary>
         public JArray GetProfileTargetsJson()
         {
             var arr = new JArray();
             using var conn = service.Db.Open();
+            string messageCount = Analytics.ActivitySummaryStore.PersonCountsReady(conn)
+                ? "COALESCE((SELECT c.message_count FROM person_message_counts c WHERE c.person_id=t.person_id),0)"
+                : "(SELECT COUNT(*) FROM messages m JOIN platform_identities pi ON pi.identity_id=m.author_identity_id WHERE pi.person_id=t.person_id)";
             using var cmd = conn.CreateCommand();
-            cmd.CommandText = @"SELECT t.person_id, p.display_name, t.enabled, t.added_at, t.updated_at, t.last_profiled_at, t.last_profile_status,
-                    (SELECT COUNT(*) FROM messages m JOIN platform_identities pi ON pi.identity_id=m.author_identity_id WHERE pi.person_id=t.person_id) AS msg_count
+            cmd.CommandText = $@"SELECT t.person_id, p.display_name, t.enabled, t.added_at, t.updated_at, t.last_profiled_at, t.last_profile_status,
+                    {messageCount} AS msg_count
                 FROM person_profile_targets t
                 LEFT JOIN persons p ON p.person_id=t.person_id
                 WHERE t.enabled=1 AND (p.merged_into_person_id IS NULL OR p.person_id IS NULL)
