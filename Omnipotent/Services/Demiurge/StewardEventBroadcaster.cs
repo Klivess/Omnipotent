@@ -44,6 +44,9 @@ namespace Omnipotent.Services.Demiurge
             public int NeedsResync;
         }
 
+        /// <summary>The <c>since</c> of a client that wants only what happens from now on.</summary>
+        internal const string SinceLatest = "latest";
+
         private readonly ConcurrentDictionary<Guid, Subscriber> subscribers = new();
         private readonly ConcurrentDictionary<string, string> fleetActivityPhases = new();
 
@@ -133,25 +136,31 @@ namespace Omnipotent.Services.Demiurge
         /// Handles one WebSocket connection to /demiurge/events/stream. For a per-Steward subscriber
         /// it first replays events after <paramref name="since"/> (so a reconnect resumes without a
         /// gap), then streams live. Returns when the socket closes.
+        /// With <paramref name="newest"/> (since=latest) nothing is replayed: the client is told the newest
+        /// sequence in the log, {"kind":"cursor","sequence":N}, and gets every event after it. It reconnects
+        /// with since= the highest sequence it was told or sent.
         /// </summary>
         public async Task HandleAsync(WebSocket socket, string? stewardID, long since,
-            Func<string, long, IEnumerable<StewardEvent>> replay)
+            Func<string, long, IEnumerable<StewardEvent>> replay, Func<string, long>? newest = null)
         {
             var sub = new Subscriber
             {
                 Socket = socket,
                 StewardID = string.IsNullOrEmpty(stewardID) || stewardID == "*" ? null : stewardID,
             };
-            // Register BEFORE replaying so no live event slips through the gap between replay and
-            // registration; the client dedupes by sequence, so a duplicate at the boundary is fine.
+            // Register BEFORE replaying (or reading the newest sequence) so no live event slips through the
+            // gap before registration; the client dedupes by sequence, so a duplicate at the boundary is fine.
             subscribers[sub.Id] = sub;
             try
             {
                 var send = SendLoopAsync(sub);
                 if (sub.StewardID != null)
                 {
-                    foreach (var e in replay(sub.StewardID, since))
-                        await sub.Outbox.Writer.WriteAsync(JsonConvert.SerializeObject(new { kind = "event", @event = e }, CamelCase));
+                    if (newest != null)
+                        await sub.Outbox.Writer.WriteAsync(JsonConvert.SerializeObject(new { kind = "cursor", sequence = newest(sub.StewardID) }));
+                    else
+                        foreach (var e in replay(sub.StewardID, since))
+                            await sub.Outbox.Writer.WriteAsync(JsonConvert.SerializeObject(new { kind = "event", @event = e }, CamelCase));
                     // Whoever is mid-turn right now: without this, a client that connects between
                     // two activity frames shows nothing until the next model turn starts.
                     var live = activity?.ListForSteward(sub.StewardID);

@@ -4641,7 +4641,7 @@ namespace Omnipotent.Services.Demiurge
         /// exercised at runtime), at init time and decoupled from the desktop subsystem — so the
         /// screen-stream route exists even when Docker/desktops fail to come up:
         ///   * /demiurge/events/stream?stewardID=..&amp;since=..  — per-Steward events (replay-after-cursor
-        ///     then live) or, with no stewardID, a fleet firehose signal.
+        ///     then live; since=latest replays nothing) or, with no stewardID, a fleet firehose signal.
         ///   * /demiurge/containers/screen/stream?containerID=..&amp;fps=..  — JPEG frames from a container's
         ///     VNC transport (read-only capture, coexists with an acting agent).
         /// Both register as Anybody at the KliveAPI layer and authorize in-handler — browsers cannot
@@ -4674,7 +4674,8 @@ namespace Omnipotent.Services.Demiurge
                         long since = long.TryParse(query["since"], out var s) ? s : 0;
                         using var access = WatchWebSocketAccess(context, query, socket, DemiurgePerms.EventsStream, "event stream");
                         await EventBroadcaster.HandleAsync(socket, stewardID, since,
-                            (pid, sinceExclusive) => EventLog.ReadSince(pid, sinceExclusive));
+                            (pid, sinceExclusive) => EventLog.ReadSince(pid, sinceExclusive),
+                            query["since"] == StewardEventBroadcaster.SinceLatest ? EventLog.GetLastSequence : null);
                     },
                     DemiurgePerms.EventsStream);
                 ServiceLog("Demiurge: event-stream route registered (/demiurge/events/stream).");
