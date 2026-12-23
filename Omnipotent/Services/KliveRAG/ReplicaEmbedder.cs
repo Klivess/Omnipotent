@@ -87,6 +87,8 @@ namespace Omnipotent.Services.KliveRAG
                     GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL,
                     IntraOpNumThreads = Math.Max(1, Environment.ProcessorCount / 2),
                 };
+                // Helper threads sleep between runs instead of busy-waiting for the next one.
+                sessionOptions.AddSessionConfigEntry("session.intra_op.allow_spinning", "0");
                 session = new InferenceSession(modelPath, sessionOptions);
             }
             finally { sessionGate.Release(); }

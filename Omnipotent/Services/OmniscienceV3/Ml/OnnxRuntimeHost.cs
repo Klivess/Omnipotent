@@ -87,13 +87,19 @@ namespace Omnipotent.Services.OmniscienceV3.Ml
             return new SharedOnnxSession(session, OnnxProvider.Cpu, maxConcurrentRuns);
         }
 
-        private SessionOptions BaseOptions() => new()
+        private SessionOptions BaseOptions()
         {
-            IntraOpNumThreads = intraOpThreads,
-            InterOpNumThreads = 1,
-            ExecutionMode = ExecutionMode.ORT_SEQUENTIAL,
-            GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL,
-        };
+            var options = new SessionOptions
+            {
+                IntraOpNumThreads = intraOpThreads,
+                InterOpNumThreads = 1,
+                ExecutionMode = ExecutionMode.ORT_SEQUENTIAL,
+                GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL,
+            };
+            // Helper threads sleep between runs instead of busy-waiting for the next one.
+            options.AddSessionConfigEntry("session.intra_op.allow_spinning", "0");
+            return options;
+        }
 
         public void Dispose()
         {
