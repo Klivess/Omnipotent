@@ -187,6 +187,10 @@ namespace Omnipotent.Tests.OmniTumblr
     {
         public Queue<Func<string>> Replies { get; } = new();
         public List<(string System, string User, int Images)> Calls { get; } = new();
+        /// <summary>What each call was allowed to spend, in step with <see cref="Calls"/>.</summary>
+        public List<ReplyBudget> Budgets { get; } = new();
+        /// <summary>Which calls (counted from 1) hit the output ceiling.</summary>
+        public Func<int, bool> CutsOff { get; set; } = _ => false;
         public bool Images { get; set; } = true;
         public bool Available { get; set; } = true;
         public string Default { get; set; } = "{\"caption\": \"when the build finally passes\", \"tags\": [\"Programming\", \"#relatable\"], \"alt_text\": \"A cat at a keyboard.\"}";
@@ -194,11 +198,17 @@ namespace Omnipotent.Tests.OmniTumblr
         public Task<bool> IsAvailableAsync(CancellationToken ct) => Task.FromResult(Available);
         public Task<bool> SupportsImagesAsync(string? model, CancellationToken ct) => Task.FromResult(Images);
 
-        public Task<CaptionModelReply> CompleteAsync(string systemPrompt, string userPrompt, IReadOnlyList<byte[]> jpegImages, string? model, int maxTokens, CancellationToken ct)
+        public Task<CaptionModelReply> CompleteAsync(string systemPrompt, string userPrompt, IReadOnlyList<byte[]> jpegImages, string? model, ReplyBudget budget, CancellationToken ct)
         {
-            lock (Calls) Calls.Add((systemPrompt, userPrompt, jpegImages.Count));
+            int call;
+            lock (Calls)
+            {
+                Calls.Add((systemPrompt, userPrompt, jpegImages.Count));
+                Budgets.Add(budget);
+                call = Calls.Count;
+            }
             string text = Replies.Count > 0 ? Replies.Dequeue()() : Default;
-            return Task.FromResult(new CaptionModelReply { Text = text, Model = "test-model" });
+            return Task.FromResult(new CaptionModelReply { Text = text, Model = "test-model", CutOff = CutsOff(call) });
         }
     }
 
