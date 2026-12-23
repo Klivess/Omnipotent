@@ -120,9 +120,9 @@ namespace Omnipotent.Services.KliveAPI.Telemetry
             return arr;
         }
 
-        private static Dictionary<string, TelemetryBucket?[]> BinAll(TierStore<TelemetryBucket> store, Window w, Func<string, bool> include)
+        private static Dictionary<string, LatencyTotal?[]> BinAll(TierStore<TelemetryBucket> store, Window w, Func<string, bool> include)
         {
-            var result = new Dictionary<string, TelemetryBucket?[]>(StringComparer.Ordinal);
+            var result = new Dictionary<string, LatencyTotal?[]>(StringComparer.Ordinal);
             long step = store.WidthMs;
             long end = w.From + w.Points * w.BucketMs;
             for (long s = w.From; s < end; s += step)
@@ -136,25 +136,29 @@ namespace Omnipotent.Services.KliveAPI.Telemetry
                     if (!include(series)) continue;
                     if (!result.TryGetValue(series, out var arr))
                     {
-                        arr = new TelemetryBucket?[w.Points];
+                        arr = new LatencyTotal?[w.Points];
                         result[series] = arr;
                     }
-                    arr[i] ??= new TelemetryBucket();
+                    arr[i] ??= new LatencyTotal();
                     arr[i]!.Merge(b);
                 }
             }
             return result;
         }
 
-        private static void MergePoints(TelemetryBucket?[] into, TelemetryBucket?[] from)
+        private static void MergePoints(LatencyTotal?[] into, LatencyTotal?[] from)
         {
             for (int i = 0; i < into.Length; i++)
             {
                 if (from[i] == null) continue;
                 if (into[i] == null) into[i] = from[i];
-                else into[i]!.Merge(from[i]);
+                else into[i]!.Merge(from[i]!);
             }
         }
+
+        /// <summary>Count and latency of every included series in the window, one entry per canonical route name.</summary>
+        private Dictionary<string, LatencyTotal> LatencyTotals(TelemetryTier tier, Window w, Func<string, bool> include) =>
+            ByCanonicalName(_req[(int)tier].MergeAllSeries(w.From, w.To, () => new LatencyTotal(), (a, b) => a.Merge(b), include), (a, b) => a.Merge(b));
 
         private TelemetryBucket MergeRequests(IEnumerable<string> series, Window w)
         {
@@ -222,7 +226,7 @@ namespace Omnipotent.Services.KliveAPI.Telemetry
         {
             var q = new TelemetryQuery { Kind = TelemetryQueryKind.Routes, RangeKey = "24h" };
             Window w = PlanWindow(q, now, routeClass: true, hasS10: false);
-            var totals = ByCanonicalName(_req[(int)w.Tier].MergeAllSeries(w.From, w.To, s => !IsLongLived(s)), (a, b) => a.Merge(b));
+            var totals = LatencyTotals(w.Tier, w, s => !IsLongLived(s));
             // Keep the engine's scheduled work bounded; less common routes are
             // materialized by the bounded background queue on first navigation.
             foreach (var (series, _) in totals.OrderByDescending(kv => kv.Value.Latency.Sum).Take(20))
@@ -274,9 +278,9 @@ namespace Omnipotent.Services.KliveAPI.Telemetry
             if (isGlobal && q.IncludeBatchItems) seriesSet.Add(BatchItemsSeries);
             if (isGlobal && q.IncludeDenied) seriesSet.Add(DeniedSeries);
 
-            // Per-point buckets (merged across the included series).
-            var points = new TelemetryBucket?[w.Points];
-            foreach (string s in seriesSet)
+            // Per-point buckets: the series' own, then the other included series merged in.
+            var points = Bin(store, series, w, () => new TelemetryBucket(), (a, b) => a.Merge(b));
+            foreach (string s in seriesSet.Skip(1))
             {
                 var arr = Bin(store, s, w, () => new TelemetryBucket(), (a, b) => a.Merge(b));
                 for (int i = 0; i < arr.Length; i++)
@@ -602,7 +606,7 @@ namespace Omnipotent.Services.KliveAPI.Telemetry
         private void WriteTopCost(Utf8JsonWriter j, Window w, long now)
         {
             TelemetryTier tier = RouteTierFor(w, now);
-            var totals = ByCanonicalName(_req[(int)tier].MergeAllSeries(w.From, w.To, s => !IsLongLived(s) || s == UnmatchedSeries), (a, b) => a.Merge(b));
+            var totals = LatencyTotals(tier, w, s => !IsLongLived(s) || s == UnmatchedSeries);
             double all = Math.Max(1, totals.Values.Sum(b => (double)b.Latency.Sum));
             j.WritePropertyName("topCost");
             j.WriteStartArray();
@@ -680,8 +684,8 @@ namespace Omnipotent.Services.KliveAPI.Telemetry
 
             Window pw = PreviousWindow(w, now, routeClass: true);
             var prevTotals = q.RangeKey == "all"
-                ? new Dictionary<string, TelemetryBucket>()
-                : ByCanonicalName(_req[(int)pw.Tier].MergeAllSeries(pw.From, pw.To, Include), (a, b) => a.Merge(b));
+                ? new Dictionary<string, LatencyTotal>()
+                : LatencyTotals(pw.Tier, pw, Include);
 
             // Sparklines: ≤24 points over the same range.
             var sparkQuery = new TelemetryQuery { Kind = q.Kind, RangeKey = q.RangeKey, FromMs = q.FromMs, ToMs = q.ToMs };
@@ -709,7 +713,7 @@ namespace Omnipotent.Services.KliveAPI.Telemetry
                 {
                     int sp = series.IndexOf(' ');
                     bool pseudo = IsLongLived(series);
-                    prevTotals.TryGetValue(series, out TelemetryBucket? prev);
+                    prevTotals.TryGetValue(series, out LatencyTotal? prev);
                     double p95 = b.Latency.Percentile(0.95) / 1000;
                     double? prevP95 = prev == null || prev.Count == 0 ? null : prev.Latency.Percentile(0.95) / 1000;
 

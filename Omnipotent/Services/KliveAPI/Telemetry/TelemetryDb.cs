@@ -136,6 +136,10 @@ PRAGMA user_version = 1;");
 
         public readonly record struct BucketRow(string Kind, TelemetryTier Tier, long Ts, string Series, byte[] Payload);
 
+        /// <summary>
+        /// Writes each row under its (ts, series), the last one winning. A row already stored with the same
+        /// payload is left alone, and a changed payload does not touch the series index.
+        /// </summary>
         public void UpsertBuckets(IReadOnlyList<BucketRow> rows)
         {
             if (rows.Count == 0) return;
@@ -154,7 +158,8 @@ PRAGMA user_version = 1;");
                         {
                             cmd = conn.CreateCommand();
                             cmd.Transaction = tx;
-                            cmd.CommandText = $"INSERT OR REPLACE INTO {table}(ts, series, payload) VALUES ($ts, $series, $payload);";
+                            cmd.CommandText = $"INSERT INTO {table}(ts, series, payload) VALUES ($ts, $series, $payload) " +
+                                "ON CONFLICT(ts, series) DO UPDATE SET payload = excluded.payload WHERE payload IS NOT excluded.payload;";
                             cmd.Parameters.Add("$ts", SqliteType.Integer);
                             cmd.Parameters.Add("$series", SqliteType.Text);
                             cmd.Parameters.Add("$payload", SqliteType.Blob);
