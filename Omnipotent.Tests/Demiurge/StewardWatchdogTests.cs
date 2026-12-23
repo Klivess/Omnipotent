@@ -160,20 +160,22 @@ namespace Omnipotent.Tests.Demiurge
             Assert.Null(wd.Diagnose(svc.Store.GetSteward(pid)!));
         }
 
-        [Fact]
-        public async Task PendingGate_SuppressesAllStallDiagnosis()
+        [Theory]
+        [InlineData("money", 45, false)]    // resting between check-ins while Klives decides
+        [InlineData("money", 120, true)]    // an unanswered card does not hide a wedged Commander
+        [InlineData("complete", 600, false)] // finished: idle until he confirms
+        public async Task PendingGate_AllowsLongerSilence_ButNotForEver(string effect, int silentMinutes, bool stalled)
         {
-            // A wake blocked on an unanswered approval gate is waiting on KLIVES — diagnosing it
-            // as a heartbeat stall (and force-waking, which cancels the gate wait) is wrong.
             var (svc, pid) = NewStewardService();
             typeof(DemiurgeService).GetProperty(nameof(DemiurgeService.Gates))!
                 .SetValue(svc, new StewardGateManager(svc.EventLog, _ => { }));
-            Wake(svc, pid, DateTime.UtcNow.AddHours(-2)); // stale by the heartbeat rule
+            Wake(svc, pid, DateTime.UtcNow.AddMinutes(-silentMinutes));
             _ = svc.Gates.OpenGateAndWaitAsync(
-                new StewardGate { StewardID = pid, Kind = "money", Title = "Spend $50" }, gateWaits.Token);
+                new StewardGate { StewardID = pid, Kind = "money", Title = "Spend $50", Effect = new() { Kind = effect } }, gateWaits.Token);
             await Task.Delay(20);
+            // The request itself is on the log as fresh activity of nobody in particular; only the Commander's counts.
             var wd = new StewardWatchdog(svc, _ => { });
-            Assert.Null(wd.Diagnose(svc.Store.GetSteward(pid)!));
+            Assert.Equal(stalled, wd.Diagnose(svc.Store.GetSteward(pid)!) != null);
         }
 
         [Fact]

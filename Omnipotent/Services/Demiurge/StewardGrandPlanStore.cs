@@ -255,7 +255,15 @@ namespace Omnipotent.Services.Demiurge
             }
         }
 
-        public void MarkApproved(string stewardID, int version, string? gateID, string? comment)
+        public void MarkApproved(string stewardID, int version, string? gateID, string? comment) =>
+            PutInEffect(stewardID, version, gateID, comment, null);
+
+        /// <summary>Puts a submitted version into effect without an approval: the Steward's own decision, recorded
+        /// as such. <paramref name="submittedEventSequence"/> is the event that shows it on the timeline.</summary>
+        public void Adopt(string stewardID, int version, long submittedEventSequence) =>
+            PutInEffect(stewardID, version, null, null, submittedEventSequence);
+
+        private void PutInEffect(string stewardID, int version, string? gateID, string? comment, long? adoptedByEvent)
         {
             lock (LockFor(stewardID))
             {
@@ -277,6 +285,17 @@ namespace Omnipotent.Services.Demiurge
                     foreach (var risk in v.Content.Risks.Where(r => r.Status == PlanRiskStatus.Accepted
                         && !HasEvidenceReference(r.Evidence)))
                     {
+                        if (adoptedByEvent is { } sequence)
+                        {
+                            risk.Evidence.Add(new PlanEvidence
+                            {
+                                Summary = "Risk accepted by the Commander when it adopted this Grand Plan; not reviewed by Klives.",
+                                EventSequence = sequence,
+                                RecordedBy = "commander",
+                            });
+                            risk.UpdatedAt = DateTime.UtcNow;
+                            continue;
+                        }
                         if (string.IsNullOrWhiteSpace(gateID))
                             throw new InvalidOperationException("An accepted risk requires a durable approval gate reference.");
                         risk.Evidence.Add(new PlanEvidence
@@ -293,7 +312,7 @@ namespace Omnipotent.Services.Demiurge
             }
         }
 
-        public void MarkRejected(string stewardID, int version, string? gateID, string? comment)
+        public void MarkRejected(string stewardID, int version, string? gateID, string? comment, bool gateStaysOpen = false)
         {
             lock (LockFor(stewardID))
             {
@@ -301,7 +320,8 @@ namespace Omnipotent.Services.Demiurge
                 var v = doc.Versions.FirstOrDefault(x => x.Version == version);
                 if (v == null) return;
                 v.Status = GrandPlanVersionStatus.Rejected;
-                v.LiveAtSubmit = null;
+                // After a discussion he can still approve this version; the merge then needs its baseline.
+                if (!gateStaysOpen) v.LiveAtSubmit = null;
                 v.GateID = gateID;
                 v.KlivesComment = comment;
                 v.ResolvedAt = DateTime.UtcNow;

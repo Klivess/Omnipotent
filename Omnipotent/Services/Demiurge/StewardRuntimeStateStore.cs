@@ -1524,6 +1524,7 @@ namespace Omnipotent.Services.Demiurge
                     (dependency.RetryAt.HasValue ? $"; retryAt={dependency.RetryAt:O}" : ""));
             if (state.Blocker != null)
                 sb.AppendLine($"blocker [{state.Blocker.Category}/{state.Blocker.Code}]: {state.Blocker.Summary}" +
+                    (state.Blocker.Category == StewardBlockerCategory.Approval ? " (only this waits for Klives; all other work goes on)" : "") +
                     (state.Blocker.NextRetryAt.HasValue ? $"; nextRetry={state.Blocker.NextRetryAt:O}" : ""));
             if (state.Checkpoint.GrandPlanVersion.HasValue || state.Checkpoint.ActiveMilestoneIDs.Count > 0)
                 sb.AppendLine($"checkpoint: plan v{state.Checkpoint.GrandPlanVersion?.ToString() ?? "?"}; active milestones: {(state.Checkpoint.ActiveMilestoneIDs.Count == 0 ? "none" : string.Join(", ", state.Checkpoint.ActiveMilestoneIDs))}");

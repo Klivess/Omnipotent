@@ -96,7 +96,7 @@ namespace Omnipotent.Services.Demiurge
             // every wake anchors on it. Read it in full with get_grand_plan; revise via amend_grand_plan.
             if (!string.IsNullOrWhiteSpace(grandPlanBlock))
             {
-                sb.BeginSection("grand-plan","── GRAND PLAN (approved north star — read via grand_plan op:get, revise via op:amend) ──");
+                sb.BeginSection("grand-plan","── GRAND PLAN (the north star — read via grand_plan op:get, revise via op:amend) ──");
                 sb.AppendLine(DemiurgeContextBudget.TruncateToTokens(grandPlanBlock, DemiurgeContextBudget.GrandPlanBudget));
             }
 

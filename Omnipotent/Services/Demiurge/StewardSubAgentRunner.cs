@@ -227,10 +227,16 @@ namespace Omnipotent.Services.Demiurge
                 try { parent.ResumeDeferredWakes(promoted); } catch { }
                 throw;
             }
+            var start = parent.Timings?.BeginDetached(StewardTimingKinds.AgentStart, steward.StewardID, agent.AgentID);
+            if (start != null)
+            {
+                start.Case = urgent ? "worker, urgent" : "worker";
+                start.AddEarlier("waiting to be let in", parent.Timings!.TakeHeld(steward.StewardID, agent.AgentID));
+            }
             _ = Task.Run(async () =>
             {
                 bool continueAfterSlice = false;
-                try { continueAfterSlice = await ExecuteWakeAsync(steward, agent, active.WakeID, active.LeaseGeneration, trigger, active.Cancellation); }
+                try { continueAfterSlice = await ExecuteWakeAsync(steward, agent, active.WakeID, active.LeaseGeneration, trigger, active.Cancellation, start); }
                 finally { FinishWake(steward, agent, key, active, continueAfterSlice); }
             });
             return active.WakeID;
@@ -450,7 +456,7 @@ namespace Omnipotent.Services.Demiurge
         /// <summary>Runs one renewable context slice. Returning true renews productive work in a
         /// fresh wake; it does not end or limit the assignment.</summary>
         private async Task<bool> ExecuteWakeAsync(Steward steward, StewardAgentRecord agent, string wakeID, long leaseGeneration,
-            string trigger, CancellationTokenSource cts)
+            string trigger, CancellationTokenSource cts, StewardTimingRun? start = null)
         {
             string stewardID = steward.StewardID;
             long wakeStartSeq = parent.EventLog.GetLastSequence(stewardID);
@@ -685,6 +691,12 @@ namespace Omnipotent.Services.Demiurge
 
                         // Avoid re-hitting a route OpenRouter just bypassed on every tool continuation.
                         // Pin only an actual configured route, then restore normal ordering next wake.
+                        if (modelTurns == 1 && start != null)
+                        {
+                            // The first answer is what "started" means to whoever is waiting for this agent.
+                            start.MarkWithin("waiting for an LLM slot", resp.QueueDurationMs);
+                            start.Finish(true, restStage: "model");
+                        }
                         string? servedRoute = modelRoutes.FirstOrDefault(route =>
                             string.Equals(route, resp.Model, StringComparison.OrdinalIgnoreCase));
                         if (!string.IsNullOrWhiteSpace(servedRoute)) model = servedRoute;
@@ -1154,6 +1166,9 @@ namespace Omnipotent.Services.Demiurge
             }
             finally
             {
+                // Still open only when no model call succeeded. Stopped before one was tried is no failed start.
+                if (outcome == StewardEventTypes.WakeFailed || modelTurns > 0 && outcome != StewardEventTypes.WakeCancelled) start?.Finish(false, outcomeText);
+                else start?.Dispose();
                 // Clear the live indicator on every exit path, so a finished worker never lingers
                 // on the panel as still generating. A superseded wake leaves it, the desktop inputs
                 // and the work state to the wake that replaces it.

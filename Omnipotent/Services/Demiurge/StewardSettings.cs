@@ -205,6 +205,13 @@ namespace Omnipotent.Services.Demiurge
         /// </summary>
         public bool MomentumEnabled { get; set; } = Defaults.MomentumEnabled;
 
+        /// <summary>
+        /// Hold the Steward in Planning until Klives approves its Grand Plan, and hold every material change
+        /// to that plan for him too. Off by default: a new Steward starts working the moment it is created,
+        /// and the plan it writes takes effect as soon as it is submitted.
+        /// </summary>
+        public bool PlanApprovalRequired { get; set; } = Defaults.PlanApprovalRequired;
+
         public bool VisionEnabled { get; set; } = true;
 
         // ── Autonomy policy: Klives' hard limits, enforced at tool dispatch (StewardAutonomyPolicy) ──
@@ -348,6 +355,7 @@ namespace Omnipotent.Services.Demiurge
                 case "workerheartbeatenabled": WorkerHeartbeatEnabled = ParseBool(Text(value)); break;
                 case "instantrepliesenabled": InstantRepliesEnabled = ParseBool(Text(value)); break;
                 case "momentumenabled": MomentumEnabled = ParseBool(Text(value)); break;
+                case "planapprovalrequired": PlanApprovalRequired = ParseBool(Text(value)); break;
                 case "workerheartbeatminutes":
                     WorkerHeartbeatMinutes = Math.Clamp(ParseInt(Text(value), Defaults.WorkerHeartbeatMinutes), 5, 720); break;
                 case "workerheartbeatmaxminutes":
@@ -493,6 +501,7 @@ namespace Omnipotent.Services.Demiurge
             public const bool WorkerHeartbeatEnabled = true;
             public const bool InstantRepliesEnabled = true;
             public const bool MomentumEnabled = true;
+            public const bool PlanApprovalRequired = false;
             public const int WorkerHeartbeatMinutes = 20;
             public const int WorkerHeartbeatMaxMinutes = 240;
             /// <summary>Soft per-wake ceiling on a worker's outbound agent messages (advisory, never blocking).</summary>

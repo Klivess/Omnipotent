@@ -279,11 +279,18 @@ public sealed class KliveAgentComputer
 
         var settings = demiurge.Settings?.Get(OwnerID) ?? new StewardSettings { StewardID = OwnerID };
         bool framebufferIndependent = StewardTierRouter.CanRunWithoutFramebuffer(toolName);
+        using var start = framebufferIndependent ? demiurge.Timings?.Begin(StewardTimingKinds.ComputerStart, OwnerID, null) : null;
+        if (start != null) start.Groundwork = true;
         if (framebufferIndependent)
         {
             // Terminal and structured browser control keep working through a framebuffer outage;
             // they only need Docker and the image.
             string? bootstrap = await desktops.TryBootstrapAsync(settings.DesktopImage, ct);
+            if (bootstrap != null && start != null && !ct.IsCancellationRequested)
+            {
+                start.Case = "not started";
+                start.Finish(false, bootstrap);
+            }
             if (bootstrap != null)
                 return (ComputerToolResult.Fail("KliveAgent's desktop runtime is not ready: " + bootstrap), failed);
         }

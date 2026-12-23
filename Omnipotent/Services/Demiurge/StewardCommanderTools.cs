@@ -134,6 +134,11 @@ namespace Omnipotent.Services.Demiurge
         public Omnipotent.Services.KliveAgent.KliveAgent? KliveAgentService { get; set; }
         /// <summary>Flips a Planning Steward to Active once its Grand Plan is approved (also lifts the in-wake tool gate).</summary>
         public Func<Task>? ActivateStewardAsync { get; set; }
+        /// <summary>Whether a Grand Plan waits for Klives' approval. Mirrors StewardSettings.PlanApprovalRequired; set by the dispatch site.</summary>
+        public bool PlanApprovalRequired { get; set; }
+        /// <summary>Independent check before completion: (the Commander's summary) → open points, empty when
+        /// the goal is reached, null when the check could not run.</summary>
+        public Func<string, CancellationToken, Task<IReadOnlyList<string>?>>? AuditCompletionAsync { get; set; }
 
         private static readonly HttpClient http = new() { Timeout = TimeSpan.FromSeconds(30) };
         /// <summary>Largest response body http_request reads; the rest is never downloaded.</summary>
@@ -1100,7 +1105,7 @@ namespace Omnipotent.Services.Demiurge
                 {
                     if (actingAgentID != "commander") return new CommanderToolResult("Only the Commander assigns Grand Plan work.");
                     if (GrandPlans == null || !GrandPlans.HasApprovedPlan(steward.StewardID))
-                        return new CommanderToolResult("No approved Grand Plan is available.");
+                        return new CommanderToolResult("No Grand Plan is in effect yet. Submit one first (submit_grand_plan).");
                     string milestoneRef = ((string?)a["milestoneId"] ?? "").Trim();
                     string target = ((string?)a["agentID"] ?? "").Trim();
                     string objective = ((string?)a["objective"] ?? "").Trim();
@@ -1215,22 +1220,8 @@ namespace Omnipotent.Services.Demiurge
                 {
                     if (actingAgentID != "commander")
                         return FailedResult("Only the Commander may open a Steward approval gate. Report the recommendation and evidence to the Commander instead.");
-                    var gate = new StewardGate
-                    {
-                        StewardID = steward.StewardID,
-                        WakeID = wakeID,
-                        AgentID = actingAgentID,
-                        Kind = "action",
-                        Title = (string?)a["title"] ?? "Approval requested",
-                        Description = (string?)a["description"] ?? "",
-                        Rationale = (string?)a["rationale"] ?? "",
-                    };
-                    var duplicate = FindOpenDuplicateGate(gate);
-                    if (duplicate != null) return FailedResult(DescribePendingDuplicate(duplicate));
-                    var res = await gates.OpenGateAndWaitAsync(gate, ct);
-                    // A denial is a hard constraint — surface it but let the Commander adapt in-wake.
-                    RecordApprovalRefusal(gate, res, "approval");
-                    return new CommanderToolResult($"Klives {res.Decision}: {res.Comment}");
+                    return await RequestApprovalAsync((string?)a["title"] ?? "Approval requested",
+                        (string?)a["description"] ?? "", (string?)a["rationale"] ?? "", null, ct);
                 }
 
                 case "request_budget_increase":
@@ -1241,55 +1232,14 @@ namespace Omnipotent.Services.Demiurge
                     if (kind is not ("tokens" or "money" or "agents") || !double.IsFinite(amount) || amount <= 0 ||
                         (kind == "agents" && amount != Math.Truncate(amount)))
                         return new CommanderToolResult("Use kind tokens, money, or agents with a positive finite limit (agents must be an integer).");
-                    var gate = new StewardGate
+                    return await AskOnceAsync(new StewardGate
                     {
-                        StewardID = steward.StewardID,
-                        WakeID = wakeID,
-                        AgentID = actingAgentID,
                         Kind = "budget",
                         Title = $"Budget increase: {kind} → {amount}",
                         Description = $"Requesting {kind} limit of {amount}.",
                         Rationale = (string?)a["rationale"] ?? "",
-                    };
-                    var res = await gates.OpenGateAndWaitAsync(gate, ct);
-                    if (res.Decision == GateDecision.Approve)
-                    {
-                        var p = stewardStore.GetSteward(steward.StewardID);
-                        if (p != null)
-                        {
-                            switch (kind)
-                            {
-                                case "tokens":
-                                    p.TokenBudgetUsd = amount;
-                                    stewardStore.SaveSteward(p);
-                                    if (p.Status == StewardStatus.BudgetPaused && budget.NotifyBudgetChanged(p.StewardID))
-                                    {
-                                        // Resume to where it left off: a Steward that never finished planning
-                                        // returns to Planning (the Grand Plan gate still stands), not straight to work.
-                                        StewardStatus fromStatus = p.Status;
-                                        p.Status = (GrandPlans?.HasApprovedPlan(p.StewardID) ?? true)
-                                            ? StewardStatus.Active : StewardStatus.Planning;
-                                        stewardStore.SaveSteward(p);
-                                        eventLog.Append(new StewardEvent
-                                        {
-                                            StewardID = p.StewardID,
-                                            WakeID = wakeID,
-                                            AgentID = actingAgentID,
-                                            Type = StewardEventTypes.Status,
-                                            Author = "klives",
-                                            Text = "Approved token budget increase resumed the budget-paused Steward.",
-                                            PayloadJson = StewardLifecycleEvents.Payload(
-                                                fromStatus, p.Status, "approved-budget-increase-resume"),
-                                        });
-                                    }
-                                    break;
-                                case "money": p.MoneyBudgetUsd = amount; break;
-                                case "agents": p.SubAgentCap = (int)amount; break;
-                            }
-                            if (kind != "tokens") stewardStore.SaveSteward(p);
-                        }
-                    }
-                    return new CommanderToolResult($"Klives {res.Decision}: {res.Comment}");
+                        Effect = new StewardGateEffect { Kind = StewardGateEffect.Budget, Subject = kind, Amount = amount },
+                    }, ct);
                 }
 
                 case "record_money_spend":
@@ -1312,21 +1262,14 @@ namespace Omnipotent.Services.Demiurge
 
                     var p = stewardStore.GetSteward(steward.StewardID);
                     double threshold = p?.MoneyAutonomousThresholdUsd ?? 0;
-                    var gate = new StewardGate
+                    return await AskOnceAsync(new StewardGate
                     {
-                        StewardID = steward.StewardID,
-                        WakeID = wakeID,
-                        AgentID = actingAgentID,
                         Kind = "money",
                         Title = $"Approve real-money spend: ${amount:0.##}",
                         Description = $"{description} (${amount:0.##}).",
                         Rationale = $"Above the autonomous threshold (${threshold:0.##}) or would exceed the money budget.",
-                    };
-                    var res = await gates.OpenGateAndWaitAsync(gate, ct);
-                    if (res.Decision != GateDecision.Approve)
-                        return new CommanderToolResult($"Klives {res.Decision}: {res.Comment} — spend NOT recorded.");
-                    budget.RecordMoneySpend(steward.StewardID, amount, description);
-                    return new CommanderToolResult($"Approved and recorded ${amount:0.##}: {description}. {budget.DescribeState(steward.StewardID)}") { MoneyRecorded = true };
+                        Effect = new StewardGateEffect { Kind = StewardGateEffect.MoneySpend, Subject = description, Amount = amount, ArgsJson = argsJson },
+                    }, ct);
                 }
 
                 case "vault_save":
@@ -2424,14 +2367,14 @@ namespace Omnipotent.Services.Demiurge
                     if (summary.Length == 0) return FailedResult("Provide 'summary' — a ≤150-word summary for the approval card and wake seeds.");
                     string? externalControlsError = ValidateExternalOperationPlan(content);
                     if (externalControlsError != null) return FailedResult(externalControlsError);
-                    return await SubmitPlanForApprovalAsync(content, summary, changeNote: null, isAmendment: false, ct);
+                    return await SubmitPlanAsync(content, summary, changeNote: null, isAmendment: false, ct);
                 }
 
                 case "amend_grand_plan":
                 {
                     if (GrandPlans == null) return FailedResult("Grand Plan store unavailable.");
                     if (!GrandPlans.HasApprovedPlan(steward.StewardID))
-                        return FailedResult("No approved Grand Plan to amend yet. Use submit_grand_plan first.");
+                        return FailedResult("No Grand Plan to amend yet. Use submit_grand_plan first.");
                     var content = ParsePlanContent(a);
                     string summary = ((string?)a["summary"] ?? "").Trim();
                     string changeNote = ((string?)a["changeNote"] ?? "").Trim();
@@ -2442,6 +2385,9 @@ namespace Omnipotent.Services.Demiurge
                     string? externalControlsError = ValidateExternalOperationPlan(content);
                     if (externalControlsError != null) return FailedResult(externalControlsError);
                     bool material = ParseBool((string?)a["material"], defaultValue: false);
+                    if (!material && gates.ListPending(steward.StewardID).Any(g => g.Kind == "plan"))
+                        return FailedResult("A plan version is in front of Klives, and approving it would undo this change. " +
+                            "Put this change and the proposed ones into one amend_grand_plan with material=true; it replaces the open card.");
                     if (!material)
                     {
                         var v = GrandPlans.SubmitVersion(steward.StewardID, content, summary, changeNote, material: false, wakeID);
@@ -2451,14 +2397,14 @@ namespace Omnipotent.Services.Demiurge
                         eventLog.Append(evt);
                         return new CommanderToolResult($"Grand Plan amended to v{v.Version} (non-material, applied immediately). It seeds your next wake.");
                     }
-                    return await SubmitPlanForApprovalAsync(content, summary, changeNote, isAmendment: true, ct);
+                    return await SubmitPlanAsync(content, summary, changeNote, isAmendment: true, ct);
                 }
 
                 case "update_plan_progress":
                 {
                     if (GrandPlans == null) return new CommanderToolResult("Grand Plan store unavailable.");
                     if (!GrandPlans.HasApprovedPlan(steward.StewardID))
-                        return new CommanderToolResult("No approved Grand Plan yet — nothing to progress. Submit one and get it approved first (submit_grand_plan).");
+                        return new CommanderToolResult("No Grand Plan in effect yet — nothing to progress. Submit one first (submit_grand_plan).");
                     var results = new List<string>();
                     string evidenceText = ((string?)a["evidence"] ?? "").Trim();
                     long? evidenceSequence = (long?)a["evidenceEventSequence"];
@@ -2515,7 +2461,7 @@ namespace Omnipotent.Services.Demiurge
                     {
                         var status = ParseRiskStatus((string?)a["riskStatus"]);
                         if (status != PlanRiskStatus.Mitigated)
-                            return FailedResult("riskStatus must be 'mitigated' with evidence. Risk acceptance or reopening requires a material amend_grand_plan approval.");
+                            return FailedResult("riskStatus must be 'mitigated' with evidence. Risk acceptance or reopening requires a material amend_grand_plan.");
                         var risk = GrandPlans.SetRiskStatus(steward.StewardID, rRef, status, progressEvidence!);
                         results.Add(risk == null ? $"No risk matched '{rRef}'." : $"Risk '{Trunc(risk.Description, 60)}' → {risk.Status}.");
                     }
@@ -2565,28 +2511,34 @@ namespace Omnipotent.Services.Demiurge
                                 string.Join("\n- ", issues.Take(20)) +
                                 "\nUpdate milestones/criteria with evidence before requesting completion.");
                     }
-                    // Completing is consequential and irreversible-ish: gate it.
-                    var gate = new StewardGate
+                    string claimed = (string?)a["summary"] ?? "The Commander believes the goal is achieved.";
+                    if (gates.ListPending(steward.StewardID).FirstOrDefault(g => g.IsCompletion) is { } asked)
+                        return FailedResult(DescribePendingDuplicate(asked));
+                    // The tracker shows what the Commander ticked off. Before Klives is asked, a reader who did
+                    // not do the work compares the goal with the evidence.
+                    string? openPoints = null;
+                    if (AuditCompletionAsync != null)
                     {
-                        StewardID = steward.StewardID,
-                        WakeID = wakeID,
-                        AgentID = actingAgentID,
+                        var gaps = await AuditCompletionAsync(claimed, ct);
+                        if (gaps is { Count: > 0 })
+                        {
+                            openPoints = string.Join("\n- ", gaps.Take(8));
+                            if (completionChecksFailed.AddOrUpdate(steward.StewardID, 1, (_, n) => n + 1) <= MaxCompletionCheckRefusals)
+                                return FailedResult("COMPLETION_CHECK_FAILED: an independent check of the goal against the recorded evidence found open points:\n- " +
+                                    openPoints + "\nFinish these, or record the evidence that settles them, then complete the Steward again.");
+                        }
+                        completionChecksFailed.TryRemove(steward.StewardID, out _);
+                    }
+                    // Completing is consequential and irreversible-ish: gate it.
+                    return await AskAsync(new StewardGate
+                    {
                         Kind = "action",
                         Title = "Complete the Steward?",
-                        Description = (string?)a["summary"] ?? "The Commander believes the goal is achieved.",
-                        Rationale = "Completion archives the Discord channel and releases the desktops.",
-                    };
-                    var pending = FindOpenDuplicateGate(gate);
-                    if (pending != null) return FailedResult(DescribePendingDuplicate(pending));
-                    var res = await gates.OpenGateAndWaitAsync(gate, ct);
-                    if (res.Decision != GateDecision.Approve)
-                    {
-                        RecordApprovalRefusal(gate, res, "completion");
-                        return new CommanderToolResult($"Klives {res.Decision}: {res.Comment} — Steward stays active. " +
-                            "This refusal is now durable: do not re-request completion until you have addressed what he said.");
-                    }
-                    if (CompleteStewardAsync != null) await CompleteStewardAsync();
-                    return new CommanderToolResult("Steward completed. This is the final wake.") { EndWake = true };
+                        Description = claimed,
+                        Rationale = "Completion archives the Discord channel and releases the desktops."
+                            + (openPoints == null ? "" : "\nAn independent check still sees open points, which the Commander disputes:\n- " + openPoints),
+                        Effect = new StewardGateEffect { Kind = StewardGateEffect.Complete },
+                    }, ct);
                 }
 
                 default:
@@ -2594,71 +2546,192 @@ namespace Omnipotent.Services.Demiurge
             }
         }
 
+        /// <summary>How often the completion check may send the Commander back before Klives decides.</summary>
+        private const int MaxCompletionCheckRefusals = 2;
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> completionChecksFailed = new(StringComparer.Ordinal);
+
         /// <summary>
-        /// Stores a material Grand Plan version and opens a "plan" approval gate, blocking until Klives
-        /// resolves it (exactly like request_user_approval). On approval the version is marked approved
-        /// and — if the Steward is still Planning — activated. On denial the version is rejected and the
-        /// Commander is told to revise and resubmit within this same wake.
+        /// Stores a Grand Plan version. It takes effect at once, unless Klives asked to approve this Steward's
+        /// plans (<see cref="StewardSettings.PlanApprovalRequired"/>): then it opens a "plan" gate and takes
+        /// effect when he approves it, however late.
         /// </summary>
-        private async Task<CommanderToolResult> SubmitPlanForApprovalAsync(GrandPlanContent content, string summary, string? changeNote, bool isAmendment, CancellationToken ct)
+        private async Task<CommanderToolResult> SubmitPlanAsync(GrandPlanContent content, string summary, string? changeNote, bool isAmendment, CancellationToken ct)
         {
             var version = GrandPlans!.SubmitVersion(steward.StewardID, content, summary, changeNote, material: true, wakeID);
             var submittedEvt = Evt(StewardEventTypes.GrandPlanSubmitted, "commander",
-                $"Grand Plan v{version.Version} submitted for approval: {Trunc(summary, 200)}");
+                $"Grand Plan v{version.Version} submitted{(PlanApprovalRequired ? " for approval" : "")}: {Trunc(summary, 200)}");
             submittedEvt.PayloadJson = JsonConvert.SerializeObject(new { version = version.Version, isAmendment, summary });
-            eventLog.Append(submittedEvt);
+            var submitted = eventLog.Append(submittedEvt);
 
-            var gate = new StewardGate
+            // A card for an older version asks about a plan that no longer stands.
+            foreach (var older in gates.ListPending(steward.StewardID).Where(g => g.Kind == "plan"))
+                gates.Withdraw(steward.StewardID, older.GateID, $"Grand Plan v{version.Version} replaced the version this asked about.");
+
+            if (!PlanApprovalRequired)
             {
-                StewardID = steward.StewardID,
-                WakeID = wakeID,
-                AgentID = actingAgentID,
+                GrandPlans.Adopt(steward.StewardID, version.Version, submitted.Sequence);
+                ActivatePlanMilestones(version.Version);
+                var adopted = Evt(StewardEventTypes.GrandPlanAmended, "commander", $"Grand Plan v{version.Version} is in effect. Klives can change it by messaging the Steward.");
+                adopted.PayloadJson = JsonConvert.SerializeObject(new { version = version.Version, material = true, adopted = true, summary });
+                eventLog.Append(adopted);
+                if (steward.Status == StewardStatus.Planning && ActivateStewardAsync != null) await ActivateStewardAsync();
+                return new CommanderToolResult($"Grand Plan v{version.Version} is in effect now; it needs no approval. " +
+                    "Go straight on: queue its first concrete steps, staff the ready milestones and work them.");
+            }
+
+            return await AskAsync(new StewardGate
+            {
                 Kind = "plan",
                 Title = isAmendment
                     ? $"Grand Plan v{version.Version} amendment — approve to apply"
                     : $"Grand Plan v{version.Version} — approve to begin work",
                 Description = summary,
-                Rationale = changeNote ?? "Klives approves the strategic plan before the fleet executes it.",
+                Rationale = changeNote ?? "Klives asked to approve this Steward's plans before they take effect.",
                 ProposalJson = JsonConvert.SerializeObject(new { version = version.Version, markdown = version.Markdown, content = version.Content }),
-            };
-            var res = await gates.OpenGateAndWaitAsync(gate, ct);
+                Effect = new StewardGateEffect { Kind = StewardGateEffect.Plan, Version = version.Version },
+            }, ct);
+        }
 
-            if (res.Decision == GateDecision.Approve)
+        private void ActivatePlanMilestones(int version)
+        {
+            if (RuntimeState == null) return;
+            var milestones = GrandPlans!.GetCurrentApproved(steward.StewardID)?.Content?.Milestones ?? new();
+            var active = milestones.Where(m => m.Status is MilestoneStatus.InProgress or MilestoneStatus.Blocked).Select(m => m.ID).ToList();
+            if (active.Count == 0 && milestones.OrderBy(m => m.Order).FirstOrDefault(m => m.Status == MilestoneStatus.Pending) is { } first)
+                active.Add(first.ID);
+            RuntimeState.SetActiveMilestones(steward.StewardID, version, active);
+        }
+
+        // ── approvals ──
+
+        /// <summary>Opens an approval card for Klives. "Klives Approve: …" is the only answer that approves.</summary>
+        internal async Task<CommanderToolResult> RequestApprovalAsync(string title, string description, string rationale,
+            StewardGateEffect? effect, CancellationToken ct)
+        {
+            var gate = new StewardGate { Kind = "action", Title = title, Description = description, Rationale = rationale, Effect = effect };
+            return await AskOnceAsync(gate, ct);
+        }
+
+        /// <summary>Asks, unless the same question is already in front of Klives.</summary>
+        private async Task<CommanderToolResult> AskOnceAsync(StewardGate gate, CancellationToken ct) =>
+            FindOpenDuplicateGate(gate) is { } duplicate ? FailedResult(DescribePendingDuplicate(duplicate)) : await AskAsync(gate, ct);
+
+        /// <summary>
+        /// Opens the gate and waits briefly. An answer inside that time is carried out here. Otherwise the agent
+        /// goes on working and the service carries the answer out when it comes (Demiurge.ApplyLateDecisionAsync).
+        /// </summary>
+        private async Task<CommanderToolResult> AskAsync(StewardGate gate, CancellationToken ct)
+        {
+            gate.StewardID = steward.StewardID;
+            gate.WakeID = wakeID;
+            gate.AgentID = actingAgentID;
+            var answer = await gates.OpenGateAsync(gate, ct);
+            if (answer != null) return await ApplyDecisionAsync(gate, answer);
+            return new CommanderToolResult(PendingApprovalPrefix + $" \"{gate.Title}\" is in front of Klives, unanswered. Not approved yet: do not do what it asks for. " +
+                (gate.IsCompletion
+                    ? "The work is finished, so end the wake now; you are woken when he answers."
+                    : "Go on with the next piece of work that does not need it. You are told the moment he answers, whenever that is; do not ask again and do not wait for it."))
+            { Succeeded = false };
+        }
+
+        internal const string PendingApprovalPrefix = "APPROVAL_PENDING:";
+
+        /// <summary>Carries out Klives' answer to a gate this Steward opened, and says what became of it.</summary>
+        internal async Task<CommanderToolResult> ApplyDecisionAsync(StewardGate gate, GateResolution res)
+        {
+            bool approved = res.Decision == GateDecision.Approve;
+            string answer = $"Klives {res.Decision}: {res.Comment}";
+            var effect = gate.EffectOrLegacy;
+            if (!approved && gate.Kind == "action") RecordApprovalRefusal(gate, res, gate.IsCompletion ? "completion" : "approval");
+
+            switch (effect?.Kind)
             {
-                GrandPlans.MarkApproved(steward.StewardID, version.Version, gate.GateID, res.Comment);
-                if (RuntimeState != null)
-                {
-                    var approved = GrandPlans.GetCurrentApproved(steward.StewardID);
-                    var active = approved?.Content?.Milestones
-                        .Where(m => m.Status is MilestoneStatus.InProgress or MilestoneStatus.Blocked)
-                        .Select(m => m.ID).ToList() ?? new();
-                    if (active.Count == 0)
-                    {
-                        string? first = approved?.Content?.Milestones.OrderBy(m => m.Order)
-                            .FirstOrDefault(m => m.Status == MilestoneStatus.Pending)?.ID;
-                        if (first != null) active.Add(first);
-                    }
-                    RuntimeState.SetActiveMilestones(steward.StewardID, version.Version, active);
-                }
-                var approvedEvt = Evt(StewardEventTypes.GrandPlanApproved, "klives",
-                    $"Grand Plan v{version.Version} approved by Klives.{(string.IsNullOrWhiteSpace(res.Comment) ? "" : $" \"{Trunc(res.Comment, 160)}\"")}");
-                approvedEvt.PayloadJson = JsonConvert.SerializeObject(new { version = version.Version });
-                eventLog.Append(approvedEvt);
+                case StewardGateEffect.Plan:
+                    return await ApplyPlanDecisionAsync(gate, res, effect.Version);
 
-                if (steward.Status == StewardStatus.Planning && ActivateStewardAsync != null)
-                {
-                    await ActivateStewardAsync();
-                    return new CommanderToolResult(
-                        $"Grand Plan v{version.Version} approved — the Steward is now ACTIVE. Execute it: create the hooks you need and take the first concrete steps.");
-                }
-                return new CommanderToolResult($"Grand Plan v{version.Version} approved and in effect.");
+                case StewardGateEffect.Budget:
+                    if (approved) RaiseLimit(effect.Subject, effect.Amount);
+                    return new CommanderToolResult(answer);
+
+                case StewardGateEffect.MoneySpend:
+                    if (!approved) return new CommanderToolResult($"{answer} — spend NOT recorded.");
+                    budget.RecordMoneySpend(steward.StewardID, effect.Amount, effect.Subject);
+                    return new CommanderToolResult($"Approved and recorded ${effect.Amount:0.##}: {effect.Subject}. {budget.DescribeState(steward.StewardID)}") { MoneyRecorded = true };
+
+                case StewardGateEffect.Complete:
+                    if (!approved)
+                        return new CommanderToolResult($"{answer} — Steward stays active. " +
+                            "This refusal is now durable: do not re-request completion until you have addressed what he said.");
+                    if (CompleteStewardAsync != null) await CompleteStewardAsync();
+                    return new CommanderToolResult("Steward completed. This is the final wake.") { EndWake = true };
+
+                default:
+                    // A denial is a hard constraint — surface it but let the Commander adapt in-wake.
+                    return new CommanderToolResult(answer);
+            }
+        }
+
+        private async Task<CommanderToolResult> ApplyPlanDecisionAsync(StewardGate gate, GateResolution res, int version)
+        {
+            if (GrandPlans == null) return FailedResult("Grand Plan store unavailable.");
+            var versions = GrandPlans.Get(steward.StewardID).Versions;
+            if (versions.All(v => v.Version != version) || versions.Any(v => v.Version > version && v.Material))
+                return new CommanderToolResult($"Klives {res.Decision} Grand Plan v{version}, which is no longer the latest plan, so the plan in effect did not change. {res.Comment}".Trim());
+
+            if (res.Decision != GateDecision.Approve)
+            {
+                GrandPlans.MarkRejected(steward.StewardID, version, gate.GateID, res.Comment, gateStaysOpen: res.Decision == GateDecision.Discuss);
+                eventLog.Append(Evt(StewardEventTypes.GrandPlanRevisionRequested, "klives",
+                    $"Klives {res.Decision} Grand Plan v{version}: {res.Comment}"));
+                return new CommanderToolResult(
+                    $"Klives {res.Decision}: {res.Comment} — revise the plan accordingly and resubmit ({(GrandPlans.HasApprovedPlan(steward.StewardID) ? "amend_grand_plan" : "submit_grand_plan")}).");
             }
 
-            GrandPlans.MarkRejected(steward.StewardID, version.Version, gate.GateID, res.Comment);
-            eventLog.Append(Evt(StewardEventTypes.GrandPlanRevisionRequested, "klives",
-                $"Klives {res.Decision} Grand Plan v{version.Version}: {res.Comment}"));
-            return new CommanderToolResult(
-                $"Klives {res.Decision}: {res.Comment} — revise the plan accordingly and resubmit ({(isAmendment ? "amend_grand_plan" : "submit_grand_plan")}).");
+            GrandPlans.MarkApproved(steward.StewardID, version, gate.GateID, res.Comment);
+            ActivatePlanMilestones(version);
+            var approvedEvt = Evt(StewardEventTypes.GrandPlanApproved, "klives",
+                $"Grand Plan v{version} approved by Klives.{(string.IsNullOrWhiteSpace(res.Comment) ? "" : $" \"{Trunc(res.Comment, 160)}\"")}");
+            approvedEvt.PayloadJson = JsonConvert.SerializeObject(new { version });
+            eventLog.Append(approvedEvt);
+
+            if (steward.Status == StewardStatus.Planning && ActivateStewardAsync != null)
+            {
+                await ActivateStewardAsync();
+                return new CommanderToolResult(
+                    $"Grand Plan v{version} approved — the Steward is now ACTIVE. Execute it: create the hooks you need and take the first concrete steps.");
+            }
+            return new CommanderToolResult($"Grand Plan v{version} approved and in effect.");
+        }
+
+        private void RaiseLimit(string kind, double amount)
+        {
+            var p = stewardStore.GetSteward(steward.StewardID);
+            if (p == null) return;
+            switch (kind)
+            {
+                // Two increases can be open at once and be answered in either order: a limit only goes up here.
+                case "tokens": p.TokenBudgetUsd = Math.Max(p.TokenBudgetUsd, amount); break;
+                case "money": p.MoneyBudgetUsd = Math.Max(p.MoneyBudgetUsd, amount); break;
+                case "agents": p.SubAgentCap = Math.Max(p.SubAgentCap, (int)amount); break;
+            }
+            stewardStore.SaveSteward(p);
+            if (kind != "tokens" || p.Status != StewardStatus.BudgetPaused || !budget.NotifyBudgetChanged(p.StewardID)) return;
+            // Resume to where it left off: with plan approval on, a Steward without an approved plan goes back to Planning.
+            StewardStatus fromStatus = p.Status;
+            p.Status = PlanApprovalRequired && !(GrandPlans?.HasApprovedPlan(p.StewardID) ?? true)
+                ? StewardStatus.Planning : StewardStatus.Active;
+            stewardStore.SaveSteward(p);
+            eventLog.Append(new StewardEvent
+            {
+                StewardID = p.StewardID,
+                WakeID = wakeID,
+                AgentID = actingAgentID,
+                Type = StewardEventTypes.Status,
+                Author = "klives",
+                Text = "Approved token budget increase resumed the budget-paused Steward.",
+                PayloadJson = StewardLifecycleEvents.Payload(
+                    fromStatus, p.Status, "approved-budget-increase-resume"),
+            });
         }
 
         /// <summary>
@@ -3679,6 +3752,10 @@ namespace Omnipotent.Services.Demiurge
         {
             if (!ApprovalDedupe) return null;
             gate.DedupeHash = StewardGateManager.ComputeDedupeHash(gate.Kind, gate.Title, gate.Description);
+            // One site, one desktop action or one script is one question, whatever page or agent it came up on.
+            if (gate.Effect is { Kind: StewardGateEffect.AskFirstSite or StewardGateEffect.DesktopAction or StewardGateEffect.HostCode } effect)
+                return gates.ListPending(steward.StewardID).FirstOrDefault(g => g.Effect?.Kind == effect.Kind
+                    && string.Equals(g.Effect.Subject, effect.Subject, StringComparison.OrdinalIgnoreCase));
             return gates.TryFindOpenDuplicate(steward.StewardID, gate.DedupeHash);
         }
 
@@ -3761,31 +3838,30 @@ namespace Omnipotent.Services.Demiurge
                 "run_bash" => "Bash script (runs on the host)",
                 _ => "C# stimulus-hook script (runs inside Omnipotent)",
             };
-            var gate = new StewardGate
+            string description = (workingDirectory == null ? "" : $"Working directory: {workingDirectory}\n")
+                    + Trunc(KliveAgentSecretMasker.Mask(code) ?? "", 6000);
+            string rationale = "Host code can reach every service, stored credential and payment on the server. " +
+                            "Approving runs this exact script; the approval covers the same script for 24 hours.";
+            var asked = await RequestApprovalAsync($"Host code: {actingAgentID} wants to run a {label}", description, rationale,
+                new StewardGateEffect { Kind = StewardGateEffect.HostCode, Subject = key, AgentID = actingAgentID }, ct);
+            if (Demiurge.IsGateApproved(asked))
             {
-                StewardID = steward.StewardID,
-                WakeID = wakeID,
-                AgentID = actingAgentID,
-                Kind = "action",
-                Title = $"Host code: {actingAgentID} wants to run a {label}",
-                Description = (workingDirectory == null ? "" : $"Working directory: {workingDirectory}\n")
-                    + Trunc(KliveAgentSecretMasker.Mask(code) ?? "", 6000),
-                Rationale = "Host code can reach every service, stored credential and payment on the server. " +
-                            "Approving runs this exact script; the approval covers the same script for 24 hours.",
-            };
-            var duplicate = FindOpenDuplicateGate(gate);
-            if (duplicate != null) return FailedResult(DescribePendingDuplicate(duplicate));
-            var res = await gates.OpenGateAndWaitAsync(gate, ct);
-            RecordApprovalRefusal(gate, res, "approval");
-            if (res.Decision == GateDecision.Approve)
-            {
-                foreach (var expired in approvedHostCode.Where(kv => kv.Value <= now).Select(kv => kv.Key).ToList())
-                    approvedHostCode.TryRemove(expired, out _);
-                approvedHostCode[key] = DateTime.UtcNow + HostCodeApprovalLifetime;
+                ApproveHostCode(key);
                 return null;
             }
-            return FailedResult($"HOST_CODE_NOT_APPROVED: Klives {res.Decision}: {res.Comment}. The script did not run. " +
+            if (asked.ResultText.StartsWith(PendingApprovalPrefix, StringComparison.Ordinal))
+                return FailedResult($"{asked.ResultText} The script did not run; once he approves, call {tool} again with exactly the same script.");
+            return FailedResult($"HOST_CODE_NOT_APPROVED: {asked.ResultText} The script did not run. " +
                 "Do the work inside your own desktop (computer_terminal) or with the Steward file tools, or change the approach he objected to.");
+        }
+
+        /// <summary>Lets exactly this script run for the approval's lifetime.</summary>
+        internal static void ApproveHostCode(string key)
+        {
+            DateTime now = DateTime.UtcNow;
+            foreach (var expired in approvedHostCode.Where(kv => kv.Value <= now).Select(kv => kv.Key).ToList())
+                approvedHostCode.TryRemove(expired, out _);
+            approvedHostCode[key] = now + HostCodeApprovalLifetime;
         }
 
         /// <summary>Host shell and script output with stored secrets and credential-looking values masked,

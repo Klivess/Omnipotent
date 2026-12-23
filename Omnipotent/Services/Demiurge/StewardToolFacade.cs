@@ -251,7 +251,7 @@ public static class StewardToolFacade
             }),
 
         ("grand_plan",
-            "The strategic Grand Plan Klives approves — the Steward's north star. Tick live progress against it with update_plan_progress, which never re-opens approval.",
+            "The strategic Grand Plan — the Steward's north star. A submitted plan takes effect at once unless Klives asked to approve this Steward's plans. Tick live progress against it with update_plan_progress.",
             new[]
             {
                 ("get", "get_grand_plan"),

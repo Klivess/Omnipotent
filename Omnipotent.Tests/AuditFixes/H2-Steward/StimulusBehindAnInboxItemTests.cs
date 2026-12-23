@@ -380,7 +380,7 @@ namespace Omnipotent.Tests.AuditFixes.H2_Steward
             .TryGetValue(steward.StewardID, out var queued) ? queued.ToArray() : Array.Empty<string>();
 
         private static int CommanderMidWakeCopies(string request, string message) => System.Text.RegularExpressions.Regex.Matches(request,
-            @"MESSAGE FROM A SUB-AGENT \(mid-wake(?:(?!MESSAGE FROM A SUB-AGENT)[^""])*" + message).Count;
+            @"(?:MESSAGE FROM A SUB-AGENT|SYSTEM NOTICE) \(mid-wake(?:(?!MESSAGE FROM A SUB-AGENT|SYSTEM NOTICE \()[^""])*" + message).Count;
 
         private int Asked() { lock (asked) return asked.Count; }
 

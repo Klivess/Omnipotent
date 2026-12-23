@@ -69,6 +69,8 @@ namespace Omnipotent.Services.Demiurge
         public OpenRouterContextWindowResolver ProviderContexts { get; private set; } = null!;
         public StewardTierRouter TierRouter { get; private set; } = null!;
         public StewardGateManager Gates { get; private set; } = null!;
+        /// <summary>How long computers, browsers, agents and replies take, stage by stage.</summary>
+        public StewardTimingLog? Timings { get; private set; }
         public StewardSubAgentManager SubAgents { get; private set; } = null!;
         public StewardCommanderRunner CommanderRunner { get; private set; } = null!;
         /// <summary>Answers Klives' chat messages within seconds, in the Commander's voice, while the working
@@ -254,6 +256,11 @@ namespace Omnipotent.Services.Demiurge
 
             // Phase 3: orchestration subsystems.
             Settings = new StewardSettingsStore();
+            Timings = new StewardTimingLog(msg => ServiceLog(msg))
+            {
+                NameOf = (stewardID, agentID) => Containers.ExternalDesktopOwners.IsExternal(stewardID) ? null : SubAgents.Get(stewardID, agentID)?.Role,
+            };
+            Timings.Recorded += NoteComputerTiming;
             Vault = new StewardVault(msg => ServiceLog(msg));
             TokenUsage = new StewardTokenUsageStore(msg => ServiceLog(msg))
             {
@@ -387,43 +394,14 @@ namespace Omnipotent.Services.Demiurge
             };
             Gates.GateResolved += (gate, resolution) =>
             {
-                RememberApprovedPurchase(gate, resolution);
-                var stillPending = Gates.ListPending(gate.StewardID);
-                if (stillPending.Count == 0)
-                {
-                    var currentRuntime = RuntimeState.Get(gate.StewardID);
-                    if (currentRuntime.Blocker?.Category == StewardBlockerCategory.Approval
-                        && currentRuntime.Blocker.BlockerID == gate.GateID)
-                    {
-                        RuntimeState.ClearBlocker(gate.StewardID, gate.GateID);
-                        RuntimeState.SetDisposition(gate.StewardID, StewardExecutionDisposition.Running);
-                    }
-                }
-                else
-                {
-                    var next = stillPending[0];
-                    var currentRuntime = RuntimeState.Get(gate.StewardID);
-                    if (currentRuntime.Blocker == null || currentRuntime.Blocker.Category == StewardBlockerCategory.Approval)
-                        RuntimeState.SetBlocker(gate.StewardID, new StewardRuntimeBlocker
-                    {
-                        BlockerID = next.GateID,
-                        Category = StewardBlockerCategory.Approval,
-                        Code = "approval:" + next.Kind,
-                        Summary = $"{stillPending.Count} approvals pending; next: {next.Title}",
-                        Detail = next.Description,
-                        Retryable = false,
-                    });
-                }
-                var steward = Store.GetSteward(gate.StewardID);
-                // Planning Stewards included: a plan-approval gate resolved after a restart must
-                // still rehydrate the Commander (e.g. to activate and begin work).
-                if (steward?.Status is not (StewardStatus.Active or StewardStatus.Planning)) return;
-                // A live waiter continues in-place. An orphaned post-restart gate has no matching
-                // active wake, so resolving it must explicitly rehydrate the Commander.
-                if (Digests.GetDigest(gate.StewardID).ActiveWakeID == gate.WakeID) return;
-                CommanderRunner.Wake(steward,
-                    $"Approval '{gate.Title}' resolved {resolution.Decision}: {resolution.Comment}");
+                // An agent still waiting acts on the answer itself. Otherwise nobody would: the answer is
+                // carried out here and passed on. First, and on its own: the gate is already saved as
+                // answered, so a failure in the bookkeeping below must not cost Klives his decision.
+                if (!gate.AnsweredLive) _ = Task.Run(() => ApplyLateDecisionAsync(gate, resolution));
+                try { RememberApprovedPurchase(gate, resolution); }
+                finally { ClearApprovalBlocker(gate); }
             };
+            Gates.GateWithdrawn += ClearApprovalBlocker;
             Artifacts = new StewardArtifactStore(msg => ServiceLog(msg));
             Observables = new StewardObservableStore(msg => ServiceLog(msg))
             {
@@ -821,6 +799,7 @@ namespace Omnipotent.Services.Demiurge
                 foreach (var steward in Store.ListStewards())
                 {
                     if (steward.Status is not (StewardStatus.Active or StewardStatus.Planning)) continue;
+                    if (beingCreated.ContainsKey(steward.StewardID)) continue; // its first wake is about to start
                     // One Steward must never cost the others their keepalive. RuntimeState.Get throws
                     // by design when a Steward's runtime-state file is unreadable (fail closed, to
                     // protect single-flight), and an unhandled throw here aborted the whole foreach —
@@ -870,6 +849,7 @@ namespace Omnipotent.Services.Demiurge
         {
             try
             {
+                if (agentID != "commander") Timings?.NoteHeld(stewardID, agentID); // the Commander's trigger knows since when it waits
                 string key = stewardID + "/" + agentID;
                 DateTime now = DateTime.UtcNow;
                 if (wakeWaitingNotes.TryGetValue(key, out var last)
@@ -916,8 +896,15 @@ namespace Omnipotent.Services.Demiurge
         }
 
         /// <summary>One Steward's slice of a keepalive tick. Throws are contained by the caller.</summary>
-        private void KeepaliveSteward(Steward steward)
+        internal void KeepaliveSteward(Steward steward)
         {
+            // Left in Planning by an older version, or by a plan approval that has since been switched off.
+            if (steward.Status == StewardStatus.Planning && RunningStatus(steward.StewardID) == StewardStatus.Active)
+            {
+                _ = ActivateStewardAsync(steward, approved: false);
+                CommanderRunner.Wake(steward, "This Steward no longer waits for a plan approval: it is ACTIVE. " + StartWorkingNow);
+                return;
+            }
             var runtime = RuntimeState.Get(steward.StewardID);
             var now = DateTime.UtcNow;
             if (runtime.Health.Circuit.Status == StewardCircuitStatus.Open
@@ -962,15 +949,50 @@ namespace Omnipotent.Services.Demiurge
                     + $"{StewardWakeWaiting.Until(outcomes[^1].Timestamp + StewardWakeRecovery.KeepaliveBackoff(consecutiveFailures), now)}. "
                     + "Message it or resume the Steward to retry immediately.");
 
+            var approvals = Gates?.ListPending(steward.StewardID) ?? new List<StewardGate>();
+            var idleFloor = TimeSpan.FromMinutes(14);
+            if (approvals.Count > 0 && !queuedWork)
+            {
+                // Finished, and only Klives' confirmation is missing: another wake has nothing to do.
+                if (approvals.Any(g => g.IsCompletion)) return;
+                // Work that does not need the approval goes on. When the last wake found none, check less often.
+                if (lastWake != null && !(runtime.Health.LastVerifiedProgressAt >= lastWake.Timestamp))
+                    idleFloor = StewardWatchdog.ApprovalIdleFloor;
+            }
+
             // If nothing has woken it in the last ~15 min, nudge it to reassess and act.
             if (!failureBackoff && !StewardLoopRecovery.DefersAutomaticWake(runtime.Checkpoint.ResumeAction, now)
-                && (queuedWork || resumeDue || providerRetryDue || lastWake == null || now - lastWake.Timestamp > TimeSpan.FromMinutes(14)))
-                CommanderRunner.Wake(steward, steward.Status == StewardStatus.Planning
-                    ? "Periodic keepalive: you are still in the PLANNING phase — converge on a Grand Plan and submit it (grand_plan op:submit) for Klives' approval."
-                    : "Periodic keepalive: resume the next unfinished step from the latest verified checkpoint. Preserve completed work and use the approved plan; revise it only when new evidence requires a change.",
+                && (queuedWork || resumeDue || providerRetryDue || lastWake == null || now - lastWake.Timestamp > idleFloor))
+                CommanderRunner.Wake(steward, KeepaliveText(steward),
                     queueIfBusy: false); // ephemeral nudge: never replay stale phase instructions behind a live wake
 
             HeartbeatWorkers(steward);
+        }
+
+        /// <summary>
+        /// The status a Steward works in. Planning exists only for a Steward whose plans Klives asked to
+        /// approve and that has no approved plan yet; every other one is Active from the moment it exists.
+        /// </summary>
+        internal StewardStatus RunningStatus(string stewardID) =>
+            Settings.Get(stewardID).PlanApprovalRequired && !GrandPlans.HasApprovedPlan(stewardID)
+                ? StewardStatus.Planning : StewardStatus.Active;
+
+        private const string StartWorkingNow =
+            "Work starts now, in this wake; nothing waits for a plan or an approval of one. " +
+            "First, one short reply_to_klives line: what you are starting on. Then take the first concrete action toward the goal with your tools, " +
+            "queue the next steps (checkpoint op:queue_steps), and put workers on everything that can run in parallel. " +
+            "Write the Grand Plan alongside the work once you know enough for real milestones and success criteria, before this wake ends (grand_plan op:submit): it takes effect as soon as you submit it. " +
+            "Convene a council only for a decision that would be expensive to get wrong, not as a warm-up.";
+
+        private string KeepaliveText(Steward steward)
+        {
+            if (steward.Status == StewardStatus.Planning)
+                return Gates.ListPending(steward.StewardID).Any(g => g.Kind == "plan")
+                    ? "Periodic keepalive: you are still in the PLANNING phase and your Grand Plan is in front of Klives. Do not submit it again unless it changed; go on with preparation that can be undone."
+                    : "Periodic keepalive: you are still in the PLANNING phase — converge on a Grand Plan and submit it (grand_plan op:submit) for Klives' approval.";
+            return GrandPlans.HasApprovedPlan(steward.StewardID)
+                ? "Periodic keepalive: resume the next unfinished step from the latest verified checkpoint. Preserve completed work and follow the Grand Plan; revise it only when new evidence requires a change."
+                : "Periodic keepalive: resume the next unfinished step from the latest verified checkpoint. No Grand Plan is in effect yet: keep working, and submit one in this wake (grand_plan op:submit); it takes effect at once.";
         }
 
         /// <summary>The Commander's own events; older logs wrote its outcomes with no agent ID.</summary>
@@ -1174,9 +1196,12 @@ namespace Omnipotent.Services.Demiurge
 
         // ── External/agent-facing API (used by the routes AND by KliveAgent's bridge tools) ──
 
+        // Stewards whose creation has not finished.
+        private readonly ConcurrentDictionary<string, bool> beingCreated = new(StringComparer.Ordinal);
+
         /// <summary>
         /// Creates a Steward the same way the /demiurge/create route does — seeds settings, logs the
-        /// init event, creates the Discord channel (best-effort) and fires the first Commander wake.
+        /// init event, fires the first Commander wake and creates the Discord channel in the background.
         /// Public so the interactive KliveAgent assistant can delegate long-running work to an
         /// autonomous Steward (Demiurge is part of KliveAgent — same shared memory).
         /// </summary>
@@ -1199,14 +1224,13 @@ namespace Omnipotent.Services.Demiurge
             string stewardID = Guid.NewGuid().ToString("N");
             StewardFileCommitResult? initialFiles = null;
             Steward p;
+            beingCreated[stewardID] = true; // the keepalive must not wake it before its files and settings are in place
+            try
+            {
             try
             {
                 p = Store.CreateSteward(name, goal, tokenBudgetUsd, moneyBudgetUsd,
                     moneyAutonomousThresholdUsd, subAgentCap, stewardID);
-                // A Steward starts in PLANNING: the Commander drafts a Grand Plan for Klives' approval
-                // before any execution work. Approval flips it to Active (ActivateStewardAsync).
-                p.Status = StewardStatus.Planning;
-                Store.SaveSteward(p);
                 Files.EnsureStewardScaffold(stewardID);
                 if (!string.IsNullOrWhiteSpace(initialUploadSessionID))
                 {
@@ -1250,13 +1274,17 @@ namespace Omnipotent.Services.Demiurge
                 }
                 catch (Exception ex) { _ = ServiceLogError(ex, "Demiurge: applying create-time settings failed (using defaults)"); }
             }
+            // It works from the first moment. Only a Steward created with plan approval on starts in Planning.
+            // Compare-and-set: a pause pressed while the initial files were stored stands.
+            p.TryChangeStatus(StewardStatus.Active, RunningStatus(p.StewardID));
+            Store.SaveSteward(p);
             EventLog.Append(new StewardEvent
             {
                 StewardID = p.StewardID,
                 Type = StewardEventTypes.Status,
                 Author = "klives",
                 PayloadJson = StewardLifecycleEvents.Payload(
-                    StewardStatus.Active, StewardStatus.Planning, "steward-created"),
+                    StewardStatus.Active, p.Status, "steward-created"),
                 Text = $"Steward initialised. Goal: {goal} — token budget ${tokenBudgetUsd:0.##}, money budget ${moneyBudgetUsd:0.##} (autonomous ≤ ${moneyAutonomousThresholdUsd:0.##}), agent cap {subAgentCap}.",
             });
             if (initialFiles != null)
@@ -1265,19 +1293,23 @@ namespace Omnipotent.Services.Demiurge
                     initialFiles.Items.Where(x => !x.Skipped && x.CommittedPath != null).Select(x => x.CommittedPath!),
                     initialFiles.TotalBytes, initialFiles.BatchID);
             }
-            if (DiscordManager != null)
-            {
-                try { await DiscordManager.CreateStewardChannelAsync(p); }
-                catch (Exception ex) { _ = ServiceLogError(ex, "Demiurge: create Discord channel failed"); }
-            }
-            // First wake: the PLANNING phase. The Commander researches, validates the real environment,
-            // convenes a planning council, makes reversible progress, and submits a Grand Plan for approval.
             string fileNote = initialFiles == null ? "" :
-                $" Klives supplied {initialFiles.Items.Count(x => !x.Skipped)} initial files under /project/inputs; inspect and use them while planning.";
-            CommanderRunner.Wake(p,
-                "Steward created by Klives just now — you are in the PLANNING phase. Research the goal thoroughly, " +
-                "convene a planning council (convene_council) to stress-test your approach, then draft and submit a " +
-                "Grand Plan (grand_plan op:submit) for Klives' approval. Use all available tools to validate assumptions and make reversible progress while planning; keep consequential actions behind their normal approval gates." + fileNote);
+                $" Klives supplied {initialFiles.Items.Count(x => !x.Skipped)} initial files under /project/inputs; inspect and use them.";
+            // Urgent: Klives just pressed Deploy. The wake skips the fleet's conversation budget and its first
+            // turn goes ahead of background work. Nothing slower than this may come before it.
+            CommanderRunner.Wake(p, "Steward created by Klives just now. " + (p.Status == StewardStatus.Planning
+                ? "You are in the PLANNING phase because Klives asked to approve this Steward's plan. Start now: tell him in one reply_to_klives line what you are looking at first, " +
+                  "validate the assumptions that matter with your tools, make progress that can be undone, then submit the Grand Plan (grand_plan op:submit) for his approval. " +
+                  "Keep consequential actions behind their normal approval gates."
+                : StartWorkingNow) + fileNote, urgent: true);
+            }
+            finally { beingCreated.TryRemove(stewardID, out _); }
+            if (DiscordManager is { } discord)
+                _ = Task.Run(async () =>
+                {
+                    try { await discord.CreateStewardChannelAsync(p); }
+                    catch (Exception ex) { _ = ServiceLogError(ex, "Demiurge: create Discord channel failed"); }
+                });
             return p;
         }
 
@@ -1576,13 +1608,22 @@ namespace Omnipotent.Services.Demiurge
             if (steward.Status is StewardStatus.Active or StewardStatus.Planning)
             {
                 bool toCommander = string.Equals(deliveryTargetAgentID, "commander", StringComparison.OrdinalIgnoreCase);
-                if (toCommander && fromKlives)
+                // An agent standing still for an approval reads its messages only once it moves again.
+                if (fromKlives)
+                {
+                    if (toCommander && steward.Status == StewardStatus.Active) Timings?.NoteAsked(steward.StewardID, messageEvent.Timestamp);
+                    Gates.ReleaseWaiters(steward.StewardID);
+                    // While that card is open a finished Steward rests. He has more to say, so it is not finished.
+                    Gates.WithdrawCompletion(steward.StewardID);
+                }
+                // One answer per message: a broadcast to every worker is answered by its Commander alone.
+                if (fromKlives && (toCommander || batchID == null))
                 {
                     // Klives is in the conversation now: keep one shared LLM slot free for its replies for a
                     // few minutes, and answer him at once while the Commander's loop gets to the message.
                     try { KliveLLM.KliveLLM.AIRouterEngageInteractiveReserve($"demiurge-chat:{steward.StewardID}", TimeSpan.FromMinutes(3)); }
                     catch { /* capacity hint only */ }
-                    FrontDesk.Respond(steward, directive, messageEvent.Sequence);
+                    FrontDesk.Respond(steward, directive, messageEvent.Sequence, toCommander ? null : deliveryTargetAgentID);
                 }
                 if (toCommander)
                     wakeID = CommanderRunner.DeliverHumanDirective(steward, directive);
@@ -1593,7 +1634,7 @@ namespace Omnipotent.Services.Demiurge
                     if (agent != null)
                     {
                         string trigger = $"Message from Klives [directive:{directive.DirectiveID}]: {directive.Text}";
-                        wakeID = SubAgentRunner.Wake(steward, agent, trigger, queueIfBusy: true);
+                        wakeID = SubAgentRunner.Wake(steward, agent, trigger, queueIfBusy: true, urgent: fromKlives && batchID == null);
                     }
                 }
             }
@@ -1816,9 +1857,8 @@ namespace Omnipotent.Services.Demiurge
             bool resumeWork = target is StewardStatus.Active or StewardStatus.Planning;
             if (resumeWork)
             {
-                // The Grand Plan gate still stands: a Steward with no approved plan resumes to Planning.
-                bool wasPlanning = target == StewardStatus.Planning || !GrandPlans.HasApprovedPlan(steward.StewardID);
-                steward.Status = wasPlanning ? StewardStatus.Planning : StewardStatus.Active;
+                steward.Status = RunningStatus(steward.StewardID);
+                bool wasPlanning = steward.Status == StewardStatus.Planning;
                 Timed(trace, stewardID, "save-status", () => Store.SaveSteward(steward));
                 if (DiscordManager != null)
                     _ = DiscordManager.SyncStewardChannelAsync(steward);
@@ -1836,6 +1876,7 @@ namespace Omnipotent.Services.Demiurge
                     RaisePendingApprovalBlocker(steward.StewardID);
                 });
                 CommanderRunner.ClearPendingCancellation(steward.StewardID);
+                Timings?.NoteResumed(steward.StewardID);
                 Timed(trace, stewardID, "record-event", () => EventLog.Append(new StewardEvent
                 {
                     StewardID = steward.StewardID,
@@ -1932,15 +1973,13 @@ namespace Omnipotent.Services.Demiurge
         /// is already approved. Same reasoning as the keepalive filter in DrainPendingTriggers; only
         /// the retained keepalives are rewritten, every other trigger resumes verbatim.
         /// </summary>
-        private static string PhaseSafeTrigger(Steward steward, string trigger)
+        private string PhaseSafeTrigger(Steward steward, string trigger)
         {
             if (!trigger.StartsWith("Periodic keepalive:", StringComparison.Ordinal)) return trigger;
             bool forPlanning = trigger.Contains("PLANNING", StringComparison.OrdinalIgnoreCase);
             bool isPlanning = steward.Status == StewardStatus.Planning;
             if (forPlanning == isPlanning) return trigger;
-            return isPlanning
-                ? "Periodic keepalive: you are still in the PLANNING phase — converge on a Grand Plan and submit it (grand_plan op:submit) for Klives' approval."
-                : "Periodic keepalive: resume the next unfinished step from the latest verified checkpoint. Preserve completed work and use the approved plan; revise it only when new evidence requires a change.";
+            return KeepaliveText(steward);
         }
 
         /// <summary>
@@ -2526,8 +2565,22 @@ namespace Omnipotent.Services.Demiurge
             if (toolName == "record_money_spend" && PurchaseRecorder.Handle(steward.StewardID, actingAgentID, argsJson) is { } recordedPurchase)
                 return new CommanderToolResult(recordedPurchase.Text) { Succeeded = recordedPurchase.Ok };
 
-            var tools = new StewardCommanderTools(
-                steward, EventLog, Digests, SubAgents, Gates, Budget, Vault, Store, actingAgentID, wakeID)
+            var tools = CreateTools(steward, actingAgentID, wakeID, ct);
+            if (toolName != "record_money_spend") return await tools.DispatchAsync(toolName, argsJson, ct);
+            // An agent that records a purchase first and places it afterwards has already counted it.
+            var recorded = await tools.DispatchAsync(toolName, argsJson, ct);
+            RememberRecordedSpend(steward.StewardID, actingAgentID, recorded, argsJson);
+            return recorded;
+        }
+
+        private void RememberRecordedSpend(string stewardID, string agentID, CommanderToolResult recorded, string? argsJson)
+        {
+            if (recorded.MoneyRecorded && StewardPurchaseRecorder.Read(argsJson) is { } record)
+                PurchaseLedger.RememberRecorded(stewardID, agentID, record.Usd, record.Description, DateTime.UtcNow, record.Separate);
+        }
+
+        private StewardCommanderTools CreateTools(Steward steward, string actingAgentID, string wakeID, CancellationToken ct) =>
+            new(steward, EventLog, Digests, SubAgents, Gates, Budget, Vault, Store, actingAgentID, wakeID)
             {
                 SendAgentMessageAsync = SendAgentMessageHook,
                 // request_human surfaces through the Steward's own Discord channel with an @mention —
@@ -2546,6 +2599,8 @@ namespace Omnipotent.Services.Demiurge
                 Observables = Observables,
                 RuntimeState = RuntimeState,
                 ApprovalDedupe = Settings.Get(steward.StewardID).ApprovalDedupe,
+                PlanApprovalRequired = Settings.Get(steward.StewardID).PlanApprovalRequired,
+                AuditCompletionAsync = (claimed, ct2) => AuditCompletionAsync(steward, claimed, ct2),
                 Directives = Directives,
                 Retrieval = Retrieval,
                 NotifyDirectiveCompletedAsync = (directive, paths, summary) =>
@@ -2554,7 +2609,7 @@ namespace Omnipotent.Services.Demiurge
                 Playbooks = Playbooks,
                 KliveAgentService = GetKliveAgentService(),
                 GrandPlans = GrandPlans,
-                ActivateStewardAsync = () => ActivateStewardAsync(steward),
+                ActivateStewardAsync = () => ActivateStewardAsync(steward, Settings.Get(steward.StewardID).PlanApprovalRequired),
                 ConveneCouncilAsync = async (topic, briefing, roles, urgency, purpose, ct2) =>
                 {
                     var s = Settings.Get(steward.StewardID);
@@ -2586,14 +2641,6 @@ namespace Omnipotent.Services.Demiurge
                 WebSearchAsync = RagWebSearchAsync,
                 WebFetchAsync = url => RagWebFetchAsync(url, steward, actingAgentID, ct),
             };
-            if (toolName != "record_money_spend") return await tools.DispatchAsync(toolName, argsJson, ct);
-            // An agent that records a purchase first and places it afterwards has already counted it.
-            var recorded = await tools.DispatchAsync(toolName, argsJson, ct);
-            if (recorded.MoneyRecorded && StewardPurchaseRecorder.Read(argsJson) is { } record)
-                PurchaseLedger.RememberRecorded(steward.StewardID, actingAgentID, record.Usd, record.Description, DateTime.UtcNow, record.Separate);
-            return recorded;
-        }
-
         /// <summary>
         /// An ask-first site: open an approval card describing exactly where the agent wants to go, and
         /// let the call through only once Klives approves (approval then lasts a day for that site).
@@ -2604,23 +2651,21 @@ namespace Omnipotent.Services.Demiurge
         {
             string url = "";
             try { url = (string?)JObject.Parse(string.IsNullOrWhiteSpace(argsJson) ? "{}" : argsJson)["url"] ?? ""; } catch { }
-            var approvalArgs = JsonConvert.SerializeObject(new
-            {
-                title = $"Ask-first site: {domain}",
-                description = $"{actingAgentID} wants to use {toolName} on {url}. {domain} is on this Steward's ask-first list; " +
-                              "approving allows the whole task force to use it for 24 hours.",
-                rationale = "Klives marked this site 'ask first' in the Steward's autonomy policy.",
-            });
             // Opened on the Commander's behalf whoever asked: a worker cannot open gates itself, and the
             // card names the agent that actually wants the site.
             var approvalTools = new StewardCommanderTools(
                 steward, EventLog, Digests, SubAgents, Gates, Budget, Vault, Store, "commander", wakeID);
-            var approval = await approvalTools.DispatchAsync("request_user_approval", approvalArgs, ct);
+            var approval = await approvalTools.RequestApprovalAsync($"Ask-first site: {domain}",
+                $"{actingAgentID} wants to use {toolName} on {url}. {domain} is on this Steward's ask-first list; " +
+                "approving allows the whole task force to use it for 24 hours.",
+                "Klives marked this site 'ask first' in the Steward's autonomy policy.",
+                new StewardGateEffect { Kind = StewardGateEffect.AskFirstSite, Subject = domain, AgentID = actingAgentID }, ct);
             if (IsGateApproved(approval))
             {
                 StewardAutonomyPolicy.RecordApproval(steward.StewardID, domain);
                 return null;
             }
+            if (approval.ResultText.StartsWith(StewardCommanderTools.PendingApprovalPrefix, StringComparison.Ordinal)) return approval;
             return new CommanderToolResult($"AUTONOMY_POLICY: {domain} is an ask-first site and Klives did not approve this use. {approval.ResultText}")
             { Succeeded = false };
         }
@@ -2778,6 +2823,106 @@ namespace Omnipotent.Services.Demiurge
         internal static bool IsGateApproved(CommanderToolResult approval) =>
             approval.Succeeded && approval.ResultText.StartsWith($"Klives {GateDecision.Approve}:", StringComparison.Ordinal);
 
+        // Desktop actions Klives approved after the agent had stopped waiting: the action's key → when it lapses.
+        private readonly ConcurrentDictionary<string, DateTime> lateDesktopApprovals = new(StringComparer.Ordinal);
+        private static readonly TimeSpan LateDesktopApprovalLifetime = TimeSpan.FromMinutes(30);
+
+        private static string DesktopApprovalKey(string stewardID, string agentID, string toolName, string summary) =>
+            $"{stewardID}|{agentID}|{toolName}|{StewardGateManager.ComputeDedupeHash("desktop", toolName, summary)}";
+
+        /// <summary>Carries out an answer that came when no agent was waiting for it, and tells the agent that asked.</summary>
+        internal async Task ApplyLateDecisionAsync(StewardGate gate, GateResolution resolution)
+        {
+            var steward = Store.GetSteward(gate.StewardID);
+            if (steward == null || steward.Status is StewardStatus.Completed or StewardStatus.Archived) return;
+            bool approved = resolution.Decision == GateDecision.Approve;
+            string outcome;
+            try
+            {
+                // Only what an answer needs: a service that cannot be reached must not cost Klives his decision.
+                bool planApproval = Settings.Get(steward.StewardID).PlanApprovalRequired;
+                var tools = new StewardCommanderTools(steward, EventLog, Digests, SubAgents, Gates, Budget, Vault, Store,
+                    gate.AgentID ?? "commander", gate.WakeID ?? "")
+                {
+                    GrandPlans = GrandPlans,
+                    RuntimeState = RuntimeState,
+                    PlanApprovalRequired = planApproval,
+                    ActivateStewardAsync = () => ActivateStewardAsync(steward, planApproval),
+                    CompleteStewardAsync = () => CompleteStewardAsync(steward),
+                };
+                var result = await tools.ApplyDecisionAsync(gate, resolution);
+                RememberRecordedSpend(steward.StewardID, gate.AgentID ?? "commander", result, gate.Effect?.ArgsJson);
+                outcome = result.ResultText;
+                if (approved)
+                    switch (gate.Effect?.Kind)
+                    {
+                        case StewardGateEffect.Complete: return;
+                        case StewardGateEffect.AskFirstSite:
+                            StewardAutonomyPolicy.RecordApproval(steward.StewardID, gate.Effect.Subject);
+                            outcome += $" {gate.Effect.Subject} is open to the whole task force for 24 hours.";
+                            break;
+                        case StewardGateEffect.HostCode:
+                            StewardCommanderTools.ApproveHostCode(gate.Effect.Subject);
+                            outcome += " The script has not run: call the tool again with exactly the same script (valid for 24 hours).";
+                            break;
+                        case StewardGateEffect.DesktopAction:
+                            lateDesktopApprovals[gate.Effect.Subject] = DateTime.UtcNow + LateDesktopApprovalLifetime;
+                            outcome += " Nothing was clicked: look at the page as it is now, then make the same call with the same summary (valid once, for 30 minutes).";
+                            break;
+                    }
+            }
+            catch (Exception ex)
+            {
+                _ = ServiceLogError(ex, $"Demiurge: Klives' answer to '{gate.Title}' of {gate.StewardID} could not be carried out");
+                outcome = $"Klives {resolution.Decision}: {resolution.Comment} — carrying it out failed: {ex.Message}. Check the current state before you rely on it.";
+            }
+
+            // The answer can come hours later, in a wake that no longer shows what was asked.
+            string asked = (gate.Description ?? "").Trim();
+            if (asked.Length > 3000) asked = asked[..3000] + "…";
+            string notice = $"[approval] Klives answered \"{gate.Title}\". {outcome}"
+                + (gate.Kind == "plan" || asked.Length == 0 ? "" : $"\nWhat you had asked: {asked}");
+            string askedBy = gate.Effect?.AgentID ?? gate.AgentID ?? "commander";
+            var worker = string.Equals(askedBy, "commander", StringComparison.OrdinalIgnoreCase) ? null
+                : TryListActiveAgents(steward.StewardID, "an approval answer goes to the Commander instead")
+                    ?.FirstOrDefault(a => string.Equals(a.AgentID, askedBy, StringComparison.OrdinalIgnoreCase));
+            if (worker == null || SubAgentRunner.Wake(steward, worker, notice, queueIfBusy: true, urgent: true) == null)
+                CommanderRunner.DeliverNotice(steward, notice);
+        }
+
+        /// <summary>Takes a closed gate off the Steward's runtime state, or puts the next open one there.</summary>
+        private void ClearApprovalBlocker(StewardGate gate)
+        {
+            var blocker = RuntimeState.Get(gate.StewardID).Blocker;
+            if (blocker != null && blocker.Category != StewardBlockerCategory.Approval) return;
+            if (Gates.ListPending(gate.StewardID).Count > 0) { RaisePendingApprovalBlocker(gate.StewardID); return; }
+            if (blocker?.BlockerID != gate.GateID) return;
+            RuntimeState.ClearBlocker(gate.StewardID, gate.GateID);
+            RuntimeState.SetDisposition(gate.StewardID, StewardExecutionDisposition.Running);
+        }
+
+        /// <summary>Whether the goal is reached, judged from the record by a model that did none of the work.
+        /// Null when that could not be checked; Klives still decides.</summary>
+        private async Task<IReadOnlyList<string>?> AuditCompletionAsync(Steward steward, string claimed, CancellationToken ct)
+        {
+            try
+            {
+                var settings = Settings.Get(steward.StewardID);
+                string prompt = StewardCompletionCheck.BuildPrompt(steward, GrandPlans.GetCurrentApproved(steward.StewardID)?.Content, EventLog, claimed);
+                string? reply = await QueryUtilityModelAsync(steward.StewardID, prompt,
+                        settings.CouncilRoutes.Count > 0 ? settings.CouncilRoutes : settings.UtilityRoutes,
+                        "completion-check", StewardSettings.RouteNames.Council)
+                    .WaitAsync(TimeSpan.FromMinutes(5), ct);
+                return StewardCompletionCheck.Parse(reply);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception ex)
+            {
+                _ = ServiceLogError(ex, $"Demiurge: the completion check of {steward.StewardID} did not run; Klives decides without it");
+                return null;
+            }
+        }
+
         private async Task<CommanderToolResult> DispatchComputerConfirmationAsync(
             Steward steward, string actingAgentID, string wakeID, string toolName, string argsJson, CancellationToken ct)
         {
@@ -2787,16 +2932,17 @@ namespace Omnipotent.Services.Demiurge
             string summary = ((string?)args["summary"] ?? "").Trim();
             if (summary.Length == 0) return new CommanderToolResult("Provide 'summary' describing the exact irreversible action.") { Succeeded = false };
 
-            var approvalArgs = JsonConvert.SerializeObject(new
+            // An approval that came after the agent had moved on covers this one action, described the same way.
+            string approvalKey = DesktopApprovalKey(steward.StewardID, actingAgentID, toolName, summary);
+            if (!(lateDesktopApprovals.TryRemove(approvalKey, out var lateUntil) && lateUntil > DateTime.UtcNow))
             {
-                title = "Desktop action approval",
-                description = summary,
-                rationale = "This action is irreversible, outward-facing, or financially consequential and must clear Klives' approval gate before input is sent."
-            });
             var approvalTools = new StewardCommanderTools(
                 steward, EventLog, Digests, SubAgents, Gates, Budget, Vault, Store, actingAgentID, wakeID);
-            var approval = await approvalTools.DispatchAsync("request_user_approval", approvalArgs, ct);
+            var approval = await approvalTools.RequestApprovalAsync("Desktop action approval", summary,
+                "This action is irreversible, outward-facing, or financially consequential and must clear Klives' approval gate before input is sent.",
+                new StewardGateEffect { Kind = StewardGateEffect.DesktopAction, Subject = approvalKey, AgentID = actingAgentID }, ct);
             if (!IsGateApproved(approval)) return approval;
+            }
             if (toolName == "computer_confirm_action")
                 approvedNextAction[steward.StewardID + "|" + actingAgentID] = DateTime.UtcNow.AddMinutes(10);
             if (toolName == "computer_confirm_action")
@@ -2972,10 +3118,18 @@ namespace Omnipotent.Services.Demiurge
             // not wait for VNC. This keeps terminal and CDP control useful through a framebuffer
             // outage. OCR/pointer/screenshot tools still receive the full self-healing desktop gate.
             bool framebufferIndependent = StewardTierRouter.CanRunWithoutFramebuffer(toolName);
+            using var start = framebufferIndependent
+                ? Timings?.Begin(StewardTimingKinds.ComputerStart, steward.StewardID, actingAgentID) : null;
+            if (start != null) start.Groundwork = true; // the tool starts the computer, if it has to be started
             if (framebufferIndependent)
             {
                 string? bootstrap = await Desktops.TryBootstrapAsync(
                     Settings.Get(steward.StewardID).DesktopImage, ct);
+                if (bootstrap != null && start != null && !ct.IsCancellationRequested)
+                {
+                    start.Case = "not started";
+                    start.Finish(false, bootstrap);
+                }
                 if (bootstrap != null)
                     return new CommanderToolResult(
                         "Container runtime is not ready for this structured operation: " + bootstrap)
@@ -3408,13 +3562,16 @@ namespace Omnipotent.Services.Demiurge
         /// in-wake <paramref name="steward"/> snapshot so the Planning tool-gate lifts within the SAME
         /// wake (the Commander can start executing immediately after approval).
         /// </summary>
-        public async Task ActivateStewardAsync(Steward steward)
+        /// <param name="approved">False when no plan approval was needed.</param>
+        public async Task ActivateStewardAsync(Steward steward, bool approved = true)
         {
             if (steward.Status != StewardStatus.Planning) return;
             var p = Store.GetSteward(steward.StewardID) ?? steward;
-            p.Status = StewardStatus.Active;
+            if (!p.TryChangeStatus(StewardStatus.Planning, StewardStatus.Active)) return; // paused or stopped meanwhile
             Store.SaveSteward(p);
-            steward.Status = StewardStatus.Active; // lift the in-wake gate on the runner's snapshot
+            // Lift the in-wake gate on the runner's snapshot. The live Steward has already changed, and a pause
+            // that arrived during the save must stand.
+            if (!ReferenceEquals(steward, p)) steward.Status = StewardStatus.Active;
             if (DiscordManager != null)
                 await DiscordManager.SyncStewardChannelAsync(steward);
             RuntimeState.SetDisposition(steward.StewardID, StewardExecutionDisposition.Running);
@@ -3424,10 +3581,12 @@ namespace Omnipotent.Services.Demiurge
                 Type = StewardEventTypes.Status,
                 Author = "system",
                 PayloadJson = StewardLifecycleEvents.Payload(
-                    StewardStatus.Planning, StewardStatus.Active, "grand-plan-approved"),
-                Text = "Grand Plan approved by Klives — the Steward is now Active and execution begins.",
+                    StewardStatus.Planning, StewardStatus.Active, approved ? "grand-plan-approved" : "plan-approval-not-required"),
+                Text = approved
+                    ? "Grand Plan approved by Klives — the Steward is now Active and execution begins."
+                    : "The Steward is now Active: its plan needs no approval.",
             });
-            if (DiscordManager != null)
+            if (approved && DiscordManager != null)
             {
                 try { await DiscordManager.PostAttentionAsync(p, "✅ Grand Plan approved", "The Steward is now Active — work begins."); }
                 catch (Exception ex) { _ = ServiceLogError(ex, "Demiurge: activation Discord post failed"); }
@@ -4182,13 +4341,36 @@ namespace Omnipotent.Services.Demiurge
             catch (Exception ex) { _ = ServiceLogError(ex, "Demiurge: desktop subsystem init failed (non-fatal)"); }
         }
 
+        /// <summary>Puts a computer's start in the service log and on its Steward's timeline, with where the time went.</summary>
+        private void NoteComputerTiming(StewardTiming timing)
+        {
+            if (timing.Kind is not (StewardTimingKinds.ComputerStart or StewardTimingKinds.BrowserStart)) return;
+            // One that was running already is only worth a word when even that took long.
+            if (timing.Ok && timing.Case == Containers.ContainerDesktopManager.AlreadyRunning && timing.TotalMs < 10_000) return;
+            string what = timing.Kind == StewardTimingKinds.BrowserStart ? "Browser" : $"Computer ({timing.Case})";
+            string stages = timing.DescribeStages();
+            string text = $"{what} {(timing.Ok ? "ready after" : "not ready after")} {StewardTimingLog.Seconds(timing.TotalMs)}"
+                + (stages.Length == 0 ? "." : $": {stages}.") + (timing.Error == null ? "" : $" {timing.Error}");
+            ServiceLog($"Demiurge: {text} [{timing.StewardID}{(timing.AgentID == null ? "" : "/" + timing.AgentID)}]");
+            if (Containers.ExternalDesktopOwners.IsExternal(timing.StewardID) || Store.GetSteward(timing.StewardID) == null) return;
+            EventLog.Append(new StewardEvent
+            {
+                StewardID = timing.StewardID,
+                AgentID = timing.AgentID,
+                Type = StewardEventTypes.Status,
+                Author = "system",
+                Text = text,
+                PayloadJson = JsonConvert.SerializeObject(new { timing }),
+            });
+        }
+
         [SupportedOSPlatform("windows")]
         private void StartDesktops()
         {
             var manager = new ContainerDesktopManager(
                 msg => ServiceLog(msg),
                 imageForSteward: pid => Settings.Get(pid).DesktopImage,
-                dockerUri: StewardContainerConfig.ResolveDockerUri());
+                dockerUri: StewardContainerConfig.ResolveDockerUri()) { Timings = Timings };
             manager.DesktopChanged += (record, change) =>
             {
                 // KliveAgent's own computer shares the fleet but has no Steward event log.
