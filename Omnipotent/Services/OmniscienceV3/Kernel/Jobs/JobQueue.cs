@@ -39,12 +39,40 @@ namespace Omnipotent.Services.OmniscienceV3.Kernel.Jobs
 
         public async Task<long> EnqueueAsync(JobRequest request, CancellationToken ct = default)
         {
-            ArgumentException.ThrowIfNullOrWhiteSpace(request.ModuleId);
-            ArgumentException.ThrowIfNullOrWhiteSpace(request.Kind);
-            if (request.MaxAttempts < 1) throw new ArgumentOutOfRangeException(nameof(request), "MaxAttempts must be at least 1.");
+            Check(request);
             long id = await intel.WriteAsync((c, tx) => EnqueueCore(c, tx, request), ct).ConfigureAwait(false);
             JobEnqueued?.Invoke(request.Lane);
             return id;
+        }
+
+        private static void Check(JobRequest request)
+        {
+            ArgumentException.ThrowIfNullOrWhiteSpace(request.ModuleId);
+            ArgumentException.ThrowIfNullOrWhiteSpace(request.Kind);
+            if (request.MaxAttempts < 1) throw new ArgumentOutOfRangeException(nameof(request), "MaxAttempts must be at least 1.");
+        }
+
+        /// <summary>How many jobs <see cref="EnqueueManyAsync"/> puts into one write.</summary>
+        public const int EnqueueBatch = 200;
+
+        /// <summary>
+        /// <see cref="EnqueueAsync"/> for many jobs, in order and by the same rules for each, in writes of
+        /// <see cref="EnqueueBatch"/>. The next write is asked for when the one before it has been committed, so other
+        /// writers get their turn in between. When it throws, whole batches are queued and the rest is not: a caller
+        /// that keeps a cursor moves it afterwards, and what is asked for twice is one job by its dedupe key.
+        /// </summary>
+        public async Task EnqueueManyAsync(IReadOnlyList<JobRequest> requests, CancellationToken ct = default)
+        {
+            foreach (var request in requests) Check(request);
+            foreach (var batch in requests.Chunk(EnqueueBatch))
+            {
+                await intel.WriteAsync((c, tx) =>
+                {
+                    foreach (var request in batch) EnqueueCore(c, tx, request);
+                }, ct).ConfigureAwait(false);
+                // Once per job, as when they are queued one at a time: each signal wakes one worker.
+                foreach (var request in batch) JobEnqueued?.Invoke(request.Lane);
+            }
         }
 
         /// <summary>

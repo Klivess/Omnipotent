@@ -658,6 +658,7 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest.Discord
 
             bool backfill = Context.Settings.Get(BackfillSetting, true);
             int pulls = 0, backfills = 0, skipped = 0;
+            var jobs = new List<JobRequest>();
             foreach (var channel in found.Values)
             {
                 ct.ThrowIfCancellationRequested();
@@ -668,16 +669,17 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest.Discord
                     if (cursor.State == CursorStates.Forbidden) forbidden[channel.ChannelId] = 0;
                     if (now - cursor.UpdatedAtMs < RefusalRecheck.TotalMilliseconds) { skipped++; continue; }
                 }
-                await Context.Jobs.EnqueueAsync(Job(PullKind, "channel", channel.ChannelId, priority: 300), ct).ConfigureAwait(false);
+                jobs.Add(Job(PullKind, "channel", channel.ChannelId, priority: 300));
                 pulls++;
                 if (backfill && cursor is not { BackwardComplete: true })
                 {
                     // The bot's own DMs first (they are few and matter most), then everything else.
                     int priority = channel.Kind is ConversationKinds.Dm or ConversationKinds.GroupDm ? 60 : 50;
-                    await Context.Jobs.EnqueueAsync(Job(BackfillKind, "channel", channel.ChannelId, priority: priority), ct).ConfigureAwait(false);
+                    jobs.Add(Job(BackfillKind, "channel", channel.ChannelId, priority: priority));
                     backfills++;
                 }
             }
+            await Context.Jobs.EnqueueManyAsync(jobs, ct).ConfigureAwait(false);
             return new { channels = found.Count, threadsFound, pulls, backfills, skippedRefused = skipped };
         }
 

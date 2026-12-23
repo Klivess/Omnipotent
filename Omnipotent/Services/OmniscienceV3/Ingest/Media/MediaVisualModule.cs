@@ -338,14 +338,19 @@ CREATE TABLE media_unembeddable(
                 using (var c = Context.Stores.Intel.OpenRead())
                     cannot = c.QueryIn(null, "SELECT sha256 FROM media_unembeddable WHERE model_version=$v AND sha256 IN ({keys})", left.Select(p => p.Sha).Distinct(StringComparer.Ordinal).ToList(),
                         r => r.GetString(0), extra: ("$v", embedder.ModelVersion)).ToHashSet(StringComparer.Ordinal);
+                var jobs = new List<JobRequest>();
+                string reached = sweepCursor;
                 foreach (var (id, messageId, sha) in page)
                 {
-                    sweepCursor = id;
+                    reached = id;
                     // Embedded, or a job would only say it cannot be: the file is unreadable, or analysis is off for its poster.
                     if (have.Contains(id) || cannot.Contains(sha) || off.Author(authors.GetValueOrDefault(messageId))) continue;
-                    await Context.Jobs.EnqueueAsync(Job(EmbedKind, "attachment", id, priority: 90), ct).ConfigureAwait(false);
+                    jobs.Add(Job(EmbedKind, "attachment", id, priority: 90));
                     if (++queued >= budget) break;
                 }
+                await Context.Jobs.EnqueueManyAsync(jobs, ct).ConfigureAwait(false);
+                // Moved once they are queued: a sweep that fails before that offers them again.
+                sweepCursor = reached;
                 // A budget that ran out part-way down the last page leaves the rest of it to the next sweep.
                 if (page.Count < PageSize && (page.Count == 0 || sweepCursor == page[^1].Id))
                 {
