@@ -35,6 +35,7 @@ namespace Omnipotent.Services.OmniDefence
         public OmniDefenceStore(string dbPath)
         {
             this.dbPath = dbPath;
+            OverviewCounts = new OmniDefenceOverviewCounts(this);
             // Single shared connection serialised via writeLock; SqliteCacheMode.Shared
             // would needlessly add SQLite's process-global shared-cache mutex on top of
             // that, which historically contributed to thread-pool starvation when several
@@ -931,26 +932,43 @@ namespace Omnipotent.Services.OmniDefence
             }
         }
 
+        private long requestLogDeletes;
+
+        /// <summary>
+        /// Moves when request rows are deleted: odd while a delete pass runs, even between passes (one runs
+        /// at a time). The overview's running counts are good only for the value they were counted under.
+        /// </summary>
+        internal long RequestLogDeletes => Interlocked.Read(ref requestLogDeletes);
+
+        /// <summary>The overview's windowed counts, carried from build to build.</summary>
+        internal OmniDefenceOverviewCounts OverviewCounts { get; }
+
         private async Task DeleteOldRequestsAsync(long cutoff, CancellationToken ct)
         {
             long boundary = await LastIdBeforeAsync(cutoff);
             long after = await ScalarLongAsync("SELECT COALESCE(MIN(id), 0) FROM requests", new()) - 1;
-            while (after < boundary)
+            if (after >= boundary) return;
+            Interlocked.Increment(ref requestLogDeletes);
+            try
             {
-                ct.ThrowIfCancellationRequested();
-                long upTo = Math.Min(after + UpkeepBatch, boundary);
-                await WithLockAsync(async conn =>
+                while (after < boundary)
                 {
-                    using var cmd = conn.CreateCommand();
-                    cmd.CommandText = "DELETE FROM requests WHERE id > $a AND id <= $b AND utc_ts < $cut";
-                    cmd.Parameters.AddWithValue("$a", after);
-                    cmd.Parameters.AddWithValue("$b", upTo);
-                    cmd.Parameters.AddWithValue("$cut", cutoff);
-                    await cmd.ExecuteNonQueryAsync(ct);
-                });
-                after = upTo;
-                await Task.Delay(UpkeepYield, ct);
+                    ct.ThrowIfCancellationRequested();
+                    long upTo = Math.Min(after + UpkeepBatch, boundary);
+                    await WithLockAsync(async conn =>
+                    {
+                        using var cmd = conn.CreateCommand();
+                        cmd.CommandText = "DELETE FROM requests WHERE id > $a AND id <= $b AND utc_ts < $cut";
+                        cmd.Parameters.AddWithValue("$a", after);
+                        cmd.Parameters.AddWithValue("$b", upTo);
+                        cmd.Parameters.AddWithValue("$cut", cutoff);
+                        await cmd.ExecuteNonQueryAsync(ct);
+                    });
+                    after = upTo;
+                    await Task.Delay(UpkeepYield, ct);
+                }
             }
+            finally { Interlocked.Increment(ref requestLogDeletes); }
         }
 
         // ---------- Overview totals ----------

@@ -19,7 +19,7 @@ namespace Omnipotent.Services.OmniDefence
     /// </summary>
     internal static partial class OmniDefenceRoutes
     {
-        private const string DerivedRequestOriginSql = "COALESCE(NULLIF(request_origin, ''), CASE WHEN client_page IS NOT NULL AND client_page <> '' THEN CASE WHEN profile_id IS NOT NULL AND profile_id <> '' THEN 'WebsiteProfile' ELSE 'WebsiteNoProfile' END WHEN profile_id IS NOT NULL AND profile_id <> '' THEN 'DirectApiProfile' ELSE 'DirectApi' END)";
+        internal const string DerivedRequestOriginSql = "COALESCE(NULLIF(request_origin, ''), CASE WHEN client_page IS NOT NULL AND client_page <> '' THEN CASE WHEN profile_id IS NOT NULL AND profile_id <> '' THEN 'WebsiteProfile' ELSE 'WebsiteNoProfile' END WHEN profile_id IS NOT NULL AND profile_id <> '' THEN 'DirectApiProfile' ELSE 'DirectApi' END)";
         private const string RequestSelectSql = "SELECT id, utc_ts, ip, method, route, query, status_code, duration_ms, profile_id, profile_name, profile_rank, perm_required, perm_key, matched_route, body_hash, body_length, user_agent, deny_reason, " + DerivedRequestOriginSql + " AS request_origin, client_page FROM requests";
         private static readonly JsonSerializer CamelCase = JsonSerializer.Create(new JsonSerializerSettings
         {
@@ -52,7 +52,9 @@ namespace Omnipotent.Services.OmniDefence
         /// cannot tell that the index already delivers it in that order.
         /// </summary>
         internal static Task<RequestWindow> ReadRequestWindowAsync(OmniDefenceStore store, long week, long day)
-            => store.WithReadAsync(async conn =>
+            => store.WithReadAsync(conn => ReadRequestWindowAsync(conn, week, day));
+
+        internal static async Task<RequestWindow> ReadRequestWindowAsync(SqliteConnection conn, long week, long day)
         {
             using var cmd = conn.CreateCommand();
             cmd.CommandText = OverviewWindowSql;
@@ -84,15 +86,26 @@ namespace Omnipotent.Services.OmniDefence
             }
             if (hourRequests > 0) hourly.Add(new HourOfRequests(hour, hourRequests, hourDenied));
             return new RequestWindow(requests7d, requests24h, denied24h, hourly);
-        });
+        }
 
         /// <summary>The ten busiest routes since $t.</summary>
         internal const string OverviewTopRoutesSql =
             "SELECT route, COUNT(*) AS hits FROM requests INDEXED BY ix_requests_ts WHERE utc_ts >= $t GROUP BY route ORDER BY hits DESC, route LIMIT 10";
 
-        /// <summary>Requests since $t by where they came from.</summary>
+        /// <summary>
+        /// Requests since $t by where they came from. Equal counts come last name first: the order
+        /// SQLite already gave them, now asked for, so the running counts can give the same.
+        /// </summary>
         internal const string OverviewOriginsSql =
-            "SELECT origin, COUNT(*) AS hits FROM (SELECT " + DerivedRequestOriginSql + " AS origin FROM requests INDEXED BY ix_requests_ts WHERE utc_ts >= $t) GROUP BY origin ORDER BY hits DESC";
+            "SELECT origin, COUNT(*) AS hits FROM (SELECT " + DerivedRequestOriginSql + " AS origin FROM requests INDEXED BY ix_requests_ts WHERE utc_ts >= $t) GROUP BY origin ORDER BY hits DESC, origin DESC";
+
+        /// <summary>An auth event that counts as an unauthorised attempt.</summary>
+        internal const string UnauthEventSql =
+            "type IN ('UnauthRoute','InsufficientClearance','InvalidPassword','WebsiteNoProfile','WebsiteInvalidProfile')";
+
+        /// <summary>All auth events, and the unauthorised attempts since $day.</summary>
+        internal const string OverviewAuthSql =
+            "SELECT COUNT(*) AS totalAuthEvents, COALESCE(SUM(CASE WHEN utc_ts >= $day AND " + UnauthEventSql + " THEN 1 ELSE 0 END), 0) AS unauth24h FROM auth_events";
 
         /// <summary>
         /// Runs at the very start, before the database opens: registering must not touch the store.
@@ -582,17 +595,19 @@ namespace Omnipotent.Services.OmniDefence
         /// Runs only on the overview refresh worker. Keep all aggregation and database
         /// access here, never in the HTTP handler above.
         /// </summary>
-        internal static Task<string> BuildOverviewJsonAsync(OmniDefence parent)
+        internal static Task<string> BuildOverviewJsonAsync(OmniDefence parent, bool runningCounts)
             => BuildOverviewJsonAsync(parent.Store, parent.Tracker, parent.OverviewStep,
-                parent.OverviewBuildMs, () => parent.Fingerprints?.Backlog ?? 0);
+                parent.OverviewBuildMs, () => parent.Fingerprints?.Backlog ?? 0, runningCounts: runningCounts);
 
         /// <summary>
         /// The build itself, on nothing but the store and the IP records, so a test can run all of it
         /// against a real database. An earlier rework of this build was checked by tests that never
         /// ran it, and in production the overview then went unanswered for eleven days.
+        /// <paramref name="runningCounts"/>: carry the windowed counts from the last build
+        /// (<see cref="OmniDefenceOverviewCounts"/>), or walk the windows again. Same body either way.
         /// </summary>
         internal static async Task<string> BuildOverviewJsonAsync(OmniDefenceStore store, IpThreatTracker tracker,
-            Action<string> reportStep, long lastBuildMs, Func<int> fingerprintBacklog, long? nowUtc = null)
+            Action<string> reportStep, long lastBuildMs, Func<int> fingerprintBacklog, long? nowUtc = null, bool runningCounts = true)
         {
             long now = nowUtc ?? DateTimeOffset.UtcNow.ToUnixTimeSeconds();
             long day = now - 86400;
@@ -618,18 +633,23 @@ namespace Omnipotent.Services.OmniDefence
                 finally { stepMs[name] = (long)System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds; }
             }
 
-            // Windowed counts come from the utc_ts index (the last 7 days only); all-time totals are
+            // The running counts are all read in the first step, from one view of the log; the later
+            // steps that would walk a window then only hand over what it found.
+            // Without them, windowed counts come from the utc_ts index (the last 7 days only); all-time totals are
             // carried forward by the store. One aggregate over the whole table took ~17 s per
             // refresh in production and ran more than half of every minute.
-            var window = await Step("requests in the last 7 days", () => ReadRequestWindowAsync(store, week, day));
+            OmniDefenceOverviewCounts.View? counted = null;
+            var window = await Step("requests in the last 7 days", async () =>
+            {
+                if (!runningCounts) return await ReadRequestWindowAsync(store, week, day);
+                counted = await store.OverviewCounts.ReadAsync(week, day);
+                return counted.Window;
+            });
             var totals = await Step("all-time request totals", () => store.ReadAuditTotalsAsync());
             // The whole of auth_events on purpose: it held 1,741 rows on 10 Nov 2026.
-            var authCountRows = await Step("auth events", () => store.QueryAsync(@"
-                SELECT COUNT(*) AS totalAuthEvents,
-                    COALESCE(SUM(CASE WHEN utc_ts >= $day AND type IN
-                        ('UnauthRoute','InsufficientClearance','InvalidPassword','WebsiteNoProfile','WebsiteInvalidProfile')
-                        THEN 1 ELSE 0 END), 0) AS unauth24h
-                FROM auth_events", new() { ["$day"] = day }));
+            var authCountRows = await Step("auth events", () => counted != null
+                ? Task.FromResult(counted.AuthCounts)
+                : store.QueryAsync(OverviewAuthSql, new() { ["$day"] = day }));
 
             // Enumerate the concurrent tracker once instead of repeatedly sorting it.
             var ips = StepNow("IP records", () => tracker.All().ToArray());
@@ -650,10 +670,12 @@ namespace Omnipotent.Services.OmniDefence
                 unauth = r.UnauthAttempts, country = r.Country, asn = r.Asn, attacker = true
             }).FirstOrDefault();
 
-            var topRoutes = await Step("busiest routes today", () => store.QueryAsync(
-                OverviewTopRoutesSql, new() { ["$t"] = day }));
-            var originBreakdown = await Step("request origins today", () => store.QueryAsync(
-                OverviewOriginsSql, new() { ["$t"] = day }));
+            var topRoutes = await Step("busiest routes today", () => counted != null
+                ? Task.FromResult(counted.TopRoutes)
+                : store.QueryAsync(OverviewTopRoutesSql, new() { ["$t"] = day }));
+            var originBreakdown = await Step("request origins today", () => counted != null
+                ? Task.FromResult(counted.Origins)
+                : store.QueryAsync(OverviewOriginsSql, new() { ["$t"] = day }));
             var classBreakdown = StepNow("class breakdown", () => ClassBreakdown(ips));
             var tagBreakdown = StepNow("tag breakdown", () => TagBreakdown(ips));
             var review = StepNow("review lists", () => JToken.FromObject(OmniDefenceReview.Build(ips, now), CamelCase));
