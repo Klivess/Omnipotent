@@ -793,6 +793,13 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Explore
 
         private int RebuildAssertions()
         {
+            // Where the knowledge layer offers its own facts dataset (as in production) this one is not served, so no query can
+            // read the copy: none is kept, and one that an earlier version left in the file is emptied.
+            if (!bound.ContainsKey(ExploreDatasets.Assertions))
+            {
+                if (CountRows("assertions") > 0) Exec("DELETE FROM assertions");
+                return 0;
+            }
             List<(string Id, long Rec, long? From, long? To, long? Asserted, string Subject, string Attr, string? Value, string Status, string Module, string? Model, string? Pv, double? P, string? Modality, long? Sup, long? Ret)> rows;
             using (var c = Context.Stores.Intel.OpenRead())
                 rows = c.Query(null, """
@@ -829,16 +836,23 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Explore
         private int RebuildJobs()
         {
             long now = Context.Clock.NowMs;
-            List<(long Id, long Created, string Module, string Kind, string State, int Attempts, long? Duration, string? Error)> rows;
+            int copied;
             using (var c = Context.Stores.Intel.OpenRead())
             {
                 long total = c.Scalar<long?>(null, "SELECT SUM(n) FROM job_counts") ?? 0;
                 if (total > LargeJobs && ReadState("jobs.copied_at") is long last && now >= last && now - last < (long)LargeJobsEvery.TotalMilliseconds) return 0;
-                rows = c.Query(null, "SELECT job_id, created_at_ms, module_id, kind, state, attempts, finished_at_ms - started_at_ms, error_class FROM jobs",
-                    r => (r.GetInt64(0), r.GetInt64(1), r.GetString(2), r.GetString(3), r.GetString(4), r.GetInt32(5), r.GetInt64OrNull(6), r.GetStringOrNull(7)));
+                // Row by row from one table to the other: a backlog's million rows are never held in memory at once.
+                using var tx = Db.BeginTransaction();
+                Exec("DELETE FROM jobs");
+                using (var appender = Db.CreateAppender("jobs"))
+                    copied = c.Scan(null, "SELECT job_id, created_at_ms, module_id, kind, state, attempts, finished_at_ms - started_at_ms, error_class FROM jobs", r =>
+                    {
+                        appender.CreateRow().AppendValue(r.GetInt64(0).ToString(CultureInfo.InvariantCulture)).AppendValue(r.GetInt64(1)).AppendValue(r.GetString(2))
+                            .AppendValue(r.GetString(3)).AppendValue(r.GetString(4)).AppendValue(r.GetInt32(5)).AppendValue(r.GetInt64OrNull(6)).AppendValue(r.GetStringOrNull(7)).EndRow();
+                        return true;
+                    });
+                tx.Commit();
             }
-            int copied = Rebuild("jobs", rows, (a, x) => a.CreateRow().AppendValue(x.Id.ToString(CultureInfo.InvariantCulture)).AppendValue(x.Created).AppendValue(x.Module)
-                .AppendValue(x.Kind).AppendValue(x.State).AppendValue(x.Attempts).AppendValue(x.Duration).AppendValue(x.Error).EndRow());
             WriteState("jobs.copied_at", now);
             return copied;
         }

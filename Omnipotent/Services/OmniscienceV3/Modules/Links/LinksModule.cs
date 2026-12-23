@@ -191,6 +191,9 @@ CREATE INDEX ix_link_shares_guild ON link_shares(guild_id, at_ms);
 
         private sealed record Msg(string Id, string Conversation, string? Guild, string Author, string? Person, bool Bot, long SentAt, long IngestedAt, long? DeletedAt, string? Content);
 
+        /// <summary>What is stored of one link in one message, beside the two.</summary>
+        private sealed record Share(string? Person, string Conversation, string? Guild, long AtMs, int Index);
+
         private async Task<string?> ScanAsync(JobContext job)
         {
             var ct = job.Cancellation;
@@ -198,7 +201,6 @@ CREATE INDEX ix_link_shares_guild ON link_shares(guild_id, at_ms);
             using (var c = Context.Stores.Intel.OpenRead()) cursor = c.Scalar<long?>(null, "SELECT value FROM link_state WHERE name='changes'") ?? 0;
             using (var corpus = Context.Stores.Corpus.OpenRead()) maxSeq = ChangeLog.MaxSeq(corpus);
             int looked = 0, shares = 0;
-            bool erased = false;
             while (cursor < maxSeq)
             {
                 ct.ThrowIfCancellationRequested();
@@ -218,23 +220,24 @@ CREATE INDEX ix_link_shares_guild ON link_shares(guild_id, at_ms);
                             WHERE COALESCE(pc.canonical_id, i.person_id)=$p
                             """, r => r.GetString(0), ("$p", Context.Policy.Canonical(person))));
                 }
-                erased |= changes.Any(c => c.Kind == ChangeKinds.PersonErase);
                 long to = changes.Count < 2000 ? maxSeq : changes[^1].Seq;
                 foreach (var chunk in ids.Distinct(StringComparer.Ordinal).Chunk(500))
                 {
                     shares += await ProcessMessagesAsync(chunk, ct).ConfigureAwait(false);
                     looked += chunk.Length;
                 }
+                // Before the cursor passes the erasure: a scan that stops in between meets it again, and doing this twice changes nothing.
+                if (changes.Any(c => c.Kind == ChangeKinds.PersonErase)) await ForgetGoneAsync(ct).ConfigureAwait(false);
                 await Context.Stores.Intel.WriteAsync((c, tx) => c.Exec(tx, "INSERT INTO link_state(name, value) VALUES('changes',$v) ON CONFLICT(name) DO UPDATE SET value=excluded.value", ("$v", to)), ct)
                     .ConfigureAwait(false);
                 cursor = to;
                 await job.ReportProgressAsync(new { cursor, maxSeq, looked }).ConfigureAwait(false);
             }
-            if (erased) await ForgetGoneAsync(ct).ConfigureAwait(false);
             return Json(new { looked, shares, cursor });
         }
 
-        /// <summary>Replaces the links of these messages with what they hold now. Returns the shares written.</summary>
+        /// <summary>Brings the stored links of these messages in line with what they hold now: a share that is stored as it should
+        /// be is left alone, and only links that gained, lost or changed a share are counted again. Returns the shares held.</summary>
         private async Task<int> ProcessMessagesAsync(IReadOnlyCollection<string> ids, CancellationToken ct)
         {
             List<Msg> messages;
@@ -274,16 +277,20 @@ CREATE INDEX ix_link_shares_guild ON link_shares(guild_id, at_ms);
             return await Context.Stores.Intel.WriteAsync((c, tx) =>
             {
                 var touched = new HashSet<string>(StringComparer.Ordinal);
-                foreach (var chunk in ids.Chunk(400))
+                var held = new Dictionary<(string Message, string Url), Share>();
+                foreach (var (m, link, _, index) in found) held.TryAdd((m.Id, link.UrlId), new Share(m.Person, m.Conversation, m.Guild, m.SentAt, index));
+                var kept = new HashSet<(string Message, string Url)>();
+                foreach (var (message, url, share) in c.QueryIn(tx, "SELECT message_id, url_id, person_id, conversation_id, guild_id, at_ms, idx FROM link_shares WHERE message_id IN ({keys})", ids,
+                             r => (r.GetString(0), r.GetString(1), new Share(r.GetStringOrNull(2), r.GetString(3), r.GetStringOrNull(4), r.GetInt64(5), r.GetInt32(6)))))
                 {
-                    var (list, args) = SqlHelpers.InList(chunk, "$m");
-                    touched.UnionWith(c.Query(tx, $"SELECT DISTINCT url_id FROM link_shares WHERE message_id IN ({list})", r => r.GetString(0), args));
-                    c.Exec(tx, $"DELETE FROM link_shares WHERE message_id IN ({list})", args);
+                    if (held.TryGetValue((message, url), out var now) && now == share) { kept.Add((message, url)); continue; }
+                    c.Exec(tx, "DELETE FROM link_shares WHERE message_id=$m AND url_id=$u", ("$m", message), ("$u", url));
+                    touched.Add(url);
                 }
                 foreach (var (m, link, preview, index) in found)
                 {
                     string state = link.Sensitive ? "refused" : LinkParser.MetadataEndpoint(link) != null ? "pending" : "none";
-                    c.Exec(tx, "INSERT OR IGNORE INTO link_urls(url_id, url, host, site, provider, kind, sensitive, unfurl_state) VALUES($i,$u,$h,$s,$p,$k,$se,$st)",
+                    int added = c.Exec(tx, "INSERT OR IGNORE INTO link_urls(url_id, url, host, site, provider, kind, sensitive, unfurl_state) VALUES($i,$u,$h,$s,$p,$k,$se,$st)",
                         ("$i", link.UrlId), ("$u", link.Url), ("$h", link.Host), ("$s", link.Site), ("$p", link.Provider), ("$k", link.Kind), ("$se", link.Sensitive ? 1 : 0), ("$st", state));
                     // The platform's own preview: what the link showed when the message arrived. A looked-up answer is newer and is kept.
                     if (preview != null)
@@ -292,6 +299,8 @@ CREATE INDEX ix_link_shares_guild ON link_shares(guild_id, at_ms);
                                 unfurl_state=CASE WHEN unfurl_state IN ('pending','none','failed') THEN 'done' ELSE unfurl_state END
                             WHERE url_id=$i AND (meta_source IS NULL OR (meta_source='embed' AND meta_at_ms < $at))
                             """, ("$t", preview.Title), ("$a", preview.Author), ("$d", preview.Description), ("$at", m.IngestedAt), ("$i", link.UrlId));
+                    if (added > 0) touched.Add(link.UrlId);
+                    if (kept.Contains((m.Id, link.UrlId))) continue;
                     c.Exec(tx, "INSERT OR IGNORE INTO link_shares(message_id, url_id, person_id, conversation_id, guild_id, at_ms, idx) VALUES($m,$u,$p,$c,$g,$t,$x)",
                         ("$m", m.Id), ("$u", link.UrlId), ("$p", m.Person), ("$c", m.Conversation), ("$g", m.Guild), ("$t", m.SentAt), ("$x", index));
                     touched.Add(link.UrlId);

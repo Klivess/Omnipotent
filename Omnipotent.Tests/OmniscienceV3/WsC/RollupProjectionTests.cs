@@ -2,6 +2,7 @@ using System.Text.Json;
 using Microsoft.Data.Sqlite;
 using Omnipotent.Services.OmniscienceV3;
 using Omnipotent.Services.OmniscienceV3.Kernel;
+using Omnipotent.Services.OmniscienceV3.Kernel.Jobs;
 using Omnipotent.Services.OmniscienceV3.Kernel.Modules;
 using Omnipotent.Services.OmniscienceV3.Knowledge.Policy;
 using Omnipotent.Services.OmniscienceV3.Ml.Encoders;
@@ -94,6 +95,35 @@ namespace Omnipotent.Tests.OmniscienceV3.WsC
             Assert.Equal(0, Scalar<long>(rt.Stores.Intel, "SELECT COUNT(*) FROM rollup_person_day WHERE person_id=$p", ("$p", bot)));
             // Pair cells: replies out of a person equal the replies it made to other people's messages.
             Assert.True(Scalar<long>(rt.Stores.Intel, "SELECT SUM(replies) FROM rollup_pair_day") > 0);
+        }
+
+        [Fact]
+        public async Task ChangesOlderThanAWeek_AreRemovedOnceAnHour_AndNewerOnesStay()
+        {
+            await DrainAsync();
+            long Kept(string subject) => Scalar<long>(rt.Stores.Intel, "SELECT COUNT(*) FROM rollup_changes WHERE subject_id=$s", ("$s", subject));
+            Task AddAsync(string subject, TimeSpan age) => rt.Stores.Intel.WriteAsync((c, tx) => c.Exec(tx,
+                "INSERT INTO rollup_changes(subject_kind, subject_id, day, at_ms) VALUES('test',$s,'*',$t)", ("$s", subject), ("$t", clock.NowMs - (long)age.TotalMilliseconds)));
+            var rollups = rt.Host.Modules.OfType<RollupModule>().Single();
+            Task DrainOnceAsync() => rollups.ExecuteAsync(new JobContext(
+                new JobRecord(1, RollupModule.ModuleId, "drain", "stream", "changes", null, 100, Lane.Cpu, JobStates.Leased, 1, 5, 0, "test", null, null, null, null, null, null, clock.NowMs, clock.NowMs, null, null, null),
+                clock, CancellationToken.None, _ => Task.FromResult(true)));
+
+            await AddAsync("old", TimeSpan.FromDays(8));
+            await AddAsync("new", TimeSpan.FromDays(6));
+            clock.Advance(TimeSpan.FromMinutes(59));
+            await DrainOnceAsync();
+            Assert.Equal(1, Kept("old"));
+            clock.Advance(TimeSpan.FromMinutes(1));
+            await DrainOnceAsync();
+            Assert.Equal(0, Kept("old"));
+            Assert.Equal(1, Kept("new"));
+
+            // A clock that was set back does not put the next removal off.
+            await AddAsync("old", TimeSpan.FromDays(10));
+            clock.Advance(TimeSpan.FromHours(-2));
+            await DrainOnceAsync();
+            Assert.Equal(0, Kept("old"));
         }
 
         [Fact]

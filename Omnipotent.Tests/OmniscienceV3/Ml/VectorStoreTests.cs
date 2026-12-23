@@ -163,6 +163,29 @@ namespace Omnipotent.Tests.OmniscienceV3.Ml
         }
 
         [Fact]
+        public async Task Existing_SaysWhichItemsHaveAVectorOfThatSpaceAndModel_FromTheIndexAlone()
+        {
+            var items = Clustered(1_200, 3, 8, seed: 6).Select(d => new VectorItem(d.Id, d.V, 1)).ToList();
+            await vectors.UpsertAsync("image", "m", items);
+            await vectors.UpsertAsync("image", "other", new[] { items[0] with { ItemId = "other model" } });
+            await vectors.UpsertAsync("face", "m", new[] { items[0] with { ItemId = "other space" } });
+            var asked = items.Select(i => i.ItemId).Concat(new[] { "other model", "other space", "nowhere" }).ToList();
+            var have = vectors.Existing("image", "m", asked);
+            Assert.Equal(vectors.Get("image", "m", asked).Keys.OrderBy(x => x, StringComparer.Ordinal), have.OrderBy(x => x, StringComparer.Ordinal));
+            Assert.Equal(1_200, have.Count);
+            Assert.Empty(vectors.Existing("image", "m", Array.Empty<string>()));
+
+            // What was written or removed a moment ago shows at once.
+            await vectors.DeleteAsync("image", "m", new[] { items[5].ItemId });
+            await vectors.UpsertAsync("image", "m", new[] { items[0] with { ItemId = "nowhere" } });
+            Assert.Equal(new[] { "nowhere" }, vectors.Existing("image", "m", new[] { items[5].ItemId, "nowhere" }));
+
+            using var c = stores.Vectors.OpenRead();
+            var plan = c.Query(null, "EXPLAIN QUERY PLAN SELECT item_id FROM vectors WHERE space='image' AND model='m' AND item_id IN ('a','b')", r => r.GetString(3));
+            Assert.All(plan, p => Assert.Contains("COVERING INDEX", p));
+        }
+
+        [Fact]
         public async Task Search_SkipsVectorsOfAnotherDimensionality()
         {
             await vectors.UpsertAsync("message", "m", new[]

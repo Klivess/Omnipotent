@@ -161,6 +161,14 @@ CREATE TABLE vector_ivf(
             return result;
         }
 
+        /// <summary>Which of the given items have a vector of this model. Answered from the primary-key index alone: no vector is read.</summary>
+        public HashSet<string> Existing(string space, string model, IReadOnlyCollection<string> ids)
+        {
+            using var c = store.OpenRead();
+            return c.QueryIn(null, "SELECT item_id FROM vectors WHERE space=$s AND model=$m AND item_id IN ({keys})", ids, r => r.GetString(0),
+                extra: new (string, object?)[] { ("$s", space), ("$m", model) }).ToHashSet(StringComparer.Ordinal);
+        }
+
         /// <summary>Items stored after <paramref name="afterItemId"/> in id order (bounded): for training sets and rebuilds.</summary>
         public IReadOnlyList<StoredVector> Page(string space, string model, string? afterItemId, int limit)
         {

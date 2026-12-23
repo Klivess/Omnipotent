@@ -50,6 +50,10 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Rollups
 
         internal const string SweepKey = "sweep";
 
+        /// <summary>How often rollup changes older than a week are removed, and when that was last done (null since the start).</summary>
+        private const long PruneChangesEveryMs = 3_600_000;
+        private long? changesPrunedMs;
+
         /// <summary>
         /// Working a long backlog newest first. Every cell is rebuilt from the corpus as it is now, so the order changes are
         /// worked in does not change what a cell holds: only which cells are right first. The sweep therefore:
@@ -205,9 +209,15 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Rollups
             await job.ReportProgressAsync(new { cursor, upper, marked, built, sweep = Progress(sweep) }).ConfigureAwait(false);
             if (built > 0) await KickProjectionsAsync(ct).ConfigureAwait(false);
             // The outbox is a queue with several consumers (projections, the Explore mirror): rows live a week; a consumer
-            // that falls further behind rebuilds from the cells.
-            await Context.Stores.Intel.WriteAsync((c, tx) => c.Exec(tx, "DELETE FROM rollup_changes WHERE at_ms < $cut",
-                ("$cut", Context.Clock.NowMs - 7 * 86_400_000L)), ct).ConfigureAwait(false);
+            // that falls further behind rebuilds from the cells. Finding the old ones reads the whole week, with every other
+            // writer of the store waiting, so it is done once an hour and not by every drain (one starts every 30 seconds).
+            long now = Context.Clock.NowMs;
+            if (changesPrunedMs is not { } at || now - at is < 0 or >= PruneChangesEveryMs)
+            {
+                await Context.Stores.Intel.WriteAsync((c, tx) => c.Exec(tx, "DELETE FROM rollup_changes WHERE at_ms < $cut",
+                    ("$cut", now - 7 * 86_400_000L)), ct).ConfigureAwait(false);
+                changesPrunedMs = now;
+            }
             // What this drain did of a sweep (pages of messages, pages of other changes, whether it ended here), and where the
             // sweep stands now.
             var swept = messagePages + changePages > 0 ? new { messagePages, changePages, finished } : null;

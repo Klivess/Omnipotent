@@ -9,6 +9,7 @@ using Omnipotent.Services.OmniscienceV3.Kernel;
 using Omnipotent.Services.OmniscienceV3.Kernel.Jobs;
 using Omnipotent.Services.OmniscienceV3.Kernel.Modules;
 using Omnipotent.Services.OmniscienceV3.Llm;
+using Omnipotent.Services.OmniscienceV3.Ml.Vectors;
 using Omnipotent.Services.OmniscienceV3.Ml.Vision;
 using Omnipotent.Services.OmniscienceV3.ReadModels;
 using Omnipotent.Services.OmniscienceV3.Storage;
@@ -277,6 +278,89 @@ namespace Omnipotent.Tests.AuditFixes.P088
             await rt.Stores.Intel.WriteAsync((c, tx) => c.Exec(tx, "DELETE FROM jobs"));
             await RunAsync(MediaVisualModule.ModuleId, MediaVisualModule.SweepKind, null);
             Assert.Equal(rest.Skip(10), Queued(MediaVisualModule.ModuleId).Intersect(rest.Skip(10)));
+        }
+
+        /// <summary>A long archive, without files: 1,300 attachments in id order (three pages), every tenth no image, one image not stored.</summary>
+        private async Task<List<string>> ArchiveAsync()
+        {
+            await rt.Stores.Corpus.WriteAsync((c, tx) => c.Exec(tx, """
+                WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 1299)
+                INSERT INTO attachments(attachment_id, message_id, idx, media_kind, cas_sha256, download_state, created_at_ms)
+                SELECT printf('z%04d', i), 'zm' || i, 0, CASE WHEN i % 10 = 9 THEN 'file' ELSE 'image' END, printf('%064d', i), CASE WHEN i = 700 THEN 'quarantined' ELSE 'done' END, i FROM n
+                """));
+            return Enumerable.Range(0, 1_300).Where(i => i % 10 != 9 && i != 700).Select(i => "z" + i.ToString("0000")).ToList();
+        }
+
+        /// <summary>What one sweep queues on an empty queue.</summary>
+        private async Task<List<string>> SweptAsync(string moduleId, string sweepKind)
+        {
+            await rt.Stores.Intel.WriteAsync((c, tx) => c.Exec(tx, "DELETE FROM jobs"));
+            await RunAsync(moduleId, sweepKind, null);
+            return Queued(moduleId);
+        }
+
+        [Fact]
+        public async Task TheVisualSweep_QueuesNothingOnceAllIsEmbedded_AndAnyImageThatLosesItsVector()
+        {
+            var images = await ArchiveAsync();
+            Task<List<string>> Swept() => SweptAsync(MediaVisualModule.ModuleId, MediaVisualModule.SweepKind);
+            VectorItem Item(string id) => new(id, new float[] { 1, 0 }, 1);
+            var missing = new[] { images[0], images[449], images[450], images[^1] };
+            await rt.Vectors!.UpsertAsync(VectorSpaces.Image, "test.1", images.Except(missing).Select(Item).ToList());
+            // A vector of another model, or in another space, is not this one's.
+            await rt.Vectors.UpsertAsync(VectorSpaces.Image, "test.0", missing.Select(Item).ToList());
+            await rt.Vectors.UpsertAsync(VectorSpaces.Face, "test.1", missing.Select(Item).ToList());
+            Assert.Equal(missing, await Swept());
+
+            await rt.Vectors.UpsertAsync(VectorSpaces.Image, "test.1", missing.Select(Item).ToList());
+            Assert.Empty(await Swept());
+            await rt.Vectors.DeleteAsync(VectorSpaces.Image, "test.1", new[] { images[600] });
+            Assert.Equal(new[] { images[600] }, await Swept());
+        }
+
+        [Theory]
+        [InlineData(MediaTextModule.ModuleId, MediaTextModule.SweepKind, "ocr")]
+        [InlineData(MediaCaptionModule.ModuleId, MediaCaptionModule.SweepKind, "caption")]
+        public async Task TheTextAndCaptionSweeps_QueueNothingOnceAllIsLabelled_AndAnyImageThatLosesItsLabel(string moduleId, string sweepKind, string task)
+        {
+            var images = await ArchiveAsync();
+            var missing = new[] { images[0], images[449], images[450], images[^1] };
+            await rt.Stores.Intel.WriteAsync((c, tx) =>
+            {
+                foreach (string id in images.Except(missing))
+                    c.Exec(tx, """
+                        INSERT INTO labels(item_kind, item_id, item_version, task, label, signals_json, model, model_version, as_of_ms, source_seq) VALUES('attachment',$i,1,$t,'x','{}','test','v1',1,1)
+                        """, ("$i", id), ("$t", task));
+            });
+            Assert.Equal(missing, await SweptAsync(moduleId, sweepKind));
+
+            foreach (string id in missing) await LabelAsync(id, task, "{}");
+            Assert.Empty(await SweptAsync(moduleId, sweepKind));
+            await rt.Stores.Intel.WriteAsync((c, tx) => c.Exec(tx, "DELETE FROM labels WHERE item_id=$i", ("$i", images[600])));
+            Assert.Equal(new[] { images[600] }, await SweptAsync(moduleId, sweepKind));
+        }
+
+        [Fact]
+        public async Task TheStoreSweep_QueuesOneProbeForEachStoredFileNotProbedYet_AndNoneForAFileThatWasSetAside()
+        {
+            await ArchiveAsync();
+            Task<List<string>> Swept() => SweptAsync(MediaModule.ModuleId, MediaModule.SweepKind);
+            await rt.Stores.Intel.WriteAsync((c, tx) => c.Exec(tx, """
+                WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 1299)
+                INSERT INTO media_objects(sha256, media_kind, size_bytes, state, probed_at_ms, source_seq) SELECT printf('%064d', i), 'image', 1, 'ok', 1, 1 FROM n WHERE i NOT IN (499, 500, 700, 1299)
+                """));
+            // The file of z0500 is attached twice more: once under an earlier id that is not stored, once under a later one.
+            await rt.Stores.Corpus.WriteAsync((c, tx) => c.Exec(tx, """
+                INSERT INTO attachments(attachment_id, message_id, idx, media_kind, cas_sha256, download_state, created_at_ms)
+                VALUES('a-first', 'x1', 0, 'image', printf('%064d', 500), 'quarantined', 1), ('zz-last', 'x2', 0, 'image', printf('%064d', 500), 'done', 1)
+                """));
+            Assert.Equal(new[] { "z0499", "z0500", "z1299" }, await Swept());
+
+            await rt.Stores.Intel.WriteAsync((c, tx) => c.Exec(tx,
+                "INSERT INTO media_objects(sha256, media_kind, size_bytes, state, probed_at_ms, source_seq) SELECT printf('%064d', column1), 'image', 1, 'ok', 1, 1 FROM (VALUES(499),(500),(1299))"));
+            Assert.Empty(await Swept());
+            await rt.Stores.Intel.WriteAsync((c, tx) => c.Exec(tx, "DELETE FROM media_objects WHERE sha256=printf('%064d', 42)"));
+            Assert.Equal(new[] { "z0042" }, await Swept());
         }
 
         // ── the marks visual search filters on ───────────────────────────────────

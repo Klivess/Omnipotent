@@ -69,8 +69,8 @@ lands, so a restart can resume from it.
   badly declared (unknown dataset id, a name that is not a plain identifier, a clashing id) is reported in the service log and
   left out; the rest are served. **Integrator:** construct Explore last, as `new ExploreModule(() => modules)` (see
   `OmniscienceV3.BuildModules`), and have WS-B's knowledge modules return their `KnowledgeSchema.DatasetTables` as
-  `ExploreSource`s. WS-B's `knowledge.assertions` then supersedes Explore's own smaller `assertions` dataset, which can be
-  removed from `ExploreDatasets` in the same change.
+  `ExploreSource`s. WS-B's `knowledge.assertions` then supersedes Explore's own smaller `assertions` dataset, which is neither
+  served nor copied while it is offered.
 - **Lens and buckets:** every bucket (hour, day, week, month, quarter, year, hour of day, weekday) is computed on Klives's zone,
   the author's own zone (messages only: each message is mirrored with its author's zone for that month and that zone's UTC
   offset at the instant; UTC while the zone is unknown), UTC, or any IANA zone. Offsets come from `Temporal.Zones.OffsetSegments`

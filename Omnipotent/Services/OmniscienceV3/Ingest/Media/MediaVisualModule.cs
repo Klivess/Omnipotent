@@ -320,23 +320,29 @@ CREATE TABLE media_unembeddable(
             while (queued < budget)
             {
                 ct.ThrowIfCancellationRequested();
-                List<(string Id, string? Author, string Sha)> page;
+                List<(string Id, string MessageId, string Sha)> page;
                 using (var c = Context.Stores.Corpus.OpenRead())
                     page = c.Query(null, $"""
-                        SELECT a.attachment_id, m.author_identity_id, a.cas_sha256 FROM attachments a LEFT JOIN messages m ON m.message_id = a.message_id
-                        WHERE a.attachment_id > $after AND a.media_kind='image' AND a.download_state='done' AND a.cas_sha256 IS NOT NULL
-                        ORDER BY a.attachment_id LIMIT {PageSize}
-                        """, r => (r.GetString(0), r.GetStringOrNull(1), r.GetString(2)), ("$after", sweepCursor));
-                var have = Context.Vectors.Get(VectorSpaces.Image, embedder.ModelVersion, page.Select(p => p.Id).ToList());
+                        SELECT attachment_id, message_id, cas_sha256 FROM attachments
+                        WHERE attachment_id > $after AND media_kind='image' AND download_state='done' AND cas_sha256 IS NOT NULL
+                        ORDER BY attachment_id LIMIT {PageSize}
+                        """, r => (r.GetString(0), r.GetString(1), r.GetString(2)), ("$after", sweepCursor));
+                // Once an archive is done nearly every image has its vector: only for the others is the poster looked up.
+                var have = Context.Vectors.Existing(VectorSpaces.Image, embedder.ModelVersion, page.Select(p => p.Id).ToList());
+                var left = page.Where(p => !have.Contains(p.Id)).ToList();
+                Dictionary<string, string?> authors;
+                using (var c = Context.Stores.Corpus.OpenRead())
+                    authors = c.QueryIn(null, "SELECT message_id, author_identity_id FROM messages WHERE message_id IN ({keys})", left.Select(p => p.MessageId).Distinct(StringComparer.Ordinal).ToList(),
+                        r => (Id: r.GetString(0), Author: r.GetStringOrNull(1))).ToDictionary(x => x.Id, x => x.Author, StringComparer.Ordinal);
                 HashSet<string> cannot;
                 using (var c = Context.Stores.Intel.OpenRead())
-                    cannot = c.QueryIn(null, "SELECT sha256 FROM media_unembeddable WHERE model_version=$v AND sha256 IN ({keys})", page.Select(p => p.Sha).Distinct(StringComparer.Ordinal).ToList(),
+                    cannot = c.QueryIn(null, "SELECT sha256 FROM media_unembeddable WHERE model_version=$v AND sha256 IN ({keys})", left.Select(p => p.Sha).Distinct(StringComparer.Ordinal).ToList(),
                         r => r.GetString(0), extra: ("$v", embedder.ModelVersion)).ToHashSet(StringComparer.Ordinal);
-                foreach (var (id, author, sha) in page)
+                foreach (var (id, messageId, sha) in page)
                 {
                     sweepCursor = id;
                     // Embedded, or a job would only say it cannot be: the file is unreadable, or analysis is off for its poster.
-                    if (have.ContainsKey(id) || cannot.Contains(sha) || off.Author(author)) continue;
+                    if (have.Contains(id) || cannot.Contains(sha) || off.Author(authors.GetValueOrDefault(messageId))) continue;
                     await Context.Jobs.EnqueueAsync(Job(EmbedKind, "attachment", id, priority: 90), ct).ConfigureAwait(false);
                     if (++queued >= budget) break;
                 }

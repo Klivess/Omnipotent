@@ -245,6 +245,123 @@ namespace Omnipotent.Tests.OmniscienceV3.WsC
             Assert.Throws<KeyNotFoundException>(() => links.PersonLinks("p-nobody"));
         }
 
+        /// <summary>The stored counts of every link, which must be what counting its shares gives.</summary>
+        private static void AssertCountsAreRight(SignalsHarness h)
+        {
+            using var c = h.Runtime.Stores.Intel.OpenRead();
+            var stored = c.Query(null, "SELECT url_id || '|' || shares || '|' || sharers || '|' || first_shared_ms || '|' || last_shared_ms FROM link_urls ORDER BY url_id", r => r.GetString(0));
+            var counted = c.Query(null, "SELECT url_id || '|' || COUNT(*) || '|' || COUNT(DISTINCT person_id) || '|' || MIN(at_ms) || '|' || MAX(at_ms) FROM link_shares GROUP BY url_id ORDER BY url_id", r => r.GetString(0));
+            Assert.Equal(counted, stored);
+        }
+
+        [Fact]
+        public async Task AnEditThatKeepsItsLinks_WritesNoShare_AndTheCountsStayRightThroughEditsMergesAndDeletes()
+        {
+            const string PageA = "https://example.test/a", PageB = "https://example.test/b", PageC = "https://example.test/c";
+            await using var h = await SignalsHarness.StartAsync(links: true);
+            string a1 = await h.PostAsync(General, Ana, PageA + " and " + PageB);
+            h.Clock.Advance(TimeSpan.FromMinutes(1));
+            string b1 = await h.PostAsync(General, Ben, PageA);
+            await RunAsync(h);
+            AssertCountsAreRight(h);
+            await h.Runtime.Stores.Intel.WriteAsync((c, tx) => c.Exec(tx, """
+                CREATE TABLE test_writes(what TEXT NOT NULL);
+                CREATE TRIGGER test_added AFTER INSERT ON link_shares BEGIN INSERT INTO test_writes VALUES('added'); END;
+                CREATE TRIGGER test_removed AFTER DELETE ON link_shares BEGIN INSERT INTO test_writes VALUES('removed'); END;
+                CREATE TRIGGER test_counted AFTER UPDATE OF shares ON link_urls BEGIN INSERT INTO test_writes VALUES('counted'); END;
+                """));
+            async Task<string> WritesAsync()
+            {
+                await RunAsync(h, minutes: 1);
+                AssertCountsAreRight(h);
+                string writes = Intel<string>(h, "SELECT COALESCE(group_concat(what || ' ' || n, ', '), '') FROM (SELECT what, COUNT(*) AS n FROM test_writes GROUP BY what ORDER BY what)");
+                await h.Runtime.Stores.Intel.WriteAsync((c, tx) => c.Exec(tx, "DELETE FROM test_writes"));
+                return writes;
+            }
+
+            // The words around the links change: nothing is written. A preview that came with the edit is still taken.
+            await h.EditAsync(a1, "look: " + PageA + " and also " + PageB);
+            await EmbedAsync(h, a1, PageA, "Page A", "The first page", "Example");
+            Assert.Equal("", await WritesAsync());
+            Assert.Equal("Page A", Intel<string>(h, "SELECT title FROM link_urls WHERE url=$u", ("$u", PageA)));
+
+            // One link swapped for another: the one that stayed is not counted again, the one nobody shares any more is gone.
+            await h.EditAsync(a1, PageA + " and " + PageC);
+            Assert.Equal("added 1, counted 2, removed 1", await WritesAsync());
+            Assert.Equal(0, Intel<long>(h, "SELECT COUNT(*) FROM link_urls WHERE url=$u", ("$u", PageB)));
+
+            // The same links in another order: their places in the message are stored, so they are written again.
+            await h.EditAsync(a1, PageC + " and " + PageA);
+            Assert.Equal("added 2, counted 2, removed 2", await WritesAsync());
+
+            // Ben turns out to be Ana. His share follows when his message is next read, and one person has shared the page.
+            await h.Runtime.Stores.Corpus.WriteAsync((c, tx) => c.Exec(tx, "UPDATE person_canonical SET canonical_id='p-ana' WHERE person_id='p-ben'"));
+            await h.EditAsync(b1, "this one: " + PageA);
+            Assert.Equal("added 1, counted 1, removed 1", await WritesAsync());
+            Assert.Equal("2|1", Intel<string>(h, "SELECT shares || '|' || sharers FROM link_urls WHERE url=$u", ("$u", PageA)));
+
+            await h.DeleteAsync(a1);
+            Assert.Equal("counted 2, removed 2", await WritesAsync());
+            Assert.Equal("1|1", Intel<string>(h, "SELECT shares || '|' || sharers FROM link_urls WHERE url=$u", ("$u", PageA)));
+            Assert.Equal(1, Intel<long>(h, "SELECT COUNT(*) FROM link_urls"));
+        }
+
+        [Fact]
+        public async Task AScanThatStopsWhileForgettingSomeone_MeetsTheErasureAgain_AndRepeatingItChangesNothing()
+        {
+            const string Shared = "https://example.test/shared", Only = "https://example.test/only-ben";
+            await using var h = await SignalsHarness.StartAsync(links: true);
+            await h.PostAsync(General, Ana, Shared);
+            string b1 = await h.PostAsync(General, Ben, Shared + " and " + Only);
+            await RunAsync(h);
+            Assert.Equal("2|2", Intel<string>(h, "SELECT shares || '|' || sharers FROM link_urls WHERE url=$u", ("$u", Shared)));
+
+            long Cursor() => Intel<long>(h, "SELECT value FROM link_state WHERE name='changes'");
+            List<string> Stored()
+            {
+                using var c = h.Runtime.Stores.Intel.OpenRead();
+                return c.Query(null, "SELECT url || '|' || shares || '|' || sharers || '|' || first_shared_ms || '|' || last_shared_ms FROM link_urls ORDER BY url", r => r.GetString(0));
+            }
+            Task<string?> ScanAsync()
+            {
+                var job = new JobRecord(1, LinksModule.ModuleId, LinksModule.ScanKind, "stream", "messages", null, 90, Lane.Cpu, JobStates.Leased, 1, 2, 0, "test", null, null, null, null, null, null,
+                    h.Clock.NowMs, h.Clock.NowMs, null, null, null);
+                return h.Runtime.Host.Resolve(LinksModule.ModuleId, LinksModule.ScanKind)!(new JobContext(job, h.Clock, CancellationToken.None, _ => Task.FromResult(true)));
+            }
+
+            // Ben is forgotten: he and his message are gone, his shares were swept, and the erasure is announced.
+            await h.Runtime.Stores.Corpus.WriteAsync((c, tx) =>
+            {
+                c.Exec(tx, "DELETE FROM messages WHERE message_id=$m", ("$m", b1));
+                c.Exec(tx, "DELETE FROM persons WHERE person_id='p-ben'");
+                ChangeLog.Append(c, tx, h.Clock.NowMs, ChangeKinds.PersonErase, "p-ben", null, null, SourceKinds.Operator);
+            });
+            await h.Runtime.Stores.Intel.WriteAsync((c, tx) =>
+            {
+                c.Exec(tx, "DELETE FROM link_shares WHERE person_id='p-ben'");
+                c.Exec(tx, "CREATE TRIGGER test_stop BEFORE UPDATE OF shares ON link_urls BEGIN SELECT RAISE(ABORT, 'stopped here'); END");
+            });
+            long before = Cursor();
+
+            // The scan stops while it counts again: the erasure is not behind the cursor.
+            await Assert.ThrowsAnyAsync<Exception>(ScanAsync);
+            Assert.Equal(before, Cursor());
+            Assert.Equal(2, Stored().Count);
+
+            await h.Runtime.Stores.Intel.WriteAsync((c, tx) => c.Exec(tx, "DROP TRIGGER test_stop"));
+            await ScanAsync();
+            Assert.True(Cursor() > before);
+            AssertCountsAreRight(h);
+            var after = Stored();
+            Assert.StartsWith(Shared + "|1|1|", Assert.Single(after));
+
+            // Stopped after the counting but before the cursor was saved: the same pass again gives the same result.
+            await h.Runtime.Stores.Intel.WriteAsync((c, tx) => c.Exec(tx, "UPDATE link_state SET value=$v WHERE name='changes'", ("$v", before)));
+            await ScanAsync();
+            Assert.Equal(after, Stored());
+            AssertCountsAreRight(h);
+        }
+
         [Fact]
         public async Task Links_AreFiledUnderATopic_ButNeverUnderASpecialCategory()
         {
