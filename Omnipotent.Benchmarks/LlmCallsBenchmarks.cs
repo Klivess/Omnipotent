@@ -41,16 +41,27 @@ internal static class LlmCallsData
         };
     }
 
-    /// <summary>Waits for the indexes the version under test builds after its start, if it builds any.</summary>
-    public static async Task IndexedAsync(LlmTelemetryDb db)
+    /// <summary>
+    /// Waits until a started ledger has done its start-up work, so every version is measured over the same quiet one:
+    /// the writer's first upkeep (it prunes, then ANALYZE makes sqlite_stat1) and, where the version under test has them,
+    /// the counts table and the call indexes it builds beside the writer. Then empties the write-ahead log all that left.
+    /// </summary>
+    public static async Task QuietAsync(LlmTelemetryDb db)
     {
-        if (typeof(LlmTelemetryDb).GetMethod("BuildCallIndexes") == null) return;
-        for (int i = 0; i < 1200; i++)
-        {
-            if (Scalar(db, "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('ix_calls_lane', 'ix_calls_failed');") == 2) return;
-            await Task.Delay(50);
-        }
-        throw new InvalidOperationException("The call indexes were not built.");
+        var done = new List<string> { "SELECT COUNT(*) > 0 FROM sqlite_master WHERE name = 'sqlite_stat1';" };
+        if (typeof(LlmTelemetryDb).GetMethod("FillRouterHours") != null) done.Add("SELECT COUNT(*) > 0 FROM router_hours WHERE router = '';");
+        if (typeof(LlmTelemetryDb).GetMethod("BuildCallIndexes") != null) done.Add("SELECT COUNT(*) = 2 FROM sqlite_master WHERE name IN ('ix_calls_lane', 'ix_calls_failed');");
+        var waited = System.Diagnostics.Stopwatch.StartNew();
+        foreach (string sql in done)
+            while (Scalar(db, sql) == 0)
+            {
+                if (waited.Elapsed > TimeSpan.FromSeconds(60)) throw new InvalidOperationException("The ledger's start-up work did not end: " + sql);
+                await Task.Delay(50);
+            }
+        // Whoever made the last of it holds this lock until it is over.
+        await db.WriteLock.WaitAsync();
+        try { Scalar(db, "PRAGMA wal_checkpoint(TRUNCATE);"); }
+        finally { db.WriteLock.Release(); }
     }
 
     public static long Scalar(LlmTelemetryDb db, string sql)
@@ -78,7 +89,7 @@ public sealed class LlmCallsListBenchmark(string list) : IBenchmark
         var db = LlmCallsData.Create(workDirectory, new Random(42), DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
         ledger = new LlmTelemetry(db);
         ledger.Start();
-        await LlmCallsData.IndexedAsync(db);
+        await LlmCallsData.QuietAsync(db);
         filter = typeof(KliveLLMRoutes).GetMethod("CallFilter", BindingFlags.Static | BindingFlags.NonPublic)!;
     }
 
@@ -119,7 +130,7 @@ public sealed class LlmCallsWriteBenchmark : IBenchmark
         var db = LlmCallsData.Create(workDirectory, random, now);
         ledger = new LlmTelemetry(db);
         ledger.Start();
-        await LlmCallsData.IndexedAsync(db);
+        await LlmCallsData.QuietAsync(db);
         for (int b = 0; b <= WarmIterations; b++)
         {
             var batch = new LlmTelemetryDb.Batch();

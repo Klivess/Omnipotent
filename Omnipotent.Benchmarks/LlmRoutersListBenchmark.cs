@@ -52,7 +52,7 @@ public sealed class LlmRoutersListBenchmark : IBenchmark
         }
         ledger = new LlmTelemetry(db);
         ledger.Start();
-        await FilledAsync(db);
+        await LlmCallsData.QuietAsync(db);
 
         protector = new OmniSettingsProtector(RandomNumberGenerator.GetBytes(32));
         var settings = new OmniGlobalSettingsManager(Path.Combine(workDirectory, "settings"), protector) { serviceID = "settings" };
@@ -63,26 +63,6 @@ public sealed class LlmRoutersListBenchmark : IBenchmark
         llm = new LlmService { serviceID = "11111111", Routing = LlmRoutingStore.InMemory(new LlmRoutingDocument()), RouterConfigurationOverride = _ => null, Ledger = ledger };
         llm.ReplaceDataManager(manager);
         view = typeof(KliveLLMRoutes).GetMethod("RoutersView", BindingFlags.Static | BindingFlags.NonPublic)!;
-    }
-
-    /// <summary>Waits for the counts table where the version under test has one: Start creates it, and its row without a router marks it complete.</summary>
-    private static async Task FilledAsync(LlmTelemetryDb db)
-    {
-        if (Scalar(db, "SELECT COUNT(*) FROM sqlite_master WHERE name = 'router_hours';") == 0) return;
-        for (int i = 0; i < 1200; i++)
-        {
-            if (Scalar(db, "SELECT COUNT(*) FROM router_hours WHERE router = '';") > 0) return;
-            await Task.Delay(50);
-        }
-        throw new InvalidOperationException("router_hours was not filled.");
-    }
-
-    private static long Scalar(LlmTelemetryDb db, string sql)
-    {
-        using var conn = db.Open();
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText = sql;
-        return Convert.ToInt64(cmd.ExecuteScalar());
     }
 
     private string HourJson(long ts)
