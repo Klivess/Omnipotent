@@ -1602,8 +1602,7 @@ namespace Omnipotent.Services.Demiurge
                 catch (Exception ex) { await Err(req, ex); }
             }, HttpMethod.Get, DemiurgePerms.DetailsRead);
 
-            // Patch one or more settings. Route values are ordered JSON arrays; scalar settings
-            // retain their natural JSON type.
+            // Patch one or more settings.
             await parent.RegisterHttpRouteAsync("/demiurge/settings/update", async req =>
             {
                 try
@@ -1653,95 +1652,6 @@ namespace Omnipotent.Services.Demiurge
                 }
                 catch (Exception ex) { await Err(req, ex); }
             }, HttpMethod.Post, DemiurgePerms.LifecycleManage);
-
-            // Which request parameters the models on a route can actually be given, resolved LIVE from
-            // OpenRouter's per-model `supported_parameters`. GET ?models=a,b,c (a route's ordered list).
-            //
-            // A route sends one primary plus OpenRouter's fallback models, and any of them may serve the
-            // request, so `supportedByAll` marks the parameters that hold for the whole route — those are
-            // the ones the UI offers without a caveat. When the catalog can't be reached every parameter
-            // is still offered (fromCatalog=false): OpenRouter ignores a parameter a model doesn't
-            // implement, so offering one is harmless, whereas hiding it would silently drop configuration.
-            await parent.RegisterHttpRouteAsync("/demiurge/models/parameters", async req =>
-            {
-                try
-                {
-                    var models = (req.userParameters?.Get("models") ?? "")
-                        .Split([',', '\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
-                        .Select(m => m.Trim()).Where(m => m.Length > 0)
-                        .Distinct(StringComparer.OrdinalIgnoreCase).Take(8).ToList();
-
-                    Task<IReadOnlyList<OpenRouterModelParameterSupport>> parameterSupportTask =
-                        models.Count == 0 || parent.ProviderContexts == null
-                            ? Task.FromResult<IReadOnlyList<OpenRouterModelParameterSupport>>([])
-                            : parent.ProviderContexts.ResolveParametersAsync(models);
-                    Task<IReadOnlyList<OpenRouterModelProviderSupport>> providerSupportTask =
-                        models.Count == 0 || parent.ProviderContexts == null
-                            ? Task.FromResult<IReadOnlyList<OpenRouterModelProviderSupport>>([])
-                            : parent.ProviderContexts.ResolveProvidersAsync(models);
-                    await Task.WhenAll(parameterSupportTask, providerSupportTask);
-                    IReadOnlyList<OpenRouterModelParameterSupport> support = await parameterSupportTask;
-                    IReadOnlyList<OpenRouterModelProviderSupport> providerSupport = await providerSupportTask;
-                    var resolved = support.Where(s => s.FromCatalog).ToList();
-                    var providerOptions = providerSupport
-                        .Where(s => s.FromCatalog)
-                        .SelectMany(s => s.Providers)
-                        .GroupBy(p => p.Tag, StringComparer.OrdinalIgnoreCase)
-                        .Select(group => new
-                        {
-                            value = group.First().Tag,
-                            label = group.First().Name,
-                        })
-                        .OrderBy(p => p.label, StringComparer.OrdinalIgnoreCase)
-                        .ThenBy(p => p.value, StringComparer.OrdinalIgnoreCase)
-                        .ToList();
-
-                    // Every definition is returned so the UI can render a value already saved against a
-                    // model the catalog no longer lists; `supportedBy` is what drives the dropdown.
-                    var parameters = ModelParameterCatalog.Definitions.Select(d => new
-                    {
-                        name = d.Name,
-                        label = d.Label,
-                        kind = d.Kind == ModelParameterKind.MultiEnum
-                            ? "multi-enum"
-                            : d.Kind.ToString().ToLowerInvariant(),
-                        min = d.Min,
-                        max = d.Max,
-                        step = d.Step,
-                        description = d.Description,
-                        defaultHint = d.DefaultHint,
-                        openRouterOnly = d.OpenRouterOnly,
-                        // Endpoint provider choices are fetched live for this exact model/fallback
-                        // set. Their stored values are provider tags, while labels remain human-friendly.
-                        options = string.Equals(d.Name, "provider", StringComparison.OrdinalIgnoreCase)
-                            ? (object)providerOptions
-                            : d.Options,
-                        supportedBy = !d.ModelCapabilityGated
-                            ? models
-                            : resolved
-                                .Where(s => s.SupportedParameters.Contains(d.Name, StringComparer.OrdinalIgnoreCase))
-                                .Select(s => s.RequestedModel).ToList(),
-                        // With no catalog answer at all, "unknown" is reported as supported so the
-                        // parameter stays configurable rather than vanishing on a transient fetch failure.
-                        supportedByAll = !d.ModelCapabilityGated || resolved.Count == 0 || resolved.All(
-                            s => s.SupportedParameters.Contains(d.Name, StringComparer.OrdinalIgnoreCase)),
-                    }).ToList();
-
-                    await req.ReturnResponse(Json(new
-                    {
-                        models = support.Select(s => new
-                        {
-                            model = s.RequestedModel,
-                            resolvedModel = s.ResolvedModel,
-                            fromCatalog = s.FromCatalog,
-                            supported = s.SupportedParameters,
-                        }).ToList(),
-                        parameters,
-                        fromCatalog = resolved.Count > 0,
-                    }));
-                }
-                catch (Exception ex) { await Err(req, ex); }
-            }, HttpMethod.Get, DemiurgePerms.DetailsRead);
 
             // ── System default settings (what NEW Stewards inherit) — Demiurge's own config, not OmniSettings ──
             await parent.RegisterHttpRouteAsync("/demiurge/system/settings", async req =>

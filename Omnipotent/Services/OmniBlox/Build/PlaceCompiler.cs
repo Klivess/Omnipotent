@@ -27,6 +27,8 @@ namespace Omnipotent.Services.OmniBlox.Build
         public string? TelemetrySecret { get; init; }
         /// <summary>Set for the owner's playtest builds; null for the real game.</summary>
         public PlaytestOptions? Playtest { get; init; }
+        /// <summary>Hears how many of the world's objects are placed, and how many there are; throwing stops the compile (a cancelled playtest).</summary>
+        public Action<int, int>? Placed { get; init; }
         /// <summary>
         /// The engine-test build: Config.Testing is on (memory saves, no telemetry), and every server Script
         /// becomes a ModuleScript returning its code as a function (tagged OmniTestScript), because Roblox's Luau
@@ -279,8 +281,10 @@ namespace Omnipotent.Services.OmniBlox.Build
 
             var assets = new AssetSource(input);
             bool hasSpawn = false;
+            int objectsPlaced = 0;
             foreach (var obj in scene.Objects)
             {
+                input.Placed?.Invoke(objectsPlaced++, scene.Objects.Count);
                 try
                 {
                     var built = BuildObject(obj, assets, result);
@@ -293,6 +297,7 @@ namespace Omnipotent.Services.OmniBlox.Build
                     result.Errors.Add($"scene object '{obj.Id}' ({obj.Name}): {ex.Message}");
                 }
             }
+            input.Placed?.Invoke(scene.Objects.Count, scene.Objects.Count);
             if (!hasSpawn)
             {
                 result.Warnings.Add("scene.json has no spawn; a default SpawnLocation was added at the origin.");

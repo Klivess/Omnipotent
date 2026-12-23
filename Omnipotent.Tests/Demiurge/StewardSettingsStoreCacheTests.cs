@@ -39,7 +39,7 @@ namespace Omnipotent.Tests.Demiurge
             Assert.True(scope.StillValid());
 
             var s = store.Get(pid);
-            s.CommanderModel = "custom/commander";
+            s.DesktopImage = "custom/desktop";
             store.Save(s);
 
             Assert.False(scope.StillValid());
@@ -61,7 +61,7 @@ namespace Omnipotent.Tests.Demiurge
             Assert.True(scope.StillValid());
 
             var s = store.Get(pid);
-            s.CommanderModel = "custom/commander";
+            s.DesktopImage = "custom/desktop";
             store.Save(s);
 
             Assert.False(scope.StillValid());
@@ -79,7 +79,7 @@ namespace Omnipotent.Tests.Demiurge
             var scope = CacheFillProbe.Fill(() => store.Get(mine));
 
             var s = store.Get(other);
-            s.CommanderModel = "custom/unrelated";
+            s.DesktopImage = "custom/unrelated";
             store.Save(s);
 
             Assert.True(scope.StillValid());
@@ -108,7 +108,7 @@ namespace Omnipotent.Tests.Demiurge
                 Assert.True(scope.StillValid());
 
                 var defaults = store.GetSystemDefaults();
-                defaults.CommanderModel = "custom/system-wide";
+                defaults.DesktopImage = "custom/system-wide";
                 store.SaveSystemDefaults(defaults);
 
                 Assert.False(scope.StillValid());

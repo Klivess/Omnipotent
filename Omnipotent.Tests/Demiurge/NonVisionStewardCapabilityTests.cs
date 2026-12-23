@@ -293,31 +293,26 @@ public class NonVisionStewardCapabilityTests
     }
 
     [Fact]
-    public async Task MixedFallbackRoutes_DisableOptionalImageInputConservatively()
+    public async Task ImageInput_FollowsTheRoutedModel_AndAFailedLookupLeavesTheAgentTextOnly()
     {
-        static ModelCapabilities Capabilities(bool imageInput) => new(
+        static Task<ModelCapabilities> Capabilities(bool imageInput) => Task.FromResult(new ModelCapabilities(
             NativeToolCalling: true,
             ImageInput: imageInput,
             AudioInput: false,
             DocumentInput: false,
             PromptCaching: false,
-            Reasoning: false);
+            Reasoning: false));
 
-        var byRoute = new Dictionary<string, ModelCapabilities>(StringComparer.Ordinal)
-        {
-            ["primary/image"] = Capabilities(true),
-            ["fallback/image"] = Capabilities(true),
-            ["fallback/text"] = Capabilities(false),
-        };
-        Task<ModelCapabilities> Lookup(string route, CancellationToken _) =>
-            Task.FromResult(byRoute[route]);
+        Assert.True(await StewardAgentToolCatalog.SupportsImageInputAsync(_ => Capabilities(true)));
+        Assert.False(await StewardAgentToolCatalog.SupportsImageInputAsync(_ => Capabilities(false)));
+        Assert.False(await StewardAgentToolCatalog.SupportsImageInputAsync(
+            _ => throw new HttpRequestException("catalogue down")));
 
-        Assert.True(await StewardAgentToolCatalog.AllRoutesSupportImageInputAsync(
-            ["primary/image", "fallback/image"], Lookup));
-        Assert.False(await StewardAgentToolCatalog.AllRoutesSupportImageInputAsync(
-            ["primary/image", "fallback/text"], Lookup));
-        Assert.False(await StewardAgentToolCatalog.AllRoutesSupportImageInputAsync(
-            ["primary/image", "missing/route"], Lookup));
+        using var cancelled = new CancellationTokenSource();
+        cancelled.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            StewardAgentToolCatalog.SupportsImageInputAsync(
+                ct => Task.FromCanceled<ModelCapabilities>(ct), cancelled.Token));
     }
 
     [Theory]

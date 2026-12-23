@@ -94,7 +94,7 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
         /// clean build when they do not compile), "current" (the files as they are now, or an error), or a revision
         /// ("r12" or "12"). <paramref name="where"/> is <see cref="Roblox"/> or <see cref="Studio"/>.
         /// </summary>
-        public PlaytestBuild Build(string gameId, string? build, string where)
+        public PlaytestBuild Build(string gameId, string? build, string where, Action<int, int>? placed = null)
         {
             var game = ctx.Game(gameId) ?? throw new KeyNotFoundException("No game " + gameId);
             var ws = ctx.Workspace(gameId);
@@ -106,14 +106,14 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
 
             if (wanted is "" or "latest" or "current")
             {
-                var now = Compile(game, ws, CurrentLabel(ws, clean), clean, where);
+                var now = Compile(game, ws, CurrentLabel(ws, clean), clean, where, placed: placed);
                 if (now.Compile.Ok) return now;
                 string errors = Summarize(now.Compile.Errors);
                 if (wanted == "current")
                     throw new PlaytestException(PlaytestProblem.DoesNotCompile, $"The files do not compile right now: {errors}");
                 if (clean == 0)
                     throw new PlaytestException(PlaytestProblem.DoesNotCompile, $"Nothing is playable yet: the files do not compile and nothing has built cleanly. {errors}");
-                return CompileRevision(game, ws, clean, where, $"The files do not compile right now ({errors}), so this is r{clean}, the last clean build.");
+                return CompileRevision(game, ws, clean, where, $"The files do not compile right now ({errors}), so this is r{clean}, the last clean build.", placed);
             }
 
             string digits = wanted.StartsWith('r') ? wanted[1..] : wanted;
@@ -121,18 +121,18 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
                 throw new PlaytestException(PlaytestProblem.NoSuchBuild, $"'{build}' is not a build: ask for latest, current or a revision such as r12.");
             if (!revisions.Contains(revision))
                 throw new PlaytestException(PlaytestProblem.NoSuchBuild, $"There is no r{revision}" + (clean > 0 ? $"; the newest clean build is r{clean}." : "; nothing has built cleanly yet."));
-            return CompileRevision(game, ws, revision, where, null);
+            return CompileRevision(game, ws, revision, where, null, placed);
         }
 
-        private PlaytestBuild CompileRevision(GameDossier game, GameWorkspace ws, int revision, string where, string? note)
+        private PlaytestBuild CompileRevision(GameDossier game, GameWorkspace ws, int revision, string where, string? note, Action<int, int>? placed)
         {
-            var built = Compile(game, Checkout(game.GameId, ws, revision), $"r{revision}", revision, where, note);
+            var built = Compile(game, Checkout(game.GameId, ws, revision), $"r{revision}", revision, where, note, placed);
             if (!built.Compile.Ok)
                 throw new PlaytestException(PlaytestProblem.DoesNotCompile, $"r{revision} no longer compiles: {Summarize(built.Compile.Errors)}");
             return built;
         }
 
-        private PlaytestBuild Compile(GameDossier game, GameWorkspace ws, string label, int revision, string where, string? note = null)
+        private PlaytestBuild Compile(GameDossier game, GameWorkspace ws, string label, int revision, string where, string? note = null, Action<int, int>? placed = null)
         {
             var options = new PlaytestOptions(label, where, DataStoreName(game), MemoryData: where == Studio);
             var result = PlaceCompiler.Compile(new CompileInput
@@ -145,6 +145,7 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
                 TelemetryUrl = ctx.TelemetryUrl,
                 TelemetrySecret = EnsureSecret(game.GameId),
                 Playtest = options,
+                Placed = placed,
             });
             return new PlaytestBuild { Compile = result, Label = label, Revision = revision, Fingerprint = Fingerprint(ws, options, game.Products), Note = note };
         }
@@ -268,34 +269,55 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
         /// Compiles the build and publishes it to the game's private experience, then asks Roblox to move any
         /// running playtest server onto it. The same build already there is not published again (so rejoining
         /// never restarts the server). <paramref name="fresh"/> starts the playtest's saves over.
+        /// <paramref name="job"/> hears each step (see <see cref="Start"/>).
         /// </summary>
-        public async Task<PlaytestPublishResult> PublishAsync(string gameId, string? build, bool fresh, bool followed, CancellationToken ct)
+        public async Task<PlaytestPublishResult> PublishAsync(string gameId, string? build, bool fresh, bool followed, CancellationToken ct, PlaytestJob? job = null)
         {
             var game = ctx.Game(gameId) ?? throw new KeyNotFoundException("No game " + gameId);
             var access = Describe(game);
             if (!access.Available) throw new PlaytestException(PlaytestProblem.NoRoblox, access.Reason ?? "Playing in Roblox is not available.");
             if (fresh) ctx.Update(gameId, g => g.Playtest.SaveSlot = Math.Max(1, g.Playtest.SaveSlot) + 1);
-            var built = Build(gameId, build, Roblox);
+            var built = Build(gameId, build, Roblox, job == null ? null : job.Placed);
+            job?.Built(built.Label);
 
-            if (!access.OwnExperience) return await PublishBuiltAsync(gameId, built, ownHeld: false, followed, ct);
+            if (!access.OwnExperience) return await PublishBuiltAsync(gameId, built, ownHeld: false, followed, ct, job);
             var own = OwnExperienceGate(gameId);
-            if (!await own.WaitAsync(LaunchWait, ct))
-                throw new PlaytestException(PlaytestProblem.NoRoblox, "The game is being launched in its own experience right now; play it again in a few minutes.");
-            try { return await PublishBuiltAsync(gameId, built, ownHeld: true, followed, ct); }
+            if (!own.Wait(0))
+            {
+                job?.Enter(PlaytestStage.Experience, "Waiting for the game's launch to finish a step in the same experience");
+                if (!await own.WaitAsync(LaunchWait, ct))
+                    throw new PlaytestException(PlaytestProblem.NoRoblox, "The game is being launched in its own experience right now; play it again in a few minutes.");
+            }
+            try { return await PublishBuiltAsync(gameId, built, ownHeld: true, followed, ct, job); }
             finally { own.Release(); }
         }
 
-        private async Task<PlaytestPublishResult> PublishBuiltAsync(string gameId, PlaytestBuild built, bool ownHeld, bool followed, CancellationToken ct)
+        // The game whose playtest is being published, so that one waiting behind it can say what it waits for.
+        private volatile string? publishingGame;
+
+        private async Task<PlaytestPublishResult> PublishBuiltAsync(string gameId, PlaytestBuild built, bool ownHeld, bool followed, CancellationToken ct, PlaytestJob? job)
         {
             const string changed = "The game's experience changed while this playtest was being prepared; play it again.";
-            await publishGate.WaitAsync(ct);
+            if (!publishGate.Wait(0))
+            {
+                string? ahead = publishingGame;
+                job?.Enter(PlaytestStage.Experience, ahead == null || ahead == gameId
+                    ? "Waiting for the playtest before this one to reach Roblox"
+                    : $"Waiting for the playtest of {ctx.Game(ahead)?.DisplayTitle ?? "another game"} to reach Roblox");
+                await publishGate.WaitAsync(ct);
+            }
             try
             {
+                publishingGame = gameId;
+                job?.Enter(PlaytestStage.Experience);
                 // Decided again now: the game may have gone public while this compiled or waited.
                 var access = Describe(ctx.Game(gameId) ?? throw new KeyNotFoundException("No game " + gameId));
                 if (!access.Available) throw new PlaytestException(PlaytestProblem.NoRoblox, access.Reason ?? "Playing in Roblox is not available.");
                 if (access.OwnExperience && !ownHeld) throw new PlaytestException(PlaytestProblem.NoRoblox, changed);
-                var slot = access.OwnExperience ? await Slots.EnsureAsync(ctx, gameId, ct) : access.Slot ?? await Slots.EnsurePlaytestAsync(ctx, ct);
+                // Not cancelled part-way when a job asks: a new experience Roblox is just making would be lost.
+                var making = job == null ? ct : CancellationToken.None;
+                var slot = access.OwnExperience ? await Slots.EnsureAsync(ctx, gameId, making) : access.Slot ?? await Slots.EnsurePlaytestAsync(ctx, making);
+                ct.ThrowIfCancellationRequested();
                 if (slot == null || access.OwnExperience && !ctx.Store.Read(s => s.Studio.SlotAssignments.TryGetValue(slot.ToString(), out var holder) && holder == gameId))
                     throw new PlaytestException(PlaytestProblem.NoRoblox, $"There is no private experience to play this game in ({Slots.WhyNotCreating(ctx) ?? "Roblox did not create one when asked"}); add a playtest experience (OmniSetting OmniBlox_PlaytestSlot).");
                 var last = ctx.Game(gameId)!.Playtest.LastPublish;
@@ -316,10 +338,17 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
                     var current = Describe(ctx.Game(gameId)!);
                     if (!current.OwnExperience || current.Slot?.ToString() != slot.ToString()) throw new PlaytestException(PlaytestProblem.NoRoblox, changed);
                 }
+                job?.Enter(PlaytestStage.Upload, "Writing the place file");
+                byte[] place = built.Compile.PlaceXml; // written here, the first time it is asked for
+                ct.ThrowIfCancellationRequested();
                 ForgetLaunchPublish();
                 PublishResult published;
-                try { published = await ctx.Cloud.PublishPlaceAsync(slot.UniverseId, slot.PlaceId, built.Compile.PlaceXml, isXml: true, publish: true, ct); }
+                try { published = await ctx.Cloud.PublishPlaceAsync(slot.UniverseId, slot.PlaceId, place, isXml: true, publish: true, ct, job == null ? null : job.Uploaded); }
                 finally { ForgetLaunchPublish(); }
+                // It is in Roblox now: finish the record of it, whoever cancels.
+                job?.PastCancel();
+                job?.Enter(PlaytestStage.Restart);
+                ct = CancellationToken.None;
                 var warnings = new List<string>();
                 if (built.Note != null) warnings.Add(built.Note);
                 bool restarted = false;
@@ -365,9 +394,71 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
             }
             finally
             {
+                publishingGame = null;
                 publishGate.Release();
             }
         }
+
+        // ─────────────── jobs ───────────────
+
+        // The newest playtest of each game, running or ended, until the next one or a restart of the server.
+        private readonly Dictionary<string, PlaytestJob> jobs = new(StringComparer.Ordinal);
+
+        /// <summary>The game's newest playtest job, running or ended; null when none has run since the server started.</summary>
+        public PlaytestJob? Job(string gameId)
+        {
+            lock (jobs) return jobs.GetValueOrDefault(gameId);
+        }
+
+        /// <summary>
+        /// Starts sending a playtest to Roblox and returns at once; <see cref="PlaytestJob.Progress"/> says how far it
+        /// is. While one is running for the game this joins it (<c>Joined</c>) whatever build was asked for: two would
+        /// only replace each other in the same experience.
+        /// </summary>
+        public (PlaytestJob Job, bool Joined) Start(string gameId, string build, bool fresh)
+        {
+            PlaytestJob job;
+            lock (jobs)
+            {
+                if (jobs.TryGetValue(gameId, out var running) && running.State == PlaytestJobState.Running) return (running, true);
+                jobs[gameId] = job = new PlaytestJob(gameId, build, fresh);
+                job.Work = Task.Run(() => RunAsync(job));
+            }
+            return (job, false);
+        }
+
+        private async Task RunAsync(PlaytestJob job)
+        {
+            Exception? failure = null;
+            try
+            {
+                var result = await PublishAsync(job.GameId, job.Asked, job.Fresh, followed: false, job.Token, job);
+                job.Finish(PlaytestJobState.Done, result, null);
+            }
+            catch (OperationCanceledException) when (job.Token.IsCancellationRequested) { job.Finish(PlaytestJobState.Cancelled, null, null); }
+            catch (Exception ex)
+            {
+                failure = ex;
+                job.Finish(PlaytestJobState.Failed, null, Explain(ex));
+            }
+            // Which step took the time, or failed: the one thing nobody could tell about a playtest that never arrived.
+            try
+            {
+                string place = job.Progress().Upload is { } u ? $"; place file {u.Total / 1048576.0:0.0} MB" : "";
+                ctx.Log($"[OmniBlox] playtest {job.Label ?? job.Asked} of {ctx.Game(job.GameId)?.DisplayTitle ?? job.GameId} {job.State.ToString().ToLowerInvariant()}: {job.Timings()}{place}" +
+                        (failure == null ? "" : failure is PlaytestException ? ". " + failure.Message : ". " + failure));
+            }
+            catch { /* the job has ended either way */ }
+        }
+
+        /// <summary>A failure in words for the owner.</summary>
+        public static string Explain(Exception ex) => ex switch
+        {
+            PlaytestException => ex.Message,
+            RobloxApiException => "Roblox did not take the build: " + ex.Message,
+            HttpRequestException or TimeoutException or TaskCanceledException => "Could not reach Roblox: " + ex.Message,
+            _ => ex.Message,
+        };
 
         // ─────────────── Follow ───────────────
 

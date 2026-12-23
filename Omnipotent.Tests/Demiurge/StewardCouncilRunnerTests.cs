@@ -32,7 +32,7 @@ namespace Omnipotent.Tests.Demiurge
             {
                 Runner = new StewardCouncilRunner(Store, Log, _ => { })
                 {
-                    QueryAsync = (pid_, sid, sys, user, routes, max, ct) =>
+                    QueryAsync = (pid_, sid, sys, user, max, ct) =>
                     {
                         ct.ThrowIfCancellationRequested();
                         lock (QueryCalls) QueryCalls.Add((sid, user));
@@ -41,7 +41,7 @@ namespace Omnipotent.Tests.Demiurge
                         string text = sid.EndsWith("-chair") ? "CHAIR-VERDICT" : $"OPENING:{sid}";
                         return Task.FromResult<CouncilTurn?>(new CouncilTurn(true, text, 100, 50, "gen", 0.001));
                     },
-                    ContinueAsync = (pid_, sid, user, routes, max, ct) =>
+                    ContinueAsync = (pid_, sid, user, max, ct) =>
                     {
                         ct.ThrowIfCancellationRequested();
                         lock (ContinueCalls) ContinueCalls.Add((sid, user));
@@ -58,7 +58,7 @@ namespace Omnipotent.Tests.Demiurge
             var h = new Harness();
             string pid = NewStewardId();
             var session = await h.Runner.ConveneAsync(NewSteward(pid), "w1", "Pivot?", "briefing text",
-                roles: null, "elevated", "planning", "test/model", maxPerWake: 5, maxPerDay: 10, CancellationToken.None);
+                roles: null, "elevated", "planning", maxPerWake: 5, maxPerDay: 10, CancellationToken.None);
 
             Assert.Equal(CouncilStatus.Completed, session.Status);
             Assert.Equal(3, session.Roles.Count); // default panel
@@ -74,7 +74,7 @@ namespace Omnipotent.Tests.Demiurge
         public async Task LegacyHardPolicyBlock_IsDowngradedToNonVetoingOwnerDecision()
         {
             var h = new Harness();
-            h.Runner.QueryAsync = (pid_, sid, sys, user, routes, max, ct) =>
+            h.Runner.QueryAsync = (pid_, sid, sys, user, max, ct) =>
                 Task.FromResult<CouncilTurn?>(new CouncilTurn(true,
                     sid.EndsWith("-chair")
                         ? "DECISION CLASS: HARD_POLICY_BLOCK\nRECOMMENDATION: stop the Steward"
@@ -82,7 +82,7 @@ namespace Omnipotent.Tests.Demiurge
             string pid = NewStewardId();
 
             var session = await h.Runner.ConveneAsync(NewSteward(pid), "w1", "T", "B", null,
-                "routine", "decision", "m", 5, 10, CancellationToken.None);
+                "routine", "decision", 5, 10, CancellationToken.None);
 
             Assert.Equal(CouncilStatus.Completed, session.Status);
             Assert.Equal(CouncilRecommendationClass.NeedsUserDecision, session.RecommendationClass);
@@ -115,7 +115,7 @@ namespace Omnipotent.Tests.Demiurge
             var h = new Harness();
             string pid = NewStewardId();
             await h.Runner.ConveneAsync(NewSteward(pid), "w1", "T", "B", null, "routine", "decision",
-                "m", 5, 10, CancellationToken.None);
+                5, 10, CancellationToken.None);
 
             // The Strategist's rebuttal must include the Skeptic's and Pragmatist's opening text.
             var strategistRebuttal = h.ContinueCalls.First(c => c.sid.EndsWith("-strategist")).user;
@@ -130,7 +130,7 @@ namespace Omnipotent.Tests.Demiurge
             var h = new Harness();
             string pid = NewStewardId();
             await h.Runner.ConveneAsync(NewSteward(pid), "w1", "T", "B", null, "routine", "decision",
-                "m", 5, 10, CancellationToken.None);
+                5, 10, CancellationToken.None);
 
             var types = h.Log.ReadSince(pid, 0).Select(e => e.Type).ToList();
             Assert.Equal(StewardEventTypes.CouncilConvened, types.First());
@@ -145,7 +145,7 @@ namespace Omnipotent.Tests.Demiurge
             h.ReturnNullForSessionSubstring.Add("-skeptic"); // skeptic never opens
             string pid = NewStewardId();
             var session = await h.Runner.ConveneAsync(NewSteward(pid), "w1", "T", "B", null, "routine", "decision",
-                "m", 5, 10, CancellationToken.None);
+                5, 10, CancellationToken.None);
 
             Assert.Equal(CouncilStatus.Completed, session.Status);
             Assert.Equal(2, session.Statements.Count(s => s.Round == 1)); // 2 openings survived
@@ -161,7 +161,7 @@ namespace Omnipotent.Tests.Demiurge
             h.ReturnNullForSessionSubstring.Add("-pragmatist"); // only strategist opens → <2
             string pid = NewStewardId();
             var session = await h.Runner.ConveneAsync(NewSteward(pid), "w1", "T", "B", null, "routine", "decision",
-                "m", 5, 10, CancellationToken.None);
+                5, 10, CancellationToken.None);
 
             Assert.Equal(CouncilStatus.Failed, session.Status);
             Assert.Contains("panelists", session.Error!, StringComparison.OrdinalIgnoreCase);
@@ -175,7 +175,7 @@ namespace Omnipotent.Tests.Demiurge
             cts.Cancel();
             string pid = NewStewardId();
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
-                h.Runner.ConveneAsync(NewSteward(pid), "w1", "T", "B", null, "routine", "decision", "m", 5, 10, cts.Token));
+                h.Runner.ConveneAsync(NewSteward(pid), "w1", "T", "B", null, "routine", "decision", 5, 10, cts.Token));
 
             var stored = h.Store.List(pid).FirstOrDefault();
             Assert.NotNull(stored);
@@ -189,7 +189,7 @@ namespace Omnipotent.Tests.Demiurge
             string pid = NewStewardId();
             var session = await h.Runner.ConveneAsync(NewSteward(pid), "w1", "T", "B",
                 roles: new[] { "Economist", "Engineer", "Lawyer", "Chair", "Economist" }, // Chair stripped, dupes removed
-                "routine", "decision", "m", 5, 10, CancellationToken.None);
+                "routine", "decision", 5, 10, CancellationToken.None);
 
             Assert.Equal(new[] { "Economist", "Engineer", "Lawyer" }, session.Roles);
         }
@@ -203,7 +203,7 @@ namespace Omnipotent.Tests.Demiurge
             h.Store.Create(new CouncilSession { StewardID = pid, WakeID = "w1", Topic = "prior2" });
 
             var session = await h.Runner.ConveneAsync(NewSteward(pid), "w1", "T", "B", null, "routine", "decision",
-                "m", maxPerWake: 2, maxPerDay: 10, CancellationToken.None);
+                maxPerWake: 2, maxPerDay: 10, CancellationToken.None);
 
             Assert.Equal(CouncilStatus.Failed, session.Status);
             Assert.Contains("wake", session.Error!, StringComparison.OrdinalIgnoreCase);
@@ -223,7 +223,7 @@ namespace Omnipotent.Tests.Demiurge
                 h.Store.Create(new CouncilSession { StewardID = pid, WakeID = "wX", Topic = "prior" });
 
                 session = await h.Runner.ConveneAsync(NewSteward(pid), "w1", "T", "B", null, "routine", "decision",
-                    "m", maxPerWake: 5, maxPerDay: 1, CancellationToken.None);
+                    maxPerWake: 5, maxPerDay: 1, CancellationToken.None);
             }
             while (DateTime.UtcNow.Date != day);
 
@@ -237,11 +237,11 @@ namespace Omnipotent.Tests.Demiurge
             var h = new Harness();
             string pid = NewStewardId();
             var first = await h.Runner.ConveneAsync(NewSteward(pid), "w1", "Choose launch path", "Evidence A and B",
-                null, "routine", "decision", "m", 5, 10, CancellationToken.None);
+                null, "routine", "decision", 5, 10, CancellationToken.None);
             Assert.Equal(CouncilStatus.Completed, first.Status);
 
             var duplicate = await h.Runner.ConveneAsync(NewSteward(pid), "w2", "  CHOOSE   launch path ", " evidence a AND b ",
-                null, "routine", "decision", "m", 5, 10, CancellationToken.None);
+                null, "routine", "decision", 5, 10, CancellationToken.None);
 
             Assert.Equal(CouncilStatus.Completed, duplicate.Status);
             Assert.Equal(2, h.Store.List(pid).Count);
@@ -253,10 +253,10 @@ namespace Omnipotent.Tests.Demiurge
             var h = new Harness();
             string pid = NewStewardId();
             var first = await h.Runner.ConveneAsync(NewSteward(pid), "w1", "Choose launch path", "Evidence A and B",
-                null, "routine", "decision", "m", 5, 10, CancellationToken.None);
+                null, "routine", "decision", 5, 10, CancellationToken.None);
 
             var duplicate = await h.Runner.ConveneAsync(NewSteward(pid), "w1", " choose LAUNCH path ", " evidence a and B ",
-                null, "routine", "decision", "m", 5, 10, CancellationToken.None);
+                null, "routine", "decision", 5, 10, CancellationToken.None);
 
             Assert.Equal(CouncilStatus.Completed, first.Status);
             Assert.Equal(CouncilStatus.Failed, duplicate.Status);
@@ -268,7 +268,7 @@ namespace Omnipotent.Tests.Demiurge
         public async Task CostCeiling_StopsLaunchingTurnsAndReturnsPartialEvidence()
         {
             var h = new Harness();
-            h.Runner.QueryAsync = (pid_, sid, sys, user, routes, max, ct) =>
+            h.Runner.QueryAsync = (pid_, sid, sys, user, max, ct) =>
             {
                 lock (h.QueryCalls) h.QueryCalls.Add((sid, user));
                 return Task.FromResult<CouncilTurn?>(new CouncilTurn(true, "OPENING", 100, 50, "gen", 0.03));
@@ -276,7 +276,7 @@ namespace Omnipotent.Tests.Demiurge
             string pid = NewStewardId();
 
             var session = await h.Runner.ConveneAsync(NewSteward(pid), "w1", "T", "B", null,
-                "routine", "decision", new[] { "m" }, 5, 10, maxCostUsd: 0.05, CancellationToken.None);
+                "routine", "decision", 5, 10, maxCostUsd: 0.05, CancellationToken.None);
 
             Assert.Equal(CouncilStatus.Partial, session.Status);
             Assert.Equal(2, h.QueryCalls.Count);
@@ -294,7 +294,7 @@ namespace Omnipotent.Tests.Demiurge
             string pid = NewStewardId();
 
             var session = await h.Runner.ConveneAsync(NewSteward(pid), "w1", "T", "B", null,
-                "routine", "decision", "m", 5, 10, CancellationToken.None);
+                "routine", "decision", 5, 10, CancellationToken.None);
 
             Assert.Equal(CouncilStatus.Partial, session.Status);
             Assert.NotEmpty(session.VerdictText!);
@@ -302,30 +302,22 @@ namespace Omnipotent.Tests.Demiurge
         }
 
         [Fact]
-        public async Task Council_PassesItsConfiguredRouteListToEveryTurn()
+        public async Task Council_RecordsTheModelItsFirstAnswerCameFrom()
         {
-            var routeLists = new ConcurrentBag<string>();
             var runner = new StewardCouncilRunner(new StewardCouncilStore(_ => { }), new StewardEventLogStore(_ => { }), _ => { })
             {
-                QueryAsync = (pid_, sid, sys, user, routes, max, ct) =>
-                {
-                    routeLists.Add(string.Join("|", routes));
-                    return Task.FromResult<CouncilTurn?>(new CouncilTurn(true,
-                        sid.EndsWith("-chair") ? "VERDICT" : "OPENING", 1, 1, null, 0));
-                },
-                ContinueAsync = (pid_, sid, user, routes, max, ct) =>
-                {
-                    routeLists.Add(string.Join("|", routes));
-                    return Task.FromResult<CouncilTurn?>(new CouncilTurn(true, "REBUTTAL", 1, 1, null, 0));
-                },
+                QueryAsync = (pid_, sid, sys, user, max, ct) => Task.FromResult<CouncilTurn?>(sid.EndsWith("-chair")
+                    ? new CouncilTurn(true, "VERDICT", 1, 1, null, 0, "fallback/model")
+                    : new CouncilTurn(true, "OPENING", 1, 1, null, 0, "routed/model")),
+                ContinueAsync = (pid_, sid, user, max, ct) =>
+                    Task.FromResult<CouncilTurn?>(new CouncilTurn(true, "REBUTTAL", 1, 1, null, 0, "routed/model")),
             };
 
             var session = await runner.ConveneAsync(NewSteward(NewStewardId()), "w", "T", "B", null,
-                "routine", "decision", new[] { "bad/model", "good/model", "unused/model" }, 5, 10, CancellationToken.None);
+                "routine", "decision", 5, 10, CancellationToken.None);
 
             Assert.Equal(CouncilStatus.Completed, session.Status);
-            Assert.Equal(7, routeLists.Count);
-            Assert.All(routeLists, routes => Assert.Equal("bad/model|good/model|unused/model", routes));
+            Assert.Equal("routed/model", session.Model);
         }
     }
 }

@@ -42,9 +42,10 @@ its two lanes are ever routed to models with different windows, that question ha
 5. The default route's router, then the `RemoteLLMProvider` setting (an empty document routes everything
    exactly as before; `KliveLLMRoutedCallTests` checks the request bytes are unchanged).
 
-Model: a **pinned** model wins; otherwise the caller's own model if the router serves it (Demiurge's
-per-Steward routes, `StratumEngineerModelID`…); then the route's model; then the
-router's default. A level whose router differs from the one chosen does not lend its model.
+Model: a **pinned** model wins; otherwise the caller's own model if the router serves it
+(`StratumEngineerModelID`…); then the route's model; then the router's default. A level
+whose router differs from the one chosen does not lend its model. Demiurge names no model of its own: every
+Steward runs on what its lanes (or its service, or the default route) are set to here.
 
 Guards, in order: paused → budget → spending → router enabled and keyed → tool calling available. A refused
 call fails before anything is sent, with `RemoteLLMFailureKind` `Paused`, `BudgetExceeded` or

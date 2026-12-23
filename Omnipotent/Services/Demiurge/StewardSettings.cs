@@ -4,91 +4,12 @@ using System.Globalization;
 
 namespace Omnipotent.Services.Demiurge
 {
-    /// <summary>Independent per-Steward routing and behavior settings.</summary>
+    /// <summary>Independent per-Steward behaviour settings. Which router and model a Steward runs on is not one
+    /// of them: that is KliveLLM's routing for Demiurge, set on the KliveLLM page. Settings files saved when it
+    /// was one still name models; those names are ignored and go the next time the file is saved.</summary>
     public class StewardSettings
     {
         public string StewardID { get; set; } = "";
-
-        // Ordered, explicit routes. Index 0 is preferred; later entries are attempted in order.
-        // A route never borrows a model from another role.
-        [JsonProperty(ObjectCreationHandling = ObjectCreationHandling.Replace)] public List<string> CommanderRoutes { get; set; } = [Defaults.CommanderModel];
-        [JsonProperty(ObjectCreationHandling = ObjectCreationHandling.Replace)] public List<string> UtilityRoutes { get; set; } = [Defaults.UtilityModel];
-        [JsonProperty(ObjectCreationHandling = ObjectCreationHandling.Replace)] public List<string> CouncilRoutes { get; set; } = [Defaults.CouncilModel];
-        [JsonProperty(ObjectCreationHandling = ObjectCreationHandling.Replace)] public List<string> TierTextRoutes { get; set; } = [Defaults.TierTextModel];
-        [JsonProperty(ObjectCreationHandling = ObjectCreationHandling.Replace)] public List<string> TierTextImageRoutes { get; set; } = [Defaults.TierTextImageModel];
-        [JsonProperty(ObjectCreationHandling = ObjectCreationHandling.Replace)] public List<string> TierTextImageVideoRoutes { get; set; } = [Defaults.TierTextImageVideoModel];
-        [JsonProperty(ObjectCreationHandling = ObjectCreationHandling.Replace)] public List<string> TierTextImageVideoAudioRoutes { get; set; } = [Defaults.TierTextImageVideoAudioModel];
-        [JsonProperty(ObjectCreationHandling = ObjectCreationHandling.Replace)] public List<string> StimulusFreeRoutes { get; set; } = [Defaults.StimulusFreeModel];
-        [JsonProperty(ObjectCreationHandling = ObjectCreationHandling.Replace)] public List<string> StimulusFallbackRoutes { get; set; } = [Defaults.StimulusFallbackModel];
-
-        // Scalar compatibility facades migrate old documents and API clients. A save emits only
-        // the arrays above. Legacy hidden fallback properties are ignored by Json.NET because they
-        // no longer exist, so an old implicit GPT fallback can never enter a new route list.
-        [JsonProperty("CommanderModel")] public string CommanderModel { get => First(CommanderRoutes); set => SetPrimary(CommanderRoutes, value); }
-        [JsonProperty("UtilityModel")] public string UtilityModel { get => First(UtilityRoutes); set => SetPrimary(UtilityRoutes, value); }
-        [JsonProperty("CouncilModel")] public string CouncilModel { get => First(CouncilRoutes); set => SetPrimary(CouncilRoutes, value); }
-        [JsonProperty("TierTextModel")] public string TierTextModel { get => First(TierTextRoutes); set => SetPrimary(TierTextRoutes, value); }
-        [JsonProperty("TierTextImageModel")] public string TierTextImageModel { get => First(TierTextImageRoutes); set => SetPrimary(TierTextImageRoutes, value); }
-        [JsonProperty("TierTextImageVideoModel")] public string TierTextImageVideoModel { get => First(TierTextImageVideoRoutes); set => SetPrimary(TierTextImageVideoRoutes, value); }
-        [JsonProperty("TierTextImageVideoAudioModel")] public string TierTextImageVideoAudioModel { get => First(TierTextImageVideoAudioRoutes); set => SetPrimary(TierTextImageVideoAudioRoutes, value); }
-        [JsonProperty("StimulusFreeModel")] public string StimulusFreeModel { get => First(StimulusFreeRoutes); set => SetPrimary(StimulusFreeRoutes, value); }
-        [JsonProperty("StimulusFallbackModel")] public string StimulusFallbackModel { get => First(StimulusFallbackRoutes); set => SetPrimary(StimulusFallbackRoutes, value); }
-
-        // Per-route sampling parameters (temperature, top_p, …), keyed by the route names below. A route
-        // with no entry sends nothing extra and gets the provider's own defaults, exactly as before this
-        // existed. Values are validated and clamped by ModelParameterCatalog on every set and load, so a
-        // hand-edited settings file can never push an out-of-range value at a provider mid-wake.
-        [JsonProperty(ObjectCreationHandling = ObjectCreationHandling.Replace)]
-        public Dictionary<string, Dictionary<string, JToken>> RouteParameters { get; set; } = new(StringComparer.OrdinalIgnoreCase);
-
-        public static class RouteNames
-        {
-            public const string Commander = "commander";
-            public const string Utility = "utility";
-            public const string Council = "council";
-            public const string TierText = "tierText";
-            public const string TierTextImage = "tierTextImage";
-            public const string TierTextImageVideo = "tierTextImageVideo";
-            public const string TierTextImageVideoAudio = "tierTextImageVideoAudio";
-            public const string StimulusFree = "stimulusFree";
-            // Triage folds the free and fallback model lists into ONE request, so StimulusFree's
-            // parameters govern it. This key is accepted and stored for symmetry but is not applied
-            // to any request today; the settings page shows a note instead of a control for it.
-            public const string StimulusFallback = "stimulusFallback";
-
-            /// <summary>Every route name, in the order the settings UI lists them.</summary>
-            public static readonly string[] All =
-            [
-                Commander, Utility, Council, TierText, TierTextImage,
-                TierTextImageVideo, TierTextImageVideoAudio, StimulusFree, StimulusFallback,
-            ];
-        }
-
-        /// <summary>The validated parameters pinned on one route, or an empty map when it uses defaults.</summary>
-        public IReadOnlyDictionary<string, JToken> ParametersForRoute(string routeName) =>
-            RouteParameters.TryGetValue(routeName ?? "", out var values) ? values : EmptyParameters;
-
-        public IReadOnlyDictionary<string, JToken> ParametersForTier(StewardAgentTier tier) =>
-            ParametersForRoute(tier switch
-            {
-                StewardAgentTier.Text => RouteNames.TierText,
-                StewardAgentTier.TextImage => RouteNames.TierTextImage,
-                StewardAgentTier.TextImageVideo => RouteNames.TierTextImageVideo,
-                StewardAgentTier.TextImageVideoAudio => RouteNames.TierTextImageVideoAudio,
-                _ => RouteNames.TierText,
-            });
-
-        private static readonly Dictionary<string, JToken> EmptyParameters = new(StringComparer.OrdinalIgnoreCase);
-
-        public bool ShouldSerializeCommanderModel() => false;
-        public bool ShouldSerializeUtilityModel() => false;
-        public bool ShouldSerializeCouncilModel() => false;
-        public bool ShouldSerializeTierTextModel() => false;
-        public bool ShouldSerializeTierTextImageModel() => false;
-        public bool ShouldSerializeTierTextImageVideoModel() => false;
-        public bool ShouldSerializeTierTextImageVideoAudioModel() => false;
-        public bool ShouldSerializeStimulusFreeModel() => false;
-        public bool ShouldSerializeStimulusFallbackModel() => false;
 
         public int CommanderMaxOutputTokens { get; set; } = Defaults.CommanderMaxOutputTokens;
         public int SubAgentMaxOutputTokens { get; set; } = Defaults.SubAgentMaxOutputTokens;
@@ -255,30 +176,9 @@ namespace Omnipotent.Services.Demiurge
         public double CouncilMaxCostUsd { get; set; } = Defaults.CouncilMaxCostUsd;
         public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
 
-        public IReadOnlyList<string> RoutesForTier(StewardAgentTier tier) => tier switch
+        /// <summary>Brings settings read from disk up to date. Runs on every load and save.</summary>
+        public void Normalize()
         {
-            StewardAgentTier.Text => TierTextRoutes,
-            StewardAgentTier.TextImage => TierTextImageRoutes,
-            StewardAgentTier.TextImageVideo => TierTextImageVideoRoutes,
-            StewardAgentTier.TextImageVideoAudio => TierTextImageVideoAudioRoutes,
-            _ => TierTextRoutes,
-        };
-
-        public string ModelForTier(StewardAgentTier tier) => First(RoutesForTier(tier));
-
-        public void NormalizeRoutes()
-        {
-            CommanderRoutes = Normalize(CommanderRoutes, Defaults.CommanderModel);
-            UtilityRoutes = Normalize(UtilityRoutes, Defaults.UtilityModel);
-            CouncilRoutes = Normalize(CouncilRoutes, Defaults.CouncilModel);
-            TierTextRoutes = Normalize(TierTextRoutes, Defaults.TierTextModel);
-            TierTextImageRoutes = Normalize(TierTextImageRoutes, Defaults.TierTextImageModel);
-            TierTextImageVideoRoutes = Normalize(TierTextImageVideoRoutes, Defaults.TierTextImageVideoModel);
-            TierTextImageVideoAudioRoutes = Normalize(TierTextImageVideoAudioRoutes, Defaults.TierTextImageVideoAudioModel);
-            StimulusFreeRoutes = Normalize(StimulusFreeRoutes, Defaults.StimulusFreeModel);
-            StimulusFallbackRoutes = Normalize(StimulusFallbackRoutes, Defaults.StimulusFallbackModel);
-            NormalizeRouteParameters();
-
             // Migrate the original small-slice triplet as a unit. Those values were emitted into
             // every existing Steward settings file, so changing only the hardcoded defaults would
             // leave old Stewards stuck on the defective 40-call/24-turn/64k policy forever. A
@@ -297,40 +197,6 @@ namespace Omnipotent.Services.Demiurge
         {
             switch (key.Trim().ToLowerInvariant())
             {
-                case "commanderroutes": return TryReplaceRoutes(value, routes => CommanderRoutes = routes);
-                case "utilityroutes": return TryReplaceRoutes(value, routes => UtilityRoutes = routes);
-                case "councilroutes": return TryReplaceRoutes(value, routes => CouncilRoutes = routes);
-                case "tiertextroutes": return TryReplaceRoutes(value, routes => TierTextRoutes = routes);
-                case "tiertextimageroutes": return TryReplaceRoutes(value, routes => TierTextImageRoutes = routes);
-                case "tiertextimagevideoroutes": return TryReplaceRoutes(value, routes => TierTextImageVideoRoutes = routes);
-                case "tiertextimagevideoaudioroutes": return TryReplaceRoutes(value, routes => TierTextImageVideoAudioRoutes = routes);
-                case "stimulusfreeroutes": return TryReplaceRoutes(value, routes => StimulusFreeRoutes = routes);
-                case "stimulusfallbackroutes": return TryReplaceRoutes(value, routes => StimulusFallbackRoutes = routes);
-                // Per-route sampling parameters. `routeParameters` replaces the whole map; the
-                // `<route>Parameters` keys patch one route so a client can change a single list.
-                case "routeparameters": return TryReplaceAllRouteParameters(value);
-                case "commanderparameters": return TryReplaceRouteParameters(RouteNames.Commander, value);
-                case "utilityparameters": return TryReplaceRouteParameters(RouteNames.Utility, value);
-                case "councilparameters": return TryReplaceRouteParameters(RouteNames.Council, value);
-                case "tiertextparameters": return TryReplaceRouteParameters(RouteNames.TierText, value);
-                case "tiertextimageparameters": return TryReplaceRouteParameters(RouteNames.TierTextImage, value);
-                case "tiertextimagevideoparameters": return TryReplaceRouteParameters(RouteNames.TierTextImageVideo, value);
-                case "tiertextimagevideoaudioparameters": return TryReplaceRouteParameters(RouteNames.TierTextImageVideoAudio, value);
-                case "stimulusfreeparameters": return TryReplaceRouteParameters(RouteNames.StimulusFree, value);
-                case "stimulusfallbackparameters": return TryReplaceRouteParameters(RouteNames.StimulusFallback, value);
-                case "commandermodel": CommanderModel = Text(value); break;
-                case "utilitymodel": UtilityModel = Text(value); break;
-                case "councilmodel": CouncilModel = Text(value); break;
-                case "tiertextmodel": TierTextModel = Text(value); break;
-                case "tiertextimagemodel": TierTextImageModel = Text(value); break;
-                case "tiertextimagevideomodel": TierTextImageVideoModel = Text(value); break;
-                case "tiertextimagevideoaudiomodel": TierTextImageVideoAudioModel = Text(value); break;
-                case "stimulusfreemodel": StimulusFreeModel = Text(value); break;
-                case "stimulusfallbackmodel": StimulusFallbackModel = Text(value); break;
-                // Retired hidden fallback keys are accepted as no-ops so old clients cannot
-                // accidentally resurrect them and do not fail an otherwise valid patch.
-                case "commanderfallbackmodel": case "subagentfallbackmodel": case "utilityfallbackmodel":
-                case "councilfallbackmodel": case "automaticmodelfallbackenabled": return true;
                 case "councilmaxperday": CouncilMaxPerDay = Math.Clamp(ParseInt(Text(value), Defaults.CouncilMaxPerDay), 0, 24); break;
                 case "councilmaxperwake": CouncilMaxPerWake = Math.Clamp(ParseInt(Text(value), Defaults.CouncilMaxPerWake), 0, 5); break;
                 case "councilmaxcostusd": CouncilMaxCostUsd = Math.Clamp(ParseDouble(Text(value), Defaults.CouncilMaxCostUsd), 0.01, 5); break;
@@ -381,76 +247,6 @@ namespace Omnipotent.Services.Demiurge
             return true;
         }
 
-        /// <summary>Drops unknown route names and unknown/out-of-range parameters, and clamps the rest.
-        /// Runs on every load and save, so an out-of-range value can only ever reach a provider if it was
-        /// legal when written and the catalog's bounds later changed.</summary>
-        private void NormalizeRouteParameters()
-        {
-            var normalized = new Dictionary<string, Dictionary<string, JToken>>(StringComparer.OrdinalIgnoreCase);
-            foreach (string routeName in RouteNames.All)
-            {
-                if (RouteParameters == null || !RouteParameters.TryGetValue(routeName, out var values) || values == null) continue;
-                var clean = ModelParameterCatalog.Normalize(values);
-                if (clean.Count > 0) normalized[routeName] = clean;
-            }
-            RouteParameters = normalized;
-        }
-
-        /// <summary>Replaces one route's parameter set wholesale. An empty object clears it back to the
-        /// provider defaults, which is how the UI removes a parameter.</summary>
-        private bool TryReplaceRouteParameters(string routeName, JToken value)
-        {
-            if (value is not JObject obj) return false;
-            var clean = ModelParameterCatalog.Normalize(
-                obj.Properties().Select(p => new KeyValuePair<string, JToken>(p.Name, p.Value)));
-            RouteParameters ??= new(StringComparer.OrdinalIgnoreCase);
-            if (clean.Count > 0) RouteParameters[routeName] = clean;
-            else RouteParameters.Remove(routeName);
-            return true;
-        }
-
-        /// <summary>Replaces every route's parameters at once (the shape the settings page saves).</summary>
-        private bool TryReplaceAllRouteParameters(JToken value)
-        {
-            if (value is not JObject obj) return false;
-            RouteParameters = new(StringComparer.OrdinalIgnoreCase);
-            foreach (var property in obj.Properties())
-            {
-                string? routeName = RouteNames.All.FirstOrDefault(
-                    r => string.Equals(r, property.Name, StringComparison.OrdinalIgnoreCase));
-                if (routeName != null) TryReplaceRouteParameters(routeName, property.Value);
-            }
-            return true;
-        }
-
-        private static bool TryReplaceRoutes(JToken value, Action<List<string>> replace)
-        {
-            IEnumerable<string?> values = value.Type == JTokenType.Array
-                ? value.Values<string?>()
-                : Text(value).Split(['\r', '\n', ','], StringSplitOptions.RemoveEmptyEntries);
-            var normalized = Normalize(values, "", permitFallback: false);
-            if (normalized.Count == 0) return false;
-            replace(normalized);
-            return true;
-        }
-
-        private static List<string> Normalize(IEnumerable<string?>? routes, string fallback, bool permitFallback = true)
-        {
-            var result = (routes ?? []).Select(x => (x ?? "").Trim())
-                .Where(x => x.Length is > 0 and <= 300)
-                // One primary (`model`) plus OpenRouter's three native `models` fallback entries.
-                .Distinct(StringComparer.OrdinalIgnoreCase).Take(4).ToList();
-            if (result.Count == 0 && permitFallback && !string.IsNullOrWhiteSpace(fallback)) result.Add(fallback);
-            return result;
-        }
-
-        private static string First(IEnumerable<string>? routes) => routes?.FirstOrDefault(x => !string.IsNullOrWhiteSpace(x))?.Trim() ?? "";
-        private static void SetPrimary(List<string> routes, string? value)
-        {
-            string model = (value ?? "").Trim();
-            if (model.Length == 0) return;
-            if (routes.Count == 0) routes.Add(model); else routes[0] = model;
-        }
         private static string Text(JToken value) => value.Type == JTokenType.String ? value.Value<string>() ?? "" : value.ToString();
         private static bool ParseBool(string v) => v.Trim().ToLowerInvariant() is "true" or "1" or "yes" or "on";
         private static int ParseInt(string v, int fallback) => int.TryParse(v, out var parsed) ? parsed : fallback;
@@ -459,15 +255,6 @@ namespace Omnipotent.Services.Demiurge
 
         public static class Defaults
         {
-            public const string CommanderModel = "anthropic/claude-sonnet-4.5";
-            public const string UtilityModel = "openai/gpt-4.1-mini";
-            public const string CouncilModel = CommanderModel;
-            public const string TierTextModel = "openai/gpt-4.1-mini";
-            public const string TierTextImageModel = "openai/gpt-4.1";
-            public const string TierTextImageVideoModel = "anthropic/claude-sonnet-4.5";
-            public const string TierTextImageVideoAudioModel = "google/gemini-2.5-pro";
-            public const string StimulusFreeModel = "openai/gpt-4.1-mini";
-            public const string StimulusFallbackModel = "openai/gpt-4.1-mini";
             public const int CouncilMaxPerDay = 6;
             public const int CouncilMaxPerWake = 2;
             public const double CouncilMaxCostUsd = 0.10;

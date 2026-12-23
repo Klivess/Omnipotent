@@ -104,6 +104,13 @@ namespace Omnipotent.Services.OmniBlox
                     LocalEngine = new LuneEngine(new Build.LuneToolchain(Path.Combine(root, "tools"), message => _ = ServiceLog(message, false))),
                 };
                 Context = ctx;
+                // Reads every labelled model once; the first map report or world tool would wait for it otherwise.
+                _ = Task.Run(() =>
+                {
+                    var timer = System.Diagnostics.Stopwatch.StartNew();
+                    try { ctx.Catalog(); _ = ServiceLog($"[OmniBlox] world catalog ready in {timer.ElapsedMilliseconds} ms", false); }
+                    catch (Exception ex) { _ = ServiceLogError(ex, "[OmniBlox] building the world catalog failed", false); }
+                });
                 await RefreshSettingsAsync();
                 Orchestrator = new Orchestrator(ctx);
                 Connection = new RobloxConnection(ctx, new RobloxQuickLogin(http, clock), SaveSessionCookieAsync,

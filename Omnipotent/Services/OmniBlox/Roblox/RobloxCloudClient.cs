@@ -1,6 +1,5 @@
 using System.Globalization;
 using System.Net;
-using System.Net.Http.Headers;
 using System.Text;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
@@ -37,7 +36,7 @@ namespace Omnipotent.Services.OmniBlox.Roblox
         private string Key(string capability) =>
             apiKey() is { Length: > 0 } k ? k.Trim() : throw new RobloxKeyMissingException(capability);
 
-        private async Task<RobloxResponse> SendAsync(string bucket, string capability, HttpMethod method, string url, Func<HttpContent?>? content, CancellationToken ct, int maxAttempts = 4)
+        private async Task<RobloxResponse> SendAsync(string bucket, string capability, HttpMethod method, string url, Func<HttpContent?>? content, CancellationToken ct, int maxAttempts = 4, RobloxUpload? upload = null)
         {
             string key = Key(capability);
             var response = await http.SendAsync(bucket, () =>
@@ -47,7 +46,7 @@ namespace Omnipotent.Services.OmniBlox.Roblox
                 var c = content?.Invoke();
                 if (c != null) req.Content = c;
                 return req;
-            }, ct, maxAttempts);
+            }, ct, maxAttempts, upload);
             if (!response.Ok)
             {
                 string? hint = response.Status is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden
@@ -65,17 +64,14 @@ namespace Omnipotent.Services.OmniBlox.Roblox
 
         /// <summary>
         /// Uploads a place file as a new version. <paramref name="publish"/> false saves it (testable via
-        /// Luau execution, invisible to players); true publishes it live.
+        /// Luau execution, invisible to players); true publishes it live. <paramref name="progress"/> hears how much of
+        /// the file has gone, try by try (from the thread that sends it).
         /// </summary>
-        public async Task<PublishResult> PublishPlaceAsync(long universeId, long placeId, byte[] placeFile, bool isXml, bool publish, CancellationToken ct)
+        public async Task<PublishResult> PublishPlaceAsync(long universeId, long placeId, byte[] placeFile, bool isXml, bool publish, CancellationToken ct, Action<UploadStep>? progress = null)
         {
             string url = $"{Base}/universes/v1/{universeId}/places/{placeId}/versions?versionType={(publish ? "Published" : "Saved")}";
-            var response = await SendAsync("publish", "place publishing", HttpMethod.Post, url, () =>
-            {
-                var c = new ByteArrayContent(placeFile);
-                c.Headers.ContentType = new MediaTypeHeaderValue(isXml ? "application/xml" : "application/octet-stream");
-                return c;
-            }, ct);
+            var response = await SendAsync("publish", "place publishing", HttpMethod.Post, url, null, ct,
+                upload: new RobloxUpload(placeFile, isXml ? "application/xml" : "application/octet-stream", progress));
             var json = JObject.Parse(response.Body);
             return new PublishResult { VersionNumber = (long?)json["versionNumber"] ?? 0 };
         }

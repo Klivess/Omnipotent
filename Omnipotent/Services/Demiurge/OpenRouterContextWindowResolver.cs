@@ -20,25 +20,6 @@ public sealed record OpenRouterRouteContextLimits(
     bool AllRoutesResolved,
     IReadOnlyList<OpenRouterModelContextLimit> Routes);
 
-/// <summary>The request parameters one configured route advertises as settable. <see cref="FromCatalog"/>
-/// is false when the live catalog was unavailable or did not contain the model, in which case
-/// <see cref="SupportedParameters"/> is empty and the caller must not claim the model rejects anything.</summary>
-public sealed record OpenRouterModelParameterSupport(
-    string RequestedModel,
-    string ResolvedModel,
-    IReadOnlyList<string> SupportedParameters,
-    bool FromCatalog);
-
-/// <summary>One concrete OpenRouter endpoint provider that can host a model. <see cref="Tag"/> is
-/// the stable slug accepted by <c>provider.only</c>; <see cref="Name"/> is its display label.</summary>
-public sealed record OpenRouterProviderOption(string Tag, string Name);
-
-/// <summary>The endpoint providers advertised for one configured model.</summary>
-public sealed record OpenRouterModelProviderSupport(
-    string RequestedModel,
-    IReadOnlyList<OpenRouterProviderOption> Providers,
-    bool FromCatalog);
-
 /// <summary>
 /// Fetches OpenRouter's live model catalog and resolves the context constraints for the complete
 /// model fallback set used by a Demiurge request. The smallest route window is authoritative: until
@@ -68,20 +49,11 @@ public sealed class OpenRouterContextWindowResolver
     private Dictionary<string, CatalogEntry>? cachedCatalog;
     private DateTime cachedAtUtc;
     private DateTime catalogRetryAfterUtc;
-    private readonly object providerCacheLock = new();
-    private readonly Dictionary<string, ProviderCacheEntry> providerCache = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, Task<ProviderCacheEntry?>> providerRequests = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, DateTime> providerRetryAfter = new(StringComparer.OrdinalIgnoreCase);
 
     internal sealed record CatalogEntry(
         string Model,
         int ContextWindowTokens,
-        int MaxCompletionTokens,
-        IReadOnlyList<string>? SupportedParameters = null);
-
-    private sealed record ProviderCacheEntry(
-        DateTime FetchedAtUtc,
-        IReadOnlyList<OpenRouterProviderOption> Providers);
+        int MaxCompletionTokens);
 
     public OpenRouterContextWindowResolver(
         Func<Task<string?>> tokenProvider,
@@ -137,139 +109,6 @@ public sealed class OpenRouterContextWindowResolver
             resolved.Min(x => x.MaxCompletionTokens),
             resolved.All(x => x.FromCatalog),
             resolved);
-    }
-
-    /// <summary>
-    /// Resolves which request parameters each model in an ordered route set advertises as settable
-    /// (OpenRouter's per-model <c>supported_parameters</c>). A model missing from the catalog — or a
-    /// catalog that could not be fetched — reports FromCatalog=false with no parameters, which callers
-    /// must read as "unknown", never as "supports nothing": OpenRouter silently ignores a parameter a
-    /// model doesn't implement, so an unverified parameter is harmless rather than a 400.
-    /// </summary>
-    public async Task<IReadOnlyList<OpenRouterModelParameterSupport>> ResolveParametersAsync(
-        IReadOnlyList<string> modelRoutes,
-        CancellationToken ct = default)
-    {
-        var routes = (modelRoutes ?? Array.Empty<string>())
-            .Select(x => (x ?? string.Empty).Trim())
-            .Where(x => x.Length > 0)
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToList();
-        if (routes.Count == 0) return Array.Empty<OpenRouterModelParameterSupport>();
-
-        Dictionary<string, CatalogEntry>? catalog = await GetCatalogAsync(ct);
-        var resolved = new List<OpenRouterModelParameterSupport>(routes.Count);
-        foreach (string route in routes)
-        {
-            if (catalog != null && catalog.TryGetValue(route, out var entry) && entry.SupportedParameters is { Count: > 0 })
-                resolved.Add(new OpenRouterModelParameterSupport(
-                    route, entry.Model, entry.SupportedParameters, FromCatalog: true));
-            else
-                resolved.Add(new OpenRouterModelParameterSupport(
-                    route, route, Array.Empty<string>(), FromCatalog: false));
-        }
-        return resolved;
-    }
-
-    /// <summary>
-    /// Fetches each model's live endpoint list. Provider tags are model-specific and cannot safely be
-    /// hard-coded: the returned values are the exact slugs accepted by OpenRouter's
-    /// <c>provider.only</c> request field. Successful responses, including an empty endpoint list, are
-    /// cached for the same TTL as the model catalog and concurrent lookups share one request per model.
-    /// </summary>
-    public async Task<IReadOnlyList<OpenRouterModelProviderSupport>> ResolveProvidersAsync(
-        IReadOnlyList<string> modelRoutes,
-        CancellationToken ct = default)
-    {
-        var routes = (modelRoutes ?? Array.Empty<string>())
-            .Select(x => (x ?? string.Empty).Trim())
-            .Where(x => x.Length > 0)
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToList();
-        if (routes.Count == 0) return Array.Empty<OpenRouterModelProviderSupport>();
-
-        var resolved = await Task.WhenAll(routes.Select(route => ResolveProvidersForModelAsync(route, ct)));
-        return resolved;
-    }
-
-    private async Task<OpenRouterModelProviderSupport> ResolveProvidersForModelAsync(string model, CancellationToken ct)
-    {
-        Task<ProviderCacheEntry?> pending;
-        lock (providerCacheLock)
-        {
-            if (providerCache.TryGetValue(model, out var cached)
-                && clock() - cached.FetchedAtUtc < CacheTtl)
-                return new OpenRouterModelProviderSupport(model, cached.Providers, FromCatalog: true);
-            if (providerRetryAfter.TryGetValue(model, out var retryAfter) && clock() < retryAfter)
-                return cached != null
-                    ? new OpenRouterModelProviderSupport(model, cached.Providers, FromCatalog: true)
-                    : new OpenRouterModelProviderSupport(model, Array.Empty<OpenRouterProviderOption>(), FromCatalog: false);
-
-            if (!providerRequests.TryGetValue(model, out pending!))
-            {
-                pending = FetchProvidersForModelAsync(model, ct);
-                providerRequests[model] = pending;
-            }
-        }
-
-        ProviderCacheEntry? fetched;
-        try { fetched = await pending; }
-        finally
-        {
-            lock (providerCacheLock)
-                if (providerRequests.TryGetValue(model, out var current) && ReferenceEquals(current, pending))
-                    providerRequests.Remove(model);
-        }
-
-        if (fetched == null)
-        {
-            ProviderCacheEntry? stale;
-            lock (providerCacheLock)
-            {
-                providerCache.TryGetValue(model, out stale);
-                providerRetryAfter[model] = clock() + (stale != null ? FailureBackoff : ColdFailureBackoff);
-            }
-            return stale != null
-                ? new OpenRouterModelProviderSupport(model, stale.Providers, FromCatalog: true)
-                : new OpenRouterModelProviderSupport(model, Array.Empty<OpenRouterProviderOption>(), FromCatalog: false);
-        }
-
-        lock (providerCacheLock)
-        {
-            providerCache[model] = fetched;
-            providerRetryAfter.Remove(model);
-        }
-        return new OpenRouterModelProviderSupport(model, fetched.Providers, FromCatalog: true);
-    }
-
-    private async Task<ProviderCacheEntry?> FetchProvidersForModelAsync(string model, CancellationToken ct)
-    {
-        try
-        {
-            string encodedModel = string.Join("/", model.Split('/').Select(Uri.EscapeDataString));
-            using var request = new HttpRequestMessage(
-                HttpMethod.Get,
-                $"https://openrouter.ai/api/v1/models/{encodedModel}/endpoints");
-            string? token = await tokenProvider();
-            if (!string.IsNullOrWhiteSpace(token))
-                request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
-
-            using var response = await http.SendAsync(request, ct);
-            if (!response.IsSuccessStatusCode)
-            {
-                log($"OpenRouter provider catalog for {model} returned HTTP {(int)response.StatusCode}.");
-                return null;
-            }
-
-            string body = await response.Content.ReadAsStringAsync(ct);
-            return new ProviderCacheEntry(clock(), ParseProviders(body));
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-        catch (Exception ex)
-        {
-            log($"OpenRouter provider catalog fetch for {model} failed ({ex.Message}).");
-            return null;
-        }
     }
 
     private async Task<Dictionary<string, CatalogEntry>?> GetCatalogAsync(CancellationToken ct)
@@ -358,13 +197,7 @@ public sealed class OpenRouterContextWindowResolver
                 ? Math.Min(advertisedCompletion, contextWindow)
                 : conservativeCompletion;
 
-            var supported = (item["supported_parameters"] as JArray)?
-                .Select(x => ((string?)x ?? string.Empty).Trim())
-                .Where(x => x.Length > 0)
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .ToList();
-
-            result[id] = new CatalogEntry(id, contextWindow, maxCompletion, supported);
+            result[id] = new CatalogEntry(id, contextWindow, maxCompletion);
 
             // A canonical slug can differ from the request alias. Preserve both lookup keys when
             // OpenRouter includes it in the list response.
@@ -381,20 +214,4 @@ public sealed class OpenRouterContextWindowResolver
         }
     }
 
-    internal static IReadOnlyList<OpenRouterProviderOption> ParseProviders(string body)
-    {
-        var root = JObject.Parse(body);
-        return ((root["data"]?["endpoints"] as JArray) ?? new JArray())
-            .Select(item => new OpenRouterProviderOption(
-                ((string?)item["tag"] ?? string.Empty).Trim(),
-                ((string?)item["provider_name"] ?? string.Empty).Trim()))
-            .Where(option => option.Tag.Length > 0)
-            .GroupBy(option => option.Tag, StringComparer.OrdinalIgnoreCase)
-            .Select(group => new OpenRouterProviderOption(
-                group.First().Tag,
-                group.Select(x => x.Name).FirstOrDefault(name => name.Length > 0) ?? group.First().Tag))
-            .OrderBy(option => option.Name, StringComparer.OrdinalIgnoreCase)
-            .ThenBy(option => option.Tag, StringComparer.OrdinalIgnoreCase)
-            .ToList();
-    }
 }

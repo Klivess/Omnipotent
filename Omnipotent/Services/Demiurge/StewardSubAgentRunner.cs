@@ -9,7 +9,7 @@ namespace Omnipotent.Services.Demiurge
     /// <summary>
     /// Executes sub-agent wakes — the fleet half of §6. A sub-agent is woken by a directed
     /// stimulus (usually a Commander message riding the bus), runs renewable context slices on the
-    /// model its TIER routes to, with only the tools its tier gates open, and reports back to the
+    /// model KliveLLM routes sub-agents to, with only the tools its tier gates open, and reports back to the
     /// Commander via send_agent_message when done. Same rehydrate-on-wake discipline as the
     /// Commander: durable state is refreshed each wake, with bounded conversation reuse between wakes.
     ///
@@ -525,22 +525,13 @@ namespace Omnipotent.Services.Demiurge
                 // block both need "when was this agent last actually woken", which a report-only
                 // timestamp cannot answer for a worker that has never produced one.
                 parent.SubAgents.MarkWakeStarted(stewardID, agent.AgentID);
-                var modelRoutes = settings.RoutesForTier(agent.Tier).ToList();
-                if (modelRoutes.Count == 0) throw new InvalidOperationException($"Agent tier {agent.Tier} has no configured model routes.");
-                // Index 0 is the primary. These routes are sent to whichever router KliveLLM's
-                // RemoteLLMProvider setting selects. On OpenRouter it receives index 0 as `model` and the
-                // later routes as its ordered fallback set (a successful backup is pinned for the rest of
-                // this wake); other routers get the primary only — see KliveLLM.ApplyModelFallback.
-                string model = modelRoutes[0];
+                // KliveLLM's routing for this lane picks the router and the model of every turn; nothing here
+                // names one. This is what it sends now, for the limits, the labels and the wake's record.
+                string model = (await llm.ServedByAsync(llmCaller, null, cts.Token)).Model;
                 initialModel = model;
                 finalModel = model;
-                // Sampling parameters Klives pinned on this tier's route. Unset ones are simply not sent,
-                // so an unconfigured tier behaves exactly as it did before.
-                var tierParameters = settings.ParametersForTier(agent.Tier);
-                var routeSampling = ModelParameterCatalog.ToSamplingParameters(tierParameters);
-                string? routeReasoning = ModelParameterCatalog.ReasoningEffort(tierParameters);
                 bool visionEnabled = await StewardAgentToolCatalog.ResolveEffectiveVisionAsync(
-                    llm, settings.VisionEnabled, agent.Tier, modelRoutes, cts.Token, llmCaller);
+                    llm, settings.VisionEnabled, agent.Tier, llmCaller, cts.Token);
                 // Live indicator (parity with the Commander): a token sink switches KliveLLM to SSE so
                 // the Conversation panel can show this worker generating before its turn commits.
                 Action<string>? activitySink = settings.LiveActivityStreaming
@@ -555,7 +546,7 @@ namespace Omnipotent.Services.Demiurge
                 bool attemptLedgerEnabled = settings.AttemptLedgerEnabled;
                 messagesPerWake = Math.Clamp(settings.WorkerMessagesPerWake, 1, 100);
                 var contextPolicy = await parent.ResolveContextPolicyAsync(
-                    llm, modelRoutes, maxOutputTokens, sliceTokenBudget, cts.Token, llmCaller);
+                    llm, llmCaller, maxOutputTokens, sliceTokenBudget, cts.Token);
                 if (contextPolicy != null)
                 {
                     maxOutputTokens = contextPolicy.MaxOutputTokens;
@@ -579,7 +570,7 @@ namespace Omnipotent.Services.Demiurge
                 var promptStart = llm.StartOrContinueBriefedToolSession(sessionId,
                     BuildSystemPrompt(steward, agent, visionEnabled, hostCodeAllowed), StewardPromptContinuity.FitReferences(briefSections),
                     StewardPromptContinuity.CompatibilityKey(await llm.GetBriefProviderKeyAsync(llmCaller),
-                        modelRoutes, toolDefs, tierParameters),
+                        model, toolDefs),
                     StewardPromptContinuity.MessageBudget(sliceTokenBudget, maxOutputTokens, toolDefs, contextPolicy),
                     caller: llmCaller);
                 parent.EventLog.Append(Evt(stewardID, wakeID, agent.AgentID, StewardEventTypes.Status,
@@ -652,9 +643,8 @@ namespace Omnipotent.Services.Demiurge
                     KliveLLM.KliveLLM.KliveLLMResponse resp;
                     try
                     {
-                        // Fallback across the tier's routes happens at the OpenRouter level: the current
-                        // `model` is primary and later routes are tried server-side if it fails. A failure
-                        // means every route was exhausted, so it propagates.
+                        // KliveLLM tries the lane's fallback routers itself, so a failure here means none of
+                        // them answered, and it propagates.
                         try
                         {
                             using var modelTurn = parent.WakeAdmission.BeginModelTurn(stewardID, agent.AgentID);
@@ -663,13 +653,11 @@ namespace Omnipotent.Services.Demiurge
                             {
                                 var response = await llm.QueryToolSessionAsync(sessionId, toolDefs,
                                 maxTokensOverride: maxOutputTokens,
-                                modelOverride: model, cancellationToken: cts.Token,
+                                cancellationToken: cts.Token,
                                 onToken: activitySink,
-                                thinkingOverride: routeReasoning, modelRoutes: modelRoutes,
                                 compactAboveTokensOverride: contextPolicy?.CompactionTriggerTokens ?? 0,
                                 contextWindowTokensOverride: contextPolicy?.ContextWindowTokens,
                                 enableOpenRouterContextCompression: contextPolicy != null,
-                                samplingParameters: routeSampling,
                                 compactProtectPrefixMessages: protectedBriefMessages);
                                 if (!response.Success)
                                     throw StewardProviderFailure.FromUnsuccessfulResponse(response.ErrorMessage, response.Model ?? model, maxOutputTokens);
@@ -694,18 +682,13 @@ namespace Omnipotent.Services.Demiurge
                         if (!resp.Success)
                             throw StewardProviderFailure.FromUnsuccessfulResponse(resp.ErrorMessage, resp.Model ?? model, maxOutputTokens);
 
-                        // Avoid re-hitting a route OpenRouter just bypassed on every tool continuation.
-                        // Pin only an actual configured route, then restore normal ordering next wake.
                         if (modelTurns == 1 && start != null)
                         {
                             // The first answer is what "started" means to whoever is waiting for this agent.
                             start.MarkWithin("waiting for an LLM slot", resp.QueueDurationMs);
                             start.Finish(true, restStage: "model");
                         }
-                        string? servedRoute = modelRoutes.FirstOrDefault(route =>
-                            string.Equals(route, resp.Model, StringComparison.OrdinalIgnoreCase));
-                        if (!string.IsNullOrWhiteSpace(servedRoute)) model = servedRoute;
-                        finalModel = resp.Model ?? model;
+                        finalModel = model = resp.Model ?? model;
 
                     if (resp.PromptTokens > 0 || resp.CompletionTokens > 0)
                     {
@@ -1271,8 +1254,8 @@ namespace Omnipotent.Services.Demiurge
         internal static string BuildSystemPrompt(
             Steward steward, StewardAgentRecord agent, bool visionEnabled, bool hostCodeAllowed = false)
         {
-            // Every tier owns a desktop. The effective flag combines tier, Steward setting and all
-            // configured model-route modalities, so this text matches both the offered tools and
+            // Every tier owns a desktop. The effective flag combines tier, Steward setting and
+            // what the routed model accepts, so this text matches both the offered tools and
             // whether the runner will attach frames.
             string perception = visionEnabled
                 ? "Screenshots are available as an extra observation channel for genuinely visual content; prefer structured browser controls and full-screen OCR for exact targets."

@@ -27,14 +27,14 @@ namespace Omnipotent.Tests.AuditFixes.P008_Demiurge
             int calls = 0;
             // Hooks of other tests share the on-disk store and see the same events, so only prompts
             // for this test's criterion (the marker) count.
-            var triage = new StimulusAgent((_, prompt, _) =>
+            var triage = new StimulusAgent((_, prompt) =>
             {
                 if (marker.Length > 0 && prompt.Contains(marker, StringComparison.Ordinal)) Interlocked.Increment(ref calls);
                 // Judge only the event text that triage is really shown, as a model would.
                 string shown = prompt[prompt.IndexOf("<raw_event>", StringComparison.Ordinal)..];
                 bool confirm = confirmOnlyIfEventContains == null || shown.Contains(confirmOnlyIfEventContains, StringComparison.Ordinal);
                 return Task.FromResult<string?>(confirm ? "CONFIRM: yes" : "REJECT: no match");
-            }, _ => ((IReadOnlyList<string>)new[] { "free" }, (IReadOnlyList<string>)Array.Empty<string>()), _ => { });
+            }, _ => { });
             var bus = new StimulusBus(hooks, queue, triage, log, store, _ => { });
             var delivered = new List<StimulusEnvelope>();
             bus.DeliverToAgent = env =>

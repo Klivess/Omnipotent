@@ -575,22 +575,13 @@ namespace Omnipotent.Services.Demiurge
 
                 var settings = parent.Settings.Get(stewardID);
                 instantRepliesOn = settings.InstantRepliesEnabled;
-                var modelRoutes = settings.CommanderRoutes.ToList();
-                if (modelRoutes.Count == 0) throw new InvalidOperationException("Commander has no configured model routes.");
-                // Index 0 is the primary. These routes are sent to whichever router KliveLLM's
-                // RemoteLLMProvider setting selects. On OpenRouter it receives index 0 as `model` and the
-                // later routes as its ordered fallback set (a successful backup is pinned for the rest of
-                // this wake); other routers get the primary only — see KliveLLM.ApplyModelFallback.
-                string model = modelRoutes[0];
+                // KliveLLM's routing for this lane picks the router and the model of every turn; nothing here
+                // names one. This is what it sends now, for the limits, the labels and the wake's record.
+                string model = (await llm.ServedByAsync(llmCaller, null, cts.Token)).Model;
                 initialModel = model;
                 finalModel = model;
-                // Sampling parameters Klives pinned on the Commander route. Unset ones are simply not
-                // sent, so an unconfigured route behaves exactly as it did before.
-                var commanderParameters = settings.ParametersForRoute(StewardSettings.RouteNames.Commander);
-                var routeSampling = ModelParameterCatalog.ToSamplingParameters(commanderParameters);
-                string? routeReasoning = ModelParameterCatalog.ReasoningEffort(commanderParameters);
                 bool visionEnabled = await StewardAgentToolCatalog.ResolveEffectiveVisionAsync(
-                    llm, settings.VisionEnabled, StewardAgentTier.TextImageVideo, modelRoutes, cts.Token, llmCaller);
+                    llm, settings.VisionEnabled, StewardAgentTier.TextImageVideo, llmCaller, cts.Token);
                 // Live indicator: supplying a token sink switches KliveLLM to its SSE transport, which
                 // is what lets the Conversation panel show the Commander generating before the turn
                 // commits an event. Off → buffered path, and the indicator degrades to phase-only.
@@ -605,7 +596,7 @@ namespace Omnipotent.Services.Demiurge
                 int toolResultKeepRecent = Math.Clamp(settings.ToolResultKeepRecent, 2, 256);
                 bool attemptLedgerEnabled = settings.AttemptLedgerEnabled;
                 var contextPolicy = await parent.ResolveContextPolicyAsync(
-                    llm, modelRoutes, maxOutputTokens, sliceTokenBudget, cts.Token, llmCaller);
+                    llm, llmCaller, maxOutputTokens, sliceTokenBudget, cts.Token);
                 if (contextPolicy != null)
                 {
                     maxOutputTokens = contextPolicy.MaxOutputTokens;
@@ -631,7 +622,7 @@ namespace Omnipotent.Services.Demiurge
                 var promptStart = llm.StartOrContinueBriefedToolSession(sessionId,
                     StewardCommanderAgent.BuildSystemPrompt(steward, visionEnabled), StewardPromptContinuity.FitReferences(briefSections),
                     StewardPromptContinuity.CompatibilityKey(await llm.GetBriefProviderKeyAsync(llmCaller),
-                        modelRoutes, toolDefs, commanderParameters),
+                        model, toolDefs),
                     StewardPromptContinuity.MessageBudget(sliceTokenBudget, maxOutputTokens, toolDefs, contextPolicy),
                     caller: llmCaller);
                 parent.EventLog.Append(WakeEvt(stewardID, wakeID, StewardEventTypes.Status, "system",
@@ -776,10 +767,8 @@ namespace Omnipotent.Services.Demiurge
                     KliveLLM.KliveLLM.KliveLLMResponse resp;
                     try
                     {
-                        // Fallback across configured routes happens at the OpenRouter level: the current
-                        // `model` is primary and the remaining routes are tried server-side if it fails.
-                        // A failure here means every route was exhausted, so it propagates to the outer
-                        // handler (circuit breaker / deferral).
+                        // KliveLLM tries the lane's fallback routers itself, so a failure here means none of
+                        // them answered, and it propagates to the outer handler (circuit breaker / deferral).
                         try
                         {
                             using var modelTurn = parent.WakeAdmission.BeginModelTurn(
@@ -794,13 +783,11 @@ namespace Omnipotent.Services.Demiurge
                             {
                                 var response = await llm.QueryToolSessionAsync(sessionId, toolDefs,
                                 maxTokensOverride: maxOutputTokens,
-                                modelOverride: model, cancellationToken: cts.Token,
+                                cancellationToken: cts.Token,
                                 onToken: activitySink,
-                                thinkingOverride: routeReasoning, modelRoutes: modelRoutes,
                                 compactAboveTokensOverride: contextPolicy?.CompactionTriggerTokens ?? 0,
                                 contextWindowTokensOverride: contextPolicy?.ContextWindowTokens,
                                 enableOpenRouterContextCompression: contextPolicy != null,
-                                samplingParameters: routeSampling,
                                 compactProtectPrefixMessages: protectedBriefMessages,
                                 workClass: turnClass);
                                 if (!response.Success)
@@ -826,19 +813,13 @@ namespace Omnipotent.Services.Demiurge
                         if (!resp.Success)
                             throw StewardProviderFailure.FromUnsuccessfulResponse(resp.ErrorMessage, resp.Model ?? model, maxOutputTokens);
 
-                        // Do not re-hit a route OpenRouter just bypassed for the rest of this wake. A
-                        // successful fallback is safe to pin because it is one of this role's configured
-                        // routes; on the next wake the normal preference order is reconsidered.
                         if (modelTurns == 1 && start != null)
                         {
                             // The first answer is what "started" means to whoever is waiting for this agent.
                             start.MarkWithin("waiting for an LLM slot", resp.QueueDurationMs);
                             start.Finish(true, restStage: "model");
                         }
-                        string? servedRoute = modelRoutes.FirstOrDefault(route =>
-                            string.Equals(route, resp.Model, StringComparison.OrdinalIgnoreCase));
-                        if (!string.IsNullOrWhiteSpace(servedRoute)) model = servedRoute;
-                        finalModel = resp.Model ?? model;
+                        finalModel = model = resp.Model ?? model;
 
                     // Meter this round's spend against the budget. OpenRouter reports the ACTUAL cost in
                     // the response usage object (resp.CostUsd) — authoritative for whatever model is in

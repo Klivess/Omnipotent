@@ -169,8 +169,10 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
         public void Event(EventLevel level, string kind, string message, string? gameId = null) =>
             Store.Mutate(s => s.AddEvent(level, kind, message, gameId, Clock()));
 
-        private (long Version, DateTime BuiltUtc, Build.WorldGen.AssetCatalog Catalog)? catalog;
+        private sealed record CatalogCopy(long Version, DateTime BuiltUtc, Build.WorldGen.AssetCatalog Catalog);
+        private volatile CatalogCopy? catalog;
         private readonly object catalogLock = new();
+        private int catalogRefreshing;
 
         /// <summary>
         /// How long a catalog is kept once labels have changed under it. While the harvester labels a few models every
@@ -179,19 +181,48 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
         /// </summary>
         public TimeSpan CatalogRefreshAfter { get; set; } = TimeSpan.FromMinutes(10);
 
-        /// <summary>The library sorted by role, style and biome for the world generator and the map report (rebuilt when its labels change).</summary>
+        private bool IsCurrent(CatalogCopy c) => c.Version == Library.CatalogVersion || Clock() - c.BuiltUtc < CatalogRefreshAfter;
+
+        /// <summary>
+        /// The library sorted by role, style and biome for the world generator and the map report. When its labels have
+        /// changed a new one is built in the background and the old one answers until it is there: only the first
+        /// caller after a start waits for a build (the studio warms it, see OmniBlox.ServiceMain).
+        /// </summary>
         public Build.WorldGen.AssetCatalog Catalog()
         {
-            long version = Library.CatalogVersion;
+            if (catalog is { } kept)
+            {
+                if (IsCurrent(kept)) return kept.Catalog;
+                if (CatalogRefreshAfter > TimeSpan.Zero)
+                {
+                    if (Interlocked.CompareExchange(ref catalogRefreshing, 1, 0) == 0)
+                        CatalogRefresh = Task.Run(() =>
+                        {
+                            try { RebuildCatalog(); }
+                            catch (Exception ex) { Log("[OmniBlox] rebuilding the world catalog failed, the old one stays: " + ex.Message); }
+                            finally { Volatile.Write(ref catalogRefreshing, 0); }
+                        });
+                    return kept.Catalog;
+                }
+            }
+            return RebuildCatalog();
+        }
+
+        /// <summary>The background rebuild of the catalog (tests await it).</summary>
+        internal Task CatalogRefresh { get; private set; } = Task.CompletedTask;
+
+        private Build.WorldGen.AssetCatalog RebuildCatalog()
+        {
             lock (catalogLock)
             {
-                if (catalog is { } c && (c.Version == version || Clock() - c.BuiltUtc < CatalogRefreshAfter)) return c.Catalog;
+                if (catalog is { } c && IsCurrent(c)) return c.Catalog;
+                long version = Library.CatalogVersion; // read first: a label saved during the build makes this copy old, not current
                 var timer = System.Diagnostics.Stopwatch.StartNew();
                 var records = Library.Labeled();
                 var built = Build.WorldGen.AssetCatalog.FromRecords(records);
-                // Slow rebuilds hold up whatever asked (a render, a map report, a builder's tool), so say so.
+                // The first build holds up whatever asked (a map report, a builder's tool), so say when it is slow.
                 if (timer.ElapsedMilliseconds > 2000) Log($"[OmniBlox] world catalog rebuilt from {records.Count} labelled models in {timer.Elapsed.TotalSeconds:0.0} s");
-                catalog = (version, Clock(), built);
+                catalog = new CatalogCopy(version, Clock(), built);
                 return built;
             }
         }

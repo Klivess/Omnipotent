@@ -215,6 +215,37 @@ namespace Omnipotent.Tests.KliveLLM
             Assert.Equal(unrouted.Replace("\"model\":\"anthropic/claude-sonnet-4.5\"", "\"model\":\"openai/gpt-5-mini\"").Replace(",\"models\":[\"openai/gpt-5\"]", ""), pinnedBody);
         }
 
+        [Theory]
+        [InlineData("commander")]
+        [InlineData("subagent")]
+        [InlineData("council")]
+        [InlineData("frontdesk")]
+        [InlineData("utility")]
+        public async Task ADemiurgeCall_NamesNoModel_AndIsSentWithTheOneSetForItsRoute(string lane)
+        {
+            var caller = new LlmCaller("Demiurge", lane);
+            async Task<(string? Model, string Served)> Send(LlmRoutingDocument doc)
+            {
+                requests.Clear();
+                var service = Service(doc);
+                Seed(service, "demiurge-" + lane + "-p", caller.For("p"));
+                var response = await service.QueryToolSessionAsync("demiurge-" + lane + "-p", new List<HFWrapper.HFTool>(), maxTokensOverride: 64);
+                Assert.True(response.Success);
+                return (Newtonsoft.Json.Linq.JObject.Parse(Assert.Single(requests).Body).Value<string>("model"), (await service.ServedByAsync(caller, null, CancellationToken.None)).Model);
+            }
+
+            var service = new LlmRoutingDocument();
+            service.Services["Demiurge"] = new LlmRoutePolicy { Router = LlmRouterIds.OpenRouter, Model = "service/model" };
+            Assert.Equal(("service/model", "service/model"), await Send(service));
+
+            service.Lanes["Demiurge/" + lane] = new LlmRoutePolicy { Router = LlmRouterIds.OpenRouter, Model = "lane/model" };
+            Assert.Equal(("lane/model", "lane/model"), await Send(service));
+
+            // Nothing set for Demiurge: the default route's.
+            var fallback = new LlmRoutingDocument { Default = new LlmRoutePolicy { Router = LlmRouterIds.OpenRouter, Model = "default/model" } };
+            Assert.Equal(("default/model", "default/model"), await Send(fallback));
+        }
+
         [Fact]
         public async Task ACallersOwnModel_ThatItsRouterDoesNotServe_IsRedirected()
         {

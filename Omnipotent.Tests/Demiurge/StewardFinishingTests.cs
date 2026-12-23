@@ -335,14 +335,10 @@ namespace Omnipotent.Tests.Demiurge
         {
             var store = new StewardSettingsStore();
             var s = store.Get(NewPid());
-            Assert.Equal(StewardSettings.Defaults.CommanderModel, s.CommanderModel);
-            Assert.Equal(StewardSettings.Defaults.TierTextModel, s.TierTextModel);
+            Assert.Equal(StewardSettings.Defaults.DesktopImage, s.DesktopImage);
             Assert.True(s.ContainersEnabled); // every Steward agent owns a computer by default
             Assert.True(s.DesktopFirstWebsiteInteraction);
             Assert.True(s.VisionEnabled);
-            Assert.Equal(new[] { StewardSettings.Defaults.CommanderModel }, s.CommanderRoutes);
-            Assert.Single(s.UtilityRoutes);
-            Assert.DoesNotContain(StewardSettings.Defaults.UtilityModel, s.CommanderRoutes);
         }
 
         [Fact]
@@ -351,24 +347,24 @@ namespace Omnipotent.Tests.Demiurge
             var store = new StewardSettingsStore();
             string p1 = NewPid(), p2 = NewPid();
             var s1 = store.Get(p1);
-            s1.CommanderModel = "custom/smart";
+            s1.DesktopImage = "custom/desktop";
             s1.ContainersEnabled = true;
             store.Save(s1);
             // p2 keeps defaults — each Steward owns its own settings.
             var s2 = store.Get(p2);
-            Assert.Equal(StewardSettings.Defaults.CommanderModel, s2.CommanderModel);
+            Assert.Equal(StewardSettings.Defaults.DesktopImage, s2.DesktopImage);
             Assert.True(s2.ContainersEnabled);
             // p1's override persists across a fresh store instance.
-            Assert.Equal("custom/smart", JsonConvert.DeserializeObject<StewardSettings>(JsonConvert.SerializeObject(s1))!.CommanderModel);
-            Assert.Equal("custom/smart", new StewardSettingsStore().Get(p1).CommanderModel);
+            Assert.Equal("custom/desktop", JsonConvert.DeserializeObject<StewardSettings>(JsonConvert.SerializeObject(s1))!.DesktopImage);
+            Assert.Equal("custom/desktop", new StewardSettingsStore().Get(p1).DesktopImage);
         }
 
         [Fact]
         public void TrySet_AppliesKnownKeys_RejectsUnknown()
         {
             var s = new StewardSettings { StewardID = NewPid() };
-            Assert.True(s.TrySet("commanderModel", "x/y"));
-            Assert.Equal("x/y", s.CommanderModel);
+            Assert.True(s.TrySet("desktopImage", "x/y"));
+            Assert.Equal("x/y", s.DesktopImage);
             Assert.True(s.TrySet("containersEnabled", "true"));
             Assert.True(s.ContainersEnabled);
             Assert.True(s.TrySet("visionEnabled", "false"));
@@ -376,37 +372,56 @@ namespace Omnipotent.Tests.Demiurge
             Assert.False(s.TrySet("nonsenseKey", "z"));
         }
 
-        [Fact]
-        public void OrderedRoutes_AreExplicit_Deduplicated_AndPreserveOrder()
+        /// <summary>The model is KliveLLM's routing for Demiurge, never a Steward's own setting.</summary>
+        [Theory]
+        [InlineData("commanderRoutes")]
+        [InlineData("utilityRoutes")]
+        [InlineData("councilRoutes")]
+        [InlineData("tierTextRoutes")]
+        [InlineData("triageFreeRoutes")]
+        [InlineData("commanderModel")]
+        [InlineData("commanderFallbackModel")]
+        [InlineData("routeParameters")]
+        public void AModelIsNotAStewardSetting(string key)
         {
             var s = new StewardSettings();
-            Assert.True(s.TrySet("commanderRoutes", JArray.Parse("[\"preferred/model\",\"backup/model\",\"PREFERRED/MODEL\"]")));
-            Assert.Equal(new[] { "preferred/model", "backup/model" }, s.CommanderRoutes);
-            Assert.Equal("preferred/model", s.CommanderModel);
+            string before = JsonConvert.SerializeObject(s);
+            Assert.False(s.TrySet(key, JArray.Parse("[\"some/model\"]")));
+            Assert.Equal(before, JsonConvert.SerializeObject(s));
         }
 
         [Fact]
-        public void OrderedRoutes_KeepPrimaryAndThreeOpenRouterFallbacks()
+        public void SettingsSavedWithModelLists_StillLoad_KeepTheRest_AndDropTheListsOnTheNextSave()
         {
-            var s = new StewardSettings();
-            Assert.True(s.TrySet("commanderRoutes",
-                JArray.Parse("[\"a/primary\",\"b/backup\",\"c/backup\",\"d/backup\",\"e/dropped\"]")));
+            string pid = NewPid();
+            string path = Path.Combine(OmniPaths.GetPath(OmniPaths.GlobalPaths.DemiurgeDirectory), "Settings", pid + ".settings.json");
+            try
+            {
+                new StewardSettingsStore().Update(pid, s => s.CouncilMaxPerDay = 7);
+                var saved = JObject.Parse(File.ReadAllText(path));
+                saved["CommanderRoutes"] = new JArray("Qwen3.8", "backup/model");
+                saved["TierTextRoutes"] = new JArray("Qwen3.8");
+                saved["CommanderModel"] = "older/model";
+                saved["RouteParameters"] = new JObject { ["commander"] = new JObject { ["temperature"] = 0.4 } };
+                File.WriteAllText(path, saved.ToString());
 
-            Assert.Equal(new[] { "a/primary", "b/backup", "c/backup", "d/backup" }, s.CommanderRoutes);
-        }
+                var store = new StewardSettingsStore();
+                Assert.Equal(7, store.Get(pid).CouncilMaxPerDay);
+                store.Update(pid, s => s.VisionEnabled = false);
 
-        [Fact]
-        public void LegacyHiddenFallback_IsDiscardedDuringMigration()
-        {
-            const string json = """
-                {"CommanderModel":"chosen/model","CommanderFallbackModel":"openai/gpt-4.1-mini","AutomaticModelFallbackEnabled":true}
-                """;
-            var s = JsonConvert.DeserializeObject<StewardSettings>(json)!;
-            s.NormalizeRoutes();
-            Assert.Equal(new[] { "chosen/model" }, s.CommanderRoutes);
-            string upgraded = JsonConvert.SerializeObject(s);
-            Assert.DoesNotContain("CommanderFallbackModel", upgraded);
-            Assert.DoesNotContain("AutomaticModelFallbackEnabled", upgraded);
+                string after = File.ReadAllText(path);
+                Assert.DoesNotContain("Routes", after);
+                Assert.DoesNotContain("CommanderModel", after);
+                Assert.DoesNotContain("RouteParameters", after);
+                Assert.DoesNotContain("Qwen3.8", after);
+                var reread = new StewardSettingsStore().Get(pid);
+                Assert.Equal((7, false), (reread.CouncilMaxPerDay, reread.VisionEnabled));
+            }
+            finally
+            {
+                File.Delete(path);
+                File.Delete(path + ".bak");
+            }
         }
 
         [Fact]
@@ -457,15 +472,6 @@ namespace Omnipotent.Tests.Demiurge
             Assert.Contains("ensure_desktop_ready", offered);
             Assert.DoesNotContain("computer_screenshot", offered); // raw pixels require an image tier
             Assert.Contains("computer_click", offered);            // coordinates can come from OCR/DOM bounds
-        }
-
-        [Fact]
-        public void TextTierAgent_UsesOnlyItsOrderedRoutes()
-        {
-            var settings = new StewardSettings();
-            settings.TierTextRoutes = ["preferred/text", "backup/text", "last/text"];
-            Assert.Equal(settings.TierTextRoutes, settings.RoutesForTier(StewardAgentTier.Text));
-            Assert.DoesNotContain(settings.UtilityModel, settings.RoutesForTier(StewardAgentTier.Text));
         }
 
         [Fact]

@@ -208,19 +208,19 @@ namespace Omnipotent.Tests.AuditFixes.P030_Demiurge
             var ended = new List<string>();
             var runner = new StewardCouncilRunner(new StewardCouncilStore(_ => { }), new StewardEventLogStore(_ => { }), _ => { })
             {
-                QueryAsync = (pid, sid, sys, user, routes, max, ct) =>
+                QueryAsync = (pid, sid, sys, user, max, ct) =>
                 {
                     lock (systems) systems.Add(sys);
                     return Task.FromResult<CouncilTurn?>(new CouncilTurn(true, "text " + sid, 1, 1, null, 0));
                 },
-                ContinueAsync = (pid, sid, user, routes, max, ct) =>
+                ContinueAsync = (pid, sid, user, max, ct) =>
                     Task.FromResult<CouncilTurn?>(new CouncilTurn(true, "rebuttal", 1, 1, null, 0)),
                 EndSession = sid => { lock (ended) ended.Add(sid); },
             };
             string pid = "test_" + Guid.NewGuid().ToString("N");
             var steward = new Steward { StewardID = pid, Name = "t", Goal = "g", Status = StewardStatus.Planning, TokenBudgetUsd = 10 };
             var session = await runner.ConveneAsync(steward, "w1", "Topic", "THE BRIEFING", null, "routine", "decision",
-                "m", 5, 10, CancellationToken.None);
+                5, 10, CancellationToken.None);
 
             Assert.Equal(CouncilStatus.Completed, session.Status);
             Assert.Equal(4, systems.Count); // three seats + chair

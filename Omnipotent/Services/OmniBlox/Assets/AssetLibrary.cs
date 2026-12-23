@@ -127,8 +127,28 @@ namespace Omnipotent.Services.OmniBlox.Assets
     public sealed class AssetLibrary : IDisposable
     {
         private readonly string directory;
+        // Guards db: every write, and the few reads that belong to one. Lookups and lists never take it (see Read).
         private readonly object sync = new();
-        private SqliteConnection? db;
+        private volatile SqliteConnection? db;
+        private readonly string readConnection;
+
+        /// <summary>
+        /// Runs a read on a pooled read-only connection of its own. The database is in WAL mode, so a read sees the last
+        /// committed state and waits for no writer or other read. They all used to share one connection and its lock: a
+        /// compile looks up every model it places, so each playtest, picture of a world and map report stood behind
+        /// whatever held the library (a re-rating scan, a catalog rebuild, a cold count after a start), for minutes,
+        /// with nothing to show for it (23 Dec 2026).
+        /// </summary>
+        private T Read<T>(Func<SqliteConnection, T> work)
+        {
+            if (db == null) throw NotOpen();
+            using var conn = new SqliteConnection(readConnection);
+            conn.Open();
+            return work(conn);
+        }
+
+        private static InvalidOperationException NotOpen() => new("The asset library is not open.");
+
         // The studio overview reads these counts on every poll: three full scans of the assets table
         // under the library lock, which harvests and labelling hold too. They are kept until a write
         // that can move them (statsVersion, bumped under the lock), and while a harvest holds the lock
@@ -164,7 +184,7 @@ namespace Omnipotent.Services.OmniBlox.Assets
 
         // The world catalog holds labelled models only. Keyed on Version it was thrown away by every thumbnail,
         // discovery and failed download too: the harvester writes several a step, and a rebuild reads every
-        // labelled row's JSON under the library lock (23,596 rows: 1.6 s on an idle workstation).
+        // labelled row's JSON (23,596 rows: 1.6 s on an idle workstation).
         private long catalogVersion;
         private void CatalogChanged() => Interlocked.Increment(ref catalogVersion);
 
@@ -172,19 +192,27 @@ namespace Omnipotent.Services.OmniBlox.Assets
         public long CatalogVersion => Interlocked.Read(ref catalogVersion);
 
         /// <summary>Every labelled, placeable model (the world generator's catalog is built from these).</summary>
-        public List<AssetRecord> Labeled()
+        public List<AssetRecord> Labeled() => Read(conn =>
         {
-            lock (sync)
-            {
-                using var cmd = Db.CreateCommand();
-                cmd.CommandText = "SELECT * FROM assets WHERE status = 'labeled' AND placeable = 1";
-                return ReadRecords(cmd);
-            }
-        }
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT * FROM assets WHERE status = 'labeled' AND placeable = 1";
+            return ReadRecords(cmd);
+        });
 
         private static readonly JsonSerializerSettings Json = new() { NullValueHandling = NullValueHandling.Ignore };
 
-        public AssetLibrary(string directory) => this.directory = Path.GetFullPath(directory);
+        public AssetLibrary(string directory)
+        {
+            this.directory = Path.GetFullPath(directory);
+            readConnection = new SqliteConnectionStringBuilder
+            {
+                DataSource = DatabasePath,
+                Mode = SqliteOpenMode.ReadOnly,
+                Cache = SqliteCacheMode.Private,
+            }.ToString();
+        }
+
+        private string DatabasePath => Path.Combine(directory, "library.db");
 
         public string FilesDirectory(long assetId) => Path.Combine(directory, "files", assetId.ToString(CultureInfo.InvariantCulture));
         public string ThumbnailPath(long assetId) => Path.Combine(FilesDirectory(assetId), "thumb.png");
@@ -195,7 +223,7 @@ namespace Omnipotent.Services.OmniBlox.Assets
         public void Open()
         {
             Directory.CreateDirectory(directory);
-            var conn = new SqliteConnection($"Data Source={Path.Combine(directory, "library.db")};Cache=Shared");
+            var conn = new SqliteConnection($"Data Source={DatabasePath};Cache=Shared");
             conn.Open();
             Exec(conn, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;");
             Exec(conn, @"
@@ -337,12 +365,19 @@ CREATE VIRTUAL TABLE IF NOT EXISTS assets_fts USING fts5(asset_id UNINDEXED, nam
         {
             lock (sync)
             {
-                db?.Dispose();
-                db = null;
+                if (db is { } open)
+                {
+                    db = null;
+                    open.Dispose();
+                    SqliteConnection.ClearPool(open); // a disposed connection waits in its pool with the file open
+                }
             }
+            // The same for the reads'; one still reading closes when it finishes.
+            using var pooled = new SqliteConnection(readConnection);
+            SqliteConnection.ClearPool(pooled);
         }
 
-        private SqliteConnection Db => db ?? throw new InvalidOperationException("The asset library is not open.");
+        private SqliteConnection Db => db ?? throw NotOpen();
 
         private static void Exec(SqliteConnection conn, string sql)
         {
@@ -411,16 +446,13 @@ ON CONFLICT(asset_id) DO UPDATE SET up_votes = excluded.up_votes, down_votes = e
         }
 
         /// <summary>Assets that still need Roblox's thumbnail (any status before analysis).</summary>
-        public List<long> NeedingThumbnails(int limit)
+        public List<long> NeedingThumbnails(int limit) => Read(conn =>
         {
-            lock (sync)
-            {
-                using var cmd = Db.CreateCommand();
-                cmd.CommandText = "SELECT asset_id FROM assets WHERE has_thumbnail = 0 AND status IN ('discovered','previewed','analyzed','labeled') ORDER BY priority DESC, up_votes DESC LIMIT $n";
-                cmd.Parameters.AddWithValue("$n", limit);
-                return ReadIds(cmd);
-            }
-        }
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT asset_id FROM assets WHERE has_thumbnail = 0 AND status IN ('discovered','previewed','analyzed','labeled') ORDER BY priority DESC, up_votes DESC LIMIT $n";
+            cmd.Parameters.AddWithValue("$n", limit);
+            return ReadIds(cmd);
+        });
 
         public void SaveThumbnail(long assetId, byte[] png)
         {
@@ -440,34 +472,31 @@ ON CONFLICT(asset_id) DO UPDATE SET up_votes = excluded.up_votes, down_votes = e
         /// The next downloads, best first: priority (what an upcoming game needs), then models that look
         /// cheap and clean (no scripts, verified creator, well liked, modest triangle count).
         /// </summary>
-        public List<AssetRecord> NextForDownload(int limit)
+        public List<AssetRecord> NextForDownload(int limit) => Read(conn =>
         {
-            lock (sync)
-            {
-                using var cmd = Db.CreateCommand();
-                cmd.CommandText = $@"
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = $@"
 SELECT * FROM assets
 WHERE {DownloadableWhere}
 ORDER BY priority DESC,
   (CASE WHEN has_scripts = 0 THEN 2 ELSE 0 END) + creator_verified + (CASE WHEN up_percent >= 80 AND up_votes >= 5 THEN 1 ELSE 0 END) DESC,
   up_votes DESC
 LIMIT $n";
-                cmd.Parameters.AddWithValue("$n", limit);
-                return ReadRecords(cmd);
-            }
-        }
+            cmd.Parameters.AddWithValue("$n", limit);
+            return ReadRecords(cmd);
+        });
 
         /// <param name="exclude">Models to skip for now (their labelling calls keep failing).</param>
         public List<AssetRecord> NextForLabel(int limit, IReadOnlyCollection<long>? exclude = null)
         {
             string notIn = NotIn(exclude);
-            lock (sync)
+            return Read(conn =>
             {
-                using var cmd = Db.CreateCommand();
+                using var cmd = conn.CreateCommand();
                 cmd.CommandText = "SELECT * FROM assets WHERE status = 'analyzed' AND placeable = 1" + notIn + " ORDER BY priority DESC, up_votes DESC LIMIT $n";
                 cmd.Parameters.AddWithValue("$n", limit);
                 return ReadRecords(cmd);
-            }
+            });
         }
 
         private static string NotIn(IReadOnlyCollection<long>? exclude) => exclude is { Count: > 0 }
@@ -483,15 +512,15 @@ LIMIT $n";
         {
             if (limit <= 0) return new List<AssetRecord>();
             string notIn = NotIn(exclude);
-            lock (sync)
+            return Read(conn =>
             {
-                using var cmd = Db.CreateCommand();
+                using var cmd = conn.CreateCommand();
                 cmd.CommandText = "SELECT * FROM assets WHERE status = 'labeled' AND label_version < $v AND has_thumbnail = 1 AND renders IS NOT NULL" + notIn + " " +
                                   "ORDER BY times_used DESC, priority DESC, up_votes DESC LIMIT $n";
                 cmd.Parameters.AddWithValue("$v", scaleVersion);
                 cmd.Parameters.AddWithValue("$n", limit);
                 return ReadRecords(cmd);
-            }
+            });
         }
 
         /// <summary>
@@ -499,23 +528,20 @@ LIMIT $n";
         /// of their stored quality AND of their popularity, since stored scores may all sit in the middle:
         /// what the labeller's calibration pool and reference examples are picked from.
         /// </summary>
-        public List<AssetRecord> ReferenceCandidates(int each = 30)
+        public List<AssetRecord> ReferenceCandidates(int each = 30) => Read(conn =>
         {
-            lock (sync)
+            var found = new List<AssetRecord>();
+            foreach (string order in new[] { "quality DESC", "quality ASC", "creator_verified DESC, up_percent DESC", "up_percent ASC" })
             {
-                var found = new List<AssetRecord>();
-                foreach (string order in new[] { "quality DESC", "quality ASC", "creator_verified DESC, up_percent DESC", "up_percent ASC" })
-                {
-                    using var cmd = Db.CreateCommand();
-                    cmd.CommandText = "SELECT * FROM assets WHERE label IS NOT NULL AND has_thumbnail = 1 AND renders IS NOT NULL AND status IN ('labeled','rejected') " +
-                                      $"ORDER BY {order}, up_votes DESC, asset_id LIMIT $n";
-                    cmd.Parameters.AddWithValue("$n", each);
-                    foreach (var record in ReadRecords(cmd))
-                        if (!found.Any(r => r.AssetId == record.AssetId)) found.Add(record);
-                }
-                return found;
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = "SELECT * FROM assets WHERE label IS NOT NULL AND has_thumbnail = 1 AND renders IS NOT NULL AND status IN ('labeled','rejected') " +
+                                  $"ORDER BY {order}, up_votes DESC, asset_id LIMIT $n";
+                cmd.Parameters.AddWithValue("$n", each);
+                foreach (var record in ReadRecords(cmd))
+                    if (!found.Any(r => r.AssetId == record.AssetId)) found.Add(record);
             }
-        }
+            return found;
+        });
 
         // ─────────────── Analysis and labels ───────────────
 
@@ -659,14 +685,13 @@ WHERE asset_id = $id";
 
         // ─────────────── Reads ───────────────
 
-        public AssetRecord? Get(long assetId)
-        {
-            lock (sync) return GetLocked(assetId, null);
-        }
+        public AssetRecord? Get(long assetId) => Read(conn => GetOn(conn, assetId, null));
 
-        private AssetRecord? GetLocked(long assetId, SqliteTransaction? tx)
+        private AssetRecord? GetLocked(long assetId, SqliteTransaction? tx) => GetOn(Db, assetId, tx);
+
+        private static AssetRecord? GetOn(SqliteConnection conn, long assetId, SqliteTransaction? tx)
         {
-            using var cmd = Db.CreateCommand();
+            using var cmd = conn.CreateCommand();
             cmd.Transaction = tx;
             cmd.CommandText = "SELECT * FROM assets WHERE asset_id = $id";
             cmd.Parameters.AddWithValue("$id", assetId);
@@ -711,9 +736,9 @@ WHERE asset_id = $id";
                      WHERE assets_fts MATCH $match{filter}
                      ORDER BY rank - (a.quality * 0.35) - (CASE WHEN a.status = 'labeled' THEN 1.5 ELSE 0 END) - MIN(a.times_used, 5) * 0.2 LIMIT $n"
                 : $@"SELECT a.* FROM assets a WHERE 1=1{filter} ORDER BY a.quality DESC, a.up_votes DESC LIMIT $n";
-            lock (sync)
+            return Read(conn =>
             {
-                using var cmd = Db.CreateCommand();
+                using var cmd = conn.CreateCommand();
                 cmd.CommandText = sql;
                 if (match.Length > 0) cmd.Parameters.AddWithValue("$match", match);
                 if (!string.IsNullOrWhiteSpace(q.Category)) cmd.Parameters.AddWithValue("$cat", q.Category.Trim().ToLowerInvariant());
@@ -723,31 +748,28 @@ WHERE asset_id = $id";
                 if (q.MaxFootprint is float c) cmd.Parameters.AddWithValue("$maxf", c);
                 cmd.Parameters.AddWithValue("$n", Math.Clamp(q.Limit, 1, 50));
                 return ReadRecords(cmd);
-            }
+            });
         }
 
-        public List<AssetRecord> Recent(string? status, int limit, int offset = 0)
+        public List<AssetRecord> Recent(string? status, int limit, int offset = 0) => Read(conn =>
         {
-            lock (sync)
-            {
-                using var cmd = Db.CreateCommand();
-                // Walks ix_assets_recency / ix_assets_status_recency, so only the rows shown are read.
-                cmd.CommandText = "SELECT * FROM assets" + (status == null ? "" : " WHERE status = $s") + $" ORDER BY {RecencyExpr} DESC LIMIT $n OFFSET $o";
-                if (status != null) cmd.Parameters.AddWithValue("$s", status);
-                cmd.Parameters.AddWithValue("$n", Math.Clamp(limit, 1, 200));
-                cmd.Parameters.AddWithValue("$o", Math.Max(0, offset));
-                return ReadRecords(cmd);
-            }
-        }
+            using var cmd = conn.CreateCommand();
+            // Walks ix_assets_recency / ix_assets_status_recency, so only the rows shown are read.
+            cmd.CommandText = "SELECT * FROM assets" + (status == null ? "" : " WHERE status = $s") + $" ORDER BY {RecencyExpr} DESC LIMIT $n OFFSET $o";
+            if (status != null) cmd.Parameters.AddWithValue("$s", status);
+            cmd.Parameters.AddWithValue("$n", Math.Clamp(limit, 1, 200));
+            cmd.Parameters.AddWithValue("$o", Math.Max(0, offset));
+            return ReadRecords(cmd);
+        });
 
         /// <summary>How many usable assets exist for a theme — the research loop's feasibility signal.</summary>
         public (long Labeled, long Analyzed, long Discovered) Coverage(string text)
         {
             string match = FtsQuery(text);
             if (match.Length == 0) return (0, 0, 0);
-            lock (sync)
+            return Read<(long, long, long)>(conn =>
             {
-                using var cmd = Db.CreateCommand();
+                using var cmd = conn.CreateCommand();
                 cmd.CommandText = @"SELECT
   SUM(CASE WHEN a.status = 'labeled' THEN 1 ELSE 0 END),
   SUM(CASE WHEN a.status = 'analyzed' AND a.placeable = 1 THEN 1 ELSE 0 END),
@@ -757,7 +779,7 @@ FROM assets_fts JOIN assets a ON a.asset_id = assets_fts.asset_id WHERE assets_f
                 using var r = cmd.ExecuteReader();
                 if (!r.Read()) return (0, 0, 0);
                 return (r.IsDBNull(0) ? 0 : r.GetInt64(0), r.IsDBNull(1) ? 0 : r.GetInt64(1), r.IsDBNull(2) ? 0 : r.GetInt64(2));
-            }
+            });
         }
 
         public LibraryStats Stats()

@@ -87,7 +87,7 @@ namespace Omnipotent.Services.Demiurge
             lock (systemLock)
             {
                 defaults.StewardID = "";
-                defaults.NormalizeRoutes();
+                defaults.Normalize();
                 defaults.UpdatedAt = DateTime.UtcNow;
                 Write(systemDefaultsPath, defaults);
                 CacheDeps.Bump(SystemCacheKey);
@@ -143,7 +143,7 @@ namespace Omnipotent.Services.Demiurge
         {
             lock (LockFor(settings.StewardID))
             {
-                settings.NormalizeRoutes();
+                settings.Normalize();
                 settings.UpdatedAt = DateTime.UtcNow;
                 Write(PathFor(settings.StewardID), settings);
                 CacheDeps.Bump(CacheKey(settings.StewardID));
@@ -202,7 +202,7 @@ namespace Omnipotent.Services.Demiurge
                 AllowOutboundEmail = false,
                 AllowAccountCreation = false,
             };
-            restricted.NormalizeRoutes();
+            restricted.Normalize();
             return restricted;
         }
 
@@ -213,7 +213,7 @@ namespace Omnipotent.Services.Demiurge
             try
             {
                 settings = StewardDurableFile.ReadJson<StewardSettings>(path, ensureBackup: live);
-                settings.NormalizeRoutes();
+                settings.Normalize();
                 return true;
             }
             catch (Exception ex)

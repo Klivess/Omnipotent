@@ -441,22 +441,20 @@ namespace Omnipotent.Services.Demiurge
             await OverviewSnapshots.LoadAsync();
             CouncilRunner = new StewardCouncilRunner(Councils, EventLog, msg => ServiceLog(msg))
             {
-                QueryAsync = async (pid, sid, sys, user, routes, maxTokens, ct) =>
+                QueryAsync = async (pid, sid, sys, user, maxTokens, ct) =>
                 {
                     var llm = await GetKliveLLM();
                     if (llm == null) return null;
                     llm.StartToolSession(sid, sys, KliveLLM.LlmConsumerCatalog.Callers.DemiurgeCouncil.For(pid));
                     llm.AppendUserMessageToToolSession(sid, user);
-                    return await RunCouncilTurnAsync(llm, sid, routes, maxTokens, ct,
-                        Settings.Get(pid).ParametersForRoute(StewardSettings.RouteNames.Council));
+                    return await RunCouncilTurnAsync(llm, sid, maxTokens, ct);
                 },
-                ContinueAsync = async (pid, sid, user, routes, maxTokens, ct) =>
+                ContinueAsync = async (pid, sid, user, maxTokens, ct) =>
                 {
                     var llm = await GetKliveLLM();
                     if (llm == null) return null;
                     llm.AppendUserMessageToToolSession(sid, user);
-                    return await RunCouncilTurnAsync(llm, sid, routes, maxTokens, ct,
-                        Settings.Get(pid).ParametersForRoute(StewardSettings.RouteNames.Council));
+                    return await RunCouncilTurnAsync(llm, sid, maxTokens, ct);
                 },
                 AcquireTurnAsync = (pid, ct) => Budget.TryAcquireLlmTurnAsync(pid, ct),
                 RecordDetailedSpendAsync = (pid, p, c, g, cost, context) =>
@@ -491,19 +489,13 @@ namespace Omnipotent.Services.Demiurge
                 catch (Exception ex) { _ = ServiceLogError(ex, "Demiurge: container reap failed"); }
             }, null, TimeSpan.FromMinutes(10), TimeSpan.FromHours(1));
 
-            // Phase 4: stimulus bus. Each triage stage walks its explicit ordered route list.
+            // Phase 4: stimulus bus.
             Hooks = new StimulusHookStore(EventLog);
             var previousQueue = StimulusQueue;
             StimulusQueue = new StimulusQueue(msg => ServiceLog(msg));
             previousQueue?.HandOverTo(StimulusQueue);
             var triageAgent = new StimulusAgent(
-                // Triage merges the free and fallback lists into ONE ordered request, so the free
-                // route's parameters govern it — there is no second call for the fallback list to
-                // parameterise separately.
-                queryModelAsync: (stewardID, prompt, routes) =>
-                    QueryUtilityModelAsync(stewardID, prompt, routes, "stimulus-triage",
-                        StewardSettings.RouteNames.StimulusFree),
-                modelsForSteward: pid => { var s = Settings.Get(pid); return ((IReadOnlyList<string>)s.StimulusFreeRoutes, (IReadOnlyList<string>)s.StimulusFallbackRoutes); },
+                queryModelAsync: (stewardID, prompt) => QueryUtilityModelAsync(stewardID, prompt, "stimulus-triage"),
                 log: msg => ServiceLog(msg));
             Bus = new StimulusBus(Hooks, StimulusQueue, triageAgent, EventLog, Store, msg => ServiceLog(msg));
             Bus.DeliverToAgent = DeliverStimulusAsync;
@@ -2351,17 +2343,10 @@ namespace Omnipotent.Services.Demiurge
                    $"Blocker: {runtime.Blocker?.Summary ?? p.BlockedReason ?? "none"}. Last event: {lastText}.";
         }
 
-        /// <summary>Queries the utility model with a one-shot prompt; used by triage and digest rebuilds.
-        /// Route 0 is handed to OpenRouter as the primary and later routes as its fallback set (one request
-        /// tries them in turn) rather than looping model-by-model in-process.</summary>
-        private async Task<string?> QueryUtilityModelAsync(
-            string stewardID,
-            string prompt,
-            IReadOnlyList<string> routes,
-            string operation,
-            string routeName = StewardSettings.RouteNames.Utility)
+        /// <summary>Asks one question on the utility lane, on whatever KliveLLM routes that lane to: triage,
+        /// digest rebuilds and the completion check.</summary>
+        private async Task<string?> QueryUtilityModelAsync(string stewardID, string prompt, string operation)
         {
-            if (routes == null || routes.Count == 0) return null;
             var llmServices = await GetServicesByType<KliveLLM.KliveLLM>();
             if (llmServices == null || llmServices.Length == 0) return null;
             var llm = (KliveLLM.KliveLLM)llmServices[0];
@@ -2380,19 +2365,14 @@ namespace Omnipotent.Services.Demiurge
                 var settings = Settings.Get(stewardID);
                 int utilityMaxTokens = Math.Clamp(settings.UtilityMaxOutputTokens, 256, 8_192);
                 var contextPolicy = await ResolveContextPolicyAsync(
-                    llm, routes, utilityMaxTokens, int.MaxValue, CancellationToken.None, utilityLane);
+                    llm, utilityLane, utilityMaxTokens, int.MaxValue, CancellationToken.None);
                 if (contextPolicy != null)
                     utilityMaxTokens = contextPolicy.MaxOutputTokens;
-                var routeParameters = settings.ParametersForRoute(routeName);
                 var resp = await llm.QueryToolSessionAsync(sid, new List<KliveLLM.HFWrapper.HFTool>(),
                     maxTokensOverride: utilityMaxTokens,
-                    modelOverride: routes[0],
-                    thinkingOverride: ModelParameterCatalog.ReasoningEffort(routeParameters),
-                    modelRoutes: routes,
                     compactAboveTokensOverride: contextPolicy?.CompactionTriggerTokens,
                     contextWindowTokensOverride: contextPolicy?.ContextWindowTokens,
                     enableOpenRouterContextCompression: contextPolicy != null,
-                    samplingParameters: ModelParameterCatalog.ToSamplingParameters(routeParameters),
                     // One query on a throwaway session: it can never reuse a prefix, and its prefill
                     // evicts prefixes that could. Stated rather than inferred so it is scheduled into
                     // genuine slack instead of ahead of a conversation that is still warm.
@@ -2410,7 +2390,7 @@ namespace Omnipotent.Services.Demiurge
                             AgentID = "system",
                             Source = "utility",
                             Operation = operation,
-                            Model = resp.Model ?? routes[0],
+                            Model = resp.Model,
                             FlatFee = resp.RouterId != null ? resp.FlatFee : null,
                             SourceReference = sid,
                             Label = operation == "digest-rebuild"
@@ -2422,10 +2402,6 @@ namespace Omnipotent.Services.Demiurge
             }
             finally { llm.ResetSession(sid); }
         }
-
-        private Task<string?> QueryUtilityRoutesAsync(string stewardID, string prompt)
-            => QueryUtilityModelAsync(
-                stewardID, prompt, Settings.Get(stewardID).UtilityRoutes, "digest-rebuild");
 
         /// <summary>The KliveLLM lanes Demiurge calls from, for questions asked of all of them.</summary>
         internal static readonly KliveLLM.LlmCaller[] DemiurgeLlmLanes =
@@ -2454,23 +2430,19 @@ namespace Omnipotent.Services.Demiurge
         }
 
         /// <summary>One council-panelist round-trip on an already-seeded session. Spend is booked by the
-        /// runner. Route 0 is OpenRouter's primary and later routes are its fallback set for this request.</summary>
-        private async Task<CouncilTurn?> RunCouncilTurnAsync(KliveLLM.KliveLLM llm, string sessionId, IReadOnlyList<string> routes, int maxTokens, CancellationToken ct, IReadOnlyDictionary<string, JToken>? routeParameters = null)
+        /// runner.</summary>
+        private async Task<CouncilTurn?> RunCouncilTurnAsync(KliveLLM.KliveLLM llm, string sessionId, int maxTokens, CancellationToken ct)
         {
-            var contextPolicy = await ResolveContextPolicyAsync(llm, routes, maxTokens, int.MaxValue, ct,
-                llm.GetToolSessionCaller(sessionId) ?? KliveLLM.LlmConsumerCatalog.Callers.DemiurgeCouncil);
+            var contextPolicy = await ResolveContextPolicyAsync(llm,
+                llm.GetToolSessionCaller(sessionId) ?? KliveLLM.LlmConsumerCatalog.Callers.DemiurgeCouncil, maxTokens, int.MaxValue, ct);
             if (contextPolicy != null)
                 maxTokens = contextPolicy.MaxOutputTokens;
             var resp = await llm.QueryToolSessionAsync(sessionId, new List<KliveLLM.HFWrapper.HFTool>(),
                 maxTokensOverride: maxTokens,
-                modelOverride: routes.Count > 0 ? routes[0] : null,
                 cancellationToken: ct,
-                thinkingOverride: ModelParameterCatalog.ReasoningEffort(routeParameters),
-                modelRoutes: routes,
                 compactAboveTokensOverride: contextPolicy?.CompactionTriggerTokens,
                 contextWindowTokensOverride: contextPolicy?.ContextWindowTokens,
                 enableOpenRouterContextCompression: contextPolicy != null,
-                samplingParameters: ModelParameterCatalog.ToSamplingParameters(routeParameters),
                 // A council is a burst of related turns whose later rounds can reuse a prefix, so it
                 // earns residency -- but capped, so one council cannot evict the whole agent cohort.
                 workClass: KliveLLM.AIRouterWorkClass.Burst);
@@ -2486,25 +2458,25 @@ namespace Omnipotent.Services.Demiurge
         }
 
         /// <summary>
-        /// Resolves a Demiurge request's dynamic OpenRouter window. Non-OpenRouter providers return
+        /// Resolves the dynamic OpenRouter window of the model a lane is routed to. Non-OpenRouter providers return
         /// null and retain their existing caller-defined context behavior.
         /// </summary>
         internal async Task<StewardContextWindowPolicy?> ResolveContextPolicyAsync(
             KliveLLM.KliveLLM llm,
-            IReadOnlyList<string> routes,
+            KliveLLM.LlmCaller lane,
             int requestedMaxOutputTokens,
             int configuredWorkSliceTokenBudget,
-            CancellationToken ct,
-            KliveLLM.LlmCaller? lane = null)
+            CancellationToken ct)
         {
-            if (!await llm.IsOpenRouterActiveAsync(lane ?? KliveLLM.LlmConsumerCatalog.Callers.DemiurgeUtility)) return null;
+            if (!await llm.IsOpenRouterActiveAsync(lane)) return null;
 
             // ServiceMain normally initializes this before any runner can wake. Keep a fail-safe
             // construction path for recovery/test-created service instances.
             ProviderContexts ??= new OpenRouterContextWindowResolver(
                 () => GetStringOmniSettingNullable("OpenRouterLLMToken"),
                 msg => ServiceLog(msg));
-            var limits = await ProviderContexts.ResolveAsync(routes, ct);
+            var (_, model) = await llm.ServedByAsync(lane, null, ct);
+            var limits = await ProviderContexts.ResolveAsync(new[] { model }, ct);
             return DemiurgeContextBudget.CreateContextWindowPolicy(
                 limits,
                 requestedMaxOutputTokens,
@@ -2629,7 +2601,7 @@ namespace Omnipotent.Services.Demiurge
                 {
                     var s = Settings.Get(steward.StewardID);
                     var session = await CouncilRunner.ConveneAsync(steward, wakeID, topic, briefing, roles,
-                        urgency, purpose, s.CouncilRoutes, s.CouncilMaxPerWake, s.CouncilMaxPerDay,
+                        urgency, purpose, s.CouncilMaxPerWake, s.CouncilMaxPerDay,
                         s.CouncilMaxCostUsd, ct2);
                     return StewardCouncilRunner.FormatForCommander(session);
                 },
@@ -2922,11 +2894,8 @@ namespace Omnipotent.Services.Demiurge
         {
             try
             {
-                var settings = Settings.Get(steward.StewardID);
                 string prompt = StewardCompletionCheck.BuildPrompt(steward, GrandPlans.GetCurrentApproved(steward.StewardID)?.Content, EventLog, claimed);
-                string? reply = await QueryUtilityModelAsync(steward.StewardID, prompt,
-                        settings.CouncilRoutes.Count > 0 ? settings.CouncilRoutes : settings.UtilityRoutes,
-                        "completion-check", StewardSettings.RouteNames.Council)
+                string? reply = await QueryUtilityModelAsync(steward.StewardID, prompt, "completion-check")
                     .WaitAsync(TimeSpan.FromMinutes(5), ct);
                 return StewardCompletionCheck.Parse(reply);
             }
@@ -4099,7 +4068,7 @@ namespace Omnipotent.Services.Demiurge
                 bool preservePlan = false;
                 try { preservePlan = RuntimeState.HasOpenSteps(steward.StewardID); } catch { }
                 await Digests.RebuildDigestAsync(steward, EventLog,
-                    prompt => QueryUtilityRoutesAsync(steward.StewardID, prompt), preservePlan);
+                    prompt => QueryUtilityModelAsync(steward.StewardID, prompt, "digest-rebuild"), preservePlan);
 
                 // Keep the budget line in the digest fresh even if the model didn't restate it. Merged
                 // in place: this runs beside the next wake, which owns the digest's coordination fields.

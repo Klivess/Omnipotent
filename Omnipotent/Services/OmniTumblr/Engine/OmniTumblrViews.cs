@@ -496,6 +496,10 @@ namespace Omnipotent.Services.OmniTumblr.Engine
                 if (blog.Autopilot && blog.Health.ContentWarning != null)
                     items.Add(new AttentionItemDto { Level = "warning", Title = $"@{blog.Name} is out of content", Detail = blog.Health.ContentWarning, BlogId = blog.BlogId, Action = "strategy" });
                 int awaiting = s.PostsOf(blog.BlogId).Count(p => p.Status == PostStatus.AwaitingApproval);
+                // Said while there is still time to put it right: the queue otherwise only shows posts without a caption.
+                var uncaptioned = s.PostsOf(blog.BlogId).Where(p => p.IsPending && p.CaptionPending && p.CaptionInfo.Failures > 0).OrderBy(p => p.ScheduledUtc).ToList();
+                if (uncaptioned.Count > 0)
+                    items.Add(new AttentionItemDto { Level = "warning", Title = $"{uncaptioned.Count} post(s) on @{blog.Name} have no AI caption yet", Detail = $"The model keeps failing, and is asked again until shortly before each post is due. {uncaptioned[0].CaptionInfo.Error}", BlogId = blog.BlogId, Action = "queue" });
                 if (awaiting > 0)
                     items.Add(new AttentionItemDto { Level = "info", Title = $"{awaiting} post(s) on @{blog.Name} need approval", Detail = "Approve them in the queue or turn off approval in the blog's strategy.", BlogId = blog.BlogId, Action = "queue" });
                 if (blog.Autopilot && !blog.Paused && blog.Strategy.Slots.Count == 0)

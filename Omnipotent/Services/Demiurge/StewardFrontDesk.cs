@@ -129,8 +129,6 @@ namespace Omnipotent.Services.Demiurge
         private async Task<string?> CompleteAsync(Steward steward, StewardSettings settings, string system, string user,
             CancellationToken ct)
         {
-            var routes = settings.CommanderRoutes.Count > 0 ? settings.CommanderRoutes.ToList() : settings.UtilityRoutes.ToList();
-            if (routes.Count == 0) return null;
             var services = await parent.GetServicesByType<KliveLLM.KliveLLM>();
             if (services == null || services.Length == 0) return null;
             var llm = (KliveLLM.KliveLLM)services[0];
@@ -144,13 +142,9 @@ namespace Omnipotent.Services.Demiurge
                 await using (lease)
                 {
                     llm.AppendUserMessageToToolSession(sid, user);
-                    var parameters = settings.ParametersForRoute(StewardSettings.RouteNames.Commander);
                     var resp = await llm.QueryToolSessionAsync(sid, new List<KliveLLM.HFWrapper.HFTool>(),
                         maxTokensOverride: 700,
-                        modelOverride: routes[0],
                         cancellationToken: ct,
-                        modelRoutes: routes,
-                        samplingParameters: ModelParameterCatalog.ToSamplingParameters(parameters),
                         // Klives is sitting there: first in line in every scheduler mode, never parked.
                         workClass: KliveLLM.AIRouterWorkClass.Interactive);
                     StewardTimingRun.Current?.MarkWithin("waiting for an LLM slot", resp.QueueDurationMs);
@@ -162,7 +156,7 @@ namespace Omnipotent.Services.Demiurge
                                 AgentID = "commander",
                                 Source = "commander",
                                 Operation = "instant-reply",
-                                Model = resp.Model ?? routes[0],
+                                Model = resp.Model,
                                 FlatFee = resp.RouterId != null ? resp.FlatFee : null,
                                 SourceReference = sid,
                                 Label = "Instant chat reply",

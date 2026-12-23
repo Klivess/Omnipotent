@@ -110,8 +110,6 @@ namespace Omnipotent.Services.KliveLLM
             return key;
         }
 
-        private const string StewardModels = "Each Steward's own model routes (Steward, Settings)";
-
         /// <summary>Catalogued lanes, in the order the page lists them.</summary>
         public static readonly IReadOnlyList<LlmLaneDescriptor> Lanes = new List<LlmLaneDescriptor>
         {
@@ -125,15 +123,15 @@ namespace Omnipotent.Services.KliveLLM
                 AIRouterWorkClass.Audio, FixedRouter: "airouter"),
 
             new("Demiurge", "commander", "Commander", "Each Steward's Commander wake loop.",
-                AIRouterWorkClass.Agent, NeedsToolCalling: true, ModelSource: StewardModels, ModelSourceLink: "/demiurge"),
+                AIRouterWorkClass.Agent, NeedsToolCalling: true),
             new("Demiurge", "subagent", "Sub-agents", "Worker agents inside a Steward.",
-                AIRouterWorkClass.Agent, NeedsToolCalling: true, ModelSource: StewardModels, ModelSourceLink: "/demiurge"),
+                AIRouterWorkClass.Agent, NeedsToolCalling: true),
             new("Demiurge", "council", "Councils", "Adversarial council turns.",
-                AIRouterWorkClass.Burst, ModelSource: StewardModels, ModelSourceLink: "/demiurge"),
+                AIRouterWorkClass.Burst),
             new("Demiurge", "frontdesk", "Front desk", "Instant replies while a wake is busy.",
-                AIRouterWorkClass.Interactive, ModelSource: StewardModels, ModelSourceLink: "/demiurge"),
+                AIRouterWorkClass.Interactive),
             new("Demiurge", "utility", "Utility", "One-shot digests, triage and summaries.",
-                AIRouterWorkClass.OneShot, ModelSource: StewardModels, ModelSourceLink: "/demiurge"),
+                AIRouterWorkClass.OneShot),
 
             new("OmniBlox", "agents", "Studio agents", "The Roblox studio's design, build and test agents.",
                 AIRouterWorkClass.Agent, NeedsToolCalling: true, DefaultSpending: LlmSpending.Never),
