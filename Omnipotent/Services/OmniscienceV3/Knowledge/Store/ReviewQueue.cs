@@ -136,7 +136,7 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Store
                 else
                 {
                     if (!double.TryParse(head, NumberStyles.Float, CultureInfo.InvariantCulture, out double p)) throw new ArgumentException("Malformed cursor.");
-                    where.Add("(priority < $cp OR (priority = $cp AND item_id < $ci))");
+                    where.Add("(priority, item_id) < ($cp, $ci)");
                     args.Add(("$cp", p));
                 }
                 args.Add(("$ci", id));

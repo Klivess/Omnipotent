@@ -97,7 +97,7 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Entities
                 int bar = cursor.IndexOf('|');
                 if (bar <= 0 || !double.TryParse(cursor[..bar], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double p))
                     throw new ArgumentException("Malformed cursor.");
-                where.Add("(probability < $cp OR (probability = $cp AND link_id < $ci))");
+                where.Add("(probability, link_id) < ($cp, $ci)");
                 args.Add(("$cp", p));
                 args.Add(("$ci", cursor[(bar + 1)..]));
             }

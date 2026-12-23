@@ -2,6 +2,9 @@ using System.Text;
 using Omnipotent.Services.OmniscienceV3;
 using Omnipotent.Services.OmniscienceV3.Kernel;
 using Omnipotent.Services.OmniscienceV3.Kernel.Modules;
+using Omnipotent.Services.OmniscienceV3.Knowledge.Deduction;
+using Omnipotent.Services.OmniscienceV3.Knowledge.Entities;
+using Omnipotent.Services.OmniscienceV3.Knowledge.Store;
 using Omnipotent.Services.OmniscienceV3.Modules.Classification;
 using Omnipotent.Services.OmniscienceV3.Modules.Rollups;
 using Omnipotent.Services.OmniscienceV3.Modules.Signalling;
@@ -69,4 +72,49 @@ public sealed class V3InboxBenchmark : V3PageBenchmark
 
     public override Task<string> OutputDigestAsync() => Task.FromResult(Harness.Digest(Encoding.UTF8.GetBytes(page!.Open + "|" + string.Join("|",
         page.Items.Select(i => FormattableString.Invariant($"{i.ItemId} {i.Strength:R} {i.Rank:R}"))))));
+}
+
+/// <summary>Five pages of open review items and five of account suggestions, where many share a priority. The named contexts
+/// that the review route adds to a page are not part of it.</summary>
+public sealed class V3ReviewPagesBenchmark : V3PageBenchmark
+{
+    private readonly IdentityModule identity = new();
+    private readonly StringBuilder seen = new();
+
+    public override string Name => "requests/v3-review/five-pages";
+    public override string DataSize => "60,000 review items, 25,000 open, in five priorities; 40,000 account suggestions";
+    public override int WarmIterations => 20;
+    protected override IReadOnlyList<IIntelModule> Modules => new IIntelModule[] { new DeductionModule(), identity };
+
+    protected override Task SeedRowsAsync() => Engine.Stores.Intel.WriteAsync((c, tx) =>
+    {
+        c.Exec(tx, """
+            WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 59999)
+            INSERT INTO kn_review_items(item_id, kind, subject_id, natural_key, title, detail_json, priority, state, created_at_ms, updated_at_ms, source_seq)
+            SELECT printf('rv_%08x', i * 2654435761 % 4294967296), 'alias', 'person-' || (i % 3000), 'key-' || i, 'Review item ' || i, '{"text":"' || hex(zeroblob(200)) || '"}',
+                   CASE i % 5 WHEN 0 THEN 0.8 WHEN 1 THEN 0.7 WHEN 2 THEN 0.5 WHEN 3 THEN 0.4 ELSE 0.3 END, CASE WHEN i % 12 < 5 THEN 'open' ELSE 'resolved' END, i, i, i FROM n
+            """);
+        c.Exec(tx, """
+            WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 39999)
+            INSERT INTO kn_identity_links(link_id, identity_a, identity_b, person_a, person_b, signals_json, independent_signals, probability, verdict, created_at_ms, updated_at_ms, source_seq)
+            SELECT printf('ln_%08x', i * 2654435761 % 4294967296), 'discord:' || i, 'discord:' || (i + 100000), 'person-' || (i % 3000), 'person-' || (i % 2900 + 50), '[]', 2,
+                   round(0.5 + (i * 7919 % 500) / 1000.0, 3), CASE i % 4 WHEN 0 THEN 'rejected' ELSE 'suggested' END, i, i, i FROM n
+            """);
+    });
+
+    public override Task RunAsync(int iteration)
+    {
+        seen.Clear();
+        var queue = new ReviewQueue(Engine.Stores, Clock);
+        string? items = null, links = null;
+        for (int page = 0; page < 5; page++)
+        {
+            (var reviews, items) = queue.Page("open", null, null, byAge: false, items, 50);
+            (var suggestions, links) = identity.Page("suggested", null, links, 50);
+            seen.AppendJoin(',', reviews.Select(i => i.ItemId)).Append(items).AppendJoin(',', suggestions.Select(l => l.LinkId)).Append(links);
+        }
+        return Task.CompletedTask;
+    }
+
+    public override Task<string> OutputDigestAsync() => Task.FromResult(Harness.Digest(Encoding.UTF8.GetBytes(seen.ToString())));
 }

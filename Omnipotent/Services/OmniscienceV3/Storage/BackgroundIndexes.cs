@@ -22,6 +22,10 @@ namespace Omnipotent.Services.OmniscienceV3.Storage
             // What others did towards one person: the old index only named the rows, each in another person's part of the table.
             new BackgroundIndex("intel", "rollup_pair_day", "ix_rollup_pair_partner_sums",
                 "rollup_pair_day(partner_id, day, person_id, replies, mentions, dm_msgs, reactions)", Replaces: "ix_rollup_pair_partner"),
+            // The review pages order ties by id downwards; the old indexes had the id upwards, so a page read and sorted all of
+            // a priority (or probability) that many items share.
+            new BackgroundIndex("intel", "kn_review_items", "ix_kn_review_page", "kn_review_items(state, priority DESC, item_id DESC)", Replaces: "ix_kn_review_open"),
+            new BackgroundIndex("intel", "kn_identity_links", "ix_kn_links_page", "kn_identity_links(verdict, probability DESC, link_id DESC)", Replaces: "ix_kn_links_verdict"),
         };
 
         /// <summary>Builds what is missing. One that fails is logged and tried again at the next start; its reads stay as slow as they were.</summary>
