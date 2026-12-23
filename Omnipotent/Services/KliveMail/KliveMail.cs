@@ -130,6 +130,15 @@ namespace Omnipotent.Services.KliveMail
                 ? "KliveMail SMTP: STARTTLS enabled (reusing klive.dev certificate)."
                 : "KliveMail SMTP: no certificate available — running plaintext (senders may still deliver).");
 
+            KliveMailCertificate? certificate = null;
+            if (cert != null)
+            {
+                certificate = new KliveMailCertificate(cert, ReadServedCertificateAsync);
+                _ = Task.Run(() => certificate.KeepCurrentAsync(
+                    renewed => ServiceLog($"KliveMail SMTP: STARTTLS now uses the certificate klive.dev is served on (expires {renewed.NotAfter.ToUniversalTime():u})."),
+                    ex => ServiceLogError(ex, "KliveMail SMTP: could not look for a renewed certificate; STARTTLS keeps the one it has.", false), ct));
+            }
+
             var firstDelay = TimeSpan.FromSeconds(15);
             var delay = firstDelay;
             while (!ct.IsCancellationRequested)
@@ -137,7 +146,7 @@ namespace Omnipotent.Services.KliveMail
                 var startedUtc = DateTime.UtcNow;
                 try
                 {
-                    var server = CreateSmtpServer(SmtpPort, cert, new KliveMailMessageStore(this, Repo) { MinFreeBytes = MinFreeDiskBytesAsync, SenderCheck = senderCheck });
+                    var server = CreateSmtpServer(SmtpPort, certificate, new KliveMailMessageStore(this, Repo) { MinFreeBytes = MinFreeDiskBytesAsync, SenderCheck = senderCheck });
                     server.SessionCreated += (_, _) => Health.SessionStarted();
                     server.SessionFaulted += (_, _) => Health.SessionFaulted();
                     smtpServer = server;
@@ -169,7 +178,7 @@ namespace Omnipotent.Services.KliveMail
         /// The SMTP server as KliveMail runs it: catch-all for @klive.dev, never a relay, no logins
         /// (KliveMailReceiveOnly), STARTTLS when the site's certificate is available.
         /// </summary>
-        internal static SmtpServer.SmtpServer CreateSmtpServer(int port, X509Certificate2? cert, SmtpServer.Storage.IMessageStore store,
+        internal static SmtpServer.SmtpServer CreateSmtpServer(int port, ICertificateFactory? cert, SmtpServer.Storage.IMessageStore store,
             System.Net.IPAddress? bindTo = null)
         {
             var options = new SmtpServerOptionsBuilder()
@@ -258,7 +267,7 @@ namespace Omnipotent.Services.KliveMail
             {
                 try
                 {
-                    if (await ExecuteServiceMethod<KliveApiService>("GetServerCertificate") is X509Certificate2 cert)
+                    if (await ReadServedCertificateAsync() is { } cert)
                         return cert;
                 }
                 catch { }
@@ -266,6 +275,9 @@ namespace Omnipotent.Services.KliveMail
             }
             return null;
         }
+
+        private async Task<X509Certificate2?> ReadServedCertificateAsync()
+            => await ExecuteServiceMethod<KliveApiService>("GetServerCertificate") as X509Certificate2;
 
         /// <summary>
         /// Raised once for each stored inbound message (one per envelope recipient). Lets other

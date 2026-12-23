@@ -87,10 +87,18 @@ public class AgentPermissionTests
     [InlineData(null, ActionKinds.All)]
     [InlineData("web_fetch", ActionKinds.Message)]
     [InlineData("execute_js", ActionKinds.Message)]
+    [InlineData("read_data_file", ActionKinds.Message)]
+    [InlineData("its own state", ActionKinds.All)]
     public async Task OnV1_ATaskGetsThatGrant(string? reads, ActionKinds expected)
     {
         using var bench = await AgentBench.StartAsync("v1");
-        if (reads != null) bench.Model.Say("", (reads, reads == "web_fetch" ? new { url = "https://example.test/page" } : new { code = "Log(await WebFetch('https://example.test/page'))" }));
+        if (reads != null) bench.Model.Say("", reads switch
+        {
+            "web_fetch" => (reads, (object)new { url = "https://example.test/page" }),
+            "read_data_file" => (reads, new { path = "MemeScraperReelsDataDirectory/Reel1.json" }),
+            "its own state" => ("read_data_file", new { path = "KliveAgentDirectory/ToolSpeed.json" }),
+            _ => (reads, new { code = "Log(await WebFetch('https://example.test/page'))" }),
+        });
         bench.Model.Say("", ("schedule_task", new { instruction = "do it", dueAt = "in 1h", repeatEvery = "1d" })).Say("Scheduled.");
         await bench.Agent.RunDurableAsync("publish the next item in the queue every evening", Id(), "Klives", background: false).WaitAsync(Limit);
         Assert.Equal(expected, TaskGrants.Of(Assert.Single(bench.Agent.Scheduler.ListActive())));

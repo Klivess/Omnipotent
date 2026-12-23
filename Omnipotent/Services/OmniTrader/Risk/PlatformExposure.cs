@@ -12,13 +12,14 @@ namespace Omnipotent.Services.OmniTrader.Risk
     /// the firm limits by. The rest is what Klives owns anyway (coins and shares the book merely adopted), and
     /// counted in, it could use up the limits before a session has bought anything.
     ///
-    /// Two records make it up. A position with platform fills counts whole. What sessions bought is adopted by
+    /// Two records make it up. A position a platform fill opened or added to counts whole; one it only sold part of
+    /// is still what Klives owned, and does not count. What sessions bought is adopted by
     /// reconciliation like Klives's own coins, so it is read from the sessions' books instead. Where an asset has
     /// both, the larger counts, not the sum. Margin positions are not in here: the guard gets them separately.
     /// </summary>
     public sealed class PlatformExposure
     {
-        /// <summary>Notional of the positions with platform fills, in the reporting currency.</summary>
+        /// <summary>Notional of the positions the platform opened or added to, in the reporting currency.</summary>
         public decimal Gross { get; private init; }
         public decimal AtKraken { get; private init; }
 
@@ -28,7 +29,7 @@ namespace Omnipotent.Services.OmniTrader.Risk
 
         private sealed class Holding
         {
-            /// <summary>Of the positions with platform fills.</summary>
+            /// <summary>Of the positions the platform opened or added to.</summary>
             public decimal Traded { get; set; }
             public decimal AtVenue { get; set; }
             /// <summary>What one unit is worth in the reporting currency; 0 when it is not known.</summary>
@@ -38,7 +39,7 @@ namespace Omnipotent.Services.OmniTrader.Risk
         /// <param name="spotSessions">The books of every live session without leverage, read after Kraken was.</param>
         public static PlatformExposure From(FirmPortfolioView view, FirmLedger ledger, InstrumentMaster instruments, IReadOnlyList<LiveBook> spotSessions)
         {
-            bool Traded(PortfolioLine l) => ledger.HasPlatformFills(FirmLedger.AccountFor(l.Venue, l.Environment), l.InstrumentId);
+            bool Traded(PortfolioLine l) => ledger.HasPlatformAdditions(FirmLedger.AccountFor(l.Venue, l.Environment), l.InstrumentId);
             var real = view.Lines.Where(l => PortfolioService.IsRealMoney(l.Environment)).ToList();
             var result = new PlatformExposure
             {
@@ -60,7 +61,7 @@ namespace Omnipotent.Services.OmniTrader.Risk
             return result;
         }
 
-        /// <summary>Whether the platform has booked fills on this Kraken position.</summary>
+        /// <summary>Whether the platform opened or added to this Kraken position.</summary>
         internal bool IsTraded(string instrumentId) => traded.Contains(instrumentId);
 
         /// <summary>

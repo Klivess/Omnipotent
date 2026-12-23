@@ -320,7 +320,9 @@ namespace Omnipotent.Services.OmniTrader.Risk
         /// </summary>
         public bool IsStoppedByHand(VenueId venue, string? accountId, string? strategyId, out string? reason)
         {
-            if (SafeModeActive && SafeModeTrigger == null) { reason = SafeModeReason ?? "safe mode active"; return true; }
+            // Read together: a hold that is just starting or ending would otherwise look like one without a trigger.
+            lock (safeModeLock)
+                if (SafeModeActive && SafeModeTrigger == null) { reason = SafeModeReason ?? "safe mode active"; return true; }
             return IsSwitchedOff(venue, accountId, strategyId, out reason);
         }
 

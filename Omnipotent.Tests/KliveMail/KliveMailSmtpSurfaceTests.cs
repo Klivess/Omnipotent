@@ -81,7 +81,8 @@ namespace Omnipotent.Tests.KliveMail
             using var cert = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(1));
 
             int port = FreePort();
-            var server = global::Omnipotent.Services.KliveMail.KliveMail.CreateSmtpServer(port, cert, new CountingStore(), IPAddress.Loopback);
+            var server = global::Omnipotent.Services.KliveMail.KliveMail.CreateSmtpServer(port,
+                new global::Omnipotent.Services.KliveMail.Smtp.KliveMailCertificate(cert, () => throw new InvalidOperationException("not read again")), new CountingStore(), IPAddress.Loopback);
             using var cts = new CancellationTokenSource();
             var running = server.StartAsync(cts.Token);
             try

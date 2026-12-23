@@ -26,6 +26,8 @@ public sealed class PendingPurchaseTests : IDisposable
     }
 
     private PendingPurchaseStore Store() => new(directory);
+    /// <summary>For waiting: opening the record while the engine deletes it would fail one of the two.</summary>
+    private bool NothingSaved() => !Directory.Exists(directory) || Directory.GetFiles(directory, "*.json").Length == 0;
     private List<PendingPurchase> Saved() => Store().Load((path, ex) => Assert.Fail($"{path}: {ex.Message}"));
 
     private FakeSnipeHost Host(Func<HttpResponseMessage> buy, Func<string>? trades = null, Func<string>? state = null) =>
@@ -124,7 +126,7 @@ public sealed class PendingPurchaseTests : IDisposable
         var engine = new SnipeEngine(host) { UnknownPurchaseChecks = new[] { Soon, Soon } };
         engine.ResumePendingPurchases(Saved(), second.Token);
 
-        await Eventually(() => Saved().Count == 0);
+        await Eventually(() => NothingSaved());
         Assert.Equal(wentThrough ? 1 : 0, host.Purchased.Count);
         Assert.Equal(wentThrough ? 0 : 1, host.NotBought.Count);
         await Eventually(() => !engine.HasUnansweredPurchases);
@@ -187,7 +189,7 @@ public sealed class PendingPurchaseTests : IDisposable
         await Task.Delay(100);
         Assert.Empty(host.Purchased);
         engine.NoteTrades(JObject.Parse(Trade)["trades"]!.OfType<JObject>().ToList());
-        await Eventually(() => host.Purchased.Count == 1 && Saved().Count == 0);
+        await Eventually(() => host.Purchased.Count == 1 && NothingSaved());
     }
 
     [Fact]
@@ -206,7 +208,7 @@ public sealed class PendingPurchaseTests : IDisposable
         Assert.Contains("still being checked", again.Message);
 
         Volatile.Write(ref trades, Trade);
-        await Eventually(() => host.Purchased.Count == 1 && Saved().Count == 0);
+        await Eventually(() => host.Purchased.Count == 1 && NothingSaved());
     }
 
     [Fact]
@@ -240,7 +242,7 @@ public sealed class PendingPurchaseTests : IDisposable
 
         Assert.True(await Buy(engine, fake));
         Assert.Single(Saved());
-        await Eventually(() => fake.Purchased.Count == 1 && Saved().Count == 0);
+        await Eventually(() => fake.Purchased.Count == 1 && NothingSaved());
         Assert.Equal(99_000, fake.BalanceCents);
     }
 
