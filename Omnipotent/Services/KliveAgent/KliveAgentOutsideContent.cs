@@ -246,7 +246,7 @@ internal static class KliveAgentOutsideContent
     private static readonly Regex DataPath = new(
         @"(?:\bGetGlobalPath\s*\(\s*(?!" + Quote + "SavedDataDirectory" + Quote + ")" + Quoted + @"(?:\s*\)(?:\s*\}([\\/][^\s""'`|;<>(){}]+))?)?"
         + "|" + Quote + @"(?!SavedDataDirectory\\?[""'`])(\w+Directory\b[^""'`]*)" + Quote
-        + @"|\bSavedData(?:Directory)?(?:[\\/]+|" + Quote + @"\s*\)?\s*[+,]\s*" + Quote + @"[\\/]*)([^\s""'`|;<>(){}]+))"
+        + @"|\bSavedData(?:Directory)?(?:[\\/]+|" + Quote + @"\s*\)?\s*(?:[+,]\s*" + Quote + @"|\})[\\/]*)([^\s""'`|;<>(){}]+))"
         + @"(?:(?:\\*[""'`])?\s*(?:\+|(?<=\b(?:Combine|Join)\s*\((?:[^()]|\([^()]*\))*),)\s*" + Quote + @"((?:[^""'`\\]|\\+(?![""'`\\]))+)\\*[""'`])*",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
     // head, tail and the like read a file only where nothing is piped into them; "type" is also an ordinary word.
