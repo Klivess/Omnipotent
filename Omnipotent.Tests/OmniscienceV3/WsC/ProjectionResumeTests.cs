@@ -132,58 +132,6 @@ namespace Omnipotent.Tests.OmniscienceV3.WsC
         }
 
         [Fact]
-        public async Task ADossierAndItsDirectoryRow_AreOneWrite_BothOrNeither()
-        {
-            var module = rt.Host.Modules.OfType<ProjectionModule>().Single();
-            string person = Scalar<string>(rt.Stores.Intel, "SELECT person_id FROM projection_people ORDER BY msgs_total DESC, person_id LIMIT 1");
-            (long Version, long DossierAt, long RowAt, string Name) Stored()
-            {
-                var row = rt.Host.ReadModels.Get(ProjectionModule.Dossier, person)!;
-                return (row.Version, row.AsOfMs, Scalar<long>(rt.Stores.Intel, "SELECT as_of_ms FROM projection_people WHERE person_id=$p", ("$p", person)),
-                    Scalar<string>(rt.Stores.Intel, "SELECT display_name FROM projection_people WHERE person_id=$p", ("$p", person)));
-            }
-            Task RenameAsync(string name) => rt.Stores.Corpus.WriteAsync((c, tx) => c.Exec(tx, "UPDATE persons SET display_name=$n WHERE person_id=$p", ("$n", name), ("$p", person)));
-
-            // A new version for a new body.
-            await module.ProjectAsync("person", person, default);
-            long before = Stored().Version;
-            await RenameAsync("First name");
-            clock.Advance(TimeSpan.FromMinutes(1));
-            await module.ProjectAsync("person", person, default);
-            Assert.Equal((before + 1, clock.NowMs, clock.NowMs, "First name"), Stored());
-
-            // The same body again: the stamps move, the version does not, no event is written, and it is all one write.
-            clock.Advance(TimeSpan.FromMinutes(1));
-            await Task.Delay(100); // a batch is counted just after its callers are told
-            long batches = rt.Stores.Intel.GetHealth().CommittedBatches;
-            await module.ProjectAsync("person", person, default);
-            await Task.Delay(100);
-            Assert.Equal(1, rt.Stores.Intel.GetHealth().CommittedBatches - batches);
-            Assert.Equal((before + 1, clock.NowMs, clock.NowMs, "First name"), Stored());
-
-            // The directory row can't be written: the dossier stays as it was too, and the next attempt stores both.
-            var kept = Stored();
-            await rt.Stores.Intel.WriteAsync((c, tx) => c.Exec(tx, "CREATE TRIGGER refuse BEFORE UPDATE ON projection_people BEGIN SELECT RAISE(ABORT, 'refused'); END"));
-            await RenameAsync("Second name");
-            clock.Advance(TimeSpan.FromMinutes(1));
-            await Assert.ThrowsAsync<SqliteException>(() => module.ProjectAsync("person", person, default));
-            Assert.Equal(kept, Stored());
-            await rt.Stores.Intel.WriteAsync((c, tx) => c.Exec(tx, "DROP TRIGGER refuse"));
-            await module.ProjectAsync("person", person, default);
-            Assert.Equal((before + 2, clock.NowMs, clock.NowMs, "Second name"), Stored());
-
-            // Someone who is no more loses both.
-            await rt.Stores.Intel.WriteAsync((c, tx) =>
-            {
-                c.Exec(tx, "INSERT INTO read_models(model_id, key, version, schema_version, as_of_ms, source_seq, computed_at_ms, body) VALUES($m,'nobody',1,1,1,1,1,'{}')", ("$m", ProjectionModule.Dossier));
-                c.Exec(tx, "UPDATE projection_people SET person_id='nobody' WHERE person_id=$p", ("$p", person));
-            });
-            await module.ProjectAsync("person", "nobody", default);
-            Assert.Null(rt.Host.ReadModels.Get(ProjectionModule.Dossier, "nobody"));
-            Assert.Equal(0, Scalar<long>(rt.Stores.Intel, "SELECT COUNT(*) FROM projection_people WHERE person_id='nobody'"));
-        }
-
-        [Fact]
         public async Task TheHealthView_ShowsWhatTheJobsTableHolds_WithoutReadingIt()
         {
             // A job of the projections module that failed for good, so there is something to say about it.

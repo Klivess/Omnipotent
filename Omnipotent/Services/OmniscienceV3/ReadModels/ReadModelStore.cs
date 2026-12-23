@@ -1,5 +1,4 @@
 using System.Text.Json;
-using Microsoft.Data.Sqlite;
 using Omnipotent.Services.KliveAPI.Caching;
 using Omnipotent.Services.OmniscienceV3.Kernel.Events;
 using Omnipotent.Services.OmniscienceV3.Kernel.Jobs;
@@ -56,9 +55,7 @@ namespace Omnipotent.Services.OmniscienceV3.ReadModels
         /// the freshness stamps; a different one bumps the version, publishes <c>readmodel.updated</c> and invalidates
         /// cached responses.
         /// </summary>
-        /// <param name="alongside">Rows that belong to the view, written in the same write: both are stored or neither.</param>
-        public async Task<ReadModelWrite> PutAsync(string modelId, string key, int schemaVersion, long asOfMs, long sourceSeq, object body, CancellationToken ct = default,
-            Action<SqliteConnection, SqliteTransaction>? alongside = null)
+        public async Task<ReadModelWrite> PutAsync(string modelId, string key, int schemaVersion, long asOfMs, long sourceSeq, object body, CancellationToken ct = default)
         {
             ArgumentException.ThrowIfNullOrWhiteSpace(modelId);
             ArgumentException.ThrowIfNullOrWhiteSpace(key);
@@ -81,7 +78,6 @@ namespace Omnipotent.Services.OmniscienceV3.ReadModels
                     ON CONFLICT(model_id, key) DO UPDATE SET version=excluded.version, schema_version=excluded.schema_version, as_of_ms=excluded.as_of_ms,
                         source_seq=excluded.source_seq, computed_at_ms=excluded.computed_at_ms, body=excluded.body
                     """, ("$m", modelId), ("$k", key), ("$v", version), ("$s", schemaVersion), ("$a", asOfMs), ("$q", sourceSeq), ("$t", now), ("$b", json));
-                alongside?.Invoke(c, tx);
                 return new ReadModelWrite(version, changed);
             }, ct).ConfigureAwait(false);
             if (result.Changed)
@@ -114,15 +110,9 @@ namespace Omnipotent.Services.OmniscienceV3.ReadModels
                 """, Map, ("$m", modelId), ("$p", keyPrefix), ("$a", afterKey), ("$l", Math.Clamp(limit, 1, 1000)));
         }
 
-        /// <param name="alongside">Rows that belong to the view, removed in the same write.</param>
-        public async Task<bool> DeleteAsync(string modelId, string key, CancellationToken ct = default, Action<SqliteConnection, SqliteTransaction>? alongside = null)
+        public async Task<bool> DeleteAsync(string modelId, string key, CancellationToken ct = default)
         {
-            bool deleted = await intel.WriteAsync((c, tx) =>
-            {
-                bool gone = c.Exec(tx, "DELETE FROM read_models WHERE model_id=$m AND key=$k", ("$m", modelId), ("$k", key)) == 1;
-                alongside?.Invoke(c, tx);
-                return gone;
-            }, ct).ConfigureAwait(false);
+            bool deleted = await intel.WriteAsync((c, tx) => c.Exec(tx, "DELETE FROM read_models WHERE model_id=$m AND key=$k", ("$m", modelId), ("$k", key)) == 1, ct).ConfigureAwait(false);
             if (deleted)
             {
                 CacheDeps.Bump(DependencyKey(modelId, key));
