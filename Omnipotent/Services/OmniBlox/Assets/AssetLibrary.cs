@@ -152,7 +152,8 @@ namespace Omnipotent.Services.OmniBlox.Assets
         // The studio overview reads these counts on every poll. They are kept until a write that can move
         // them (statsVersion, bumped after the commit). They were counted under the library lock until Dec 2026,
         // so the harvester's writes waited for every count; now one reader counts at a time on a read
-        // connection (countGate), and while it does the others are shown the last copy.
+        // connection (countGate), and while it does a page is shown the last copy (Stats) and background work waits
+        // for the figures (CurrentStats). A count never takes the library lock, and no write takes countGate.
         private readonly object countGate = new();
         private sealed record StatsSnapshot(long Version, LibraryStats Stats);
         private volatile StatsSnapshot? statsCache;
@@ -788,6 +789,10 @@ FROM assets_fts JOIN assets a ON a.asset_id = assets_fts.asset_id WHERE assets_f
             });
         }
 
+        /// <summary>
+        /// The counts for a page, which must not wait: while another reader counts it gets the last ones, however old.
+        /// What decides or reports something from them reads <see cref="CurrentStats"/>.
+        /// </summary>
         public LibraryStats Stats()
         {
             var cached = statsCache;
@@ -805,6 +810,21 @@ FROM assets_fts JOIN assets a ON a.asset_id = assets_fts.asset_id WHERE assets_f
             finally
             {
                 if (taken) Monitor.Exit(countGate);
+            }
+        }
+
+        /// <summary>
+        /// The counts with every write in them that finished before this call: it waits for a count in progress, and
+        /// counts again when that one began too early. Never "counting". For background work (the harvester, agents'
+        /// tools), which can wait: the harvester steers by its own last write.
+        /// </summary>
+        public LibraryStats CurrentStats()
+        {
+            long finished = Interlocked.Read(ref statsVersion);
+            if (statsCache is { } cached && cached.Version >= finished) return cached.Stats;
+            lock (countGate)
+            {
+                return statsCache is { } waitedFor && waitedFor.Version >= finished ? waitedFor.Stats : Count().Stats;
             }
         }
 

@@ -303,6 +303,102 @@ VALUES ($id, $name, $desc, $status, $attempts, $placeable, $tri, $scripts, $hasS
         }
 
         [Fact]
+        public void BackgroundWork_WaitsForACountInProgress_AndSeesItsOwnLastWrite()
+        {
+            using var dir = new TempDir();
+            var library = new AssetLibrary(dir.Path);
+            try
+            {
+                library.Open();
+                library.UpsertDiscovered(new[] { Found(1) }, "crate", 0, DateTime.UtcNow);
+                Assert.Equal(1, library.CurrentStats().Total);
+                Task<LibraryStats>? current = null;
+                library.HoldCountsFor(() =>
+                {
+                    library.UpsertDiscovered(new[] { Found(2) }, "crate", 0, DateTime.UtcNow);
+                    current = Task.Run(() => library.CurrentStats());
+                    Assert.False(current.Wait(TimeSpan.FromMilliseconds(500)), "it was given counts from before the write");
+                });
+                Assert.True(current!.Wait(TimeSpan.FromSeconds(30)));
+                Assert.False(current.Result.Counting);
+                Assert.Equal((2L, 2L), (current.Result.Total, current.Result.Downloadable));
+
+                // It never needs the library's lock, so a writer cannot be waiting for it while it waits for the writer.
+                library.MarkRejected(2, "a test");
+                using var holding = new ManualResetEventSlim();
+                using var release = new ManualResetEventSlim();
+                var holder = Task.Run(() => library.HoldLockFor(() => { holding.Set(); release.Wait(TimeSpan.FromSeconds(60)); }));
+                Assert.True(holding.Wait(TimeSpan.FromSeconds(10)));
+                try
+                {
+                    current = Task.Run(() => library.CurrentStats());
+                    Assert.True(current.Wait(TimeSpan.FromSeconds(30)), "the counts waited for the library's lock");
+                    Assert.Equal(1, current.Result.Downloadable);
+                }
+                finally
+                {
+                    release.Set();
+                    holder.Wait(TimeSpan.FromSeconds(10));
+                }
+            }
+            finally { library.Dispose(); TestSqlitePools.ClearUnder(dir.Path); }
+        }
+
+        [Fact]
+        public async Task Discovery_GoesByTheHarvestersLastWrite_WhileAnotherCountRuns()
+        {
+            using var h = new StudioHarness(apiKey: false);
+            var library = h.Ctx.Library;
+            string file = Path.Combine(Path.GetDirectoryName(Path.GetDirectoryName(library.FilesDirectory(1)))!, "library.db");
+            Sql(file, $@"WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {AssetHarvester.MaxBacklog})
+INSERT INTO assets (asset_id, name, has_thumbnail, discovered_utc) SELECT 900000 + i, 'crate ' || i, 1, '2026-10-01T00:00:00.0000000Z' FROM n");
+            Assert.Equal(AssetHarvester.MaxBacklog, library.Stats().Downloadable); // full: discovery would wait
+
+            using var holding = new ManualResetEventSlim();
+            using var release = new ManualResetEventSlim();
+            var holder = Task.Run(() => library.HoldCountsFor(() => { holding.Set(); release.Wait(TimeSpan.FromSeconds(60)); }));
+            Assert.True(holding.Wait(TimeSpan.FromSeconds(10)));
+            library.MarkRejected(900001, "a test"); // one below full, which the counts at hand do not show
+            var step = Task.Run(() => h.Harvester.RunOnceAsync(CancellationToken.None));
+            await Task.Delay(500);
+            release.Set();
+            var report = await step.WaitAsync(TimeSpan.FromSeconds(60));
+            await holder;
+            Assert.True(report.Query != null, string.Join("; ", report.Notes));
+        }
+
+        [Fact]
+        public void ClosingTheLibrary_DoesNotWaitForACount_AndWhoWaitedIsToldItIsClosed()
+        {
+            using var dir = new TempDir();
+            var library = new AssetLibrary(dir.Path);
+            library.Open();
+            Task<LibraryStats>? waiting = null;
+            library.HoldCountsFor(() =>
+            {
+                waiting = Task.Run(() => library.CurrentStats());
+                Assert.False(waiting.Wait(TimeSpan.FromMilliseconds(300)));
+                Assert.True(Task.Run(library.Dispose).Wait(TimeSpan.FromSeconds(30)), "closing waited for a count");
+            });
+            var told = Assert.Throws<AggregateException>(() => waiting!.Wait(TimeSpan.FromSeconds(30)));
+            Assert.IsType<InvalidOperationException>(told.InnerException);
+            File.Delete(Path.Combine(dir.Path, "library.db")); // nothing of it keeps the file open
+        }
+
+        /// <summary>Runs a statement straight on a library's file and returns the first column of its rows.</summary>
+        private static List<long> Sql(string file, string sql)
+        {
+            using var conn = new SqliteConnection($"Data Source={file};Pooling=False");
+            conn.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = sql;
+            var values = new List<long>();
+            using var r = cmd.ExecuteReader();
+            while (r.Read()) values.Add(r.GetInt64(0));
+            return values;
+        }
+
+        [Fact]
         public void CountsMadeWhileModelsAreWritten_AgreeWithThemselves_AndEndUpRight()
         {
             using var dir = new TempDir();

@@ -84,7 +84,7 @@ namespace Omnipotent.Services.OmniBlox.Pipeline.Tools
                         var (labeled, analyzed, found) = ctx.Library.Coverage(theme);
                         return $"- {theme}: {labeled} labelled, {analyzed} measured, {found} found";
                     });
-                    var stats = ctx.Library.Stats();
+                    var stats = ctx.Library.CurrentStats();
                     return ToolResult.Ok($"Library: {stats.Total} models known, {stats.Placeable} placeable.\n" + string.Join("\n", lines) +
                                          "\n(Themes with few models get searched for by the harvester once the brief lists them as asset needs.)");
                 });
