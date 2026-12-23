@@ -853,6 +853,16 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 
         public List<LlmCallRecord> QueryCalls(LlmCallFilter f, out bool capped)
         {
+            using var conn = Open();
+            using var cmd = CallsCommand(conn, f, out capped);
+            var result = new List<LlmCallRecord>();
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read()) result.Add(ReadCall(reader));
+            return result;
+        }
+
+        internal static SqliteCommand CallsCommand(SqliteConnection conn, LlmCallFilter f, out bool capped)
+        {
             capped = false;
             string sort = (f.Sort ?? "newest").ToLowerInvariant();
             bool keyset = sort is "newest" or "oldest";
@@ -863,8 +873,7 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
                 capped = true;
             }
 
-            using var conn = Open();
-            using var cmd = conn.CreateCommand();
+            var cmd = conn.CreateCommand();
             var where = new StringBuilder("ended_ms >= $from AND ended_ms < $to");
             cmd.Parameters.AddWithValue("$from", from);
             cmd.Parameters.AddWithValue("$to", to);
@@ -929,10 +938,7 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             cmd.CommandText = $"SELECT {columns} FROM calls INDEXED BY {index} WHERE {where} ORDER BY {order} LIMIT $limit OFFSET $offset;";
             cmd.Parameters.AddWithValue("$limit", Math.Clamp(f.Limit, 1, 1000));
             cmd.Parameters.AddWithValue("$offset", keyset ? 0 : Math.Clamp(f.Offset, 0, 100_000));
-            var result = new List<LlmCallRecord>();
-            using var reader = cmd.ExecuteReader();
-            while (reader.Read()) result.Add(ReadCall(reader));
-            return result;
+            return cmd;
         }
 
         public LlmCallRecord? GetCall(long id)

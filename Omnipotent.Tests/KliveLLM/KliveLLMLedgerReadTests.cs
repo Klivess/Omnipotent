@@ -379,9 +379,10 @@ namespace Omnipotent.Tests.KliveLLM
             foreach (string sort in new[] { "newest", "oldest", "slowest" })
                 foreach (string[]? lanes in new[] { null, new[] { "A/busy" }, new[] { "A/quiet" }, new[] { "B/x/y" }, new[] { "C/" }, new[] { "none" }, new[] { "no/lane" }, new[] { "A/quiet", "B/busy" } })
                     foreach (bool failed in new[] { false, true })
-                        foreach (var (services, routers) in new (string[]?, string[]?)[] { (null, null), (new[] { "A" }, null), (null, new[] { "alpha" }) })
+                        foreach (var (services, routers, outcomes) in new (string[]?, string[]?, string[]?)[] { (null, null, null), (new[] { "A" }, null, null), (null, new[] { "alpha" }, null),
+                            (null, null, new[] { LlmOutcome.Ok, LlmOutcome.Timeout }), (new[] { "A" }, new[] { "airouter" }, new[] { LlmOutcome.Timeout }) })
                         {
-                            var filter = new LlmCallFilter { FromMs = from, ToMs = to, Lanes = lanes, FailedOnly = failed, Services = services, Routers = routers, Sort = sort, Limit = 400 };
+                            var filter = new LlmCallFilter { FromMs = from, ToMs = to, Lanes = lanes, FailedOnly = failed, Services = services, Routers = routers, Outcomes = outcomes, Sort = sort, Limit = 400 };
                             while (true)
                             {
                                 var page = db.QueryCalls(filter, out _);
@@ -500,6 +501,49 @@ namespace Omnipotent.Tests.KliveLLM
             Assert.Equal(500, Count(db, "SELECT COUNT(*) FROM calls WHERE service = 'B' AND lane = 'queued';"));
             Assert.Equal(1, Count(db, "SELECT COUNT(*) FROM calls WHERE service = 'B' AND lane = 'running' AND outcome = 'cancelled';"));
             Assert.Equal(0, Count(db, "SELECT COUNT(*) FROM sqlite_master WHERE name = 'ix_calls_lane';"));
+        }
+
+        /// <summary>How SQLite answers a list: the steps of its plan for the very query that is sent.</summary>
+        private static string Plan(LlmTelemetryDb db, LlmCallFilter filter)
+        {
+            using var conn = db.Open();
+            using var cmd = LlmTelemetryDb.CallsCommand(conn, filter, out _);
+            cmd.CommandText = "EXPLAIN QUERY PLAN " + cmd.CommandText;
+            using var reader = cmd.ExecuteReader();
+            var steps = new List<string>();
+            while (reader.Read()) steps.Add(reader.GetString(3));
+            return string.Join("; ", steps);
+        }
+
+        [Theory]
+        [InlineData("newest")]
+        [InlineData("oldest")]
+        [InlineData("slowest")]
+        public void ALaneAndTheFailures_AreSoughtInTheirIndexes(string sort)
+        {
+            var db = NewDb();
+            long to = NowMs, from = to - Day;
+            WriteCalls(db, Calls(500, 1, from, to));
+            BuildBoth(db);
+            // As on a ledger whose upkeep has run.
+            db.Optimize();
+            string[] lane = { "A/quiet" }, service = { "A" }, router = { "airouter" }, outcome = { LlmOutcome.Timeout };
+            foreach (long? before in new long?[] { null, to - 1 })
+            {
+                foreach (var filter in new[] { new LlmCallFilter { Lanes = lane }, new LlmCallFilter { Lanes = lane, Services = service, Routers = router, Outcomes = outcome } })
+                {
+                    (filter.FromMs, filter.ToMs, filter.Sort, filter.BeforeMs) = (from, to, sort, before);
+                    Assert.Contains("SEARCH calls USING INDEX ix_calls_lane (service=? AND lane=? AND ended_ms>? AND ended_ms<?)", Plan(db, filter));
+                }
+                foreach (var filter in new[] { new LlmCallFilter(), new LlmCallFilter { Lanes = lane, Services = service, Routers = router, Outcomes = outcome } })
+                {
+                    (filter.FromMs, filter.ToMs, filter.Sort, filter.BeforeMs, filter.FailedOnly) = (from, to, sort, before, true);
+                    string plan = Plan(db, filter);
+                    Assert.Contains("SEARCH calls USING INDEX ix_calls_failed (ended_ms>? AND ended_ms<?)", plan);
+                    // Newest and oldest come out of the index in order: a page stops at its last row.
+                    Assert.Equal(sort == "slowest", plan.Contains("ORDER BY"));
+                }
+            }
         }
 
         [Fact]
