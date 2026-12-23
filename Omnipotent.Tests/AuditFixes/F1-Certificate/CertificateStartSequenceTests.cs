@@ -25,6 +25,7 @@ public sealed class CertificateStartSequenceTests : IDisposable
     private int netshCalls;
     private Func<CertificateInstaller, ApiService, Task<bool>> order = (_, _) => Task.FromResult(false);
 
+    private string LinkingLogs => Path.Combine(dir, "linking-logs");
     private string PfxPath => Path.Combine(dir, "KliveAPI.pfx");
     private string KeyPath => Path.Combine(dir, "KliveAPI.pfx.key");
     private string LocalPath => Path.Combine(dir, "KliveAPILocal.pfx");
@@ -32,7 +33,7 @@ public sealed class CertificateStartSequenceTests : IDisposable
     public CertificateStartSequenceTests()
     {
         CertificateInstaller.FirstRenewalCheckDelay = TimeSpan.FromMilliseconds(100);
-        Directory.CreateDirectory(OmniPaths.GetPath(OmniPaths.GlobalPaths.KlivesCertificateLinkingLogsDirectory));
+        Directory.CreateDirectory(LinkingLogs);
         WritePfx(LocalPath, Legacy, SelfSigned(3650));
     }
 
@@ -275,6 +276,19 @@ public sealed class CertificateStartSequenceTests : IDisposable
     }
 
     [WindowsDpapiFact]
+    public async Task A_Linking_Log_That_Cannot_Be_Written_Does_Not_Leave_443_Without_A_Certificate()
+    {
+        X509Certificate2 real = Issued(80);
+        WritePfx(PfxPath, Legacy, real);
+        Directory.Delete(LinkingLogs);
+
+        await StartAsync();
+
+        Assert.Equal(real.Thumbprint, bound);
+        Assert.False(Directory.Exists(LinkingLogs)); // the log really was not written
+    }
+
+    [WindowsDpapiFact]
     public async Task A_Failing_Bind_Is_Reported_And_Does_Not_Hold_Up_A_Due_Renewal()
     {
         WritePfx(PfxPath, Legacy, Issued(10));
@@ -292,7 +306,7 @@ public sealed class CertificateStartSequenceTests : IDisposable
     private async Task<(ApiService, CertificateInstaller)> StartAsync()
     {
         CertificateInstaller.currentInstaller = null; // the previous process is gone
-        var api = new ApiService { pfxStore = Store() };
+        var api = new ApiService { pfxStore = Store(), certificateLinkingLogDirectory = LinkingLogs };
         CertificateInstaller? installer = null;
         api.createCertificateInstaller = () =>
         {
