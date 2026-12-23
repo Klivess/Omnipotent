@@ -22,6 +22,9 @@ namespace Omnipotent.Services.KliveRAG
         private readonly KliveRAGDb db;
         private readonly Func<string, string>? mask;
 
+        /// <summary>Chunks that need an embedding have been committed.</summary>
+        public event Action? ChunksAdded;
+
         public RagIndexWriter(KliveRAGDb db, Func<string, string>? mask = null)
         {
             this.db = db;
@@ -144,6 +147,7 @@ ON CONFLICT(doc_id) DO UPDATE SET
                 }
 
                 // Insert new or changed chunks (embedded_at NULL → picked up by the embed queue).
+                bool added = false;
                 foreach (var c in chunks)
                 {
                     if (existingHashes.TryGetValue(c.ChunkId, out var h) && h == c.ContentHash) continue;
@@ -161,9 +165,11 @@ VALUES($cid,$did,$seq,$src,$created,$text,$hash,$tok,NULL)";
                     ins.Parameters.AddWithValue("$hash", c.ContentHash);
                     ins.Parameters.AddWithValue("$tok", c.TokenEstimate);
                     ins.ExecuteNonQuery();
+                    added = true;
                 }
 
                 tx.Commit();
+                if (added) ChunksAdded?.Invoke();
                 return true;
             }
             finally { db.WriteLock.Release(); }
