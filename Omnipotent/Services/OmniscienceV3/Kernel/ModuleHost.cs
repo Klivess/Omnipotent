@@ -680,7 +680,7 @@ namespace Omnipotent.Services.OmniscienceV3.Kernel
                 catch (Exception ex) { logError("[OmniscienceV3] kernel loop ended with an error during shutdown.", ex); }
             }
             if (workers != null) await workers.DisposeAsync().ConfigureAwait(false);
-            // Never faulted. An index being built is finished first: a write that has begun is not cut off.
+            // Never faulted. An index being built stops by itself (the token above) and is undone; the next start builds it.
             if (indexing != null) await indexing.ConfigureAwait(false);
             // Modules that hold something of their own (a listener, a loop, a connection) let go of it once no job
             // can use it any more, in reverse start order.

@@ -14,12 +14,19 @@ namespace Omnipotent.Services.OmniscienceV3.Storage.Sqlite
     /// rest commit. Callers' tasks complete only after COMMIT returns, so an awaited write is durable
     /// (synchronous=NORMAL in WAL: durable across process crashes; an OS crash may lose the last commits,
     /// which the change-log watermarks tolerate).
+    ///
+    /// A savepoint does not contain every failure: when SQLite stops a writing statement half-way (an interrupt, a
+    /// progress handler that says stop, a disk that failed), it rolls back the whole transaction, savepoints included,
+    /// and everything else in the batch would be refused with it. A write that may be stopped is therefore asked for
+    /// <c>alone</c>: it gets a transaction of its own, after what was queued before it and before what was queued after.
     /// </summary>
     internal sealed class WriterQueue : IAsyncDisposable
     {
         private interface IWriteOp
         {
             CancellationToken Token { get; }
+            /// <summary>Runs in a transaction of its own.</summary>
+            bool Alone { get; }
             /// <summary>Who asked for the write ("ModuleHost.RunMaintenanceOnceAsync"), for the line a slow one leaves.</summary>
             string Origin { get; }
             void Execute(SqliteConnection conn, SqliteTransaction tx);
@@ -35,15 +42,17 @@ namespace Omnipotent.Services.OmniscienceV3.Storage.Sqlite
             private readonly string caller, file;
             private T? result;
 
-            public WriteOp(Func<SqliteConnection, SqliteTransaction, T> work, CancellationToken token, string caller, string file)
+            public WriteOp(Func<SqliteConnection, SqliteTransaction, T> work, CancellationToken token, string caller, string file, bool alone)
             {
                 this.work = work;
                 Token = token;
+                Alone = alone;
                 this.caller = caller;
                 this.file = file;
             }
 
             public CancellationToken Token { get; }
+            public bool Alone { get; }
             public string Origin => (file.Length == 0 ? "" : System.IO.Path.GetFileNameWithoutExtension(file) + ".") + (caller.Length == 0 ? "?" : caller);
             public Task<T> Task => tcs.Task;
             public void Execute(SqliteConnection conn, SqliteTransaction tx) => result = work(conn, tx);
@@ -83,10 +92,10 @@ namespace Omnipotent.Services.OmniscienceV3.Storage.Sqlite
         public long CommittedBatches => Interlocked.Read(ref committedBatches);
         public TimeSpan LastCommitDuration => TimeSpan.FromTicks(Interlocked.Read(ref lastCommitMicros) * 10);
 
-        public Task<T> Enqueue<T>(Func<SqliteConnection, SqliteTransaction, T> work, CancellationToken token, string caller = "", string file = "")
+        public Task<T> Enqueue<T>(Func<SqliteConnection, SqliteTransaction, T> work, CancellationToken token, string caller = "", string file = "", bool alone = false)
         {
             ArgumentNullException.ThrowIfNull(work);
-            var op = new WriteOp<T>(work, token, caller, file);
+            var op = new WriteOp<T>(work, token, caller, file, alone);
             Interlocked.Increment(ref pending);
             if (!channel.Writer.TryWrite(op))
             {
@@ -100,11 +109,19 @@ namespace Omnipotent.Services.OmniscienceV3.Storage.Sqlite
         {
             var batch = new List<IWriteOp>(maxBatch);
             var succeeded = new List<IWriteOp>(maxBatch);
-            while (await channel.Reader.WaitToReadAsync().ConfigureAwait(false))
+            IWriteOp? next = null; // taken from the queue, not yet in a batch
+            while (next != null || await channel.Reader.WaitToReadAsync().ConfigureAwait(false))
             {
                 batch.Clear();
                 succeeded.Clear();
-                while (batch.Count < maxBatch && channel.Reader.TryRead(out var op)) batch.Add(op);
+                while (batch.Count < maxBatch && (next != null || channel.Reader.TryRead(out next)))
+                {
+                    if (next.Alone && batch.Count > 0) break; // it opens the next batch
+                    batch.Add(next);
+                    bool alone = next.Alone;
+                    next = null;
+                    if (alone) break;
+                }
                 if (batch.Count == 0) continue;
 
                 var sw = Stopwatch.StartNew();
@@ -125,7 +142,7 @@ namespace Omnipotent.Services.OmniscienceV3.Storage.Sqlite
                             conn.Exec(tx, "RELEASE op");
                             succeeded.Add(op);
                         }
-                        catch (Exception ex)
+                        catch (Exception ex) when (!op.Alone) // one that is alone takes its transaction with it, below
                         {
                             conn.Exec(tx, "ROLLBACK TO op");
                             conn.Exec(tx, "RELEASE op");
@@ -145,7 +162,7 @@ namespace Omnipotent.Services.OmniscienceV3.Storage.Sqlite
                     // so operations that already faulted or were cancelled keep their original outcome).
                     SafeRollback(tx);
                     var failure = new StoreWriteException("Batch commit failed; the write was rolled back.", ex);
-                    foreach (var op in batch) op.Fail(failure);
+                    foreach (var op in batch) op.Fail(op.Alone ? ex : failure);
                 }
                 finally
                 {

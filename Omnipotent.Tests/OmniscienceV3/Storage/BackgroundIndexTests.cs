@@ -15,12 +15,14 @@ namespace Omnipotent.Tests.OmniscienceV3.Storage
         private readonly string root = Path.Combine(Path.GetTempPath(), "omniv3_indexes_" + Guid.NewGuid().ToString("N"));
         private readonly FixedClock clock = new(1_760_000_000_000);
         private readonly ConcurrentQueue<string> logs = new(), errors = new();
+        private readonly (TimeSpan Hold, int Rows, TimeSpan After) before = (BackgroundIndexes.LongestHold, BackgroundIndexes.MaxRows, ModuleHost.IndexesAfter);
         private OmniscienceStores stores = null!;
 
         public async Task InitializeAsync() => stores = await OmniscienceStores.OpenAsync(new StorePaths(root), clock);
 
         public async Task DisposeAsync()
         {
+            (BackgroundIndexes.LongestHold, BackgroundIndexes.MaxRows, ModuleHost.IndexesAfter) = before;
             await stores.DisposeAsync();
             try { Directory.Delete(root, true); }
             catch (IOException) { /* lingering handle on Windows; unique temp dir */ }
@@ -138,17 +140,178 @@ namespace Omnipotent.Tests.OmniscienceV3.Storage
         [Fact]
         public async Task TheRunningKernelBuildsThem_BehindItsStart()
         {
-            var before = ModuleHost.IndexesAfter;
             ModuleHost.IndexesAfter = TimeSpan.Zero;
-            try
+            await using (var host = new ModuleHost(stores, clock, new KernelOptions { StartWorkers = false }, logs.Enqueue, (m, _) => errors.Enqueue(m)))
             {
-                await using var host = new ModuleHost(stores, clock, new KernelOptions { StartWorkers = false }, logs.Enqueue, (m, _) => errors.Enqueue(m));
                 await host.StartAsync();
                 for (int i = 0; i < 500 && !HasIndex(stores.Corpus, "ix_persons_self"); i++) await Task.Delay(20);
                 Assert.True(HasIndex(stores.Corpus, "ix_persons_self"));
             }
-            finally { ModuleHost.IndexesAfter = before; }
             Assert.Empty(errors);
+        }
+
+        // ── a build is bounded, stoppable, and alone ─────────────────────────────
+
+        private const string New = "ix_rollup_pair_partner_sums", Old = "ix_rollup_pair_partner";
+
+        private async Task SeedPairsAsync(int rows)
+        {
+            await stores.Intel.ApplyMigrationsAsync(new RollupModule().IntelMigrations);
+            await stores.Intel.WriteAsync((c, tx) => c.Exec(tx, $"""
+                WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < {rows - 1})
+                INSERT INTO rollup_pair_day(person_id, partner_id, day, replies, mentions, dm_msgs, reactions, latency_explicit, latency_implicit, labels, labelset, source_seq)
+                SELECT 'p' || (i % 300), 'p' || (i * 7919 % 3001), printf('d%07d', i), 1, 1, 1, 1, '[1,2]', '[]', '[]', 1, 1 FROM n
+                """));
+        }
+
+        private static Task NoteAsync(SqliteStore store, string id) => store.WriteAsync((c, tx) =>
+            c.Exec(tx, "INSERT INTO module_state(module_id, version, updated_at_ms) VALUES($i,1,1)", ("$i", id)));
+
+        private long Notes()
+        {
+            using var c = stores.Intel.OpenRead();
+            return c.Scalar<long>(null, "SELECT COUNT(*) FROM module_state WHERE module_id LIKE 'note%'");
+        }
+
+        private static async Task UntilAsync(Func<bool> reached)
+        {
+            for (int i = 0; i < 1000 && !reached(); i++) await Task.Delay(10);
+            Assert.True(reached());
+        }
+
+        [Fact]
+        public async Task ABuildThatTakesTooLong_IsUndone_AndEveryWriteAroundItSucceeds()
+        {
+            await SeedPairsAsync(20_000);
+            BackgroundIndexes.LongestHold = TimeSpan.Zero;
+
+            // The writer is held, so that the build stands in the queue between two ordinary writes.
+            using var go = new ManualResetEventSlim();
+            var held = stores.Intel.WriteAsync((c, tx) => { go.Wait(TimeSpan.FromSeconds(30)); });
+            var ahead = NoteAsync(stores.Intel, "note-ahead");
+            var build = EnsureAsync();
+            await UntilAsync(() => stores.Intel.GetHealth().PendingWrites == 3);
+            var behind = NoteAsync(stores.Intel, "note-behind");
+            go.Set();
+            await Task.WhenAll(held, ahead, build, behind);
+
+            Assert.Contains(New, Assert.Single(errors));
+            Assert.Equal((false, true), (HasIndex(stores.Intel, New), HasIndex(stores.Intel, Old)));
+            Assert.Equal(2, Notes());
+
+            // The writer's connection is as it was: a long write is not stopped by what was set for the build.
+            await stores.Intel.WriteAsync((c, tx) => c.Exec(tx, "UPDATE rollup_pair_day SET replies = replies + 1"));
+            using (var c = stores.Intel.OpenRead())
+                Assert.Equal(40_000, c.Scalar<long>(null, "SELECT SUM(replies) FROM rollup_pair_day"));
+
+            BackgroundIndexes.LongestHold = before.Hold;
+            await EnsureAsync();
+            Assert.Single(errors);
+            Assert.Equal((true, false), (HasIndex(stores.Intel, New), HasIndex(stores.Intel, Old)));
+        }
+
+        [Fact]
+        public async Task ABuildThatNeverFits_IsTriedAtAFewStarts_ThenLeftWithOneLineAStart()
+        {
+            await SeedPairsAsync(20_000);
+            BackgroundIndexes.LongestHold = TimeSpan.Zero;
+            for (int i = 0; i < BackgroundIndexes.MaxTries; i++) await EnsureAsync();
+            Assert.Equal(BackgroundIndexes.MaxTries, errors.Count);
+
+            BackgroundIndexes.LongestHold = before.Hold; // it would fit now, and is still left alone
+            logs.Clear();
+            await EnsureAsync();
+            Assert.Equal(BackgroundIndexes.MaxTries, errors.Count);
+            Assert.Contains(New, Assert.Single(logs));
+            Assert.False(HasIndex(stores.Intel, New));
+
+            File.Delete(Path.Combine(root, BackgroundIndexes.TriesFile));
+            await EnsureAsync();
+            Assert.True(HasIndex(stores.Intel, New));
+        }
+
+        [Fact]
+        public async Task ATableOverTheRowLimit_KeepsItsOldIndex_AndIsNotCountedAsAFailure()
+        {
+            await SeedPairsAsync(500);
+            BackgroundIndexes.MaxRows = 499;
+            await EnsureAsync();
+            Assert.Contains(logs, l => l.Contains(New) && l.Contains("more than 499 rows"));
+            Assert.Equal((false, true), (HasIndex(stores.Intel, New), HasIndex(stores.Intel, Old)));
+            BackgroundIndexes.MaxRows = 500;
+            await EnsureAsync();
+            Assert.Equal((true, false), (HasIndex(stores.Intel, New), HasIndex(stores.Intel, Old)));
+            Assert.Empty(errors);
+        }
+
+        [Fact]
+        public async Task AStatementStoppedByAShutdown_IsACancellation_AndIsUndone()
+        {
+            await SeedPairsAsync(20_000);
+            using var stop = new CancellationTokenSource();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => stores.Intel.WriteAloneAsync((c, tx) =>
+            {
+                stop.Cancel(); // the write has begun: only the statement itself can stop now
+                BackgroundIndexes.ExecWithin(c, tx, "CREATE INDEX ix_stopped ON rollup_pair_day(day)", TimeSpan.FromMinutes(1), stop.Token);
+                return true;
+            }));
+            Assert.False(HasIndex(stores.Intel, "ix_stopped"));
+            await NoteAsync(stores.Intel, "note-after");
+            Assert.Equal(1, Notes());
+        }
+
+        [Fact]
+        public async Task StoppingTheKernelDuringABuild_EndsSoon_LetsGoOfTheFiles_AndTheNextStartBuildsIt()
+        {
+            await SeedPairsAsync(200_000);
+            ModuleHost.IndexesAfter = TimeSpan.Zero;
+            var host = new ModuleHost(stores, clock, new KernelOptions { StartWorkers = false }, logs.Enqueue, (m, _) => errors.Enqueue(m));
+            await host.StartAsync();
+            await UntilAsync(() => HasIndex(stores.Corpus, "ix_persons_self")); // the pairs are next
+            await UntilAsync(() => stores.Intel.HasPendingWrites || HasIndex(stores.Intel, New));
+            await host.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(15));
+            await stores.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(15));
+
+            stores = await OmniscienceStores.OpenAsync(new StorePaths(root), clock, lockWait: TimeSpan.FromSeconds(5));
+            Assert.True(HasIndex(stores.Intel, New) || HasIndex(stores.Intel, Old));
+            await EnsureAsync();
+            Assert.Equal((true, false), (HasIndex(stores.Intel, New), HasIndex(stores.Intel, Old)));
+            Assert.Empty(errors);
+        }
+
+        [Fact]
+        public async Task AWriteThatIsAlone_FailsWithItsOwnError_AndTakesNoOtherWithIt()
+        {
+            using var go = new ManualResetEventSlim();
+            var held = stores.Intel.WriteAsync((c, tx) => { go.Wait(TimeSpan.FromSeconds(30)); });
+            var ahead = NoteAsync(stores.Intel, "note-1");
+            var alone = stores.Intel.WriteAloneAsync<int>((c, tx) =>
+            {
+                c.Exec(tx, "INSERT INTO module_state(module_id, version, updated_at_ms) VALUES('note-lost',1,1)");
+                throw new InvalidDataException("no");
+            });
+            var behind = NoteAsync(stores.Intel, "note-2");
+            go.Set();
+            await Assert.ThrowsAsync<InvalidDataException>(() => alone);
+            await Task.WhenAll(held, ahead, behind);
+            Assert.Equal(2, Notes());
+        }
+
+        [Fact]
+        public async Task TheReadBeforeABuild_WalksTheTableItself_InTheOrderItIsStored()
+        {
+            await SeedPairsAsync(10);
+            foreach (var index in BackgroundIndexes.All.Where(i => i.Table is "persons" or "rollup_pair_day"))
+            {
+                var store = stores.All.First(s => s.Name == index.Store);
+                string next = Plan(store, BackgroundIndexes.ReadSql(index, first: false), ("$k0", index.Key == "rowid" ? 0L : "p1"), ("$k1", "p1"), ("$k2", "d"));
+                Assert.Contains("PRIMARY KEY", next);
+                foreach (string plan in new[] { next, Plan(store, BackgroundIndexes.ReadSql(index, first: true)) })
+                {
+                    Assert.DoesNotContain("TEMP B-TREE", plan);
+                    Assert.DoesNotContain("INDEX", plan);
+                }
+            }
         }
     }
 }

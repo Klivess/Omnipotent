@@ -118,6 +118,17 @@ namespace Omnipotent.Services.OmniscienceV3.Storage.Sqlite
             [System.Runtime.CompilerServices.CallerMemberName] string caller = "", [System.Runtime.CompilerServices.CallerFilePath] string file = "") =>
             WriteAsync<bool>((c, tx) => { work(c, tx); return true; }, ct, caller, file);
 
+        /// <summary>A write in a transaction of its own, for a statement that may be stopped half-way: SQLite then rolls back
+        /// the whole transaction, and no other write must be in it (see <see cref="WriterQueue"/>).</summary>
+        /// <param name="caller">Filled in by the compiler.</param>
+        /// <param name="file">Filled in by the compiler.</param>
+        internal Task<T> WriteAloneAsync<T>(Func<SqliteConnection, SqliteTransaction, T> work, CancellationToken ct = default,
+            [System.Runtime.CompilerServices.CallerMemberName] string caller = "", [System.Runtime.CompilerServices.CallerFilePath] string file = "")
+        {
+            EnsureLive();
+            return writer!.Enqueue(work, ct, caller, file, alone: true);
+        }
+
         /// <summary>True while a write that was asked for has not been committed or refused yet. When this is false, a read
         /// opened afterwards sees every write asked for before: the count goes up before a write is queued and down only
         /// after its batch has ended.</summary>
