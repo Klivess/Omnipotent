@@ -86,6 +86,10 @@ public sealed class StewardRuntimeStateDisplayTests : IDisposable
             ("release", () => store.ReleaseWakeLease(Pid, "wake", generation)),
             ("disposition", () => store.SetDisposition(Pid, StewardExecutionDisposition.Paused)),
             ("remove trigger", () => store.RemoveTrigger(Pid, "t1")),
+            ("failure", () => store.RecordExecutionFailure(Pid, new StewardExecutionFailure(), openCircuit: true, circuitRetryAt: DateTime.UtcNow.AddMinutes(9))),
+            ("failure fields", () => { var h = store.GetScheduleState(Pid).Health; Assert.Equal((1, StewardCircuitStatus.Open), (h.ConsecutiveFailures, h.Circuit.Status)); Assert.NotNull(h.Circuit.RetryAt); }),
+            ("success", () => store.RecordExecutionSuccess(Pid, verifiedProgressSequence: 7)),
+            ("success fields", () => { var h = store.GetScheduleState(Pid).Health; Assert.Equal((0, StewardCircuitStatus.Closed, 7L), (h.ConsecutiveFailures, h.Circuit.Status, h.LastVerifiedProgressSequence)); Assert.NotNull(h.LastSuccessAt); Assert.NotNull(h.LastVerifiedProgressAt); }),
         };
         foreach (var (name, change) in changes)
         {
@@ -281,6 +285,7 @@ public sealed class StewardRuntimeStateDisplayTests : IDisposable
     [InlineData("claimed")]
     [InlineData("held")]
     [InlineData("working")]
+    [InlineData("circuit open")]
     public void TheSchedule_IsTheSameFromMemoryAndFromTheFile(string situation)
     {
         var svc = new DemiurgeService();
@@ -306,6 +311,7 @@ public sealed class StewardRuntimeStateDisplayTests : IDisposable
         if (situation == "later") state.EnqueueTrigger(id, new StewardWakeTrigger { Payload = "go", NotBefore = now.AddMinutes(3) });
         if (situation == "stale") state.EnqueueTrigger(id, new StewardWakeTrigger { Payload = "go", ExpiresAt = now });
         if (situation == "held") state.RecordDependencyHealth(id, StewardWakeRecovery.DependencyKey("commander"), false, "Down", "down", now.AddMinutes(9));
+        if (situation == "circuit open") state.OpenCircuit(id, "x", "failing");
         if (situation is "claimed" or "working")
         {
             long generation = state.TryAcquireWakeLease(id, "wake").Lease!.Generation;
@@ -320,6 +326,6 @@ public sealed class StewardRuntimeStateDisplayTests : IDisposable
         string fromMemory = Json(StewardSchedule.Describe(svc, id, now));
         state.DisplayFromMemoryEnabled = false;
         Assert.Equal(Json(StewardSchedule.Describe(svc, id, now)), fromMemory);
-        Assert.Contains(situation is "held" or "working" ? situation : "sleeping", fromMemory);
+        Assert.Contains(situation is "held" or "working" ? situation : situation == "circuit open" ? "held" : "sleeping", fromMemory);
     }
 }
