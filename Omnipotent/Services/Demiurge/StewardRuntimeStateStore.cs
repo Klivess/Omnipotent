@@ -522,16 +522,18 @@ namespace Omnipotent.Services.Demiurge
         // serve whatever the state was when the entry was first filled.
         private static string CacheKey(string stewardID) => "demiurge:runtimestate:" + stewardID;
 
+        /// <summary>The caller's own copy: LoadLocked builds a new object graph on every call and the store
+        /// keeps no reference to it, so nothing here has to be cloned.</summary>
         public StewardRuntimeState Get(string stewardID)
         {
             CacheDeps.NoteRead(CacheKey(stewardID));
-            lock (LockFor(stewardID)) return Clone(LoadLocked(stewardID));
+            lock (LockFor(stewardID)) return LoadLocked(stewardID);
         }
 
         /// <summary>
         /// The list-view fields only, served from memory once the state has been read or written
         /// once. Every mutation commits through <see cref="CommitLocked"/>, which refreshes this,
-        /// so the summary is as current as <see cref="Get"/> without the read + deep clone.
+        /// so the summary is as current as <see cref="Get"/> without the read and parse.
         /// </summary>
         public StewardRuntimeSummary GetSummary(string stewardID)
         {
@@ -571,7 +573,7 @@ namespace Omnipotent.Services.Demiurge
                     lock (LockFor(stewardID))
                     {
                         var state = LoadLocked(stewardID);
-                        if (state.ActiveWakeLease != null || state.ActiveAgentWakeLeases.Count > 0) states.Add(Clone(state));
+                        if (state.ActiveWakeLease != null || state.ActiveAgentWakeLeases.Count > 0) states.Add(state);
                     }
                 }
                 catch (Exception ex) { log($"Runtime-state scan skipped {stewardID}: {ex.Message}"); }
@@ -601,12 +603,12 @@ namespace Omnipotent.Services.Demiurge
             {
                 var state = LoadLocked(stewardID);
                 if (expectedRevision.HasValue && state.Revision != expectedRevision.Value)
-                    return new(false, Clone(state), null, $"Revision mismatch: expected {expectedRevision}, current {state.Revision}.");
+                    return new(false, state, null, $"Revision mismatch: expected {expectedRevision}, current {state.Revision}.");
                 if (state.ActiveWakeLease != null)
-                    return new(false, Clone(state), Clone(state.ActiveWakeLease),
+                    return new(false, state, Clone(state.ActiveWakeLease),
                         $"Wake {state.ActiveWakeLease.WakeID} generation {state.ActiveWakeLease.Generation} already owns the lease.");
                 if (state.Disposition is not (StewardExecutionDisposition.Running or StewardExecutionDisposition.Waiting))
-                    return new(false, Clone(state), null, $"Execution disposition is {state.Disposition}.");
+                    return new(false, state, null, $"Execution disposition is {state.Disposition}.");
 
                 long generation = checked(state.LastWakeLeaseGeneration + 1);
                 var lease = new StewardWakeLease
@@ -620,7 +622,7 @@ namespace Omnipotent.Services.Demiurge
                 state.LastWakeLeaseGeneration = generation;
                 state.ActiveWakeLease = lease;
                 CommitLocked(state, now);
-                return new(true, Clone(state), Clone(lease));
+                return new(true, state, Clone(lease));
             }
         }
 
@@ -678,12 +680,12 @@ namespace Omnipotent.Services.Demiurge
             {
                 var state = LoadLocked(stewardID);
                 if (expectedRevision.HasValue && state.Revision != expectedRevision.Value)
-                    return new(false, Clone(state), null, $"Revision mismatch: expected {expectedRevision}, current {state.Revision}.");
+                    return new(false, state, null, $"Revision mismatch: expected {expectedRevision}, current {state.Revision}.");
                 if (state.ActiveAgentWakeLeases.TryGetValue(agentID, out var existing))
-                    return new(false, Clone(state), Clone(existing),
+                    return new(false, state, Clone(existing),
                         $"Agent {agentID} wake {existing.WakeID} generation {existing.Generation} already owns the lease.");
                 if (state.Disposition is not (StewardExecutionDisposition.Running or StewardExecutionDisposition.Waiting))
-                    return new(false, Clone(state), null, $"Execution disposition is {state.Disposition}.");
+                    return new(false, state, null, $"Execution disposition is {state.Disposition}.");
 
                 long generation = checked(state.LastWakeLeaseGeneration + 1);
                 var lease = new StewardWakeLease
@@ -695,7 +697,7 @@ namespace Omnipotent.Services.Demiurge
                 state.LastWakeLeaseGeneration = generation;
                 state.ActiveAgentWakeLeases[agentID] = lease;
                 CommitLocked(state, now);
-                return new(true, Clone(state), Clone(lease));
+                return new(true, state, Clone(lease));
             }
         }
 
@@ -1045,7 +1047,7 @@ namespace Omnipotent.Services.Demiurge
             // on its own with no write to bump. Caching this would serve expired facts as fresh.
             CacheDeps.MarkUncacheable("verified-fact freshness window");
             DateTime now = Utc(nowUtc);
-            return Get(stewardID).Checkpoint.VerifiedFacts.Where(f => f.IsFreshAt(now)).Select(Clone).ToList();
+            return Get(stewardID).Checkpoint.VerifiedFacts.Where(f => f.IsFreshAt(now)).ToList();
         }
 
         /// <summary>Record how the wake that just finished ended, for the next wake to open with.
@@ -1247,7 +1249,7 @@ namespace Omnipotent.Services.Demiurge
                 step.ClosureReason = Clip(reason, 400);
                 step.ClosedAt = result == StewardStepStatus.Blocked ? null : now;
                 step.UpdatedAt = now;
-                if (evidence != null) step.Evidence.AddRange(evidence.Where(e => !string.IsNullOrWhiteSpace(e.Reference)));
+                if (evidence != null) step.Evidence.AddRange(evidence.Where(e => !string.IsNullOrWhiteSpace(e.Reference)).Select(Clone));
                 EvictClosedSteps(checkpoint);
                 return new(true, true);
             }, now);
@@ -1280,11 +1282,10 @@ namespace Omnipotent.Services.Demiurge
 
         public StewardStep? GetActiveStep(string stewardID) =>
             Get(stewardID).Checkpoint.Steps
-                .Where(x => x.Status == StewardStepStatus.Active)
-                .Select(Clone).FirstOrDefault();
+                .FirstOrDefault(x => x.Status == StewardStepStatus.Active);
 
         public List<StewardStep> ListSteps(string stewardID) =>
-            Get(stewardID).Checkpoint.Steps.OrderBy(x => x.Order).Select(Clone).ToList();
+            Get(stewardID).Checkpoint.Steps.OrderBy(x => x.Order).ToList();
 
         /// <summary>True while any step is open, i.e. the ledger — not the digest prose — owns the plan.</summary>
         public bool HasOpenSteps(string stewardID) =>
@@ -1323,9 +1324,10 @@ namespace Omnipotent.Services.Demiurge
         /// The linear path as the agent sees it: the one thing in flight (with its attempt count, last
         /// outcome and next concrete action), the queue behind it, and what was recently closed.
         /// </summary>
-        public string DescribeStepsForWake(string stewardID)
+        public string DescribeStepsForWake(string stewardID) => DescribeSteps(Get(stewardID).Checkpoint.Steps);
+
+        private static string DescribeSteps(List<StewardStep> steps)
         {
-            var steps = Get(stewardID).Checkpoint.Steps;
             if (steps.Count == 0) return "";
             var sb = new System.Text.StringBuilder();
 
@@ -1373,8 +1375,7 @@ namespace Omnipotent.Services.Demiurge
 
         public StewardAttempt? GetAttempt(string stewardID, string attemptKey) =>
             Get(stewardID).Checkpoint.Attempts
-                .Where(x => string.Equals(x.AttemptKey, attemptKey, StringComparison.Ordinal))
-                .Select(Clone).FirstOrDefault();
+                .FirstOrDefault(x => string.Equals(x.AttemptKey, attemptKey, StringComparison.Ordinal));
 
         /// <summary>Intents that have failed repeatedly and have not since succeeded, worst and newest first.</summary>
         public List<StewardAttempt> GetRepeatedFailures(string stewardID) =>
@@ -1382,7 +1383,7 @@ namespace Omnipotent.Services.Demiurge
                 .Where(x => x.IsRepeatedFailure(RepeatedFailureThreshold))
                 .OrderByDescending(x => x.FailureCount)
                 .ThenByDescending(x => x.LastAt)
-                .Select(Clone).ToList();
+                .ToList();
 
         /// <summary>
         /// Record (or re-record) an approach that did not work. Re-recording the same <paramref name="approach"/>.Key
@@ -1497,7 +1498,7 @@ namespace Omnipotent.Services.Demiurge
             return Get(stewardID).Checkpoint.FailedApproaches
                 .Where(x => x.IsActiveAt(now))
                 .OrderByDescending(x => x.LastAttemptedAt)
-                .Select(Clone).ToList();
+                .ToList();
         }
 
         /// <summary>Compact machine-owned handoff block. Unlike the narrative digest, these facts,
@@ -1510,7 +1511,7 @@ namespace Omnipotent.Services.Demiurge
 
             // The linear path goes first, before health, facts or dead ends. It is the answer to the only
             // question the agent must resolve before doing anything: what is the one thing in flight.
-            string stepLedger = DescribeStepsForWake(stewardID);
+            string stepLedger = DescribeSteps(state.Checkpoint.Steps);
             if (stepLedger.Length > 0) sb.AppendLine(stepLedger);
 
             sb.AppendLine($"runtime revision: {state.Revision}; disposition: {state.Disposition}; health: {state.Health.Status}");
@@ -1825,7 +1826,7 @@ namespace Omnipotent.Services.Demiurge
             return Get(stewardID).PendingTriggers
                 .Where(t => includeClaimed || t.ClaimedByWakeID == null)
                 .OrderByDescending(t => t.Priority).ThenBy(t => t.CreatedAt)
-                .Select(Clone).ToList();
+                .ToList();
         }
 
         public StewardWakeTriggerClaimResult TryClaimNextTrigger(string stewardID, string wakeID, long leaseGeneration,
@@ -1837,9 +1838,9 @@ namespace Omnipotent.Services.Demiurge
             {
                 var state = LoadLocked(stewardID);
                 if (expectedRevision.HasValue && state.Revision != expectedRevision.Value)
-                    return new(false, Clone(state), null, $"Revision mismatch: expected {expectedRevision}, current {state.Revision}.");
+                    return new(false, state, null, $"Revision mismatch: expected {expectedRevision}, current {state.Revision}.");
                 if (!Owns(state.ActiveWakeLease, wakeID, leaseGeneration))
-                    return new(false, Clone(state), null, "The supplied wake ID/generation does not own the active lease.");
+                    return new(false, state, null, "The supplied wake ID/generation does not own the active lease.");
 
                 bool purged = PurgeStaleLocked(state, now);
                 var trigger = state.PendingTriggers
@@ -1848,14 +1849,14 @@ namespace Omnipotent.Services.Demiurge
                 if (trigger == null)
                 {
                     if (purged) CommitLocked(state, now);
-                    return new(false, Clone(state), null, "No applicable unclaimed trigger.");
+                    return new(false, state, null, "No applicable unclaimed trigger.");
                 }
 
                 trigger.ClaimedByWakeID = wakeID;
                 trigger.ClaimedByLeaseGeneration = leaseGeneration;
                 trigger.ClaimedAt = now;
                 CommitLocked(state, now);
-                return new(true, Clone(state), Clone(trigger));
+                return new(true, state, Clone(trigger));
             }
         }
 
@@ -1935,10 +1936,10 @@ namespace Omnipotent.Services.Demiurge
             {
                 var state = LoadLocked(stewardID);
                 if (expectedRevision.HasValue && state.Revision != expectedRevision.Value)
-                    return new(false, Clone(state), $"Revision mismatch: expected {expectedRevision}, current {state.Revision}.");
+                    return new(false, state, $"Revision mismatch: expected {expectedRevision}, current {state.Revision}.");
                 var decision = mutation(state);
                 if (decision.Applied && decision.Changed) CommitLocked(state, now);
-                return new(decision.Applied, Clone(state), decision.Reason);
+                return new(decision.Applied, state, decision.Reason);
             }
         }
 

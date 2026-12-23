@@ -232,6 +232,30 @@ namespace Omnipotent.Tests.AuditFixes.P029Demiurge
             Assert.Equal(3, new StewardArtifactStore(_ => { }, root).List("p").Count);
         }
 
+        [Fact]
+        public void Artifacts_ADegradedLookup_FindsWhatParsingTheWholeFileFinds()
+        {
+            string Line(string id, string description, string? supersedes = null) => JsonConvert.SerializeObject(
+                new StewardArtifactStore.ArtifactRecord { ArtifactID = id, StewardID = "p", Description = description, Degraded = true, SupersedesArtifactID = supersedes });
+            string path = Path.Combine(root, "p.degraded.jsonl");
+            // An ID inside another record, a prefix of another ID, a replaced record, a line that does not
+            // parse, an ID stored escaped, and a last line without its newline.
+            File.WriteAllText(path, "\n" + string.Join("\n", Line("a1", "first"), Line("b2", "mentions a1", "a1"), Line("a11", "longer"),
+                "{\"ArtifactID\":\"a1\" torn", Line("a1", "second"), "", Line("q\"x", "escaped"), Line("c3", "about a1 again", "a1")));
+            var store = new StewardArtifactStore(_ => { }, root);
+
+            var all = store.List("p").ToDictionary(a => a.ArtifactID);
+            Assert.Equal(5, all.Count);
+            foreach (var (id, record) in all)
+                Assert.Equal(JsonConvert.SerializeObject(record), JsonConvert.SerializeObject(store.GetRecord("p", id)));
+            Assert.Equal("second", store.GetRecord("p", "a1")!.Description);
+            foreach (string unknown in new[] { "a", "first", "", "none", "A1" }) Assert.Null(store.GetRecord("p", unknown));
+
+            // A line another process adds shows in the next read.
+            File.AppendAllText(path, "\n" + Line("a1", "third") + "\n");
+            Assert.Equal("third", store.GetRecord("p", "a1")!.Description);
+        }
+
         [Theory]
         [InlineData(true, StewardArtifactStore.ArtifactLifecycleState.Validated)]
         [InlineData(false, StewardArtifactStore.ArtifactLifecycleState.Rejected)]

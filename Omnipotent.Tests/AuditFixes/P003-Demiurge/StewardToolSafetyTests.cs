@@ -8,6 +8,12 @@ namespace Omnipotent.Tests.AuditFixes.P003Demiurge
     {
         private static (StewardCommanderTools tools, List<StewardGate> opened) NewTools(GateDecision decision)
         {
+            var (tools, opened, _) = NewToolsAndSteward(decision);
+            return (tools, opened);
+        }
+
+        private static (StewardCommanderTools tools, List<StewardGate> opened, string stewardID) NewToolsAndSteward(GateDecision decision)
+        {
             var store = new StewardStore(_ => { });
             var log = new StewardEventLogStore(_ => { });
             var digests = new StewardDigestStore(_ => { });
@@ -27,10 +33,61 @@ namespace Omnipotent.Tests.AuditFixes.P003Demiurge
             store.SaveSteward(p);
             var tools = new StewardCommanderTools(p, log, digests, subAgents, gates, budget, vault, store,
                 "worker-1", "wake-" + Guid.NewGuid().ToString("N"));
-            return (tools, opened);
+            return (tools, opened, p.StewardID);
         }
 
         private static string Args(object value) => JsonConvert.SerializeObject(value);
+
+        [Fact]
+        public async Task DirectiveCompletion_NeedsEveryRequiredDeliverable_AndAcceptsPresentOnes()
+        {
+            const string agent = "worker-1";
+            string root = Path.Combine(Path.GetTempPath(), "omnipotent-directive-completion", Guid.NewGuid().ToString("N"));
+            try
+            {
+                var (tools, _, stewardID) = NewToolsAndSteward(GateDecision.Deny);
+                var directives = new StewardDirectiveStore(_ => { }, Path.Combine(root, "directives"));
+                var files = new StewardFileStore(new StewardFileStoreOptions
+                {
+                    VolumesRoot = Path.Combine(root, "volumes"),
+                    MetadataRoot = Path.Combine(root, "metadata"),
+                    MinimumFreeDiskBytes = 0,
+                });
+                files.EnsureStewardScaffold(stewardID);
+                tools.Directives = directives;
+                tools.Files = files;
+                var directive = directives.Create(stewardID, "Write the report", StewardDirectiveKind.Task,
+                    StewardDirectiveScope.SpecificAgents, [agent], ["outputs/notes.md", "outputs/report.pdf"]);
+                Assert.NotNull(directives.Acknowledge(stewardID, directive.DirectiveID, agent));
+                Task<CommanderToolResult> Complete(params string[] artifactPaths) => tools.DispatchAsync("complete_steward_directive",
+                    Args(new { directiveID = directive.DirectiveID, summary = "done", artifactPaths }), CancellationToken.None);
+
+                // Written from outside the store, as a container does.
+                string outputs = Path.Combine(root, "volumes", stewardID, "outputs");
+                File.WriteAllText(Path.Combine(outputs, "notes.md"), "notes");
+                var missing = await Complete("outputs/notes.md", "outputs/report.pdf");
+                Assert.False(missing.Succeeded);
+                Assert.Contains("DIRECTIVE_DELIVERABLE_MISSING", missing.ResultText);
+                Assert.Contains("outputs/report.pdf", missing.ResultText);
+
+                File.WriteAllText(Path.Combine(outputs, "report.pdf"), "not a pdf");
+                Assert.Contains("DIRECTIVE_DELIVERABLE_MISSING", (await Complete("outputs/notes.md", "outputs/report.pdf")).ResultText);
+                File.WriteAllText(Path.Combine(outputs, "report.pdf"), "%PDF-1.7");
+                Assert.Contains("DIRECTIVE_DELIVERABLE_MISSING", (await Complete("outputs/report.pdf")).ResultText); // not passed
+                Assert.Equal(StewardDirectiveStatus.Acknowledged, directives.Get(stewardID, directive.DirectiveID)!.Status);
+
+                var done = await Complete("outputs/extra-missing.md", "outputs/notes.md", "outputs/report.pdf");
+                Assert.True(done.Succeeded, done.ResultText);
+                var completed = directives.Get(stewardID, directive.DirectiveID)!;
+                Assert.Equal(StewardDirectiveStatus.Completed, completed.Status);
+                Assert.Equal(new[] { "outputs/notes.md", "outputs/report.pdf" }, completed.CompletionArtifactPaths.ToArray());
+            }
+            finally
+            {
+                TestSqlitePools.ClearUnder(root);
+                try { Directory.Delete(root, recursive: true); } catch { }
+            }
+        }
 
         [Fact]
         public void HostCodeApproval_IsOffByDefault_AlsoForStewardsSavedWithoutIt()

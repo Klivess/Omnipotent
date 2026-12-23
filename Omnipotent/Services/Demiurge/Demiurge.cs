@@ -255,7 +255,11 @@ namespace Omnipotent.Services.Demiurge
             // Phase 3: orchestration subsystems.
             Settings = new StewardSettingsStore();
             Vault = new StewardVault(msg => ServiceLog(msg));
-            TokenUsage = new StewardTokenUsageStore(msg => ServiceLog(msg));
+            TokenUsage = new StewardTokenUsageStore(msg => ServiceLog(msg))
+            {
+                TimeIndexEnabled = await SwitchIsOnAsync("Demiurge_UsageTimeIndexEnabled"),
+                OnIndexMismatch = msg => ServiceLogError(msg),
+            };
             Func<Task<string?>> openRouterToken = () => GetStringOmniSettingNullable("OpenRouterLLMToken");
             // The generation-cost endpoint only knows OpenRouter's own generation IDs. KliveLLM's
             // RemoteLLMProvider dropdown governs which router the Commander/sub-agent/utility routes
@@ -421,7 +425,11 @@ namespace Omnipotent.Services.Demiurge
                     $"Approval '{gate.Title}' resolved {resolution.Decision}: {resolution.Comment}");
             };
             Artifacts = new StewardArtifactStore(msg => ServiceLog(msg));
-            Observables = new StewardObservableStore(msg => ServiceLog(msg)) { EventLog = EventLog };
+            Observables = new StewardObservableStore(msg => ServiceLog(msg))
+            {
+                EventLog = EventLog,
+                KeepParsedEnabled = await SwitchIsOnAsync("Demiurge_ObservablesKeepParsedEnabled"),
+            };
             Playbooks = new StewardSitePlaybookStore();
             // Live observable values render into every wake seed, so agents always see the
             // dashboard exactly as Klives does.
@@ -1871,6 +1879,18 @@ namespace Omnipotent.Services.Demiurge
         /// <summary>Identity of the runtime blocker the cache halt raises, so clearing the halt
         /// removes that blocker and only that blocker.</summary>
         private const string CacheHaltBlockerID = "prompt-cache-halt";
+
+        /// <summary>A switch that is on unless it was turned off. Settings that cannot be read leave it on
+        /// rather than stopping the whole service from starting.</summary>
+        private async Task<bool> SwitchIsOnAsync(string name)
+        {
+            try { return await GetBoolOmniSetting(name, true); }
+            catch (Exception ex)
+            {
+                _ = ServiceLogError(ex, $"Demiurge: the setting {name} is unavailable; left on");
+                return true;
+            }
+        }
 
         /// <summary>
         /// Reads the cache-halt tunables. Every one is an OmniSetting: the floor that is right for a

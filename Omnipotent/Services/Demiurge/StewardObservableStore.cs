@@ -27,6 +27,8 @@ namespace Omnipotent.Services.Demiurge
         public double? NumericValue { get; set; }
         public string? TextValue { get; set; }
         public string UpdatedBy { get; set; } = "";
+
+        internal ObservableSample Copy() => (ObservableSample)MemberwiseClone();
     }
 
     /// <summary>
@@ -59,6 +61,16 @@ namespace Omnipotent.Services.Demiurge
         public long? EvidenceEventSequence { get; set; }
         public List<string> EvidenceArtifactIDs { get; set; } = new();
         public List<ObservableSample> History { get; set; } = new();
+
+        /// <summary>A copy that shares nothing mutable with this one. A new property that holds a list or
+        /// an object must be copied here too. A damaged file can hold nulls in either list.</summary>
+        internal StewardObservable Copy()
+        {
+            var copy = (StewardObservable)MemberwiseClone();
+            copy.EvidenceArtifactIDs = EvidenceArtifactIDs?.ToList()!;
+            copy.History = History?.ConvertAll(s => s?.Copy()!)!;
+            return copy;
+        }
     }
 
     /// <summary>
@@ -84,6 +96,19 @@ namespace Omnipotent.Services.Demiurge
         private readonly Action<string> log;
         private readonly string dir;
         private readonly ConcurrentDictionary<string, object> locks = new(StringComparer.Ordinal);
+
+        /// <summary>Length and last write time of a Steward's file.</summary>
+        private readonly record struct FileStamp(long Length, DateTime WrittenUtc);
+        // The last parse of each file, for reads only. Never handed out or changed: readers get copies.
+        private readonly ConcurrentDictionary<string, (FileStamp Stamp, List<StewardObservable> All)> parsed = new(StringComparer.Ordinal);
+
+        /// <summary>A file changed this recently is not kept parsed: a second change within one tick of the
+        /// file clock and of the same length would look like the first.</summary>
+        private static readonly TimeSpan SettledAfter = TimeSpan.FromSeconds(2);
+
+        /// <summary>Reads of a file that has not changed on disk are answered from its last parse. Off, every
+        /// read parses the file. Writes always start from the file.</summary>
+        public bool KeepParsedEnabled { get; set; } = true;
 
         public StewardObservableStore(Action<string> log)
         {
@@ -340,18 +365,35 @@ namespace Omnipotent.Services.Demiurge
         private static StewardObservable? FindLocked(List<StewardObservable> all, string name)
             => all.FirstOrDefault(o => string.Equals(o.Name, name, StringComparison.OrdinalIgnoreCase));
 
-        private static StewardObservable Clone(StewardObservable o)
-            => JsonConvert.DeserializeObject<StewardObservable>(JsonConvert.SerializeObject(o))!;
+        private static StewardObservable Clone(StewardObservable o) => o?.Copy()!;
+
+        /// <summary>Null unless both the file and its backup are there, so a missing one of either is always
+        /// handled by the full load.</summary>
+        private static FileStamp? StampOf(string path)
+        {
+            var file = new FileInfo(path);
+            if (!file.Exists || !File.Exists(StewardDurableFile.BackupPath(path))) return null;
+            return new(file.Length, file.LastWriteTimeUtc);
+        }
 
         /// <summary>Set by the service: where a restored file is reported.</summary>
         public StewardEventLogStore? EventLog { get; set; }
 
         /// <summary>A damaged file is restored from its backup, or started again when there is none. One that
         /// is only locked reads as empty, but writers are refused: saving that empty list would erase every
-        /// other observable and its history.</summary>
+        /// other observable and its history. Without <paramref name="forWrite"/> the result may be the kept
+        /// parse: callers copy what they return and change nothing in it.</summary>
         private List<StewardObservable> LoadLocked(string stewardID, bool forWrite = false)
         {
             string path = PathFor(stewardID);
+            FileStamp? stamp = null;
+            if (KeepParsedEnabled && !forWrite)
+            {
+                // Taken before the file is read: a change during the read then fails the next comparison.
+                stamp = StampOf(path);
+                if (stamp != null && parsed.TryGetValue(stewardID, out var kept) && kept.Stamp == stamp) return kept.All;
+            }
+            parsed.TryRemove(stewardID, out _);
             if (!StewardDurableFile.Exists(path)) return new();
             try
             {
@@ -359,6 +401,8 @@ namespace Omnipotent.Services.Demiurge
                     startOver: () => (new List<StewardObservable>(), "it was started again empty: set the observables again"));
                 if (recovered != null)
                     StewardDurableFile.ReportRecovery(EventLog, stewardID, "This Steward's observables file " + recovered, log);
+                else if (stamp is { } read && DateTime.UtcNow - read.WrittenUtc > SettledAfter)
+                    parsed[stewardID] = (read, all);
                 return all;
             }
             catch (Exception ex)

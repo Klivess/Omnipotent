@@ -32,15 +32,14 @@ internal sealed class StewardWakeRecovery
         var toolEvents = new Dictionary<string, List<StewardEvent>>(StringComparer.Ordinal);
         if (wanted.Count > 0)
         {
-            foreach (var e in events.EnumerateRange(stewardID, null, null))
+            foreach (var e in events.ReadWakes(stewardID, wanted))
             {
-                if (e.WakeID == null || !wanted.Contains(e.WakeID)) continue;
                 if (e.Type is StewardEventTypes.WakeCompleted or StewardEventTypes.WakeDeferred
                     or StewardEventTypes.WakeFailed or StewardEventTypes.WakeCancelled)
-                    terminal[e.WakeID] = e.Type; // the last one wins
+                    terminal[e.WakeID!] = e.Type; // the last one wins
                 else if (e.Type is StewardEventTypes.ToolCall or StewardEventTypes.ToolResult)
                 {
-                    if (!toolEvents.TryGetValue(e.WakeID, out var list)) toolEvents[e.WakeID] = list = new List<StewardEvent>();
+                    if (!toolEvents.TryGetValue(e.WakeID!, out var list)) toolEvents[e.WakeID!] = list = new List<StewardEvent>();
                     list.Add(e);
                 }
             }

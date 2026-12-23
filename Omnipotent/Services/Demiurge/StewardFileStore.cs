@@ -39,6 +39,12 @@ public sealed class StewardFileStore
     // Stewards whose manifest.json this process has written since their last entry change. Changed
     // only under the steward gate; a Steward not listed gets its manifest rewritten on reconcile.
     private readonly ConcurrentDictionary<string, bool> currentManifests = new(StringComparer.Ordinal);
+    // Orders the arrival of reads against the start of walks. readWalks holds, per Steward, the ticket
+    // at which the last read's walk started, and is cleared by anything else that touches the volume.
+    // A read that finds a walk started after it arrived needs none of its own: that walk saw every
+    // change made before the read was asked for.
+    private long walkTicket;
+    private readonly ConcurrentDictionary<string, long> readWalks = new(StringComparer.Ordinal);
 
     private sealed class UploadConcurrency
     {
@@ -593,6 +599,7 @@ public sealed class StewardFileStore
         gate.Wait();
         try
         {
+            readWalks.TryRemove(stewardID, out _);
             EnsureStewardRoot(stewardID);
             foreach (string path in ScaffoldDirectories)
                 CreateDirectoryCore(stewardID, path, StewardFileActor.System, writeManifest: false);
@@ -605,11 +612,12 @@ public sealed class StewardFileStore
     {
         ValidateStewardID(stewardID);
         request ??= new StewardFileListRequest();
-        if (request.Reconcile) Reconcile(stewardID);
+        List<StewardFileEntry>? reconciled = null;
+        if (request.Reconcile) ReconcileForRead(stewardID, out reconciled);
         string directory = NormalizeStewardPath(stewardID, request.Directory, allowRoot: true, allowManagedMetadata: true);
         int limit = Math.Clamp(request.Limit, 1, 500);
         int offset = Math.Max(0, request.Offset);
-        var all = LoadEntries(stewardID);
+        var all = reconciled ?? LoadEntries(stewardID);
         // Managed implementation metadata remains available by explicit path, but it is not
         // Steward work and should not consume/default-pollute root list_files results.
         if (directory.Equals(".klive", StringComparison.OrdinalIgnoreCase)
@@ -983,14 +991,26 @@ public sealed class StewardFileStore
         finally { gate.Release(); }
     }
 
-    public StewardFileReconcileResult Reconcile(string stewardID)
+    public StewardFileReconcileResult Reconcile(string stewardID) => ReconcileForRead(stewardID, out _);
+
+    /// <summary><paramref name="entries"/> is every entry of the Steward, as <see cref="LoadEntries"/>
+    /// gives them, when the reconcile already read them and had nothing to change; otherwise null.</summary>
+    private StewardFileReconcileResult ReconcileForRead(string stewardID, out List<StewardFileEntry>? entries)
     {
         ValidateStewardID(stewardID);
+        entries = null;
+        long arrived = Interlocked.Increment(ref walkTicket);
         var gate = Gate("steward:" + stewardID);
         gate.Wait();
         try
         {
-            var result = ReconcileCore(stewardID);
+            var result = new StewardFileReconcileResult();
+            if (!readWalks.TryGetValue(stewardID, out long started) || started < arrived)
+            {
+                started = Interlocked.Increment(ref walkTicket);
+                result = ReconcileCore(stewardID, out entries);
+                readWalks[stewardID] = started;
+            }
             // The manifest mirrors the entries; rewritten only when they changed since it was written.
             if (!currentManifests.ContainsKey(stewardID)
                 || !File.Exists(Path.Combine(StewardRoot(stewardID), ".klive", "manifest.json")))
@@ -1002,8 +1022,10 @@ public sealed class StewardFileStore
 
     public string DescribeForPrompt(string stewardID, int maxItems = 18)
     {
-        try { Reconcile(stewardID); } catch (Exception ex) { log($"Steward files reconcile failed for {stewardID}: {ex.Message}"); }
-        var entries = LoadEntries(stewardID);
+        List<StewardFileEntry>? reconciled = null;
+        try { ReconcileForRead(stewardID, out reconciled); }
+        catch (Exception ex) { log($"Steward files reconcile failed for {stewardID}: {ex.Message}"); }
+        var entries = reconciled ?? LoadEntries(stewardID);
         long bytes = entries.Where(e => e.Kind == StewardFileKind.File).Sum(e => e.Size);
         var files = entries.Where(e => e.Kind == StewardFileKind.File).ToList();
         var selected = entries.Where(e => e.Important)
@@ -1042,6 +1064,7 @@ public sealed class StewardFileStore
         {
             string root = StewardRoot(stewardID);
             currentManifests.TryRemove(stewardID, out _);
+            readWalks.TryRemove(stewardID, out _);
             if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
             using var connection = OpenConnection();
             using var transaction = connection.BeginTransaction();
@@ -1246,8 +1269,31 @@ public sealed class StewardFileStore
         catch (Exception ex) { log($"Steward file parent metadata refresh failed for {stewardID}: {ex.Message}"); }
     }
 
-    private StewardFileReconcileResult ReconcileCore(string stewardID)
+    /// <summary>Kind, size and time of one entry the walk listed, or null when it is gone by now. The
+    /// entry is asked itself: the copy in its directory, which the enumeration carries, is left behind by
+    /// NTFS for hard links, open files and directories.</summary>
+    internal static (StewardFileKind kind, long size, DateTime modified)? ReadState(string physical, bool directory)
     {
+        try
+        {
+            if (directory)
+            {
+                // A directory that is not there gives this time instead of throwing.
+                DateTime modified = Directory.GetLastWriteTimeUtc(physical);
+                return modified == DateTime.FromFileTimeUtc(0) ? null : (StewardFileKind.Directory, 0L, modified);
+            }
+            var info = new FileInfo(physical);
+            return (StewardFileKind.File, info.Length, info.LastWriteTimeUtc);
+        }
+        catch (IOException) { return null; /* removed mid-walk */ }
+    }
+
+    private StewardFileReconcileResult ReconcileCore(string stewardID) => ReconcileCore(stewardID, out _);
+
+    private StewardFileReconcileResult ReconcileCore(string stewardID, out List<StewardFileEntry>? unchangedEntries)
+    {
+        unchangedEntries = null;
+        readWalks.TryRemove(stewardID, out _);
         string root = EnsureStewardRoot(stewardID);
         EnsureNoReparsePoints(root, root);
         var current = new Dictionary<string, (StewardFileKind kind, long size, DateTime modified)>(StringComparer.OrdinalIgnoreCase);
@@ -1271,26 +1317,21 @@ public sealed class StewardFileStore
         {
             string relative = Path.GetRelativePath(root, physical).Replace('\\', '/');
             if (relative.Equals(".klive", StringComparison.OrdinalIgnoreCase) || relative.StartsWith(".klive/", StringComparison.OrdinalIgnoreCase)) continue;
-            try
-            {
-                if (directory)
-                    current[relative] = (StewardFileKind.Directory, 0, Directory.GetLastWriteTimeUtc(physical));
-                else
-                {
-                    var info = new FileInfo(physical);
-                    current[relative] = (StewardFileKind.File, info.Length, info.LastWriteTimeUtc);
-                }
-            }
-            catch (IOException) { /* removed mid-walk */ }
+            if (ReadState(physical, directory) is { } state) current[relative] = state;
         }
 
-        var existing = LoadEntries(stewardID).ToDictionary(e => e.Path, StringComparer.OrdinalIgnoreCase);
+        var loadedEntries = LoadEntries(stewardID);
+        var existing = loadedEntries.ToDictionary(e => e.Path, StringComparer.OrdinalIgnoreCase);
         // Nothing to write (the usual case) must not take the shared database's write lock.
         bool changed = existing.Values.Any(e => !current.ContainsKey(e.Path))
             || current.Any(pair => !existing.TryGetValue(pair.Key, out var known)
                 || known.Kind != pair.Value.kind || known.Size != pair.Value.size
                 || known.FileSystemModifiedUtc != pair.Value.modified);
-        if (!changed) return new StewardFileReconcileResult();
+        if (!changed)
+        {
+            unchangedEntries = loadedEntries;
+            return new StewardFileReconcileResult();
+        }
         int created = 0, modified = 0, deleted = 0;
         using var connection = OpenConnection();
         using var transaction = connection.BeginTransaction();
@@ -1346,13 +1387,21 @@ public sealed class StewardFileStore
             string path = Path.Combine(managed, "manifest.json");
             string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
             var entries = LoadEntries(stewardID).OrderBy(e => e.Path, StringComparer.OrdinalIgnoreCase).ToList();
-            File.WriteAllText(temp, JsonConvert.SerializeObject(new
+            // Streamed: as one string, the manifest of a few thousand files is several MB on every write.
+            var serializer = JsonSerializer.CreateDefault();
+            serializer.Formatting = Formatting.Indented;
+            try
             {
-                generatedUtc = UtcNow(),
-                note = "Derived metadata. Use Steward file tools/API to make managed changes.",
-                entries,
-            }, Formatting.Indented));
-            File.Move(temp, path, overwrite: true);
+                using (var writer = new StreamWriter(temp))
+                    serializer.Serialize(writer, new
+                    {
+                        generatedUtc = UtcNow(),
+                        note = "Derived metadata. Use Steward file tools/API to make managed changes.",
+                        entries,
+                    });
+                File.Move(temp, path, overwrite: true);
+            }
+            catch { TryDeleteFile(temp); throw; }
             currentManifests[stewardID] = true;
         }
         catch (Exception ex) { log($"Steward file manifest generation failed for {stewardID}: {ex.Message}"); }

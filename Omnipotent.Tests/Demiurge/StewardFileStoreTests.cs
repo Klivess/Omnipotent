@@ -1,5 +1,8 @@
+using System.Collections.Concurrent;
+using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
+using Newtonsoft.Json;
 using Omnipotent.Services.Demiurge;
 
 namespace Omnipotent.Tests.Demiurge;
@@ -175,6 +178,167 @@ public sealed class StewardFileStoreTests : IDisposable
         var secondAuditPage = store.ListAudit(StewardID, 3, firstAuditPage[^1].EventID);
         Assert.Equal(3, firstAuditPage.Count);
         Assert.DoesNotContain(secondAuditPage, later => firstAuditPage.Any(first => first.EventID == later.EventID));
+    }
+
+    private string Volume(params string[] parts) => Path.Combine([root, "volumes", StewardID, .. parts]);
+
+    private static string Row(StewardFileEntry e) => JsonConvert.SerializeObject(e);
+
+    [Fact]
+    public void LargeVolume_ReconcilesEveryFile_AndOutsideChangesShowInTheNextRead()
+    {
+        const int files = 700;
+        for (int i = 0; i < files; i++) File.WriteAllText(Volume("work", $"f{i:0000}.txt"), new string('x', i % 7));
+        Assert.Equal(files, store.Reconcile(StewardID).Created);
+
+        var audit = store.ListAudit(StewardID, 1000).Where(x => x.Operation == StewardFileOperation.ReconcileCreate)
+            .OrderBy(x => x.EventID).Select(x => x.Path).ToList();
+        var onDisk = Directory.EnumerateFiles(Volume("work")).Select(x => "work/" + Path.GetFileName(x)).ToList();
+        Assert.Equal(onDisk, audit); // still recorded in the order of the walk
+
+        var whole = new StewardFileListRequest { Directory = "work", Recursive = true, Limit = 500 };
+        var page = store.List(StewardID, whole);
+        Assert.Equal(files, page.Total);
+        foreach (var entry in page.Entries)
+        {
+            var info = new FileInfo(Volume(entry.Path.Split('/')));
+            Assert.Equal(info.Length, entry.Size);
+            Assert.Equal(info.LastWriteTimeUtc, entry.FileSystemModifiedUtc);
+        }
+
+        File.WriteAllText(Volume("work", "f0003.txt"), "changed outside");
+        File.Delete(Volume("work", "f0004.txt"));
+        File.WriteAllText(Volume("work", "new.txt"), "new");
+        var after = store.List(StewardID, new StewardFileListRequest { Directory = "work", Recursive = true, Glob = "f000*", Limit = 500 });
+        Assert.Equal(15, after.Entries.Single(x => x.Path == "work/f0003.txt").Size);
+        Assert.DoesNotContain(after.Entries, x => x.Path == "work/f0004.txt");
+        Assert.NotNull(store.Stat(StewardID, "work/new.txt"));
+    }
+
+    [Fact]
+    public async Task ListingAfterAnUnchangedWalk_EqualsTheStoredEntries()
+    {
+        await store.WriteTextAsync(StewardID, "work/B.md", "b", klives);
+        await store.WriteTextAsync(StewardID, "work/a.md", "a", klives);
+        store.SetMetadata(StewardID, "work/a.md", true, "kept", klives);
+        store.Reconcile(StewardID);
+
+        var walked = store.List(StewardID, new StewardFileListRequest { Recursive = true, Limit = 500 });
+        var stored = store.List(StewardID, new StewardFileListRequest { Recursive = true, Limit = 500, Reconcile = false });
+        Assert.Equal(stored.Total, walked.Total);
+        Assert.Equal(stored.Entries.Select(Row), walked.Entries.Select(Row));
+
+        // The entries of the walk are not kept: a managed listing in between leaves nothing behind.
+        store.List(StewardID, new StewardFileListRequest { Directory = ".klive", Recursive = true });
+        Assert.Equal(stored.Entries.Select(Row),
+            store.List(StewardID, new StewardFileListRequest { Recursive = true, Limit = 500 }).Entries.Select(Row));
+    }
+
+    [Fact]
+    public async Task ReadsWaitingTogether_ShareOneWalk_ThatStartedAfterTheyAsked()
+    {
+        const BindingFlags hidden = BindingFlags.Instance | BindingFlags.NonPublic;
+        var ticket = typeof(StewardFileStore).GetField("walkTicket", hidden)!;
+        long Ticket() => (long)ticket.GetValue(store)!;
+        var gates = (ConcurrentDictionary<string, SemaphoreSlim>)typeof(StewardFileStore)
+            .GetField("operationGates", hidden)!.GetValue(store)!;
+        var gate = gates["steward:" + StewardID];
+        const int readers = 6;
+
+        await gate.WaitAsync();
+        long before = Ticket();
+        Task<StewardFileEntry?>[] reads;
+        try
+        {
+            File.WriteAllText(Volume("work", "outside.txt"), "x");
+            reads = Enumerable.Range(0, readers).Select(_ => Task.Factory.StartNew(
+                () => store.Stat(StewardID, "work/outside.txt"), TaskCreationOptions.LongRunning)).ToArray();
+            Assert.True(SpinWait.SpinUntil(() => Ticket() == before + readers, TimeSpan.FromSeconds(20)));
+        }
+        finally { gate.Release(); }
+
+        Assert.All(await Task.WhenAll(reads), x => Assert.NotNull(x));
+        Assert.Equal(before + readers + 1, Ticket()); // each arrival, and one walk
+
+        // A read that arrives later walks again.
+        File.WriteAllText(Volume("work", "later.txt"), "x");
+        Assert.NotNull(store.Stat(StewardID, "work/later.txt"));
+        Assert.Equal(before + readers + 3, Ticket());
+    }
+
+    [Fact]
+    public async Task ConcurrentReadsAndWrites_EachSeeWhatWasThereWhenTheyAsked()
+    {
+        await Task.WhenAll(Enumerable.Range(0, 6).Select(worker => Task.Factory.StartNew(() =>
+        {
+            for (int i = 0; i < 12; i++)
+            {
+                string name = $"w{worker}-{i}.txt";
+                if (worker % 3 == 0) store.WriteTextAsync(StewardID, "work/" + name, "managed", klives).GetAwaiter().GetResult();
+                else File.WriteAllText(Volume("work", name), "outside");
+                Assert.NotNull(store.Stat(StewardID, "work/" + name));
+                Assert.Contains(store.List(StewardID, new StewardFileListRequest { Directory = "work", Limit = 500 }).Entries,
+                    x => x.Path == "work/" + name);
+                File.Delete(Volume("work", name));
+                Assert.Null(store.Stat(StewardID, "work/" + name));
+            }
+        }, TaskCreationOptions.LongRunning)));
+    }
+
+    [Fact]
+    public async Task Manifest_IsTheSameDocumentAsBefore()
+    {
+        await store.WriteTextAsync(StewardID, "work/naïve \u2028 name.md", "é", klives);
+        string path = Volume(".klive", "manifest.json");
+        var entries = store.List(StewardID, new StewardFileListRequest { Recursive = true, Limit = 500, Reconcile = false }).Entries
+            .OrderBy(e => e.Path, StringComparer.OrdinalIgnoreCase).ToList();
+        string expected = JsonConvert.SerializeObject(new
+        {
+            generatedUtc = clock.GetUtcNow().UtcDateTime,
+            note = "Derived metadata. Use Steward file tools/API to make managed changes.",
+            entries,
+        }, Formatting.Indented);
+        Assert.Equal(new UTF8Encoding(false).GetBytes(expected), File.ReadAllBytes(path));
+        Assert.Empty(Directory.GetFiles(Volume(".klive"), "*.tmp"));
+    }
+
+    [Fact]
+    public void EntryThatVanishesBetweenBeingListedAndRead_IsAbsent()
+    {
+        string directory = Volume("work", "short-lived");
+        string file = Volume("work", "short-lived.txt");
+        Directory.CreateDirectory(directory);
+        File.WriteAllText(file, "abc");
+        Assert.Equal((StewardFileKind.Directory, 0L, Directory.GetLastWriteTimeUtc(directory)),
+            StewardFileStore.ReadState(directory, directory: true)!.Value);
+        Assert.Equal((StewardFileKind.File, 3L, File.GetLastWriteTimeUtc(file)),
+            StewardFileStore.ReadState(file, directory: false)!.Value);
+
+        Directory.Delete(directory);
+        File.Delete(file);
+        Assert.Null(StewardFileStore.ReadState(directory, directory: true));
+        Assert.Null(StewardFileStore.ReadState(file, directory: false));
+        Assert.Null(StewardFileStore.ReadState(Path.Combine(directory, "child"), directory: true));
+    }
+
+    [Fact]
+    public async Task FailedManifestWrite_LeavesThePreviousManifest_AndTheNextReconcileCatchesUp()
+    {
+        await store.WriteTextAsync(StewardID, "work/first.md", "1", klives);
+        string manifest = Volume(".klive", "manifest.json");
+        byte[] before = File.ReadAllBytes(manifest);
+
+        // Readable by others but not replaceable, as when a container or a scanner has it open.
+        using (new FileStream(manifest, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            await store.WriteTextAsync(StewardID, "work/second.md", "2", klives);
+            Assert.Equal(before, File.ReadAllBytes(manifest));
+            Assert.Empty(Directory.GetFiles(Volume(".klive"), "*.tmp"));
+        }
+
+        Assert.Equal("2", await store.ReadTextAsync(StewardID, "work/second.md"));
+        store.Reconcile(StewardID);
+        Assert.Contains("work/second.md", File.ReadAllText(manifest));
     }
 
     [Fact]

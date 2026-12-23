@@ -368,8 +368,32 @@ namespace Omnipotent.Services.Demiurge
             return byID.Values.ToList();
         }
 
-        private ArtifactRecord? FindDegradedLocked(string stewardID, string artifactID) =>
-            ReadDegradedLocked(stewardID).FirstOrDefault(a => a.ArtifactID == artifactID);
+        /// <summary>The last degraded record for one artifact. Only lines that hold the ID are parsed: the
+        /// file keeps every artifact the Steward ever had.</summary>
+        private ArtifactRecord? FindDegradedLocked(string stewardID, string artifactID)
+        {
+            // Letters and digits appear in JSON as they are; any other ID could be stored escaped.
+            if (string.IsNullOrEmpty(artifactID) || !artifactID.All(char.IsAsciiLetterOrDigit))
+                return ReadDegradedLocked(stewardID).FirstOrDefault(a => a.ArtifactID == artifactID);
+            string? text = ReadWithRetry(DegradedPath(stewardID));
+            if (text == null) return null;
+            ArtifactRecord? found = null;
+            int at = text.IndexOf(artifactID, StringComparison.Ordinal);
+            while (at >= 0)
+            {
+                int start = text.LastIndexOf('\n', at) + 1;
+                int end = text.IndexOf('\n', at);
+                if (end < 0) end = text.Length;
+                try
+                {
+                    var record = JsonConvert.DeserializeObject<ArtifactRecord>(text[start..end]);
+                    if (record?.ArtifactID == artifactID) found = record;
+                }
+                catch (JsonException) { }
+                at = text.IndexOf(artifactID, end, StringComparison.Ordinal);
+            }
+            return found;
+        }
 
         private void AppendDegradedLocked(string stewardID, IEnumerable<ArtifactRecord> records) =>
             // The leading newline keeps a torn earlier append from swallowing the first record; readers skip blanks.

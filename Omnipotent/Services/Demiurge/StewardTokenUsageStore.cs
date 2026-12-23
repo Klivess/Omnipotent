@@ -206,6 +206,48 @@ public sealed class StewardTokenUsageStore
         lock (LockFor(stewardID)) return GetLastSequenceLocked(stewardID);
     }
 
+    /// <summary>Off: bounded ranges read the whole journal again (setting Demiurge_UsageTimeIndexEnabled).</summary>
+    public bool TimeIndexEnabled { get; set; } = true;
+
+    /// <summary>Told when the six-hourly check finds that a time index had drifted from its journal.</summary>
+    public Action<string>? OnIndexMismatch { get; set; }
+    private void IndexMismatch(string message) => (OnIndexMismatch ?? log)("Steward token usage: " + message);
+
+    private readonly ConcurrentDictionary<string, JsonlTimeIndex> timeIndexes = new(StringComparer.Ordinal);
+    private long rangeBytesRead;
+
+    /// <summary>Test-only: journal bytes read to answer bounded ranges.</summary>
+    internal long RangeBytesRead => Interlocked.Read(ref rangeBytesRead);
+
+    /// <summary>OccurredAt is among the first fields written, so the rest of the record is not read for it. A line that
+    /// turns out to be broken further on only widens its stretch; the records themselves are checked when read.</summary>
+    private static DateTime? TimeOf(ReadOnlySpan<byte> line)
+    {
+        try
+        {
+            var reader = new System.Text.Json.Utf8JsonReader(line, isFinalBlock: false, default);
+            if (reader.Read() && reader.TokenType == System.Text.Json.JsonTokenType.StartObject)
+                while (reader.Read() && reader.TokenType == System.Text.Json.JsonTokenType.PropertyName)
+                {
+                    bool wanted = reader.ValueTextEquals("OccurredAt"u8);
+                    if (!reader.Read() || reader.TokenType is System.Text.Json.JsonTokenType.StartObject or System.Text.Json.JsonTokenType.StartArray) break;
+                    if (!wanted) continue;
+                    if (reader.TokenType == System.Text.Json.JsonTokenType.String && reader.TryGetDateTime(out DateTime at)) return NormalizeUtc(at);
+                    break;
+                }
+        }
+        catch (Exception ex) when (ex is System.Text.Json.JsonException or InvalidOperationException) { } // broken text or a broken escape
+        return Parse(line) is { } record ? NormalizeUtc(record.OccurredAt) : null;
+    }
+
+    private static StewardTokenUsageRecord? Parse(ReadOnlySpan<byte> line)
+    {
+        string json = System.Text.Encoding.UTF8.GetString(line);
+        if (string.IsNullOrWhiteSpace(json)) return null;
+        try { return JsonConvert.DeserializeObject<StewardTokenUsageRecord>(json); }
+        catch { return null; }
+    }
+
     public IEnumerable<StewardTokenUsageRecord> EnumerateRange(
         string stewardID,
         DateTime? fromUtc,
@@ -216,6 +258,28 @@ public sealed class StewardTokenUsageStore
         if (!File.Exists(path)) yield break;
         DateTime? from = fromUtc?.ToUniversalTime();
         DateTime? to = toUtc?.ToUniversalTime();
+
+        // A bounded range reads only the stretches of the journal that can hold it. Unbounded reads
+        // (the budget ledger's) go straight to the file below.
+        if (TimeIndexEnabled && (from.HasValue || to.HasValue) && !JsonlTimeIndex.IsWhole(path, from, to, DateTime.UtcNow, line => TimeOf(line)))
+        {
+            var index = timeIndexes.GetOrAdd(stewardID, _ => new JsonlTimeIndex(path, line => TimeOf(line), onMismatch: IndexMismatch));
+            foreach (var (start, end) in index.Find(from, to))
+            {
+                var found = new List<StewardTokenUsageRecord>();
+                StewardEventLogStore.ScanLines(path, start, end, (line, offset) => JsonlTimeIndex.EachRecord(line, offset, (bytes, _) =>
+                {
+                    if (Parse(bytes) is not { } record) return;
+                    DateTime at = NormalizeUtc(record.OccurredAt);
+                    if (from.HasValue && at < from.Value || to.HasValue && at > to.Value) return;
+                    record.OccurredAt = at;
+                    found.Add(record);
+                }));
+                Interlocked.Add(ref rangeBytesRead, end - start);
+                foreach (var record in found) yield return record;
+            }
+            yield break;
+        }
 
         using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
         using var sr = new StreamReader(fs);

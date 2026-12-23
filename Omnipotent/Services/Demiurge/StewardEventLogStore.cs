@@ -260,6 +260,8 @@ namespace Omnipotent.Services.Demiurge
         /// Unlike <see cref="ReadSince"/> this is uncapped and reads the append-only file directly
         /// (FileShare.ReadWrite, no append lock held) so a large export never stalls the fleet's
         /// concurrent event writes; a partially written trailing line is skipped rather than throwing.
+        /// A bounded range reads only the stretches of the log that hold events of it, one stretch at
+        /// a time, then whatever was appended meanwhile.
         /// </summary>
         public IEnumerable<StewardEvent> EnumerateRange(string stewardID, DateTime? fromUtc, DateTime? toUtc)
         {
@@ -269,6 +271,30 @@ namespace Omnipotent.Services.Demiurge
             DateTime? from = fromUtc?.ToUniversalTime();
             DateTime? to = toUtc?.ToUniversalTime();
             using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            if ((from.HasValue || to.HasValue)
+                && !JsonlTimeIndex.IsWhole(path, from, to, UtcNow(), line => TryReadEnvelope(line, out DateTime at, out string? _) ? at : null))
+            {
+                DateTime first = from ?? DateTime.MinValue, last = to ?? DateTime.MaxValue;
+                long done = 0;
+                foreach (var block in TimeBlocks(stewardID, path))
+                {
+                    done = block.End;
+                    if (block.MaxUtc < first || block.MinUtc > last) continue;
+                    bool whole = block.MinUtc >= first && block.MaxUtc <= last;
+                    var found = new List<StewardEvent>();
+                    ScanLines(path, block.Start, block.End, (line, offset) => JsonlTimeIndex.EachRecord(line, offset, (bytes, _) =>
+                    {
+                        if (!whole && TryReadEnvelope(bytes, out DateTime at, out string? _) && (at < first || at > last)) return;
+                        var evt = ParseLine(bytes);
+                        if (evt == null) return;
+                        DateTime timestamp = evt.Timestamp.ToUniversalTime();
+                        if (timestamp >= first && timestamp <= last) found.Add(evt);
+                    }));
+                    Interlocked.Add(ref analyticsBytesRead, block.End - block.Start);
+                    foreach (var evt in found) yield return evt;
+                }
+                fs.Seek(done, SeekOrigin.Begin);
+            }
             using var sr = new StreamReader(fs);
             string? line;
             while ((line = sr.ReadLine()) != null)
@@ -282,6 +308,29 @@ namespace Omnipotent.Services.Demiurge
                 if (to.HasValue && ts > to.Value) continue;
                 yield return e;
             }
+        }
+
+        /// <summary>
+        /// Every event of the given wakes, in log order, from one read of the whole log that parses only
+        /// the lines naming one of them. An ID is searched for as Append writes it, quoted and escaped.
+        /// </summary>
+        internal List<StewardEvent> ReadWakes(string stewardID, IReadOnlySet<string> wakeIDs)
+        {
+            CacheDeps.NoteRead(CacheKey(stewardID));
+            var needles = wakeIDs.Select(id => System.Text.Encoding.UTF8.GetBytes(JsonConvert.ToString(id))).ToArray();
+            var found = new List<StewardEvent>();
+            string path = LogPath(stewardID);
+            ScanLines(path, 0, FileLength(path), (whole, offset) => JsonlTimeIndex.EachRecord(whole, offset, (line, _) =>
+            {
+                foreach (var needle in needles)
+                {
+                    if (line.IndexOf(needle) < 0) continue;
+                    var e = ParseLine(line);
+                    if (e?.WakeID != null && wakeIDs.Contains(e.WakeID)) found.Add(e);
+                    return;
+                }
+            }));
+            return found;
         }
 
         /// <summary>
@@ -331,16 +380,24 @@ namespace Omnipotent.Services.Demiurge
         /// to be in order) and the lifecycle transitions in it. Never changed once in the index.</summary>
         private sealed record TimeBlock(long Start, long End, DateTime MinUtc, DateTime MaxUtc, IReadOnlyList<StewardEvent> Lifecycle);
 
+        /// <summary>The clock the time index ages by; replaced in tests.</summary>
+        internal Func<DateTime> UtcNow { get; set; } = () => DateTime.UtcNow;
+
         private sealed class TimeIndex
         {
+            public DateTime BuiltUtc;
             public readonly List<TimeBlock> Blocks = new();
             public long End;
+            /// <summary>The file's write time at End, and the first bytes of the last block (a record's
+            /// sequence and event ID): how a log changed by anything but an append is noticed.</summary>
+            public DateTime WrittenUtc;
+            public byte[] Anchor = [];
         }
 
         private readonly ConcurrentDictionary<string, TimeIndex> timeIndexes = new(StringComparer.Ordinal);
         private const int TimeBlockBytes = 256 * 1024;
 
-        /// <summary>Test-only counters: log bytes read to index them, and to answer analytics reads.</summary>
+        /// <summary>Test-only counters: log bytes read to index them, and to answer analytics and bounded range reads.</summary>
         internal long TimeIndexBytesRead => timeIndexBytesRead;
         internal long AnalyticsBytesRead => analyticsBytesRead;
         private long timeIndexBytesRead;
@@ -357,11 +414,22 @@ namespace Omnipotent.Services.Demiurge
             lock (index)
             {
                 long end;
-                lock (LockFor(stewardID)) end = FileLength(path);
-                if (end < index.End) // replaced by a shorter file
+                DateTime written;
+                lock (LockFor(stewardID))
+                {
+                    end = FileLength(path);
+                    written = File.GetLastWriteTimeUtc(path);
+                }
+                DateTime now = UtcNow();
+                if (now - index.BuiltUtc >= JsonlTimeIndex.MaxAge || now < index.BuiltUtc // whatever the checks below cannot see
+                    || end < index.End // replaced by a shorter file, or by another one, or edited in place
+                    || (end == index.End
+                        ? written != index.WrittenUtc
+                        : index.End > 0 && !ReadAt(path, index.Blocks[^1].Start, index.Anchor.Length).AsSpan().SequenceEqual(index.Anchor)))
                 {
                     index.Blocks.Clear();
                     index.End = 0;
+                    index.BuiltUtc = now;
                 }
                 if (end == index.End) return index.Blocks.ToArray();
 
@@ -377,7 +445,7 @@ namespace Omnipotent.Services.Demiurge
                     (start, min, max) = (open.Start, open.MinUtc, open.MaxUtc);
                     lifecycle.AddRange(open.Lifecycle);
                 }
-                ScanLines(path, index.End, end, (bytes, offset) =>
+                ScanLines(path, index.End, end, (line, lineOffset) => JsonlTimeIndex.EachRecord(line, lineOffset, (bytes, offset) =>
                 {
                     if (offset - start >= TimeBlockBytes)
                     {
@@ -399,14 +467,26 @@ namespace Omnipotent.Services.Demiurge
                     }
                     if (timestamp < min) min = timestamp;
                     if (timestamp > max) max = timestamp;
-                });
+                }));
                 added.Add(new TimeBlock(start, end, min, max, lifecycle));
+                byte[] anchor = ReadAt(path, start, (int)Math.Min(128, end - start));
                 Interlocked.Add(ref timeIndexBytesRead, end - index.End);
                 if (reopened) index.Blocks.RemoveAt(index.Blocks.Count - 1);
                 index.Blocks.AddRange(added);
                 index.End = end;
+                index.WrittenUtc = written;
+                index.Anchor = anchor;
                 return index.Blocks.ToArray();
             }
+        }
+
+        private static byte[] ReadAt(string path, long offset, int count)
+        {
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, bufferSize: 1);
+            fs.Seek(offset, SeekOrigin.Begin);
+            var bytes = new byte[count];
+            int read = fs.ReadAtLeast(bytes, count, throwOnEndOfStream: false);
+            return read == count ? bytes : bytes[..read];
         }
 
         /// <summary>The envelope from the front of a record: Timestamp and Type are written before the
@@ -673,9 +753,9 @@ namespace Omnipotent.Services.Demiurge
             }
         }
 
-        private delegate void LineHandler(ReadOnlySpan<byte> line, long offset);
+        internal delegate void LineHandler(ReadOnlySpan<byte> line, long offset);
 
-        private static long FileLength(string path)
+        internal static long FileLength(string path)
         {
             var info = new FileInfo(path);
             return info.Exists ? info.Length : 0;
@@ -683,7 +763,7 @@ namespace Omnipotent.Services.Demiurge
 
         /// <summary>Calls <paramref name="onLine"/> for every line in [start, end) with the line's
         /// byte offset. Chunked: this can walk a log of hundreds of MB.</summary>
-        private static void ScanLines(string path, long start, long end, LineHandler onLine)
+        internal static void ScanLines(string path, long start, long end, LineHandler onLine)
         {
             if (end <= start || !File.Exists(path)) return;
             using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite,

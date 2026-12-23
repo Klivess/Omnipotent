@@ -71,10 +71,8 @@ public sealed class StewardOverviewMaterializer
                 {
                     // Existing overview logic can still queue historical builds, but it is never
                     // called by a request. Later passes publish the completed historical joins.
-                    string json = DemiurgeRoutes.Json(overview.Get(range, pass));
-                    var parsed = JObject.Parse(json);
-                    if (!TryReadLiveAt(parsed, out DateTime liveAt))
-                        throw new InvalidDataException("Overview response has no liveAt timestamp.");
+                    var snapshot = overview.Get(range, pass);
+                    string json = DemiurgeRoutes.Json(snapshot);
                     Directory.CreateDirectory(directory);
                     string path = PathFor(range);
                     string temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
@@ -87,7 +85,7 @@ public sealed class StewardOverviewMaterializer
                     {
                         try { if (File.Exists(temporary)) File.Delete(temporary); } catch { }
                     }
-                    responses[range] = new Response(json, liveAt);
+                    responses[range] = new Response(json, snapshot.LiveAt);
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
                 catch (Exception ex) { log($"Demiurge overview snapshot {range} could not refresh: {ex.Message}"); }
