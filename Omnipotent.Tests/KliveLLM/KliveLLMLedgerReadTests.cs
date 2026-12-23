@@ -13,7 +13,8 @@ using LlmService = Omnipotent.Services.KliveLLM.KliveLLM;
 
 namespace Omnipotent.Tests.KliveLLM
 {
-    /// <summary>The ledger's faster reads answer exactly as reading the rows themselves does: router uptime from router_hours.</summary>
+    /// <summary>The ledger's faster reads answer exactly as reading the rows themselves does: router uptime from router_hours,
+    /// and a lane's or the failed calls through their own indexes.</summary>
     public sealed class KliveLLMLedgerReadTests : IDisposable
     {
         private const long Hour = 3_600_000, Day = 24 * Hour;
@@ -277,6 +278,132 @@ namespace Omnipotent.Tests.KliveLLM
             var whole = LlmAggregate.FromBytes(agg.ToBytes());
             Assert.Equal((whole.Calls, whole.TotalTokens), LlmAggregate.CallsAndTokens(agg.ToBytes()));
             Assert.Equal((0L, 0L), LlmAggregate.CallsAndTokens(Array.Empty<byte>()));
+        }
+
+        // ── the calls list ──
+
+        private static readonly (string Service, string Lane)[] Lanes = { ("A", "busy"), ("A", "quiet"), ("B", "busy"), ("B", "x/y"), ("B/x", "y"), ("C", "") };
+
+        private List<LlmCallRecord> Calls(int count, long firstId, long from, long to)
+            => Enumerable.Range(0, count).Select(i =>
+            {
+                var (service, lane) = random.Next(100) < 80 ? Lanes[0] : Lanes[random.Next(Lanes.Length)];
+                string outcome = random.Next(20) == 0 ? LlmOutcome.All[random.Next(1, LlmOutcome.All.Length)] : LlmOutcome.Ok;
+                // Whole minutes, so many calls end at the same time and only the id orders them.
+                long ended = LlmTiers.Align(from + random.NextInt64(to - from), LlmTier.M1);
+                return new LlmCallRecord
+                {
+                    // Calls made without the ledger have ids below zero.
+                    Id = i % 50 == 0 ? -(firstId + i) : firstId + i,
+                    Service = service, Lane = lane, Router = random.Next(10) == 0 ? "alpha" : "airouter", Kind = "tool", Outcome = outcome, StartedMs = ended - 500, EndedMs = ended,
+                    Attempts = 1, TotalMs = random.Next(1, 50), PromptTokens = random.Next(100),
+                    AttemptLog = new() { new("airouter", outcome, 200, 0, 5) },
+                };
+            }).ToList();
+
+        private static void WriteCalls(LlmTelemetryDb db, List<LlmCallRecord> calls)
+        {
+            var batch = new LlmTelemetryDb.Batch();
+            batch.Calls.AddRange(calls);
+            db.Write(batch);
+        }
+
+        /// <summary>Every combination of the filters the page sends, each read to its end a page at a time.</summary>
+        private static List<string> EveryList(LlmTelemetryDb db, long from, long to)
+        {
+            var lists = new List<string>();
+            foreach (string sort in new[] { "newest", "oldest", "slowest" })
+                foreach (string[]? lanes in new[] { null, new[] { "A/busy" }, new[] { "A/quiet" }, new[] { "B/x/y" }, new[] { "C/" }, new[] { "none" }, new[] { "no/lane" }, new[] { "A/quiet", "B/busy" } })
+                    foreach (bool failed in new[] { false, true })
+                        foreach (var (services, routers) in new (string[]?, string[]?)[] { (null, null), (new[] { "A" }, null), (null, new[] { "alpha" }) })
+                        {
+                            var filter = new LlmCallFilter { FromMs = from, ToMs = to, Lanes = lanes, FailedOnly = failed, Services = services, Routers = routers, Sort = sort, Limit = 400 };
+                            while (true)
+                            {
+                                var page = db.QueryCalls(filter, out _);
+                                lists.Add(JsonConvert.SerializeObject(page));
+                                if (page.Count < filter.Limit) break;
+                                (filter.BeforeMs, filter.BeforeId, filter.Offset) = (page[^1].EndedMs, page[^1].Id, filter.Offset + page.Count);
+                            }
+                        }
+            return lists;
+        }
+
+        [Fact]
+        public void CallLists_AreTheSame_WithAndWithoutTheirIndexes()
+        {
+            var db = NewDb();
+            long to = NowMs, from = to - Day;
+            WriteCalls(db, Calls(2_000, 1, from, to));
+            var before = EveryList(db, from + Hour, to - Hour);
+            Assert.Equal(2, db.BuildCallIndexes(TimeSpan.FromMinutes(1), CancellationToken.None).Count);
+            Assert.Equal(before, EveryList(db, from + Hour, to - Hour));
+            Assert.Empty(db.BuildCallIndexes(TimeSpan.FromMinutes(1), CancellationToken.None));
+
+            // The next read holds what was just written, and what was pruned is gone from it.
+            var failed = Calls(1, 90_000, from, to)[0];
+            (failed.Service, failed.Lane, failed.Outcome, failed.EndedMs) = ("A", "quiet", LlmOutcome.Timeout, to + 1);
+            WriteCalls(db, new List<LlmCallRecord> { failed });
+            var newest = new LlmCallFilter { FromMs = from, Lanes = new[] { "A/quiet" }, FailedOnly = true, Limit = 1 };
+            Assert.Equal(failed.Id, db.QueryCalls(newest, out _).Single().Id);
+            db.Prune("calls", "ended_ms", to + 2);
+            Assert.Empty(db.QueryCalls(newest, out _));
+
+            // An index somebody dropped is not asked for.
+            Sql(db, "DROP INDEX ix_calls_failed; DROP INDEX ix_calls_lane;");
+            Assert.Empty(db.QueryCalls(newest, out _));
+        }
+
+        [Fact]
+        public void AListWithoutAttempts_DiffersInNothingElse()
+        {
+            var db = NewDb();
+            WriteCalls(db, Calls(300, 1, NowMs - Day, NowMs));
+            var with = db.QueryCalls(new LlmCallFilter { Limit = 300 }, out _);
+            var without = db.QueryCalls(new LlmCallFilter { Limit = 300, WithAttemptLog = false }, out _);
+            Assert.All(with, c => Assert.NotNull(c.AttemptLog));
+            Assert.All(without, c => Assert.Null(c.AttemptLog));
+            foreach (var call in with) call.AttemptLog = null;
+            Assert.Equal(JsonConvert.SerializeObject(with), JsonConvert.SerializeObject(without));
+        }
+
+        [Fact]
+        public async Task CallsRecordedWhileTheIndexesAreBuilt_AreAllThere_AndABuildCutShortLeavesNothing()
+        {
+            var db = NewDb();
+            long to = NowMs, from = to - Day;
+            WriteCalls(db, Calls(2_000, 1, from, to));
+
+            // Too long a hold is undone. (On a fast machine it may be over before the limit is noticed.)
+            var cut = Record.Exception(() => db.BuildCallIndexes(TimeSpan.Zero, CancellationToken.None));
+            if (cut != null) Assert.IsType<SqliteException>(cut);
+            Assert.Equal(1, db.WriteLock.CurrentCount);
+            Assert.ThrowsAny<OperationCanceledException>(() => { Sql(db, "DROP INDEX IF EXISTS ix_calls_lane;"); db.BuildCallIndexes(TimeSpan.FromMinutes(1), new CancellationToken(true)); });
+
+            var batches = Enumerable.Range(0, 40).Select(i => Calls(25, 20_000 + i * 25, from, to)).ToList();
+            var writes = Task.Run(() => { foreach (var batch in batches) WriteCalls(db, batch); });
+            db.BuildCallIndexes(TimeSpan.FromMinutes(1), CancellationToken.None);
+            await writes;
+            var indexed = EveryList(db, from, to);
+            Sql(db, "DROP INDEX ix_calls_failed; DROP INDEX ix_calls_lane;");
+            Assert.Equal(EveryList(db, from, to), indexed);
+            Assert.Equal(3_000, Count(db, "SELECT COUNT(*) FROM calls;"));
+        }
+
+        [Fact]
+        public async Task TheLedgersStart_BuildsTheIndexes()
+        {
+            await using var ledger = new LlmTelemetry(new LlmTelemetryDb(DbPath), new LlmTelemetryOptions { FlushInterval = TimeSpan.FromMilliseconds(40) });
+            ledger.Start();
+            await Until(() => Count(ledger.Db, "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('ix_calls_lane', 'ix_calls_failed');") == 2);
+        }
+
+        private static long Count(LlmTelemetryDb db, string sql)
+        {
+            using var conn = db.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = sql;
+            return (long)cmd.ExecuteScalar()!;
         }
     }
 }

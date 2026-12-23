@@ -629,7 +629,8 @@ namespace Omnipotent.Services.KliveLLM
         private static LlmCallFilter CallFilter(NameValueCollection p, LlmTelemetry ledger)
         {
             long now = Now();
-            var filter = new LlmCallFilter();
+            // For the calls list and the CSV; one call's page reads its attempts itself.
+            var filter = new LlmCallFilter { WithAttemptLog = false };
             string? from = p["from"], to = p["to"];
             if (!string.IsNullOrWhiteSpace(from) && long.TryParse(from, out long f)) filter.FromMs = f;
             else if (!string.IsNullOrWhiteSpace(from) && DateTimeOffset.TryParse(from, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var fd)) filter.FromMs = fd.ToUnixTimeMilliseconds();

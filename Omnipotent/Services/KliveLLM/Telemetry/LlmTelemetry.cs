@@ -140,8 +140,16 @@ namespace Omnipotent.Services.KliveLLM.Telemetry
         private void BuildDerived(bool fillRouterHours)
         {
             try { if (fillRouterHours) Db.FillRouterHours(stop.Token); }
-            catch (Exception) when (stop.IsCancellationRequested) { }
+            catch (Exception) when (stop.IsCancellationRequested) { return; }
             catch (Exception ex) { log($"KliveLLM ledger: router_hours could not be filled ({ex.Message}); router uptime is read from the full hours."); }
+            // Recording goes on meanwhile: calls queue in memory while a build holds the write lock. A stop interrupts it.
+            try
+            {
+                foreach (var (index, held) in Db.BuildCallIndexes(TimeSpan.FromSeconds(20), stop.Token))
+                    log($"KliveLLM ledger: {index} was built; writes waited {held.TotalMilliseconds:N0} ms.");
+            }
+            catch (Exception) when (stop.IsCancellationRequested) { }
+            catch (Exception ex) { log($"KliveLLM ledger: the indexes for a lane's and the failed calls could not be built ({ex.Message}); those lists walk the whole window until the next start."); }
         }
 
         // ── the request path ──

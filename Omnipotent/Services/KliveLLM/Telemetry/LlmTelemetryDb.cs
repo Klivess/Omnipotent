@@ -58,6 +58,8 @@ namespace Omnipotent.Services.KliveLLM.Telemetry
         public bool FailedOnly;
         public bool FallbackOnly;
         public bool ContentOnly;
+        /// <summary>False leaves <see cref="LlmCallRecord.AttemptLog"/> out: a list does not show it.</summary>
+        public bool WithAttemptLog = true;
         public long? MinTotalMs;
         /// <summary>newest, oldest, slowest, largest, costliest or ttft.</summary>
         public string Sort = "newest";
@@ -775,6 +777,75 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         /// <summary>The longest window a sort other than newest/oldest may cover: it reads every row in range.</summary>
         public const long MaxSortedWindowMs = 31L * 86_400_000;
 
+        /// <summary>What <see cref="LlmCallFilter.FailedOnly"/> asks. ix_calls_failed holds the rows it is true for, and SQLite uses that index only
+        /// for a query with the same condition.</summary>
+        private const string FailedCondition = "outcome NOT IN ('ok', 'cancelled')";
+
+        /// <summary>
+        /// Indexes for one lane's calls and for the failed ones, which are otherwise looked for among every call in the
+        /// window. The failed one also holds the columns that narrow failures down, so a lane's or router's few are found
+        /// in the index alone. They are not in the schema: on a long ledger they are built beside the running writer.
+        /// </summary>
+        private static readonly (string Name, string Sql)[] CallIndexes =
+        {
+            ("ix_calls_lane", "CREATE INDEX IF NOT EXISTS ix_calls_lane ON calls(service, lane, ended_ms, id);"),
+            ("ix_calls_failed", $"CREATE INDEX IF NOT EXISTS ix_calls_failed ON calls(ended_ms, id, service, lane, router) WHERE {FailedCondition};"),
+        };
+
+        private static bool HasIndex(SqliteConnection conn, string name)
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = $n;";
+            cmd.Parameters.AddWithValue("$n", name);
+            return cmd.ExecuteScalar() != null;
+        }
+
+        /// <summary>
+        /// Builds the <see cref="CallIndexes"/> that are missing. A build reads every call and nothing can be written
+        /// meanwhile, so the calls are first read without any lock, a few at a time: the build then finds them in the
+        /// system's file cache rather than on the disk. One that still takes longer than <paramref name="longestHold"/>
+        /// is undone and left for the next start; the calls recorded meanwhile wait in the queue. Returns what was built,
+        /// and how long each kept writers waiting.
+        /// </summary>
+        public List<(string Index, TimeSpan Held)> BuildCallIndexes(TimeSpan longestHold, CancellationToken ct)
+        {
+            var built = new List<(string, TimeSpan)>();
+            var missing = new List<(string Name, string Sql)>();
+            using (var conn = Open())
+                foreach (var index in CallIndexes)
+                    if (!HasIndex(conn, index.Name)) missing.Add(index);
+            if (missing.Count == 0) return built;
+
+            for (object last = long.MinValue; last is long;)
+            {
+                ct.ThrowIfCancellationRequested();
+                using var conn = Open();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = "SELECT MAX(id), SUM(LENGTH(outcome)) FROM (SELECT id, outcome FROM calls NOT INDEXED WHERE id > $last ORDER BY id LIMIT 5000);";
+                cmd.Parameters.AddWithValue("$last", last);
+                last = cmd.ExecuteScalar() ?? DBNull.Value;
+            }
+
+            foreach (var (name, sql) in missing)
+            {
+                WriteLock.Wait(ct);
+                try
+                {
+                    using var conn = Open();
+                    using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    limit.CancelAfter(longestHold);
+                    using var deadline = KliveRAG.KliveRAGDb.BindDeadline(conn, limit.Token);
+                    using var cmd = conn.CreateCommand();
+                    cmd.CommandText = sql;
+                    var held = System.Diagnostics.Stopwatch.StartNew();
+                    cmd.ExecuteNonQuery();
+                    built.Add((name, held.Elapsed));
+                }
+                finally { WriteLock.Release(); }
+            }
+            return built;
+        }
+
         public List<LlmCallRecord> QueryCalls(LlmCallFilter f, out bool capped)
         {
             capped = false;
@@ -797,6 +868,18 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             else if (!string.IsNullOrWhiteSpace(f.Subject)) { index = "ix_calls_subject"; where.Append(" AND subject = $subject"); cmd.Parameters.AddWithValue("$subject", f.Subject); }
             else if (f.Services is { Length: 1 }) index = "ix_calls_service";
             else if (f.Routers is { Length: 1 }) index = "ix_calls_router";
+            if (index is not ("ix_calls_session" or "ix_calls_subject"))
+            {
+                // Every condition below still applies; these only decide which rows are looked at.
+                if (f.FailedOnly && HasIndex(conn, "ix_calls_failed")) index = "ix_calls_failed";
+                else if (f.Lanes is { Length: 1 } && f.Lanes[0]?.Split('/') is { Length: 2 } lane && HasIndex(conn, "ix_calls_lane"))
+                {
+                    index = "ix_calls_lane";
+                    where.Append(" AND service = $lservice AND lane = $llane");
+                    cmd.Parameters.AddWithValue("$lservice", lane[0]);
+                    cmd.Parameters.AddWithValue("$llane", lane[1]);
+                }
+            }
             if (!string.IsNullOrWhiteSpace(f.Session) && !string.IsNullOrWhiteSpace(f.Subject)) { where.Append(" AND subject = $subject"); cmd.Parameters.AddWithValue("$subject", f.Subject); }
 
             int n = 0;
@@ -813,7 +896,7 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             In("model", f.Models);
             In("outcome", f.Outcomes);
             In("kind", f.Kinds);
-            if (f.FailedOnly) where.Append(" AND outcome NOT IN ('ok', 'cancelled')");
+            if (f.FailedOnly) where.Append($" AND {FailedCondition}");
             if (f.FallbackOnly) where.Append($" AND (flags & {(int)LlmCallFlags.Fallback}) <> 0");
             if (f.ContentOnly) where.Append($" AND (flags & {(int)LlmCallFlags.ContentKept}) <> 0");
             if (f.MinTotalMs is > 0) { where.Append(" AND total_ms >= $min"); cmd.Parameters.AddWithValue("$min", f.MinTotalMs.Value); }
@@ -837,7 +920,8 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             // The service/router indexes lead with that column; give SQLite the equality so it can seek.
             if (index == "ix_calls_service") { where.Append(" AND service = $only"); cmd.Parameters.AddWithValue("$only", f.Services![0]); }
             if (index == "ix_calls_router") { where.Append(" AND router = $only"); cmd.Parameters.AddWithValue("$only", f.Routers![0]); }
-            cmd.CommandText = $"SELECT {CallColumns} FROM calls INDEXED BY {index} WHERE {where} ORDER BY {order} LIMIT $limit OFFSET $offset;";
+            string columns = f.WithAttemptLog ? CallColumns : CallColumns.Replace(", attempt_log", ", NULL");
+            cmd.CommandText = $"SELECT {columns} FROM calls INDEXED BY {index} WHERE {where} ORDER BY {order} LIMIT $limit OFFSET $offset;";
             cmd.Parameters.AddWithValue("$limit", Math.Clamp(f.Limit, 1, 1000));
             cmd.Parameters.AddWithValue("$offset", keyset ? 0 : Math.Clamp(f.Offset, 0, 100_000));
             var result = new List<LlmCallRecord>();
