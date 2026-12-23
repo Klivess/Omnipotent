@@ -1204,7 +1204,8 @@ namespace Omnipotent.Services.KliveLLM
             List<(byte[] data, string mimeType)> images,
             int keepRecentImages = 3,
             bool preservePromptPrefix = false,
-            bool stampReceipt = true)
+            bool stampReceipt = true,
+            bool imagesFirst = false)
         {
             var parts = new List<object>();
             // Stamp even image-only turns: the text part carries the capture-receipt time.
@@ -1222,6 +1223,12 @@ namespace Omnipotent.Services.KliveLLM
                         url = $"data:{(string.IsNullOrWhiteSpace(mimeType) ? "image/png" : mimeType)};base64,{Convert.ToBase64String(data)}"
                     }
                 });
+            }
+            // For a prompt that is sent again with different words: everything up to where the words change is served from cache.
+            if (imagesFirst && parts.Count > 1 && parts[0] is HFWrapper.HFTextPart words)
+            {
+                parts.RemoveAt(0);
+                parts.Add(words);
             }
             lock (sessions)
             {
@@ -1814,7 +1821,7 @@ namespace Omnipotent.Services.KliveLLM
                 // prompt back and, on the fleet's healthiest day, were 5% of requests and 51% of all
                 // wasted prefill. Re-seeding costs nothing in cache terms (there is nothing left to
                 // lose) and every later turn extends a small warm prompt instead of a large dead one.
-                bool prefixDied = PrefixIsDead(session, DateTime.UtcNow);
+                bool prefixDied = PrefixIsGone(session, DateTime.UtcNow);
                 if (prefixDied)
                 {
                     int reseedBudget = IrreducibleSessionTokens(session) + MaxRetainedHistoryTokens;

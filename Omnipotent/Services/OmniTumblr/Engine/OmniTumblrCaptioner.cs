@@ -63,9 +63,13 @@ namespace Omnipotent.Services.OmniTumblr.Engine
             try
             {
                 llm.StartToolSession(sessionId, systemPrompt);
+                // The pictures go before the words and nothing carries a time: a caption that is asked for again differs only at
+                // the end of its words, so the system prompt, the pictures and the rest are served from the provider's cache.
+                // With the words first, and a time at their head, every retry read about 2,000 of its 2,900 tokens again.
                 if (jpegImages.Count > 0)
                     llm.AppendUserContentToToolSession(sessionId, userPrompt,
-                        jpegImages.Select(b => (b, "image/jpeg")).ToList(), keepRecentImages: Math.Max(1, jpegImages.Count), preservePromptPrefix: true);
+                        jpegImages.Select(b => (b, "image/jpeg")).ToList(), keepRecentImages: Math.Max(1, jpegImages.Count), preservePromptPrefix: true,
+                        stampReceipt: false, imagesFirst: true);
                 else
                     llm.AppendUserMessageToToolSession(sessionId, userPrompt);
 

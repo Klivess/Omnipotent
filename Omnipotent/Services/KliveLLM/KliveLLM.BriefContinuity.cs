@@ -46,6 +46,32 @@ public partial class KliveLLM
         return measured < BriefSessionIdleLimit ? measured : BriefSessionIdleLimit;
     }
 
+    /// <summary>How long each router's provider keeps a prefix, learned from this service's own calls.</summary>
+    internal RouterPrefixSurvival PrefixSurvival { get; } = new();
+
+    /// <summary>
+    /// <see cref="EffectiveBriefIdleLimit()"/> for a session a given router served last. AIRouter has its own meter;
+    /// any other router is judged by what its own calls showed, and is given the constant until they have shown something.
+    /// The idle time compared with it starts when the last answer ended, a little after the prompt was read, so a session is
+    /// called dead late rather than early.
+    /// </summary>
+    internal TimeSpan BriefIdleLimitOn(string? routerId) =>
+        string.IsNullOrEmpty(routerId) || string.Equals(routerId, LlmRouterIds.AIRouter, StringComparison.OrdinalIgnoreCase)
+            ? EffectiveBriefIdleLimit()
+            : EffectiveBriefIdleLimit(PrefixSurvival.GoneAfter(routerId));
+
+    /// <summary><see cref="PrefixIsDead(KliveLLMSession, DateTime)"/>, judged by the router that served the session last.</summary>
+    internal bool PrefixIsGone(KliveLLMSession session, DateTime now)
+        => session.briefState != null && now - session.lastUpdated > BriefIdleLimitOn(session.lastRouterId);
+
+    /// <summary>
+    /// How many tokens an answer to <paramref name="caller"/> may run to before writing it outlasts the cache its router
+    /// keeps, or the time one request may take, so that the next question over the same prompt still finds it. Null for
+    /// the local model, which has neither.
+    /// </summary>
+    public int? AnswerTokensWithinPrefixLife(LlmCaller caller) =>
+        RouterFor(caller) is var router && string.Equals(router, LlmRouterIds.Local, StringComparison.OrdinalIgnoreCase) ? null : PrefixSurvival.AnswerTokens(router);
+
     /// <summary>
     /// Has the provider certainly dropped this session's prefix? True when the session has been idle
     /// longer than <see cref="EffectiveBriefIdleLimit"/> — the point past which continuing costs a
@@ -107,7 +133,7 @@ public partial class KliveLLM
                 if (!string.Equals(state.CompatibilityKey, compatibilityKey, StringComparison.Ordinal)
                     || !string.Equals(HFWrapper.ContentToText(session.structuredMessages.FirstOrDefault()?.content), system, StringComparison.Ordinal))
                     reason = "configuration-changed";
-                else if (now - session.lastUpdated > EffectiveBriefIdleLimit())
+                else if (now - session.lastUpdated > BriefIdleLimitOn(session.lastRouterId))
                     reason = "idle-expired";
                 else if (!HasCompleteToolExchanges(session.structuredMessages))
                     reason = "incomplete-tool-batch";

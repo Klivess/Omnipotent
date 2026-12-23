@@ -135,10 +135,34 @@ public partial class KliveLLM
             Queries = new LlmQueryEngine(ledger.Db, () => Prices, BillingOf, RouterNameOf);
             Ledger = ledger;
             LedgerError = null;
+            _ = Task.Run(() =>
+            {
+                try { SeedPrefixSurvival(ledger.Db); }
+                catch (Exception ex) { try { _ = ServiceLog($"KliveLLM: the cache lifetimes of the routers could not be read back from the ledger; they are learned again from new calls: {ex.Message}"); } catch { } }
+            });
             // One last write, and a row for each call still running, when the process stops.
             AppDomain.CurrentDomain.ProcessExit += (_, _) => { try { ledger.DisposeAsync().AsTask().Wait(TimeSpan.FromSeconds(12)); } catch { } };
             return ledger;
         }
+    }
+
+    /// <summary>Reads the last days' calls back into <see cref="PrefixSurvival"/>, so a restart does not forget how long
+    /// each router keeps a prefix. Off the request path, and bounded: at most 12,000 calls of two weeks.</summary>
+    internal void SeedPrefixSurvival(LlmTelemetryDb db)
+    {
+        long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var filter = new LlmCallFilter { FromMs = now - (long)TimeSpan.FromDays(14).TotalMilliseconds, ToMs = now, Kinds = new[] { "tool" }, Outcomes = new[] { LlmOutcome.Ok }, Limit = 1_000 };
+        var calls = new List<LlmCallRecord>();
+        while (calls.Count < 12_000)
+        {
+            var page = db.QueryCalls(filter, out _);
+            calls.AddRange(page);
+            if (page.Count < filter.Limit) break;
+            filter.BeforeMs = page[^1].EndedMs;
+            filter.BeforeId = page[^1].Id;
+        }
+        calls.Reverse();
+        foreach (var call in calls) PrefixSurvival.Observe(call);
     }
 
     /// <summary>What budgets count a token at when no router or price book says what it costs (USD per
