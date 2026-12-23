@@ -38,5 +38,7 @@ public static class Registry
         () => new LinksScanBenchmark(),
         () => new LlmContentPruneBenchmark(),
         () => new RollupIdleDrainBenchmark(),
+        () => new OmniBloxOverviewBenchmark(),
+        () => new LogMessageBenchmark(),
     ];
 }
