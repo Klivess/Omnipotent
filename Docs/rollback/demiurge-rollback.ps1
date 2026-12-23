@@ -62,7 +62,13 @@ if (Test-Path -LiteralPath $artifacts) {
             }
             Save-Text (Join-Path $artifacts "$owner.index.json") ("[`r`n" + (@($records.Values) -join ",`r`n") + "`r`n]")
             $stamp = [DateTime]::UtcNow.ToString('yyyyMMddHHmmssfff')
-            foreach ($path in $used) { [IO.File]::Move($path, "$path.before-rollback-$stamp") }
+            $moved = @()
+            try { foreach ($path in $used) { [IO.File]::Move($path, "$path.before-rollback-$stamp"); $moved += $path } }
+            catch {
+                # Both files or neither: a second run that found only one would write an index without the other's records.
+                foreach ($path in $moved) { [IO.File]::Move("$path.before-rollback-$stamp", $path) }
+                throw
+            }
             Write-Output "Artifacts of ${owner}: $($records.Count) records written to the old index."
         }
         catch { $failures++; Write-Warning "Artifacts of ${owner}: $($_.Exception.Message)" }

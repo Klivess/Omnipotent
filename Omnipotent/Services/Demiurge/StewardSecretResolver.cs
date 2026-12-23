@@ -29,6 +29,9 @@ namespace Omnipotent.Services.Demiurge
         /// <summary>(token, host, application window) of a vault secret, of a login typed on a site taken from the
         /// account's notes, or of a login typed into an application. The window is null for a web page.</summary>
         public Action<StewardSensitiveInputPolicy.SecretUse, string?, string?>? OnUnboundSecretTyped { get; init; }
+        /// <summary>The ID of the tab whose site was checked, empty when it could not be told. Not called for an
+        /// application's window.</summary>
+        public Action<string>? OnPageChecked { get; init; }
 
         private (bool Read, string? Host, string? App, bool WindowUnknown) page;
 
@@ -67,8 +70,13 @@ namespace Omnipotent.Services.Demiurge
             {
                 // computer_type goes to whatever window has the keyboard, which need not be the browser.
                 string? window = toolName == "computer_type" ? await ReadFrontWindow() : null;
-                page = window != null && !FrontWindow.IsBrowser(window) ? (true, null, window, false)
-                    : (true, StewardSensitiveInputPolicy.HostOf(StewardSensitiveInputPolicy.ActedTab(toolName, args, await ReadTabs())?.Url), null, toolName == "computer_type" && window == null);
+                if (window != null && !FrontWindow.IsBrowser(window)) page = (true, null, window, false);
+                else
+                {
+                    var tab = StewardSensitiveInputPolicy.ActedTab(toolName, args, await ReadTabs());
+                    OnPageChecked?.Invoke(tab?.ID ?? "");
+                    page = (true, StewardSensitiveInputPolicy.HostOf(tab?.Url), null, toolName == "computer_type" && window == null);
+                }
             }
             if (use.ServiceKey == null || page.App != null)
             {

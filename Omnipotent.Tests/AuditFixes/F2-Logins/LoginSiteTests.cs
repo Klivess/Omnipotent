@@ -18,6 +18,13 @@ public sealed class LoginSiteTests
     [InlineData("microsoft.com", "login.microsoftonline.com", true)]
     [InlineData("microsoft", "login.live.com", true)]
     [InlineData("microsoft.com", "portal.azure.com", true)]
+    [InlineData("microsoft.com", "www.office.com", true)]
+    [InlineData("microsoft.com", "account.microsoft.com", true)]
+    [InlineData("outlook.com", "login.live.com", true)]
+    [InlineData("microsoft.com", "forms.office.com", false)] // anyone's form
+    [InlineData("outlook.com", "forms.office.com", false)]
+    [InlineData("microsoft", "forms.microsoft.com", false)]
+    [InlineData("microsoft.com", "customervoice.microsoft.com", false)]
     [InlineData("microsoft.com", "evil.eastus.cloudapp.azure.com", false)]
     [InlineData("outlook.com", "evil.eastus.cloudapp.azure.com", false)]
     [InlineData("azure", "evil.azurewebsites.net", false)]

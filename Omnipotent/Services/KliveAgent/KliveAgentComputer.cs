@@ -488,7 +488,7 @@ public sealed class KliveAgentComputer
     }
 
     [SupportedOSPlatform("windows")]
-    private static async Task<(string? Host, string Where)> ProbeTypingDestinationAsync(ContainerToolAdapter? adapter,
+    internal static async Task<(string? Host, string Where)> ProbeTypingDestinationAsync(ContainerToolAdapter? adapter,
         TypingTarget destination, CancellationToken ct)
     {
         if (destination.Unknown != null) return (null, destination.Unknown);
@@ -500,26 +500,30 @@ public sealed class KliveAgentComputer
                 return (null, "a front window that is not known to be the web browser (a terminal or another app)");
         }
         var tabs = await adapter.ExecuteAsync("computer_browser_inspect", JsonSerializer.Serialize(new { mode = "tabs", maxItems = 50 }), ct);
-        string? url = TabUrl(tabs.Text, destination.TabIndex, destination.TabId);
+        var (tabID, url) = TabAt(tabs.Text, destination.TabIndex, destination.TabId);
+        // Lost keystrokes are entered again through the browser: only into this tab, which is the one checked here.
+        adapter.SecretCheckedTabID = tabID ?? "";
         if (url == null) return (null, "a page whose address could not be read");
         if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme is not ("https" or "http") || string.IsNullOrEmpty(uri.Host))
             return (null, $"a page that is not a web site ({Trim(url, 80)})");
         return (uri.Host.ToLowerInvariant(), uri.Host.ToLowerInvariant());
     }
 
-    /// <summary>The URL of one tab in a computer_browser_inspect mode=tabs result: by id when one is given (null
-    /// when it is not listed), else by index, else the active one.</summary>
-    internal static string? TabUrl(string? tabsResult, int tabIndex, string? tabId = null)
+    internal static string? TabUrl(string? tabsResult, int tabIndex, string? tabId = null) => TabAt(tabsResult, tabIndex, tabId).Url;
+
+    /// <summary>One tab in a computer_browser_inspect mode=tabs result: by id when one is given (nulls when it
+    /// is not listed), else by index, else the active one.</summary>
+    private static (string? Id, string? Url) TabAt(string? tabsResult, int tabIndex, string? tabId)
     {
         string text = tabsResult ?? "";
         // The listing starts a line; a line about computer events may stand above it.
         int start = text.StartsWith('[') ? 0 : text.IndexOf("\n[", StringComparison.Ordinal) + 1;
         int end = text.LastIndexOf(']');
-        if ((start == 0 && !text.StartsWith('[')) || end <= start) return null;
+        if ((start == 0 && !text.StartsWith('[')) || end <= start) return default;
         try
         {
             using var doc = JsonDocument.Parse(text[start..(end + 1)]);
-            if (doc.RootElement.ValueKind != JsonValueKind.Array) return null;
+            if (doc.RootElement.ValueKind != JsonValueKind.Array) return default;
             var tabs = doc.RootElement.EnumerateArray().Where(e => e.ValueKind == JsonValueKind.Object).ToList();
             JsonElement? pick = null;
             foreach (var tab in tabs)
@@ -532,9 +536,9 @@ public sealed class KliveAgentComputer
                 if (match) { pick = tab; break; }
             }
             if (pick == null && tabId == null && tabIndex < 0 && tabs.Count == 1) pick = tabs[0];
-            return pick is { } p ? Str(p, "url") : null;
+            return pick is { } p ? (Str(p, "id"), Str(p, "url")) : default;
         }
-        catch (JsonException) { return null; }
+        catch (JsonException) { return default; }
     }
 
     internal static ComputerToolResult Map(ContainerToolAdapter.ContainerToolResult result)

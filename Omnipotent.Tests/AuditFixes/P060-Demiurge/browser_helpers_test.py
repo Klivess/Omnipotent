@@ -46,6 +46,28 @@ class CdpSend(unittest.TestCase):
             self.assertNotIn("file: addresses", json.dumps(self.send(method, params)))
 
 
+class PreflightTab(unittest.TestCase):
+    def looked_at(self, **payload):
+        """The tab the preflight picks while a sign-in popup is in front of the page that opened it, which is the
+        remembered one and still visible in its own window."""
+        tabs = [{"id": "popup"}, {"id": "opener"}, {"id": "behind"}]
+
+        class Session(object):
+            def close(self):
+                pass
+        with unittest.mock.patch.multiple(
+                inspect, desktop_windows=lambda: {}, summarize_windows=lambda *args: {}, detect_native_dialog=lambda: {},
+                list_tabs=lambda: tabs, is_visible=lambda tab: tab["id"] != "behind",
+                remembered_active_id=lambda: "opener", session_for=lambda tab: Session(),
+                page_responsive=lambda session: False):
+            return inspect.do_preflight(payload)["page"]["tabId"]
+
+    def test_typing_is_checked_in_the_tab_the_tab_list_calls_active(self):
+        self.assertEqual("popup", self.looked_at(intent="type"))
+        self.assertEqual("opener", self.looked_at(intent="click", x=5, y=5))
+        self.assertEqual("behind", self.looked_at(intent="type", tabIndex=2))
+
+
 class TypedText(unittest.TestCase):
     def landed(self, before, after, selection, expected):
         return inspect.typed_landed(before, after, selection, expected=expected)["landed"]
