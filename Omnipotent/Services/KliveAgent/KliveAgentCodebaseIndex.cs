@@ -327,6 +327,7 @@ namespace Omnipotent.Services.KliveAgent
                     lock (sync)
                     {
                         into[relPath] = data;
+                        cacheOutOfDate = true;
                     }
                 }
                 catch { /* skip unparseable files */ }
@@ -342,10 +343,13 @@ namespace Omnipotent.Services.KliveAgent
 
                 var toRemove = into.Keys.Where(k => !relPaths.Contains(k)).ToList();
                 foreach (var k in toRemove) into.Remove(k);
+                if (toRemove.Count > 0 || target != null) cacheOutOfDate = true;
                 if (target != null) fileData = target;
             }
 
-            SaveCacheToDisk();
+            // The refresh runs every 6 minutes and usually finds nothing changed; it used to
+            // serialise and rewrite the whole index each time.
+            if (cacheOutOfDate || CacheFileStamp() != cacheStamp) SaveCacheToDisk();
         }
 
         private FileIndexData ParseFile(string absolutePath, string relativePath, long modTimeTicks)
@@ -399,17 +403,37 @@ namespace Omnipotent.Services.KliveAgent
 
         // ── Disk cache ──
 
+        // True while the index holds something the cache file does not. Set under sync, and cleared
+        // only by a save that succeeded, so a failed one is tried again at the next refresh.
+        private bool cacheOutOfDate;
+
+        // The cache file as this index last read or wrote it. A file that is missing, cut short or
+        // written by another index (the previous one, finishing late after a restart) differs.
+        private (long Length, DateTime Written)? cacheStamp;
+
+        private (long, DateTime)? CacheFileStamp()
+        {
+            var file = new FileInfo(cacheFilePath);
+            return file.Exists ? (file.Length, file.LastWriteTimeUtc) : null;
+        }
+
+        /// <summary>Call while holding buildLock, which is what keeps the index from changing meanwhile.</summary>
         private void SaveCacheToDisk()
         {
             try
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(cacheFilePath)!);
-                string json;
-                lock (sync) json = JsonConvert.SerializeObject(fileData, Formatting.None);
+                // Serialised from a copy, so queries are not held up: a file's entry is replaced
+                // when the file changes, never altered.
+                Dictionary<string, FileIndexData> snapshot;
+                lock (sync) snapshot = new Dictionary<string, FileIndexData>(fileData, fileData.Comparer);
+                string json = JsonConvert.SerializeObject(snapshot, Formatting.None);
                 // Written aside and swapped in, so a crash mid-write cannot leave a truncated cache.
                 string temp = cacheFilePath + ".tmp";
                 File.WriteAllText(temp, json);
                 File.Move(temp, cacheFilePath, overwrite: true);
+                lock (sync) cacheOutOfDate = false;
+                cacheStamp = CacheFileStamp();
             }
             catch { }
         }
@@ -419,6 +443,7 @@ namespace Omnipotent.Services.KliveAgent
             try
             {
                 if (!File.Exists(cacheFilePath)) return;
+                var stamp = CacheFileStamp();
                 var json = File.ReadAllText(cacheFilePath);
                 var loaded = JsonConvert.DeserializeObject<Dictionary<string, FileIndexData>>(json);
                 if (loaded == null) return;
@@ -427,6 +452,7 @@ namespace Omnipotent.Services.KliveAgent
                 foreach (var (path, data) in loaded)
                     if (data != null) restored[path] = data;
                 lock (sync) fileData = restored;
+                cacheStamp = stamp;
             }
             catch { /* no usable cache: the index is built from the files */ }
         }
