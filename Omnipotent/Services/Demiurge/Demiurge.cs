@@ -707,6 +707,11 @@ namespace Omnipotent.Services.Demiurge
             // the Grand Plan is being prepared.
             if (steward.Status is not (StewardStatus.Active or StewardStatus.Planning)) return Task.FromResult<string?>(null);
 
+            // Before the state is read, which costs a parse of the whole file for each stimulus waiting.
+            if (env.SourceKind != "inter-agent" && (string.IsNullOrEmpty(env.DestinationAgentID) || env.DestinationAgentID == "commander")
+                && CommanderRunner.WouldRefuseStimulus(steward.StewardID, StimulusTriggerText(env)))
+                return Task.FromResult<string?>(null);
+
             var runtime = RuntimeState.Get(steward.StewardID);
             var typedTrigger = new StewardWakeTrigger
             {

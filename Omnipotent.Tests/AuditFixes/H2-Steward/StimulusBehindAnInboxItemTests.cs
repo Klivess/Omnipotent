@@ -173,6 +173,37 @@ namespace Omnipotent.Tests.AuditFixes.H2_Steward
             Assert.Equal(receipt, Wakes()[0].WakeID);
         }
 
+        [Theory]
+        [InlineData(true)]  // the Commander is awake
+        [InlineData(false)] // it has no permit
+        public async Task StimuliThatMustWait_DoNotEachReadTheStewardsState_AndAllArriveOnce(bool awake)
+        {
+            WireModel();
+            if (awake)
+            {
+                Assert.NotNull(await Deliver(Envelope("timer", "the first")));
+                Assert.True(SpinWait.SpinUntil(() => { lock (asked) return asked.Count > 0; }, TimeSpan.FromSeconds(30)));
+            }
+            else
+            {
+                Hold("Finish the held instruction."); // the state file exists from here on
+                FillTheFleet();
+                Assert.Null(await Deliver(Envelope("timer", "the first")));
+            }
+
+            using (new FileStream(svc.RuntimeState.GetStatePath(steward.StewardID), FileMode.Open, FileAccess.Read, FileShare.None))
+                for (int i = 0; i < 20; i++) // a read of the locked file would throw
+                    Assert.Null(await Deliver(Envelope("timer", $"timer number {i};")));
+
+            for (int i = 0; i < 4; i++) await svc.StimulusQueue.EnqueueAsync(Envelope("timer", $"timer number {i};"), "commander");
+            if (!awake) FreeThePermit();
+            answers.TrySetResult();
+            string journal = Path.Combine(Omnipotent.Data_Handling.OmniPaths.GetPath(
+                Omnipotent.Data_Handling.OmniPaths.GlobalPaths.DemiurgeStimulusDirectory), steward.StewardID + "__h.queue.jsonl");
+            Assert.True(SpinWait.SpinUntil(() => !File.Exists(journal), TimeSpan.FromSeconds(60)));
+            for (int i = 0; i < 4; i++) Assert.Single(Wakes(), w => w.Text.Contains($"timer number {i};"));
+        }
+
         /// <summary>One permit for the whole fleet, and another Steward has it.</summary>
         private void FillTheFleet()
         {

@@ -37,6 +37,13 @@ namespace Omnipotent.Services.Demiurge
             }
         }
 
+        /// <summary>Whether <see cref="Take"/> may have a receipt for this stimulus. Takes nothing.</summary>
+        public bool Holds(string agentKey, string stimulus)
+        {
+            lock (wakes)
+                return wakes.Any(w => w.AgentKey == agentKey && StewardCommanderRunner.SameStimulus(w.Trigger, stimulus));
+        }
+
         /// <summary>The queue's receipt for this stimulus if a wake was given it: the active wake's ID, or
         /// <see cref="StimulusQueue.DiscardReceipt"/> when that wake has already completed. Each wake answers for
         /// one stimulus, so a second one with the same words is still delivered.</summary>

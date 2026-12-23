@@ -279,7 +279,30 @@ namespace Omnipotent.Services.Demiurge
         {
             if (steward.Status is not (StewardStatus.Active or StewardStatus.Planning)) return null;
             lock (WakeGate(steward.StewardID))
-                return WakeForStimulusLocked(steward, trigger);
+            {
+                string? receipt = WakeForStimulusLocked(steward, trigger);
+                if (receipt == null) refusedAt[steward.StewardID] = System.Diagnostics.Stopwatch.GetTimestamp();
+                else refusedAt.TryRemove(steward.StewardID, out _);
+                return receipt;
+            }
+        }
+
+        // What refuses one stimulus (a running wake, no permit, a provider backing off) refuses every other one
+        // for the same Commander, so within this long of a refusal the rest are not tried one by one. Shorter than
+        // the queue's 2 s retry, so a waiting stimulus is tried again on the next round.
+        private static readonly TimeSpan RefusalHolds = TimeSpan.FromSeconds(1.5);
+        private readonly ConcurrentDictionary<string, long> refusedAt = new(StringComparer.Ordinal);
+
+        /// <summary>
+        /// True when <see cref="WakeForStimulus"/> would refuse this stimulus, as far as memory alone can tell.
+        /// The queue offers everything it holds again every 2 s, and each full attempt reads and parses the
+        /// Steward's state file: 280 waiting timers cost about 880 MB of garbage a second. The stimulus stays in the queue.
+        /// </summary>
+        public bool WouldRefuseStimulus(string stewardID, string trigger)
+        {
+            bool refusedJustNow = refusedAt.TryGetValue(stewardID, out long at)
+                && System.Diagnostics.Stopwatch.GetElapsedTime(at) < RefusalHolds;
+            return (refusedJustNow || activeWakeCts.ContainsKey(stewardID)) && !stimulusReceipts.Holds(stewardID, trigger);
         }
 
         private string? WakeForStimulusLocked(Steward steward, string trigger)
