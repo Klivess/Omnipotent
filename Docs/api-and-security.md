@@ -389,6 +389,11 @@ the step it is in. `/omnidefence/overview/status` answers whether or not an over
 running build is in, how long the last start took step by step (`startup`), and the pass that links IPs
 to profiles after it (`profileLinks`).
 
+The windowed counts are carried from one build to the next (`OmniDefenceOverviewCounts`): a build reads
+the rows added since the last one and those that left the 24-hour or 7-day window. They live in memory
+only, are counted in full at start, after a retention delete and every three hours, and a full count
+that disagrees is logged and wins. Setting `OmniDefence_OverviewRunningCounts` to false walks the windows on every build.
+
 Two rules keep the build and the start fast as the request log grows; `OverviewQueryCostTests` and
 `StartupCostTests` hold them, counting database pages rather than milliseconds.
 

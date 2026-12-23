@@ -193,7 +193,7 @@ namespace Omnipotent.Services.OmniDefence
                         OmniPaths.GetPath(OmniPaths.GlobalPaths.OmniDefenceDirectory),
                         "overview.snapshot.json");
                     var snapshot = new OmniDefenceOverviewSnapshot(overviewPath,
-                        () => OmniDefenceRoutes.BuildOverviewJsonAsync(this),
+                        BuildOverviewAsync,
                         ex => _ = ServiceLogError(ex, "OmniDefence overview refresh failed."));
                     overviewSnapshot = snapshot;
                     snapshot.LoadFromDisk();
@@ -231,6 +231,18 @@ namespace Omnipotent.Services.OmniDefence
                 startup.Failed(ex);
                 await ServiceLogError(ex, "OmniDefence failed to start.");
             }
+        }
+
+        /// <summary>Off: every overview build walks its windows of the request log again. Read before each build.</summary>
+        internal const string OverviewRunningCountsSetting = "OmniDefence_OverviewRunningCounts";
+        private bool overviewRunningCounts = true;
+
+        private async Task<string> BuildOverviewAsync()
+        {
+            // A setting that cannot be read leaves the switch as it was.
+            try { overviewRunningCounts = await GetBoolOmniSetting(OverviewRunningCountsSetting, defaultValue: true); } catch { }
+            if (!overviewRunningCounts) store.OverviewCounts.Forget();
+            return await OmniDefenceRoutes.BuildOverviewJsonAsync(this, overviewRunningCounts);
         }
 
         /// <summary>
