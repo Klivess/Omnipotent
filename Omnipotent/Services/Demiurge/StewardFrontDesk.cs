@@ -49,11 +49,12 @@ namespace Omnipotent.Services.Demiurge
         public StewardFrontDesk(Demiurge parent) { this.parent = parent; }
 
         /// <summary>Fire-and-forget: the HTTP request that delivered the message must not wait on a model.</summary>
-        public void Respond(Steward steward, StewardDirective directive, long messageSequence)
+        /// <param name="toAgentID">The worker Klives wrote to; null when he wrote to the Commander.</param>
+        public void Respond(Steward steward, StewardDirective directive, long messageSequence, string? toAgentID = null)
         {
             _ = Task.Run(async () =>
             {
-                try { await RespondAsync(steward, directive, messageSequence); }
+                try { await RespondAsync(steward, directive, messageSequence, toAgentID: toAgentID); }
                 catch (Exception ex) { _ = parent.ServiceLogError(ex, "Demiurge: instant reply failed (non-fatal)"); }
             });
         }
@@ -61,21 +62,35 @@ namespace Omnipotent.Services.Demiurge
         /// <summary>Composes, sends and posts the instant reply. Returns the posted text, or null when the
         /// reply was skipped (disabled, budget, a Commander answer got there first, empty model output).</summary>
         internal async Task<string?> RespondAsync(Steward steward, StewardDirective directive, long messageSequence,
-            CancellationToken ct = default)
+            CancellationToken ct = default, string? toAgentID = null)
         {
             var settings = parent.Settings.Get(steward.StewardID);
             if (!settings.InstantRepliesEnabled) return null;
+            using var timing = parent.Timings?.Begin(StewardTimingKinds.Reply, steward.StewardID, toAgentID ?? "commander");
 
             var snapshot = Snapshot(steward, messageSequence);
             string system = BuildSystemPrompt(snapshot.StewardName);
-            string user = BuildUserPrompt(snapshot, KindLabel(directive.Kind), directive.Text, DateTime.UtcNow);
+            string user = BuildUserPrompt(snapshot, KindLabel(directive.Kind),
+                toAgentID == null ? directive.Text : $"(to your worker {toAgentID}, which has the message and reads it at its next step) {directive.Text}", DateTime.UtcNow);
 
+            StewardTimingRun.Mark("reading the Steward's state");
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeout.CancelAfter(Timeout);
-            string? reply = Clean(CompleteOverride != null
-                ? await CompleteOverride(system, user, timeout.Token)
-                : await CompleteAsync(steward, settings, system, user, timeout.Token));
-            if (reply == null) return null;
+            if (timing != null) timing.Case = "instant reply";
+            string? reply;
+            try
+            {
+                reply = Clean(CompleteOverride != null
+                    ? await CompleteOverride(system, user, timeout.Token)
+                    : await CompleteAsync(steward, settings, system, user, timeout.Token));
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                timing?.Finish(false, timeout.IsCancellationRequested ? "The model took too long." : ex.Message, restStage: "model");
+                throw;
+            }
+            StewardTimingRun.Mark("model");
+            if (reply == null) { timing?.Finish(false, "No reply came from the model."); return null; }
 
             // The Commander may have answered while this was in flight; a second voice saying the same
             // thing a few seconds later is noise.
@@ -91,12 +106,13 @@ namespace Omnipotent.Services.Demiurge
                 Text = reply,
                 PayloadJson = JsonConvert.SerializeObject(new { instant = true, directiveID = directive.DirectiveID }),
             });
+            timing?.Finish(true, restStage: "posting");
             if (parent.DiscordManager != null)
             {
                 try { await parent.DiscordManager.PostCommanderReplyAsync(steward, reply); }
                 catch { /* best-effort mirror */ }
             }
-            parent.CommanderRunner.NoteInstantReply(steward.StewardID, reply);
+            if (toAgentID == null) parent.CommanderRunner.NoteInstantReply(steward.StewardID, reply);
             return reply;
         }
 
@@ -137,6 +153,7 @@ namespace Omnipotent.Services.Demiurge
                         samplingParameters: ModelParameterCatalog.ToSamplingParameters(parameters),
                         // Klives is sitting there: first in line in every scheduler mode, never parked.
                         workClass: KliveLLM.AIRouterWorkClass.Interactive);
+                    StewardTimingRun.Current?.MarkWithin("waiting for an LLM slot", resp.QueueDurationMs);
                     if (resp.Success && (resp.PromptTokens > 0 || resp.CompletionTokens > 0))
                         await parent.Budget.RecordTokenSpendAsync(steward.StewardID, resp.PromptTokens, resp.CompletionTokens,
                             resp.GenerationId, resp.CostUsd, new StewardTokenUsageContext

@@ -5,7 +5,7 @@ namespace Omnipotent.Services.Demiurge
     {
         public string AgentID { get; set; } = "";
         public string Label { get; set; } = "";
-        /// <summary>working · waiting (for LLM capacity) · held (provider backoff/circuit) · sleeping · done</summary>
+        /// <summary>working · waiting (for LLM capacity) · approval (needs Klives' answer) · held (provider backoff/circuit) · sleeping · done</summary>
         public string State { get; set; } = "sleeping";
         public string Detail { get; set; } = "";
         public DateTime? NextWakeAt { get; set; }
@@ -24,6 +24,8 @@ namespace Omnipotent.Services.Demiurge
     {
         public DateTime Now { get; set; }
         public List<StewardScheduleEntry> Agents { get; set; } = new();
+        /// <summary>Titles of the approvals waiting for Klives, oldest first.</summary>
+        public List<string> WaitingForKlives { get; set; } = new();
         public StewardScheduleRouter Router { get; set; } = new();
         public int LiveConversations { get; set; }
         public int ConversationBudget { get; set; }
@@ -76,6 +78,9 @@ namespace Omnipotent.Services.Demiurge
             }
             catch { }
 
+            var approvals = parent.Gates?.ListPending(stewardID).OrderBy(g => g.CreatedAt).ToList() ?? new List<StewardGate>();
+            snapshot.WaitingForKlives = approvals.Select(g => g.Title).ToList();
+
             // ── Commander ──
             var commander = new StewardScheduleEntry { AgentID = "commander", Label = "Commander" };
             var lastCommanderWake = tail.LastOrDefault(e => e.Type == StewardEventTypes.CommanderWake);
@@ -86,8 +91,17 @@ namespace Omnipotent.Services.Demiurge
             }
             else if (parent.CommanderRunner.HasLiveWake(stewardID) || runtime.ActiveWakeLease != null)
             {
-                commander.State = "working";
-                commander.Detail = DescribeActivity(parent, stewardID, "commander") ?? "In a wake.";
+                DescribeLiveWake(parent, stewardID, commander, $"demiurge-commander-{stewardID}", snapshot.Router);
+            }
+            else if (approvals.FirstOrDefault(g => g.IsCompletion) != null)
+            {
+                commander.State = "approval";
+                commander.Detail = "The work is finished. It waits for you to confirm completion.";
+            }
+            else if (parent.FleetAdmissionRefusal() is { } fleetHalt)
+            {
+                commander.State = "held";
+                commander.Detail = $"Held because {fleetHalt} It starts by itself once the halt is cleared.";
             }
             else if (StewardWakeRecovery.BlockedUntil(runtime, "commander", now) is { } blocked)
             {
@@ -118,12 +132,17 @@ namespace Omnipotent.Services.Demiurge
                     : pending.Min(t => t.NotBefore.HasValue && t.NotBefore.Value > now ? t.NotBefore.Value : now);
                 DateTime keepaliveAt = (lastCommanderWake?.Timestamp ?? now) + CommanderKeepalive;
                 if (keepaliveAt < now) keepaliveAt = now;
+                if (approvals.Count > 0 && lastCommanderWake != null && !(runtime.Health.LastVerifiedProgressAt >= lastCommanderWake.Timestamp))
+                    keepaliveAt = Later(lastCommanderWake.Timestamp + StewardWatchdog.ApprovalIdleFloor, now);
                 commander.NextWakeAt = triggerAt.HasValue && triggerAt.Value < keepaliveAt ? triggerAt : keepaliveAt;
                 commander.Detail = triggerAt.HasValue && triggerAt.Value <= keepaliveAt
                     ? pending.Any(t => t.Payload.StartsWith(StewardMomentum.TriggerPrefix, StringComparison.Ordinal))
                         ? "Between wakes; continues the open work shortly."
                         : "Asleep; queued work starts it shortly."
+                    : lastCommanderWake == null ? "Starting its first wake."
                     : "Asleep until its next check-in, or sooner if a worker, a hook or you wake it.";
+                if (approvals.Count > 0)
+                    commander.Detail += approvals.Count == 1 ? $" “{approvals[0].Title}” waits for your answer." : $" {approvals.Count} approvals wait for your answer.";
             }
             snapshot.Agents.Add(commander);
 
@@ -143,8 +162,7 @@ namespace Omnipotent.Services.Demiurge
                 }
                 else if (parent.SubAgentRunner.IsAwake(stewardID, agent.AgentID))
                 {
-                    entry.State = "working";
-                    entry.Detail = DescribeActivity(parent, stewardID, agent.AgentID) ?? "In a wake.";
+                    DescribeLiveWake(parent, stewardID, entry, $"demiurge-agent-{stewardID}-{agent.AgentID}", snapshot.Router);
                 }
                 else if (StewardWakeRecovery.BlockedUntil(runtime, agent.AgentID, now) is { } blocked)
                 {
@@ -188,6 +206,25 @@ namespace Omnipotent.Services.Demiurge
             return snapshot;
         }
 
+        private static DateTime Later(DateTime a, DateTime b) => a > b ? a : b;
+
+        /// <summary>What an agent inside a wake is doing: working, standing in the LLM queue, or waiting for Klives.</summary>
+        private static void DescribeLiveWake(Demiurge parent, string stewardID, StewardScheduleEntry entry, string session, StewardScheduleRouter router)
+        {
+            entry.State = "working";
+            entry.Detail = DescribeActivity(parent, stewardID, entry.AgentID) ?? "Starting: gathering what it knows.";
+            if (parent.Gates?.WaitingOn(stewardID, entry.AgentID) is { } gate)
+            {
+                entry.State = "approval";
+                entry.Detail = $"Asked you: “{gate.Title}”. It waits a moment for your answer, then goes on with other work.";
+            }
+            else if (KliveLLM.KliveLLM.AIRouterHasQueuedWork(session))
+            {
+                entry.State = "waiting";
+                entry.Detail = $"Its next model call is queued: {router.InFlight} of {router.Slots} LLM slots are busy, {router.Waiting} waiting.";
+            }
+        }
+
         private static string? DescribeActivity(Demiurge parent, string stewardID, string agentID)
         {
             try
@@ -198,7 +235,7 @@ namespace Omnipotent.Services.Demiurge
                 {
                     StewardActivityPhases.Tool => $"Running {activity.ToolName}.",
                     StewardActivityPhases.Writing => "Writing.",
-                    _ => "Thinking (or waiting for an LLM slot).",
+                    _ => "Thinking.",
                 };
             }
             catch { return null; }

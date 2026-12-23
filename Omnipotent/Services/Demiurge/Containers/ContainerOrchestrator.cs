@@ -284,7 +284,14 @@ namespace Omnipotent.Services.Demiurge.Containers
             SemaphoreSlim? browserGate = command == ContainerDesktopControlCommand.LaunchBrowser
                 ? browserLaunchGates.GetOrAdd(containerID, _ => new SemaphoreSlim(1, 1))
                 : null;
+            var launched = System.Diagnostics.Stopwatch.StartNew();
             if (browserGate != null) await browserGate.WaitAsync(ct);
+            // The script says when it had to start the browser rather than find it open.
+            void NoteLaunch(string? stdout)
+            {
+                if (browserGate != null && stdout?.Contains("browser-started", StringComparison.Ordinal) == true)
+                    BrowserStarted?.Invoke(containerID, launched.Elapsed, null);
+            }
             try
             {
             IList<string> cmd = command switch
@@ -324,6 +331,7 @@ namespace Omnipotent.Services.Demiurge.Containers
             {
                 if (served.ExitCode != 0)
                     throw new InvalidOperationException($"Desktop control command failed (exit {served.ExitCode}): {(served.Stderr + served.Stdout).Trim()}");
+                NoteLaunch(served.Stdout);
                 return;
             }
 
@@ -348,8 +356,14 @@ namespace Omnipotent.Services.Demiurge.Containers
                 var inspected = await docker.Exec.InspectContainerExecAsync(created.ID, execCt);
                 if (inspected.ExitCode != 0)
                     throw new InvalidOperationException($"Desktop control command failed (exit {inspected.ExitCode}): {(stderr + stdout).Trim()}");
+                NoteLaunch(stdout);
                 return true;
             }, DesktopControlTimeout, $"desktop control '{command}'", ct);
+            }
+            catch (Exception ex) when (browserGate != null && !ct.IsCancellationRequested)
+            {
+                BrowserStarted?.Invoke(containerID, launched.Elapsed, ex.Message);
+                throw;
             }
             finally
             {
@@ -512,10 +526,10 @@ namespace Omnipotent.Services.Demiurge.Containers
             else
               nohup chromium "${common_args[@]}" "${fp_args[@]}" >/tmp/chromium.log 2>&1 </dev/null &
             fi
-            if wait_cdp; then focus_browser; exit 0; fi
+            if wait_cdp; then focus_browser; echo browser-started; exit 0; fi
             if browser_visible; then
               echo 'Chromium is visible but its optional CDP endpoint is unavailable; visual control remains usable.' >>/tmp/chromium.log
-              focus_browser
+              focus_browser; echo browser-started
               exit 0
             fi
             echo 'Chromium failed to expose CDP after a single supervised launch.' >&2
@@ -528,6 +542,9 @@ namespace Omnipotent.Services.Demiurge.Containers
         // carriage returns at the Docker argv boundary so Bash never sees `set -u\r` or `$'\r'`.
         // The fourth `bash -lc` argv is deliberately just "bash" ($0), not a pretend executable
         // name that agents could mistake for a missing launcher binary.
+        /// <summary>Raised when a computer's browser was not open and had to be started: how long that took, and what went wrong if it failed.</summary>
+        internal event Action<string, TimeSpan, string?>? BrowserStarted;
+
         internal static string BrowserLaunchScriptForExec => NormalizeLinuxShellScript(BrowserLaunchScript);
 
         internal static string ApplicationLaunchScriptForExec => NormalizeLinuxShellScript(ApplicationLaunchScript);
@@ -1247,6 +1264,7 @@ namespace Omnipotent.Services.Demiurge.Containers
                 },
                 HostConfig = BuildDesktopHostConfig(stewardID, agentID),
             }, ct);
+            StewardTimingRun.Mark("create container");
 
             DesktopContainerRecord record;
             bool credentialsDelivered = false;
@@ -1262,7 +1280,9 @@ namespace Omnipotent.Services.Demiurge.Containers
                 {
                     log($"Could not write the computer credentials into {ShortID(create.ID)} before its first start: {ex.Message}");
                 }
+                StewardTimingRun.Mark("credentials");
                 await docker.Containers.StartContainerAsync(create.ID, new ContainerStartParameters(), ct);
+                StewardTimingRun.Mark("start container");
 
                 // Docker Desktop's WSL2 backend often returns from StartContainerAsync before the
                 // ephemeral host port is wired into the port proxy, so a single inspect races and
@@ -1275,6 +1295,7 @@ namespace Omnipotent.Services.Demiurge.Containers
                 // By the time VNC's binding exists the rest are wired too. Not fatal if absent: a
                 // missing browser-service port only costs the docker-exec fallback, whereas no VNC
                 // port means no desktop at all, which is why only that one throws.
+                StewardTimingRun.Mark("network ports");
                 int browserServicePort = 0;
                 try
                 {
@@ -1356,8 +1377,10 @@ namespace Omnipotent.Services.Demiurge.Containers
                     await TryMoveToDesktopNetworkAsync(docker, record.ContainerID, token);
                     await docker.Containers.StartContainerAsync(record.ContainerID, new ContainerStartParameters(), token);
                 }
+                StewardTimingRun.Mark("start container");
                 record.VncHostPort = await WaitForHostPortAsync(docker, record.ContainerID, token)
                     ?? throw new InvalidOperationException("Resumed desktop has no VNC port.");
+                StewardTimingRun.Mark("network ports");
                 inspect = await docker.Containers.InspectContainerAsync(record.ContainerID, token);
                 record.BrowserServiceHostPort = ResolvePublishedPort(inspect, BrowserServiceContainerPort) ?? 0;
                 record.Suspended = false;

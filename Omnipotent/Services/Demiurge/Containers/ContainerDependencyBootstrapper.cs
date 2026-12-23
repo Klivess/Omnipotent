@@ -59,7 +59,10 @@ namespace Omnipotent.Services.Demiurge.Containers
         public async Task<bool> EnsureDaemonAsync(Func<CancellationToken, Task<string?>> probeAsync, CancellationToken ct = default,
             string dockerUri = "npipe://./pipe/docker_engine")
         {
-            if (await probeAsync(ct) == null) { Healthy(); return true; }
+            bool up = await probeAsync(ct) == null;
+            StewardTimingRun.Mark("docker check");
+            if (up) { Healthy(); return true; }
+            if (StewardTimingRun.Current is { Kind: StewardTimingKinds.ComputerStart } run) run.Case ??= "docker was down";
             if (!IsLocalDesktopEndpoint(dockerUri))
             {
                 Status($"Configured Docker endpoint {dockerUri} is unavailable. Local Docker Desktop recovery does not apply to this endpoint.");

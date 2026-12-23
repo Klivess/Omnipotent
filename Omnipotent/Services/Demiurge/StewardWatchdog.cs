@@ -24,6 +24,8 @@
 
         // Tunables (could become OmniSettings; kept as constants for V1).
         private static readonly TimeSpan MaxWakeGap = TimeSpan.FromMinutes(30);      // heartbeat staleness
+        /// <summary>How long a Commander with nothing left to do but wait for an approval sleeps between check-ins.</summary>
+        internal static readonly TimeSpan ApprovalIdleFloor = TimeSpan.FromMinutes(60);
         private static readonly TimeSpan TickInterval = TimeSpan.FromMinutes(2);
         private static readonly TimeSpan ForceWakePacing = TimeSpan.FromMinutes(15); // min gap between self-heals
         private static readonly TimeSpan HealWindow = TimeSpan.FromHours(3);         // window for "it keeps happening"
@@ -72,14 +74,10 @@
 
         private async Task TickStewardAsync(Steward steward)
         {
-            // A pending approval gate means the Steward is waiting on Klives, not stalled.
-            // Never force-wake it (that cancels the gate wait); remind him once per aged gate.
+            // Remind Klives once per aged gate. An open gate stops no agent for long, so it does not
+            // switch stall detection off: a single unanswered card used to leave a wedged Steward alone for good.
             var pending = parent.Gates?.ListPending(steward.StewardID) ?? new List<StewardGate>();
-            if (pending.Count > 0)
-            {
-                await RemindAgedGatesAsync(steward, pending);
-                return;
-            }
+            if (pending.Count > 0) await RemindAgedGatesAsync(steward, pending);
 
             var (diagnosis, wedgedAgentID) = DiagnoseCore(steward);
             if (diagnosis == null) return;
@@ -120,9 +118,12 @@
             var tail = parent.EventLog.ReadTail(steward.StewardID, 300);
             var now = DateTime.UtcNow;
 
-            // Waiting on Klives is never a stall (also short-circuited in the tick loop; kept
-            // here so direct callers of Diagnose get the same answer).
-            if ((parent.Gates?.ListPending(steward.StewardID).Count ?? 0) > 0) return (null, null);
+            // A finished Steward waiting for Klives to confirm it is meant to be idle. With any other approval
+            // open it rests longer between check-ins, and little progress may just mean it needs the answer.
+            var pendingGates = parent.Gates?.ListPending(steward.StewardID) ?? new List<StewardGate>();
+            if (pendingGates.Any(g => g.IsCompletion)) return (null, null);
+            bool awaitingApproval = pendingGates.Count > 0;
+            var maxGap = awaitingApproval ? ApprovalIdleFloor + MaxWakeGap : MaxWakeGap;
 
             StewardRuntimeState? runtime = null;
             try { runtime = parent.RuntimeState?.Get(steward.StewardID); } catch { }
@@ -171,14 +172,14 @@
                     ? now : null;
             var observedBeats = new[] { lastActivity, leaseBeat, workerBeat, verifiedBeat, approvalBeat, streamBeat, queuedBeat }.Where(x => x.HasValue).Select(x => x!.Value).ToList();
             var lastBeat = observedBeats.DefaultIfEmpty(steward.CreatedAt).Max();
-            if (tail.Count > 0 && now - lastBeat > MaxWakeGap)
-                return ($"No Commander activity or verified worker heartbeat in over {MaxWakeGap.TotalMinutes:0} minutes " +
+            if (tail.Count > 0 && now - lastBeat > maxGap)
+                return ($"No Commander activity or verified worker heartbeat in over {maxGap.TotalMinutes:0} minutes " +
                     $"(last heartbeat: {(observedBeats.Count == 0 ? "never" : lastBeat.ToString("u"))}).", null);
 
             // 2. Zero-progress-over-N-wakes: the last N completed wakes produced no tool-call /
             //    artifact / spawn / sub-agent-activity events, and the plan hasn't changed.
             var recentWakeStarts = tail.Where(e => e.Type == StewardEventTypes.CommanderWake).TakeLast(ZeroProgressWakes).ToList();
-            if (recentWakeStarts.Count >= ZeroProgressWakes)
+            if (!awaitingApproval && recentWakeStarts.Count >= ZeroProgressWakes)
             {
                 long firstWakeSeq = recentWakeStarts[0].Sequence;
                 bool typedProgress = runtime?.Health.LastVerifiedProgressSequence >= firstWakeSeq;
@@ -189,13 +190,21 @@
                         or StewardEventTypes.AccountChanged or StewardEventTypes.AgentSpawned
                         or StewardEventTypes.MoneySpent));
                 if (!anyProgress)
-                    return (AdvisoryPrefix + $"No verified progress across the last {ZeroProgressWakes} wakes (no artifacts, file/checkpoint/plan changes, spawns, or spend).", null);
+                {
+                    // Twice as long without progress: the approach is what fails, and a nudge to go on repeats it.
+                    long lastProgress = runtime?.Health.LastVerifiedProgressSequence ?? 0;
+                    int idleWakes = tail.Count(e => e.Type == StewardEventTypes.CommanderWake && e.Sequence > lastProgress);
+                    return (AdvisoryPrefix + $"No verified progress across the last {ZeroProgressWakes} wakes (no artifacts, file/checkpoint/plan changes, spawns, or spend)."
+                        + (idleWakes >= 2 * ZeroProgressWakes
+                            ? $" It is now {idleWakes} wakes: the current approach does not work. Record it as a dead end (checkpoint op:record_dead_end), name two different ways to the same result, and start the more promising one in this wake."
+                            : ""), null);
+                }
             }
 
             // 3. Repeated-action loops: the last wake tripped the stuck-loop guard heavily. This
             //    describes a wake that has already ended, so it is advice for whatever is running
             //    now — not grounds to cancel it.
-            if (digest.RecentStuckLoopTrips >= 3)
+            if (!awaitingApproval && digest.RecentStuckLoopTrips >= 3)
                 return (AdvisoryPrefix + $"Commander tripped its stuck-loop guard {digest.RecentStuckLoopTrips}× in its last wake.", null);
 
             // 4. Wedged sub-agent: it woke, never finished within MaxWakeGap, AND has gone silent
@@ -233,7 +242,7 @@
             //    — it emits activity, makes progress and never loops — while delivering a fraction of
             //    the throughput the roster was budgeted for. Wake it to staff the work; the seed's
             //    task-force block and staffing checkpoint tell it exactly what is unowned.
-            if (steward.Status == StewardStatus.Active && steward.SubAgentCap > 1)
+            if (!awaitingApproval && steward.Status == StewardStatus.Active && steward.SubAgentCap > 1)
             {
                 try
                 {
@@ -300,7 +309,6 @@
             // destructive recovery action so a stale watchdog observation cannot cancel useful work.
             var current = parent.Store.GetSteward(steward.StewardID);
             if (current == null || current.Status is not (StewardStatus.Active or StewardStatus.Planning)) return;
-            if ((parent.Gates?.ListPending(steward.StewardID).Count ?? 0) > 0) return;
             var rechecked = DiagnoseCore(current);
             if (rechecked.diagnosis == null) return;
             diagnosis = rechecked.diagnosis;
@@ -398,7 +406,7 @@
                 });
                 if (parent.DiscordManager != null)
                     await parent.DiscordManager.PostAttentionAsync(steward, "⏳ Waiting on your approval",
-                        $"'{gate.Title}' has been pending for over {(DateTime.UtcNow - gate.CreatedAt).TotalHours:0} hours. The Steward is blocked until you approve or deny it.");
+                        $"'{gate.Title}' has been pending for over {(DateTime.UtcNow - gate.CreatedAt).TotalHours:0} hours. The Steward goes on with work that does not need it.");
             }
         }
 

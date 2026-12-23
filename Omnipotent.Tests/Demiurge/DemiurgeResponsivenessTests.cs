@@ -208,16 +208,16 @@ namespace Omnipotent.Tests.Demiurge
         // ── momentum ─────────────────────────────────────────────────────────────────────────────────
 
         [Theory]
-        [InlineData(true, StewardStatus.Active, true, false, 0, false, true)]
-        [InlineData(false, StewardStatus.Active, true, false, 0, false, false)]   // switched off
-        [InlineData(true, StewardStatus.Planning, true, false, 0, false, false)]  // planning waits on approval
-        [InlineData(true, StewardStatus.Active, false, false, 0, false, false)]   // nothing open
-        [InlineData(true, StewardStatus.Active, true, true, 0, false, false)]     // a worker is on it
-        [InlineData(true, StewardStatus.Active, true, false, 1, false, false)]    // waiting on Klives
-        [InlineData(true, StewardStatus.Active, true, false, 0, true, false)]     // armed a hook to wait
-        public void Momentum_FollowsUpOnlyWhenOpenWorkHasNobodyOnIt(bool enabled, StewardStatus status, bool openSteps,
-            bool workersAwake, int approvals, bool armedHook, bool expected)
-            => Assert.Equal(expected, StewardMomentum.ShouldContinue(enabled, status, openSteps, workersAwake, approvals, armedHook));
+        [InlineData(true, StewardStatus.Active, true, false, false, false, true)]
+        [InlineData(false, StewardStatus.Active, true, false, false, false, false)]   // switched off
+        [InlineData(true, StewardStatus.Planning, true, false, false, false, false)]  // planning waits on approval
+        [InlineData(true, StewardStatus.Active, false, false, false, false, false)]   // nothing open
+        [InlineData(true, StewardStatus.Active, true, true, false, false, false)]     // a worker is on it
+        [InlineData(true, StewardStatus.Active, true, false, true, false, false)]    // finished, waiting for Klives to confirm
+        [InlineData(true, StewardStatus.Active, true, false, false, true, false)]     // armed a hook to wait
+        public void Momentum_FollowsUpOnlyWhenOpenWorkHasNobodyOnIt(bool enabled, StewardStatus status, bool openWork,
+            bool workersAwake, bool awaitingCompletion, bool armedHook, bool expected)
+            => Assert.Equal(expected, StewardMomentum.ShouldContinue(enabled, status, openWork, workersAwake, awaitingCompletion, armedHook));
 
         [Fact]
         public void MomentumTrigger_LandsInsideThePrefixLifetime_AndCoalesces()

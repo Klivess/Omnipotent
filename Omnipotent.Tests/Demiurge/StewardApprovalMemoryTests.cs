@@ -107,7 +107,7 @@ public sealed class StewardApprovalMemoryTests
         {
             GateID = Guid.NewGuid().ToString("N"),
             StewardID = pid,
-            Title = "Complete the Steward?",
+            Title = "Publish the storefront?",
             Description = "The goal is achieved.",
             Kind = "action",
         };
@@ -135,7 +135,7 @@ public sealed class StewardApprovalMemoryTests
         var pending = new StewardGate
         {
             GateID = Guid.NewGuid().ToString("N"), StewardID = pid,
-            Title = "Complete the Steward?", Description = "The goal is achieved.", Kind = "action",
+            Title = "Publish the storefront?", Description = "The goal is achieved.", Kind = "action",
         };
         _ = gates.OpenGateAndWaitAsync(pending, CancellationToken.None);
         gates.BeginDiscussion(pid, pending.GateID, "keep digging deeper");
@@ -149,7 +149,7 @@ public sealed class StewardApprovalMemoryTests
         gates.ResolveGate(pid, resolved.GateID, new GateResolution(GateDecision.Deny, "not until the brand kit lands", "klives"));
 
         string seeded = gates.DescribeForWake(pid);
-        Assert.Contains("PENDING: \"Complete the Steward?\"", seeded, StringComparison.Ordinal);
+        Assert.Contains("PENDING: \"Publish the storefront?\"", seeded, StringComparison.Ordinal);
         Assert.Contains("commented 1× without deciding", seeded, StringComparison.Ordinal);
         Assert.Contains("keep digging deeper", seeded, StringComparison.Ordinal);
         Assert.Contains("Do NOT re-open this request", seeded, StringComparison.Ordinal);

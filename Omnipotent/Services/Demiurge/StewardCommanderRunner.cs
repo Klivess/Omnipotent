@@ -264,8 +264,6 @@ namespace Omnipotent.Services.Demiurge
         /// </param>
         public string? Wake(Steward steward, string triggerDescription, bool queueIfBusy = true, bool urgent = false)
         {
-            // Planning Stewards wake too (to draft the Grand Plan and field Klives' messages);
-            // execution tools stay gated until the plan is approved and the Steward flips Active.
             if (steward.Status is not (StewardStatus.Active or StewardStatus.Planning)) return null;
             lock (WakeGate(steward.StewardID))
                 return WakeLocked(steward, triggerDescription, queueIfBusy, urgent);
@@ -452,8 +450,16 @@ namespace Omnipotent.Services.Demiurge
             }
 
             stimulusReceipts.Started(steward.StewardID, wakeID, effectiveTrigger);
+            var start = parent.Timings?.BeginDetached(StewardTimingKinds.AgentStart, steward.StewardID, "commander");
+            if (start != null)
+            {
+                start.Case = klivesTrigger || urgent ? "Commander, for Klives" : "Commander, by itself";
+                if (claimed is { Claimed: true, Trigger: { } waited })
+                    start.AddEarlier("waiting to be let in", parent.Timings!.WaitSince(steward.StewardID, // an earlier failed attempt had its own timing
+                        new[] { waited.CreatedAt, waited.NotBefore ?? default, waited.LastAttemptAt ?? default }.Max()));
+            }
             _ = Task.Run(() => ExecuteWakeAsync(steward, wakeID, acquired.Lease.Generation, effectiveTrigger, claimedTriggerID,
-                klivesTrigger, urgent));
+                klivesTrigger, urgent, start));
             return wakeID;
         }
 
@@ -466,7 +472,7 @@ namespace Omnipotent.Services.Demiurge
         }
 
         private async Task ExecuteWakeAsync(Steward steward, string wakeID, long leaseGeneration, string triggerDescription,
-            string? claimedTriggerID, bool fromKlives, bool urgent = false)
+            string? claimedTriggerID, bool fromKlives, bool urgent = false, StewardTimingRun? start = null)
         {
             string stewardID = steward.StewardID;
             long wakeStartSeq = 0;
@@ -660,6 +666,8 @@ namespace Omnipotent.Services.Demiurge
                 // observation repeated after a navigation/click is judged against the new world
                 // rather than counted as a loop.
                 int worldEpoch = 0;
+                start?.MarkStage("reading its brief");
+                DateTime readKlivesUpToUtc = DateTime.UtcNow;
 
                 while (true)
                 {
@@ -697,6 +705,7 @@ namespace Omnipotent.Services.Demiurge
                     // Fast steering: fold in any Klives messages that arrived since the last turn so
                     // the Commander adjusts within THIS wake. Injected only at a turn boundary (never
                     // mid tool-call-batch) so the tool_call/tool_result pairing stays valid.
+                    readKlivesUpToUtc = DateTime.UtcNow;
                     if (steerQueue.TryGetValue(stewardID, out var sq))
                         while (sq.TryDequeue(out var steer))
                         {
@@ -723,7 +732,8 @@ namespace Omnipotent.Services.Demiurge
                     if (agentSteerQueue.TryGetValue(stewardID, out var aq))
                         while (aq.TryDequeue(out var report))
                             llm.AppendUserMessageToToolSession(sessionId,
-                                $"MESSAGE FROM A SUB-AGENT (mid-wake — take this into account now): {report}");
+                                (report.StartsWith("[approval]", StringComparison.Ordinal) || report.StartsWith("[watchdog]", StringComparison.Ordinal)
+                                    ? "SYSTEM NOTICE" : "MESSAGE FROM A SUB-AGENT") + $" (mid-wake — take this into account now): {report}");
 
                     var budgetLease = await parent.Budget.TryAcquireLlmTurnAsync(stewardID, cts.Token);
                     if (budgetLease == null)
@@ -794,6 +804,12 @@ namespace Omnipotent.Services.Demiurge
                         // Do not re-hit a route OpenRouter just bypassed for the rest of this wake. A
                         // successful fallback is safe to pin because it is one of this role's configured
                         // routes; on the next wake the normal preference order is reconsidered.
+                        if (modelTurns == 1 && start != null)
+                        {
+                            // The first answer is what "started" means to whoever is waiting for this agent.
+                            start.MarkWithin("waiting for an LLM slot", resp.QueueDurationMs);
+                            start.Finish(true, restStage: "model");
+                        }
                         string? servedRoute = modelRoutes.FirstOrDefault(route =>
                             string.Equals(route, resp.Model, StringComparison.OrdinalIgnoreCase));
                         if (!string.IsNullOrWhiteSpace(servedRoute)) model = servedRoute;
@@ -917,6 +933,7 @@ namespace Omnipotent.Services.Demiurge
                             // The next wake rotates only if its context budget requires it.
                         }
                         parent.EventLog.Append(WakeEvt(stewardID, wakeID, StewardEventTypes.CommanderMessage, "commander", final));
+                        parent.Timings?.NoteAnswered(stewardID, readKlivesUpToUtc, DateTime.UtcNow);
                         // When Klives spoke to the Commander, the answer must reach him where he
                         // asked — the event log alone reads as silence from Discord.
                         if (klivesInvolved && parent.DiscordManager != null)
@@ -1141,7 +1158,7 @@ namespace Omnipotent.Services.Demiurge
                         if (actionTrail.Count > DemiurgeContextBudget.WakeTailActions) actionTrail.RemoveAt(0);
                         // The Commander answered him inside the wake, so the closing backstop below
                         // must not append a second, redundant reply on top of it.
-                        if (toolName == "reply_to_klives" && result.Succeeded) { repliedToKlives = true; interactiveTurns = 0; }
+                        if (toolName == "reply_to_klives" && result.Succeeded) { repliedToKlives = true; interactiveTurns = 0; parent.Timings?.NoteAnswered(stewardID, readKlivesUpToUtc, DateTime.UtcNow); }
 
                         // Vision return: the post-action screenshot rides a follow-up user message
                         // (tool-result image support is inconsistent across providers — same
@@ -1332,6 +1349,7 @@ namespace Omnipotent.Services.Demiurge
                         string closing = trouble
                             ? $"⚠️ {outcomeText}"
                             : $"{outcomeText} {StewardWakeStatus.ForCommander(parent.Digests.GetDigest(stewardID), parent.RuntimeState.Get(stewardID))}";
+                        parent.Timings?.NoteAnswered(stewardID, DateTime.UtcNow, DateTime.UtcNow, trouble ? outcomeText : null);
                         // The same trouble, again, is not news: one copy per window instead of one per retry.
                         if (!(trouble && RepeatsRecentTroubleClosing(stewardID, closing, DateTime.UtcNow)))
                         {
@@ -1424,6 +1442,9 @@ namespace Omnipotent.Services.Demiurge
 
                 // Deregister this wake's cancellation source (only if it's still ours).
                 activeWakeCts.TryRemove(new KeyValuePair<string, CancellationTokenSource>(stewardID, cts));
+                // Still open only when no model call succeeded. Stopped before one was tried is no failed start.
+                if (outcome == StewardEventTypes.WakeFailed || modelTurns > 0 && outcome != StewardEventTypes.WakeCancelled) start?.Finish(false, outcomeText);
+                else start?.Dispose();
                 try { parent.StimulusQueue.AcknowledgeWake(wakeID, outcome == StewardEventTypes.WakeCompleted); }
                 catch (Exception ex) { LogCleanupFailure(stewardID, wakeID, "acknowledge the wake's stimuli", ex); }
 
@@ -1570,9 +1591,9 @@ namespace Omnipotent.Services.Demiurge
                 if (!StewardMomentum.ShouldContinue(
                         parent.Settings.Get(stewardID).MomentumEnabled,
                         fresh?.Status,
-                        parent.RuntimeState.HasOpenSteps(stewardID),
+                        parent.RuntimeState.HasOpenSteps(stewardID) || parent.GrandPlans.GetReadyMilestones(stewardID).Count > 0,
                         parent.SubAgentRunner.HasLiveWake(stewardID),
-                        parent.Gates.ListPending(stewardID).Count,
+                        parent.Gates.ListPending(stewardID).Any(g => g.IsCompletion),
                         armedHook))
                     return;
                 parent.RuntimeState.EnqueueTrigger(stewardID, StewardMomentum.CreateTrigger(DateTime.UtcNow));
@@ -1693,6 +1714,23 @@ namespace Omnipotent.Services.Demiurge
                 if (queue.Count >= MaxPendingTriggers) return true; // already saturated with advice
                 queue.Enqueue($"[watchdog] {advice}");
                 return true;
+            }
+        }
+
+        /// <summary>
+        /// Hands the Commander a system notice it must not miss: into the running wake at its next turn, as a new
+        /// wake when it is asleep, or into the inbox while the Steward is paused.
+        /// </summary>
+        public void DeliverNotice(Steward steward, string notice)
+        {
+            lock (WakeGate(steward.StewardID))
+            {
+                if (!string.IsNullOrWhiteSpace(parent.Digests.GetDigest(steward.StewardID).ActiveWakeID))
+                    agentSteerQueue.GetOrAdd(steward.StewardID, _ => new ConcurrentQueue<string>()).Enqueue(notice);
+                else if (steward.Status is StewardStatus.Active or StewardStatus.Planning)
+                    WakeLocked(steward, notice, queueIfBusy: true, urgent: true);
+                else
+                    HoldTrigger(steward.StewardID, notice, fromKlives: false);
             }
         }
 
