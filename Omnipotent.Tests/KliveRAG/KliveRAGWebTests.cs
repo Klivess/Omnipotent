@@ -29,6 +29,13 @@ namespace Omnipotent.Tests.KliveRAG
         }
 
         [Fact]
+        public void TwoServersOnOneHost_DoNotShareACachedPage()
+        {
+            Assert.NotEqual(WebIngestPipeline.NormalizeUrl("http://example.com:8080/docs"), WebIngestPipeline.NormalizeUrl("http://example.com/docs"));
+            Assert.Equal("http://example.com/docs", WebIngestPipeline.NormalizeUrl("http://Example.com:80/docs/")); // as stored before
+        }
+
+        [Fact]
         public void HtmlExtractor_StripsScriptsAndTags_KeepsText()
         {
             string html = "<html><head><title>My Page</title><style>.x{color:red}</style></head>" +

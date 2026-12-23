@@ -281,7 +281,9 @@ namespace Omnipotent.Services.Demiurge
             lock (WakeGate(steward.StewardID))
             {
                 string? receipt = WakeForStimulusLocked(steward, trigger);
-                if (receipt == null) refusedAt[steward.StewardID] = System.Diagnostics.Stopwatch.GetTimestamp();
+                // A refusal by a running wake ends with that wake, so it is not remembered past it.
+                if (receipt == null && !activeWakeCts.ContainsKey(steward.StewardID))
+                    refusedAt[steward.StewardID] = System.Diagnostics.Stopwatch.GetTimestamp();
                 else refusedAt.TryRemove(steward.StewardID, out _);
                 return receipt;
             }

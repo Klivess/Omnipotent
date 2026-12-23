@@ -707,9 +707,25 @@ namespace Omnipotent.Services.Demiurge
             // the Grand Plan is being prepared.
             if (steward.Status is not (StewardStatus.Active or StewardStatus.Planning)) return Task.FromResult<string?>(null);
 
-            // Before the state is read, which costs a parse of the whole file for each stimulus waiting.
-            if (env.SourceKind != "inter-agent" && (string.IsNullOrEmpty(env.DestinationAgentID) || env.DestinationAgentID == "commander")
-                && CommanderRunner.WouldRefuseStimulus(steward.StewardID, StimulusTriggerText(env)))
+            string trigger = StimulusTriggerText(env);
+            bool directed = env.SourceKind == "inter-agent";
+            bool toCommander = string.IsNullOrEmpty(env.DestinationAgentID) || env.DestinationAgentID == "commander";
+            var agent = toCommander ? null : SubAgents.ListActive(steward.StewardID)
+                .FirstOrDefault(a => string.Equals(a.AgentID, env.DestinationAgentID, StringComparison.OrdinalIgnoreCase));
+            // Recover envelopes produced by older Commander wakes that addressed a worker by its
+            // visible role (the old org chart did not expose IDs). Unique roles are safe aliases.
+            if (!toCommander && agent == null && directed &&
+                SubAgents.TryResolveActiveTarget(steward.StewardID, env.DestinationAgentID, out var resolved, out _))
+                agent = resolved;
+            // Target retired/unknown — surface to the Commander instead of dropping.
+            if (!toCommander && agent == null) trigger = $"[undeliverable stimulus for {env.DestinationAgentID}] {trigger}";
+
+            // Before the state is read, which costs a parse of the whole file for each stimulus waiting. Directed
+            // messages to a live agent are steering, which a running wake accepts.
+            bool steering = directed && (toCommander || agent != null);
+            if (!steering && (agent == null
+                    ? CommanderRunner.WouldRefuseStimulus(steward.StewardID, trigger)
+                    : SubAgentRunner.WouldRefuseStimulus(steward.StewardID, agent.AgentID, trigger)))
                 return Task.FromResult<string?>(null);
 
             var runtime = RuntimeState.Get(steward.StewardID);
@@ -732,32 +748,15 @@ namespace Omnipotent.Services.Demiurge
             if (applicability == StewardWakeTriggerApplicability.Deferred)
                 return Task.FromResult<string?>(null);
 
-            string trigger = StimulusTriggerText(env);
-            if (string.IsNullOrEmpty(env.DestinationAgentID) || env.DestinationAgentID == "commander")
-            {
-                if (env.SourceKind == "inter-agent")
-                    return Task.FromResult(CommanderRunner.DeliverAgentMessage(steward, trigger));
-                return Task.FromResult(CommanderRunner.WakeForStimulus(steward, trigger));
-            }
-
-            var agent = SubAgents.ListActive(steward.StewardID)
-                .FirstOrDefault(a => string.Equals(a.AgentID, env.DestinationAgentID, StringComparison.OrdinalIgnoreCase));
-            // Recover envelopes produced by older Commander wakes that addressed a worker by its
-            // visible role (the old org chart did not expose IDs). Unique roles are safe aliases.
-            if (agent == null && env.SourceKind == "inter-agent" &&
-                SubAgents.TryResolveActiveTarget(steward.StewardID, env.DestinationAgentID, out var resolved, out _))
-                agent = resolved;
             if (agent == null)
-            {
-                // Target retired/unknown — surface to the Commander instead of dropping.
-                return Task.FromResult(CommanderRunner.WakeForStimulus(steward,
-                    $"[undeliverable stimulus for {env.DestinationAgentID}] {trigger}"));
-            }
+                return Task.FromResult(toCommander && directed
+                    ? CommanderRunner.DeliverAgentMessage(steward, trigger)
+                    : CommanderRunner.WakeForStimulus(steward, trigger));
             // Directed messages are live steering: if the worker is already running, fold the
             // message into that wake and return its receipt so the durable envelope is claimed.
             // Other stimulus kinds remain queued until they can start their own bounded wake.
             return Task.FromResult(SubAgentRunner.Wake(steward, agent, trigger,
-                queueIfBusy: env.SourceKind == "inter-agent", fromStimulusQueue: true));
+                queueIfBusy: directed, fromStimulusQueue: true));
         }
 
         /// <summary>What the woken agent reads. For an outside source the triage verdict is fenced with the

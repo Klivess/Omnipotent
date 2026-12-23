@@ -341,6 +341,11 @@ namespace Omnipotent.Services.Demiurge
         /// avoid stacking a redundant nudge behind work that is already running.</summary>
         public bool IsAwake(string stewardID, string agentID) => activeWakes.ContainsKey(Key(stewardID, agentID));
 
+        /// <summary>True when the wake this agent is in would refuse a stimulus from the queue, which offers it again.
+        /// Asked before the Steward's state is read, as for the Commander.</summary>
+        public bool WouldRefuseStimulus(string stewardID, string agentID, string trigger) =>
+            activeWakes.ContainsKey(Key(stewardID, agentID)) && !stimulusReceipts.Holds(Key(stewardID, agentID), trigger);
+
         /// <summary>True while ANY worker on the Steward holds an in-flight wake. Used by the
         /// runtime-state repair path, which must not rebuild a state any live wake is writing to.</summary>
         public bool HasLiveWake(string stewardID)

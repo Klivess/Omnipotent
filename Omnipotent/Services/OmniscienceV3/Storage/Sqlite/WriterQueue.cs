@@ -158,7 +158,8 @@ namespace Omnipotent.Services.OmniscienceV3.Storage.Sqlite
         }
 
         /// <summary>Pages this connection had to fetch from its file so far. Many of them during a slow write mean that it
-        /// waited for the disk; few mean that it was held up by something else.</summary>
+        /// waited for the disk. Few settle nothing on their own: pages read through the memory map (the first 256 MB of the
+        /// file) are not counted.</summary>
         private int PagesRead()
         {
             const int cacheMiss = 8; // SQLITE_DBSTATUS_CACHE_MISS

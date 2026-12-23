@@ -182,11 +182,11 @@ ON CONFLICT(url_hash) DO UPDATE SET url=$u, fetched_at=$f, expires_at=$e, status
             catch { return null; }
         }
 
-        private static string NormalizeUrl(string url)
+        internal static string NormalizeUrl(string url)
         {
             if (!Uri.TryCreate(url, UriKind.Absolute, out var uri)) return url.Trim().TrimEnd('/');
             string path = uri.AbsolutePath.TrimEnd('/');
-            return $"{uri.Scheme}://{uri.Host.ToLowerInvariant()}{path}{uri.Query}".TrimEnd('/');
+            return $"{uri.Scheme}://{uri.Authority.ToLowerInvariant()}{path}{uri.Query}".TrimEnd('/');
         }
 
         /// <summary>Nightly TTL eviction: drop ANY expired doc (web + omni-logs — chunks + embeddings

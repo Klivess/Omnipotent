@@ -173,6 +173,18 @@ namespace Omnipotent.Tests.AuditFixes.H2_Steward
             Assert.Equal(receipt, Wakes()[0].WakeID);
         }
 
+        [Fact]
+        public async Task StimuliForARetiredWorker_DoNotReadTheStateEither_WhileTheCommanderIsAwake()
+        {
+            WireModel();
+            Assert.NotNull(await Deliver(Envelope("timer", "the first")));
+            Assert.True(SpinWait.SpinUntil(() => { lock (asked) return asked.Count > 0; }, TimeSpan.FromSeconds(30)));
+            var env = Envelope("timer", "for someone gone");
+            env.DestinationAgentID = "a-retired-worker";
+            using (new FileStream(svc.RuntimeState.GetStatePath(steward.StewardID), FileMode.Open, FileAccess.Read, FileShare.None))
+                Assert.Null(await Deliver(env));
+        }
+
         [Theory]
         [InlineData(true)]  // the Commander is awake
         [InlineData(false)] // it has no permit
