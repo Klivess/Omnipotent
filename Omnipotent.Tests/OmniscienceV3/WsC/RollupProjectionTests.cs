@@ -282,6 +282,71 @@ namespace Omnipotent.Tests.OmniscienceV3.WsC
         }
 
         [Fact]
+        public async Task Zones_AreWrittenOnlyWhereTheyDiffer_AndEndUpTheSameAsWhenAllWereWritten()
+        {
+            await GiveRhythmAsync("synth-p2");
+            await DrainAsync();
+            List<string> Stored()
+            {
+                using var c = rt.Stores.Intel.OpenRead();
+                return c.Query(null, """
+                    SELECT person_id || '|' || month || '|' || quote(zone) || '|' || quote(offset_minutes) || '|' || quote(confidence) || '|' || method || '|' || quote(alternatives) || '|' || computed_at_ms
+                    FROM rollup_zones ORDER BY person_id, month
+                    """, r => r.GetString(0));
+            }
+            var rollups = rt.Host.Modules.OfType<RollupModule>().Single();
+            Task ZonesAsync()
+            {
+                clock.Advance(TimeSpan.FromMinutes(1));
+                return rollups.ExecuteAsync(new JobContext(
+                    new JobRecord(1, RollupModule.ModuleId, "zones", "stream", "zones", null, 100, Lane.Cpu, JobStates.Leased, 1, 5, 0, "test", null, null, null, null, null, null, clock.NowMs, clock.NowMs, null, null, null),
+                    clock, CancellationToken.None, _ => Task.FromResult(true)));
+            }
+            await ZonesAsync();
+            var first = Stored();
+            Assert.Contains(first, r => r.Contains("rhythm"));
+            Assert.Contains(first, r => r.Contains("|NULL|NULL|"));
+            await rt.Stores.Intel.WriteAsync((c, tx) =>
+            {
+                c.Exec(tx, "CREATE TABLE zone_writes(person_id TEXT, month TEXT)");
+                c.Exec(tx, "CREATE TRIGGER zone_upd AFTER UPDATE ON rollup_zones BEGIN INSERT INTO zone_writes VALUES(NEW.person_id, NEW.month); END");
+                c.Exec(tx, "CREATE TRIGGER zone_ins AFTER INSERT ON rollup_zones BEGIN INSERT INTO zone_writes VALUES(NEW.person_id, NEW.month); END");
+            });
+            long Writes() => Scalar<long>(rt.Stores.Intel, "SELECT COUNT(*) FROM zone_writes");
+
+            // Nothing changed: nothing is written, later run or not.
+            await ZonesAsync();
+            Assert.Equal(0, Writes());
+            Assert.Equal(first, Stored());
+
+            // Each column that is off, by however little, is put right; computed_at_ms still moves only with the zone.
+            string month = Scalar<string>(rt.Stores.Intel, "SELECT month FROM rollup_zones WHERE person_id='synth-p2' AND method LIKE 'rhythm%' LIMIT 1");
+            foreach (string wrong in new[] { "confidence=confidence+1e-12", "offset_minutes=NULL", "method='unknown'", "alternatives=NULL", "alternatives='[\"x\"]'" })
+            {
+                await rt.Stores.Intel.WriteAsync((c, tx) =>
+                {
+                    c.Exec(tx, $"UPDATE rollup_zones SET {wrong} WHERE person_id='synth-p2' AND month=$m", ("$m", month));
+                    c.Exec(tx, "DELETE FROM zone_writes");
+                });
+                Assert.NotEqual(first, Stored());
+                await ZonesAsync();
+                Assert.Equal(1, Writes());
+                Assert.Equal(first, Stored());
+            }
+
+            // Another zone, and a missing month: written with this run's time.
+            foreach (string sql in new[] { "UPDATE rollup_zones SET zone='Europe/London' WHERE person_id='synth-p2' AND month=$m", "DELETE FROM rollup_zones WHERE person_id='synth-p2' AND month=$m" })
+            {
+                await rt.Stores.Intel.WriteAsync((c, tx) => c.Exec(tx, sql, ("$m", month)));
+                await ZonesAsync();
+                Assert.Equal(clock.NowMs, Scalar<long>(rt.Stores.Intel, "SELECT computed_at_ms FROM rollup_zones WHERE person_id='synth-p2' AND month=$m", ("$m", month)));
+                Assert.Equal(first.Select(WithoutTime), Stored().Select(WithoutTime));
+                Assert.True(Scalar<long>(rt.Stores.Intel, "SELECT COUNT(*) FROM rollup_dirty") > 0); // its days are rebuilt
+            }
+            static string WithoutTime(string row) => row[..row.LastIndexOf('|')];
+        }
+
+        [Fact]
         public async Task Minors_GetRoutineInferenceAndTheServingFilterDoesNotRemoveIt()
         {
             await GiveRhythmAsync("synth-p2");

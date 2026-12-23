@@ -139,6 +139,80 @@ public sealed class TripwireStoreTests : IDisposable
     }
 
     [Fact]
+    public async Task AQuietSummary_IsKeptOnlyWhileARefreshWouldWriteTheSame()
+    {
+        using var store = await CreateStoreAsync();
+        async Task<TripwireRecord> NewAsync(string name, params double[] daysAgo)
+        {
+            var created = await store.CreateAsync(name, "Klives", new TripwireSettings { RetentionDays = 90 }, new[]
+            {
+                new TripwireTarget { Label = "Main", DestinationUrl = "https://example.com" },
+            });
+            foreach (double days in daysAgo)
+                await store.RecordEventAsync(created, created.Targets[0], NewEvent(created, created.Targets[0], "v" + days, DateTimeOffset.UtcNow.AddDays(-days)), 60);
+            await store.RefreshSummarySnapshotAsync(created.Id);
+            return created;
+        }
+        var never = await NewAsync("Never tripped");
+        var old = await NewAsync("Old trips", 80, 60, 31);
+        var month = await NewAsync("This month", 60, 20);
+        var today = await NewAsync("Today", 60, 0);
+        // Inside the hour by which the hourly series reaches further back than the 30 days.
+        var edge = await NewAsync("Edge", 30 + 0.5 / 24);
+        var all = await store.ListTripwireIdsAsync();
+
+        // Kept ones read as a refresh would have written them, and are fresh again.
+        string before = (await store.GetSummarySnapshotJsonAsync(old.Id))!;
+        await ExecuteAsync(store, "UPDATE tripwire_summary_snapshots SET generated_utc='2020-01-01T00:00:00.0000000+00:00'");
+        Assert.Equal(new[] { never.Id, old.Id }.Order(), (await store.KeepQuietSummariesAsync(all)).Order());
+        Assert.Equal(before, await store.GetSummarySnapshotJsonAsync(old.Id));
+        Assert.Null(await store.GetSummarySnapshotJsonAsync(month.Id));
+        Assert.Null(await store.GetSummarySnapshotJsonAsync(today.Id));
+        Assert.Null(await store.GetSummarySnapshotJsonAsync(edge.Id));
+        await store.RefreshSummarySnapshotAsync(old.Id);
+        Assert.Equal(before, await store.GetSummarySnapshotJsonAsync(old.Id));
+        Assert.Equal(old.Id, Assert.Single(await store.KeepQuietSummariesAsync(new[] { old.Id }))); // only those asked about
+
+        // The last trip leaves the window: the summary that still shows it is refreshed once and then kept.
+        await ExecuteAsync(store, $"UPDATE tripwire_events SET tripped_utc='{DateTimeOffset.UtcNow.AddDays(-31):O}' WHERE tripwire_id='{month.Id}'");
+        Assert.DoesNotContain(month.Id, await store.KeepQuietSummariesAsync(all));
+        await store.RefreshSummarySnapshotAsync(month.Id);
+        Assert.Empty((await store.GetSummarySnapshotAsync(month.Id))!.Hourly);
+        Assert.Contains(month.Id, await store.KeepQuietSummariesAsync(all));
+
+        // A new trip, retention and a clear each end it at once, before any mark is set.
+        await store.RecordEventAsync(never, never.Targets[0], NewEvent(never, never.Targets[0], "new", DateTimeOffset.UtcNow), 60);
+        Assert.DoesNotContain(never.Id, await store.KeepQuietSummariesAsync(all));
+        await store.UpdateAsync(old.Id, "Old trips", new TripwireSettings { RetentionDays = 70 }, null);
+        await store.CleanupExpiredEventsAsync();
+        Assert.DoesNotContain(old.Id, await store.KeepQuietSummariesAsync(all));
+        await store.RefreshSummarySnapshotAsync(old.Id);
+        Assert.Contains(old.Id, await store.KeepQuietSummariesAsync(all));
+        await store.ClearEventsAsync(old.Id);
+        Assert.DoesNotContain(old.Id, await store.KeepQuietSummariesAsync(all));
+        await store.RefreshSummarySnapshotAsync(old.Id);
+        Assert.Equal(0, (await store.GetSummarySnapshotAsync(old.Id))!.TotalTrips);
+
+        // A deleted one is not brought back; a missing or older-shaped summary is left to the refresh.
+        await store.DeleteAsync(month.Id);
+        await ExecuteAsync(store, $"DELETE FROM tripwire_summary_snapshots WHERE tripwire_id='{today.Id}'; UPDATE tripwire_summary_snapshots SET summary_json='{{}}' WHERE tripwire_id='{old.Id}'");
+        var kept = await store.KeepQuietSummariesAsync(all);
+        Assert.DoesNotContain(month.Id, kept);
+        Assert.DoesNotContain(today.Id, kept);
+        Assert.DoesNotContain(old.Id, kept);
+        Assert.Empty(await store.KeepQuietSummariesAsync(Array.Empty<string>()));
+    }
+
+    private static async Task ExecuteAsync(TripwireStore store, string sql)
+    {
+        await using var conn = new SqliteConnection($"Data Source={store.DbPath}");
+        await conn.OpenAsync();
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = sql;
+        await cmd.ExecuteNonQueryAsync();
+    }
+
+    [Fact]
     public async Task EventPageTotals_TrackRetainedRowsAfterCleanupAndClear()
     {
         using var store = await CreateStoreAsync();

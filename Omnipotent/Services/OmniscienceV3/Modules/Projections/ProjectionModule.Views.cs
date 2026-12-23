@@ -64,10 +64,7 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Projections
                 exists = corpus.Scalar<long>(null, "SELECT COUNT(*) FROM persons WHERE person_id=$p", ("$p", person)) > 0;
             // A merged-away id loses its own views (the survivor is projected under its canonical id); an erased person loses both.
             foreach (var gone in new[] { personId != person ? personId : null, exists ? null : person }.OfType<string>().Distinct())
-            {
-                await Context.ReadModels.DeleteAsync(Dossier, gone, ct).ConfigureAwait(false);
-                await Context.Stores.Intel.WriteAsync((c, tx) => c.Exec(tx, "DELETE FROM projection_people WHERE person_id=$p", ("$p", gone)), ct).ConfigureAwait(false);
-            }
+                await Context.ReadModels.DeleteAsync(Dossier, gone, ct, (c, tx) => c.Exec(tx, "DELETE FROM projection_people WHERE person_id=$p", ("$p", gone))).ConfigureAwait(false);
             if (!exists) return;
 
             var band = Context.Policy.BandOf(person, now);
@@ -179,12 +176,13 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Projections
                 AnalysisOff: Storage.AnalysisOff.IsOff(Context.Stores, person));
             long seq;
             using (var cr = Context.Stores.Corpus.OpenRead()) seq = ChangeLog.MaxSeq(cr);
-            await Context.ReadModels.PutAsync(Dossier, person, 1, now, seq, dossier, ct).ConfigureAwait(false);
 
             var sentiment = labels.Recent.GetValueOrDefault("sentiment");
             var card = new PersonCardDto(person, displayName, isSelf, tier, pinned, band.ToString(), platforms, activity.FirstMs, activity.LastMs, activity.Msgs, activity.Msgs30,
                 activity.Msgs90, guilds.FirstOrDefault()?.Name, sentiment);
-            await Context.Stores.Intel.WriteAsync((c, tx) => c.Exec(tx, """
+            string cardJson = JsonSerializer.Serialize(card, Kernel.Jobs.KernelJson.Options);
+            // The dossier and its directory row in one write: the daily pass does this for every person there is.
+            await Context.ReadModels.PutAsync(Dossier, person, 1, now, seq, dossier, ct, (c, tx) => c.Exec(tx, """
                 INSERT INTO projection_people(person_id, display_name, sort_name, tier, pinned, band, is_self, platforms, identities, first_seen_ms, last_seen_ms,
                     msgs_total, msgs_30d, msgs_90d, card_json, as_of_ms, source_seq)
                 VALUES($p,$n,$s,$t,$pin,$b,$self,$pl,$i,$f,$l,$tot,$m30,$m90,$card,$a,$q)
@@ -194,7 +192,7 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Projections
                     as_of_ms=excluded.as_of_ms, source_seq=excluded.source_seq
                 """, ("$p", person), ("$n", displayName), ("$s", SortName(displayName)), ("$t", tier), ("$pin", pinned ? 1 : 0), ("$b", band.ToString()), ("$self", isSelf ? 1 : 0),
                 ("$pl", string.Join(",", platforms)), ("$i", identities.Count), ("$f", activity.FirstMs ?? 0), ("$l", activity.LastMs ?? 0), ("$tot", activity.Msgs),
-                ("$m30", activity.Msgs30), ("$m90", activity.Msgs90), ("$card", JsonSerializer.Serialize(card, Kernel.Jobs.KernelJson.Options)), ("$a", now), ("$q", seq)), ct).ConfigureAwait(false);
+                ("$m30", activity.Msgs30), ("$m90", activity.Msgs90), ("$card", cardJson), ("$a", now), ("$q", seq))).ConfigureAwait(false);
         }
 
         /// <summary>Case- and accent-folded name for ordering and prefix search.</summary>
