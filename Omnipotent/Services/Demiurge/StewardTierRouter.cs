@@ -38,7 +38,7 @@ namespace Omnipotent.Services.Demiurge
             "update_plan", "report_progress",
             "list_steward_directives", "acknowledge_steward_directive", "complete_steward_directive",
             "update_observable", "list_observables",
-            "select_primary_result",
+            "select_primary_result", "update_story", "showcase_result",
             "update_checkpoint", "get_checkpoint",
             "account_register", "account_list", "account_update", "record_external_action",
             "klivemail_create_mailbox", "klivemail_list_messages", "klivemail_get_message", "klivemail_wait_for_code", "klivemail_send",
@@ -61,7 +61,7 @@ namespace Omnipotent.Services.Demiurge
         /// <summary>Tools reserved to the Commander (strategy/lifecycle-level), not sub-agents.</summary>
         private static readonly HashSet<string> CommanderOnlyTools = new(StringComparer.Ordinal)
         {
-            "select_primary_result",
+            "select_primary_result", "update_story",
             "complete_steward", "request_user_approval", "request_budget_increase", "request_human", "retire_sub_agent", "assign_plan_work",
             // (record_money_spend is open to workers, but only for purchases they already made: StewardPurchaseRecorder.)
             // Deciding what happens to a retired agent's work is a staffing decision, and staffing is

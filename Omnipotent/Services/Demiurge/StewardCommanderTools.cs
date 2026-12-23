@@ -76,6 +76,10 @@ namespace Omnipotent.Services.Demiurge
         public StewardFileStore? Files { get; set; }
         /// <summary>Named live values the agents maintain for Klives' at-a-glance dashboard.</summary>
         public StewardObservableStore? Observables { get; set; }
+        /// <summary>The plain summary, strategy and results Klives sees first.</summary>
+        public StewardStoryStore? Stories { get; set; }
+        /// <summary>Called with the Steward's ID after its story or results change.</summary>
+        public Action<string>? StoryChanged { get; set; }
         /// <summary>Machine-owned runtime/checkpoint state, separate from model-authored digest prose.</summary>
         public StewardRuntimeStateStore? RuntimeState { get; set; }
         /// <summary>Durable Klives rules/tasks/steering receipts, never folded into the digest.</summary>
@@ -882,6 +886,67 @@ namespace Omnipotent.Services.Demiurge
                         return new CommanderToolResult($"Primary result nominated: {observable.Name}. Klives' pin, if present, remains authoritative.");
                     }
                     catch (ArgumentException ex) { return FailedResult(ex.Message); }
+                }
+
+                case "update_story":
+                {
+                    if (Stories == null) return FailedResult("The story is unavailable.");
+                    try
+                    {
+                        var moves = (a["strategy"] as JArray)?.Select(m => new StewardStrategyMove
+                        {
+                            Title = (string?)(m as JObject)?["title"] ?? "", Why = (string?)(m as JObject)?["why"] ?? "",
+                        }).ToList();
+                        var current = stewardStore.GetSteward(steward.StewardID) ?? steward;
+                        Stories.SetStanding(steward.StewardID, (string?)a["summary"], moves, (double?)a["resultTarget"],
+                            (current.PinnedResult ?? current.CommanderResult)?.ObservableID);
+                        StoryChanged?.Invoke(steward.StewardID);
+                        eventLog.Append(Evt(StewardEventTypes.ObservableChanged, "commander", "Updated the story: "
+                            + ((string?)a["summary"] ?? (moves != null ? "new strategy." : "new result target."))));
+                        return new CommanderToolResult("Story updated. Klives sees it now.");
+                    }
+                    catch (Exception ex) when (ex is ArgumentException or FormatException or InvalidCastException) { return FailedResult(ex.Message); }
+                }
+
+                case "showcase_result":
+                {
+                    if (Stories == null || Artifacts == null) return FailedResult("The story is unavailable.");
+                    string title = ((string?)a["title"] ?? "").Trim(), detail = ((string?)a["detail"] ?? "").Trim(), path = ((string?)a["path"] ?? "").Trim();
+                    try
+                    {
+                        StewardStoryStore.CheckHighlight(title, detail);
+                        string? pictureID = null, filePath = null;
+                        if (path.Length > 0)
+                        {
+                            if (Files == null) return FailedResult("Steward files are unavailable.");
+                            var entry = Files.Stat(steward.StewardID, path);
+                            if (entry?.Kind != StewardFileKind.File) return FailedResult($"No file at '{path}'.");
+                            filePath = entry.Path;
+                            byte[]? image = StewardShowcase.ReadImage(Files, steward.StewardID, entry, out string contentType);
+                            if (image != null)
+                            {
+                                pictureID = Artifacts.Save(steward.StewardID, image, contentType, title, entry.Path, wakeID, actingAgentID).ArtifactID;
+                                Artifacts.Keep(steward.StewardID, pictureID);
+                            }
+                        }
+                        if (pictureID == null && ParseBool(a["useScreen"]?.ToString(), defaultValue: false))
+                        {
+                            pictureID = Artifacts.LatestScreenshot(steward.StewardID, actingAgentID, DateTime.UtcNow.AddMinutes(-15))?.ArtifactID;
+                            if (pictureID == null || !Artifacts.Keep(steward.StewardID, pictureID))
+                                return FailedResult("You have no desktop screenshot from the last 15 minutes. Show the result on your desktop, take a screenshot, then call this again.");
+                        }
+                        Stories.AddHighlight(steward.StewardID, new StewardHighlight
+                        {
+                            Title = title, Detail = detail, AgentID = actingAgentID, ArtifactID = pictureID, FilePath = filePath,
+                        });
+                        StoryChanged?.Invoke(steward.StewardID);
+                        var shown = Evt(StewardEventTypes.ArtifactAdded, actingAgentID == "commander" ? "commander" : "agent", $"Result: {title}");
+                        if (pictureID != null) shown.ArtifactIDs = new List<string> { pictureID };
+                        eventLog.Append(shown);
+                        return new CommanderToolResult(pictureID != null ? "Shown to Klives with its picture, which is kept for good."
+                            : "Shown to Klives without a picture. Pass an image path or useScreen when there is something to see.");
+                    }
+                    catch (Exception ex) when (ex is ArgumentException or IOException or StewardFileException) { return FailedResult(ex.Message); }
                 }
 
                 case "update_observable":
@@ -2522,6 +2587,9 @@ namespace Omnipotent.Services.Demiurge
                     var progressEvent = Evt(StewardEventTypes.GrandPlanProgress, "commander", note.Length > 0 ? $"{msg} {note}" : msg);
                     progressEvent.PayloadJson = JsonConvert.SerializeObject(new { evidence = evidenceText, evidenceSequence, evidenceArtifacts });
                     eventLog.Append(progressEvent);
+                    // Evidence Klives may want to see later must outlive the 48 h screenshot retention.
+                    foreach (string evidenceArtifact in evidenceArtifacts) Artifacts?.Keep(steward.StewardID, evidenceArtifact);
+                    StoryChanged?.Invoke(steward.StewardID);
                     if (RuntimeState != null)
                     {
                         var approved = GrandPlans.GetCurrentApproved(steward.StewardID);

@@ -35,6 +35,7 @@ public sealed class StewardRouteRegistrationTests
 
         stopwatch.Stop();
         Assert.True(api.ControllerLookup.ContainsKey("/demiurge/overview"));
+        Assert.True(api.ControllerLookup.ContainsKey("/demiurge/story"));
         Assert.True(api.ControllerLookup.ContainsKey("/demiurge/get"));
         Assert.True(api.ControllerLookup.ContainsKey("/demiurge/analytics/all"));
         Assert.True(api.ControllerLookup.ContainsKey("/demiurge/cost-simulator"));

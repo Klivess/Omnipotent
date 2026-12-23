@@ -69,6 +69,28 @@ public sealed class OverviewSteward
     public OverviewResult Result { get; set; } = new();
     public List<ResultOption> ResultOptions { get; set; } = new();
     public List<OverviewPoint> Series { get; set; } = new();
+    // ── the command center map ──
+    public string Summary { get; set; } = "";
+    public string SummarySource { get; set; } = "";
+    public StoryProgress? Progress { get; set; }
+    public List<StoryStone> Milestones { get; set; } = new();
+    public DateTime? ExpectedFinishAt { get; set; }
+    public List<StoryAgent> Agents { get; set; } = new();
+    public StoryMadeItem? LatestMade { get; set; }
+    public int MadeTotal { get; set; }
+    public double? BudgetDaysRemaining { get; set; }
+
+    internal void CopyMapTo(OverviewSteward row)
+    {
+        row.Summary = Summary;
+        row.SummarySource = SummarySource;
+        row.Progress = Progress;
+        row.Milestones = Milestones;
+        row.ExpectedFinishAt = ExpectedFinishAt;
+        row.Agents = Agents;
+        row.LatestMade = LatestMade;
+        row.MadeTotal = MadeTotal;
+    }
 }
 
 public sealed class StewardOverviewSnapshot
@@ -211,6 +233,8 @@ public sealed class StewardOverviewService(Demiurge parent)
                 row.ActivityPhase = activity.FirstOrDefault()?.Phase;
             }
             catch (Exception ex) { Warn(result, row.StewardID, "live agent activity", ex); }
+            try { Live(row.StewardID, "story", () => { var map = new OverviewSteward(); parent.Story.Describe(p, map, now); return map; }).CopyMapTo(row); }
+            catch (Exception ex) { Warn(result, row.StewardID, "story", ex); }
             var snapshot = snapshots[i];
             row.HistoricalReady = snapshot != null;
             if (snapshot != null)
@@ -222,6 +246,7 @@ public sealed class StewardOverviewService(Demiurge parent)
                     row.RangeTokens = snapshot.Summary.RangeTokens;
                     row.CompletedSteps = snapshot.Summary.CompletedSteps;
                     row.HistoricalAt = snapshot.GeneratedAt;
+                    row.BudgetDaysRemaining = snapshot.Budget?.EstimatedDaysRemaining;
                     row.Series = (snapshot.Series ?? []).Where(point => point != null).Select(Point).ToList();
                     result.Execution.Add(snapshot.Execution);
                 }
