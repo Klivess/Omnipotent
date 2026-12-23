@@ -10,5 +10,7 @@ public static class Registry
         () => new FileWriteBenchmark(),
         () => new FileWriteBurstBenchmark(),
         () => new CodebaseIndexRefreshBenchmark(),
+        () => new VectorIndexDueBenchmark(),
+        () => new VectorReassignBenchmark(),
     ];
 }

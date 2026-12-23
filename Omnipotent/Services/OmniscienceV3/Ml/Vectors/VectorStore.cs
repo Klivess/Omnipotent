@@ -318,9 +318,15 @@ CREATE TABLE vector_ivf(
             var index = Index(space, model);
             if (index == null) return null;
             using var c = store.OpenRead();
-            string keep = "ivf" + (index.WriteVersion!.Version).ToString(CultureInfo.InvariantCulture) + ":%";
-            long stale = c.Scalar<long>(null, "SELECT COUNT(*) FROM vectors WHERE space=$s AND model=$m AND (partition_key IS NULL OR partition_key NOT LIKE $k)",
-                ("$s", space), ("$m", model), ("$k", keep));
+            // Rows not under the newest version, in three seeks of ix_vectors_partition that together meet each such row
+            // once. "NOT LIKE 'ivf3:%'" said the same but read the whole space to find the few, or none, that it matched.
+            // One statement, so all three see the same moment.
+            string version = "ivf" + index.WriteVersion!.Version.ToString(CultureInfo.InvariantCulture);
+            long stale = c.Scalar<long>(null, """
+                SELECT (SELECT COUNT(*) FROM vectors WHERE space=$s AND model=$m AND partition_key IS NULL)
+                     + (SELECT COUNT(*) FROM vectors WHERE space=$s AND model=$m AND partition_key < $from)
+                     + (SELECT COUNT(*) FROM vectors WHERE space=$s AND model=$m AND partition_key >= $to)
+                """, ("$s", space), ("$m", model), ("$from", version + ":"), ("$to", version + ";")); // ';' follows ':'
             return new IvfStatus(index.Active.Version, index.WriteVersion.Centroids.Length, index.TrainedOn, index.TrainedAtMs, index.Pending?.Version, stale);
         }
 
@@ -353,15 +359,26 @@ CREATE TABLE vector_ivf(
             return version;
         }
 
+        private long LastRowId()
+        {
+            using var c = store.OpenRead();
+            return c.Scalar<long?>(null, "SELECT MAX(rowid) FROM vectors") ?? 0;
+        }
+
         /// <summary>Whether a space's index should be built or rebuilt: it has none and at least <paramref name="threshold"/> vectors,
         /// it has grown four-fold since it was trained, a rebuild is still moving rows, or more than 5% of rows are unfiled.
         /// Without an index every unscoped search reads and scores the whole space.</summary>
         public bool IndexDue(string space, string model, long threshold)
         {
-            long count = Count(space, model);
+            // Asked every 30 seconds, nearly always of a space with nothing to do, so the rows are counted only when
+            // the answer turns on it. The last rowid costs one seek and is never below the number of rows.
             var status = Status(space, model);
-            return (status == null && count >= threshold)
-                   || (status != null && (count >= status.TrainedOn * 4 || status.PendingVersion != null || status.UnassignedOrStale > count / 20));
+            if (status?.PendingVersion != null) return true;
+            long due = status == null ? threshold : status.TrainedOn * 4;
+            bool nothingUnfiled = status == null || status.UnassignedOrStale == 0;
+            if (nothingUnfiled && LastRowId() < due) return false;
+            long count = Count(space, model);
+            return count >= due || (status != null && status.UnassignedOrStale > count / 20);
         }
 
         /// <summary>Trains a version when the space has none or has outgrown it, then files every row under the newest version

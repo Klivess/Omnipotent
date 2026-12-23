@@ -462,11 +462,7 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Classification
         /// <summary>Builds or rebuilds the message IVF index when the space has grown past the threshold.</summary>
         private async Task MaybeScheduleIvfAsync(CancellationToken ct)
         {
-            long count = Vectors.Count(VectorSpaces.Message, Encoder.ModelVersion);
-            long threshold = Setting(IvfThresholdSetting, 50_000);
-            var status = Vectors.Status(VectorSpaces.Message, Encoder.ModelVersion);
-            bool wanted = (status == null && count >= threshold) || (status != null && (count >= status.TrainedOn * 4 || status.PendingVersion != null || status.UnassignedOrStale > count / 20));
-            if (!wanted) return;
+            if (!Vectors.IndexDue(VectorSpaces.Message, Encoder.ModelVersion, Setting(IvfThresholdSetting, 50_000))) return;
             await Context.Jobs.EnqueueAsync(Job("ivf", "space", VectorSpaces.Message, priority: 70), ct).ConfigureAwait(false);
         }
 
