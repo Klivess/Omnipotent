@@ -41,8 +41,12 @@ namespace Omnipotent.Services.OmniTumblr.Engine
         internal const string MayBeOnTumblr = "Its last upload may have reached Tumblr, so its content stays until the publisher has checked. Cancel it instead if you don't want it.";
         private static readonly TimeSpan[] CaptionBackoff =
         {
-            TimeSpan.FromMinutes(3), TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(30), TimeSpan.FromHours(1), TimeSpan.FromHours(2),
+            TimeSpan.FromMinutes(3), TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(30), TimeSpan.FromHours(1), TimeSpan.FromHours(2), TimeSpan.FromHours(6),
         };
+        /// <summary>How long before its time a post stops waiting for an AI caption and takes the blog's fallback.</summary>
+        internal static readonly TimeSpan CaptionDeadline = TimeSpan.FromMinutes(20);
+        /// <summary>The longest wait between tries once a post that holds out for its caption is due.</summary>
+        private static readonly TimeSpan OverdueCaptionWait = TimeSpan.FromHours(2);
 
         private readonly OmniTumblrStore store;
         private readonly OmniTumblrContentSources content;
@@ -519,6 +523,7 @@ namespace Omnipotent.Services.OmniTumblr.Engine
                         var slot = freeSlots.Dequeue();
                         post.SlotUtc = slot;
                         post.ScheduledUtc = OmniTumblrScheduleMath.ApplyJitter(slot, Math.Clamp(strategy.JitterMinutes, 0, 120), blog.BlogId);
+                        post.CaptionInfo.RetryAfterUtc = null; // it was set to suit the old time
                         post.NextAttemptUtc = null;
                     }
                     else
@@ -676,10 +681,51 @@ namespace Omnipotent.Services.OmniTumblr.Engine
 
         // ─────────────────────────────── Preparation ───────────────────────────────
 
+        /// <summary>
+        /// The post carries the fallback because the model failed, and there is still time to write it a caption.
+        /// Until December 2026 four failures in 45 minutes settled it, on posts days away; those, and a post moved
+        /// to a later time after falling back, get another go.
+        /// </summary>
+        private static bool FellBackTooSoon(OmniTumblrPost p, OmniTumblrBlog? blog, DateTime now) =>
+            blog != null && !p.CaptionPending && !p.IsReblog && !p.NeedsReconcile
+            && p.Status is PostStatus.Planned or PostStatus.Ready or PostStatus.AwaitingApproval
+            && p.CaptionInfo is { Mode: CaptionMode.AI, Edited: false, Failures: > 0, Error: not null }
+            && (string.IsNullOrWhiteSpace(p.Caption) || p.Caption == blog.Strategy.FixedCaption)
+            && p.ScheduledUtc - now > CaptionDeadline;
+
+        /// <summary>Puts posts that took the fallback too soon back in line for an AI caption. Returns how many.</summary>
+        internal int ReopenFallbackCaptions()
+        {
+            DateTime now = clock();
+            if (!store.Read(s => s.AllPosts().Any(p => FellBackTooSoon(p, s.Blog(p.BlogId), now)))) return 0;
+            return store.Mutate(s =>
+            {
+                int reopened = 0;
+                foreach (var group in s.AllPosts().Where(p => FellBackTooSoon(p, s.Blog(p.BlogId), now)).ToList().GroupBy(p => p.BlogId))
+                {
+                    foreach (var post in group)
+                    {
+                        post.Caption = null;
+                        post.CaptionPending = true;
+                        post.CaptionInfo.Failures = 0;
+                        post.CaptionInfo.RetryAfterUtc = null;
+                        post.Slug = null; // made from the caption
+                        post.Status = PostStatus.Planned;
+                        s.Touch(post, now);
+                        reopened++;
+                    }
+                    s.AddEvent(EventLevel.Info, "caption.reopened",
+                        $"@{s.Blog(group.Key)!.Name}: {group.Count()} queued post(s) had taken the fallback after the AI caption failed; writing their captions again.", group.Key, utc: now);
+                }
+                return reopened;
+            });
+        }
+
         /// <summary>Prepares up to <paramref name="max"/> posts that still need media info or a caption, soonest first.</summary>
         public async Task<int> PrepareDueAsync(int max, CancellationToken ct)
         {
             DateTime now = clock();
+            ReopenFallbackCaptions();
             var due = store.Read(s => s.AllPosts()
                 .Where(p => p.Status is PostStatus.Planned or PostStatus.Ready or PostStatus.AwaitingApproval)
                 .Where(p => p.Status == PostStatus.Planned || p.CaptionPending || p.Media.Any(m => NeedsThumbnail(m, now)))
@@ -903,8 +949,12 @@ namespace Omnipotent.Services.OmniTumblr.Engine
                         live.CaptionInfo.Failures++;
                         live.CaptionInfo.Error = error;
                         var wait = CaptionBackoff[Math.Min(live.CaptionInfo.Failures - 1, CaptionBackoff.Length - 1)];
-                        live.CaptionInfo.RetryAfterUtc = now + wait;
-                        bool deadline = live.ScheduledUtc - now < TimeSpan.FromMinutes(20) || live.CaptionInfo.Failures >= 4;
+                        // However often it has failed, the caption is worth waiting for until the post is nearly due. The
+                        // last try is brought forward to that moment, so that the fallback is in place in time.
+                        DateTime lastTry = live.ScheduledUtc - CaptionDeadline;
+                        bool deadline = lastTry <= now;
+                        if (deadline && wait > OverdueCaptionWait) wait = OverdueCaptionWait;
+                        live.CaptionInfo.RetryAfterUtc = !deadline && now + wait > lastTry ? lastTry : now + wait;
                         if (deadline && liveBlog.Strategy.Ai.Fallback != CaptionFallback.Hold)
                         {
                             live.Caption = liveBlog.Strategy.Ai.Fallback == CaptionFallback.Fixed ? liveBlog.Strategy.FixedCaption ?? "" : "";

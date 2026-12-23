@@ -1270,6 +1270,7 @@ h1{{margin:0 0 8px;font-size:20px;color:{accent}}}p{{margin:0;color:#b3c2ad}}sma
                 if (scheduled.HasValue)
                 {
                     post.ScheduledUtc = scheduled.Value;
+                    post.CaptionInfo.RetryAfterUtc = null; // it was set to suit the old time
                     post.NextAttemptUtc = null;
                     post.BlockedReason = null;
                     post.ManualOverride = true;
@@ -1329,6 +1330,7 @@ h1{{margin:0 0 8px;font-size:20px;color:{accent}}}p{{margin:0;color:#b3c2ad}}sma
                 post.Approved = true;
                 post.ManualOverride = true;
                 post.ScheduledUtc = now;
+                post.CaptionInfo.RetryAfterUtc = null; // a caption still waiting is written now, or the fallback used
                 post.NextAttemptUtc = null;
                 post.BlockedReason = post.CaptionPending ? "Writing the caption first." : null;
                 s.Touch(post, now);
@@ -1433,6 +1435,7 @@ h1{{margin:0 0 8px;font-size:20px;color:{accent}}}p{{margin:0;color:#b3c2ad}}sma
                 post.Deferrals = 0;
                 post.ManualOverride = true;
                 post.ScheduledUtc = post.ScheduledUtc < now ? now : post.ScheduledUtc;
+                post.CaptionInfo.RetryAfterUtc = null;
                 post.NextAttemptUtc = null;
                 post.BlockedReason = null;
                 s.Touch(post, now);

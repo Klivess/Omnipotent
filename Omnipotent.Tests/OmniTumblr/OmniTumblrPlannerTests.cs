@@ -206,6 +206,160 @@ namespace Omnipotent.Tests.OmniTumblr
             Assert.Equal(PostStatus.Ready, post.Status);
         }
 
+        /// <summary>
+        /// In December 2026 the model could not be reached for two days. Four failures in 45 minutes left every post
+        /// planned meanwhile without a caption for good, twelve days before it was due.
+        /// </summary>
+        [Fact]
+        public async Task AnAiCaptionThatKeepsFailing_IsWaitedForWhileThePostIsNotDue_AndWrittenOnceTheModelIsBack()
+        {
+            using var h = new Harness(Start);
+            string blogId = AutopilotBlog(h, h.Connect());
+            h.AddReel("a");
+            await h.Planner.PlanBlogAsync(blogId, CancellationToken.None);
+            h.Model.Default = "I'm sorry, I can't.";
+
+            for (int i = 0; i < 6; i++)
+            {
+                await h.Planner.PrepareDueAsync(5, CancellationToken.None);
+                h.Clock.Now = Assert.Single(h.Posts(blogId)).CaptionInfo.RetryAfterUtc!.Value;
+            }
+            var post = Assert.Single(h.Posts(blogId));
+            Assert.Equal(6, post.CaptionInfo.Failures);
+            Assert.True(post.CaptionPending);
+            Assert.Equal(PostStatus.Planned, post.Status);
+            Assert.StartsWith("Waiting for an AI caption", post.BlockedReason);
+            var said = h.Store.Read(s => OmniTumblrViews.Attention(s, h.Clock.Now, true, true, true));
+            Assert.Contains(said, a => a.BlogId == blogId && a.Title.Contains("no AI caption yet") && a.Detail.Contains("no usable caption"));
+
+            h.Model.Default = new FakeCaptionModel().Default;
+            await h.Planner.PrepareDueAsync(5, CancellationToken.None);
+
+            post = h.Post(post.PostId);
+            Assert.Equal("when the build finally passes", post.Caption);
+            Assert.Equal(PostStatus.Ready, post.Status);
+            Assert.Null(post.BlockedReason);
+            Assert.DoesNotContain(h.Store.Read(s => OmniTumblrViews.Attention(s, h.Clock.Now, true, true, true)), a => a.Title.Contains("no AI caption yet"));
+        }
+
+        [Fact]
+        public async Task TheLastTryForACaption_ComesInTimeForTheFallback_HoweverLongTheBackoff()
+        {
+            using var h = new Harness(Start);
+            string blogId = AutopilotBlog(h, h.Connect());
+            h.AddReel("a");
+            await h.Planner.PlanBlogAsync(blogId, CancellationToken.None);
+            h.Model.Default = "I'm sorry, I can't.";
+            var post = Assert.Single(h.Posts(blogId));
+            h.Store.Mutate(s => { s.FindPost(post.PostId)!.CaptionInfo.Failures = 5; }); // the next wait is six hours
+
+            h.Clock.Now = post.ScheduledUtc.AddHours(-1);
+            await h.Planner.PrepareDueAsync(5, CancellationToken.None);
+            var waiting = h.Post(post.PostId);
+            Assert.True(waiting.CaptionPending);
+            Assert.Equal(post.ScheduledUtc.AddMinutes(-20), waiting.CaptionInfo.RetryAfterUtc);
+
+            h.Clock.Now = waiting.CaptionInfo.RetryAfterUtc!.Value;
+            await h.Planner.PrepareDueAsync(5, CancellationToken.None);
+            var settled = h.Post(post.PostId);
+            Assert.False(settled.CaptionPending);
+            Assert.Equal("", settled.Caption);
+            Assert.Equal(PostStatus.Ready, settled.Status);
+
+            // It stays settled: the post is about to go out.
+            Assert.Equal(0, h.Planner.ReopenFallbackCaptions());
+        }
+
+        [Fact]
+        public async Task APostThatHoldsOutForItsCaption_IsTriedAtLeastEveryTwoHoursOnceItIsDue()
+        {
+            using var h = new Harness(Start);
+            string blogId = AutopilotBlog(h, h.Connect(), s => s.Ai.Fallback = CaptionFallback.Hold);
+            h.AddReel("a");
+            await h.Planner.PlanBlogAsync(blogId, CancellationToken.None);
+            h.Model.Default = "I'm sorry, I can't.";
+            var post = Assert.Single(h.Posts(blogId));
+            h.Store.Mutate(s => { s.FindPost(post.PostId)!.CaptionInfo.Failures = 9; });
+            h.Clock.Now = post.ScheduledUtc;
+
+            await h.Planner.PrepareDueAsync(5, CancellationToken.None);
+
+            var held = h.Post(post.PostId);
+            Assert.True(held.CaptionPending);
+            Assert.Equal(post.ScheduledUtc.AddHours(2), held.CaptionInfo.RetryAfterUtc);
+        }
+
+        [Fact]
+        public async Task APostMovedToAnotherSlot_DoesNotWaitOutTheRetryTimeOfItsOldOne()
+        {
+            using var h = new Harness(Start);
+            string blogId = AutopilotBlog(h, h.Connect());
+            h.AddReel("a");
+            await h.Planner.PlanBlogAsync(blogId, CancellationToken.None);
+            var post = Assert.Single(h.Posts(blogId));
+            h.Store.Mutate(s =>
+            {
+                s.FindPost(post.PostId)!.CaptionInfo.RetryAfterUtc = Start.AddHours(6);
+                s.Blog(blogId)!.Strategy.Slots = new List<WeeklySlot> { new(DayOfWeek.Wednesday, 15 * 60) }; // 14:00 UTC today
+            });
+
+            Assert.Equal(1, h.Planner.ReconcileSlots(blogId));
+            await h.Planner.PrepareDueAsync(5, CancellationToken.None);
+
+            var moved = h.Post(post.PostId);
+            Assert.True(moved.ScheduledUtc < Start.AddHours(6));
+            Assert.Equal("when the build finally passes", moved.Caption);
+        }
+
+        [Theory]
+        [InlineData("given up on", true)]
+        [InlineData("given up on, fixed fallback", true)]
+        [InlineData("given up on, waiting for approval", true)]
+        [InlineData("nearly due", false)]
+        [InlineData("emptied by hand", false)]
+        [InlineData("typed by hand, then a rewrite failed", false)]
+        [InlineData("written, then a rewrite failed", false)]
+        [InlineData("may be on Tumblr already", false)]
+        public async Task APostThatWasGivenUpOn_GetsItsCaptionAfterAll_AndNoOtherPostIsTouched(string state, bool rewritten)
+        {
+            using var h = new Harness(Start);
+            string blogId = AutopilotBlog(h, h.Connect(), s => s.FixedCaption = "fallback caption");
+            h.AddReel("a");
+            await h.Planner.PlanBlogAsync(blogId, CancellationToken.None);
+            string postId = Assert.Single(h.Posts(blogId)).PostId;
+            h.Store.Mutate(s =>
+            {
+                var p = s.FindPost(postId)!;
+                p.Status = PostStatus.Ready;
+                p.Caption = "";
+                p.CaptionPending = false;
+                p.CaptionInfo.Error = "OmniTumblr is routed to AIRouter, which is switched off.";
+                p.CaptionInfo.Failures = 4;
+                p.CaptionInfo.RetryAfterUtc = Start.AddHours(1);
+                foreach (var m in p.Media) m.ThumbnailAttemptUtc = Start; // no preview due either, so nothing else brings the post up
+                switch (state)
+                {
+                    case "given up on, fixed fallback": p.Caption = "fallback caption"; break;
+                    case "given up on, waiting for approval": p.Status = PostStatus.AwaitingApproval; p.Approved = false; s.Blog(blogId)!.RequireApproval = true; break;
+                    case "nearly due": p.ScheduledUtc = Start.AddMinutes(15); break;
+                    case "emptied by hand": p.CaptionInfo.Edited = true; p.CaptionInfo.Error = null; break;
+                    case "typed by hand, then a rewrite failed": p.Caption = "mine"; break;
+                    case "written, then a rewrite failed": p.Caption = "the model's"; p.CaptionInfo.Failures = 0; break;
+                    case "may be on Tumblr already": p.NeedsReconcile = true; break;
+                }
+            });
+            var before = h.Post(postId);
+
+            await h.Planner.PrepareDueAsync(5, CancellationToken.None);
+
+            var after = h.Post(postId);
+            Assert.False(after.CaptionPending);
+            Assert.Equal(before.Status, after.Status);
+            Assert.Equal(rewritten ? "when the build finally passes" : before.Caption, after.Caption);
+            Assert.Equal(rewritten, after.Tags.Contains("programming"));
+            Assert.Equal(rewritten ? 1 : 0, h.Model.Calls.Count);
+        }
+
         [Fact]
         public async Task SwapContent_ReplacesThePostsMediaAndRewritesItsCaption()
         {
