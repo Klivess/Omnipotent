@@ -1,18 +1,15 @@
 using DSharpPlus;
 using Microsoft.Data.Sqlite;
-using Omnipotent.Services.Omniscience.Analytics;
-using Omnipotent.Services.Omniscience.Deduction;
-using Omnipotent.Services.Omniscience.Domain;
-using Omnipotent.Services.Omniscience.Ingest;
-using Omnipotent.Services.Omniscience.Ingest.KliveBot;
-using Omnipotent.Services.Omniscience.Scheduling;
-using Omnipotent.Tests.AuditFixes.P084Omniscience;
+using Omnipotent.Services.OmniscienceCapture;
+using Omnipotent.Services.OmniscienceCapture.Domain;
+using Omnipotent.Services.OmniscienceCapture.Ingest;
+using Omnipotent.Services.OmniscienceCapture.Ingest.KliveBot;
 using System.Collections.Concurrent;
-using OmniscienceService = Omnipotent.Services.Omniscience.Omniscience;
+using OmniscienceService = Omnipotent.Services.OmniscienceCapture.OmniscienceCapture;
 
 namespace Omnipotent.Tests.AuditFixes.R11Omniscience;
 
-/// <summary>What KliveBot missed while it was offline (I0691), event retention (I0700) and accepted identity links (I0705).</summary>
+/// <summary>What KliveBot missed while it was offline (I0691) and event retention (I0700).</summary>
 public sealed class OmniscienceTests : OmniscienceFixture
 {
     // ── I0691 ──
@@ -266,50 +263,14 @@ public sealed class OmniscienceTests : OmniscienceFixture
             Exec("INSERT INTO typing_events(platform_user_id, started_at) VALUES('u',$t)", ("$t", at));
         }
 
-        var done = await MaintenanceJobs.PruneEventsAsync(Db, 365, deletedMessageDays: 0, CancellationToken.None);
+        var done = await EventRetention.PruneEventsAsync(Db, 365, deletedMessageDays: 0, CancellationToken.None);
         Assert.Equal(new[] { ("presence_events", 365, 0), ("typing_events", 365, 1), ("reaction_events", 365, 2) }, done);
         Assert.Equal(new[] { "old snapshot", "recent add", "recent remove", "recent snapshot" },
             Column("SELECT platform_message_id||' '||action FROM reaction_events ORDER BY 1"));
         Assert.Equal(new[] { "old", "recent" }, Column("SELECT message_id FROM message_deletes ORDER BY 1"));
 
-        Assert.Contains(("message_deletes", 365, 1), await MaintenanceJobs.PruneEventsAsync(Db, 365, deletedMessageDays: 365, CancellationToken.None));
+        Assert.Contains(("message_deletes", 365, 1), await EventRetention.PruneEventsAsync(Db, 365, deletedMessageDays: 365, CancellationToken.None));
         Assert.Equal(new[] { "recent" }, Column("SELECT message_id FROM message_deletes"));
-    }
-
-    // ── I0705 ──
-
-    private void Suggest(string id, string a, string b) => Exec(
-        "INSERT INTO person_link_suggestions(suggestion_id, person_id_a, person_id_b, score, created_at) VALUES($i,$a,$b,0.9,0)", ("$i", id), ("$a", a), ("$b", b));
-
-    private string Status(string id) => (string)Scalar($"SELECT status FROM person_link_suggestions WHERE suggestion_id='{id}'")!;
-
-    [Fact]
-    public async Task AcceptedLink_TakesThePeopleMergedEarlierWithIt()
-    {
-        Person("a"); Person("b"); Person("c");
-        await new ActivitySummaryStore(Db).EnsureBackfilledAsync();
-        Suggest("bc", "b", "c"); Suggest("ab", "a", "b");
-        Assert.Null(await DeductionRoutes.ResolveLinkSuggestionAsync(Db, "bc", accept: true));
-        Assert.Null(await DeductionRoutes.ResolveLinkSuggestionAsync(Db, "ab", accept: true));
-        Assert.Equal(new[] { "b>a", "c>a" }, Column("SELECT person_id||'>'||merged_into_person_id FROM persons WHERE merged_into_person_id IS NOT NULL ORDER BY 1")); // c>b pointed at a merged person
-        Assert.Equal(3, Number("SELECT COUNT(*) FROM platform_identities WHERE person_id='a'"));
-    }
-
-    [Fact]
-    public async Task ALinkThatCannotBeMerged_StaysOpen_AndAnAnswerIsGivenOnce()
-    {
-        Person("a"); Person("b"); Person("z");
-        await new ActivitySummaryStore(Db).EnsureBackfilledAsync();
-        Exec("UPDATE persons SET merged_into_person_id='z' WHERE person_id='b'");
-        Suggest("ab", "a", "b"); Suggest("az", "a", "z");
-        Assert.NotNull(await DeductionRoutes.ResolveLinkSuggestionAsync(Db, "ab", accept: true));
-        Assert.Equal("pending", Status("ab"));
-        Assert.Equal(1, Number("SELECT COUNT(*) FROM platform_identities WHERE person_id='a'"));
-
-        Assert.Null(await DeductionRoutes.ResolveLinkSuggestionAsync(Db, "az", accept: false));
-        Assert.NotNull(await DeductionRoutes.ResolveLinkSuggestionAsync(Db, "az", accept: true)); // a second tab, still showing it
-        Assert.Equal("rejected", Status("az"));
-        Assert.Equal(0, Number("SELECT COUNT(*) FROM persons WHERE person_id='z' AND merged_into_person_id IS NOT NULL"));
     }
 
     // ── the test suite's own pools ──

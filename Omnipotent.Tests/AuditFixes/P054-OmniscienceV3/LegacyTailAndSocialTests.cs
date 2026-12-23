@@ -7,7 +7,7 @@ using Omnipotent.Services.OmniscienceV3.Storage.Legacy;
 using Omnipotent.Services.OmniscienceV3.Storage.Sqlite;
 using Omnipotent.Services.OmniscienceV3.Temporal;
 using Omnipotent.Tests.OmniscienceV3.Replica;
-using LegacyDb = Omnipotent.Services.Omniscience.OmniscienceDb;
+using LegacyDb = Omnipotent.Services.OmniscienceCapture.OmniscienceDb;
 
 namespace Omnipotent.Tests.AuditFixes.P054_OmniscienceV3
 {

@@ -396,8 +396,6 @@ namespace Omnipotent.Tests.OmniscienceV3.Api
         {
             var h = new V3Host();
             Assert.Equal(ApiErrors.Starting, Assert.Throws<ApiException>(() => h.Require()).Code);
-            h.SetDisabled("off");
-            Assert.Equal(ApiErrors.Disabled, Assert.Throws<ApiException>(() => h.Require()).Code);
             h.Begin(clock.NowMs);
             h.SetFailed("boom");
             var failed = Assert.Throws<ApiException>(() => h.Require());
@@ -680,6 +678,8 @@ namespace Omnipotent.Tests.OmniscienceV3.Api
                 "GET /omniscience/v3/jobs", "GET /omniscience/v3/jobs/get", "POST /omniscience/v3/jobs/cancel", "POST /omniscience/v3/jobs/retry",
                 "GET /omniscience/v3/llm/calls", "GET /omniscience/v3/llm/summary", "GET /omniscience/v3/events",
                 "GET /omniscience/v3/settings", "POST /omniscience/v3/settings/set", "WS /omniscience/v3/stream",
+                "GET /omniscience/v3/sources/accounts", "POST /omniscience/v3/sources/accounts/add",
+                "POST /omniscience/v3/sources/accounts/remove", "POST /omniscience/v3/sources/accounts/backfill",
             })
                 Assert.Contains(expected, routes);
             Assert.Empty(errors);

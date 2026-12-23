@@ -17,33 +17,22 @@ namespace Omnipotent.Services.KliveRAG
     /// </summary>
     public partial class KliveRAG
     {
-        /// <summary>How long the feeding switch is trusted before it is read again (it changes once, at cutover).</summary>
-        private const long FeedsRefreshMs = 30_000;
         /// <summary>At most one pass asked for by a read per this long (a pass asked for by v3 itself always runs).</summary>
         private const long ReadPassSpacingMs = 10_000;
 
-        private long v3FeedsReadTick = -FeedsRefreshMs;
-        private volatile bool v3FeedsLast;
         private volatile OmniscienceV3.OmniscienceV3? v3Service;
         private readonly object v3WatchGate = new();
         private V3Runtime? v3Watched;
         private IDisposable? v3Watch;
         private long lastReadPassTick = -ReadPassSpacingMs;
 
-        /// <summary>Which engine feeds the source, and the running v3 engine when it is v3 (null while v3 is not running).</summary>
-        private async Task<(bool V3Feeds, V3Runtime? Runtime)> OmniscienceFeederAsync()
+        /// <summary>The running v3 engine, which feeds the source (null while it is not running).</summary>
+        private async Task<V3Runtime?> OmniscienceFeederAsync()
         {
-            long tick = Environment.TickCount64;
-            if (tick - Interlocked.Read(ref v3FeedsReadTick) >= FeedsRefreshMs)
-            {
-                v3FeedsLast = await v3Feeds().ConfigureAwait(false);
-                Interlocked.Exchange(ref v3FeedsReadTick, tick);
-            }
-            if (!v3FeedsLast) return (false, null);
             v3Service ??= (await GetServicesByType<OmniscienceV3.OmniscienceV3>().ConfigureAwait(false)).FirstOrDefault() as OmniscienceV3.OmniscienceV3;
             var runtime = v3Service?.Host.Runtime;
             if (runtime != null) WatchForgetting(runtime);
-            return (true, runtime);
+            return runtime;
         }
 
         /// <summary>Runs the v3 connector at once whenever this engine says someone was forgotten or switched off.</summary>
@@ -83,8 +72,8 @@ namespace Omnipotent.Services.KliveRAG
             }
             if (hits.Count == 0 || !hits.Any(h => h.Source == RagSource.Omniscience)) return hits;
             var ids = hits.Where(h => h.Source == RagSource.Omniscience).Select(h => h.DocId).Distinct(StringComparer.Ordinal).ToList();
-            var (v3, runtime) = await OmniscienceFeederAsync().ConfigureAwait(false);
-            var withheld = omniscienceV3.Withheld(ids, v3, runtime);
+            var runtime = await OmniscienceFeederAsync().ConfigureAwait(false);
+            var withheld = omniscienceV3.Withheld(ids, runtime);
             if (withheld.Count == 0) return hits;
             // With the engine running, what was withheld can be removed or rebuilt now rather than at the next pass.
             long tick = Environment.TickCount64;
@@ -97,14 +86,13 @@ namespace Omnipotent.Services.KliveRAG
         }
 
         /// <summary>
-        /// Whether one stored document may not be shown now (the read_knowledge_doc path, which cannot wait). It goes by the
-        /// feeding switch as last read: until that has been read once, v3's documents are not shown.
+        /// Whether one stored document may not be shown now (the read_knowledge_doc path, which cannot wait). Until the
+        /// engine has been looked up once, its documents are not shown.
         /// </summary>
         private bool WithheldNow(string docId)
         {
             if (!OmniscienceV3Connector.IsV3Document(docId) && !OmniscienceV3Connector.IsV2Document(docId)) return false;
-            bool v3 = v3FeedsLast;
-            return omniscienceV3.Withheld(new[] { docId }, v3, v3 ? v3Service?.Host.Runtime : null).Count > 0;
+            return omniscienceV3.Withheld(new[] { docId }, v3Service?.Host.Runtime).Count > 0;
         }
     }
 }

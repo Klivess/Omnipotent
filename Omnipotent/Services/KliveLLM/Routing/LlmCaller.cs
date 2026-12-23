@@ -140,26 +140,11 @@ namespace Omnipotent.Services.KliveLLM
             new("OmniBlox", "labeller", "Asset labeller", "Background labelling of catalogue assets.",
                 AIRouterWorkClass.OneShot, DefaultSpending: LlmSpending.Never),
 
-            new("Omniscience", "profiling", "Profiling", "Personality dossiers, biographies and changelogs.",
-                AIRouterWorkClass.OneShot, DefaultSpending: LlmSpending.Never),
-            new("Omniscience", "extraction", "Extraction", "Fact extraction from message windows.",
-                AIRouterWorkClass.OneShot, DefaultSpending: LlmSpending.Never),
-            new("Omniscience", "detective", "Detective", "Cross-fact deduction passes.",
-                AIRouterWorkClass.OneShot, DefaultSpending: LlmSpending.Never),
-            new("Omniscience", "search", "Search answers", "Answers written over search evidence.",
-                AIRouterWorkClass.OneShot, DefaultSpending: LlmSpending.Never),
-            new("Omniscience", "replica-train", "Replica training", "Building a person's replica.",
-                AIRouterWorkClass.OneShot),
-            new("Omniscience", "replica-chat", "Replica chat", "Replica replies, their polish pass and chat memory.",
-                AIRouterWorkClass.OneShot),
-            new("Omniscience", "other", "Other", "Omniscience calls from anywhere else.",
-                AIRouterWorkClass.OneShot),
-
-            // The rewrite, which runs beside Omniscience until cutover. Neither lane spends per token unless that is
+            // Omniscience (its engine kept the name it was built under). Neither lane spends per token unless that is
             // changed on the KliveLLM page: the engine reads a whole corpus on its own, and nobody has priced that yet.
-            new("OmniscienceV3", "background", "Background", "What the v3 engine does on its own: extraction, deduction, digests, captions, translation.",
+            new("OmniscienceV3", "background", "Background", "What Omniscience does on its own: extraction, deduction, digests, captions, translation.",
                 AIRouterWorkClass.Background, DefaultSpending: LlmSpending.Never),
-            new("OmniscienceV3", "interactive", "Interactive", "v3 answers someone is waiting for: questions, briefs on request, replica replies.",
+            new("OmniscienceV3", "interactive", "Interactive", "Omniscience answers someone is waiting for: questions, briefs on request, replica replies.",
                 AIRouterWorkClass.Interactive, DefaultSpending: LlmSpending.Never),
 
             new("Stratum", "engineer", "Engineer", "The Stratum Engineer's tool loop.",
@@ -191,13 +176,6 @@ namespace Omnipotent.Services.KliveLLM
             ("/services/omniblox/", Callers.OmniBloxAgents),
             // v3's calls name their own lane (the gateway passes it); this is the fallback for a call that does not.
             ("/services/omnisciencev3/", Callers.OmniscienceV3Background),
-            ("/services/omniscience/profiling/", new LlmCaller("Omniscience", "profiling")),
-            ("/services/omniscience/deduction/detective", new LlmCaller("Omniscience", "detective")),
-            ("/services/omniscience/deduction/", new LlmCaller("Omniscience", "extraction")),
-            ("/services/omniscience/search/", new LlmCaller("Omniscience", "search")),
-            ("/services/omniscience/replica/replicatrainer", new LlmCaller("Omniscience", "replica-train")),
-            ("/services/omniscience/replica/", new LlmCaller("Omniscience", "replica-chat")),
-            ("/services/omniscience/", new LlmCaller("Omniscience", "other")),
             ("/services/stratum/", Callers.StratumEngineer),
             ("/services/omnitumblr/", Callers.OmniTumblrCaptions),
             ("/services/omnigram/", Callers.OmniGramCaptions),

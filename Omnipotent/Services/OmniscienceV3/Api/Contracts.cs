@@ -12,8 +12,6 @@ namespace Omnipotent.Services.OmniscienceV3.Api
     [ApiContract]
     public enum V3Phase
     {
-        /// <summary>Installed but <c>OmniscienceV3_ShadowEnabled</c> is off.</summary>
-        Disabled,
         Starting,
         Ready,
         Failed,

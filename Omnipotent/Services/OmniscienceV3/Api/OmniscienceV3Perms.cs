@@ -1,9 +1,8 @@
 namespace Omnipotent.Profiles.Permissions
 {
     /// <summary>
-    /// Omniscience keys added by v3. They share the "omniscience" service key with the v2 keys in
-    /// <c>OmnisciencePerms</c> (overview, sources, persons, messages, review, analysis, replica), which v3 keeps
-    /// using, so existing grants carry over at cutover. At cutover the v2 file moves into the v3 folder.
+    /// Omniscience keys added by v3. They share the "omniscience" service key with the older keys in
+    /// <c>OmnisciencePerms</c> (overview, sources, persons, messages, review, analysis, replica).
     /// </summary>
     [PermissionSet]
     public static class OmniscienceV3Perms

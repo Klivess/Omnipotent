@@ -33,6 +33,29 @@ namespace Omnipotent.Services.OmniscienceV3.Api
     [ApiContract]
     public sealed record DiscordBackfillRequest(string ChannelId);
 
+    /// <summary>A Discord account Klives added, which the capture service reads with. <see cref="Status"/> is active, failed (being
+    /// retried, or closed by Discord) or unauth (the token is refused). The token itself is never returned.</summary>
+    [ApiContract]
+    public sealed record CaptureAccountDto(string SourceId, string Platform, string? Label, string? Username, string? PlatformUserId, string Status, string? StatusDetail,
+        bool Connected, long AddedAtMs, long? LastFullSyncAtMs, long? LastEventAtMs);
+
+    [ApiContract]
+    public sealed record CaptureAccountListDto(IReadOnlyList<CaptureAccountDto> Accounts);
+
+    /// <summary>Add a Discord account by its token.</summary>
+    [ApiContract]
+    public sealed record CaptureAccountAddRequest(string Token, string? Label);
+
+    [ApiContract]
+    public sealed record CaptureAccountAddedDto(string? PlatformUserId, string? Username);
+
+    /// <summary>Which account to remove or to read the history of.</summary>
+    [ApiContract]
+    public sealed record CaptureAccountRequest(string SourceId);
+
+    [ApiContract]
+    public sealed record CaptureAccountDoneDto(string SourceId);
+
     /// <summary>Routes of the ingest workstream: imports, the Discord source and media; faces as they land.</summary>
     public sealed class IngestRoutes
     {
@@ -45,8 +68,14 @@ namespace Omnipotent.Services.OmniscienceV3.Api
         private Ingest.Discord.DiscordBotModule Discord => host.Require().Host.Modules.OfType<Ingest.Discord.DiscordBotModule>().FirstOrDefault()
                                                            ?? throw ApiException.Unavailable(ApiErrors.Unavailable, "The Discord source is not part of this build.");
 
-        public IngestRoutes(V3Host host, RouteRegistrar registrar)
+        private readonly Func<OmniscienceCapture.OmniscienceCapture?>? capture;
+
+        private OmniscienceCapture.OmniscienceCapture Capture => capture?.Invoke() is { Ready: true } running
+            ? running : throw ApiException.Unavailable(ApiErrors.Unavailable, "The Discord capture service is not running.");
+
+        public IngestRoutes(V3Host host, RouteRegistrar registrar, Func<OmniscienceCapture.OmniscienceCapture?>? capture = null)
         {
+            this.capture = capture;
             this.host = host;
             this.registrar = registrar;
         }
@@ -97,6 +126,36 @@ namespace Omnipotent.Services.OmniscienceV3.Api
                 await ApiResponses.OkAsync(req, new ImportJobStartedDto(jobId), HttpStatusCode.Accepted).ConfigureAwait(false);
             }, ct).ConfigureAwait(false);
 
+            // The accounts the capture service reads Discord with. It runs beside the engine, so these answer while the engine starts.
+            await Get("sources/accounts", OmnisciencePerms.SourcesView, req =>
+            {
+                var discord = Capture.Discord;
+                static long? Ms(DateTime? at) => at is { } t ? new DateTimeOffset(t).ToUnixTimeMilliseconds() : null;
+                return ApiResponses.OkAsync(req, new CaptureAccountListDto(discord.ListSources().Select(s => new CaptureAccountDto(s.SourceId, s.Platform, s.Label,
+                    s.SelfUsername, s.SelfPlatformUserId, s.Status, s.LastStatusMessage, discord.IsRunning(s.SourceId), Ms(s.AddedAt) ?? 0, Ms(s.LastFullSyncAt), Ms(s.LastEventAt))).ToList()));
+            }, ct).ConfigureAwait(false);
+            await Post("sources/accounts/add", OmnisciencePerms.SourcesManage, async req =>
+            {
+                var body = ApiBody.Read<CaptureAccountAddRequest>(req);
+                if (string.IsNullOrWhiteSpace(body.Token)) throw ApiException.BadRequest("'token' is required.");
+                var (ok, selfId, selfName, error) = await Capture.Discord.AddSourceAsync(body.Token.Trim(), string.IsNullOrWhiteSpace(body.Label) ? null : body.Label.Trim(), host.Stopping).ConfigureAwait(false);
+                if (!ok) throw ApiException.BadRequest("Discord did not accept the account: " + (error ?? "no reason given"));
+                await ApiResponses.OkAsync(req, new CaptureAccountAddedDto(selfId, selfName), HttpStatusCode.Created).ConfigureAwait(false);
+            }, ct).ConfigureAwait(false);
+            await Post("sources/accounts/remove", OmnisciencePerms.SourcesManage, async req =>
+            {
+                string id = AccountId(req);
+                await Capture.Discord.RemoveSourceAsync(id).ConfigureAwait(false);
+                await ApiResponses.OkAsync(req, new CaptureAccountDoneDto(id)).ConfigureAwait(false);
+            }, ct).ConfigureAwait(false);
+            await Post("sources/accounts/backfill", OmnisciencePerms.SourcesManage, async req =>
+            {
+                string id = AccountId(req);
+                if (!Capture.Discord.IsRunning(id)) throw ApiException.Conflict("That account is not connected, so its history cannot be read now.");
+                await Capture.Discord.RequestBackfillAsync(id, Capture.LifetimeToken).ConfigureAwait(false);
+                await ApiResponses.OkAsync(req, new CaptureAccountDoneDto(id), HttpStatusCode.Accepted).ConfigureAwait(false);
+            }, ct).ConfigureAwait(false);
+
             // An attachment's bytes, by attachment id. Whoever may read messages may see what was attached to them.
             await Get("media/file", OmnisciencePerms.MessagesRead, req => ServeMediaAsync(req, thumbnail: false), ct).ConfigureAwait(false);
             await Get("media/thumb", OmnisciencePerms.MessagesRead, req => ServeMediaAsync(req, thumbnail: true), ct).ConfigureAwait(false);
@@ -115,6 +174,13 @@ namespace Omnipotent.Services.OmniscienceV3.Api
                 }, host.Stopping).ConfigureAwait(false);
                 await ApiResponses.OkAsync(req, result).ConfigureAwait(false);
             }, ct).ConfigureAwait(false);
+        }
+
+        /// <summary>The account a command names, checked against the saved ones.</summary>
+        private string AccountId(UserRequest req)
+        {
+            string id = ApiBody.Read<CaptureAccountRequest>(req).SourceId ?? "";
+            return Capture.Discord.ListSources().Any(s => s.SourceId == id) ? id : throw ApiException.NotFound("No such Discord account.");
         }
 
         private async Task ServeMediaAsync(UserRequest req, bool thumbnail)

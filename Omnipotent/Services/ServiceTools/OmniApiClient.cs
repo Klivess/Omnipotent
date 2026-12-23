@@ -152,11 +152,11 @@ public sealed class OmniApiClient
     {
         if (string.IsNullOrWhiteSpace(path))
             return new ToolArgumentError(ToolArgumentContract.MissingRequired, "$.path",
-                "'path' is required.", "A server-relative route path, e.g. \"/omniscience/stats/overview\".").ToToolResult();
+                "'path' is required.", "A server-relative route path, e.g. \"/omniscience/v3/status\".").ToToolResult();
 
         if (path.Contains("://", StringComparison.Ordinal) || path.StartsWith("//", StringComparison.Ordinal))
             return "omni_api only calls this server's own routes. Give a server-relative path starting with '/' "
-                 + "(e.g. \"/omniscience/persons\"). To fetch a page from the internet, use web_fetch.";
+                 + "(e.g. \"/omniscience/v3/people\"). To fetch a page from the internet, use web_fetch.";
 
         if (!path.StartsWith('/'))
             return $"Path must start with '/' — got \"{path}\".";

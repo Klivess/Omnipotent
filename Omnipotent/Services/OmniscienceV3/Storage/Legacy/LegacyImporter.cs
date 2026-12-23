@@ -128,6 +128,21 @@ namespace Omnipotent.Services.OmniscienceV3.Storage.Legacy
             return c.Scalar<long?>(null, "SELECT last_rowid FROM legacy_import_state WHERE table_name=$t", ("$t", SnapshotCompletedKey)) is > 0;
         }
 
+        /// <summary>
+        /// Import what Klives kept in the first Omniscience (tiers, pins, notes, watchlists, saved queries, chats, review
+        /// decisions) once more and then never again. That service no longer runs, so nothing in there changes, while v3's
+        /// copies do: a tail that went on applying the old values undid every unpin and brought back every deleted watchlist.
+        /// </summary>
+        public bool CloseOperatorData { get; init; }
+
+        private const string OperatorClosedKey = "operator:closed";
+
+        private bool OperatorDataClosed()
+        {
+            using var c = stores.Corpus.OpenRead();
+            return c.Scalar<long?>(null, "SELECT last_rowid FROM legacy_import_state WHERE table_name=$t", ("$t", OperatorClosedKey)) is > 0;
+        }
+
         /// <summary>Imports everything not yet imported from <paramref name="legacy"/>.</summary>
         public async Task<LegacyImportReport> RunAsync(LegacyDatabase legacy, LegacyImportMode mode, Func<LegacyProgress, Task>? progress, CancellationToken ct)
         {
@@ -152,7 +167,15 @@ namespace Omnipotent.Services.OmniscienceV3.Storage.Legacy
             await ImportTypingAsync(legacy, ctx, report, progress, ct).ConfigureAwait(false);
             await ImportVoiceAsync(legacy, ctx, report, progress, ct).ConfigureAwait(false);
             await ImportIngestCursorsAsync(legacy, ctx, report, ct).ConfigureAwait(false);
-            await ImportOperatorDataAsync(legacy, ctx, report, ct).ConfigureAwait(false);
+            if (!CloseOperatorData || !OperatorDataClosed())
+            {
+                await ImportOperatorDataAsync(legacy, ctx, report, ct).ConfigureAwait(false);
+                if (CloseOperatorData && mode == LegacyImportMode.Tail)
+                {
+                    long closed = clock.NowMs;
+                    await stores.Corpus.WriteAsync((c, tx) => SaveCursor(c, tx, OperatorClosedKey, closed, 0, 0, closed), ct).ConfigureAwait(false);
+                }
+            }
             if (mode == LegacyImportMode.Snapshot) CountOrphanMedia(report, ct);
 
             report.FinishedAtMs = clock.NowMs;

@@ -99,7 +99,7 @@ namespace Omnipotent.Tests.OmniscienceV3.Integration
         }
 
         [Fact]
-        public async Task Connector_FeedsWhenSwitchedOn_RemovesWhatV3NoLongerAllows_AndLetsGoOfEverythingWhenSwitchedOff()
+        public async Task Connector_RemovesWhatTheFirstOmniscienceLeft_AndWhatIsNoLongerAllowed()
         {
             await using var h = await StartAsync();
             string root = Path.Combine(Path.GetTempPath(), "omniv3_rag_" + Guid.NewGuid().ToString("N"));
@@ -109,11 +109,9 @@ namespace Omnipotent.Tests.OmniscienceV3.Integration
                 var db = new KliveRAGDb(Path.Combine(root, "rag.db"));
                 db.Migrate();
                 var writer = new RagIndexWriter(db);
-                bool on = true;
-                var connector = new OmniscienceV3Connector(writer, _ => { }, () => Task.FromResult<Omnipotent.Services.OmniscienceV3.V3Runtime?>(h.Runtime), () => Task.FromResult(on));
-                // What v2 had indexed: v3 cannot forget anyone in it, so it goes once v3 feeds the source.
+                var connector = new OmniscienceV3Connector(writer, _ => { }, () => Task.FromResult<Omnipotent.Services.OmniscienceV3.V3Runtime?>(h.Runtime));
+                // What v2 had indexed: v3 cannot forget anyone in it, so it goes on the first pass.
                 await writer.UpsertAsync(new RagDocument { DocId = "omnifact:v2-person:work", Source = RagSource.Omniscience, Title = "v2", Content = "synthetic v2 fact", ContentHash = "h", CreatedAtUnixMs = Now, SingleChunk = true });
-                await writer.SetCursorAsync("omniscience:facts", "123");
 
                 await connector.RunIncrementalAsync(CancellationToken.None);
                 var held = writer.GetDocIdsForSource(RagSource.Omniscience).OrderBy(x => x).ToList();
@@ -122,7 +120,6 @@ namespace Omnipotent.Tests.OmniscienceV3.Integration
                     KnowledgeFeed.DocId(Ana, "family"), KnowledgeFeed.DocId(Ana, "location"), KnowledgeFeed.DocId(Ana, "work"),
                     KnowledgeFeed.DocId(Cam, "work"),
                 }, held);
-                Assert.Equal("0", writer.GetCursor("omniscience:facts")); // v2 re-reads from scratch if the switch goes back
 
                 // Analysis switched off for Ana: everything held about her goes on the next pass, rebuilt profile or not.
                 await h.Stores.Operator.WriteAsync((c, tx) => AnalysisOff.Set(c, tx, new[] { Ana }, h.Clock.NowMs));
@@ -135,12 +132,6 @@ namespace Omnipotent.Tests.OmniscienceV3.Integration
                 await PutProfileAsync(h, Ana, new KnowledgeCategoryDto("location", new[] { Fact("a1", "city", "City", "location", "Leeds") }));
                 await connector.RunIncrementalAsync(CancellationToken.None);
                 Assert.Equal(new[] { KnowledgeFeed.DocId(Ana, "location"), KnowledgeFeed.DocId(Cam, "work") }.OrderBy(x => x), writer.GetDocIdsForSource(RagSource.Omniscience).OrderBy(x => x));
-
-                // Switched off (shadow mode): v3 lets go of what it held and starts again from the beginning next time.
-                on = false;
-                await connector.RunIncrementalAsync(CancellationToken.None);
-                Assert.Empty(writer.GetDocIdsForSource(RagSource.Omniscience));
-                Assert.Equal("0", writer.GetCursor(OmniscienceV3Connector.Cursor));
             }
             finally
             {
@@ -171,19 +162,19 @@ namespace Omnipotent.Tests.OmniscienceV3.Integration
             var (_, writer, root) = await IndexAsync();
             try
             {
-                var connector = new OmniscienceV3Connector(writer, _ => { }, () => Task.FromResult<Omnipotent.Services.OmniscienceV3.V3Runtime?>(h.Runtime), () => Task.FromResult(true));
+                var connector = new OmniscienceV3Connector(writer, _ => { }, () => Task.FromResult<Omnipotent.Services.OmniscienceV3.V3Runtime?>(h.Runtime));
                 await connector.RunIncrementalAsync(CancellationToken.None);
                 string family = KnowledgeFeed.DocId(Ana, "family"), location = KnowledgeFeed.DocId(Ana, "location"), work = KnowledgeFeed.DocId(Ana, "work");
                 string camWork = KnowledgeFeed.DocId(Cam, "work");
                 Assert.Equal(new[] { family, location, work, camWork }.OrderBy(x => x), writer.GetDocIdsForSource(RagSource.Omniscience).OrderBy(x => x));
                 var feed = new KnowledgeFeed(h.Kit);
-                Assert.Empty(connector.Withheld(new[] { family, location, work, camWork }, v3Feeds: true, h.Runtime));
+                Assert.Empty(connector.Withheld(new[] { family, location, work, camWork }, h.Runtime));
 
                 // Klives confirms forgetting Eve: the tombstone is written with the confirmation, and the run that removes her
                 // data has not started. From this moment nothing about her, and nothing naming her, may be shown.
                 await h.Stores.Operator.WriteAsync((c, tx) => Forgotten.Add(c, tx, Array.Empty<string>(), new[] { Eve }, Array.Empty<string>(), h.Clock.NowMs));
                 Assert.False(feed.MayHold(Eve, h.Clock.NowMs));
-                Assert.Equal(new[] { family }, connector.Withheld(new[] { family, location, work, camWork }, v3Feeds: true, h.Runtime));
+                Assert.Equal(new[] { family }, connector.Withheld(new[] { family, location, work, camWork }, h.Runtime));
 
                 // The pass asked for by the forget: Ana's family document still names Cam, so it stays; Eve's name is
                 // dropped from it. Her other documents are untouched.
@@ -191,12 +182,11 @@ namespace Omnipotent.Tests.OmniscienceV3.Integration
                 Assert.Equal(new[] { family, location, work, camWork }.OrderBy(x => x), writer.GetDocIdsForSource(RagSource.Omniscience).OrderBy(x => x));
 
                 // Who is not there to be asked, or does not feed, shows nothing of v3's; a document v3's index does not know is not shown either.
-                Assert.Equal(new[] { location }, connector.Withheld(new[] { location }, v3Feeds: true, runtime: null));
-                Assert.Equal(new[] { location }, connector.Withheld(new[] { location, "omnifact:v2:work" }, v3Feeds: false, h.Runtime));
-                Assert.Equal(new[] { "omnifact:v2:work" }, connector.Withheld(new[] { location, "omnifact:v2:work" }, v3Feeds: true, h.Runtime));
-                Assert.Equal(new[] { KnowledgeFeed.DocId(Ana, "hobbies") }, connector.Withheld(new[] { KnowledgeFeed.DocId(Ana, "hobbies") }, v3Feeds: true, h.Runtime));
+                Assert.Equal(new[] { location }, connector.Withheld(new[] { location }, runtime: null));
+                Assert.Equal(new[] { "omnifact:v2:work" }, connector.Withheld(new[] { location, "omnifact:v2:work" }, h.Runtime));
+                Assert.Equal(new[] { KnowledgeFeed.DocId(Ana, "hobbies") }, connector.Withheld(new[] { KnowledgeFeed.DocId(Ana, "hobbies") }, h.Runtime));
                 // Documents of other sources are nobody's business here.
-                Assert.Empty(connector.Withheld(new[] { "repo:README.md", "omni3msg:discord:1" }, v3Feeds: true, h.Runtime));
+                Assert.Empty(connector.Withheld(new[] { "repo:README.md", "omni3msg:discord:1" }, h.Runtime));
             }
             finally
             {
@@ -213,11 +203,11 @@ namespace Omnipotent.Tests.OmniscienceV3.Integration
             {
                 string family = KnowledgeFeed.DocId(Ana, "family");
                 await writer.UpsertAsync(new RagDocument { DocId = family, Source = RagSource.Omniscience, Title = "old", Content = "Ana Testwell — family:\n• Sibling: Eve", ContentHash = "old", CreatedAtUnixMs = Now, SingleChunk = true });
-                var connector = new OmniscienceV3Connector(writer, _ => { }, () => Task.FromResult<Omnipotent.Services.OmniscienceV3.V3Runtime?>(h.Runtime), () => Task.FromResult(true));
-                Assert.Equal(new[] { family }, connector.Withheld(new[] { family }, v3Feeds: true, h.Runtime)); // it does not say whom it names
+                var connector = new OmniscienceV3Connector(writer, _ => { }, () => Task.FromResult<Omnipotent.Services.OmniscienceV3.V3Runtime?>(h.Runtime));
+                Assert.Equal(new[] { family }, connector.Withheld(new[] { family }, h.Runtime)); // it does not say whom it names
 
                 await connector.RunIncrementalAsync(CancellationToken.None);
-                Assert.Empty(connector.Withheld(new[] { family }, v3Feeds: true, h.Runtime));
+                Assert.Empty(connector.Withheld(new[] { family }, h.Runtime));
                 Assert.Contains("\"" + Cam + "\"", writer.GetDocMeta(new[] { family })[family]);
                 Assert.Contains("\"" + Eve + "\"", writer.GetDocMeta(new[] { family })[family]);
             }

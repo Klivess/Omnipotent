@@ -240,13 +240,13 @@ namespace Omnipotent.Tests.AuditFixes.P017_KliveLLM
             }
             var local = new LlmRoutePolicy { Router = LlmRouterIds.Local };
 
-            Route(d => d.Lanes["Omniscience/profile"] = local);
+            Route(d => d.Lanes["OmniscienceV3/background"] = local);
             Assert.True(service.LocalModelWanted());
-            Route(d => d.Services["Omniscience"] = local);
+            Route(d => d.Services["OmniscienceV3"] = local);
             Assert.True(service.LocalModelWanted());
             Route(d => d.Default = local);
             Assert.True(service.LocalModelWanted());
-            Route(d => d.Services["Omniscience"] = new LlmRoutePolicy { Router = LlmRouterIds.OpenRouterFree });
+            Route(d => d.Services["OmniscienceV3"] = new LlmRoutePolicy { Router = LlmRouterIds.OpenRouterFree });
             Assert.False(service.LocalModelWanted());
         }
 

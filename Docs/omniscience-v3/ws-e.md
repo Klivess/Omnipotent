@@ -25,9 +25,8 @@ Repository: `klives-management-website`, branch `omniscience-v3`, worktree
    comparison. No backend change, and no live data: the server was down that day.
 
 ## Built
-Pages live under `pages/omniscience-v3/` (routes `/omniscience-v3/*`) so the legacy pages keep working until cutover, mirroring
-the backend's `OmniscienceV3` folder. `pages/omniscience/**` is not usable yet: a folder beside `pages/omniscience.vue` would
-turn the legacy page into a parent route.
+Pages live under `pages/omniscience/` (routes `/omniscience/*`) since the cutover of 2026-12-23. Until then they were under
+`pages/omniscience-v3/`, beside the legacy pages; paths further down that say so are from that time.
 
 | Piece | Where | What |
 |---|---|---|
@@ -182,7 +181,8 @@ the first navigation is a full load (`go()` in the specs): repeated full loads o
     cited point, alert hit and inbox item open its message.
 
 ## At cutover
-Rename `pages/omniscience-v3/` to `pages/omniscience/` and `OMNI_BASE` in `scripts/omniscience/api.ts`; update the
+**Done 2026-12-23**, as planned here, with the Discord accounts added to the Sources page and old links redirected
+(`scripts/omniscience/legacyLinks.ts`). The plan was: rename `pages/omniscience-v3/` to `pages/omniscience/` and `OMNI_BASE` in `scripts/omniscience/api.ts`; update the
 registration files; delete the legacy pages and what only they use (below) and the legacy spec and fixture.
 
 The legacy pages changed after this was first written. On 2026-11-15 the live `/omniscience` pages were rebuilt on

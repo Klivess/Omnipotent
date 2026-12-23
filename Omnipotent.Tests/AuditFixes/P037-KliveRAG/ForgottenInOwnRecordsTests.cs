@@ -46,7 +46,7 @@ namespace Omnipotent.Tests.AuditFixes.P037KliveRAG
         }
 
         private OmniscienceV3Connector Connector(KnowledgeHarness h, Func<CancellationToken, Task<bool>>? catchUp = null) =>
-            new(writer, _ => { }, () => Task.FromResult<V3Runtime?>(h.Runtime), () => Task.FromResult(true), catchUp);
+            new(writer, _ => { }, () => Task.FromResult<V3Runtime?>(h.Runtime), catchUp);
 
         [Fact]
         public async Task AnalysisSwitchedOff_WithholdsWhatNamesThem_AndSwitchedBackOn_ServesItAgain()

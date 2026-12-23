@@ -1,5 +1,5 @@
 using Microsoft.Data.Sqlite;
-using Omnipotent.Services.Omniscience;
+using Omnipotent.Services.OmniscienceCapture;
 
 namespace Omnipotent.Tests.AuditFixes.P085Omniscience;
 

@@ -23,7 +23,7 @@ namespace Omnipotent.Services.OmniscienceV3.Agent
             this.queries = queries;
         }
 
-        [OmniTool("status", "Omniscience v3 engine status: lifecycle phase (Disabled/Starting/Ready/Failed), store sizes, job counts per lane, per-module health (backlog, dead jobs, last error), LLM circuit state and cache efficiency over the last hour. All times are UTC epoch milliseconds.", Group = "engine")]
+        [OmniTool("status", "Omniscience engine status: lifecycle phase (Starting/Ready/Failed), store sizes, job counts per lane, per-module health (backlog, dead jobs, last error), LLM circuit state and cache efficiency over the last hour. All times are UTC epoch milliseconds.", Group = "engine")]
         public V3StatusDto Status() => queries.Status();
 
         [OmniTool("modules", "Every engine module with its version, schedules, datasets, settings and health.", Group = "engine")]
@@ -101,7 +101,7 @@ namespace Omnipotent.Services.OmniscienceV3.Agent
             return TacticsRoutes.ToDto(run, runner.IsStale(run));
         }
 
-        [OmniTool("llm_usage", "LLM usage by Omniscience v3 over a recent window: calls, failures, prompt/cached/completion tokens, cache hit rate and p50/p95 latency, grouped as asked.", Group = "engine")]
+        [OmniTool("llm_usage", "LLM usage by Omniscience over a recent window: calls, failures, prompt/cached/completion tokens, cache hit rate and p50/p95 latency, grouped as asked.", Group = "engine")]
         public LlmSummaryDto LlmUsage(
             [OmniParam("Grouping.", Values = new[] { "WorkClass", "Module", "Purpose", "Model", "Outcome" })] string groupBy = "WorkClass",
             [OmniParam("Window length in hours, ending now (max 2160).")] int hours = 24)

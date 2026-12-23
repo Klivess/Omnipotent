@@ -56,14 +56,14 @@ namespace Omnipotent.Tests.KliveLLM
         [Fact]
         public void FreeModelCalls_GoToTheFreeRouter_UnlessTheirLaneIsRouted()
         {
-            var profiling = new LlmCaller("Omniscience", "profiling");
+            var profiling = new LlmCaller("OmniscienceV3", "background");
             var free = Resolve(new LlmRoutingDocument(), profiling, LlmRouterIds.OpenRouter, free: true);
             Assert.False(free.IsBlocked);
             Assert.Equal(LlmRouterIds.OpenRouterFree, free.Primary!.Id);
             Assert.Equal("free-model", free.Source);
 
             var doc = new LlmRoutingDocument();
-            doc.Lanes["Omniscience/profiling"] = new LlmRoutePolicy { Router = LlmRouterIds.AIRouter };
+            doc.Lanes["OmniscienceV3/background"] = new LlmRoutePolicy { Router = LlmRouterIds.AIRouter };
             var routed = Resolve(doc, profiling, LlmRouterIds.OpenRouter, free: true);
             Assert.Equal(LlmRouterIds.AIRouter, routed.Primary!.Id);
             Assert.Equal("lane", routed.Source);
@@ -282,14 +282,10 @@ namespace Omnipotent.Tests.KliveLLM
         public void CallSites_AreNamedByTheirFolder()
         {
             Assert.Equal("Demiurge/commander", LlmConsumerCatalog.FromCallSite(@"C:\src\Omnipotent\Services\Demiurge\StewardCommanderRunner.cs").Key);
-            Assert.Equal("Omniscience/detective", LlmConsumerCatalog.FromCallSite("/_/Omnipotent/Services/Omniscience/Deduction/DetectivePass.cs").Key);
-            Assert.Equal("Omniscience/extraction", LlmConsumerCatalog.FromCallSite(@"C:\src\Omnipotent\Services\Omniscience\Deduction\ExtractionJob.cs").Key);
             Assert.Equal("KliveBot/discord-chat", LlmConsumerCatalog.FromCallSite(@"C:\src\Omnipotent\Services\KliveBot Discord\KliveBotDiscord.cs").Key);
             Assert.Equal("NewThing/default", LlmConsumerCatalog.FromCallSite(@"C:\src\Omnipotent\Services\NewThing\Engine.cs").Key);
             Assert.Equal("Other/default", LlmConsumerCatalog.FromCallSite(null).Key);
-            // The rewrite lives in its own folder and is its own service: neither name swallows the other.
             Assert.Equal("OmniscienceV3/background", LlmConsumerCatalog.FromCallSite(@"C:\src\Omnipotent\Services\OmniscienceV3\Llm\LlmClient.cs").Key);
-            Assert.Equal("Omniscience/other", LlmConsumerCatalog.FromCallSite(@"C:\src\Omnipotent\Services\Omniscience\OmniscienceLlm.cs").Key);
         }
 
         [Fact]
