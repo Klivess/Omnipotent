@@ -67,9 +67,5 @@ public static class Registry
         () => new OmniscienceTextSessionBenchmark(batch: false),
         () => new OmniscienceTextSessionBenchmark(batch: true),
         () => new OmnisciencePictureSessionBenchmark(),
-        () => new DurableStateSaveBenchmark(writeThrough: true),
-        () => new DurableStateSaveBenchmark(writeThrough: false),
-        () => new DurableEventAppendBenchmark(writeThrough: true),
-        () => new DurableEventAppendBenchmark(writeThrough: false),
     ];
 }
