@@ -83,7 +83,8 @@ namespace Omnipotent.Services.KliveMail
                 // rules). Behind the routes: until it reaches a row the list shows it without one.
                 _ = Task.Run(() => BackfillDigestsAsync(cancellationToken.Token));
 
-                await TryEnsurePortForwardAsync();
+                // Beside the listener, which does not need the mapping: finding the router can take 4 s or more.
+                _ = Task.Run(TryEnsurePortForwardAsync);
 
                 // The SMTP listener runs for the lifetime of the service on its own task.
                 _ = Task.Run(() => RunSmtpServerAsync(cancellationToken.Token));
