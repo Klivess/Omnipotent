@@ -152,7 +152,7 @@ namespace Omnipotent.Services.KliveAPI.Telemetry
             {
                 if (from[i] == null) continue;
                 if (into[i] == null) into[i] = from[i];
-                else into[i]!.Merge(from[i]);
+                else into[i]!.Merge(from[i]!);
             }
         }
 
