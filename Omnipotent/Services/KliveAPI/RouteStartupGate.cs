@@ -16,19 +16,36 @@ namespace Omnipotent.Services.KliveAPI
         private enum State { Loading, Ready, Failed }
 
         private readonly string service;
+        private readonly object gate = new();
         private volatile State state = State.Loading;
+        private int start;
 
         public RouteStartupGate(string service) => this.service = service;
 
         /// <summary>Test seam: receives the refusal instead of the request.</summary>
         internal Func<string, NameValueCollection, HttpStatusCode, Task>? RefuseForTests;
 
-        /// <summary>Closes the gate (a start, or a restart that loads everything again).</summary>
-        public void Begin() => state = State.Loading;
+        /// <summary>Closes the gate (a start, or a restart that loads everything again). Hand the number it returns to
+        /// <see cref="Ready"/> or <see cref="Fail"/>: a start that another has overtaken changes nothing any more.</summary>
+        public int Begin()
+        {
+            lock (gate)
+            {
+                state = State.Loading;
+                return ++start;
+            }
+        }
+
         /// <summary>Opens the gate. Call it only once everything a handler reads is in place.</summary>
-        public void Ready() => state = State.Ready;
+        public void Ready(int begun) => End(begun, State.Ready);
+
         /// <summary>The load failed: requests are told so instead of to try again.</summary>
-        public void Fail() => state = State.Failed;
+        public void Fail(int begun) => End(begun, State.Failed);
+
+        private void End(int begun, State result)
+        {
+            lock (gate) if (begun == start) state = result;
+        }
 
         public Func<UserRequest, Task> Guard(Func<UserRequest, Task> handler) => req =>
         {

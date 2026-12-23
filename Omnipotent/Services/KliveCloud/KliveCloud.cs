@@ -62,12 +62,12 @@ namespace Omnipotent.Services.KliveCloud
 
         protected override async void ServiceMain()
         {
-            startupGate.Begin();
+            int start = startupGate.Begin();
             routes = new KliveCloudRoutes(this);
             routes.CreateRoutes();
             try { await LoadAsync(); }
-            catch { startupGate.Fail(); throw; }
-            startupGate.Ready();
+            catch { startupGate.Fail(start); throw; }
+            startupGate.Ready(start);
 
             int broken = ShareLinks.Count(link => DiagnoseShareLink(link, DateTime.Now) != ShareLinkProblem.None);
             ServiceLog($"KliveCloud service started with {CloudItems.Count} items loaded and {ShareLinks.Count} share link(s)"
@@ -207,20 +207,20 @@ namespace Omnipotent.Services.KliveCloud
 
         private async Task LoadShareLinks()
         {
-            ShareLinks = new List<ShareLink>();
+            var loaded = new List<ShareLink>();
             if (File.Exists(shareLinksFilePath))
             {
                 try
                 {
                     string data = await GetDataHandler().ReadDataFromFile(shareLinksFilePath);
-                    ShareLinks = JsonConvert.DeserializeObject<List<ShareLink>>(data) ?? new List<ShareLink>();
+                    loaded = JsonConvert.DeserializeObject<List<ShareLink>>(data) ?? loaded;
                 }
                 catch (Exception ex)
                 {
                     ServiceLogError(ex, "Failed to load KliveCloud share links.");
-                    ShareLinks = new List<ShareLink>();
                 }
             }
+            ShareLinks = loaded;
         }
 
         public async Task SaveShareLinks()

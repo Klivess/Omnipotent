@@ -90,7 +90,7 @@ namespace Omnipotent.Services.Stratum
 
         protected override async void ServiceMain()
         {
-            startupGate.Begin();
+            int start = startupGate.Begin();
             Storage = new StratumStorage(msg => ServiceLog(msg));
             Storage.ProjectDeleted = RemoveDeletedProjectFiles;
 
@@ -107,7 +107,8 @@ namespace Omnipotent.Services.Stratum
             conversationRoutes = new StratumConversationRoutes(this, Timeline, EngineerTurnRunner);
             await conversationRoutes.RegisterRoutes();
 
-            Storage.Load();
+            try { Storage.Load(); }
+            catch { startupGate.Fail(start); throw; }
 
             // Mark any runs that were Running/AwaitingApproval before a restart as Interrupted —
             // their in-memory gate TCS is gone, so the user must start fresh.
@@ -118,7 +119,7 @@ namespace Omnipotent.Services.Stratum
                 AgentManager.RecoverInterruptedRuns(allProjectIDs);
             }
             catch (Exception ex) { _ = ServiceLogError(ex, "Stratum: failed to recover interrupted runs"); }
-            startupGate.Ready();
+            startupGate.Ready(start);
 
             // Tool work folders left by turns cut short by a restart.
             _ = Task.Run(() =>

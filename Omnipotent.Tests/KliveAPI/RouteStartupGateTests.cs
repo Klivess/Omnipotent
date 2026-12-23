@@ -39,7 +39,7 @@ public sealed class RouteStartupGateTests
     public async Task ARouteRegisteredWhileLoading_WorksOnceReady_AndClosesAgainForARestart()
     {
         var route = gate.Guard(_ => { handled++; return Task.CompletedTask; });
-        gate.Ready();
+        gate.Ready(gate.Begin());
         await route(default);
         Assert.Equal(1, handled);
         Assert.Empty(refused);
@@ -53,7 +53,7 @@ public sealed class RouteStartupGateTests
     [Fact]
     public async Task AFailedLoad_NeverRunsTheHandler_AndIsNotCalledStarting()
     {
-        gate.Fail();
+        gate.Fail(gate.Begin());
         await Request();
 
         Assert.Equal(0, handled);
@@ -61,5 +61,22 @@ public sealed class RouteStartupGateTests
         Assert.Equal(HttpStatusCode.InternalServerError, code);
         Assert.Equal("StartFailed", (string?)body["error"]);
         Assert.Null(headers["Retry-After"]);
+    }
+
+    [Fact]
+    public async Task AStartThatAnotherHasOvertaken_NeitherOpensTheGateNorFailsIt()
+    {
+        int first = gate.Begin(), second = gate.Begin();
+        gate.Ready(first);
+        await Request();
+        gate.Fail(first);
+        await Request();
+        Assert.All(refused, r => Assert.Equal("Starting", (string?)r.Body["error"]));
+        Assert.Equal(0, handled);
+
+        gate.Ready(second);
+        gate.Fail(first);
+        await Request();
+        Assert.Equal(1, handled);
     }
 }
