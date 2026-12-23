@@ -19,7 +19,14 @@ namespace Omnipotent.Services.Demiurge
     public class StewardSubAgentRunner
     {
         private readonly Demiurge parent;
-        private sealed record ActiveWake(string WakeID, long LeaseGeneration, CancellationTokenSource Cancellation);
+        private sealed record ActiveWake(string WakeID, long LeaseGeneration, CancellationTokenSource Cancellation)
+        {
+            // Both are read and written under the agent's wake gate only.
+            /// <summary>The outcome is settled: the stimulus queue's messages can no longer be steered into it.</summary>
+            public bool Ended { get; set; }
+            /// <summary>Messages the stimulus queue steered in. It offers them again if this wake does not complete.</summary>
+            public List<string> SteeredByQueue { get; } = new();
+        }
         private readonly ConcurrentDictionary<string, ActiveWake> activeWakes = new(StringComparer.Ordinal); // key: stewardID/agentID
         private readonly ConcurrentDictionary<string, object> wakeGates;
 
@@ -33,6 +40,8 @@ namespace Omnipotent.Services.Demiurge
         // heartbeat to back off on agents that keep waking with nothing to do; cleared by any
         // productive wake. Deliberately not durable — see UnproductiveStreak.
         private readonly ConcurrentDictionary<string, int> unproductiveWakes = new(StringComparer.Ordinal);
+
+        private readonly StewardStimulusReceipts stimulusReceipts = new();
 
         private const int StuckIdenticalCallThreshold = 3;
         private const int RecentEventsForSeed = 30;
@@ -68,8 +77,10 @@ namespace Omnipotent.Services.Demiurge
         /// </summary>
         /// <param name="urgent">Klives just resumed the Steward: admit past the fleet budget.</param>
         /// <param name="admissionPriority">Order among deferred wakes when a permit frees (higher first).</param>
+        /// <param name="fromStimulusQueue">The queue offers this trigger again until it gets a receipt, so a refused
+        /// wake keeps no second copy, and a wake that already carries the trigger is its receipt.</param>
         public string? Wake(Steward steward, StewardAgentRecord agent, string trigger, bool queueIfBusy = true,
-            bool urgent = false, int admissionPriority = 0)
+            bool urgent = false, int admissionPriority = 0, bool fromStimulusQueue = false)
         {
             if (steward.Status != StewardStatus.Active || agent.Retired) return null;
             // The caller's record can be a snapshot taken before the agent lost its slot — FinishWake
@@ -81,12 +92,13 @@ namespace Omnipotent.Services.Demiurge
             string key = Key(steward.StewardID, agent.AgentID);
             ActiveWake? started = null;
             IReadOnlyList<StewardWakeAdmission.DeferredWake> releasedPermit = Array.Empty<StewardWakeAdmission.DeferredWake>();
+            bool keepIfRefused = queueIfBusy && !fromStimulusQueue;
             lock (WakeGate(key))
             {
                 // The queue is shared with the runner that replaces this one, whose next wake reads it.
                 if (retired)
                 {
-                    if (queueIfBusy)
+                    if (keepIfRefused)
                     {
                         var kept = steerQueue.GetOrAdd(key, _ => new ConcurrentQueue<string>());
                         if (kept.Count < MaxPendingTriggers && !kept.Contains(trigger)) kept.Enqueue(trigger);
@@ -94,13 +106,18 @@ namespace Omnipotent.Services.Demiurge
                     return null;
                 }
 
-                if (activeWakes.TryGetValue(key, out var current))
+                activeWakes.TryGetValue(key, out var current);
+                if (fromStimulusQueue && stimulusReceipts.Take(key, trigger, current?.WakeID) is { } receipt) return receipt;
+                if (current != null)
                 {
-                    if (!queueIfBusy) return null;
+                    if (!queueIfBusy || fromStimulusQueue && current.Ended) return null;
                     var q = steerQueue.GetOrAdd(key, _ => new ConcurrentQueue<string>());
-                    if (q.Contains(trigger)) return current.WakeID;
-                    if (q.Count >= MaxPendingTriggers) return null;
-                    q.Enqueue(trigger);
+                    if (!q.Any(text => StewardCommanderRunner.SameStimulus(text, trigger)))
+                    {
+                        if (q.Count >= MaxPendingTriggers) return null;
+                        q.Enqueue(trigger);
+                    }
+                    if (fromStimulusQueue) current.SteeredByQueue.Add(trigger);
                     return current.WakeID;
                 }
 
@@ -108,7 +125,7 @@ namespace Omnipotent.Services.Demiurge
                 // defer at the first turn. The trigger is retained for the next admitted wake.
                 if (parent.FleetAdmissionRefusal() is { } fleetRefusal)
                 {
-                    if (queueIfBusy)
+                    if (keepIfRefused)
                     {
                         var held = steerQueue.GetOrAdd(key, _ => new ConcurrentQueue<string>());
                         if (held.Count < MaxPendingTriggers && !held.Contains(trigger)) held.Enqueue(trigger);
@@ -124,7 +141,7 @@ namespace Omnipotent.Services.Demiurge
                         agent.AgentID, DateTime.UtcNow) is { } admissionRetryAt)
                 {
                     parent.RuntimeState.DeferProviderAdmission(steward.StewardID, agent.AgentID, admissionRetryAt);
-                    if (queueIfBusy)
+                    if (keepIfRefused)
                     {
                         var pending = steerQueue.GetOrAdd(key, _ => new ConcurrentQueue<string>());
                         if (pending.Count < MaxPendingTriggers && !pending.Contains(trigger)) pending.Enqueue(trigger);
@@ -162,7 +179,7 @@ namespace Omnipotent.Services.Demiurge
                     // nothing would read this trigger. Keep the trigger for the next admitted wake and
                     // report it undelivered so a durable envelope stays unclaimed.
                     releasedPermit = parent.WakeAdmission.Release(steward.StewardID, agent.AgentID);
-                    if (queueIfBusy)
+                    if (keepIfRefused)
                     {
                         var held = steerQueue.GetOrAdd(key, _ => new ConcurrentQueue<string>());
                         if (held.Count < MaxPendingTriggers && !held.Contains(trigger)) held.Enqueue(trigger);
@@ -172,11 +189,12 @@ namespace Omnipotent.Services.Demiurge
                 {
                     started = new ActiveWake(wakeID, lease.Lease.Generation, new CancellationTokenSource());
                     activeWakes[key] = started;
+                    if (!fromStimulusQueue) stimulusReceipts.Started(key, wakeID, trigger); // else the ID returned below is the receipt
                     parent.ClearWakeWaiting(steward.StewardID, agent.AgentID);
                     // A trigger retained during admission is now in the initial seed. Do not
                     // deliver it again as fresh mid-wake steering and invite repeated actions.
                     if (steerQueue.TryGetValue(key, out var queued))
-                        steerQueue[key] = new ConcurrentQueue<string>(queued.Where(text => !string.Equals(text, trigger, StringComparison.Ordinal)));
+                        steerQueue[key] = new ConcurrentQueue<string>(queued.Where(text => !StewardCommanderRunner.SameStimulus(text, trigger)));
                 }
             }
             if (started == null)
@@ -1172,6 +1190,20 @@ namespace Omnipotent.Services.Demiurge
                             finalReport ?? outcomeText);
                 }
                 catch (Exception ex) { _ = parent.ServiceLogError(ex, $"Demiurge: could not record the work state of {stewardID}/{agent.AgentID}"); }
+                string wakeKey = Key(stewardID, agent.AgentID);
+                lock (WakeGate(wakeKey))
+                {
+                    stimulusReceipts.Ended(wakeID, outcome == StewardEventTypes.WakeCompleted);
+                    if (activeWakes.TryGetValue(wakeKey, out var ending) && ending.WakeID == wakeID)
+                    {
+                        ending.Ended = true;
+                        // The queue is about to offer these again; an unread copy here would be a second delivery.
+                        if (outcome != StewardEventTypes.WakeCompleted && ending.SteeredByQueue.Count > 0
+                            && steerQueue.TryGetValue(wakeKey, out var unread))
+                            steerQueue[wakeKey] = new ConcurrentQueue<string>(unread.Where(text =>
+                                !ending.SteeredByQueue.Any(offered => StewardCommanderRunner.SameStimulus(text, offered))));
+                    }
+                }
                 parent.StimulusQueue.AcknowledgeWake(wakeID, outcome == StewardEventTypes.WakeCompleted);
                 // Feeds the heartbeat's backoff. Counted over all wakes, not just heartbeat ones: an
                 // agent that keeps waking and achieving nothing should be nudged less often no matter
@@ -1181,10 +1213,9 @@ namespace Omnipotent.Services.Demiurge
                 // worker mid-flight, so counting those against the streak doubled the quiet period on
                 // each pause/resume cycle — three pauses and a healthy worker would not be nudged for
                 // hours after the Steward was resumed.
-                string streakKey = Key(stewardID, agent.AgentID);
-                if (productiveActions > 0) unproductiveWakes.TryRemove(streakKey, out _);
+                if (productiveActions > 0) unproductiveWakes.TryRemove(wakeKey, out _);
                 else if (outcome != StewardEventTypes.WakeCancelled && !Superseded())
-                    unproductiveWakes.AddOrUpdate(streakKey, 1, (_, n) => n + 1);
+                    unproductiveWakes.AddOrUpdate(wakeKey, 1, (_, n) => n + 1);
             }
             // Stopped halfway by a restart: the assignment goes on, and FinishWake leaves the lease that says so.
             if (Superseded() && outcome != StewardEventTypes.WakeCompleted) return Retired;

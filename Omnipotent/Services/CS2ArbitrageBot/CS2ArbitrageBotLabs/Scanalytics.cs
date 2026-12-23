@@ -583,6 +583,8 @@ namespace Omnipotent.Services.CS2ArbitrageBot.CS2ArbitrageBotLabs
             public DateTime WaitingForSteamLoginSinceUtc;
             /// <summary>Since when CSFloat or Steam has failed (server error, no answer) instead of answering this sale; default once one answers.</summary>
             public DateTime SaleOutageSinceUtc;
+            /// <summary>The last try that outage stopped. A long gap after it means the sale was waiting for something else since.</summary>
+            public DateTime SaleOutageLastUtc;
             /// <summary>When Klives was told that outage goes on, so he is told once.</summary>
             public DateTime SaleOutageAlertedUtc;
             /// <summary>When Klives was told this position is no longer sold automatically — persisted, so a restart doesn't tell him again.</summary>

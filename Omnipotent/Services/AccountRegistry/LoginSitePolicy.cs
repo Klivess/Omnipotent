@@ -27,7 +27,7 @@ namespace Omnipotent.Services.AccountRegistry
             "wordpress.com", "tumblr.com", "myshopify.com", "wixsite.com", "weebly.com", "webflow.io",
             "trycloudflare.com", "replit.app", "glitch.me", "surge.sh", "neocities.org", "itch.io",
             "duckdns.org", "substack.com", "carrd.co", "notion.site", "framer.app", "r2.dev", "sites.google.com", "docs.google.com",
-            "script.google.com",
+            "script.google.com", "forms.office.com", "forms.microsoft.com", "customervoice.microsoft.com", // anyone's form
             "ddns.net", "hopto.org", "zapto.org", "sytes.net", "myftp.org", "freeddns.org", "ddnsfree.com", "mywire.org",
             "kozow.com", "giize.com", "dynu.net", "dedyn.io", "mooo.com", "chickenkiller.com", "nip.io", "sslip.io",
             "uk.com", "us.com", "eu.com", "de.com", "co.com", "br.com", "cn.com", "ru.com", "sa.com", "za.com", "jpn.com", "gb.net", "in.net",

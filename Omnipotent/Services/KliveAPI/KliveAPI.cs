@@ -1676,10 +1676,19 @@ namespace Omnipotent.Services.KliveAPI
         internal PfxStore pfxStore;
         internal Func<CertificateInstaller> createCertificateInstaller;
 
+        internal string certificateLinkingLogDirectory = OmniPaths.GetPath(OmniPaths.GlobalPaths.KlivesCertificateLinkingLogsDirectory);
+
         private async Task LinkSSLCertificate()
         {
-            string logDirectory = OmniPaths.GetPath(OmniPaths.GlobalPaths.KlivesCertificateLinkingLogsDirectory);
-            string logFilePath = Path.Combine(logDirectory, $"CertificateLinkingLog_{DateTime.Now:yyyy-MM-dd_HH-mm-ss}.txt");
+            // Only a record: :443 has no certificate between the delete and the add, so a log file that is locked or
+            // cannot be written must not end the linking there.
+            void Record(string path, string text)
+            {
+                try { File.AppendAllText(path, text); }
+                catch (Exception ex) { ServiceLogError(ex, "Couldn't write the certificate linking log."); }
+            }
+
+            string logFilePath = Path.Combine(certificateLinkingLogDirectory, $"CertificateLinkingLog_{DateTime.Now:yyyy-MM-dd_HH-mm-ss}.txt");
 
             // Opened and installed first: if either fails, the certificate :443 has now stays bound.
             var certificate = certInstaller.OpenServingCertificate(certInstaller.bindKeyFlags)
@@ -1689,7 +1698,7 @@ namespace Omnipotent.Services.KliveAPI
             //Delete existing SSL certificate linkage
             string deleteOutput = certInstaller.netsh("http delete sslcert hostnameport=klive.dev:443");
             // Log output to a file
-            File.AppendAllText(logFilePath, $"[{DateTime.Now}] Delete Output:\n{deleteOutput}\n\n");
+            Record(logFilePath, $"[{DateTime.Now}] Delete Output:\n{deleteOutput}\n\n");
 
             //(serviceManager.GetKliveBotDiscordService()).SendMessageToKlives("Linking Certificate with Thumbprint: " + certificate.Thumbprint);
             string script;
@@ -1704,13 +1713,7 @@ namespace Omnipotent.Services.KliveAPI
             ServiceLog("Running terminal command: " + script);
             string output = certInstaller.netsh(script);
             // Log output to a file          
-            File.AppendAllText(logFilePath, $"[{DateTime.Now}] Output:\n{output}\n\n");
-            DiscordMessageBuilder builder = new DiscordMessageBuilder();
-            builder.WithContent("SSL Certificate Linking Output. \n\n Expiration date of certificate: " + certificate.GetExpirationDateString());
-            Stream fileStream = File.Open(logFilePath, FileMode.Open);
-            builder.AddFile("SSLCertificateLinkingOutput.txt", fileStream);
-            //serviceManager.GetKliveBotDiscordService().SendMessageToKlives(builder);
-            fileStream.Close();
+            Record(logFilePath, $"[{DateTime.Now}] Output:\n{output}\n\n");
         }
 
         // Returns the production TLS certificate (the same PFX used for HTTPS on klive.dev) so

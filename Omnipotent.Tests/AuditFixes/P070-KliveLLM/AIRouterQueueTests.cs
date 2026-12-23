@@ -43,7 +43,15 @@ namespace Omnipotent.Tests.AuditFixes.P070KliveLLM
                 await Task.WhenAny(waiting, Task.Delay(20));
                 if (waiting.IsCompleted) { (await waiting).Dispose(); return turns; }
                 clock.Now += TimeSpan.FromMilliseconds(200);
-                turn = await limiter.AcquireAsync(1, Ticket("agent-loop")).WaitAsync(TimeSpan.FromSeconds(5));
+                // On a busy machine the other agent can be let in after the look above: it then holds the slot this turn waits for.
+                var next = limiter.AcquireAsync(1, Ticket("agent-loop"));
+                if (await Task.WhenAny(next, waiting).WaitAsync(TimeSpan.FromSeconds(30)) == waiting)
+                {
+                    (await waiting).Dispose();
+                    (await next.WaitAsync(TimeSpan.FromSeconds(30))).Dispose();
+                    return turns;
+                }
+                turn = await next;
             }
             return int.MaxValue;
         }

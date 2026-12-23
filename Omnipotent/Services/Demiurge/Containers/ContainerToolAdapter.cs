@@ -82,6 +82,10 @@ namespace Omnipotent.Services.Demiurge.Containers
         /// site check allowed the page behind it, so typing never reads or fills that page's fields then.</summary>
         internal bool SecretIsForApplication { get; set; }
 
+        /// <summary>The tab whose site a secret of this call was checked against: empty when it could not be told, null
+        /// when nothing was checked. Typing never reads or fills another tab's fields with that secret.</summary>
+        internal string? SecretCheckedTabID { get; set; }
+
         private readonly TimeSpan visualGateWait;
         private readonly string containerID;
         private readonly string? agentID;
@@ -2026,7 +2030,8 @@ namespace Omnipotent.Services.Demiurge.Containers
         /// browser into that same field; keystrokes the page received but refused are reported, never
         /// retried. Secrets are compared by hash only. Neither the literal nor the substituted text is
         /// ever placed in a result or event. A secret released for an application's own window is not
-        /// checked at all: the field that has focus in the page behind it is not where it was typed.
+        /// checked at all: the field that has focus in the page behind it is not where it was typed. Nor
+        /// is one released for a page other than the one the helper looked at.
         /// </summary>
         private async Task<ContainerToolResult> TypeAsync(JsonElement a, CancellationToken ct)
         {
@@ -2037,7 +2042,10 @@ namespace Omnipotent.Services.Demiurge.Containers
             byte[]? before = RecentFrameJpeg();
             string nonce = NewNonce();
             var pre = text.Length == 0 ? null : await PreflightAsync("type", null, null, nonce, ct);
-            if (ComputerInputGuard.FocusProblem(pre, text.Length, forApplication || Bool(a, "force")) is { } problem)
+            // Two browser windows can both show a tab, and the focused field may be in the one that was not checked.
+            bool otherPage = secret && !forApplication && SecretCheckedTabID != null && pre?.Focus != null
+                && !string.Equals(pre.TabId, SecretCheckedTabID, StringComparison.Ordinal);
+            if (ComputerInputGuard.FocusProblem(pre, text.Length, forApplication || otherPage || Bool(a, "force")) is { } problem)
                 return ContainerToolResult.Fail(problem, ContainerToolFailureKind.Semantic);
 
             var notes = new List<string>();
@@ -2052,6 +2060,9 @@ namespace Omnipotent.Services.Demiurge.Containers
 
             if (forApplication)
                 notes.Add("It went to the application window in front, where it cannot be checked by itself: look at the window before continuing.");
+            else if (otherPage)
+                notes.Add("It went to the window in front, but whether a field took it could not be checked: another browser window is open. " +
+                          "Look at the page before continuing; if the field is empty, use computer_browser_action op=fill with the field's ref.");
             else if (pre?.Focus is { Kind: "editable" } focus && pre.Armed.Count > 0)
             {
                 bool hidden = secret || focus.Password;

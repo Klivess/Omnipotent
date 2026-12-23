@@ -10,9 +10,9 @@ namespace Omnipotent.Tests.AuditFixes.F6Rest;
 public class SaleOutageTests
 {
     private const string Item = "Sticker | Test (Holo) | Cologne 2026";
-    private static readonly DateTime T0 = DateTime.UtcNow;
+    internal static readonly DateTime T0 = DateTime.UtcNow;
 
-    private static FakeHttpHandler CSFloat() => new((request, _) =>
+    internal static FakeHttpHandler CSFloat() => new((request, _) =>
     {
         string path = Uri.UnescapeDataString(request.RequestUri!.AbsolutePath);
         if (path == $"/api/v1/history/{Item}/graph") return FakeHttpHandler.Json(CS2Fixtures.SalesGraph(T0, _ => 3, 384));
@@ -26,13 +26,13 @@ public class SaleOutageTests
         return FakeHttpHandler.Json("{\"message\":\"unexpected\"}", HttpStatusCode.NotFound);
     });
 
-    private static FakeHttpHandler Steam(int bid) => new((request, _) => request.RequestUri!.AbsolutePath == "/market/orderbook"
+    internal static FakeHttpHandler Steam(int bid) => new((request, _) => request.RequestUri!.AbsolutePath == "/market/orderbook"
         ? FakeHttpHandler.Json(CS2Fixtures.SteamBook(bid, bid + 30))
         : FakeHttpHandler.Json("{}", HttpStatusCode.NotFound));
 
     private static FakeHttpHandler Down() => new((_, _) => FakeHttpHandler.Json("{\"message\":\"down\"}", HttpStatusCode.BadGateway));
 
-    private static PurchasedListing Position() => new()
+    internal static PurchasedListing Position() => new()
     {
         CSFloatListingID = "bought-1",
         ItemMarketHashName = Item,

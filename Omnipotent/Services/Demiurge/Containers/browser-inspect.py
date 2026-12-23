@@ -3443,7 +3443,12 @@ def do_preflight(payload):
         if not tabs:
             result["page"] = {"available": False}
             return result
-        index = fast_active_index(tabs) if payload.get("tabIndex") in (None, -1) else resolve_index(tabs, payload.get("tabIndex"))
+        if payload.get("tabIndex") not in (None, -1):
+            index = resolve_index(tabs, payload.get("tabIndex"))
+        else:
+            # Typing goes to the front window. The remembered tab can be the visible one of another
+            # window (the page that opened a sign-in popup), so follow mode=tabs, which logins are checked by.
+            index = active_index(tabs) if intent == "type" else fast_active_index(tabs)
         tab = tabs[index]
         session = session_for(tab)
         sessions.append(session)

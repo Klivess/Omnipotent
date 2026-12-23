@@ -737,7 +737,7 @@ namespace Omnipotent.Services.Demiurge
             {
                 if (env.SourceKind == "inter-agent")
                     return Task.FromResult(CommanderRunner.DeliverAgentMessage(steward, trigger));
-                return Task.FromResult(CommanderRunner.Wake(steward, trigger, queueIfBusy: false));
+                return Task.FromResult(CommanderRunner.WakeForStimulus(steward, trigger));
             }
 
             var agent = SubAgents.ListActive(steward.StewardID)
@@ -750,14 +750,14 @@ namespace Omnipotent.Services.Demiurge
             if (agent == null)
             {
                 // Target retired/unknown — surface to the Commander instead of dropping.
-                return Task.FromResult(CommanderRunner.Wake(steward,
-                    $"[undeliverable stimulus for {env.DestinationAgentID}] {trigger}", queueIfBusy: false));
+                return Task.FromResult(CommanderRunner.WakeForStimulus(steward,
+                    $"[undeliverable stimulus for {env.DestinationAgentID}] {trigger}"));
             }
             // Directed messages are live steering: if the worker is already running, fold the
             // message into that wake and return its receipt so the durable envelope is claimed.
             // Other stimulus kinds remain queued until they can start their own bounded wake.
             return Task.FromResult(SubAgentRunner.Wake(steward, agent, trigger,
-                queueIfBusy: env.SourceKind == "inter-agent"));
+                queueIfBusy: env.SourceKind == "inter-agent", fromStimulusQueue: true));
         }
 
         /// <summary>What the woken agent reads. For an outside source the triage verdict is fenced with the
@@ -2568,10 +2568,8 @@ namespace Omnipotent.Services.Demiurge
             };
             if (toolName != "record_money_spend") return await tools.DispatchAsync(toolName, argsJson, ct);
             // An agent that records a purchase first and places it afterwards has already counted it.
-            double spentBefore = Budget.GetSpend(steward.StewardID).MoneySpendUsd;
             var recorded = await tools.DispatchAsync(toolName, argsJson, ct);
-            if (StewardPurchaseRecorder.Read(argsJson) is { } record
-                && Budget.GetSpend(steward.StewardID).MoneySpendUsd - spentBefore >= record.Usd - 0.005)
+            if (recorded.MoneyRecorded && StewardPurchaseRecorder.Read(argsJson) is { } record)
                 PurchaseLedger.RememberRecorded(steward.StewardID, actingAgentID, record.Usd, record.Description, DateTime.UtcNow, record.Separate);
             return recorded;
         }
@@ -3153,6 +3151,7 @@ namespace Omnipotent.Services.Demiurge
                                 if (app != null && adapter != null) adapter.SecretIsForApplication = true;
                                 NoteSecretTyped(steward, actingAgentID, use, host, app);
                             },
+                            OnPageChecked = tabID => { if (adapter != null) adapter.SecretCheckedTabID = tabID; },
                         };
                         return secrets.ResolveAsync(text);
                     },

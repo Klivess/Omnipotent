@@ -35,7 +35,9 @@ namespace Omnipotent.Services.Demiurge
             if (purchase.Length == 0 && Read(args) is { } record)
             {
                 DateTime now = DateTime.UtcNow;
-                if (ledger.ClaimRecorded(stewardID, record.Usd, now) is { } charge)
+                // First: a charge of the same amount may be another purchase, and must not take the record of a press that waits.
+                var unpriced = ledger.Unpriced(stewardID, agentID, now);
+                if (unpriced.Count == 0 && ledger.ClaimRecorded(stewardID, record.Usd, now) is { } charge)
                 {
                     double missing = Math.Round(record.Usd - charge.ChargedUsd, 2);
                     if (missing >= 0.01) Spend(stewardID, missing, $"exact amount of a purchase {charge.Description}: {record.Description}");
@@ -44,11 +46,13 @@ namespace Omnipotent.Services.Demiurge
                         + $". If this was a separate purchase of the same amount, record it once more. {DescribeBudget(stewardID)}");
                 }
                 // The Commander also records spends it made or will make elsewhere, so without an ID it is asked which
-                // one it means: a record on the wrong press cannot be undone. A worker can only mean its own press.
-                var unpriced = ledger.Unpriced(stewardID, agentID, now);
-                if (unpriced.Count > 1 || unpriced.Count == 1 && commander)
+                // one it means: a record on the wrong press cannot be undone. A worker can only mean its own press, but
+                // that may be the order a charge was made for already.
+                var charged = unpriced.Count == 0 ? null : ledger.FindCharged(stewardID, record.Usd, now);
+                if (unpriced.Count > 1 || unpriced.Count == 1 && (commander || charged != null))
                     return (false, "Nothing was recorded yet. If this is for a purchase that waits for its price, call again with its ID and it is recorded at once, without an approval (amount 0 if it bought nothing): "
                         + string.Join("; ", unpriced.Select(e => $"purchase={e.ID} ({e.Description})"))
+                        + (charged == null ? "" : $". If you mean purchase={charged.ID}, ${charged.ChargedUsd:0.00} {charged.Description}, it is on the budget already and needs no record")
                         + (commander ? $". For any other spend pass purchase=\"{New}\"." : "."));
                 if (unpriced.Count == 1) return Record(stewardID, unpriced[0], record.Usd, record.Description);
                 if (ledger.HeldFor(stewardID, agentID, record.Usd, now) is { } held)
@@ -87,8 +91,16 @@ namespace Omnipotent.Services.Demiurge
         private (bool Ok, string Text) Record(string stewardID, StewardPurchaseLedger.Entry entry, double usd, string description)
         {
             string pressed = entry.Description;
-            double added = ledger.RecordMade(stewardID, entry, usd, description, DateTime.UtcNow,
+            var (added, ahead) = ledger.RecordMade(stewardID, entry, usd, description, DateTime.UtcNow,
                 due => Spend(stewardID, due, $"{description} (purchase {entry.ID}: {pressed})"));
+            if (ahead > 0)
+            {
+                // An ID of its own: the money for a separate order is spent, so its record must not wait or pay for a later press.
+                string separate = ledger.SetAside(stewardID, new(entry.AgentID, entry.Sites.LastOrDefault() ?? "", ""), $"a separate order besides {entry.ID}: {pressed}", DateTime.UtcNow);
+                return (true, $"Purchase {entry.ID} ({pressed}) is on the money budget from the ${ahead:0.00} recorded before it was made"
+                    + (added > 0 ? $"; the remaining ${added:0.00} was added now" : "; it was not counted again")
+                    + $". If it was a separate purchase, record it once more with purchase={separate}: that is recorded at once, without an approval. {DescribeBudget(stewardID)}");
+            }
             return (true, (added > 0 ? $"Recorded ${added:0.00} for purchase {entry.ID} ({pressed})."
                     : usd > 0 ? $"Purchase {entry.ID} is already on the money budget; nothing was added."
                     : $"Noted that purchase {entry.ID} cost nothing.") + " " + DescribeBudget(stewardID));

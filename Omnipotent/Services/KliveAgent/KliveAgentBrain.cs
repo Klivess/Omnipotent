@@ -1356,10 +1356,9 @@ namespace Omnipotent.Services.KliveAgent
             + @"|\[(System\.)?IO\.(File|Directory)\]::|WriteAll",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
-        private const string ShellWord = @"(""[^""]*""|'[^']*'|[^\s;|&<>()""']+)";
-        private static readonly Regex ShellGoesTo = new(
-            @"(?<![\w.-])(?:cd|chdir|sl|pushd|Set-Location|Push-Location)\s+(?:/d\s+)?(?:-(?:Literal)?Path[\s:]+)?" + ShellWord,
-            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        internal const string ShellWord = @"(""[^""]*""|'[^']*'|[^\s;|&<>()""']+)";
+        internal const string ShellGoesToPattern = @"(?<![\w.-])(?:cd|chdir|sl|pushd|Set-Location|Push-Location)\s+(?:/d\s+)?(?:-(?:Literal)?Path[\s:]+)?" + ShellWord;
+        private static readonly Regex ShellGoesTo = new(ShellGoesToPattern, RegexOptions.IgnoreCase | RegexOptions.Compiled);
         private static readonly Regex GitWorksIn = new(@"(?<=\s)(?:-C\s*|--git-dir[=\s]|--work-tree[=\s])" + ShellWord, RegexOptions.Compiled);
         private static readonly Regex AbsolutePath = new(
             @"""([A-Za-z]:[\\/][^""\r\n]*)""|'([A-Za-z]:[\\/][^'\r\n]*)'|(?<![A-Za-z0-9])([A-Za-z]:[\\/][^\s""'|;&<>()]*)"
@@ -1424,7 +1423,7 @@ namespace Omnipotent.Services.KliveAgent
                 yield return ResolvePath(m.Groups.Cast<Group>().Skip(1).First(g => g.Success).Value, workingDirectory);
         }
 
-        private static string? ResolvePath(string path, string? from)
+        internal static string? ResolvePath(string path, string? from)
         {
             path = Environment.ExpandEnvironmentVariables(path.Trim().Trim('"', '\''));
             path = UnixDrive.Replace(path, "$1:/");
