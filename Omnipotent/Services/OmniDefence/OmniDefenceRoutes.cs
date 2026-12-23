@@ -94,10 +94,14 @@ namespace Omnipotent.Services.OmniDefence
         internal const string OverviewOriginsSql =
             "SELECT origin, COUNT(*) AS hits FROM (SELECT " + DerivedRequestOriginSql + " AS origin FROM requests INDEXED BY ix_requests_ts WHERE utc_ts >= $t) GROUP BY origin ORDER BY hits DESC";
 
+        /// <summary>
+        /// Runs at the very start, before the database opens: registering must not touch the store.
+        /// Until the start is over each route answers "still loading" (<see cref="OmniDefence.CreateRouteAsync"/>).
+        /// </summary>
         public static async Task RegisterAsync(OmniDefence parent)
         {
             // Overview
-            await parent.CreateAPIRoute("/omnidefence/overview", async req =>
+            await parent.CreateRouteAsync("/omnidefence/overview", async req =>
             {
                 CacheDeps.MarkUncacheable("precomputed OmniDefence overview");
                 string? json = parent.OverviewJson;
@@ -112,14 +116,15 @@ namespace Omnipotent.Services.OmniDefence
 
             // How the overview build is going. Answers even when the overview itself cannot: whether a
             // build is running, for how long, in which step, and how old the overview being served is.
-            await parent.CreateAPIRoute("/omnidefence/overview/status", async req =>
+            // Not held back during start-up either: it says how far the start is, or why it failed.
+            await parent.CreateRouteAsync("/omnidefence/overview/status", async req =>
             {
                 CacheDeps.MarkUncacheable("OmniDefence overview build status");
                 await req.ReturnResponse(JsonConvert.SerializeObject(parent.OverviewStatus()), "application/json");
-            }, HttpMethod.Get, OmniDefencePerms.OverviewView);
+            }, HttpMethod.Get, OmniDefencePerms.OverviewView, duringStartup: true);
 
             // Requests filtered query
-            await parent.CreateAPIRoute("/omnidefence/requests", async req =>
+            await parent.CreateRouteAsync("/omnidefence/requests", async req =>
             {
                 CacheDeps.MarkUncacheable("precomputed OmniDefence request list");
                 if (new[] { "ip", "profile", "route", "status", "method", "origin" }
@@ -136,7 +141,7 @@ namespace Omnipotent.Services.OmniDefence
             }, HttpMethod.Get, OmniDefencePerms.TrafficRead);
 
             // Single request detail (full body, headers, query, etc.)
-            await parent.CreateAPIRoute("/omnidefence/request", async req =>
+            await parent.CreateRouteAsync("/omnidefence/request", async req =>
             {
                 string? rawId = req.userParameters.Get("id");
                 if (string.IsNullOrWhiteSpace(rawId) || !long.TryParse(rawId, out long id) || id <= 0)
@@ -171,7 +176,7 @@ namespace Omnipotent.Services.OmniDefence
             }, HttpMethod.Get, OmniDefencePerms.TrafficRead);
 
             // Auth events
-            await parent.CreateAPIRoute("/omnidefence/auth-events", async req =>
+            await parent.CreateRouteAsync("/omnidefence/auth-events", async req =>
             {
                 var (sql, parameters) = BuildAuthEventsQuery(req);
                 var rows = await parent.Store.QueryAsync(sql, parameters);
@@ -179,7 +184,7 @@ namespace Omnipotent.Services.OmniDefence
             }, HttpMethod.Get, OmniDefencePerms.AuthRead);
 
             // Profile actions
-            await parent.CreateAPIRoute("/omnidefence/profile-actions", async req =>
+            await parent.CreateRouteAsync("/omnidefence/profile-actions", async req =>
             {
                 var (sql, parameters) = BuildProfileActionsQuery(req);
                 var rows = await parent.Store.QueryAsync(sql, parameters);
@@ -187,7 +192,7 @@ namespace Omnipotent.Services.OmniDefence
             }, HttpMethod.Get, OmniDefencePerms.AuthRead);
 
             // IPs list
-            await parent.CreateAPIRoute("/omnidefence/ips", async req =>
+            await parent.CreateRouteAsync("/omnidefence/ips", async req =>
             {
                 string? status = req.userParameters.Get("status");
                 double minScore = double.TryParse(req.userParameters.Get("minScore"), out var ms) ? ms : 0;
@@ -201,7 +206,7 @@ namespace Omnipotent.Services.OmniDefence
 
             // Tactical map data. The whole records only with traffic.read, as /omnidefence/ips; the
             // overview permission alone gets the map without who uses each address (see OverviewOnly).
-            await parent.CreateAPIRoute("/omnidefence/ip-map", async req =>
+            await parent.CreateRouteAsync("/omnidefence/ip-map", async req =>
             {
                 CacheDeps.MarkUncacheable("live OmniDefence IP records");
                 var rows = parent.Tracker.All()
@@ -218,7 +223,7 @@ namespace Omnipotent.Services.OmniDefence
             }, HttpMethod.Get, OmniDefencePerms.OverviewView);
 
             // IP detail
-            await parent.CreateAPIRoute("/omnidefence/ip", async req =>
+            await parent.CreateRouteAsync("/omnidefence/ip", async req =>
             {
                 CacheDeps.MarkUncacheable("precomputed OmniDefence IP detail");
                 string? ip = req.userParameters.Get("ip");
@@ -244,7 +249,7 @@ namespace Omnipotent.Services.OmniDefence
             }, HttpMethod.Get, OmniDefencePerms.TrafficRead);
 
             // Block
-            await parent.CreateAPIRoute("/omnidefence/ip/block", async req =>
+            await parent.CreateRouteAsync("/omnidefence/ip/block", async req =>
             {
                 var body = ParseJsonBody(req);
                 string ip = (body.GetValueOrDefault("ip") as string ?? "").Trim();
@@ -269,19 +274,19 @@ namespace Omnipotent.Services.OmniDefence
             }, HttpMethod.Post, OmniDefencePerms.IpBlock);
 
             // Unblock
-            await parent.CreateAPIRoute("/omnidefence/ip/unblock", async req =>
+            await parent.CreateRouteAsync("/omnidefence/ip/unblock", async req =>
             {
                 await ResetIpToNormalAsync(parent, req, "Unblock");
             }, HttpMethod.Post, OmniDefencePerms.IpBlock);
 
             // Untrap / release hostile statuses (Blocked / Tarpit / Honeypot)
-            await parent.CreateAPIRoute("/omnidefence/ip/untrap", async req =>
+            await parent.CreateRouteAsync("/omnidefence/ip/untrap", async req =>
             {
                 await ResetIpToNormalAsync(parent, req, "Untrap");
             }, HttpMethod.Post, OmniDefencePerms.IpBlock);
 
             // Set status (Watch / Tarpit / Honeypot / Normal / Blocked)
-            await parent.CreateAPIRoute("/omnidefence/ip/status", async req =>
+            await parent.CreateRouteAsync("/omnidefence/ip/status", async req =>
             {
                 var body = ParseJsonBody(req);
                 string ip = (body.GetValueOrDefault("ip") as string ?? "").Trim();
@@ -318,7 +323,7 @@ namespace Omnipotent.Services.OmniDefence
             }, HttpMethod.Post, OmniDefencePerms.IpBlock);
 
             // Note
-            await parent.CreateAPIRoute("/omnidefence/ip/note", async req =>
+            await parent.CreateRouteAsync("/omnidefence/ip/note", async req =>
             {
                 var body = ParseJsonBody(req);
                 string ip = (body.GetValueOrDefault("ip") as string ?? "").Trim();
@@ -332,7 +337,7 @@ namespace Omnipotent.Services.OmniDefence
             }, HttpMethod.Post, OmniDefencePerms.IpAct);
 
             // Active port scan
-            await parent.CreateAPIRoute("/omnidefence/ip/scan", async req =>
+            await parent.CreateRouteAsync("/omnidefence/ip/scan", async req =>
             {
                 var body = ParseJsonBody(req);
                 string raw = (body.GetValueOrDefault("ip") as string ?? "").Trim();
@@ -367,7 +372,7 @@ namespace Omnipotent.Services.OmniDefence
             }, HttpMethod.Post, OmniDefencePerms.IpAct);
 
             // Blocked regions list
-            await parent.CreateAPIRoute("/omnidefence/regions", async req =>
+            await parent.CreateRouteAsync("/omnidefence/regions", async req =>
             {
                 // In-memory rules: never from the shared response cache, or a new rule is missing from the next read.
                 CacheDeps.MarkUncacheable("live OmniDefence region rules");
@@ -386,7 +391,7 @@ namespace Omnipotent.Services.OmniDefence
             }, HttpMethod.Get, OmniDefencePerms.RegionsManage);
 
             // Add a blocked region
-            await parent.CreateAPIRoute("/omnidefence/regions/add", async req =>
+            await parent.CreateRouteAsync("/omnidefence/regions/add", async req =>
             {
                 var body = ParseJsonBody(req);
                 double latMin = Convert.ToDouble(body.GetValueOrDefault("latMin") ?? body.GetValueOrDefault("lat_min") ?? 0);
@@ -423,7 +428,7 @@ namespace Omnipotent.Services.OmniDefence
             }, HttpMethod.Post, OmniDefencePerms.RegionsManage);
 
             // Remove a blocked region
-            await parent.CreateAPIRoute("/omnidefence/regions/remove", async req =>
+            await parent.CreateRouteAsync("/omnidefence/regions/remove", async req =>
             {
                 var body = ParseJsonBody(req);
                 long id = Convert.ToInt64(body.GetValueOrDefault("id") ?? 0);
@@ -439,7 +444,7 @@ namespace Omnipotent.Services.OmniDefence
             }, HttpMethod.Post, OmniDefencePerms.RegionsManage);
 
             // Honeypot routes management
-            await parent.CreateAPIRoute("/omnidefence/honeypot-routes", async req =>
+            await parent.CreateRouteAsync("/omnidefence/honeypot-routes", async req =>
             {
                 var storedRoutes = await parent.Store.ListHoneypotRoutesAsync();
                 var rows = new List<object>();
@@ -464,7 +469,7 @@ namespace Omnipotent.Services.OmniDefence
                 await req.ReturnResponse(JsonConvert.SerializeObject(rows), "application/json");
             }, HttpMethod.Get, OmniDefencePerms.HoneypotsManage);
 
-            await parent.CreateAPIRoute("/omnidefence/honeypot-routes/add", async req =>
+            await parent.CreateRouteAsync("/omnidefence/honeypot-routes/add", async req =>
             {
                 var body = ParseJsonBody(req);
                 string route = (body.GetValueOrDefault("route") as string ?? "").Trim();
@@ -475,7 +480,7 @@ namespace Omnipotent.Services.OmniDefence
                 await req.ReturnResponse("{\"ok\":true}", "application/json");
             }, HttpMethod.Post, OmniDefencePerms.HoneypotsManage);
 
-            await parent.CreateAPIRoute("/omnidefence/honeypot-routes/remove", async req =>
+            await parent.CreateRouteAsync("/omnidefence/honeypot-routes/remove", async req =>
             {
                 var body = ParseJsonBody(req);
                 string route = (body.GetValueOrDefault("route") as string ?? "").Trim();
@@ -486,7 +491,7 @@ namespace Omnipotent.Services.OmniDefence
 
             // Profiles overview: the last `days` (default 30, at most 90) from the utc_ts index. Over the
             // whole log the grouping walked every profiled row ever logged on an unbounded read slot.
-            await parent.CreateAPIRoute("/omnidefence/profiles", async req =>
+            await parent.CreateRouteAsync("/omnidefence/profiles", async req =>
             {
                 int days = int.TryParse(req.userParameters.Get("days"), out int d) ? Math.Clamp(d, 1, MaxProfilesDays) : 30;
                 long since = DateTimeOffset.UtcNow.ToUnixTimeSeconds() - days * 86_400L;
@@ -496,7 +501,7 @@ namespace Omnipotent.Services.OmniDefence
 
             // Profile detail. The newest rows come from ix_requests_profile_ts (added by the store's upkeep);
             // with only the profile_id index every row of the profile was fetched and sorted.
-            await parent.CreateAPIRoute("/omnidefence/profile", async req =>
+            await parent.CreateRouteAsync("/omnidefence/profile", async req =>
             {
                 string? id = req.userParameters.Get("id");
                 if (string.IsNullOrWhiteSpace(id) || id.Length > 256) { await req.ReturnResponse("Missing id", "text/plain", null, HttpStatusCode.BadRequest); return; }
@@ -514,7 +519,7 @@ namespace Omnipotent.Services.OmniDefence
             }, HttpMethod.Get, OmniDefencePerms.AuthRead);
 
             // Settings (thresholds)
-            await parent.CreateAPIRoute("/omnidefence/settings", async req =>
+            await parent.CreateRouteAsync("/omnidefence/settings", async req =>
             {
                 // In-memory settings. The API-key check in the fingerprint view notes an OmniSettings
                 // read, so the response cache kept this reply, and nothing invalidated it on save:
@@ -533,7 +538,7 @@ namespace Omnipotent.Services.OmniDefence
                 }), "application/json");
             }, HttpMethod.Get, OmniDefencePerms.SettingsManage);
 
-            await parent.CreateAPIRoute("/omnidefence/settings/update", async req =>
+            await parent.CreateRouteAsync("/omnidefence/settings/update", async req =>
             {
                 var body = ParseJsonBody(req);
                 var next = parent.Settings.Clone();
@@ -549,7 +554,7 @@ namespace Omnipotent.Services.OmniDefence
             }, HttpMethod.Post, OmniDefencePerms.SettingsManage);
 
             // Export
-            await parent.CreateAPIRoute("/omnidefence/export", async req =>
+            await parent.CreateRouteAsync("/omnidefence/export", async req =>
             {
                 string table = (req.userParameters.Get("table") ?? req.userParameters.Get("kind") ?? "requests").ToLowerInvariant();
                 string format = (req.userParameters.Get("format") ?? "json").ToLowerInvariant();

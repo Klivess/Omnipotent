@@ -3,13 +3,13 @@ namespace Omnipotent.Services.OmniDefence
     /// <summary>
     /// Where OmniDefence's start-up is and how long each step took.
     ///
-    /// Until the routes are registered every /omnidefence route answers 404, so whatever runs before
-    /// them is how long the service is missing. A slow start used to leave one line behind,
+    /// The routes exist from the first moment, but until the start is over they answer "still loading",
+    /// so whatever runs before that is how long the service is missing. A slow start used to leave one line behind,
     /// "Started service.", and nothing to say which step it was in. Each step is now named and timed,
     /// a start that runs past <see cref="SlowAfter"/> is reported with the step it is in, and the
     /// timings are served by /omnidefence/overview/status.
     ///
-    /// The start is ready once the routes exist. Steps that run after that (loading the fingerprint
+    /// The start is ready once the routes answer. Steps that run after that (loading the fingerprint
     /// engine) are timed the same way and show as the step under way, but nothing waits for them.
     /// </summary>
     internal sealed class OmniDefenceStartupTrace
@@ -94,6 +94,16 @@ namespace Omnipotent.Services.OmniDefence
             get { lock (gate) return step; }
         }
 
+        /// <summary>Where the start is, for what the routes say until it is over: the step, the seconds so far and why it failed, if it did.</summary>
+        public (string Step, double Seconds, string? Error) Progress()
+        {
+            lock (gate)
+            {
+                double seconds = startedUtc == null ? 0 : Math.Round(((readyUtc ?? utcNow()) - startedUtc.Value).TotalSeconds, 1);
+                return (step, seconds, error);
+            }
+        }
+
         /// <summary>One line for the log once the routes are up: the time to get there, slowest step first.</summary>
         public string Summary()
         {
@@ -115,7 +125,7 @@ namespace Omnipotent.Services.OmniDefence
                     ready = readyUtc != null,
                     startedUtc,
                     readyUtc,
-                    // How long the routes took to appear (so far, while they have not).
+                    // How long the routes took to answer (so far, while they do not).
                     seconds = startedUtc == null
                         ? (double?)null
                         : Math.Round(((readyUtc ?? utcNow()) - startedUtc.Value).TotalSeconds, 1),

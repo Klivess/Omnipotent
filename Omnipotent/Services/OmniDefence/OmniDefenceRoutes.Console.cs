@@ -115,12 +115,8 @@ namespace Omnipotent.Services.OmniDefence
 
         internal static async Task RegisterConsoleRoutesAsync(OmniDefence parent)
         {
-            // Typed KliveAPI, as the fingerprint routes: reflection-based registration has failed
-            // silently and partially before.
-            var apis = await parent.GetServicesByType<KliveAPI.KliveAPI>();
-            var api = apis != null && apis.Length > 0 ? (KliveAPI.KliveAPI)apis[0] : null;
             Task Route(string path, Func<KliveAPI.KliveAPI.UserRequest, Task> handler, PermissionDef perm)
-                => api != null ? api.CreateRoute(path, handler, HttpMethod.Get, perm) : parent.CreateAPIRoute(path, handler, HttpMethod.Get, perm);
+                => parent.CreateRouteAsync(path, handler, HttpMethod.Get, perm);
 
             await Route("/omnidefence/ip-map/compact", async req =>
             {

@@ -33,7 +33,7 @@ namespace Omnipotent.Services.OmniDefence
         private OmniDefenceOverviewSnapshot? overviewSnapshot;
         private OmniDefenceReadSnapshotCache? readSnapshots;
         // Start-up step by step, and the profile-link pass that follows it (both in OverviewStatus).
-        private readonly OmniDefenceStartupTrace startup = new();
+        internal readonly OmniDefenceStartupTrace startup = new();
         private volatile object? profileLinkStatus;
         private OmniDefenceScanner scanner = new();
         private static readonly HttpClient GeoIpClient = new() { Timeout = TimeSpan.FromSeconds(3) };
@@ -82,7 +82,7 @@ namespace Omnipotent.Services.OmniDefence
             auditQueue = store?.PendingAuditRows ?? 0,
             auditRowsDropped = store?.DroppedAuditRows ?? 0,
             readPoolTimeouts = store?.ReadPoolTimeouts ?? 0,
-            // How long the last start took, step by step: this route only exists once it is over.
+            // How long the last start took, step by step, or how far this one is.
             startup = startup.Status(),
             // The pass that follows start-up: which audit rows it read to link IPs to profiles.
             profileLinks = profileLinkStatus,
@@ -98,8 +98,9 @@ namespace Omnipotent.Services.OmniDefence
         protected override async void ServiceMain()
         {
             // Every step is named and timed (see OmniDefenceStartupTrace): whatever runs before
-            // the routes register is how long the whole service is missing.
+            // the routes open is how long the whole service is missing.
             startup.Begin();
+            CloseRoutes();
             _ = ReportSlowStartupAsync();
             try
             {
@@ -125,6 +126,11 @@ namespace Omnipotent.Services.OmniDefence
                     heldOverCap = 0;
                     tracker = records;
                 }
+
+                // The routes next, beside the rest of the start and not timed with it: they need no
+                // database to exist, and answer "still loading" until OpenRoutes below. They used
+                // to register last, and until then every one of them was "Route not found".
+                Task routes = OmniDefenceRoutes.RegisterAsync(this);
 
                 // Three steps of its own: opening the database, checking the schema, scrubbing
                 // settings audits.
@@ -209,9 +215,11 @@ namespace Omnipotent.Services.OmniDefence
                 // Periodic flush so threat scores survive restarts.
                 _ = PeriodicFlushLoop();
 
-                await startup.Step("routes", () => OmniDefenceRoutes.RegisterAsync(this));
+                // Registered long ago; a registration that failed fails the start here, as it always did.
+                await startup.Step("routes", () => routes);
 
                 startup.Ready();
+                OpenRoutes(records);
                 await ServiceLog($"OmniDefence start-up took {startup.Summary()}.");
 
                 // After the routes, never before them: nothing on the start path waits for these.
@@ -225,7 +233,7 @@ namespace Omnipotent.Services.OmniDefence
         }
 
         /// <summary>
-        /// What start-up leaves until the routes exist. Loading the fingerprint engine and its intel
+        /// What start-up leaves until the routes answer. Loading the fingerprint engine and its intel
         /// took 193.8 s of a 318.5 s start on 11 Nov 2026, and every /omnidefence route waited for
         /// it. The engine queues signals and commands until it has loaded, and each route answers
         /// without it, so it now loads once the service is up. The profile links follow: they read
@@ -240,7 +248,7 @@ namespace Omnipotent.Services.OmniDefence
 
         /// <summary>
         /// A start that overruns says so, once, naming its step. A slow one used to leave only
-        /// "Started service." in the log while every /omnidefence route answered 404.
+        /// "Started service." in the log while no /omnidefence route worked.
         /// </summary>
         private async Task ReportSlowStartupAsync()
         {
@@ -249,7 +257,7 @@ namespace Omnipotent.Services.OmniDefence
             if (!startup.Running) return;
             await ServiceLogError(new TimeoutException(
                 $"OmniDefence start-up has run for over {OmniDefenceStartupTrace.SlowAfter.TotalMinutes:0} minutes and is still in step '{startup.CurrentStep}'. " +
-                "The steps after it, and every /omnidefence route, wait for it."));
+                "The steps after it wait for it, and every /omnidefence route answers \"still loading\" until then."));
         }
 
         /// <summary>

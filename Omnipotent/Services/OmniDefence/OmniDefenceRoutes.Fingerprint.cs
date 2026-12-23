@@ -13,15 +13,8 @@ namespace Omnipotent.Services.OmniDefence
     {
         private static async Task RegisterFingerprintRoutesAsync(OmniDefence parent)
         {
-            // Registered on the typed KliveAPI instance: reflection-based registration has
-            // failed silently before, and the public beacon routes must exist for the site.
-            var apis = await parent.GetServicesByType<KliveAPI.KliveAPI>();
-            var api = apis != null && apis.Length > 0 ? (KliveAPI.KliveAPI)apis[0] : null;
             Task Route(string path, Func<KliveAPI.KliveAPI.UserRequest, Task> handler, HttpMethod method, PermissionDef perm, long? maxBody = null)
-            {
-                if (api == null) return parent.CreateAPIRoute(path, handler, method, perm);
-                return maxBody.HasValue ? api.CreateBufferedRoute(path, handler, method, perm, maxBody.Value) : api.CreateRoute(path, handler, method, perm);
-            }
+                => parent.CreateRouteAsync(path, handler, method, perm, maxBody);
 
             // ── public ──
 
