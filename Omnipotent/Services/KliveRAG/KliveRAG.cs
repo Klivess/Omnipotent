@@ -435,13 +435,14 @@ namespace Omnipotent.Services.KliveRAG
             int n = 1;
             fetchTop = Math.Clamp(fetchTop, 0, 3);
             bool freshOnly = !string.IsNullOrWhiteSpace(timeRange);
+            var pages = await webIngest.IngestManyAsync(resp.Results.Take(fetchTop).Select(r => r.Url).ToList(), freshOnly, cts.Token);
             foreach (var r in resp.Results)
             {
                 sb.AppendLine($"{n}. {r.Title}\n   {r.Url}");
                 if (!string.IsNullOrWhiteSpace(r.Content)) sb.AppendLine($"   {Clip(r.Content, 240)}");
                 if (n <= fetchTop)
                 {
-                    var ing = await webIngest.IngestAsync(r.Url, freshOnly, cts.Token);
+                    var ing = pages[n - 1];
                     if (ing.Ok) sb.AppendLine($"   → indexed as doc:{ing.DocId} (read_knowledge_doc for full text)");
                 }
                 n++;

@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Generic;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -112,6 +114,20 @@ namespace Omnipotent.Services.KliveRAG.Web
             result.Title = doc.Title;
             result.Text = text;
             return result;
+        }
+
+        /// <summary>Several pages at the same time, one result per URL in the order given. Pages of one host stay one
+        /// after another. A page that throws does so once the others have ended.</summary>
+        public async Task<IngestResult[]> IngestManyAsync(IReadOnlyList<string> urls, bool freshOnly, CancellationToken ct)
+        {
+            var results = new IngestResult[urls.Count];
+            var hosts = Enumerable.Range(0, urls.Count)
+                .GroupBy(i => Uri.TryCreate(urls[i], UriKind.Absolute, out var uri) ? uri.Host : "", StringComparer.OrdinalIgnoreCase);
+            await Task.WhenAll(hosts.Select(async pages =>
+            {
+                foreach (int i in pages) results[i] = await IngestAsync(urls[i], freshOnly, ct);
+            }));
+            return results;
         }
 
         // ── cache table ──
