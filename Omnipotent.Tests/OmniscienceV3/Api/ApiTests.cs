@@ -165,6 +165,25 @@ namespace Omnipotent.Tests.OmniscienceV3.Api
         }
 
         [Fact]
+        public async Task EventBounds_AreTheFirstAndLastEventKept_FoundBySeeksNotByAScan()
+        {
+            for (int i = 0; i < 4; i++)
+            {
+                await rt.Host.Events.PublishAsync("job.progress", new { i });
+                clock.Advance(TimeSpan.FromDays(3));
+            }
+            await rt.Host.Events.PruneAsync(TimeSpan.FromDays(7)); // the first two are 12 and 9 days old
+            var b = rt.Host.Events.Bounds();
+            var kept = rt.Host.Events.Replay(0);
+            Assert.Equal(2, kept.Count);
+            Assert.Equal((kept[0].EventId, kept[^1].EventId, kept[^1].EventId), (b.Oldest, b.Newest, b.LatestEver));
+
+            using var c = rt.Stores.Intel.OpenRead();
+            Assert.DoesNotContain(c.Query(null, "EXPLAIN QUERY PLAN SELECT (SELECT MIN(event_id) FROM stream_events), (SELECT MAX(event_id) FROM stream_events)", r => r.GetString(3)),
+                step => step.StartsWith("SCAN stream_events", StringComparison.Ordinal));
+        }
+
+        [Fact]
         public async Task EventsPage_FiltersByTopicAndPermissionAndPagesWithoutLoss()
         {
             for (int i = 0; i < 6; i++)

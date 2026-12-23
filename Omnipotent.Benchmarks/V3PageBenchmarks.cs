@@ -118,3 +118,24 @@ public sealed class V3ReviewPagesBenchmark : V3PageBenchmark
 
     public override Task<string> OutputDigestAsync() => Task.FromResult(Harness.Digest(Encoding.UTF8.GetBytes(seen.ToString())));
 }
+
+/// <summary>The first and last event number, as asked for by every status answer, stream connection and playbook tick.</summary>
+public sealed class V3EventBoundsBenchmark : V3EngineBenchmark
+{
+    private const int Events = 327_000;
+    private string bounds = "";
+
+    public override string Name => "requests/v3-status/event-bounds";
+    public override string DataSize => $"{Events:N0} events of the last week";
+    public override int WarmIterations => 50;
+    protected override IReadOnlyList<IIntelModule> Modules => Array.Empty<IIntelModule>();
+
+    protected override Task SeedAsync() => Engine.Stores.Intel.WriteAsync((c, tx) => c.Exec(tx, $"""
+        WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {Events})
+        INSERT INTO stream_events(event_id, at_ms, topic, payload_json) SELECT 1440635 + i, {Now} - 600000000 + i * 1800, 'job.progress', '"' || hex(zeroblob(100)) || '"' FROM n
+        """));
+
+    public override Task RunAsync(int iteration) { bounds = Engine.Host.Events.Bounds().ToString(); return Task.CompletedTask; }
+
+    public override Task<string> OutputDigestAsync() => Task.FromResult(bounds);
+}

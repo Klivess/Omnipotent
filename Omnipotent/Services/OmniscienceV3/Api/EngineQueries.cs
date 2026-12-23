@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text.Json;
 using Omnipotent.Services.OmniscienceV3.Kernel;
 using Omnipotent.Services.OmniscienceV3.Kernel.Events;
@@ -127,28 +128,49 @@ namespace Omnipotent.Services.OmniscienceV3.Api
             }
         }
 
+        /// <summary>A snapshot that took longer than this to build says in the log which of its parts the time went to.</summary>
+        internal static TimeSpan StatusSlowAfter { get; set; } = TimeSpan.FromSeconds(2);
+
         private V3StatusDto BuildStatus(V3Runtime rt, long now)
         {
-            var stores = rt.Stores.All.Select(s =>
+            var parts = new List<string>();
+            long began = Stopwatch.GetTimestamp();
+            T Timed<T>(string part, Func<T> read)
             {
-                var h = s.GetHealth();
-                return new StoreHealthDto(h.Name, h.FileBytes, h.WalBytes, h.PendingWrites, h.CommittedBatches, h.LastCommit.TotalMilliseconds);
-            }).ToList();
-
-            var counts = rt.Host.Jobs.Counts();
-            var lanes = Enum.GetValues<Lane>().Select(l =>
+                long at = Stopwatch.GetTimestamp();
+                try { return read(); }
+                finally { parts.Add(FormattableString.Invariant($"{part} {Stopwatch.GetElapsedTime(at).TotalSeconds:0.00} s")); }
+            }
+            try
             {
-                long C(string state) => counts.Where(c => c.Lane == l && c.State == state).Sum(c => c.Count);
-                return new LaneJobsDto(l, C(JobStates.Queued), C(JobStates.Leased), C(JobStates.Succeeded), C(JobStates.Dead), C(JobStates.Cancelled));
-            }).ToList();
+                var stores = Timed("store files", () => rt.Stores.All.Select(s =>
+                {
+                    var h = s.GetHealth();
+                    return new StoreHealthDto(h.Name, h.FileBytes, h.WalBytes, h.PendingWrites, h.CommittedBatches, h.LastCommit.TotalMilliseconds);
+                }).ToList());
 
-            var llm = new LlmStatusDto(rt.Llm.CircuitOpen, rt.BackgroundGate.ShouldPause(),
-                LlmSummary(new LlmSummaryFilter(now - (long)TimeSpan.FromHours(1).TotalMilliseconds, null, LlmGroupBy.WorkClass, null, null)).Rows);
-            var bounds = rt.Host.Events.Bounds();
-            var stream = new StreamStatusDto(rt.Stream.Connections, bounds.Oldest, bounds.Newest);
+                var counts = Timed("job counts", () => rt.Host.Jobs.Counts());
+                var lanes = Enum.GetValues<Lane>().Select(l =>
+                {
+                    long C(string state) => counts.Where(c => c.Lane == l && c.State == state).Sum(c => c.Count);
+                    return new LaneJobsDto(l, C(JobStates.Queued), C(JobStates.Leased), C(JobStates.Succeeded), C(JobStates.Dead), C(JobStates.Cancelled));
+                }).ToList();
 
-            return new V3StatusDto(V3Phase.Ready, host.Stage, null, now, host.StartedAtMs, host.ReadyAtMs, rt.Host.Settings.KlivesZone.Id,
-                stores, lanes, rt.Host.Health(), llm, stream, routes().ToList());
+                var (circuitOpen, paused) = Timed("model gate", () => (rt.Llm.CircuitOpen, rt.BackgroundGate.ShouldPause()));
+                var llm = new LlmStatusDto(circuitOpen, paused, Timed("model calls of the last hour", () =>
+                    LlmSummary(new LlmSummaryFilter(now - (long)TimeSpan.FromHours(1).TotalMilliseconds, null, LlmGroupBy.WorkClass, null, null)).Rows));
+                var bounds = Timed("event range", () => rt.Host.Events.Bounds());
+                var stream = new StreamStatusDto(rt.Stream.Connections, bounds.Oldest, bounds.Newest);
+
+                return new V3StatusDto(V3Phase.Ready, host.Stage, null, now, host.StartedAtMs, host.ReadyAtMs, rt.Host.Settings.KlivesZone.Id,
+                    stores, lanes, Timed("module health", () => rt.Host.Health()), llm, stream, routes().ToList());
+            }
+            finally
+            {
+                var took = Stopwatch.GetElapsedTime(began);
+                if (took > StatusSlowAfter)
+                    rt.Host.Context.Log(FormattableString.Invariant($"[OmniscienceV3] one status answer took {took.TotalSeconds:0.0} s to build: {string.Join(", ", parts)}."));
+            }
         }
 
         // ── modules ──────────────────────────────────────────────────────────────
