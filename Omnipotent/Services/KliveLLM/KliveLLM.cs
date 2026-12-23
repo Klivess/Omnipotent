@@ -911,20 +911,56 @@ namespace Omnipotent.Services.KliveLLM
             return !decision.IsLocal;
         }
 
-        /// <summary>The model a router sends when nothing else picks one.</summary>
-        internal async Task<string> RouterDefaultModelAsync(LlmRouterDefinition router)
+        /// <summary>The model a router sends when nothing else picks one. With <paramref name="ask"/>, an emptied
+        /// setting asks Klives for a value and waits; without it the shipped default answers.</summary>
+        internal async Task<string> RouterDefaultModelAsync(LlmRouterDefinition router, bool ask = true)
         {
             return router.Id.ToLowerInvariant() switch
             {
-                LlmRouterIds.OpenRouter => await GetStringOmniSetting("OpenRouterModelID", DefaultOpenRouterModel, false, true),
-                LlmRouterIds.OpenRouterFree => await GetStringOmniSetting("FreeOpenRouterModelID", DefaultFreeOpenRouterModel, false, true),
-                LlmRouterIds.Custom => await GetStringOmniSetting("CustomOpenAIModelID", DefaultCustomOpenAIModel, false, true),
-                LlmRouterIds.AIRouter => await GetStringOmniSetting("AIRouterModelID", DefaultAIRouterModel, false, true),
-                LlmRouterIds.OpenAI => await GetStringOmniSetting("OpenAIModelID", DefaultOpenAIModel, false, true),
-                LlmRouterIds.HuggingFace => await GetStringOmniSetting("HuggingFaceModelID", DefaultHuggingFaceModel, false, true),
+                LlmRouterIds.OpenRouter => await GetStringOmniSetting("OpenRouterModelID", DefaultOpenRouterModel, false, ask),
+                LlmRouterIds.OpenRouterFree => await GetStringOmniSetting("FreeOpenRouterModelID", DefaultFreeOpenRouterModel, false, ask),
+                LlmRouterIds.Custom => await GetStringOmniSetting("CustomOpenAIModelID", DefaultCustomOpenAIModel, false, ask),
+                LlmRouterIds.AIRouter => await GetStringOmniSetting("AIRouterModelID", DefaultAIRouterModel, false, ask),
+                LlmRouterIds.OpenAI => await GetStringOmniSetting("OpenAIModelID", DefaultOpenAIModel, false, ask),
+                LlmRouterIds.HuggingFace => await GetStringOmniSetting("HuggingFaceModelID", DefaultHuggingFaceModel, false, ask),
                 LlmRouterIds.Local => "local",
                 _ => router.DefaultModel ?? "",
             };
+        }
+
+        /// <summary>Saves one of KliveLLM's own settings for someone on the KliveLLM page. Throws when it was not saved.</summary>
+        internal async Task SaveOwnSettingAsync(string setting, string value, OmniSettingType type, string changedBy, bool sensitive = false)
+        {
+            var settings = await GetOmniGlobalSettingsManager();
+            if (!await settings.SetServiceSetting(setting, value, serviceID, name, type, sensitive, changedBy))
+                throw new InvalidOperationException($"{setting} could not be saved.");
+        }
+
+        /// <summary>Replaces a router's key, or removes it when <paramref name="key"/> is empty. Removing takes every
+        /// saved copy, whichever service holds it: a key left with one (Demiurge reads the OpenRouter key too) would
+        /// be copied back on the next read.</summary>
+        internal async Task SaveRouterKeyAsync(LlmRouterDefinition router, string key, string changedBy)
+        {
+            if (key.Length > 0) await SaveOwnSettingAsync(router.KeySetting, key, OmniSettingType.String, changedBy, sensitive: true);
+            else await (await GetOmniGlobalSettingsManager()).DeleteOmniSettingInEveryScope(router.KeySetting);
+        }
+
+        /// <summary>
+        /// Changes a built-in router's default model, in the OmniSetting every call reads it from, so the next
+        /// call uses it. Returns the model it replaced, or null when nothing changed. Refuses a model that
+        /// <see cref="LlmRouterRegistry.ValidateDefaultModel"/> refuses.
+        /// </summary>
+        internal async Task<string?> SaveRouterDefaultModelAsync(LlmRouterDefinition router, string model, string changedBy)
+        {
+            model = model.Trim();
+            string previous;
+            try { previous = await RouterDefaultModelAsync(router, ask: false); }
+            catch (InvalidDataException) { previous = "unreadable"; } // copies that disagree: the save below repairs them
+            if (string.Equals(previous, model, StringComparison.Ordinal)) return null;
+            string? error = LlmRouterRegistry.ValidateDefaultModel(router, model);
+            if (error != null) throw new ArgumentException(error);
+            await SaveOwnSettingAsync(router.ModelSetting!, model, OmniSettingType.String, changedBy);
+            return previous;
         }
 
         /// <summary>

@@ -165,6 +165,26 @@ namespace Omnipotent.Services.KliveLLM
             return id;
         }
 
+        /// <summary>
+        /// Why a model cannot be a built-in router's default, or null when it can. The free router alone
+        /// takes a switched-off word ("off"), which stops free-model work.
+        /// </summary>
+        public static string? ValidateDefaultModel(LlmRouterDefinition router, string? model)
+        {
+            if (router.ModelSetting == null) return $"{router.Name} has no default model to change here.";
+            bool free = string.Equals(router.Id, LlmRouterIds.OpenRouterFree, StringComparison.OrdinalIgnoreCase);
+            string id = (model ?? "").Trim();
+            if (id.Length == 0)
+                return $"{router.Name} needs a default model{(free ? " (or \"off\", which stops free-model work)" : "")}.";
+            if (KliveLLM.IsSwitchedOffModelID(id))
+                return free ? null : $"\"{id}\" is not a model. To stop using {router.Name}, switch the router off.";
+            if (id.Length > 200) return "That model id is too long (200 characters at most).";
+            if (id.Any(c => char.IsWhiteSpace(c) || char.IsControl(c))) return "A model id has no spaces in it.";
+            if (router.Kind == "openrouter" && !id.Contains('/'))
+                return $"OpenRouter's model ids are vendor/model (such as openai/gpt-4.1-mini); \"{id}\" names no vendor.";
+            return null;
+        }
+
         /// <summary>Why an added router cannot be saved, or null when it can.</summary>
         public static string? Validate(LlmRouterDefinition router)
         {

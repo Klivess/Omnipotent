@@ -763,9 +763,24 @@ namespace Omnipotent.Service_Manager
 
 
         /// <param name="changedBy">Recorded as <see cref="OmniSetting.UpdatedBy"/> when the value changes; the calling service when omitted.</param>
-        public async Task<bool> SetOmniSetting(string name, string value, string parentServiceId = null, string parentServiceName = null,
+        public Task<bool> SetOmniSetting(string name, string value, string parentServiceId = null, string parentServiceName = null,
             OmniSettingType type = OmniSettingType.String, bool fulfilledViaApi = false, IEnumerable<string>? dropdownOptions = null,
-            bool sensitive = false, string? changedBy = null)
+            bool sensitive = false, string? changedBy = null) =>
+            WriteSetting(name, value, parentServiceId, parentServiceName, type, fulfilledViaApi, dropdownOptions, sensitive, changedBy, everyOwnedCopy: false);
+
+        /// <summary>
+        /// Saves a service's own setting for someone using that service's page, checked as the OmniSettings page's
+        /// saves are. A service's ID is new on every start, so the ID it has now does not name the record an earlier
+        /// run saved: writing under it alone adds a second copy, and once the two disagree neither can be read after
+        /// the next start. Every copy the service owns takes the value instead, which also repairs copies that
+        /// already disagree. Other services' settings of the same name are left alone.
+        /// </summary>
+        public Task<bool> SetServiceSetting(string name, string value, string serviceId, string serviceName,
+            OmniSettingType type = OmniSettingType.String, bool sensitive = false, string? changedBy = null) =>
+            WriteSetting(name, value, serviceId, serviceName, type, fulfilledViaApi: true, null, sensitive, changedBy, everyOwnedCopy: true);
+
+        private async Task<bool> WriteSetting(string name, string value, string? parentServiceId, string? parentServiceName,
+            OmniSettingType type, bool fulfilledViaApi, IEnumerable<string>? dropdownOptions, bool sensitive, string? changedBy, bool everyOwnedCopy)
         {
             await EnsureSettingsLoadedAsync();
             name = NormalizeSettingName(name);
@@ -787,6 +802,13 @@ namespace Omnipotent.Service_Manager
             {
                 var existing = ResolveExisting(name, parentServiceId);
                 string[] ownerKeys = Array.Empty<string>();
+                if (everyOwnedCopy)
+                {
+                    ownerKeys = settings.Values.Where(s => s.Name.Equals(name, StringComparison.OrdinalIgnoreCase)
+                        && SameOwner(s.ParentServiceName, parentServiceName)).OrderByDescending(s => s.UpdatedUtc)
+                        .Select(s => ComposeKey(s.ParentServiceId, s.Name)).ToArray();
+                    if (existing == null && ownerKeys.Length > 0) existing = settings[ownerKeys[0]];
+                }
                 if (existing == null && !fulfilledViaApi
                     && serviceSettingAliases.TryGetValue(ServiceAliasKey(name, parentServiceId, parentServiceName), out var alias))
                 {
@@ -913,36 +935,42 @@ namespace Omnipotent.Service_Manager
         {
             await EnsureSettingsLoadedAsync();
             if (string.IsNullOrWhiteSpace(name)) return 0;
-            int deleted = 0;
-            foreach (var copy in settings.Values.Where(s => s.Name.Equals(name.Trim(), StringComparison.OrdinalIgnoreCase)).ToList())
-                if (await DeleteOmniSetting(copy.Name, copy.ParentServiceId)) deleted++;
-            return deleted;
+            return await DeleteSettings(() => settings.Values.Where(s => s.Name.Equals(name.Trim(), StringComparison.OrdinalIgnoreCase)));
         }
 
         public async Task<bool> DeleteOmniSetting(string name, string parentServiceId = null)
         {
             await EnsureSettingsLoadedAsync();
             if (string.IsNullOrWhiteSpace(name)) return false;
+            return await DeleteSettings(() => ResolveExisting(name, parentServiceId) is { } existing ? new[] { existing } : Array.Empty<OmniSetting>()) > 0;
+        }
+
+        /// <summary>Deletes the chosen settings in one write: between two writes, a read could fill a deleted
+        /// setting again from a copy not deleted yet.</summary>
+        private async Task<int> DeleteSettings(Func<IEnumerable<OmniSetting>> choose)
+        {
             using (RequestTrace.AmbientSpan("settings-gate")) await stateGate.WaitAsync();
             try
             {
-                var existing = ResolveExisting(name, parentServiceId);
-                if (existing == null) return false;
-                string key = ComposeKey(existing.ParentServiceId, existing.Name);
+                var keys = choose().Select(s => ComposeKey(s.ParentServiceId, s.Name)).ToList();
+                if (keys.Count == 0) return 0;
                 var next = new ConcurrentDictionary<string, OmniSetting>(settings, StringComparer.OrdinalIgnoreCase);
-                next.TryRemove(key, out _);
+                foreach (string key in keys) next.TryRemove(key, out _);
                 using (RequestTrace.AmbientSpan("settings-marker")) protector.MarkMigrated(settingsFilePath);
                 using (RequestTrace.AmbientSpan("settings-io-wait")) await FileIOLock.WaitAsync();
                 try { await PersistSettingsLocked(next.Values); }
                 finally { FileIOLock.Release(); }
                 settings = next;
-                pendingFulfillmentPromptIds.TryRemove(key, out _);
-                if (pendingSensitiveFulfillments.TryRemove(key, out var pending)) pending.TrySetResult(false);
-                awaitingSince.TryRemove(key, out _);
-                codeDefaults.TryRemove(key, out _);
-                lastReads.TryRemove(key, out _);
+                foreach (string key in keys)
+                {
+                    pendingFulfillmentPromptIds.TryRemove(key, out _);
+                    if (pendingSensitiveFulfillments.TryRemove(key, out var pending)) pending.TrySetResult(false);
+                    awaitingSince.TryRemove(key, out _);
+                    codeDefaults.TryRemove(key, out _);
+                    lastReads.TryRemove(key, out _);
+                }
                 CacheDeps.Bump(CacheKey);
-                return true;
+                return keys.Count;
             }
             finally { stateGate.Release(); }
         }

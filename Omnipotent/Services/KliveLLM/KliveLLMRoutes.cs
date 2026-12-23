@@ -199,11 +199,17 @@ namespace Omnipotent.Services.KliveLLM
 
             await Get("/klivellm/settings", async req =>
             {
+                // A setting that cannot be read shows its shipped value: saving the dialog is what repairs it.
+                static async Task<T> Readable<T>(Task<T> read, T shipped)
+                {
+                    try { return await read; }
+                    catch (InvalidDataException) { return shipped; }
+                }
                 await Ok(req, new
                 {
-                    callRetentionDays = await llm.GetIntOmniSetting("KliveLLM_LedgerCallRetentionDays", 90),
-                    keptTextRetentionDays = await llm.GetIntOmniSetting("KliveLLM_KeptTextRetentionDays", 3),
-                    routerProbes = await llm.GetBoolOmniSetting("KliveLLM_RouterProbes", true),
+                    callRetentionDays = await Readable(llm.GetIntOmniSetting("KliveLLM_LedgerCallRetentionDays", 90), 90),
+                    keptTextRetentionDays = await Readable(llm.GetIntOmniSetting("KliveLLM_KeptTextRetentionDays", 3), 3),
+                    routerProbes = await Readable(llm.GetBoolOmniSetting("KliveLLM_RouterProbes", true), true),
                     ledger = llm.Ledger?.Stats(),
                     ledgerError = llm.LedgerError,
                     retention = llm.Ledger?.Options,
@@ -382,6 +388,20 @@ namespace Omnipotent.Services.KliveLLM
                 var body = Body(req);
                 var input = (body["router"] as JObject ?? body).ToObject<LlmRouterDefinition>() ?? throw new RouteError("No router.");
                 string? savedId = null;
+                string modelChange = "";
+                // A built-in router's default model lives in its OmniSetting. It goes first: a refused model
+                // leaves the rest of the router as it was. A request that names none leaves the model alone.
+                if (input.DefaultModel != null && LlmRouterIds.IsBuiltIn(input.Id) && llm.RouterById(input.Id) is { ModelSetting: not null } target)
+                {
+                    try
+                    {
+                        if (await llm.SaveRouterDefaultModelAsync(target, input.DefaultModel, By(req)) is string previous)
+                            modelChange = $" (default model {previous} → {input.DefaultModel.Trim()})";
+                    }
+                    catch (ArgumentException ex) { throw new RouteError(ex.Message); }
+                    catch (InvalidOperationException ex) { throw new RouteError(ex.Message, HttpStatusCode.InternalServerError); }
+                    if (modelChange.Length > 0) try { _ = llm.ServiceLog($"KliveLLM: {By(req)} changed {target.Name}{modelChange}."); } catch { }
+                }
                 var result = llm.Routing.Mutate(doc =>
                 {
                     var known = LlmRouterRegistry.Merge(doc.Routers);
@@ -419,7 +439,7 @@ namespace Omnipotent.Services.KliveLLM
                     doc.Routers.Add(input);
                     savedId = input.Id;
                     return null;
-                }, By(req), $"Router {(string.IsNullOrWhiteSpace(input.Id) ? "added" : "changed")}: {input.Name ?? input.Id}");
+                }, By(req), $"Router {(string.IsNullOrWhiteSpace(input.Id) ? "added" : "changed")}: {input.Name ?? input.Id}{modelChange}");
                 if (!result.Ok) throw new RouteError(result.Error ?? "The router could not be saved.");
                 await Ok(req, new { ok = true, id = savedId, revision = result.Document.Revision, routers = await RoutersView(llm) });
             }, KliveLLMPerms.RoutersManage);
@@ -448,8 +468,7 @@ namespace Omnipotent.Services.KliveLLM
                 if (!result.Ok) throw new RouteError(result.Error ?? "The router could not be removed.");
                 try
                 {
-                    var settings = await llm.GetOmniGlobalSettingsManager();
-                    await settings.DeleteOmniSetting(LlmRouterRegistry.KeySettingFor(id), llm.serviceID);
+                    await llm.SaveRouterKeyAsync(new LlmRouterDefinition { Id = id }, "", By(req));
                 }
                 catch { /* the key may never have been set */ }
                 await Ok(req, new { ok = true, revision = result.Document.Revision, routers = await RoutersView(llm) });
@@ -463,14 +482,10 @@ namespace Omnipotent.Services.KliveLLM
                 if (router.IsLocal) throw new RouteError("The local model has no key.");
                 string key = (body.Value<string?>("key") ?? "").Trim();
                 if (key.Length > 4096) throw new RouteError("That key is too long.");
-                var settings = await llm.GetOmniGlobalSettingsManager();
-                bool saved = key.Length == 0
-                    ? await settings.DeleteOmniSetting(router.KeySetting, llm.serviceID)
-                    : await settings.SetOmniSetting(router.KeySetting, key, llm.serviceID, llm.GetName(), OmniSettingType.String,
-                        fulfilledViaApi: true, sensitive: true, changedBy: By(req));
+                await llm.SaveRouterKeyAsync(router, key, By(req));
                 try { _ = llm.ServiceLog($"KliveLLM: {By(req)} {(key.Length == 0 ? "removed" : "replaced")} the key of {router.Name}."); } catch { }
                 // Never echo the key: the page only learns whether one is set.
-                await Ok(req, new { ok = saved || key.Length == 0, id = router.Id, keySet = key.Length > 0 });
+                await Ok(req, new { ok = true, id = router.Id, keySet = key.Length > 0 });
             }, KliveLLMPerms.RoutersManage);
 
             await Post("/klivellm/routers/test", async req =>
@@ -501,21 +516,20 @@ namespace Omnipotent.Services.KliveLLM
             await Post("/klivellm/settings", async req =>
             {
                 var body = Body(req);
-                var settings = await llm.GetOmniGlobalSettingsManager();
                 if (body.Value<int?>("callRetentionDays") is int days)
                 {
                     days = Math.Clamp(days, 7, 730);
-                    await settings.SetOmniSetting("KliveLLM_LedgerCallRetentionDays", days.ToString(CultureInfo.InvariantCulture), llm.serviceID, llm.GetName(), OmniSettingType.Int, fulfilledViaApi: true, changedBy: By(req));
+                    await llm.SaveOwnSettingAsync("KliveLLM_LedgerCallRetentionDays", days.ToString(CultureInfo.InvariantCulture), OmniSettingType.Int, By(req));
                     if (llm.Ledger != null) llm.Ledger.Options.CallRetentionDays = days;
                 }
                 if (body.Value<int?>("keptTextRetentionDays") is int textDays)
                 {
                     textDays = Math.Clamp(textDays, 1, 14);
-                    await settings.SetOmniSetting("KliveLLM_KeptTextRetentionDays", textDays.ToString(CultureInfo.InvariantCulture), llm.serviceID, llm.GetName(), OmniSettingType.Int, fulfilledViaApi: true, changedBy: By(req));
+                    await llm.SaveOwnSettingAsync("KliveLLM_KeptTextRetentionDays", textDays.ToString(CultureInfo.InvariantCulture), OmniSettingType.Int, By(req));
                     if (llm.Ledger?.Content != null) llm.Ledger.Content.RetentionDays = textDays;
                 }
                 if (body.Value<bool?>("routerProbes") is bool probes)
-                    await settings.SetOmniSetting("KliveLLM_RouterProbes", probes ? "true" : "false", llm.serviceID, llm.GetName(), OmniSettingType.Bool, fulfilledViaApi: true, changedBy: By(req));
+                    await llm.SaveOwnSettingAsync("KliveLLM_RouterProbes", probes ? "true" : "false", OmniSettingType.Bool, By(req));
                 await Ok(req, new { ok = true });
             }, KliveLLMPerms.SettingsManage);
 
@@ -932,13 +946,17 @@ namespace Omnipotent.Services.KliveLLM
                 {
                     try
                     {
+                        // Read on its own, so a router with no key yet still shows (and can change) its model.
+                        defaultModel = await llm.RouterDefaultModelAsync(router, ask: false);
+                        if (KliveLLM.IsSwitchedOffModelID(defaultModel)) defaultModel = null;
                         var config = await llm.BuildRouterConfigurationAsync(router);
                         keySet = config != null;
-                        defaultModel = config?.Model;
                         endpoint = config?.ChatCompletionsEndpoint ?? endpoint;
                         if (config == null && router.Id == LlmRouterIds.OpenRouterFree) configError = "FreeOpenRouterModelID is switched off.";
                     }
                     catch (InvalidOperationException ex) { configError = ex.Message; }
+                    // One unreadable setting must not take the whole list with it: this card is where it is repaired.
+                    catch (InvalidDataException) { configError = "Its key or default model could not be read. Saving that one again on this card repairs it."; }
                 }
                 else keySet = true;
                 byRouter.TryGetValue(router.Id, out var rows);
