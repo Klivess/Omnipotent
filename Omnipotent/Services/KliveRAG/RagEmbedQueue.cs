@@ -1,5 +1,4 @@
 using Microsoft.Data.Sqlite;
-using Omnipotent.Services.Omniscience.Replica;
 using System;
 using System.Collections.Generic;
 using System.Linq;

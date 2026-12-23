@@ -48,6 +48,10 @@ namespace Omnipotent.Services.Demiurge.Containers
         /// <summary>Desktops unused this long are stopped in place (0 disables). Set from host settings.</summary>
         public TimeSpan IdleSuspendAfter { get; set; } = DesktopCapacityPolicy.DefaultIdleSuspendAfter;
 
+        /// <summary>Where start-up times are kept; null keeps none.</summary>
+        internal StewardTimingLog? Timings { get; set; }
+        internal const string AlreadyRunning = "already running";
+
         public ContainerRegistry Registry => registry;
         public ContainerOrchestrator Orchestrator => orchestrator;
         public InputLockCoordinator InputLock => inputLock;
@@ -64,6 +68,15 @@ namespace Omnipotent.Services.Demiurge.Containers
             this.vncHost = vncHost;
             registry = new ContainerRegistry(log);
             orchestrator = new ContainerOrchestrator(registry, log, imageForSteward, dockerUri, vncHost);
+            orchestrator.BrowserStarted += (containerID, took, error) =>
+            {
+                var record = registry.All().FirstOrDefault(r => r.ContainerID == containerID);
+                Timings?.Record(new StewardTiming
+                {
+                    Kind = StewardTimingKinds.BrowserStart, Case = "opened", StewardID = record?.StewardID ?? "", AgentID = record?.AgentID,
+                    StartedAt = DateTime.UtcNow - took, TotalMs = Math.Round(took.TotalMilliseconds, 1), Ok = error == null, Error = error,
+                });
+            };
             bootstrapper = new ContainerDependencyBootstrapper(this.log);
             // A browser-service rejection now degrades to docker exec instead of failing the action;
             // this is where the harness/service disagreement still gets reported.
@@ -480,6 +493,7 @@ namespace Omnipotent.Services.Demiurge.Containers
         public async Task<string?> TryBootstrapAsync(string imageTag, CancellationToken ct = default)
         {
             bool daemonUp = await bootstrapper.EnsureDaemonAsync(orchestrator.ProbeDaemonAsync, ct, orchestrator.DockerUri);
+            StewardTimingRun.Mark("docker start", ignoreBelowMs: 100);
             if (!daemonUp) return bootstrapper.LastStatus;
 
             // Only the built-in tag is owned by the shipped Docker context. A Steward can point at
@@ -491,6 +505,7 @@ namespace Omnipotent.Services.Demiurge.Containers
 
             string contextDir = ResolveBuildContextDirectory();
             string? imageProblem = await orchestrator.EnsureImageBuiltAsync(imageTag, contextDir, "desktop.Dockerfile", ct);
+            StewardTimingRun.Mark("desktop image");
             return imageProblem; // null = fully ready
         }
 
@@ -568,6 +583,26 @@ namespace Omnipotent.Services.Demiurge.Containers
         public async Task<DesktopReadiness> EnsureDesktopReadyAsync(
             Steward steward, string agentID, string imageTag, CancellationToken ct = default)
         {
+            using var run = Timings?.Begin(StewardTimingKinds.ComputerStart, steward.StewardID, agentID);
+            try
+            {
+                var readiness = await EnsureDesktopReadyCoreAsync(steward, agentID, imageTag, ct);
+                if (run != null) run.Case ??= readiness.Ok ? AlreadyRunning : "not started";
+                if (readiness.Ok || !ct.IsCancellationRequested) // a pause is no failed start
+                    run?.Finish(readiness.Ok, readiness.Ok ? null : readiness.Summary, restStage: "other");
+                return readiness;
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                if (run != null) run.Case ??= "not started";
+                run?.Finish(false, ex.Message);
+                throw;
+            }
+        }
+
+        private async Task<DesktopReadiness> EnsureDesktopReadyCoreAsync(
+            Steward steward, string agentID, string imageTag, CancellationToken ct)
+        {
             string? owner = steward.DesktopAllocation == DesktopAllocationMode.SharedDesktopWithInputLock ? null : agentID;
             bool hasComputer = registry.ForSteward(steward.StewardID).Any(r => r.AgentID == owner && !r.Lost);
             // An existing computer must remain usable even when building a new base image fails.
@@ -575,6 +610,7 @@ namespace Omnipotent.Services.Demiurge.Containers
                 ? (await bootstrapper.EnsureDaemonAsync(orchestrator.ProbeDaemonAsync, ct, orchestrator.DockerUri)
                     ? null : bootstrapper.LastStatus)
                 : await TryBootstrapAsync(imageTag, ct);
+            StewardTimingRun.Mark("docker start", ignoreBelowMs: 100);
             if (bootstrap != null)
                 return new DesktopReadiness { Ok = false, Summary = $"Desktop not ready — {bootstrap}" };
 
@@ -586,6 +622,7 @@ namespace Omnipotent.Services.Demiurge.Containers
             }
 
             var readiness = await ProbeReadinessAsync(record, ct);
+            StewardTimingRun.Mark("readiness check");
             if (readiness.Ok) return readiness;
 
             // Repair ladder, cheapest and least destructive first. A container restart kills the
@@ -594,11 +631,13 @@ namespace Omnipotent.Services.Demiurge.Containers
             //      session within five seconds, and a busy host can simply be slow to answer.
             await Task.Delay(TimeSpan.FromSeconds(6), ct);
             readiness = await ProbeReadinessAsync(record, ct);
+            StewardTimingRun.Mark("second readiness check");
             if (readiness.Ok)
                 return WithSummaryPrefix(readiness, "Desktop ready after a transient fault cleared on its own. ");
 
             //   2. Repair components in place through the daemon (no Docker on the path, no restart).
             string? repairedInPlace = await RepairComponentsInPlaceAsync(record, readiness, ct);
+            StewardTimingRun.Mark("repair", ignoreBelowMs: 20);
             if (repairedInPlace != null)
             {
                 readiness = await ProbeReadinessAsync(record, ct);
@@ -626,6 +665,7 @@ namespace Omnipotent.Services.Demiurge.Containers
                 };
 
             await RestartDesktopAsync(record, agentID, ct);
+            StewardTimingRun.Mark("container restart");
             var repaired = await ProbeReadinessAsync(record, ct);
             if (!repaired.Ok) return repaired;
             return new DesktopReadiness
@@ -1261,6 +1301,28 @@ namespace Omnipotent.Services.Demiurge.Containers
         public async Task<DesktopContainerRecord> EnsureDesktopAsync(Steward steward, string agentID,
             bool requireVisualReady = true, CancellationToken ct = default)
         {
+            // Inside a preflight the preflight ends the timing, once the computer has passed its check.
+            var outer = StewardTimingRun.Current is { Kind: StewardTimingKinds.ComputerStart } current ? current : null;
+            if (outer is { Groundwork: false }) return await EnsureDesktopCoreAsync(steward, agentID, requireVisualReady, ct);
+            var run = outer ?? Timings?.Begin(StewardTimingKinds.ComputerStart, steward.StewardID, agentID);
+            try
+            {
+                var record = await EnsureDesktopCoreAsync(steward, agentID, requireVisualReady, ct);
+                run?.Finish(true); // records nothing when it was running already
+                return record;
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                if (run != null) run.Case ??= "not started";
+                run?.Finish(false, ex.Message);
+                throw;
+            }
+            finally { if (outer == null) run?.Dispose(); }
+        }
+
+        private async Task<DesktopContainerRecord> EnsureDesktopCoreAsync(Steward steward, string agentID,
+            bool requireVisualReady, CancellationToken ct)
+        {
             bool sharedAllocation = steward.DesktopAllocation == DesktopAllocationMode.SharedDesktopWithInputLock;
             string ownerKey = sharedAllocation ? $"{steward.StewardID}/shared" : $"{steward.StewardID}/{agentID}";
             var provisionGate = provisioningGates.GetOrAdd(ownerKey, _ => new SemaphoreSlim(1, 1));
@@ -1268,6 +1330,7 @@ namespace Omnipotent.Services.Demiurge.Containers
             bool created = false;
             bool resumed = false;
             await WaitForProvisioningAsync(ownerKey, provisionGate, ct);
+            StewardTimingRun.Mark("waiting for this computer's other start", ignoreBelowMs: 20);
             try
             {
                 string? targetAgent = sharedAllocation ? null : agentID;
@@ -1295,10 +1358,13 @@ namespace Omnipotent.Services.Demiurge.Containers
                     record = existing;
                     if (record.Suspended)
                     {
+                        if (StewardTimingRun.Current is { Kind: StewardTimingKinds.ComputerStart } waking) waking.Case = requireVisualReady ? "woken" : "woken, screen not needed";
                         await admissionGate.WaitAsync(ct);
                         try
                         {
+                            StewardTimingRun.Mark("waiting for other computers to start", ignoreBelowMs: 20);
                             await AdmitLockedAsync(record.ContainerID, ct);
+                            StewardTimingRun.Mark("making room");
                             await orchestrator.ResumeContainerAsync(record, ct);
                         }
                         finally { admissionGate.Release(); }
@@ -1308,10 +1374,13 @@ namespace Omnipotent.Services.Demiurge.Containers
                 }
                 else
                 {
+                    if (StewardTimingRun.Current is { Kind: StewardTimingKinds.ComputerStart } creating) creating.Case = requireVisualReady ? "created" : "created, screen not needed";
                     await admissionGate.WaitAsync(ct);
                     try
                     {
+                        StewardTimingRun.Mark("waiting for other computers to start", ignoreBelowMs: 20);
                         await AdmitLockedAsync(null, ct);
+                        StewardTimingRun.Mark("making room");
                         record = await orchestrator.CreateDesktopContainerAsync(steward.StewardID, targetAgent, ct: ct);
                     }
                     finally { admissionGate.Release(); }
@@ -1330,7 +1399,11 @@ namespace Omnipotent.Services.Demiurge.Containers
 
             // Readiness probing is deliberately outside the provisioning lock: a terminal call
             // may use the newly started container while a visual caller waits for Xvfb/x11vnc.
-            if ((created || resumed) && requireVisualReady) await WaitForDesktopReadyAsync(record, ct);
+            if ((created || resumed) && requireVisualReady)
+            {
+                try { await WaitForDesktopReadyAsync(record, ct); }
+                finally { StewardTimingRun.Mark("first screen"); }
+            }
             return record;
         }
 
@@ -1342,6 +1415,7 @@ namespace Omnipotent.Services.Demiurge.Containers
         /// </summary>
         private async Task WaitForDesktopReadyAsync(DesktopContainerRecord record, CancellationToken ct)
         {
+            var waited = System.Diagnostics.Stopwatch.StartNew();
             var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(45);
             var transport = GetTransport(record);
             string lastError = "no framebuffer capture was attempted";
@@ -1361,15 +1435,17 @@ namespace Omnipotent.Services.Demiurge.Containers
                 {
                     lastError = ex.Message;
                     if (attempt == 1) log($"Waiting for desktop {record.ContainerID[..12]} to come up ({ex.Message})…");
-                    // From the third attempt on, a frame the daemon captures proves the display is up
+                    // After four seconds, a frame the daemon captures proves the display is up
                     // just as well; the agent's tools fall back to the daemon while VNC catches up.
-                    if (attempt >= 3 && await daemon.CaptureBgraAsync(ct) is { } captured
+                    if (waited.Elapsed >= TimeSpan.FromSeconds(4) && await daemon.CaptureBgraAsync(ct) is { } captured
                         && IsCompleteFrame(captured.Bgra, captured.Width, captured.Height))
                     {
                         log($"Desktop {record.ContainerID[..12]} is serving frames through its control daemon; VNC is not answering yet ({ex.Message}).");
                         return;
                     }
-                    await Task.Delay(TimeSpan.FromSeconds(2), ct);
+                    // A screen is usually up within 1 to 2.5 s, so looking only every 2 s was itself about a second
+                    // of every wake. A desktop that takes much longer is on a loaded host: look less often there.
+                    await Task.Delay(waited.Elapsed < TimeSpan.FromSeconds(10) ? TimeSpan.FromMilliseconds(250) : TimeSpan.FromSeconds(2), ct);
                 }
             }
             // The opaque "no usable framebuffer" is what agents kept reporting with nothing to act

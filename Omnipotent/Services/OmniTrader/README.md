@@ -1,5 +1,7 @@
 # OmniTrader
 
+<a href="../../../Docs/assets/readme/omnitrader-markets.png"><img src="../../../Docs/assets/readme/omnitrader-markets.png" alt="The market monitor: world indices and currencies with live prices, moves and day ranges" width="100%"></a>
+
 OmniTrader is the trading service inside Omnipotent. It has **three layers**:
 
 - **The strategy engine** (§1–§18) — a modular engine that runs the *same* strategy code across **backtest**, **paper** and **live**, over any symbol(s), single-asset or multi-asset. It knows nothing about any specific strategy.
@@ -38,14 +40,14 @@ The engine answers *"what should we trade?"*. The firm layer answers *"is the fi
 **Firm layer**
 
 19. [Firm layer overview](#19-firm-layer-overview)
-20. [Venues & environments](#20-venues--environments)
+20. [Venues & environments](#20-venues-and-environments)
 21. [Instrument master](#21-instrument-master)
 22. [Risk service](#22-risk-service)
 23. [Order flow](#23-order-flow)
-24. [Ledger & reconciliation](#24-ledger--reconciliation)
-25. [Portfolio & valuation](#25-portfolio--valuation)
-26. [Journal, research & performance](#26-journal-research--performance)
-27. [Operations, alerts & health](#27-operations-alerts--health)
+24. [Ledger & reconciliation](#24-ledger-and-reconciliation)
+25. [Portfolio & valuation](#25-portfolio-and-valuation)
+26. [Journal, research & performance](#26-journal-research-and-performance)
+27. [Operations, alerts & health](#27-operations-alerts-and-health)
 28. [Firm HTTP API](#28-firm-http-api)
 29. [Any symbol, live data](#any-symbol-not-just-the-instrument-master)
 30. [Real money, simulated money, adopted holdings](#30-real-money-simulated-money-and-holdings-you-already-own)

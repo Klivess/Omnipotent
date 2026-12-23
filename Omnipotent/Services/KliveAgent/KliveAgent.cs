@@ -405,6 +405,9 @@ namespace Omnipotent.Services.KliveAgent
                 return;
             }
 
+            await KliveAgentRunSettings.DeleteRetiredModelSettingsAsync(this);
+            if (Superseded()) return;
+
             var enabled = await GetBoolOmniSetting("KliveAgent_Enabled", defaultValue: true);
             if (Superseded()) return;
             if (!enabled)
@@ -2330,13 +2333,11 @@ namespace Omnipotent.Services.KliveAgent
                 && !demiurge.Budget.IsWithinTokenBudget(steward.StewardID))
                 return false;
 
-            bool needsPlan = !demiurge.GrandPlans.HasApprovedPlan(steward.StewardID);
             bool wasBlocked = steward.BlockedAt.HasValue
                 || !string.IsNullOrWhiteSpace(steward.BlockedReason);
             var fromStatus = steward.Status;
-            steward.Status = needsPlan
-                ? Omnipotent.Services.Demiurge.StewardStatus.Planning
-                : Omnipotent.Services.Demiurge.StewardStatus.Active;
+            steward.Status = demiurge.RunningStatus(steward.StewardID);
+            bool needsPlan = steward.Status == Omnipotent.Services.Demiurge.StewardStatus.Planning;
             steward.BlockedAt = null;
             steward.BlockedReason = null;
             steward.HaltedFromStatus = null;

@@ -192,15 +192,6 @@ namespace Omnipotent.Services.OmniscienceV3
             lock (gate) Stage = stage;
         }
 
-        public void SetDisabled(string reason)
-        {
-            lock (gate)
-            {
-                Phase = V3Phase.Disabled;
-                Stage = reason;
-            }
-        }
-
         /// <summary>Publishes the started engine. False when a stop arrived while it was starting: the caller must
         /// dispose <paramref name="rt"/> itself, since nothing else will.</summary>
         public bool SetReady(V3Runtime rt, long nowMs)
@@ -233,10 +224,9 @@ namespace Omnipotent.Services.OmniscienceV3
                 if (runtime != null && Phase == V3Phase.Ready) return runtime;
                 throw Phase switch
                 {
-                    V3Phase.Disabled => ApiException.Unavailable(ApiErrors.Disabled, "Omniscience v3 is installed but off. Set OmniscienceV3_ShadowEnabled=true to run it in shadow mode."),
-                    V3Phase.Failed => ApiException.Unavailable(ApiErrors.Failed, "Omniscience v3 failed to start: " + (Failure ?? "unknown reason") + ". The service log has the details."),
-                    V3Phase.Stopping => ApiException.Unavailable(ApiErrors.Unavailable, "Omniscience v3 is stopping."),
-                    _ => ApiException.Unavailable(ApiErrors.Starting, "Omniscience v3 is starting: " + Stage + "."),
+                    V3Phase.Failed => ApiException.Unavailable(ApiErrors.Failed, "Omniscience failed to start: " + (Failure ?? "unknown reason") + ". The service log has the details."),
+                    V3Phase.Stopping => ApiException.Unavailable(ApiErrors.Unavailable, "Omniscience is stopping."),
+                    _ => ApiException.Unavailable(ApiErrors.Starting, "Omniscience is starting: " + Stage + "."),
                 };
             }
         }
@@ -249,7 +239,7 @@ namespace Omnipotent.Services.OmniscienceV3
             {
                 rt = runtime;
                 runtime = null;
-                if (Phase != V3Phase.Disabled && Phase != V3Phase.Failed) Phase = V3Phase.Stopping;
+                if (Phase != V3Phase.Failed) Phase = V3Phase.Stopping;
                 if (!stopping.IsCancellationRequested) stopping.Cancel();
             }
             if (rt != null) await rt.DisposeAsync().ConfigureAwait(false);

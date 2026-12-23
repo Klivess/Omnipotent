@@ -56,7 +56,7 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest.Media
             Settings = new[]
             {
                 new SettingDescriptor(DownloadSetting, SettingTypes.Bool, "false",
-                    "Download attachments that have a link but no stored file. Off while Omniscience v2 is still the service fetching them, so nothing is fetched twice."),
+                    "Download attachments that have a link but no stored file. Off because the Discord capture service already fetches them, so nothing is fetched twice."),
                 new SettingDescriptor(HostsSetting, SettingTypes.String, "\"cdn.discordapp.com,media.discordapp.net\"",
                     "Hosts attachments may be downloaded from, separated by commas. Links to any other host are never requested."),
                 new SettingDescriptor(SweepBatchSetting, SettingTypes.Int, "2000", "How many unprocessed attachments each ten-minute sweep queues.", 10, 100000),

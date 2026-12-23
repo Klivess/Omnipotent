@@ -533,16 +533,15 @@ namespace Omnipotent.Services.Demiurge
                     StewardStatus? resumedFromStatus = null;
                     if (steward.Status == StewardStatus.BudgetPaused && withinBudget && tokenBudget.HasValue)
                     {
-                        // Return to where it was paused — a never-approved plan resumes to Planning.
                         resumedFromStatus = steward.Status;
-                        steward.Status = parent.GrandPlans.HasApprovedPlan(steward.StewardID)
-                            ? StewardStatus.Active : StewardStatus.Planning;
+                        steward.Status = parent.RunningStatus(steward.StewardID);
                         steward.HaltedFromStatus = null; // budget-resume overrides any remembered fleet-halt state
                         parent.Store.SaveSteward(steward);
                         if (parent.DiscordManager != null)
                             await parent.DiscordManager.SyncStewardChannelAsync(steward);
                         parent.RuntimeState.SetDisposition(steward.StewardID, StewardExecutionDisposition.Running);
                         parent.RuntimeState.ClearBlocker(steward.StewardID);
+                        parent.Timings?.NoteResumed(steward.StewardID);
                         changes.Add("Steward resumed from budget-pause");
                     }
 
@@ -669,10 +668,9 @@ namespace Omnipotent.Services.Demiurge
                         // An archive that was still running when this request checked has landed since.
                         if (steward.Status is StewardStatus.Completed or StewardStatus.Archived)
                             throw new LifecycleConflictException($"the Steward is {steward.Status} and cannot be resumed");
-                        // A Steward paused mid-planning resumes to Planning (the Grand Plan gate still stands).
-                        bool wasPlanning = !parent.GrandPlans.HasApprovedPlan(pid);
                         StewardStatus fromStatus = steward.Status;
-                        steward.Status = wasPlanning ? StewardStatus.Planning : StewardStatus.Active;
+                        steward.Status = parent.RunningStatus(pid);
+                        bool wasPlanning = steward.Status == StewardStatus.Planning;
                         bool wasBlocked = steward.BlockedAt.HasValue || !string.IsNullOrWhiteSpace(steward.BlockedReason);
                         steward.BlockedAt = null;
                         steward.BlockedReason = null;
@@ -693,6 +691,7 @@ namespace Omnipotent.Services.Demiurge
                         // A pause that landed in the wake's startup window armed a cancel-on-birth flag.
                         // Left set, it kills the very wake this resume is about to start.
                         parent.CommanderRunner.ClearPendingCancellation(pid);
+                        parent.Timings?.NoteResumed(pid);
                         // Agents may already be attached to Docker desktops that survived the pause or
                         // process restart, so the Desktops menu should see the same live fleet the agents
                         // use. But a reconcile lists Docker, inspects every container, restarts stopped
@@ -1410,6 +1409,32 @@ namespace Omnipotent.Services.Demiurge
                 }
                 catch (Exception ex) { await Err(req, ex); }
             }, HttpMethod.Get, DemiurgePerms.DetailsRead);
+
+            // How long computers, browsers, agents and replies took, stage by stage.
+            await parent.RegisterHttpRouteAsync("/demiurge/timings", async req =>
+            {
+                Services.KliveAPI.Caching.CacheDeps.MarkUncacheable("Live start-up times");
+                try
+                {
+                    double days = double.TryParse(req.userParameters.Get("days"), System.Globalization.NumberStyles.Float,
+                        System.Globalization.CultureInfo.InvariantCulture, out double d) && d > 0 ? Math.Min(d, 62) : 7;
+                    var found = parent.Timings?.Read(DateTime.UtcNow.AddDays(-days),
+                        req.userParameters.Get("stewardID"), req.userParameters.Get("kind")) ?? new List<StewardTiming>();
+                    var names = parent.Store.ListStewards().ToDictionary(s => s.StewardID, s => s.Name, StringComparer.Ordinal);
+                    await req.ReturnResponse(Json(new
+                    {
+                        days,
+                        summary = StewardTimingLog.Summarise(found),
+                        recent = found.OrderByDescending(t => t.StartedAt).Take(100).Select(t => new
+                        {
+                            t.Kind, t.Case, t.StewardID, t.AgentID, t.AgentName,
+                            stewardName = Containers.ExternalDesktopOwners.IsExternal(t.StewardID) ? "KliveAgent" : names.GetValueOrDefault(t.StewardID),
+                            t.StartedAt, t.TotalMs, t.Ok, t.Error, t.Stages,
+                        }),
+                    }));
+                }
+                catch (Exception ex) { await Err(req, ex); }
+            }, HttpMethod.Get, DemiurgePerms.OverviewView);
 
             await parent.RegisterHttpRouteAsync("/demiurge/computers/health", async req =>
             {

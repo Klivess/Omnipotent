@@ -26,9 +26,11 @@ namespace Omnipotent.Services.OmniscienceV3.Api
         private readonly V3Host host;
         private readonly RouteRegistrar registrar;
         private readonly EngineQueries queries;
+        private readonly Func<OmniscienceCapture.OmniscienceCapture?>? capture;
 
-        public V3Routes(V3Host host, RouteRegistrar registrar, EngineQueries queries)
+        public V3Routes(V3Host host, RouteRegistrar registrar, EngineQueries queries, Func<OmniscienceCapture.OmniscienceCapture?>? capture = null)
         {
+            this.capture = capture;
             this.host = host;
             this.registrar = registrar;
             this.queries = queries;
@@ -149,7 +151,7 @@ namespace Omnipotent.Services.OmniscienceV3.Api
 
             await new TacticsRoutes(host, registrar).RegisterAsync(ct).ConfigureAwait(false);
             await new DataRoutes(host, registrar).RegisterAsync(ct).ConfigureAwait(false);
-            await new IngestRoutes(host, registrar).RegisterAsync(ct).ConfigureAwait(false);
+            await new IngestRoutes(host, registrar, capture).RegisterAsync(ct).ConfigureAwait(false);
             await new WsCRoutes(host, registrar).RegisterAsync(ct).ConfigureAwait(false);
             await new SignalsRoutes(host, registrar).RegisterAsync(ct).ConfigureAwait(false);
             await new BriefsRoutes(host, registrar).RegisterAsync(ct).ConfigureAwait(false);

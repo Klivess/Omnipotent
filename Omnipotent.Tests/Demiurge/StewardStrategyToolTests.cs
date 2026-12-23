@@ -37,6 +37,7 @@ namespace Omnipotent.Tests.Demiurge
             var vault = new StewardVault(_ => { });
             s.Tools = new StewardCommanderTools(p, s.Log, digests, subAgents, s.Gates, budget, vault, s.Store, "commander", "w1")
             {
+                PlanApprovalRequired = true,
                 GrandPlans = s.GrandPlans,
                 ActivateStewardAsync = () => { s.Activated = true; p.Status = StewardStatus.Active; s.Store.SaveSteward(p); return Task.CompletedTask; },
                 ConveneCouncilAsync = (topic, briefing, roles, urgency, purpose, ct) => Task.FromResult("STUB-VERDICT"),

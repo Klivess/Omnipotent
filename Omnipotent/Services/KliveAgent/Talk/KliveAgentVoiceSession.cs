@@ -27,8 +27,8 @@ namespace Omnipotent.Services.KliveAgent.Talk;
 /// silent <c>session.thinking.append</c> context.</item>
 /// </list>
 ///
-/// The agent side is unchanged from the AIRouter talk mode this replaced: a spoken run is pinned to one
-/// model and thinking level on a warm append-only session (<see cref="ITalkListener"/>, TalkEpoch).
+/// The agent side is unchanged from the AIRouter talk mode this replaced: a spoken run keeps one
+/// thinking level on a warm append-only session (<see cref="ITalkListener"/>, TalkEpoch).
 /// </summary>
 internal sealed class KliveAgentVoiceSession : ITalkListener
 {
@@ -143,7 +143,6 @@ internal sealed class KliveAgentVoiceSession : ITalkListener
     // ── ITalkListener: the profile spoken runs use ──
 
     public string ThinkingLevel => settings.Thinking;
-    public string? ModelOverride => string.IsNullOrWhiteSpace(settings.Model) ? null : settings.Model;
     public int SessionMaxTokens => settings.SessionMaxTokens;
 
     // ── Lifecycle ──

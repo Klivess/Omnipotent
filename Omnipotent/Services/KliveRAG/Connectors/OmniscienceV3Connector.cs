@@ -18,15 +18,9 @@ namespace Omnipotent.Services.KliveRAG.Connectors
     /// <summary>
     /// Feeds KliveRAG from Omniscience v3: the documents <see cref="KnowledgeFeed"/> allows (distilled, current, stated facts;
     /// never message text, inferences or sensitive attributes; nobody forgotten, merged away or with analysis off).
-    /// One switch, <see cref="OmniscienceV3.OmniscienceV3.FeedsKliveRagSetting"/>, says which engine feeds the
-    /// "omniscience" source. Whichever does not feed it has its documents removed, so nothing stale is left that the other
-    /// engine's forgetting cannot reach:
-    /// <list type="bullet">
-    /// <item>Switched on (at cutover): v2's documents are removed (and v2's cursors reset, so it re-reads everything if the
-    /// switch goes back); every pass first deletes whatever v3 no longer allows, rebuilds the documents that named someone it
-    /// no longer allows, then indexes the profiles rebuilt since its watermark.</item>
-    /// <item>Switched off (shadow mode): this connector removes what it had indexed and resets its watermark; v2 feeds as before.</item>
-    /// </list>
+    /// Documents the first Omniscience left in the index are removed: v3's forgetting cannot reach them. Every pass first
+    /// deletes whatever v3 no longer allows, rebuilds the documents that named someone it no longer allows, then indexes the
+    /// profiles rebuilt since its watermark.
     /// A pass runs every few minutes, and at once when v3 says someone was forgotten or had their analysis switched off.
     /// Between passes nothing stale is shown either: every read asks <see cref="Withheld"/> first, and v3 answers from the
     /// moment the forget is confirmed. While v3 is not running its documents are not shown at all: nobody is there to say
@@ -37,12 +31,10 @@ namespace Omnipotent.Services.KliveRAG.Connectors
         /// <summary>The number goes up when documents are worded differently, so everything held is read and written again once.</summary>
         public const string Cursor = "omniscience-v3:profiles:2";
 
-        /// <summary>v2's document id prefixes and cursors (<see cref="OmniscienceConnector"/>).</summary>
+        /// <summary>The first Omniscience's document id prefixes.</summary>
         internal static readonly string[] V2Prefixes = { "omnifact:", "omniqa:", "omnihyp:", "omniprofile:" };
-        internal static readonly string[] V2Cursors = { "omniscience:facts", "omniscience:qa", "omniscience:hypotheses", "omniscience:profiles" };
 
         private readonly Func<Task<V3Runtime?>> resolveRuntime;
-        private readonly Func<Task<bool>> feeds;
         private readonly SemaphoreSlim gate = new(1, 1); // one pass at a time: a pass asked for by a forget waits for the one running
 
         private readonly Func<CancellationToken, Task<bool>>? catchUpOwnRecords;
@@ -54,12 +46,11 @@ namespace Omnipotent.Services.KliveRAG.Connectors
 
         /// <param name="catchUpOwnRecords">Indexes what KliveAgent has written up to now, so that a conversation written just
         /// before a forget is there to be withheld; false when some of it could not be read yet.</param>
-        public OmniscienceV3Connector(RagIndexWriter writer, Action<string> log, Func<Task<V3Runtime?>> resolveRuntime, Func<Task<bool>> feeds,
+        public OmniscienceV3Connector(RagIndexWriter writer, Action<string> log, Func<Task<V3Runtime?>> resolveRuntime,
             Func<CancellationToken, Task<bool>>? catchUpOwnRecords = null)
             : base(writer, log)
         {
             this.resolveRuntime = resolveRuntime;
-            this.feeds = feeds;
             this.catchUpOwnRecords = catchUpOwnRecords;
         }
 
@@ -104,29 +95,19 @@ namespace Omnipotent.Services.KliveRAG.Connectors
         private async Task PassAsync(CancellationToken ct)
         {
             var held = Writer.GetDocMetaForSource(Name);
-            if (!await feeds().ConfigureAwait(false))
-            {
-                foreach (var id in held.Keys.Where(IsV3Document)) await Writer.DeleteAsync(id, ct).ConfigureAwait(false);
-                if (GetCursor(Cursor) is { } c && c != "0") await SetCursorAsync(Cursor, "0", ct).ConfigureAwait(false);
-                return;
-            }
             var runtime = await resolveRuntime().ConfigureAwait(false);
             if (runtime == null) return;
             var feed = new KnowledgeFeed(runtime);
             long now = runtime.Host.Context.Clock.NowMs;
 
-            // v3 feeds the source: v2's documents go (v2 re-reads from scratch if the switch goes back).
+            // What the first Omniscience left goes.
             int removedV2 = 0;
             foreach (var id in held.Keys.Where(IsV2Document))
             {
                 await Writer.DeleteAsync(id, ct).ConfigureAwait(false);
                 removedV2++;
             }
-            if (removedV2 > 0)
-            {
-                foreach (var cursor in V2Cursors) await SetCursorAsync(cursor, "0", ct).ConfigureAwait(false);
-                Log($"[KliveRAG] Omniscience v3 feeds the index now: removed {removedV2} document(s) from v2.");
-            }
+            if (removedV2 > 0) Log($"[KliveRAG] Removed {removedV2} document(s) of the first Omniscience.");
 
             // What is held, by the person it is about.
             var byPerson = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
@@ -156,14 +137,14 @@ namespace Omnipotent.Services.KliveRAG.Connectors
             try { await WithholdOwnRecordsAsync(runtime, forgottenDocs, ct).ConfigureAwait(false); }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                Log($"[KliveRAG] Omniscience v3: withholding KliveAgent's records that name someone forgotten failed, and is tried again next pass: {ex.Message}");
+                Log($"[KliveRAG] Omniscience: withholding KliveAgent's records that name someone forgotten failed, and is tried again next pass: {ex.Message}");
             }
             foreach (var id in forgottenDocs) await Writer.DeleteAsync(id, ct).ConfigureAwait(false);
             letGo += forgottenDocs.Count;
             foreach (var person in refresh)
                 await ReplaceAsync(byPerson, person, feed.DocumentsFor(person), ct).ConfigureAwait(false);
             if (letGo + refresh.Count > 0)
-                Log($"[KliveRAG] Omniscience v3: let go of {letGo} document(s), rebuilt what {refresh.Count} person/people's documents named.");
+                Log($"[KliveRAG] Omniscience: let go of {letGo} document(s), rebuilt what {refresh.Count} person/people's documents named.");
 
             // Then the profiles rebuilt since the watermark.
             long watermark = long.TryParse(GetCursor(Cursor), NumberStyles.Integer, CultureInfo.InvariantCulture, out var w) ? w : 0;
@@ -255,7 +236,7 @@ namespace Omnipotent.Services.KliveRAG.Connectors
                     erasedDone[id] = true;
                     erasing.TryRemove(id, out _);
                 }
-            if (withheld > 0) Log($"[KliveRAG] Omniscience v3: withheld {withheld} part(s) of KliveAgent's conversations and memories that named someone forgotten.");
+            if (withheld > 0) Log($"[KliveRAG] Omniscience: withheld {withheld} part(s) of KliveAgent's conversations and memories that named someone forgotten.");
         }
 
         /// <summary>What these people are called, for those v3's archive still holds: the name each is shown under, and the
@@ -283,20 +264,15 @@ namespace Omnipotent.Services.KliveRAG.Connectors
         /// The "omniscience" documents among <paramref name="docIds"/> that may not be shown now, for every read path (search,
         /// prompt injection, reading a document) to drop before answering:
         /// <list type="bullet">
-        /// <item>documents of the engine that does not feed the source (they are on their way out of the index);</item>
+        /// <item>documents of the first Omniscience (they are on their way out of the index);</item>
         /// <item>a v3 document about, or naming, someone v3 no longer allows, from the moment the forget is confirmed;</item>
         /// <item>every v3 document while v3 is not running, or cannot answer: nobody can say they may still be held.</item>
         /// </list>
         /// </summary>
-        public HashSet<string> Withheld(IReadOnlyCollection<string> docIds, bool v3Feeds, V3Runtime? runtime)
+        public HashSet<string> Withheld(IReadOnlyCollection<string> docIds, V3Runtime? runtime)
         {
             var withheld = new HashSet<string>(StringComparer.Ordinal);
             var v3 = docIds.Where(IsV3Document).Distinct(StringComparer.Ordinal).ToList();
-            if (!v3Feeds)
-            {
-                withheld.UnionWith(v3);
-                return withheld;
-            }
             withheld.UnionWith(docIds.Where(IsV2Document));
             if (v3.Count == 0) return withheld;
             if (runtime == null)
@@ -323,7 +299,7 @@ namespace Omnipotent.Services.KliveRAG.Connectors
     }
 
     /// <summary>
-    /// The message leg of KliveRAG's search when v3 feeds the index (<see cref="OmniscienceFederation"/> is v2's): v3's own
+    /// The message leg of KliveRAG's search: v3's own
     /// hybrid search over its corpus, through <see cref="KnowledgeFeed.SearchMessagesAsync"/>, so the same people are left out.
     /// </summary>
     public sealed class OmniscienceV3Federation
@@ -362,7 +338,7 @@ namespace Omnipotent.Services.KliveRAG.Connectors
             }
             catch (Exception ex)
             {
-                log($"[KliveRAG] Omniscience v3 message search failed: {ex.Message}");
+                log($"[KliveRAG] Omniscience message search failed: {ex.Message}");
             }
             return hits;
         }

@@ -59,7 +59,7 @@ if errorlevel 1 goto fail_untouched
 set "STEP=check the working tree"
 git status --porcelain --untracked-files=no > "%STATE%\tree-changes.txt"
 if errorlevel 1 goto fail_untouched
-git status --porcelain --untracked-files=all -- Omnipotent OmnipotentProcessMonitor KliveLink KliveLink.Contracts KliveLink.InfectStub KliveLink.Native KliveLink.Portable KliveLink.Setup ":(icase)Directory.Build.props" ":(icase)Directory.Build.targets" ":(icase)Directory.Packages.props" ":(icase)global.json" ":(icase)NuGet.config" >> "%STATE%\tree-changes.txt"
+git status --porcelain --untracked-files=all -- Omnipotent OmnipotentProcessMonitor KliveLink ":(icase)Directory.Build.props" ":(icase)Directory.Build.targets" ":(icase)Directory.Packages.props" ":(icase)global.json" ":(icase)NuGet.config" >> "%STATE%\tree-changes.txt"
 if errorlevel 1 goto fail_untouched
 for %%F in ("%STATE%\tree-changes.txt") do if %%~zF GTR 0 goto refuse_tree
 
@@ -139,7 +139,7 @@ if errorlevel 1 goto fail_build
 REM Publish KliveLink project
 set "STEP=dotnet publish KliveLink"
 call :stage 7 "Publishing KliveLink"
-call :publish KliveLink "KliveLink/KliveLink.csproj --output serverBuild -r win-x64 -c Release /p:PublishSingleFile=true /p:CopyOutputSymbolsToPublishDirectory=false --self-contained true"
+call :publish KliveLink "KliveLink/KliveLink/KliveLink.csproj --output serverBuild -r win-x64 -c Release /p:PublishSingleFile=true /p:CopyOutputSymbolsToPublishDirectory=false --self-contained true"
 if errorlevel 1 goto fail_build
 
 set "STEP=done"

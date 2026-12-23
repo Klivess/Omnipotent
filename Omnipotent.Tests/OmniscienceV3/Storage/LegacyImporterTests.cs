@@ -5,7 +5,7 @@ using Omnipotent.Services.OmniscienceV3.Storage;
 using Omnipotent.Services.OmniscienceV3.Storage.Legacy;
 using Omnipotent.Services.OmniscienceV3.Storage.Sqlite;
 using Omnipotent.Services.OmniscienceV3.Temporal;
-using LegacyDb = Omnipotent.Services.Omniscience.OmniscienceDb;
+using LegacyDb = Omnipotent.Services.OmniscienceCapture.OmniscienceDb;
 
 namespace Omnipotent.Tests.OmniscienceV3.Storage
 {
@@ -526,6 +526,40 @@ namespace Omnipotent.Tests.OmniscienceV3.Storage
             Assert.Equal(95, Corpus<long>("SELECT COUNT(*) FROM change_log WHERE kind='message.insert'"));
             Assert.Equal(95, Corpus<long>("SELECT COUNT(DISTINCT ingest_seq) FROM messages"));
             Assert.True(importer.SnapshotCompleted());
+        }
+
+        [Fact]
+        public async Task OperatorData_IsTakenOnceMore_AndThenV3sOwnChangesStand()
+        {
+            Seed();
+            LegacyImporter Importer() => new(stores, clock, london, _ => { }) { CloseOperatorData = true };
+            using (var db = LegacyDatabase.OpenReadOnly(legacyPath)) await Importer().RunAsync(db, LegacyImportMode.Snapshot, null, CancellationToken.None);
+            // Changed in the first Omniscience between the snapshot and its last day: still taken.
+            using (var c = Legacy()) c.Exec(null, "UPDATE watchlists SET label='Exams and tests' WHERE watch_id='w1'");
+            using (var db = LegacyDatabase.OpenReadOnly(legacyPath)) await Importer().RunAsync(db, LegacyImportMode.Tail, null, CancellationToken.None);
+            Assert.Equal("Exams and tests", Operator<string>("SELECT name FROM watchlists WHERE watch_id='v2-watch:w1'"));
+
+            // From here on Klives works in v3: he unpins Alice and deletes the watchlist, and new messages go on arriving.
+            await stores.Operator.WriteAsync((c, tx) =>
+            {
+                c.Exec(tx, "UPDATE person_settings SET pinned=0, tier='archive' WHERE person_id='p-alice'");
+                return c.Exec(tx, "DELETE FROM watchlists WHERE watch_id='v2-watch:w1'");
+            });
+            var service = (Omnipotent.Services.OmniscienceCapture.OmniscienceCapture)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(Omnipotent.Services.OmniscienceCapture.OmniscienceCapture));
+            string sent = Snowflake(T0 + Hour, 9);
+            await new Omnipotent.Services.OmniscienceCapture.Ingest.IngestPipeline(service, new LegacyDb(legacyPath), new HttpClient()).IngestAsync(new()
+            {
+                Platform = "discord", PlatformMessageId = sent, ChannelId = "500", ConversationKind = "guild_channel", Content = "captured after the switch",
+                SentAt = DateTimeOffset.FromUnixTimeMilliseconds(T0 + Hour).UtcDateTime,
+                Author = new() { Platform = "discord", PlatformUserId = "200", Username = "alice", DisplayName = "Alice" },
+            }, CancellationToken.None);
+            using (var db = LegacyDatabase.OpenReadOnly(legacyPath)) await Importer().RunAsync(db, LegacyImportMode.Tail, null, CancellationToken.None);
+
+            Assert.Equal(0, Operator<long>("SELECT pinned FROM person_settings WHERE person_id='p-alice'"));
+            Assert.Equal("archive", Operator<string>("SELECT tier FROM person_settings WHERE person_id='p-alice'"));
+            Assert.Equal(0, Operator<long>("SELECT COUNT(*) FROM watchlists WHERE watch_id='v2-watch:w1'"));
+            using var corpus = stores.Corpus.OpenRead();
+            Assert.Equal("captured after the switch", corpus.Scalar<string>(null, "SELECT content FROM messages WHERE platform_message_id=$m", ("$m", sent)));
         }
 
         [Fact]

@@ -43,7 +43,7 @@ its two lanes are ever routed to models with different windows, that question ha
    exactly as before; `KliveLLMRoutedCallTests` checks the request bytes are unchanged).
 
 Model: a **pinned** model wins; otherwise the caller's own model if the router serves it (Demiurge's
-per-Steward routes, `KliveAgent_FastModel`, `StratumEngineerModelID`…); then the route's model; then the
+per-Steward routes, `StratumEngineerModelID`…); then the route's model; then the
 router's default. A level whose router differs from the one chosen does not lend its model.
 
 Guards, in order: paused → budget → spending → router enabled and keyed → tool calling available. A refused

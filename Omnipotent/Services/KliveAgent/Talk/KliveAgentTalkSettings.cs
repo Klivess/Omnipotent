@@ -23,7 +23,6 @@ internal sealed record KliveAgentTalkSettings(
     double ActivePerMinuteUsd,
     double StandbyPerMinuteUsd,
     string Thinking,
-    string Model,
     string Vocabulary,
     string Pronunciations,
     bool ReserveSlot,
@@ -71,9 +70,6 @@ internal sealed record KliveAgentTalkSettings(
         // Spoken turns think at a fixed, low level: reasoning tokens are the largest latency cost of a
         // turn and nobody waits well in silence.
         var thinking = agent.GetDropdownOmniSetting("KliveAgent_TalkThinking", "low", ThinkingLevels);
-        // Empty = the provider's default model. One model for the whole conversation: switching models
-        // mid-conversation throws the provider's prompt cache away.
-        var model = agent.GetStringOmniSetting("KliveAgent_TalkModel", "");
         // Names the voice should expect to hear and say (it is told them in its instructions).
         var vocabulary = agent.GetStringOmniSetting("KliveAgent_TalkVocabulary", TalkText.DefaultVocabulary);
         // Written=Spoken pairs, ';'-separated, applied to what KliveAgent hands the voice to say.
@@ -86,7 +82,7 @@ internal sealed record KliveAgentTalkSettings(
         var maxQuiet = agent.GetIntOmniSetting("KliveAgent_LiveMaxQuietMinutes", 15);
         var maxSessions = agent.GetIntOmniSetting("KliveAgent_LiveMaxSessions", 3);
         await Task.WhenAll(maxSession, maxQuiet, maxSessions, enabled, liveModel, liveVoice, idle, ackDelay, extra, history, progress, activePrice, standbyPrice,
-            thinking, model, vocabulary, pronunciations, reserve, reserveIdle, maxTokens);
+            thinking, vocabulary, pronunciations, reserve, reserveIdle, maxTokens);
 
         string thinkingLevel = (await thinking ?? "low").Trim().ToLowerInvariant();
         if (!ThinkingLevels.Contains(thinkingLevel)) thinkingLevel = "low";
@@ -105,7 +101,6 @@ internal sealed record KliveAgentTalkSettings(
             Price(await activePrice, 0.05),
             Price(await standbyPrice, 0.02),
             thinkingLevel,
-            (await model ?? "").Trim(),
             await vocabulary ?? TalkText.DefaultVocabulary,
             await pronunciations ?? "",
             await reserve,

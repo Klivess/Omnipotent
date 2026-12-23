@@ -5,7 +5,7 @@ namespace Omnipotent.Services.OmniscienceV3
     /// <summary>What the module list needs from the running service. The integration test passes stand-ins.</summary>
     public sealed record ProductionModuleInputs
     {
-        /// <summary>Where v2's database is: shadow mode's data source until cutover (plan R8).</summary>
+        /// <summary>The database the Discord capture service writes (the first Omniscience's).</summary>
         public required Func<string> LegacyDatabase { get; init; }
         /// <summary>KliveBot's Discord connection; v3 opens none of its own.</summary>
         public required Ingest.Discord.IBotFeed DiscordFeed { get; init; }

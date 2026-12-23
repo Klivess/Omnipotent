@@ -2,10 +2,10 @@ using Microsoft.Data.Sqlite;
 using Newtonsoft.Json.Linq;
 using Omnipotent.Logging;
 using Omnipotent.Service_Manager;
-using Omnipotent.Services.Omniscience;
-using Omnipotent.Services.Omniscience.Domain;
-using Omnipotent.Services.Omniscience.Ingest;
-using Omnipotent.Services.Omniscience.Ingest.Discord;
+using Omnipotent.Services.OmniscienceCapture;
+using Omnipotent.Services.OmniscienceCapture.Domain;
+using Omnipotent.Services.OmniscienceCapture.Ingest;
+using Omnipotent.Services.OmniscienceCapture.Ingest.Discord;
 using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
@@ -13,7 +13,7 @@ using System.Net.WebSockets;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Text;
-using OmniscienceService = Omnipotent.Services.Omniscience.Omniscience;
+using OmniscienceService = Omnipotent.Services.OmniscienceCapture.OmniscienceCapture;
 
 namespace Omnipotent.Tests.AuditFixes.P051_Omniscience
 {

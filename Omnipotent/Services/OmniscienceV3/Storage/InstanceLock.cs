@@ -69,7 +69,7 @@ namespace Omnipotent.Services.OmniscienceV3.Storage
     public sealed class InstanceLockedException : IOException
     {
         public InstanceLockedException(string directory, TimeSpan waited, Exception inner)
-            : base($"Another process is using the Omniscience v3 data directory '{directory}' (waited {waited.TotalSeconds:0}s). " +
+            : base($"Another process is using the Omniscience data directory '{directory}' (waited {waited.TotalSeconds:0}s). " +
                    "Only one kernel may run per directory; stop the other instance first.", inner)
         {
             Directory = directory;

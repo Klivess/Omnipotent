@@ -1,5 +1,8 @@
 # Demiurge responsiveness — 15 October 2026
 
+> Since 23 December 2026 new Stewards start Active and approvals no longer block the Commander: see
+> [demiurge-instant-start-2026-12.md](demiurge-instant-start-2026-12.md).
+
 Klives' report: agents stall with long gaps of no work, take ages to start after a resume, and the
 Commander does not answer chat messages straight away. The timeline he shared showed about twenty
 minutes of work followed by a forty-minute silence, with `wake-retry`, `wake-deferred` and

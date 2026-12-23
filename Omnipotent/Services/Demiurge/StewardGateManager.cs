@@ -10,6 +10,28 @@ namespace Omnipotent.Services.Demiurge
 
     public record GateResolution(GateDecision Decision, string Comment, string ResolvedBy);
 
+    /// <summary>
+    /// What approving a gate does, kept with the gate. The agent that asked waits only a short while, so the
+    /// answer often comes when nobody is waiting for it any more; this is what lets the service carry it out then.
+    /// </summary>
+    public class StewardGateEffect
+    {
+        public const string Plan = "plan", Budget = "budget", MoneySpend = "money-spend", Complete = "complete",
+            AskFirstSite = "ask-first-site", DesktopAction = "desktop-action", HostCode = "host-code";
+
+        public string Kind { get; set; } = "";
+        /// <summary>The agent that wants the approval, when the Commander asked on its behalf.</summary>
+        public string? AgentID { get; set; }
+        /// <summary>Plan: the version. </summary>
+        public int Version { get; set; }
+        /// <summary>Budget: the new limit. Money: the amount.</summary>
+        public double Amount { get; set; }
+        /// <summary>Budget: tokens, money or agents. Money: what was bought. Site: the domain. Desktop and host code: the approval key.</summary>
+        public string Subject { get; set; } = "";
+        /// <summary>Money: the arguments the spend was recorded with.</summary>
+        public string? ArgsJson { get; set; }
+    }
+
     /// <summary>A pending approval gate: an agent action suspended awaiting Klives' decision (§8).</summary>
     public class StewardGate
     {
@@ -42,6 +64,43 @@ namespace Omnipotent.Services.Demiurge
         /// open a fresh "Complete the Steward?" card next to the one still waiting.
         /// </summary>
         public string DedupeHash { get; set; } = "";
+        /// <summary>What an approval sets in motion; null for a plain yes/no question and for older gates.</summary>
+        [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
+        public StewardGateEffect? Effect { get; set; }
+        /// <summary>The agent that asked was still waiting when the answer came, and acts on it itself.</summary>
+        [JsonIgnore] public bool AnsweredLive { get; set; }
+
+        /// <summary>The work is finished and only Klives' confirmation is missing.</summary>
+        [JsonIgnore] public bool IsCompletion => EffectOrLegacy?.Kind == StewardGateEffect.Complete;
+
+        /// <summary>The effect, or for a card opened before effects were stored, what the card itself says.</summary>
+        [JsonIgnore]
+        public StewardGateEffect? EffectOrLegacy
+        {
+            get
+            {
+                if (Effect != null) return Effect;
+                static double Number(string s) => double.TryParse(s.Replace(',', '.'), System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture, out double n) && n > 0 ? n : 0;
+                switch (Kind)
+                {
+                    case "action" when Title == "Complete the Steward?":
+                        return new StewardGateEffect { Kind = StewardGateEffect.Complete };
+                    case "plan" when !string.IsNullOrWhiteSpace(ProposalJson):
+                        try { return new StewardGateEffect { Kind = StewardGateEffect.Plan, Version = (int?)Newtonsoft.Json.Linq.JObject.Parse(ProposalJson)["version"] ?? 0 }; }
+                        catch { return null; }
+                    case "budget":
+                        var limit = System.Text.RegularExpressions.Regex.Match(Title, @"^Budget increase: (tokens|money|agents) → ([\d.,]+)$");
+                        return limit.Success && Number(limit.Groups[2].Value) is > 0 and var to
+                            ? new StewardGateEffect { Kind = StewardGateEffect.Budget, Subject = limit.Groups[1].Value, Amount = to } : null;
+                    case "money":
+                        var spend = System.Text.RegularExpressions.Regex.Match(Title, @"^Approve real-money spend: \$([\d.,]+)$");
+                        return spend.Success && Number(spend.Groups[1].Value) is > 0 and var usd
+                            ? new StewardGateEffect { Kind = StewardGateEffect.MoneySpend, Subject = Description, Amount = usd } : null;
+                    default: return null;
+                }
+            }
+        }
     }
 
     /// <summary>
@@ -56,7 +115,7 @@ namespace Omnipotent.Services.Demiurge
         private readonly StewardEventLogStore eventLog;
         private readonly string dir;
         private readonly Action<string> log;
-        private readonly ConcurrentDictionary<string, TaskCompletionSource<GateResolution>> waiters = new(StringComparer.Ordinal);
+        private readonly ConcurrentDictionary<string, TaskCompletionSource<GateResolution?>> waiters = new(StringComparer.Ordinal);
         private readonly ConcurrentDictionary<string, object> locks = new(StringComparer.Ordinal);
 
         /// <summary>Raised when a gate opens, so a surface (Discord P5) can present it alongside the website.</summary>
@@ -87,10 +146,78 @@ namespace Omnipotent.Services.Demiurge
         /// Klives approves/denies/discusses (or <paramref name="ct"/> cancels the wake).
         /// </summary>
         public async Task<GateResolution> OpenGateAndWaitAsync(StewardGate gate, CancellationToken ct)
+            => (await OpenGateAsync(gate, Timeout.InfiniteTimeSpan, ct))!;
+
+        /// <summary>How long an agent waits for an answer before it goes on with other work. Long enough that an
+        /// answer Klives gives straight away still continues the same thought.</summary>
+        public TimeSpan AnswerGrace { get; set; } = TimeSpan.FromSeconds(60);
+
+        /// <summary>
+        /// Opens a gate and waits <see cref="AnswerGrace"/> for the answer. Null means it is still open: the
+        /// agent carries on, and <see cref="GateResolved"/> hands the answer over whenever it comes. Waiting
+        /// without a limit froze the whole Commander, messages from Klives included, until one card was answered.
+        /// </summary>
+        public Task<GateResolution?> OpenGateAsync(StewardGate gate, CancellationToken ct) => OpenGateAsync(gate, AnswerGrace, ct);
+
+        /// <summary>Lets every agent of a Steward stop waiting for an answer now, because Klives wrote to it. The gates stay open.</summary>
+        public void ReleaseWaiters(string stewardID)
+        {
+            foreach (var gate in ListPending(stewardID))
+                if (waiters.TryRemove(gate.GateID, out var tcs)) tcs.TrySetResult(null);
+        }
+
+        /// <summary>The open gate this agent is standing still for right now, if any.</summary>
+        public StewardGate? WaitingOn(string stewardID, string agentID) =>
+            waiters.IsEmpty ? null : ListPending(stewardID).FirstOrDefault(g => waiters.ContainsKey(g.GateID)
+                && string.Equals(g.Effect?.AgentID ?? g.AgentID ?? "commander", agentID, StringComparison.OrdinalIgnoreCase));
+
+        /// <summary>Closes a gate whose question no longer exists (a newer plan replaced the one it asks about).
+        /// Nobody answered it, so no decision is recorded and nothing it asked for happens.</summary>
+        public bool Withdraw(string stewardID, string gateID, string reason)
+        {
+            StewardGate? gate;
+            lock (LockFor(stewardID))
+            {
+                var gates = LoadLocked(stewardID, forWrite: true);
+                gate = gates.FirstOrDefault(g => g.GateID == gateID && !g.Resolved);
+                if (gate == null) return false;
+                gate.Resolved = true;
+                gate.Decision = "Withdrawn";
+                gate.Comment = reason;
+                gate.ResolvedAt = DateTime.UtcNow;
+                SaveLocked(stewardID, gates);
+            }
+            if (waiters.TryRemove(gateID, out var tcs)) tcs.TrySetResult(null);
+            eventLog.Append(new StewardEvent
+            {
+                StewardID = stewardID,
+                WakeID = gate.WakeID,
+                AgentID = gate.AgentID,
+                Type = StewardEventTypes.ApprovalResolved,
+                Author = "system",
+                Text = $"Withdrawn: '{gate.Title}'. {reason}",
+                GateID = gateID,
+            });
+            try { GateWithdrawn?.Invoke(gate); } catch { }
+            return true;
+        }
+
+        /// <summary>Takes back an open "Complete the Steward?" card because Klives asked for something more.
+        /// The Commander asks again once that is done.</summary>
+        public void WithdrawCompletion(string stewardID)
+        {
+            foreach (var gate in ListPending(stewardID).Where(g => g.IsCompletion))
+                Withdraw(stewardID, gate.GateID, "Klives had something more to say first. Deal with that, then request completion again.");
+        }
+
+        /// <summary>Raised after a gate is withdrawn unanswered.</summary>
+        public event Action<StewardGate>? GateWithdrawn;
+
+        private async Task<GateResolution?> OpenGateAsync(StewardGate gate, TimeSpan grace, CancellationToken ct)
         {
             if (string.IsNullOrWhiteSpace(gate.GateID)) gate.GateID = Guid.NewGuid().ToString("N");
             if (string.IsNullOrWhiteSpace(gate.DedupeHash)) gate.DedupeHash = ComputeDedupeHash(gate.Kind, gate.Title, gate.Description);
-            var tcs = new TaskCompletionSource<GateResolution>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var tcs = new TaskCompletionSource<GateResolution?>(TaskCreationOptions.RunContinuationsAsynchronously);
             waiters[gate.GateID] = tcs;
             try { Persist(gate); }
             catch
@@ -117,6 +244,13 @@ namespace Omnipotent.Services.Demiurge
                 tcs.TrySetCanceled(ct);
             });
             try { GateOpened?.Invoke(gate); } catch { /* surfaces must not break the gate */ }
+            if (grace == Timeout.InfiniteTimeSpan) return await tcs.Task;
+            using var graceOver = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            if (await Task.WhenAny(tcs.Task, Task.Delay(grace, graceOver.Token)) != tcs.Task
+                && !ct.IsCancellationRequested
+                && waiters.TryRemove(gate.GateID, out _)) // whoever removes the waiter owns the answer
+                return null;
+            graceOver.Cancel();
             return await tcs.Task;
         }
 
@@ -149,8 +283,9 @@ namespace Omnipotent.Services.Demiurge
                 GateID = gate.GateID,
             });
 
-            if (waiters.TryRemove(gateID, out var tcs)) tcs.TrySetResult(resolution);
-            try { GateResolved?.Invoke(gate, resolution); } catch { }
+            gate.AnsweredLive = waiters.TryRemove(gateID, out var tcs) && tcs.TrySetResult(resolution);
+            try { GateResolved?.Invoke(gate, resolution); }
+            catch (Exception ex) { log($"StewardGateManager: the answer to '{gate.Title}' of {stewardID} was saved but not acted on: {ex.Message}"); }
             return true;
         }
 
@@ -189,6 +324,8 @@ namespace Omnipotent.Services.Demiurge
                 Text = $"Discussion requested for approval '{gate.Title}': {comment}",
                 GateID = gateID,
             });
+            // Resting on this card would leave what he said undone.
+            if (gate.IsCompletion) WithdrawCompletion(stewardID);
             return true;
         }
 

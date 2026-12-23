@@ -580,7 +580,7 @@ permission; everything else needs engine management.
   reader leaves out what they wrote and reloads the set at once after a switch; claims and rows citing a forgotten message
   go, and the people they were about are consolidated again (change kind `evidence.removed`).
 - KliveRAG's Omniscience connector must drop what it indexed about a person on `person.erase`. **Done** (`6a81157`,
-  `f46a365`): KliveRAG has a v3 connector behind the switch `OmniscienceV3_FeedsKliveRag` (off until cutover). It holds
+  `f46a365`): KliveRAG has a v3 connector (the only one since cutover, 2026-12-23). It holds
   nothing about someone forgotten, with analysis off or possibly under 18; every read drops such documents from the
   moment the forget is confirmed, and the events `data.forgetting` and `data.forgotten` make it purge at once.
 - A route that sets a person's tier must not be read as switching analysis back on: the mark is what counts, not the tier.

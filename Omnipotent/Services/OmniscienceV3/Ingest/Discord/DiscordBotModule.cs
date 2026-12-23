@@ -36,7 +36,7 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest.Discord
     /// <item><b>History.</b> Each channel, thread and forum post is read back to its first message as resumable,
     /// single-flight jobs (F426, F431, F456).</item>
     /// </list>
-    /// Off by default: during shadow mode v2 captures and v3 tails it. It is switched on at cutover. Nothing here
+    /// Off by default: the capture service hears KliveBot too, and its copy arrives through the legacy tail. Nothing here
     /// sends anything to Discord or changes what the bot appears as.
     /// </summary>
     public sealed class DiscordBotModule : IntelModuleBase, IAsyncDisposable
@@ -117,7 +117,7 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest.Discord
             Settings = new[]
             {
                 new SettingDescriptor(EnabledSetting, SettingTypes.Bool, "false",
-                    "Capture Discord through KliveBot. Off while Omniscience v2 is still the one capturing (shadow mode); switch on at cutover."),
+                    "Capture Discord through KliveBot. The capture service already brings KliveBot's messages every two minutes; this brings them at once and in full detail."),
                 new SettingDescriptor(BackfillSetting, SettingTypes.Bool, "true", "Also read each channel back to its first message, in the background."),
                 new SettingDescriptor(LiveWindowSetting, SettingTypes.Int, "300",
                     "A message read within this many seconds of being sent counts as live; older ones are history and never raise alerts.", 30, 3600),
@@ -135,7 +135,7 @@ namespace Omnipotent.Services.OmniscienceV3.Ingest.Discord
 
         /// <summary>
         /// Fresh links for expired Discord attachment links (F403), for the media store. Only while Discord capture is
-        /// switched on and the token is accepted, so shadow mode sends Discord nothing; null before the module starts.
+        /// switched on and the token is accepted; null before the module starts.
         /// </summary>
         public Media.IMediaLinkRefresher? LinkRefresher => links != null && Enabled && !unauthorised ? links : null;
 

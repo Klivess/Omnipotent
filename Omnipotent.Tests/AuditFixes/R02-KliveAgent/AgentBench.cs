@@ -91,6 +91,11 @@ internal sealed class AgentBench : IDisposable
 
     public Task SetAsync(string name, string value, OmniSettingType type) => settings.SetOmniSetting(name, value, Agent.serviceID, Agent.GetName(), type);
 
+    /// <summary>Stores a setting as an earlier run of the server would have: under another service ID.</summary>
+    public Task SetFromEarlierRunAsync(string name, string value) => settings.SetOmniSetting(name, value, "11112222", Agent.GetName(), OmniSettingType.String);
+
+    public bool HasSetting(string name) => settings.FindExistingSetting(name) != null;
+
     public static void Active(OmniService service) => Set(typeof(OmniService), service, "ServiceActive", true);
 
     private static void Set(Type type, object target, string field, object? value) => type.GetField(field, All)!.SetValue(target, value);

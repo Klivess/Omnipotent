@@ -2201,8 +2201,7 @@ namespace Omnipotent.Services.KliveAgent
                 // few hundred milliseconds and a few seconds — and it keeps the cache-hit rate AIRouter
                 // monitors high. It rebuilds when the settings that shape the prompt changed, the prefix has
                 // probably expired, the session has grown past its budget, or a tool exchange is unfinished.
-                string? talkModel = talkProfile ? talkAtStart!.ModelOverride : null;
-                string talkKey = talkProfile ? TalkCompatibilityKey(computerTarget, visionEnabled, talkModel) : string.Empty;
+                string talkKey = talkProfile ? TalkCompatibilityKey(computerTarget, visionEnabled) : string.Empty;
                 TalkEpoch? talkEpoch = talkProfile ? talkHub.GetEpoch(conversation.ConversationId) : null;
                 bool continueTalk = talkProfile
                     && CanContinueTalk(llm, llmSessionId, talkEpoch, talkKey, talkAtStart!.SessionMaxTokens);
@@ -2342,13 +2341,6 @@ namespace Omnipotent.Services.KliveAgent
                 int consecutiveFailedScripts = 0;
                 int failureStreakNoticed = 0;
 
-                // Per-role models for adaptive routing (OpenRouter / native tool-calling path). Cheap,
-                // on-track turns take the fast model; turns that escalate reasoning effort take the stronger
-                // reasoning model. Empty = fall back to the provider's configured default model, so this is
-                // fully opt-in and decoupled from KliveLLM's global OpenRouterModelID.
-                string fastModel = settings.FastModel;
-                string reasoningModel = settings.ReasoningModel;
-
                 // Per-run guardrails: the agentic loop has no iteration cap by design, but an unbounded
                 // token/time budget can burn real money if the model never emits a final answer. Soft
                 // warn at 80% (nudge it to wrap up), hard-stop at 100% (demand a final answer, then end).
@@ -2400,22 +2392,14 @@ namespace Omnipotent.Services.KliveAgent
                     };
                 if (preparedAttachments.images.Count > 0)
                 {
-                    var modelsToCheck = new[] { fastModel, reasoningModel }
-                        .Where(model => !string.IsNullOrWhiteSpace(model)).Distinct(StringComparer.Ordinal).ToList();
-                    if (string.IsNullOrWhiteSpace(fastModel) || string.IsNullOrWhiteSpace(reasoningModel))
-                        modelsToCheck.Add("");
-                    foreach (string model in modelsToCheck)
-                    {
-                        var capabilities = await llm.GetModelCapabilitiesAsync(
-                            string.IsNullOrEmpty(model) ? null : model, cancellationToken, llmCaller);
-                        if (!capabilities.ImageInput)
-                            return new AgentChatResponse
-                            {
-                                ConversationId = conversation.ConversationId, Success = false,
-                                Response = $"The selected model {(string.IsNullOrEmpty(model) ? "" : model)} does not accept image input. Choose a vision-capable model for images or video.",
-                                ErrorMessage = "The selected model does not accept image input."
-                            };
-                    }
+                    var capabilities = await llm.GetModelCapabilitiesAsync(null, cancellationToken, llmCaller);
+                    if (!capabilities.ImageInput)
+                        return new AgentChatResponse
+                        {
+                            ConversationId = conversation.ConversationId, Success = false,
+                            Response = "KliveAgent's model does not accept image input. Choose a vision-capable model on the KliveLLM page for images or video.",
+                            ErrorMessage = "The selected model does not accept image input."
+                        };
                 }
 
                 // Tool-calling mode: seed the structured session with system + user once; later turns are
@@ -2674,18 +2658,6 @@ namespace Omnipotent.Services.KliveAgent
                         bySteps: settings.ThinkingEscalation != KliveAgentRunSettings.ThinkingByErrors);
                 }
 
-                // Adaptive model routing keyed to the same difficulty signal as the thinking budget: a
-                // "low" (cheap, on-track) turn takes the fast model; an escalated turn takes the reasoning
-                // model. Returns null (→ provider default) when the matching role isn't configured.
-                string? DetermineModelOverride(string thinkingLevel)
-                {
-                    // One model for a spoken conversation: a different model is a different cache.
-                    if (talkProfile) return talkModel;
-                    bool heavy = !string.Equals(thinkingLevel, "low", StringComparison.OrdinalIgnoreCase);
-                    string pick = heavy ? reasoningModel : fastModel;
-                    return string.IsNullOrWhiteSpace(pick) ? null : pick;
-                }
-
                 // Build a truthful partial answer when the run is stopped (manual Stop or stall watchdog):
                 // surface whatever prose + scripts the agent produced so far, persist the turn, and record
                 // stats — exactly like a normal finish, but flagged unsuccessful with a "stopped" note.
@@ -2784,7 +2756,6 @@ namespace Omnipotent.Services.KliveAgent
                     Action<string>? tokenSink = liveTokens == null ? null : liveTokens.Append;
 
                     string thinkingForThisCall = DetermineThinkingLevel(iteration);
-                    string? modelForThisCall = DetermineModelOverride(thinkingForThisCall);
 
                     // #9 Speculative dispatch: as each read-only native tool_call finishes streaming, start
                     // it immediately (keyed by call id) so its I/O overlaps with the model still generating
@@ -2917,7 +2888,7 @@ namespace Omnipotent.Services.KliveAgent
                                     // The structured session already holds system + user + any prior tool turns.
                                     // Klives is sitting there waiting on this one, so it is never parked
                                     // behind autonomous background work.
-                                    llmResponse = await llm.QueryToolSessionAsync(llmSessionId, toolDefinitions!, modelOverride: modelForThisCall, cancellationToken: cancellationToken, onToken: streamTokens ? measuredTokenSink : null, thinkingOverride: thinkingForThisCall, onToolCallComplete: OnToolCallComplete,
+                                    llmResponse = await llm.QueryToolSessionAsync(llmSessionId, toolDefinitions!, cancellationToken: cancellationToken, onToken: streamTokens ? measuredTokenSink : null, thinkingOverride: thinkingForThisCall, onToolCallComplete: OnToolCallComplete,
                                         // A run nobody is waiting on (Alpha Lab, a scheduled task) queues as agent
                                         // work, so it no longer competes with a live chat as an equal.
                                         workClass: background ? KliveLLM.AIRouterWorkClass.Agent : KliveLLM.AIRouterWorkClass.Interactive,
@@ -3858,8 +3829,8 @@ namespace Omnipotent.Services.KliveAgent
 
         /// <summary>The settings a warm spoken conversation was built with; a change means the next turn
         /// must rebuild it, because the system prompt or the tools array would differ.</summary>
-        internal static string TalkCompatibilityKey(KliveAgentComputerTarget target, bool visionEnabled, string? model) =>
-            $"talk-v1|{target}|{visionEnabled}|{model ?? ""}";
+        internal static string TalkCompatibilityKey(KliveAgentComputerTarget target, bool visionEnabled) =>
+            $"talk-v1|{target}|{visionEnabled}";
 
         /// <summary>
         /// Whether a spoken turn can extend the existing session rather than rebuild it: same build
@@ -3983,8 +3954,7 @@ namespace Omnipotent.Services.KliveAgent
             var target = settings.ComputerUseEnabled
                 ? agentService.Computer.ResolveTarget(settings.ComputerTarget)
                 : KliveAgentComputerTarget.None;
-            string? model = listener.ModelOverride;
-            string key = TalkCompatibilityKey(target, settings.VisionEnabled, model);
+            string key = TalkCompatibilityKey(target, settings.VisionEnabled);
             string sessionId = $"kliveagent-{conversation.ConversationId}";
             if (CanContinueTalk(llm, sessionId, agentService.Talk.GetEpoch(conversation.ConversationId), key, listener.SessionMaxTokens))
                 return;
@@ -4012,7 +3982,7 @@ namespace Omnipotent.Services.KliveAgent
             llm.StartToolSession(sessionId, systemPrompt, KliveLLM.LlmConsumerCatalog.Callers.KliveAgentTalk);
             llm.AppendUserMessageToToolSession(sessionId, seed);
             agentService.Talk.SetEpoch(conversation.ConversationId, NewTalkEpoch(key, tools, systemPrompt));
-            _ = llm.WarmToolSessionPrefixAsync(sessionId, tools, model, cancellationToken);
+            _ = llm.WarmToolSessionPrefixAsync(sessionId, tools, cancellationToken: cancellationToken);
         }
 
         private static List<AgentMessage> SelectHistoryMessages(

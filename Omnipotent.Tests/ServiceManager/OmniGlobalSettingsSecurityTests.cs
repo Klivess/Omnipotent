@@ -60,6 +60,17 @@ public sealed class OmniGlobalSettingsSecurityTests
             parentServiceId: "service-b", parentServiceName: ServiceName));
     }
 
+    /// <summary>Omniscience's Discord reader has a name of its own now; falling back to a default retention would delete what Klives meant to keep.</summary>
+    [WindowsDpapiFact]
+    public async Task SettingsOfTheFirstOmniscience_AreStillReadByItsDiscordReader()
+    {
+        using var fixture = new Fixture();
+        await fixture.Manager.InitializeAsync();
+        Assert.True(await fixture.Manager.SetOmniSetting("OmniscienceEventRetentionDays", "3650", "old-id", "Omniscience", OmniSettingType.Int));
+        Assert.Equal(3650, await fixture.Manager.GetIntOmniSetting("OmniscienceEventRetentionDays", 365, false, false, "new-id",
+            Omnipotent.Services.OmniscienceCapture.OmniscienceCapture.SettingsOwner));
+    }
+
     [WindowsDpapiFact]
     public async Task PromotingSensitivity_EncryptsPreviouslyPublicSameNameSiblingsAtomically()
     {

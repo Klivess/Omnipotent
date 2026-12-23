@@ -1,11 +1,10 @@
 using System.Net;
 using System.Text;
 using DSharpPlus;
-using Omnipotent.Services.Omniscience.Domain;
-using Omnipotent.Services.Omniscience.Ingest;
-using Omnipotent.Services.Omniscience.Ingest.Imports;
-using Omnipotent.Services.Omniscience.Ingest.KliveBot;
-using OmniscienceService = Omnipotent.Services.Omniscience.Omniscience;
+using Omnipotent.Services.OmniscienceCapture.Domain;
+using Omnipotent.Services.OmniscienceCapture.Ingest;
+using Omnipotent.Services.OmniscienceCapture.Ingest.KliveBot;
+using OmniscienceService = Omnipotent.Services.OmniscienceCapture.OmniscienceCapture;
 
 namespace Omnipotent.Tests.AuditFixes.P085Omniscience;
 
@@ -76,19 +75,6 @@ public sealed class IngestTests : OmniscienceDbTest
             Attachments = { new HarvestedAttachment { OriginalUrl = "http://test/big.mp4", Kind = "video", Filename = "big.mp4", SizeBytes = 400_000_000 } },
         }, CancellationToken.None);
         Assert.Equal("http://test/big.mp4|400000000|1", Scalar("SELECT original_url || '|' || size_bytes || '|' || (local_path IS NULL AND sha256 IS NULL) FROM attachments"));
-    }
-
-    [Fact]
-    public async Task WithNoOcrEngine_ImagesStayUnprocessed()
-    {
-        Person("p", "i1");
-        Message("m1", "i1", 1);
-        for (int i = 0; i < 3; i++)
-            Exec("INSERT INTO attachments(attachment_id,message_id,kind,local_path) VALUES($a,'m1','image',$p)", ("$a", "a" + i), ("$p", Path.Combine(Path.GetTempPath(), "none.png")));
-        // A service without a manager cannot log the download, so the engine never comes up.
-        using var ocr = new OcrService(new OmniscienceService(), Db, new HttpClient(new Stub(() => throw new HttpRequestException("offline"))));
-        Assert.Equal(0, await ocr.BackfillBatchAsync(300, CancellationToken.None));
-        Assert.Equal(3L, Scalar("SELECT COUNT(*) FROM attachments WHERE ocr_text IS NULL"));
     }
 
     [Fact]
@@ -169,39 +155,5 @@ public sealed class IngestTests : OmniscienceDbTest
             Attachments = { new HarvestedAttachment { OriginalUrl = "http://test/a.png", Kind = "image", Filename = "a.png" } },
         }, stop.Token);
         Assert.Equal(1L, Scalar("SELECT COUNT(*) FROM attachments"));
-    }
-
-    private static (string ChannelId, string Title, string? LegacyChannel) Identify(string file, params string[] lines) =>
-        WhatsAppExportImporter.IdentifyChat(file, WhatsAppExportImporter.Parse(lines, CancellationToken.None));
-
-    [Fact]
-    public void NamelessExports_AreToldApartByWhatIsInThem()
-    {
-        string[] sarah = { "[12/05/2024, 14:23:11] Sarah: hi", "[12/05/2024, 14:24:11] Klives: hello" };
-        string[] family = { "[01/02/2020, 10:00:00] Family: Messages are encrypted", "[01/02/2020, 10:01:00] Mum: hi", "[01/02/2020, 10:02:00] Klives: hi" };
-        var dm = Identify("C:/x/_chat.txt", sarah);
-        var group = Identify("C:/x/_chat.txt", family);
-        Assert.NotEqual(dm.ChannelId, group.ChannelId);
-        Assert.Equal("wa-whatsapp-import", dm.LegacyChannel);
-        Assert.Equal("Sarah, Klives", dm.Title);
-
-        // The same chats exported again, longer, under the name a copy gets.
-        Assert.Equal(dm.ChannelId, Identify("C:/x/_chat 2.txt", sarah.Reverse().Append("[13/05/2024, 09:00:00] Sarah: morning").ToArray()).ChannelId);
-        Assert.Equal(group.ChannelId, Identify("C:/x/_chat (1).txt", family.Append("[01/02/2020, 10:03:00] Dad: hi").ToArray()).ChannelId);
-
-        // A named export keeps the conversation it always had.
-        Assert.Equal(("wa-sarah", "Sarah", null), Identify("C:/x/WhatsApp Chat with Sarah.txt", sarah));
-    }
-
-    [Fact]
-    public void ExportTimes_AreThePhonesLocalTime()
-    {
-        var london = TimeZoneInfo.FindSystemTimeZoneById("Europe/London");
-        var parsed = WhatsAppExportImporter.Parse(new[] { "[12/07/2024, 21:30:00] Sarah: summer", "12/01/2024, 21:30 - Sarah: winter" }, CancellationToken.None);
-        Assert.Equal(new DateTime(2024, 7, 12, 20, 30, 0, DateTimeKind.Utc), WhatsAppExportImporter.ToUtc(parsed[0].LocalTime, london));
-        Assert.Equal(new DateTime(2024, 1, 12, 21, 30, 0, DateTimeKind.Utc), WhatsAppExportImporter.ToUtc(parsed[1].LocalTime, london));
-        Assert.Equal(DateTimeKind.Utc, WhatsAppExportImporter.ToUtc(parsed[0].LocalTime, london).Kind);
-        // 01:30 does not exist on the night the clocks go forward.
-        Assert.Equal(new DateTime(2024, 3, 31, 1, 30, 0, DateTimeKind.Utc), WhatsAppExportImporter.ToUtc(new DateTime(2024, 3, 31, 1, 30, 0), london));
     }
 }

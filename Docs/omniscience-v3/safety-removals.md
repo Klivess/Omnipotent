@@ -57,6 +57,7 @@ it. Reliability work and any future anti-detection work on the user-token gatewa
 
 ## Website
 
-The Klives Management Website contains no minor, sensitive-trait, leverage or anti-detection code
-or copy in the Omniscience pages. The removed features lived entirely in the Omnipotent backend,
-so the website needed no behavioural change.
+The removed features lived in the Omnipotent backend, but the website's pages went on saying that
+nothing is worked out about people under 18, and showed marks for it. Those texts and marks were
+removed on 2026-12-23. The age band, the age filter and Klives's own "under 18" mark are still shown:
+they are data the backend sends.

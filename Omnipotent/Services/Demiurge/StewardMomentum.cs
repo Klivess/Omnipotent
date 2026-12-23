@@ -9,8 +9,8 @@ namespace Omnipotent.Services.Demiurge
     /// steps left and nobody else working on them: the Steward then sits idle for a quarter of an hour,
     /// and the wake that finally comes pays a full cold restart because the prompt prefix died long before.
     ///
-    /// So a wake that made verified progress, while the step ledger still has open work, no worker is
-    /// awake, nothing waits on Klives' approval and no hook was armed, queues one short-fuse follow-up.
+    /// So a wake that made verified progress, while the step ledger or the Grand Plan still has open work, no worker is
+    /// awake, the finished Steward is not waiting for Klives to confirm it and no hook was armed, queues one short-fuse follow-up.
     /// It runs inside the prefix lifetime, so it continues the warm session cheaply. It chains only while
     /// each wake keeps producing verified progress: an unproductive follow-up schedules nothing further
     /// and the Steward falls back to its ordinary triggers and keepalive.
@@ -27,17 +27,17 @@ namespace Omnipotent.Services.Demiurge
         /// by then the keepalive is the better judge.</summary>
         public static readonly TimeSpan Window = TimeSpan.FromMinutes(10);
 
-        public const string TriggerText = TriggerPrefix + " your last wake made verified progress and the step ledger still has open work " +
+        public const string TriggerText = TriggerPrefix + " your last wake made verified progress and there is still open work in the step ledger or the Grand Plan " +
             "that nobody else is on. Pick up the next concrete step now. If everything open is genuinely waiting on someone else or on a " +
             "future event, say so in one line and end the wake.";
 
-        public static bool ShouldContinue(bool enabled, StewardStatus? status, bool hasOpenSteps, bool workersAwake,
-            int pendingApprovals, bool armedHook) =>
+        public static bool ShouldContinue(bool enabled, StewardStatus? status, bool hasOpenWork, bool workersAwake,
+            bool awaitingCompletion, bool armedHook) =>
             enabled
             && status == StewardStatus.Active
-            && hasOpenSteps
+            && hasOpenWork
             && !workersAwake
-            && pendingApprovals == 0
+            && !awaitingCompletion
             && !armedHook;
 
         public static StewardWakeTrigger CreateTrigger(DateTime nowUtc) => new()

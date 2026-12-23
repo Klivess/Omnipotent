@@ -34,13 +34,9 @@ namespace Omnipotent.Services.KliveRAG
         private RepoDocsConnector repoDocs = null!;
         private DemiurgeEventConnector demiurgeEvents = null!;
         private KliveAgentConnector agentFiles = null!;
-        private OmniscienceConnector omniscience = null!;
         private OmniscienceV3Connector omniscienceV3 = null!;
         private OmniLogConnector omniLogs = null!;
-        private OmniscienceFederation federation = null!;
         private OmniscienceV3Federation federationV3 = null!;
-        /// <summary>Whether Omniscience v3 feeds the "omniscience" source (its switch; v2 is then not read).</summary>
-        private Func<Task<bool>> v3Feeds = () => Task.FromResult(false);
 
         /// <summary>Sources kept OUT of the auto-injected prompt block (KliveAgent's system prompt, Steward wake
         /// seeds), but still reachable via the explicit search_knowledge tool. Logs are too noisy. A web page any agent
@@ -101,14 +97,10 @@ namespace Omnipotent.Services.KliveRAG
             // Connectors. Demiurge/Omniscience are resolved lazily (they may start after us).
             Func<Task<Demiurge.Demiurge?>> resolveDemiurge = async () =>
                 (await GetServicesByType<Demiurge.Demiurge>()).FirstOrDefault() as Demiurge.Demiurge;
-            // Omniscience v3 feeds the "omniscience" source instead of v2 once its switch is on (cutover): v2 is then not read.
-            v3Feeds = () => GetBoolOmniSetting(Omnipotent.Services.OmniscienceV3.OmniscienceV3.FeedsKliveRagSetting, false);
-            Func<Task<Omniscience.Omniscience?>> resolveOmni = async () => await v3Feeds() ? null :
-                (await GetServicesByType<Omniscience.Omniscience>()).FirstOrDefault() as Omniscience.Omniscience;
             Func<Task<Omnipotent.Services.OmniscienceV3.V3Runtime?>> resolveV3 = async () =>
             {
                 var runtime = (await GetServicesByType<Omnipotent.Services.OmniscienceV3.OmniscienceV3>()).FirstOrDefault() is Omnipotent.Services.OmniscienceV3.OmniscienceV3 v3 ? v3.Host.Runtime : null;
-                if (runtime != null) WatchForgetting(runtime); // only asked for while v3 feeds the index
+                if (runtime != null) WatchForgetting(runtime);
                 return runtime;
             };
             Func<Task<Omnipotent.Logging.OmniLogging?>> resolveLogs = async () =>
@@ -117,10 +109,8 @@ namespace Omnipotent.Services.KliveRAG
             repoDocs = new RepoDocsConnector(Writer, msg => _ = ServiceLog(msg));
             demiurgeEvents = new DemiurgeEventConnector(Writer, msg => _ = ServiceLog(msg), resolveDemiurge);
             agentFiles = new KliveAgentConnector(Writer, msg => _ = ServiceLog(msg));
-            omniscience = new OmniscienceConnector(Writer, msg => _ = ServiceLog(msg), resolveOmni);
-            omniscienceV3 = new OmniscienceV3Connector(Writer, msg => _ = ServiceLog(msg), resolveV3, v3Feeds, CatchUpOwnRecordsAsync);
+            omniscienceV3 = new OmniscienceV3Connector(Writer, msg => _ = ServiceLog(msg), resolveV3, CatchUpOwnRecordsAsync);
             omniLogs = new OmniLogConnector(Writer, msg => _ = ServiceLog(msg), resolveLogs);
-            federation = new OmniscienceFederation(resolveOmni, msg => _ = ServiceLog(msg));
             federationV3 = new OmniscienceV3Federation(resolveV3, msg => _ = ServiceLog(msg));
 
             // Web stack: lazy container (started on first web_search), plus fetch/extract/cache.
@@ -164,7 +154,6 @@ namespace Omnipotent.Services.KliveRAG
             {
                 await RunConnectorSafe(repoDocs, run);
                 await RunConnectorSafe(agentFiles, run);
-                await RunConnectorSafe(omniscience, run);
                 await RunConnectorSafe(omniscienceV3, run);
                 await RunConnectorSafe(demiurgeEvents, run); // also wires the live EventAppended push
                 await RunConnectorSafe(omniLogs, run);
@@ -173,7 +162,6 @@ namespace Omnipotent.Services.KliveRAG
             // Periodic incremental scans (nightly full sweep is added in a later phase).
             _ = PeriodicLoop(repoDocs, TimeSpan.FromHours(6), run);
             _ = PeriodicLoop(agentFiles, TimeSpan.FromMinutes(15), run);
-            _ = PeriodicLoop(omniscience, TimeSpan.FromMinutes(30), run);
             _ = PeriodicLoop(omniscienceV3, TimeSpan.FromMinutes(15), run); // also removes what v3 no longer allows
             _ = PeriodicLoop(demiurgeEvents, TimeSpan.FromMinutes(10), run);
             _ = PeriodicLoop(omniLogs, TimeSpan.FromMinutes(5), run); // errors are ephemeral in-memory — capture often
@@ -311,10 +299,10 @@ namespace Omnipotent.Services.KliveRAG
             opts.Deadline ??= ToolSearchDeadline;
             if (opts.VectorWindow <= 0) opts.VectorWindow = ToolVectorWindow;
             var hits = await ServableAsync(await Retriever.SearchAsync(query, opts, ct));
-            if (opts.IncludeMessages && federation != null)
+            if (opts.IncludeMessages && federationV3 != null)
             {
                 int wanted = Math.Min(4, Math.Max(1, opts.MaxResults));
-                var msgHits = await v3Feeds() ? await federationV3.SearchAsync(query, wanted, ct) : await federation.SearchAsync(query, wanted, ct);
+                var msgHits = await federationV3.SearchAsync(query, wanted, ct);
                 // Internal knowledge first, then federated messages; dedupe and cap.
                 var seen = new HashSet<string>(hits.Select(h => h.DocId), StringComparer.Ordinal);
                 foreach (var m in msgHits)
@@ -495,10 +483,7 @@ namespace Omnipotent.Services.KliveRAG
                 if (source == null || source == RagSource.AgentConversations || source == RagSource.AgentMemories)
                     await RunConnectorSafe(agentFiles, cts.Token);
                 if (source == null || source == RagSource.Omniscience)
-                {
-                    await RunConnectorSafe(omniscience, cts.Token);
                     await RunConnectorSafe(omniscienceV3, cts.Token);
-                }
                 if (source == null || source == RagSource.DemiurgeEvents || source == RagSource.DemiurgeDigests)
                     await RunConnectorSafe(demiurgeEvents, cts.Token);
                 if (source == null || source == RagSource.OmniLogs) await RunConnectorSafe(omniLogs, cts.Token);

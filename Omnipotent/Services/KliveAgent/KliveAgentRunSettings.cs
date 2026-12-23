@@ -12,7 +12,7 @@ namespace Omnipotent.Services.KliveAgent;
 /// </summary>
 internal sealed record KliveAgentRunSettings(
     bool StreamTokens, bool ComputerUseEnabled, int RetainedScreenshots, int ScriptTimeoutSeconds,
-    string FastModel, string ReasoningModel, int MaxRunBillableTokens, int MaxTaskMinutes, int ModelRetryAttempts,
+    int MaxRunBillableTokens, int MaxTaskMinutes, int ModelRetryAttempts,
     int ClipMaxFramesPerTurn, int ModelStreamIdleSeconds, string ComputerTarget, bool VisionEnabled)
 {
     internal const string ComputerTargetAuto = "auto";
@@ -63,14 +63,33 @@ internal sealed record KliveAgentRunSettings(
     /// </summary>
     public string ThinkingEscalation { get; init; } = ThinkingBySteps;
 
+    /// <summary>Settings that used to choose KliveAgent's chat models. KliveLLM alone chooses now (its KliveAgent
+    /// lanes, then its default), so a value still stored from before is deleted: it would sit on the settings
+    /// page and do nothing.</summary>
+    internal static readonly string[] RetiredModelSettings =
+        { "KliveAgent_FastModel", "KliveAgent_ReasoningModel", "KliveAgent_TalkModel" };
+
+    internal static async Task DeleteRetiredModelSettingsAsync(KliveAgent agent)
+    {
+        try
+        {
+            var manager = await agent.GetOmniGlobalSettingsManager();
+            foreach (string setting in RetiredModelSettings)
+                if (await manager.DeleteOmniSettingInEveryScope(setting) > 0)
+                    await agent.ServiceLog($"[KliveAgent] Deleted the retired setting {setting}: KliveLLM chooses the model.");
+        }
+        catch (Exception ex)
+        {
+            await agent.ServiceLogError(ex, "[KliveAgent] Could not delete the retired model settings.");
+        }
+    }
+
     internal static async Task<KliveAgentRunSettings> LoadAsync(KliveAgent agent)
     {
         var stream = agent.GetBoolOmniSetting("KliveAgent_StreamTokens", true);
         var computer = agent.GetBoolOmniSetting("KliveAgent_ComputerUseEnabled", true);
         var screenshots = agent.GetIntOmniSetting("KliveAgent_MaxRetainedScreenshots", 3);
         var scriptTimeout = agent.GetIntOmniSetting("KliveAgent_ScriptTimeoutSeconds", 30);
-        var fast = agent.GetStringOmniSetting("KliveAgent_FastModel", "");
-        var reasoning = agent.GetStringOmniSetting("KliveAgent_ReasoningModel", "");
         // Billable = uncached prompt + completion (+10% of cached reads). Not enforced at all on a
         // flat-fee provider, where tokens move no money. 0 disables.
         var tokens = agent.GetIntOmniSetting("KliveAgent_MaxRunBillableTokens", 4_000_000);
@@ -90,11 +109,11 @@ internal sealed record KliveAgentRunSettings(
         var adaptivePatience = agent.GetBoolOmniSetting("KliveAgent_AdaptiveToolPatience", true);
         var patienceFloor = agent.GetIntOmniSetting("KliveAgent_ToolPatienceFloorSeconds", 20);
         var speedGate = agent.GetBoolOmniSetting("KliveAgent_ToolSpeedGate", true);
-        await Task.WhenAll(stream, computer, screenshots, scriptTimeout, fast, reasoning, tokens, minutes, retries,
+        await Task.WhenAll(stream, computer, screenshots, scriptTimeout, tokens, minutes, retries,
             frames, idle, target, vision, compileBudget, autoRepair, keepSession, toolDeadline, thinking,
             adaptivePatience, patienceFloor, speedGate);
         return new(await stream, await computer, Math.Max(1, await screenshots), Math.Max(1, await scriptTimeout),
-            await fast ?? "", await reasoning ?? "", Math.Max(0, await tokens), Math.Max(0, await minutes),
+            Math.Max(0, await tokens), Math.Max(0, await minutes),
             Math.Clamp(await retries, 0, 20), Math.Max(1, await frames), Math.Clamp(await idle, 30, 1800),
             NormalizeTarget(await target), await vision)
         {

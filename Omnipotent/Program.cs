@@ -19,7 +19,6 @@ using Omnipotent.Services.KlivesWorkoutManager;
 using Omnipotent.Services.KliveTechHub;
 using Omnipotent.Services.MemeScraper;
 using Omnipotent.Services.Notifications;
-using Omnipotent.Services.Omniscience;
 using Omnipotent.Services.OmniGram;
 using Omnipotent.Services.OmniTumblr;
 using Omnipotent.Services.OmniStartupManager;
@@ -81,9 +80,8 @@ namespace Omnipotent
                 // Off Main: the bot may still be connecting, and the other services must not wait for it.
                 Task.Run(() => ReportPreviousCrashes(omniServiceManager));
 
-                omniServiceManager.CreateAndStartNewMonitoredOmniService(new Omniscience());
-                // Omniscience v3 (the rewrite) registers its routes always but stays idle unless
-                // OmniscienceV3_ShadowEnabled is true; it then runs in shadow mode beside v2 until cutover.
+                // Omniscience: the capture service reads Discord into its database, the engine copies and works on it.
+                omniServiceManager.CreateAndStartNewMonitoredOmniService(new Omnipotent.Services.OmniscienceCapture.OmniscienceCapture());
                 omniServiceManager.CreateAndStartNewMonitoredOmniService(new Omnipotent.Services.OmniscienceV3.OmniscienceV3(kliveApi));
                 omniServiceManager.CreateAndStartNewMonitoredOmniService(new NotificationsService());
                 omniServiceManager.CreateAndStartNewMonitoredOmniService(new GeneralBotStatisticsService());
