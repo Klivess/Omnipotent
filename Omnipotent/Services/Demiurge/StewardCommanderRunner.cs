@@ -40,6 +40,11 @@ namespace Omnipotent.Services.Demiurge
         // so they do not incorrectly mark the wake as requiring a human-facing Discord reply.
         private readonly ConcurrentDictionary<string, ConcurrentQueue<string>> agentSteerQueue = new(StringComparer.Ordinal);
 
+        // The messages in agentSteerQueue that the stimulus queue steered into this wake. It offers them again
+        // if the wake does not complete. Used under the wake gate only.
+        private sealed record QueueSteers(string WakeID, List<string> Messages);
+        private readonly ConcurrentDictionary<string, QueueSteers> steeredByQueue = new(StringComparer.Ordinal);
+
         // What the instant-reply front desk already told Klives, shown to the Commander at its next turn
         // boundary so its own reply carries substance instead of a second acknowledgement.
         private sealed record InstantReplyNote(string Text, DateTime At);
@@ -87,13 +92,14 @@ namespace Omnipotent.Services.Demiurge
         /// <summary>
         /// Keeps a trigger in the durable inbox for a wake that cannot start yet. The inbox has no payload
         /// dedupe, and a held trigger is usually already there (the drain replays durable payloads), so it
-        /// is only added when absent — otherwise every refused attempt would grow the inbox by one.
+        /// is only added when absent — otherwise every refused attempt would grow the inbox by one. An item a
+        /// wake has claimed does not count: it goes when that wake completes, and this trigger would go with it.
         /// </summary>
         private void HoldTrigger(string stewardID, string triggerDescription, bool fromKlives)
         {
             try
             {
-                if (parent.RuntimeState.ListPendingTriggers(stewardID)
+                if (parent.RuntimeState.ListPendingTriggers(stewardID, includeClaimed: false)
                     .Any(t => string.Equals(t.Payload, triggerDescription, StringComparison.Ordinal))) return;
                 parent.RuntimeState.EnqueueTrigger(stewardID, TriggerFor(triggerDescription, fromKlives));
             }
@@ -164,11 +170,27 @@ namespace Omnipotent.Services.Demiurge
                 if (stimulusReceipts.Take(steward.StewardID, trigger, digest.ActiveWakeID) is { } receipt) return receipt;
 
                 var q = agentSteerQueue.GetOrAdd(steward.StewardID, _ => new ConcurrentQueue<string>());
-                if (q.Contains(trigger)) return digest.ActiveWakeID;
-                if (q.Count >= MaxPendingTriggers) return null;
-                q.Enqueue(trigger);
+                if (!q.Any(text => SameStimulus(text, trigger)))
+                {
+                    if (q.Count >= MaxPendingTriggers) return null;
+                    q.Enqueue(trigger);
+                }
+                if (!steeredByQueue.TryGetValue(steward.StewardID, out var steered) || steered.WakeID != digest.ActiveWakeID)
+                    steeredByQueue[steward.StewardID] = steered = new QueueSteers(digest.ActiveWakeID, new List<string>());
+                steered.Messages.Add(trigger);
                 return digest.ActiveWakeID;
             }
+        }
+
+        /// <summary>Call under the wake gate when a wake ends. If it did not complete, the stimulus queue is about
+        /// to offer its messages again, and a copy left unread here would be a second delivery.</summary>
+        private void ForgetQueueSteers(string stewardID, string wakeID, bool completed)
+        {
+            if (!steeredByQueue.TryGetValue(stewardID, out var steered) || steered.WakeID != wakeID) return;
+            steeredByQueue.TryRemove(stewardID, out _);
+            if (completed || !agentSteerQueue.TryGetValue(stewardID, out var unread)) return;
+            agentSteerQueue.TryUpdate(stewardID, new ConcurrentQueue<string>(unread.Where(text =>
+                !steered.Messages.Any(offered => SameStimulus(text, offered)))), unread);
         }
 
         /// <summary>
@@ -337,8 +359,7 @@ namespace Omnipotent.Services.Demiurge
             if (StewardWakeRecovery.BlockedUntil(runtime, "commander", DateTime.UtcNow) is { } admissionRetryAt)
             {
                 parent.RuntimeState.DeferProviderAdmission(steward.StewardID, "commander", admissionRetryAt);
-                if (queueIfBusy)
-                    parent.RuntimeState.EnqueueTrigger(steward.StewardID, TriggerFor(triggerDescription, fromKlives));
+                if (queueIfBusy) HoldTrigger(steward.StewardID, triggerDescription, fromKlives);
                 parent.NoteWakeWaiting(steward.StewardID, "commander", "provider",
                     $"The Commander is held while the model provider backs off; it retries {StewardWakeWaiting.Until(admissionRetryAt, DateTime.UtcNow)}.");
                 return null;
@@ -363,8 +384,7 @@ namespace Omnipotent.Services.Demiurge
             if (!parent.WakeAdmission.TryAdmit(steward.StewardID, StewardWakeAdmission.CommanderAgentID,
                     triggerDescription, out string capacity, mustAdmit: klivesWaiting))
             {
-                if (queueIfBusy)
-                    parent.RuntimeState.EnqueueTrigger(steward.StewardID, TriggerFor(triggerDescription, fromKlives));
+                if (queueIfBusy) HoldTrigger(steward.StewardID, triggerDescription, fromKlives);
                 parent.NoteWakeWaiting(steward.StewardID, "commander", "capacity",
                     $"The Commander is waiting for LLM capacity ({capacity}). It starts by itself the moment a slot frees.");
                 return null;
@@ -374,8 +394,7 @@ namespace Omnipotent.Services.Demiurge
             if (!acquired.Acquired || acquired.Lease == null)
             {
                 ReleasePermitLocked(steward.StewardID);
-                if (queueIfBusy)
-                    parent.RuntimeState.EnqueueTrigger(steward.StewardID, TriggerFor(triggerDescription, fromKlives));
+                if (queueIfBusy) HoldTrigger(steward.StewardID, triggerDescription, fromKlives);
                 return null;
             }
             // Claim (rather than remove) one durable inbox item for this wake.  A trigger must
@@ -386,6 +405,11 @@ namespace Omnipotent.Services.Demiurge
                 ? claimed.Trigger.Payload
                 : triggerDescription;
             string? claimedTriggerID = claimed.Claimed ? claimed.Trigger?.TriggerID : null;
+            // Its in-memory twin is still there if the wake it was queued behind made no model call. Left in, it
+            // would start another wake after this one.
+            if (claimedTriggerID != null && pendingTriggers.TryGetValue(steward.StewardID, out var twins))
+                pendingTriggers.TryUpdate(steward.StewardID, new ConcurrentQueue<string>(twins.Where(text =>
+                    !string.Equals(text, effectiveTrigger, StringComparison.Ordinal))), twins);
             // The claimed item may not be the one passed in; its stored kind says who it came from.
             bool klivesTrigger = claimed.Claimed && claimed.Trigger != null
                 ? claimed.Trigger.Kind == StewardWakeTriggerKind.HumanMessage
@@ -1337,6 +1361,7 @@ namespace Omnipotent.Services.Demiurge
                     lock (WakeGate(stewardID))
                     {
                         stimulusReceipts.Ended(wakeID, outcome == StewardEventTypes.WakeCompleted);
+                        ForgetQueueSteers(stewardID, wakeID, outcome == StewardEventTypes.WakeCompleted);
                         parent.Digests.Update(stewardID, digest =>
                         {
                             if (digest.ActiveWakeID != wakeID) return; // another wake's marker by now
@@ -1630,10 +1655,16 @@ namespace Omnipotent.Services.Demiurge
                 // The durable cap is 512 and EnqueueTrigger returns a visible store result; unlike
                 // the old 12-item in-memory cap this cannot silently forget a command.
                 foreach (string trigger in missed.Where(x => !durablePayloads.Contains(x)))
-                    try { parent.RuntimeState.EnqueueTrigger(stewardID, TriggerFor(trigger, klivesPayloads.Contains(trigger))); } catch { }
+                    try
+                    {
+                        if (parent.RuntimeState.EnqueueTrigger(stewardID, TriggerFor(trigger, klivesPayloads.Contains(trigger))).Applied)
+                            durablePayloads.Add(trigger);
+                    }
+                    catch { }
                 string? started;
                 lock (WakeGate(stewardID))
-                    started = WakeLocked(refreshed, missed[0], queueIfBusy: true,
+                    started = WakeLocked(refreshed, missed[0],
+                        queueIfBusy: !durablePayloads.Contains(missed[0]), // the inbox has it: a second copy is a second wake
                         fromKlives: klivesPayloads.Contains(missed[0]));
                 if (started != null) return true;
                 // Refused (fleet halt, provider backoff, open circuit): the trigger waits in the inbox

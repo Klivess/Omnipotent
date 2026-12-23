@@ -22,7 +22,7 @@ namespace Omnipotent.Tests.AuditFixes.H2_Steward
         private readonly Steward steward;
         private readonly List<string> asked = new();
         private TaskCompletionSource answers = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        private volatile bool providerRefuses;
+        private volatile bool providerRefuses, callsATool;
 
         public StimulusBehindAnInboxItemTests()
         {
@@ -85,7 +85,7 @@ namespace Omnipotent.Tests.AuditFixes.H2_Steward
             var doc = new LlmRoutingDocument();
             doc.Routers.Add(new LlmRouterDefinition { Id = "flat", Name = "flat", BaseUrl = "https://flat.test/v1", DefaultModel = "flat-model", Billing = LlmBilling.Flat });
             doc.Services["Demiurge"] = new LlmRoutePolicy { Router = "flat" };
-            var llm = new LlmService(new HttpClient(new ModelHandler(asked, () => answers.Task, () => providerRefuses)))
+            var llm = new LlmService(new HttpClient(new ModelHandler(asked, () => answers.Task, () => providerRefuses, () => callsATool)))
             {
                 Routing = LlmRoutingStore.InMemory(doc), ActiveProviderOverride = LlmService.LLMProvider.CustomOpenAI,
                 RouterConfigurationOverride = router => new LlmService.RemoteLLMProviderConfiguration(
@@ -97,7 +97,7 @@ namespace Omnipotent.Tests.AuditFixes.H2_Steward
             svc.ReplaceDataManager(manager);
         }
 
-        private sealed class ModelHandler(List<string> asked, Func<Task> mayAnswer, Func<bool> refuses) : HttpMessageHandler
+        private sealed class ModelHandler(List<string> asked, Func<Task> mayAnswer, Func<bool> refuses, Func<bool> callsATool) : HttpMessageHandler
         {
             protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
             {
@@ -106,7 +106,10 @@ namespace Omnipotent.Tests.AuditFixes.H2_Steward
                 await mayAnswer().WaitAsync(ct);
                 if (refuses())
                     return new HttpResponseMessage(HttpStatusCode.BadRequest) { Content = new StringContent("{\"error\":{\"message\":\"no\"}}", Encoding.UTF8, "application/json") };
-                const string answer = "{\"id\":\"gen\",\"model\":\"flat-model\",\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"ok\"}}],"
+                string message = callsATool() // no such tool: the wake is told so and goes on to its next turn
+                    ? "\"finish_reason\":\"tool_calls\",\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"no_such_tool\",\"arguments\":\"{}\"}}]}"
+                    : "\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"ok\"}";
+                string answer = "{\"id\":\"gen\",\"model\":\"flat-model\",\"choices\":[{\"index\":0," + message + "}],"
                     + "\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1,\"total_tokens\":11}}";
                 return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(answer, Encoding.UTF8, "application/json") };
             }
@@ -369,6 +372,142 @@ namespace Omnipotent.Tests.AuditFixes.H2_Steward
             int asTrigger = WakesOf(agentID).Count(w => w.Text.Contains("POST-PAGE-THREE"));
             Assert.Equal(1, asTrigger + MidWakeCopies(last, "POST-PAGE-THREE"));
             Assert.Equal(1, MidWakeCopies(last, "A direct word"));
+        }
+
+        private string[] CommanderSteering() =>
+            ((System.Collections.Concurrent.ConcurrentDictionary<string, System.Collections.Concurrent.ConcurrentQueue<string>>)
+                typeof(StewardCommanderRunner).GetField("agentSteerQueue", Private)!.GetValue(svc.CommanderRunner)!)
+            .TryGetValue(steward.StewardID, out var queued) ? queued.ToArray() : Array.Empty<string>();
+
+        private static int CommanderMidWakeCopies(string request, string message) => System.Text.RegularExpressions.Regex.Matches(request,
+            @"MESSAGE FROM A SUB-AGENT \(mid-wake(?:(?!MESSAGE FROM A SUB-AGENT)[^""])*" + message).Count;
+
+        private int Asked() { lock (asked) return asked.Count; }
+
+        private string Log() => string.Join("\n", svc.EventLog.ReadTail(steward.StewardID, 40).Select(e => e.Type + ": " + e.Text));
+
+        /// <summary>Starts a Commander wake and stops it inside a model call: its first, or the one after a model response.</summary>
+        private string StartCommanderWake(string trigger, bool afterAResponse)
+        {
+            WireModel();
+            callsATool = afterAResponse;
+            string wakeID = svc.CommanderRunner.Wake(steward, trigger, queueIfBusy: false)!;
+            Assert.NotNull(wakeID);
+            Assert.True(SpinWait.SpinUntil(() => Asked() == 1, TimeSpan.FromSeconds(60)), Log());
+            if (!afterAResponse) return wakeID;
+            var first = answers;
+            answers = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            first.SetResult();
+            Assert.True(SpinWait.SpinUntil(() => Asked() == 2, TimeSpan.FromSeconds(60)), Log());
+            return wakeID;
+        }
+
+        /// <summary>The model call that is waiting is refused, and the wake ends in a provider backoff.</summary>
+        private async Task RefuseTheWaitingCall(string wakeID)
+        {
+            var waiting = answers;
+            answers = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            providerRefuses = true;
+            waiting.SetResult();
+            Assert.True(SpinWait.SpinUntil(() => !svc.CommanderRunner.HasLiveWake(steward.StewardID)
+                && svc.EventLog.ReadTail(steward.StewardID, 400).Any(e => e.WakeID == wakeID && e.Type == StewardEventTypes.WakeDeferred),
+                TimeSpan.FromSeconds(60)), Log());
+            await Task.Delay(TimeSpan.FromSeconds(3)); // its follow-up step, and one of the queue's retries
+            Assert.Single(Wakes());
+        }
+
+        private void EndTheBackoff()
+        {
+            providerRefuses = callsATool = false;
+            svc.RuntimeState.ClearProviderAdmission(steward.StewardID);
+            svc.RuntimeState.CloseCircuit(steward.StewardID);
+        }
+
+        private async Task SteerIn(StimulusEnvelope env)
+        {
+            env.CreatedAt = DateTime.UtcNow.AddMinutes(-10).AddSeconds(-58); // its stated age changes during the backoff
+            await svc.StimulusQueue.EnqueueAsync(env, "commander");
+            Assert.True(SpinWait.SpinUntil(() => CommanderSteering().Length == 1, TimeSpan.FromSeconds(20)));
+        }
+
+        [Fact]
+        public async Task AReportSteeredIntoACommanderWakeThatFailedAfterAResponse_IsGivenOnce()
+        {
+            string failed = StartCommanderWake("Continue.", afterAResponse: true);
+            await SteerIn(Envelope("inter-agent", "POST-PAGE-THREE"));
+            await RefuseTheWaitingCall(failed);
+
+            Assert.Empty(CommanderSteering());
+            Assert.Empty(svc.RuntimeState.ListPendingTriggers(steward.StewardID)); // the queue has the only copy
+            int before = Asked();
+            EndTheBackoff();
+            answers.SetResult();
+
+            Assert.True(SpinWait.SpinUntil(() => !File.Exists(JournalPath), TimeSpan.FromSeconds(60)), Log());
+            await Task.Delay(TimeSpan.FromSeconds(5));
+            Assert.Collection(Wakes(), w => Assert.Contains("Continue.", w.Text), w => Assert.Contains("POST-PAGE-THREE", w.Text));
+            Assert.Empty(svc.RuntimeState.ListPendingTriggers(steward.StewardID));
+            lock (asked) Assert.All(asked.Skip(before), request => Assert.Equal(0, CommanderMidWakeCopies(request, "POST-PAGE-THREE")));
+        }
+
+        [Fact]
+        public async Task AReportSteeredIntoACommanderWakeThatFailedAtItsFirstCall_IsLeftToTheQueue_AndANudgeIsKept()
+        {
+            string failed = StartCommanderWake("Continue.", afterAResponse: false);
+            await SteerIn(Envelope("inter-agent", "POST-PAGE-THREE"));
+            Assert.True(svc.CommanderRunner.NudgeActiveWake(steward, "Two agents are idle.")); // nothing else keeps this one
+            await RefuseTheWaitingCall(failed);
+            Assert.Equal("[watchdog] Two agents are idle.", Assert.Single(CommanderSteering()));
+
+            EndTheBackoff();
+            svc.CommanderRunner.Wake(steward, "Heartbeat.", queueIfBusy: false);
+            await Task.Delay(TimeSpan.FromSeconds(3)); // the queue offers its message while this wake runs
+            answers.SetResult();
+
+            Assert.True(SpinWait.SpinUntil(() => !File.Exists(JournalPath), TimeSpan.FromSeconds(60)), Log());
+            await Task.Delay(TimeSpan.FromSeconds(5));
+            string[] requests;
+            lock (asked) requests = asked.ToArray();
+            int asTrigger = Wakes().Count(w => w.Text.Contains("POST-PAGE-THREE"));
+            Assert.True(1 == asTrigger + requests.Max(request => CommanderMidWakeCopies(request, "POST-PAGE-THREE")), Log());
+            Assert.Equal(1, requests.Max(request => CommanderMidWakeCopies(request, "Two agents are idle")));
+        }
+
+        [Fact]
+        public async Task AnInboxItemWhoseWakeFailedAfterAResponse_KeepsOneCopy()
+        {
+            Hold("Finish the held instruction.");
+            string failed = StartCommanderWake("Continue.", afterAResponse: true);
+
+            await RefuseTheWaitingCall(failed);
+
+            var kept = Assert.Single(svc.RuntimeState.ListPendingTriggers(steward.StewardID));
+            Assert.Equal("Finish the held instruction.", kept.Payload);
+            Assert.Null(kept.ClaimedByWakeID);
+        }
+
+        [Fact]
+        public void ATriggerRefusedAgainAndAgainByABackoff_IsHeldOnce()
+        {
+            svc.RuntimeState.DeferProviderAdmission(steward.StewardID, "commander", DateTime.UtcNow.AddMinutes(5));
+            for (int i = 0; i < 3; i++) Assert.Null(svc.CommanderRunner.Wake(steward, "The approval was given."));
+            Assert.Single(svc.RuntimeState.ListPendingTriggers(steward.StewardID));
+        }
+
+        [Fact]
+        public async Task ATriggerQueuedBehindACommanderWakeThatFailedAtItsFirstCall_StartsOneWake()
+        {
+            string failed = StartCommanderWake("Continue.", afterAResponse: false);
+            Assert.Null(svc.CommanderRunner.Wake(steward, "The approval was given."));
+            await RefuseTheWaitingCall(failed);
+
+            EndTheBackoff();
+            answers.SetResult();
+            Assert.NotNull(svc.CommanderRunner.Wake(steward, "Periodic keepalive: go on.", queueIfBusy: false));
+
+            Assert.True(SpinWait.SpinUntil(() => !svc.CommanderRunner.HasLiveWake(steward.StewardID), TimeSpan.FromSeconds(60)), Log());
+            await Task.Delay(TimeSpan.FromSeconds(5));
+            Assert.Collection(Wakes(), w => Assert.Contains("Continue.", w.Text), w => Assert.Contains("approval was given", w.Text));
         }
 
         [Fact]
