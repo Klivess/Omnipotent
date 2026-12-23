@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text;
 using Microsoft.Data.Sqlite;
 using Newtonsoft.Json;
@@ -9,18 +10,18 @@ namespace Omnipotent.Benchmarks;
 /// What a studio overview poll costs while the harvester works: one failed download recorded, then the library's counts.
 /// The database is in the machine's file cache, so the server's cold reads are not shown.
 /// </summary>
-public sealed class AssetLibraryCountsBenchmark : IBenchmark
+public class AssetLibraryCountsBenchmark : IBenchmark
 {
     private const int Labeled = 38_000, Rejected = 22_000, Previewed = 7_300, Failed = 1_400;
-    private readonly List<long> rejected = new();
-    private AssetLibrary library = null!;
+    protected readonly List<long> rejected = new();
+    protected AssetLibrary library = null!;
     private LibraryStats stats = null!;
 
-    public string Name => "requests/omniblox/library-counts";
+    public virtual string Name => "requests/omniblox/library-counts";
     public string DataSize => $"{Labeled + Rejected + Previewed + Failed:N0} models with random ids, {Previewed:N0} previewed, 36 downloadable";
     public int WarmIterations => 100;
 
-    public Task SetupAsync(string workDirectory)
+    public virtual Task SetupAsync(string workDirectory)
     {
         string directory = Path.Combine(workDirectory, "assets");
         using (var empty = new AssetLibrary(directory)) empty.Open();
@@ -79,21 +80,67 @@ VALUES ($id, $name, $desc, $status, $attempts, $placeable, $tri, $scripts, $m, $
         tx.Commit();
     }
 
-    public Task RunAsync(int iteration)
+    public virtual Task RunAsync(int iteration)
     {
         library.MarkFailed(rejected[iteration], "download timed out");
         stats = library.Stats();
         return Task.CompletedTask;
     }
 
-    public Task<string> OutputDigestAsync() => Task.FromResult(Harness.Digest(Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(new
+    public virtual Task<string> OutputDigestAsync() => Task.FromResult(Digest(stats));
+
+    protected static string Digest(LibraryStats stats) => Harness.Digest(Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(new
     {
         ByStatus = stats.ByStatus.OrderBy(s => s.Key, StringComparer.Ordinal), stats.Total, stats.Placeable, stats.TopCategories, stats.Downloadable, stats.NewestUtc, stats.Counting,
-    }))));
+    })));
 
-    public Task CleanupAsync()
+    public virtual Task CleanupAsync()
     {
         library.Dispose();
         return Task.CompletedTask;
+    }
+}
+
+/// <summary>
+/// How long one write waits while the counts are being made: a second thread asks for them without a pause, and every
+/// write puts them out of date, so it is nearly always counting. Each time includes a fixed pause of 2 ms before the
+/// write: without it the next write takes the lock back before a count that waits for it can begin, and the wait is hidden.
+/// </summary>
+public sealed class AssetLibraryWriteDuringCountsBenchmark : AssetLibraryCountsBenchmark
+{
+    private static readonly TimeSpan Pause = TimeSpan.FromMilliseconds(2);
+    private volatile bool stop;
+    private Task reader = Task.CompletedTask;
+
+    public override string Name => "requests/omniblox/write-during-counts";
+
+    public override async Task SetupAsync(string workDirectory)
+    {
+        await base.SetupAsync(workDirectory);
+        library.Stats();
+        reader = Task.Factory.StartNew(() => { while (!stop) library.Stats(); }, TaskCreationOptions.LongRunning);
+    }
+
+    public override Task RunAsync(int iteration)
+    {
+        long start = Stopwatch.GetTimestamp();
+        while (Stopwatch.GetElapsedTime(start) < Pause) Thread.SpinWait(50);
+        library.MarkFailed(rejected[iteration], "download timed out");
+        return Task.CompletedTask;
+    }
+
+    /// <summary>The counts once every write is in and the reader has stopped; an error of the reader's shows here.</summary>
+    public override async Task<string> OutputDigestAsync()
+    {
+        stop = true;
+        await reader;
+        return Digest(library.Stats());
+    }
+
+    public override async Task CleanupAsync()
+    {
+        stop = true;
+        await Task.WhenAny(reader);
+        await base.CleanupAsync();
     }
 }
