@@ -230,7 +230,10 @@ namespace Omnipotent.Services.Demiurge
             Digests = new StewardDigestStore(msg => ServiceLog(msg));
             Directives = new StewardDirectiveStore(msg => ServiceLog(msg)) { EventLog = EventLog };
             Handovers = new StewardAgentHandoverStore(msg => ServiceLog(msg));
-            RuntimeState = new StewardRuntimeStateStore(msg => ServiceLog(msg));
+            RuntimeState = new StewardRuntimeStateStore(msg => ServiceLog(msg))
+            {
+                DisplayFromMemoryEnabled = await SwitchIsOnAsync("Demiurge_RuntimeStateDisplayFromMemoryEnabled"),
+            };
             Retrieval = new StewardRetrievalIndex(EventLog);
             EventLog.EventAppended += Retrieval.Ingest;
             WakeCycle = new StewardWakeCycle(EventLog, Digests, Retrieval);

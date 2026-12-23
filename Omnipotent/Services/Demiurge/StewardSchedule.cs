@@ -50,7 +50,7 @@ namespace Omnipotent.Services.Demiurge
             var snapshot = new StewardScheduleSnapshot { Now = now };
             var steward = parent.Store.GetSteward(stewardID);
             if (steward == null) return snapshot;
-            var runtime = parent.RuntimeState.Get(stewardID);
+            var runtime = parent.RuntimeState.GetScheduleState(stewardID);
             var settings = parent.Settings.Get(stewardID);
             var tail = parent.EventLog.ReadTail(stewardID, 200);
             bool running = steward.Status is StewardStatus.Active or StewardStatus.Planning;
@@ -125,8 +125,8 @@ namespace Omnipotent.Services.Demiurge
             else
             {
                 commander.State = "sleeping";
-                var pending = parent.RuntimeState.ListPendingTriggers(stewardID, includeClaimed: false)
-                    .Where(t => StewardRuntimeStateStore.EvaluateApplicability(t, runtime, now) != StewardWakeTriggerApplicability.Stale)
+                var pending = runtime.PendingTriggers
+                    .Where(t => t.ClaimedByWakeID == null && StewardRuntimeStateStore.EvaluateApplicability(t, runtime, now) != StewardWakeTriggerApplicability.Stale)
                     .ToList();
                 DateTime? triggerAt = pending.Count == 0 ? null
                     : pending.Min(t => t.NotBefore.HasValue && t.NotBefore.Value > now ? t.NotBefore.Value : now);

@@ -1193,7 +1193,7 @@ namespace Omnipotent.Services.Demiurge
             }, HttpMethod.Post, DemiurgePerms.PlanEdit);
 
             // ── Step ledger (the Steward's linear path) ──
-            // Reads go through RuntimeState.Get, so these responses participate in that store's existing
+            // RuntimeState.ListSteps notes its read, so these responses participate in that store's existing
             // cache dependency and are invalidated by any checkpoint write.
             await parent.RegisterHttpRouteAsync("/demiurge/steps", async req =>
             {

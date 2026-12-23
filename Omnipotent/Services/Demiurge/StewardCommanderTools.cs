@@ -647,7 +647,7 @@ namespace Omnipotent.Services.Demiurge
                             queueEvt.PayloadJson = JsonConvert.SerializeObject(new { op, stepIDs = queued.Select(s => s.StepID) });
                             eventLog.Append(queueEvt);
                             // Nothing active yet means the queue would sit there; start the first one now.
-                            var currentActive = RuntimeState.GetActiveStep(steward.StewardID);
+                            var currentActive = StoredActiveStep(steward.StewardID);
                             if (currentActive == null)
                             {
                                 RuntimeState.ActivateStep(steward.StewardID, queued[0].StepID);
@@ -668,7 +668,7 @@ namespace Omnipotent.Services.Demiurge
                         case "update_step":
                         {
                             string stepID = ((string?)a["stepID"] ?? "").Trim();
-                            if (stepID.Length == 0) stepID = RuntimeState.GetActiveStep(steward.StewardID)?.StepID ?? "";
+                            if (stepID.Length == 0) stepID = StoredActiveStep(steward.StewardID)?.StepID ?? "";
                             if (stepID.Length == 0) return FailedResult("No step is active; pass 'stepID' or activate one first.");
                             changed = RuntimeState.UpdateStep(steward.StewardID, stepID,
                                 (string?)a["nextAction"], (string?)a["outcome"], (string?)a["owner"]);
@@ -677,7 +677,7 @@ namespace Omnipotent.Services.Demiurge
                         case "close_step":
                         {
                             string stepID = ((string?)a["stepID"] ?? "").Trim();
-                            if (stepID.Length == 0) stepID = RuntimeState.GetActiveStep(steward.StewardID)?.StepID ?? "";
+                            if (stepID.Length == 0) stepID = StoredActiveStep(steward.StewardID)?.StepID ?? "";
                             if (stepID.Length == 0) return FailedResult("No step is active; pass 'stepID'.");
                             string resultText = ((string?)a["result"] ?? "").Trim().ToLowerInvariant();
                             var stepResult = resultText switch
@@ -698,7 +698,7 @@ namespace Omnipotent.Services.Demiurge
                             eventLog.Append(closeEvt);
                             // Advance the path automatically: a closed step with a queue behind it should
                             // never leave the Steward with nothing in flight.
-                            var next = RuntimeState.ListSteps(steward.StewardID)
+                            var next = RuntimeState.Get(steward.StewardID).Checkpoint.Steps.OrderBy(s => s.Order)
                                 .FirstOrDefault(s => s.Status == StewardStepStatus.Queued);
                             if (next == null)
                                 return new CommanderToolResult($"Step {stepID} closed as {stepResult}. The queue is now empty — " +
@@ -2921,6 +2921,10 @@ namespace Omnipotent.Services.Demiurge
         }
 
         private static CommanderToolResult FailedResult(string text) => new(text) { Succeeded = false };
+
+        /// <summary>From the file, because the change that follows acts on this step.</summary>
+        private StewardStep? StoredActiveStep(string stewardID) =>
+            RuntimeState!.Get(stewardID).Checkpoint.Steps.FirstOrDefault(x => x.Status == StewardStepStatus.Active);
 
         private static List<StewardEvidenceReference> BuildCheckpointEvidence(JObject a)
         {

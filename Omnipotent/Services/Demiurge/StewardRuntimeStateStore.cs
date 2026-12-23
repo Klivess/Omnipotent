@@ -106,6 +106,8 @@ namespace Omnipotent.Services.Demiurge
         public DateTime LastHeartbeatAt { get; set; } = DateTime.UtcNow;
         public DateTime? CancellationRequestedAt { get; set; }
         public string? CancellationReason { get; set; }
+
+        internal StewardWakeLease Copy() => (StewardWakeLease)MemberwiseClone();
     }
 
     public sealed class StewardEvidenceReference
@@ -117,6 +119,8 @@ namespace Omnipotent.Services.Demiurge
         public string? ContentHash { get; set; }
         public string? Description { get; set; }
         public DateTime ObservedAt { get; set; } = DateTime.UtcNow;
+
+        internal StewardEvidenceReference Copy() => (StewardEvidenceReference)MemberwiseClone();
     }
 
     public sealed class StewardExecutionFailure
@@ -144,6 +148,8 @@ namespace Omnipotent.Services.Demiurge
         public string? Summary { get; set; }
         public DateTime? OpenedAt { get; set; }
         public DateTime? RetryAt { get; set; }
+
+        internal StewardCircuitBreakerState Copy() => (StewardCircuitBreakerState)MemberwiseClone();
     }
 
     public sealed class StewardExecutionHealth
@@ -172,6 +178,8 @@ namespace Omnipotent.Services.Demiurge
         public string Summary { get; set; } = "";
         public DateTime CheckedAt { get; set; } = DateTime.UtcNow;
         public DateTime? RetryAt { get; set; }
+
+        internal StewardDependencyHealth Copy() => (StewardDependencyHealth)MemberwiseClone();
     }
 
     public sealed class StewardWatchdogHealth
@@ -327,6 +335,13 @@ namespace Omnipotent.Services.Demiurge
         public List<StewardEvidenceReference> Evidence { get; set; } = new();
 
         public bool IsOpen => Status is StewardStepStatus.Queued or StewardStepStatus.Active or StewardStepStatus.Blocked;
+
+        internal StewardStep Copy()
+        {
+            var copy = (StewardStep)MemberwiseClone();
+            copy.Evidence = Evidence?.Select(x => x?.Copy()!).ToList()!;
+            return copy;
+        }
     }
 
     /// <summary>A Steward output/input designated as canonical, with identity and validation evidence.</summary>
@@ -434,6 +449,14 @@ namespace Omnipotent.Services.Demiurge
         public DateTime? ClaimedAt { get; set; }
         public int AttemptCount { get; set; }
         public DateTime? LastAttemptAt { get; set; }
+
+        internal StewardWakeTrigger Copy()
+        {
+            var copy = (StewardWakeTrigger)MemberwiseClone();
+            copy.AllowedDispositions = AllowedDispositions.ToList();
+            copy.RequiredActiveMilestoneIDs = RequiredActiveMilestoneIDs.ToList();
+            return copy;
+        }
     }
 
     /// <summary>
@@ -498,6 +521,22 @@ namespace Omnipotent.Services.Demiurge
         // This process is the only writer of those files, and every write refreshes the entry.
         private static readonly ConcurrentDictionary<string, StewardRuntimeSummary> SummaryCache = new(StringComparer.OrdinalIgnoreCase);
 
+        /// <summary>Length and last write time of a state file.</summary>
+        private readonly record struct FileStamp(long Length, DateTime WrittenUtc);
+        // The parts the pages show (see DisplayCopy), as of the file with that stamp. Refreshed by every commit
+        // and used only while the file still has the stamp. Never changed or handed out: readers get copies.
+        private static readonly ConcurrentDictionary<string, (FileStamp Stamp, StewardRuntimeState State)> DisplayCache =
+            new(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>A file changed from outside this recently is not kept: a second change within one tick of
+        /// the file clock and of the same length would look like the first.</summary>
+        private static readonly TimeSpan SettledAfter = TimeSpan.FromSeconds(2);
+
+        /// <summary>Reads that only show state (<see cref="GetActiveStep"/>, <see cref="ListSteps"/>,
+        /// <see cref="GetScheduleState"/>) are answered from memory while the file is unchanged. Off, each parses
+        /// the file. Every other read, and every change, always starts from the file.</summary>
+        public bool DisplayFromMemoryEnabled { get; set; } = true;
+
         private sealed record MutationDecision(bool Applied, bool Changed, string? Reason = null);
 
         public StewardRuntimeStateStore(Action<string> log, string? rootOverride = null)
@@ -557,6 +596,77 @@ namespace Omnipotent.Services.Demiurge
             state.Health.Circuit.RetryAt ?? state.Blocker?.NextRetryAt,
             state.Checkpoint.ActiveMilestoneIDs.ToArray(),
             state.Checkpoint.Revision);
+
+        /// <summary>
+        /// For showing a Steward's schedule, never for deciding whether something may run: use
+        /// <see cref="Get"/> for that. Only disposition, leases, health, milestones, revisions and pending
+        /// triggers are filled in; steps, facts, attempts, resume actions, the blocker, the last failure and
+        /// watchdog counts are left empty.
+        /// </summary>
+        public StewardRuntimeState GetScheduleState(string stewardID) =>
+            DisplayCopy(ReadForDisplay(stewardID), withSteps: false);
+
+        /// <summary>The stored state for a read that only shows it. The result may be the kept copy: callers
+        /// change nothing in it and return copies of what they take.</summary>
+        private StewardRuntimeState ReadForDisplay(string stewardID)
+        {
+            if (!DisplayFromMemoryEnabled) return Get(stewardID);
+            CacheDeps.NoteRead(CacheKey(stewardID));
+            string path = GetStatePath(stewardID);
+            if (DisplayCache.TryGetValue(path, out var kept) && kept.Stamp == StampOf(path)) return kept.State;
+            lock (LockFor(stewardID))
+            {
+                // Taken before the file is read: a change during the read then fails the next comparison.
+                FileStamp? stamp = StampOf(path);
+                if (DisplayCache.TryGetValue(path, out kept) && kept.Stamp == stamp) return kept.State;
+                DisplayCache.TryRemove(path, out _);
+                var state = LoadLocked(stewardID);
+                if (stamp is { } read && DateTime.UtcNow - read.WrittenUtc > SettledAfter)
+                    DisplayCache[path] = (read, DisplayCopy(state, withSteps: true));
+                return state;
+            }
+        }
+
+        private static StewardRuntimeState DisplayCopy(StewardRuntimeState state, bool withSteps) => new()
+        {
+            StewardID = state.StewardID,
+            Revision = state.Revision,
+            Disposition = state.Disposition,
+            ActiveWakeLease = state.ActiveWakeLease?.Copy(),
+            ActiveAgentWakeLeases = state.ActiveAgentWakeLeases.ToDictionary(x => x.Key, x => x.Value?.Copy()!, StringComparer.Ordinal),
+            LastWakeLeaseGeneration = state.LastWakeLeaseGeneration,
+            Health = new StewardExecutionHealth
+            {
+                Status = state.Health.Status,
+                ConsecutiveFailures = state.Health.ConsecutiveFailures,
+                LastSuccessAt = state.Health.LastSuccessAt,
+                LastVerifiedProgressAt = state.Health.LastVerifiedProgressAt,
+                LastVerifiedProgressSequence = state.Health.LastVerifiedProgressSequence,
+                Circuit = state.Health.Circuit.Copy(),
+                Dependencies = state.Health.Dependencies.ToDictionary(x => x.Key, x => x.Value?.Copy()!, StringComparer.OrdinalIgnoreCase),
+            },
+            Checkpoint = new StewardRuntimeCheckpoint
+            {
+                Revision = state.Checkpoint.Revision,
+                GrandPlanVersion = state.Checkpoint.GrandPlanVersion,
+                ActiveMilestoneIDs = state.Checkpoint.ActiveMilestoneIDs.ToList(),
+                Steps = withSteps ? state.Checkpoint.Steps?.Select(x => x?.Copy()!).ToList()! : new(),
+                UpdatedAt = state.Checkpoint.UpdatedAt,
+            },
+            PendingTriggers = state.PendingTriggers.Select(x => x.Copy()).ToList(),
+            UpdatedAt = state.UpdatedAt,
+        };
+
+        /// <summary>Null when there is no file or it cannot be looked at, which no kept copy ever matches.</summary>
+        private static FileStamp? StampOf(string path)
+        {
+            try
+            {
+                var file = new FileInfo(path);
+                return file.Exists ? new FileStamp(file.Length, file.LastWriteTimeUtc) : null;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return null; }
+        }
 
         public List<StewardRuntimeState> ListWithActiveWakeLeases()
         {
@@ -1280,12 +1390,14 @@ namespace Omnipotent.Services.Demiurge
             }, now);
         }
 
+        /// <summary>For showing. A change that depends on the active step reads it with <see cref="Get"/>.</summary>
         public StewardStep? GetActiveStep(string stewardID) =>
-            Get(stewardID).Checkpoint.Steps
-                .FirstOrDefault(x => x.Status == StewardStepStatus.Active);
+            ReadForDisplay(stewardID).Checkpoint.Steps
+                .FirstOrDefault(x => x.Status == StewardStepStatus.Active)?.Copy();
 
+        /// <summary>For showing. A change that depends on the steps reads them with <see cref="Get"/>.</summary>
         public List<StewardStep> ListSteps(string stewardID) =>
-            Get(stewardID).Checkpoint.Steps.OrderBy(x => x.Order).ToList();
+            ReadForDisplay(stewardID).Checkpoint.Steps.OrderBy(x => x.Order).Select(x => x.Copy()).ToList();
 
         /// <summary>True while any step is open, i.e. the ledger — not the digest prose — owns the plan.</summary>
         public bool HasOpenSteps(string stewardID) =>
@@ -1948,8 +2060,12 @@ namespace Omnipotent.Services.Demiurge
         {
             state.Revision = checked(state.Revision + 1);
             state.UpdatedAt = now;
-            SaveLocked(state);
-            SummaryCache[GetStatePath(state.StewardID)] = Summarize(state);
+            // A save that throws leaves the kept copy: it still describes the old file, and only that file.
+            FileStamp? written = SaveLocked(state);
+            string path = GetStatePath(state.StewardID);
+            if (DisplayFromMemoryEnabled && written is { } stamp) DisplayCache[path] = (stamp, DisplayCopy(state, withSteps: true));
+            else DisplayCache.TryRemove(path, out _);
+            SummaryCache[path] = Summarize(state);
             // Single commit chokepoint: every mutator routes through Mutate → CommitLocked, so one
             // bump here covers all of them and no future mutator can forget to invalidate.
             CacheDeps.Bump(CacheKey(state.StewardID));
@@ -2045,6 +2161,7 @@ namespace Omnipotent.Services.Demiurge
                             // Rewrite immediately so the next reader takes the fast path and the damage
                             // is not re-salvaged on every single call.
                             SaveLocked(salvaged);
+                            NoteRepairedLocked(path, salvaged);
                             return salvaged;
                         }
                         log($"StewardRuntimeStateStore: refusing to salvage {stewardID} — the active wake lease is the "
@@ -2079,13 +2196,24 @@ namespace Omnipotent.Services.Demiurge
 
             var fresh = NewState(stewardID);
             SaveLocked(fresh);
+            NoteRepairedLocked(path, fresh);
             log($"StewardRuntimeStateStore: {stewardID} runtime state was unrecoverable ({strictFailure.Message}). "
                 + $"Quarantined to {Path.GetFileName(quarantine)} and rebuilt empty — the Steward can run again, but its "
                 + "checkpoint is gone and the Commander will rehydrate from the durable event log.");
             return fresh;
         }
 
-        private void SaveLocked(StewardRuntimeState state)
+        /// <summary>A repair replaces the state without a commit, so the summary and cached pages follow here.</summary>
+        private static void NoteRepairedLocked(string path, StewardRuntimeState state)
+        {
+            DisplayCache.TryRemove(path, out _);
+            SummaryCache[path] = Summarize(state);
+            CacheDeps.Bump(CacheKey(state.StewardID));
+        }
+
+        /// <summary>Returns the stamp of the file it wrote, or null when reading that file back would give
+        /// other text than <paramref name="state"/> holds, or the stamp is not known.</summary>
+        private FileStamp? SaveLocked(StewardRuntimeState state)
         {
             Normalize(state, state.StewardID);
             string path = GetStatePath(state.StewardID);
@@ -2094,8 +2222,9 @@ namespace Omnipotent.Services.Demiurge
             {
                 // Checkpoints can include legacy/model text containing lone UTF-16 surrogates.
                 // Repair only those invalid code units; strict UTF-8 must not abort a completed tool.
-                byte[] payload = new System.Text.UTF8Encoding(false).GetBytes(Data_Handling.UnicodeText.RepairInvalidSurrogates(
-                    JsonConvert.SerializeObject(state, Formatting.Indented)));
+                string json = JsonConvert.SerializeObject(state, Formatting.Indented);
+                string text = Data_Handling.UnicodeText.RepairInvalidSurrogates(json);
+                byte[] payload = new System.Text.UTF8Encoding(false).GetBytes(text);
 
                 // Flush to the DISK, not just the page cache, before the rename commits.
                 // File.WriteAllText + File.Move is only atomic in its metadata: the rename can reach
@@ -2108,7 +2237,13 @@ namespace Omnipotent.Services.Demiurge
                 {
                     fs.Write(payload, 0, payload.Length);
                     fs.Flush(flushToDisk: true);
+                    // The file clock moves in steps of up to 16 ms, this one does not: an outside edit of the
+                    // same length just after this save must not get the same time.
+                    try { File.SetLastWriteTimeUtc(fs.SafeFileHandle, DateTime.UtcNow); }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
                 }
+                // Read before the rename, which keeps it: afterwards it could already be someone else's edit.
+                FileStamp? written = ReferenceEquals(text, json) ? StampOf(tmp) : null;
                 for (int attempt = 0; ; attempt++)
                 {
                     try { File.Move(tmp, path, overwrite: true); break; }
@@ -2117,6 +2252,7 @@ namespace Omnipotent.Services.Demiurge
                         Thread.Sleep(15 * (attempt + 1));
                     }
                 }
+                return written;
             }
             finally
             {
