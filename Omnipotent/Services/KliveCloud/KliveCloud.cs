@@ -1069,8 +1069,8 @@ namespace Omnipotent.Services.KliveCloud
             }
             DataUtil.NoteExternalFileWrite(fullPath);
 
-            await metadataLock.WaitAsync(CancellationToken.None);
-            try
+            // Recorded by whoever holds the lock next, together with every other upload waiting then.
+            var upload = new PendingUpload(itemID =>
             {
                 // The folder may have been deleted, moved or renamed since the name was reserved.
                 string currentParentPath;
@@ -1088,9 +1088,9 @@ namespace Omnipotent.Services.KliveCloud
                     relativePath = currentRelativePath;
                 }
 
-                CloudItem file = new CloudItem
+                return new CloudItem
                 {
-                    ItemID = NewItemId(),
+                    ItemID = itemID,
                     Name = fileName,
                     RelativePath = relativePath,
                     ParentFolderID = parentFolderID ?? "",
@@ -1101,12 +1101,61 @@ namespace Omnipotent.Services.KliveCloud
                     Access = NewItemAccess(createdByUserID),
                     FileSizeBytes = written
                 };
-                PublishItems(CloudItems.Append(file).ToList());
-                await SaveMetadata();
-                ServiceLog($"File '{fileName}' ({written} bytes) uploaded by user {createdByUserID}.");
-                return file;
-            }
+            });
+            pendingUploads.Enqueue(upload);
+            await metadataLock.WaitAsync(CancellationToken.None);
+            try { await RecordPendingUploads(); }
             finally { metadataLock.Release(); }
+            var file = await upload.Recorded.Task;
+            ServiceLog($"File '{fileName}' ({written} bytes) uploaded by user {createdByUserID}.");
+            return file;
+        }
+
+        /// <summary>An upload whose bytes are in place, waiting to be listed. <paramref name="Register"/> makes its item, given an id.</summary>
+        private sealed record PendingUpload(Func<string, CloudItem> Register)
+        {
+            /// <summary>Completes once a save that contains the item is on disk, or with why it wasn't recorded.</summary>
+            public readonly TaskCompletionSource<CloudItem> Recorded = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+
+        private readonly ConcurrentQueue<PendingUpload> pendingUploads = new();
+
+        /// <summary>Uploads whose bytes are in place and that no save has taken up yet (for tests).</summary>
+        internal int PendingUploadCount => pendingUploads.Count;
+
+        /// <summary>
+        /// Lists every waiting upload and saves the index once for all of them. Call under the metadata
+        /// lock, which is held from the first change until the save is done, so no other change ever comes
+        /// between the two. Every upload taken from the queue is answered before the lock is released, so
+        /// one that then gets the lock is either still queued or already answered.
+        /// </summary>
+        private async Task RecordPendingUploads()
+        {
+            var recorded = new List<(PendingUpload Upload, CloudItem File)>();
+            var ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            while (pendingUploads.TryDequeue(out var upload))
+            {
+                try
+                {
+                    string id;
+                    do { id = NewItemId(); } while (!ids.Add(id));
+                    recorded.Add((upload, upload.Register(id)));
+                }
+                catch (Exception ex) { upload.Recorded.TrySetException(ex); }
+            }
+            if (recorded.Count == 0) return;
+            try
+            {
+                PublishItems(CloudItems.Concat(recorded.Select(r => r.File)).ToList());
+                await SaveMetadata();
+            }
+            catch (Exception ex)
+            {
+                // As for any failed save, the items stay listed and the next save writes them.
+                foreach (var (upload, _) in recorded) upload.Recorded.TrySetException(ex);
+                return;
+            }
+            foreach (var (upload, file) in recorded) upload.Recorded.TrySetResult(file);
         }
 
         /// <summary>

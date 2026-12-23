@@ -116,3 +116,72 @@ public sealed class CloudSharedPreviewBenchmark : CloudPreviewBenchmark
             Note(view.Data);
     }
 }
+
+/// <summary>A batch of small uploads as the page sends them, three at a time, each saved into a large index on disk.</summary>
+public sealed class CloudUploadBatchBenchmark : FileLayerBenchmark, IBenchmark
+{
+    private const int Items = 20_000, Uploads = 30, AtOnce = 3;
+    private readonly KliveCloud cloud = new();
+    private readonly string area = "bench-" + Guid.NewGuid().ToString("N");
+    private readonly byte[] body = new byte[64 * 1024];
+    private string index = "", storage = "";
+    private int saves;
+
+    public override string Name => "cloud/upload/thirty-three-at-a-time";
+    public override string DataSize => "30 uploads of 64 KB, 3 at a time, into an index of 20,000 items";
+    public override int WarmIterations => 5;
+
+    public override async Task SetupAsync(string workDirectory)
+    {
+        await base.SetupAsync(workDirectory);
+        index = Path.Combine(Work, "cloud_metadata.json");
+        storage = Path.Combine(OmniPaths.GetPath(OmniPaths.GlobalPaths.KliveCloudStorageDirectory), area);
+        Directory.CreateDirectory(storage);
+        cloud.PersistForTests = (_, json) =>
+        {
+            Interlocked.Increment(ref saves);
+            return Files.WriteToFile(index, json);
+        };
+        var at = new DateTime(2026, 12, 1, 0, 0, 0, DateTimeKind.Utc);
+        var items = new List<CloudItem>
+        {
+            new() { ItemID = area, Name = area, RelativePath = area, ParentFolderID = "", ItemType = CloudItem.CloudItemType.Folder },
+        };
+        for (int i = 0; i < Items; i++)
+        {
+            items.Add(new CloudItem
+            {
+                ItemID = "bench" + i, Name = $"IMG_{i:00000}.jpg", RelativePath = Path.Combine("Photos", (i / 200).ToString(), $"IMG_{i:00000}.jpg"),
+                ParentFolderID = "folder" + i / 200, CreatedDate = at, ModifiedDate = at, CreatedByUserID = "bench",
+                ItemType = CloudItem.CloudItemType.File, FileSizeBytes = 4_000_000 + i,
+                Access = new CloudAccess { Entries = { new CloudAccessEntry { ProfileId = "bench", Level = CloudAccessLevel.Editor, AddedById = "bench", AddedUtc = at } } },
+            });
+        }
+        cloud.SetItemsForTests(items);
+    }
+
+    public override Task RunAsync(int iteration)
+    {
+        int next = -1;
+        return Task.WhenAll(Enumerable.Range(0, AtOnce).Select(_ => Task.Run(async () =>
+        {
+            for (int i = Interlocked.Increment(ref next); i < Uploads; i = Interlocked.Increment(ref next))
+                await cloud.UploadFileFromStream($"upload-{iteration}-{i}.bin", new MemoryStream(body), body.Length, area, "bench");
+        })));
+    }
+
+    /// <summary>The names and sizes in the index on disk; ids and times differ from run to run.</summary>
+    public override async Task<string> OutputDigestAsync()
+    {
+        var saved = Newtonsoft.Json.JsonConvert.DeserializeObject<List<CloudItem>>(await File.ReadAllTextAsync(index))!;
+        var lines = saved.Where(i => i.Name != area).Select(i => i.Name + " " + i.FileSizeBytes).Order(StringComparer.Ordinal);
+        return Harness.Digest(Encoding.UTF8.GetBytes(string.Join("\n", lines)));
+    }
+
+    public new async Task CleanupAsync()
+    {
+        Console.Error.WriteLine($"{Name}: {saves} index saves for {(WarmIterations + 1) * Uploads} uploads");
+        await base.CleanupAsync();
+        try { Directory.Delete(storage, true); } catch (IOException) { }
+    }
+}
