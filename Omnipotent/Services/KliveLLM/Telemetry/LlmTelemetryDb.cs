@@ -790,8 +790,9 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         /// </summary>
         private static readonly (string Name, string Sql)[] CallIndexes =
         {
-            ("ix_calls_lane", "CREATE INDEX IF NOT EXISTS ix_calls_lane ON calls(service, lane, ended_ms, id);"),
+            // The small one first.
             ("ix_calls_failed", $"CREATE INDEX IF NOT EXISTS ix_calls_failed ON calls(ended_ms, id, service, lane, router) WHERE {FailedCondition};"),
+            ("ix_calls_lane", "CREATE INDEX IF NOT EXISTS ix_calls_lane ON calls(service, lane, ended_ms, id);"),
         };
 
         private static bool HasIndex(SqliteConnection conn, string name)
@@ -806,17 +807,17 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         /// Builds the <see cref="CallIndexes"/> that are missing. A build reads every call and nothing can be written
         /// meanwhile, so the calls are first read without any lock, a few at a time: the build then finds them in the
         /// system's file cache rather than on the disk. One that still takes longer than <paramref name="longestHold"/>
-        /// is undone and left for the next start; the calls recorded meanwhile wait in the queue. Returns what was built,
-        /// and how long each kept writers waiting.
+        /// is undone and left for the next start, and the next one is still tried; the calls recorded meanwhile wait in
+        /// the queue. Returns each one tried, how long it kept writers waiting, and what stopped it if it was not built.
         /// </summary>
-        public List<(string Index, TimeSpan Held)> BuildCallIndexes(TimeSpan longestHold, CancellationToken ct)
+        public List<(string Index, TimeSpan Held, string? Error)> BuildCallIndexes(TimeSpan longestHold, CancellationToken ct)
         {
-            var built = new List<(string, TimeSpan)>();
+            var tried = new List<(string, TimeSpan, string?)>();
             var missing = new List<(string Name, string Sql)>();
             using (var conn = Open())
                 foreach (var index in CallIndexes)
                     if (!HasIndex(conn, index.Name)) missing.Add(index);
-            if (missing.Count == 0) return built;
+            if (missing.Count == 0) return tried;
 
             for (object last = long.MinValue; last is long;)
             {
@@ -840,12 +841,14 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
                     using var cmd = conn.CreateCommand();
                     cmd.CommandText = sql;
                     var held = System.Diagnostics.Stopwatch.StartNew();
-                    cmd.ExecuteNonQuery();
-                    built.Add((name, held.Elapsed));
+                    string? error = null;
+                    try { cmd.ExecuteNonQuery(); }
+                    catch (SqliteException ex) when (!ct.IsCancellationRequested) { error = ex.Message; }
+                    tried.Add((name, held.Elapsed, error));
                 }
                 finally { WriteLock.Release(); }
             }
-            return built;
+            return tried;
         }
 
         public List<LlmCallRecord> QueryCalls(LlmCallFilter f, out bool capped)

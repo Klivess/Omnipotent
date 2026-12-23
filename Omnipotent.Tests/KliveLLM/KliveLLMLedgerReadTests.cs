@@ -400,7 +400,7 @@ namespace Omnipotent.Tests.KliveLLM
             long to = NowMs, from = to - Day;
             WriteCalls(db, Calls(2_000, 1, from, to));
             var before = EveryList(db, from + Hour, to - Hour);
-            Assert.Equal(2, db.BuildCallIndexes(TimeSpan.FromMinutes(1), CancellationToken.None).Count);
+            BuildBoth(db);
             Assert.Equal(before, EveryList(db, from + Hour, to - Hour));
             Assert.Empty(db.BuildCallIndexes(TimeSpan.FromMinutes(1), CancellationToken.None));
 
@@ -410,12 +410,96 @@ namespace Omnipotent.Tests.KliveLLM
             WriteCalls(db, new List<LlmCallRecord> { failed });
             var newest = new LlmCallFilter { FromMs = from, Lanes = new[] { "A/quiet" }, FailedOnly = true, Limit = 1 };
             Assert.Equal(failed.Id, db.QueryCalls(newest, out _).Single().Id);
+
+            // An index somebody dropped is not asked for, and the calls are found all the same.
+            var indexed = EveryList(db, from, to + 2);
+            Sql(db, "DROP INDEX ix_calls_failed; DROP INDEX ix_calls_lane;");
+            Assert.Equal(failed.Id, db.QueryCalls(newest, out _).Single().Id);
+            Assert.Equal(indexed, EveryList(db, from, to + 2));
+
+            BuildBoth(db);
             db.Prune("calls", "ended_ms", to + 2);
             Assert.Empty(db.QueryCalls(newest, out _));
+        }
 
-            // An index somebody dropped is not asked for.
-            Sql(db, "DROP INDEX ix_calls_failed; DROP INDEX ix_calls_lane;");
-            Assert.Empty(db.QueryCalls(newest, out _));
+        private static void BuildBoth(LlmTelemetryDb db)
+        {
+            var tried = db.BuildCallIndexes(TimeSpan.FromMinutes(1), CancellationToken.None);
+            Assert.Equal(new[] { "ix_calls_failed", "ix_calls_lane" }, tried.Select(t => t.Index));
+            Assert.All(tried, t => Assert.Null(t.Error));
+        }
+
+        /// <summary>Enough calls, one in 50 failed, that an index over them takes a good while to build.</summary>
+        private static void ManyCalls(LlmTelemetryDb db, int count, long to)
+            => Sql(db, "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < $count) " +
+                "INSERT INTO calls(id, started_ms, ended_ms, service, lane, kind, router, stream, outcome, attempts, prompt, cached, cache_write, completion, reasoning, " +
+                "cache_metrics, billing, queue_ms, provider_ms, total_ms, request_bytes, tool_calls, flags, epoch_turn, revision) " +
+                "SELECT i, $to - i, $to - i, 'A', 'lane' || (i * 7919 % 1000), 'tool', 'airouter', 0, CASE WHEN i % 50 = 0 THEN 'timeout' ELSE 'ok' END, 1, 1, 0, 0, 1, 0, " +
+                "0, 'flat', 0, 1, 1, 1, 0, 0, 0, 0 FROM n;", ("$count", count), ("$to", to));
+
+        [Theory]
+        [InlineData("ix_calls_failed", "ix_calls_lane")]
+        [InlineData("ix_calls_lane", "ix_calls_failed")]
+        public void AnIndexThatCannotBeBuilt_DoesNotKeepTheOtherFromBeingBuilt(string stuck, string other)
+        {
+            var db = NewDb();
+            long to = NowMs, from = to - Day;
+            WriteCalls(db, Calls(500, 1, from, to));
+            var before = EveryList(db, from, to);
+            Sql(db, $"CREATE TABLE {stuck}(x);"); // no index can have a table's name
+            var tried = db.BuildCallIndexes(TimeSpan.FromMinutes(1), CancellationToken.None);
+            Assert.NotNull(tried.Single(t => t.Index == stuck).Error);
+            Assert.Null(tried.Single(t => t.Index == other).Error);
+            Assert.Equal(1, Count(db, $"SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = '{other}';"));
+            Assert.Equal(before, EveryList(db, from, to));
+
+            Assert.Equal(1, db.WriteLock.CurrentCount);
+            WriteCalls(db, Calls(10, 90_000, from, to));
+            Assert.Equal(510, Count(db, "SELECT COUNT(*) FROM calls;"));
+        }
+
+        [Fact]
+        public void ABuildOverItsTime_IsUndone_AndTheOtherIsStillTried()
+        {
+            var db = NewDb();
+            long to = NowMs;
+            ManyCalls(db, 300_000, to);
+            var tried = db.BuildCallIndexes(TimeSpan.Zero, CancellationToken.None);
+            Assert.Equal(new[] { "ix_calls_failed", "ix_calls_lane" }, tried.Select(t => t.Index));
+            Assert.NotNull(tried[1].Error);
+            Assert.Equal(0, Count(db, "SELECT COUNT(*) FROM sqlite_master WHERE name = 'ix_calls_lane';"));
+
+            Assert.Equal(1, db.WriteLock.CurrentCount);
+            WriteCalls(db, Calls(10, 900_000, to - Day, to));
+            Assert.Equal(300_010, Count(db, "SELECT COUNT(*) FROM calls;"));
+            Assert.All(db.BuildCallIndexes(TimeSpan.FromMinutes(1), CancellationToken.None), t => Assert.Null(t.Error));
+            Assert.Equal(2, Count(db, "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('ix_calls_lane', 'ix_calls_failed');"));
+        }
+
+        [Fact]
+        public async Task AStopDuringABuild_InterruptsIt_AndKeepsEveryCall()
+        {
+            var db = NewDb();
+            ManyCalls(db, 300_000, NowMs);
+            var ledger = new LlmTelemetry(new LlmTelemetryDb(DbPath), new LlmTelemetryOptions { FlushInterval = TimeSpan.FromMilliseconds(40) });
+            ledger.Start();
+            // The failures' index is there, so the build of the lanes' one holds the write lock or waits for it.
+            var waited = System.Diagnostics.Stopwatch.StartNew();
+            while (Count(db, "SELECT COUNT(*) FROM sqlite_master WHERE name = 'ix_calls_failed';") == 0)
+            {
+                Assert.True(waited.Elapsed < TimeSpan.FromMinutes(1));
+                await Task.Delay(1);
+            }
+            for (int i = 0; i < 500; i++)
+                ledger.Enqueue(new LlmCallRecord { Service = "B", Lane = "queued", Router = "airouter", Kind = "tool", Outcome = LlmOutcome.Ok, StartedMs = NowMs, EndedMs = NowMs, Attempts = 1 });
+            ledger.Begin(new LlmCaller("B", "running"), "chat");
+            var stopping = System.Diagnostics.Stopwatch.StartNew();
+            await ledger.DisposeAsync();
+            Assert.True(stopping.Elapsed < TimeSpan.FromSeconds(10), $"It took {stopping.Elapsed}.");
+            Assert.False(ledger.Running);
+            Assert.Equal(500, Count(db, "SELECT COUNT(*) FROM calls WHERE service = 'B' AND lane = 'queued';"));
+            Assert.Equal(1, Count(db, "SELECT COUNT(*) FROM calls WHERE service = 'B' AND lane = 'running' AND outcome = 'cancelled';"));
+            Assert.Equal(0, Count(db, "SELECT COUNT(*) FROM sqlite_master WHERE name = 'ix_calls_lane';"));
         }
 
         [Fact]
@@ -432,17 +516,14 @@ namespace Omnipotent.Tests.KliveLLM
         }
 
         [Fact]
-        public async Task CallsRecordedWhileTheIndexesAreBuilt_AreAllThere_AndABuildCutShortLeavesNothing()
+        public async Task CallsRecordedWhileTheIndexesAreBuilt_AreAllThere()
         {
             var db = NewDb();
             long to = NowMs, from = to - Day;
             WriteCalls(db, Calls(2_000, 1, from, to));
 
-            // Too long a hold is undone. (On a fast machine it may be over before the limit is noticed.)
-            var cut = Record.Exception(() => db.BuildCallIndexes(TimeSpan.Zero, CancellationToken.None));
-            if (cut != null) Assert.IsType<SqliteException>(cut);
+            Assert.ThrowsAny<OperationCanceledException>(() => db.BuildCallIndexes(TimeSpan.FromMinutes(1), new CancellationToken(true)));
             Assert.Equal(1, db.WriteLock.CurrentCount);
-            Assert.ThrowsAny<OperationCanceledException>(() => { Sql(db, "DROP INDEX IF EXISTS ix_calls_lane;"); db.BuildCallIndexes(TimeSpan.FromMinutes(1), new CancellationToken(true)); });
 
             var batches = Enumerable.Range(0, 40).Select(i => Calls(25, 20_000 + i * 25, from, to)).ToList();
             var writes = Task.Run(() => { foreach (var batch in batches) WriteCalls(db, batch); });
