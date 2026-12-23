@@ -88,10 +88,22 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Entities
 
         public (IReadOnlyList<IdentityLinkRow> Items, string? NextCursor) Page(string? verdict, string? personId, string? cursor, int limit)
         {
+            int lim = Math.Clamp(limit, 1, 500);
+            var (sql, args) = PageQuery(verdict, personId == null ? null : kit.Corpus.Canonical(personId), cursor, lim);
+            using var c = Context.Stores.Intel.OpenRead();
+            var rows = c.Query(null, sql, Map, args);
+            if (rows.Count <= lim) return (rows, null);
+            var page = rows.Take(lim).ToList();
+            return (page, page[^1].Probability.ToString("R", System.Globalization.CultureInfo.InvariantCulture) + "|" + page[^1].LinkId);
+        }
+
+        /// <summary>The statement of one page; it asks for one row more than the page holds, to know whether there is a next.</summary>
+        internal static (string Sql, (string, object?)[] Args) PageQuery(string? verdict, string? canonicalPerson, string? cursor, int lim)
+        {
             var where = new List<string>();
             var args = new List<(string, object?)>();
             if (verdict != null) { where.Add("verdict=$v"); args.Add(("$v", verdict)); }
-            if (personId != null) { where.Add("(person_a=$p OR person_b=$p)"); args.Add(("$p", kit.Corpus.Canonical(personId))); }
+            if (canonicalPerson != null) { where.Add("(person_a=$p OR person_b=$p)"); args.Add(("$p", canonicalPerson)); }
             if (cursor != null)
             {
                 int bar = cursor.IndexOf('|');
@@ -101,14 +113,8 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Entities
                 args.Add(("$cp", p));
                 args.Add(("$ci", cursor[(bar + 1)..]));
             }
-            int lim = Math.Clamp(limit, 1, 500);
             args.Add(("$l", lim + 1));
-            using var c = Context.Stores.Intel.OpenRead();
-            var rows = c.Query(null, $"SELECT {Columns} FROM kn_identity_links {(where.Count == 0 ? "" : "WHERE " + string.Join(" AND ", where))} ORDER BY probability DESC, link_id DESC LIMIT $l",
-                Map, args.ToArray());
-            if (rows.Count <= lim) return (rows, null);
-            var page = rows.Take(lim).ToList();
-            return (page, page[^1].Probability.ToString("R", System.Globalization.CultureInfo.InvariantCulture) + "|" + page[^1].LinkId);
+            return ($"SELECT {Columns} FROM kn_identity_links {(where.Count == 0 ? "" : "WHERE " + string.Join(" AND ", where))} ORDER BY probability DESC, link_id DESC LIMIT $l", args.ToArray());
         }
 
         /// <summary>Klives's decision on a suggestion. Accepting merges the two people (the caller must have confirmed it, F122) and

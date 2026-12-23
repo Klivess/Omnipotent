@@ -98,11 +98,13 @@ namespace Omnipotent.Services.OmniscienceV3.Kernel.Events
                 ("$s", Math.Max(0, sinceEventId)), ("$l", Math.Clamp(limit, 1, 5000)));
         }
 
+        // Asked for together in one SELECT, SQLite reads the whole table; each on its own is one seek.
+        internal const string BoundsSql = "SELECT (SELECT MIN(event_id) FROM stream_events), (SELECT MAX(event_id) FROM stream_events)";
+
         public StreamBounds Bounds()
         {
             using var c = intel.OpenRead();
-            // Asked for together in one SELECT, SQLite reads the whole table; each on its own is one seek.
-            var (oldest, newest) = c.Query(null, "SELECT (SELECT MIN(event_id) FROM stream_events), (SELECT MAX(event_id) FROM stream_events)",
+            var (oldest, newest) = c.Query(null, BoundsSql,
                 r => (r.IsDBNull(0) ? 0L : r.GetInt64(0), r.IsDBNull(1) ? 0L : r.GetInt64(1))).First();
             long ever = c.Scalar<long?>(null, "SELECT seq FROM sqlite_sequence WHERE name='stream_events'") ?? 0;
             return new StreamBounds(oldest, newest, Math.Max(ever, newest));

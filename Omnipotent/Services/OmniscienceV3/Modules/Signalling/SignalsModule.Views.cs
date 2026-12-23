@@ -293,6 +293,9 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Signalling
         private Dictionary<string, int>? strengths;
         private long strengthsAtMs = long.MinValue;
 
+        /// <summary>Who Klives is: the canonical person of the first person marked as him.</summary>
+        internal const string SelfSql = "SELECT COALESCE(pc.canonical_id, p.person_id) FROM persons p LEFT JOIN person_canonical pc ON pc.person_id=p.person_id WHERE p.is_self=1 ORDER BY p.person_id LIMIT 1";
+
         /// <summary>How much Klives and each person interacted over the last half year (replies, mentions, direct messages,
         /// reactions, both ways), from the rollups; empty when this build has none. Refreshed every five minutes.</summary>
         private Dictionary<string, int> Strengths()
@@ -306,7 +309,7 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Signalling
             var result = new Dictionary<string, int>(StringComparer.Ordinal);
             string? self;
             using (var corpus = Context.Stores.Corpus.OpenRead())
-                self = corpus.Scalar<string>(null, "SELECT COALESCE(pc.canonical_id, p.person_id) FROM persons p LEFT JOIN person_canonical pc ON pc.person_id=p.person_id WHERE p.is_self=1 ORDER BY p.person_id LIMIT 1");
+                self = corpus.Scalar<string>(null, SelfSql);
             if (self != null)
             {
                 using var intel = Context.Stores.Intel.OpenRead();

@@ -117,6 +117,20 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Store
         /// <summary>Keyset page sorted by priority (cursor "priority|itemId") or by age (cursor "createdAt|itemId").</summary>
         public (IReadOnlyList<ReviewItem> Items, string? NextCursor) Page(string? state, string? kind, string? subjectId, bool byAge, string? cursor, int limit)
         {
+            int lim = Math.Clamp(limit, 1, 500);
+            var (sql, args) = PageQuery(state, kind, subjectId, byAge, cursor, lim);
+            using var c = stores.Intel.OpenRead();
+            var rows = c.Query(null, sql, Map, args);
+            if (rows.Count <= lim) return (rows, null);
+            var page = rows.Take(lim).ToList();
+            var last = page[^1];
+            string next = (byAge ? last.CreatedAtMs.ToString(CultureInfo.InvariantCulture) : last.Priority.ToString("R", CultureInfo.InvariantCulture)) + "|" + last.ItemId;
+            return (page, next);
+        }
+
+        /// <summary>The statement of one page; it asks for one row more than the page holds, to know whether there is a next.</summary>
+        internal static (string Sql, (string, object?)[] Args) PageQuery(string? state, string? kind, string? subjectId, bool byAge, string? cursor, int lim)
+        {
             var where = new List<string>();
             var args = new List<(string, object?)>();
             if (state != null) { where.Add("state=$st"); args.Add(("$st", state)); }
@@ -141,16 +155,9 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Store
                 }
                 args.Add(("$ci", id));
             }
-            int lim = Math.Clamp(limit, 1, 500);
             args.Add(("$l", lim + 1));
             string order = byAge ? "created_at_ms DESC, item_id DESC" : "priority DESC, item_id DESC";
-            using var c = stores.Intel.OpenRead();
-            var rows = c.Query(null, $"SELECT {Columns} FROM kn_review_items {(where.Count == 0 ? "" : "WHERE " + string.Join(" AND ", where))} ORDER BY {order} LIMIT $l", Map, args.ToArray());
-            if (rows.Count <= lim) return (rows, null);
-            var page = rows.Take(lim).ToList();
-            var last = page[^1];
-            string next = (byAge ? last.CreatedAtMs.ToString(CultureInfo.InvariantCulture) : last.Priority.ToString("R", CultureInfo.InvariantCulture)) + "|" + last.ItemId;
-            return (page, next);
+            return ($"SELECT {Columns} FROM kn_review_items {(where.Count == 0 ? "" : "WHERE " + string.Join(" AND ", where))} ORDER BY {order} LIMIT $l", args.ToArray());
         }
 
         private const string Columns = "item_id, kind, subject_id, natural_key, title, detail_json, priority, state, created_at_ms, updated_at_ms, resolved_at_ms, resolution, actor";

@@ -179,7 +179,7 @@ namespace Omnipotent.Tests.OmniscienceV3.Api
             Assert.Equal((kept[0].EventId, kept[^1].EventId, kept[^1].EventId), (b.Oldest, b.Newest, b.LatestEver));
 
             using var c = rt.Stores.Intel.OpenRead();
-            Assert.DoesNotContain(c.Query(null, "EXPLAIN QUERY PLAN SELECT (SELECT MIN(event_id) FROM stream_events), (SELECT MAX(event_id) FROM stream_events)", r => r.GetString(3)),
+            Assert.DoesNotContain(c.Query(null, "EXPLAIN QUERY PLAN " + EventHub.BoundsSql, r => r.GetString(3)),
                 step => step.StartsWith("SCAN stream_events", StringComparison.Ordinal));
         }
 

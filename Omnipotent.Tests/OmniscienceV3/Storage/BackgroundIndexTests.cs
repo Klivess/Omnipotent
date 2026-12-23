@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using Omnipotent.Services.OmniscienceV3.Kernel;
 using Omnipotent.Services.OmniscienceV3.Modules.Rollups;
+using Omnipotent.Services.OmniscienceV3.Modules.Signalling;
 using Omnipotent.Services.OmniscienceV3.Storage;
 using Omnipotent.Services.OmniscienceV3.Storage.Sqlite;
 using Omnipotent.Services.OmniscienceV3.Temporal;
@@ -74,7 +75,11 @@ namespace Omnipotent.Tests.OmniscienceV3.Storage
             Same();
             Assert.Empty(errors);
             Assert.Contains("COVERING INDEX ix_rollup_pair_partner_sums (partner_id=? AND day>?)",
-                Plan(stores.Intel, "SELECT person_id, SUM(replies + mentions + dm_msgs + reactions) FROM rollup_pair_day WHERE partner_id=$p AND day >= $a GROUP BY person_id", ("$p", "p0"), ("$a", "2025-05-15")));
+                Plan(stores.Intel, RollupReader.InteractionsSql("partner_id", "person_id"), ("$p", "p0"), ("$a", "2025-05-15")));
+            // His own direction is bounded by his history, not by the days asked for: one range of the table, never all of it.
+            string own = Plan(stores.Intel, RollupReader.InteractionsSql("person_id", "partner_id"), ("$p", "p0"), ("$a", "2025-05-15"));
+            Assert.Contains("person_id=?", own);
+            Assert.DoesNotContain("SCAN rollup_pair_day", own);
 
             // A cell written afterwards is in the next answer.
             await stores.Intel.WriteAsync((c, tx) => c.Exec(tx, "UPDATE rollup_pair_day SET replies = replies + 7 WHERE person_id='only-incoming'"));
@@ -98,7 +103,7 @@ namespace Omnipotent.Tests.OmniscienceV3.Storage
                 Assert.True(HasIndex(store, index.Name));
                 if (index.Replaces != null) Assert.False(HasIndex(store, index.Replaces));
             }
-            Assert.Contains("ix_persons_self", Plan(stores.Corpus, "SELECT p.person_id FROM persons p WHERE p.is_self=1 ORDER BY p.person_id LIMIT 1"));
+            Assert.Contains("ix_persons_self", Plan(stores.Corpus, SignalsModule.SelfSql));
 
             // Every later start only looks: each build leaves a line, and there is no new one.
             int said = logs.Count;

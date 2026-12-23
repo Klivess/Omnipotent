@@ -91,17 +91,22 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Rollups
         }
 
         /// <summary>How much a person and each partner interacted since a day, both directions together: the
-        /// <see cref="PairTotals.Interactions"/> of <see cref="Pairs"/>, without reading latencies and labels.</summary>
+        /// <see cref="PairTotals.Interactions"/> of <see cref="Pairs"/>, without fetching and parsing latencies and labels.
+        /// <para>What the partners did reads only the days asked for (ix_rollup_pair_partner_sums holds all it needs). What the
+        /// person did walks every day kept of that one person, whatever the range: their rows lie together in the table, ordered
+        /// by partner before day. That is bounded by one person's history, which is not worth a second index as wide.</para></summary>
         public static Dictionary<string, int> Interactions(SqliteConnection intel, string person, string fromDay)
         {
             var result = new Dictionary<string, int>(StringComparer.Ordinal);
             foreach (var (self, other) in new[] { ("person_id", "partner_id"), ("partner_id", "person_id") })
                 foreach (var (partner, n) in intel.Query(null,
-                             $"SELECT {other}, SUM(replies + mentions + dm_msgs + reactions) FROM rollup_pair_day WHERE {self}=$p AND day >= $a GROUP BY {other}",
-                             r => (r.GetString(0), r.GetInt32(1)), ("$p", person), ("$a", fromDay)))
+                             InteractionsSql(self, other), r => (r.GetString(0), r.GetInt32(1)), ("$p", person), ("$a", fromDay)))
                     result[partner] = result.GetValueOrDefault(partner) + n;
             return result;
         }
+
+        internal static string InteractionsSql(string self, string other) =>
+            $"SELECT {other}, SUM(replies + mentions + dm_msgs + reactions) FROM rollup_pair_day WHERE {self}=$p AND day >= $a GROUP BY {other}";
 
         public static List<ScopeDayRow> ScopeDays(SqliteConnection intel, string scope, string key, string? fromDay = null, string? toDay = null) =>
             intel.Query(null, """

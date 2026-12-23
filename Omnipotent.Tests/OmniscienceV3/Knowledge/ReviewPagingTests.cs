@@ -74,13 +74,14 @@ namespace Omnipotent.Tests.OmniscienceV3.Knowledge
             Check();
 
             using var read = h.Stores.Intel.OpenRead();
-            foreach (var (table, id, rank, state, index) in new[]
+            foreach (string? cursor in new[] { null, "0.5|x" })
+            foreach (var (query, index) in new[]
                      {
-                         ("kn_review_items", "item_id", "priority", "state", "ix_kn_review_page"),
-                         ("kn_identity_links", "link_id", "probability", "verdict", "ix_kn_links_page"),
+                         (ReviewQueue.PageQuery("open", null, null, byAge: false, cursor, 50), "ix_kn_review_page"),
+                         (IdentityModule.PageQuery("suggested", null, cursor, 50), "ix_kn_links_page"),
                      })
             {
-                string plan = string.Join("; ", read.Query(null, $"EXPLAIN QUERY PLAN SELECT * FROM {table} WHERE {state}='open' AND ({rank}, {id}) < (0.5, 'x') ORDER BY {rank} DESC, {id} DESC LIMIT 51", r => r.GetString(3)));
+                string plan = string.Join("; ", read.Query(null, "EXPLAIN QUERY PLAN " + query.Sql, r => r.GetString(3), query.Args));
                 Assert.Contains(index, plan);
                 Assert.DoesNotContain("TEMP B-TREE", plan);
             }
