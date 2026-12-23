@@ -1,6 +1,9 @@
 using Omnipotent.Profiles;
 using Omnipotent.Data_Handling;
+using Omnipotent.Profiles.Permissions;
 using Omnipotent.Service_Manager;
+using Omnipotent.Services.KliveAPI;
+using UserRequest = Omnipotent.Services.KliveAPI.KliveAPI.UserRequest;
 
 namespace Omnipotent.Services.Stratum
 {
@@ -77,11 +80,19 @@ namespace Omnipotent.Services.Stratum
             catch (Exception ex) { _ = ServiceLogError(ex, "Stratum: failed to read the extra firmware libraries"); }
         }
 
+        private readonly RouteStartupGate startupGate = new("Stratum");
+
+        // Hide the inherited ones, so that every Stratum route answers 503 until the start-up recovery is done.
+        public new Task CreateAPIRoute(string path, Func<UserRequest, Task> handler, HttpMethod method, PermissionDef permission)
+            => base.CreateAPIRoute(path, startupGate.Guard(handler), method, permission);
+        public new Task CreateBufferedAPIRoute(string path, Func<UserRequest, Task> handler, HttpMethod method, PermissionDef permission, long maxBodyBytes)
+            => base.CreateBufferedAPIRoute(path, startupGate.Guard(handler), method, permission, maxBodyBytes);
+
         protected override async void ServiceMain()
         {
+            startupGate.Begin();
             Storage = new StratumStorage(msg => ServiceLog(msg));
             Storage.ProjectDeleted = RemoveDeletedProjectFiles;
-            Storage.Load();
 
             RunStore = new StratumRunStore(msg => ServiceLog(msg));
             AgentManager = new StratumAgentManager(this, RunStore);
@@ -89,6 +100,14 @@ namespace Omnipotent.Services.Stratum
             ToolManager = new StratumToolManager(() => GetStringOmniSetting(StratumToolManager.CalculixSha256Setting, ""));
             Timeline = new StratumTimelineStore(msg => ServiceLog(msg));
             EngineerTurnRunner = new StratumEngineerTurnRunner(this, Timeline);
+
+            // Routes first, behind the gate: the recovery below reads every project's runs.
+            routes = new StratumRoutes(this);
+            await routes.RegisterRoutes();
+            conversationRoutes = new StratumConversationRoutes(this, Timeline, EngineerTurnRunner);
+            await conversationRoutes.RegisterRoutes();
+
+            Storage.Load();
 
             // Mark any runs that were Running/AwaitingApproval before a restart as Interrupted —
             // their in-memory gate TCS is gone, so the user must start fresh.
@@ -99,6 +118,7 @@ namespace Omnipotent.Services.Stratum
                 AgentManager.RecoverInterruptedRuns(allProjectIDs);
             }
             catch (Exception ex) { _ = ServiceLogError(ex, "Stratum: failed to recover interrupted runs"); }
+            startupGate.Ready();
 
             // Tool work folders left by turns cut short by a restart.
             _ = Task.Run(() =>
@@ -110,11 +130,6 @@ namespace Omnipotent.Services.Stratum
                 }
                 catch (Exception ex) { _ = ServiceLogError(ex, "Stratum: failed to sweep work folders"); }
             });
-
-            routes = new StratumRoutes(this);
-            await routes.RegisterRoutes();
-            conversationRoutes = new StratumConversationRoutes(this, Timeline, EngineerTurnRunner);
-            await conversationRoutes.RegisterRoutes();
 
             OnOmniSettingsChanged += (_, change) =>
             {

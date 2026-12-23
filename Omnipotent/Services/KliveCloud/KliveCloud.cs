@@ -5,12 +5,14 @@ using Omnipotent.Profiles;
 using Omnipotent.Profiles.Permissions;
 using Omnipotent.Profiles.Permissions.Legacy;
 using Omnipotent.Service_Manager;
+using Omnipotent.Services.KliveAPI;
 using Omnipotent.Services.KliveAPI.Caching;
 using System.Collections.Concurrent;
 using System.IO.Compression;
 using System.Runtime.Serialization;
 using static Omnipotent.Profiles.KMProfileManager;
 using static Omnipotent.Services.KliveCloud.CloudItem;
+using UserRequest = Omnipotent.Services.KliveAPI.KliveAPI.UserRequest;
 
 namespace Omnipotent.Services.KliveCloud
 {
@@ -50,7 +52,30 @@ namespace Omnipotent.Services.KliveCloud
             threadAnteriority = ThreadAnteriority.Standard;
         }
 
+        private readonly RouteStartupGate startupGate = new("KliveCloud");
+
+        // Hide the inherited ones, so that every KliveCloud route answers 503 until items, access lists and share links are loaded.
+        public new Task CreateAPIRoute(string path, Func<UserRequest, Task> handler, HttpMethod method, PermissionDef permission)
+            => base.CreateAPIRoute(path, startupGate.Guard(handler), method, permission);
+        public new Task CreateStreamingAPIRoute(string path, Func<UserRequest, Task> handler, HttpMethod method, PermissionDef permission, long maxBodyBytes)
+            => base.CreateStreamingAPIRoute(path, startupGate.Guard(handler), method, permission, maxBodyBytes);
+
         protected override async void ServiceMain()
+        {
+            startupGate.Begin();
+            routes = new KliveCloudRoutes(this);
+            routes.CreateRoutes();
+            try { await LoadAsync(); }
+            catch { startupGate.Fail(); throw; }
+            startupGate.Ready();
+
+            int broken = ShareLinks.Count(link => DiagnoseShareLink(link, DateTime.Now) != ShareLinkProblem.None);
+            ServiceLog($"KliveCloud service started with {CloudItems.Count} items loaded and {ShareLinks.Count} share link(s)"
+                + (broken > 0 ? $", {broken} of which can't open (see the KliveCloud page's Links view)." : "."));
+        }
+
+        /// <summary>Everything a route may read. The clean-up is part of it: unfinished and old previews must not be served.</summary>
+        private async Task LoadAsync()
         {
             string storagePath = OmniPaths.GetPath(OmniPaths.GlobalPaths.KliveCloudStorageDirectory);
             string metadataPath = OmniPaths.GetPath(OmniPaths.GlobalPaths.KliveCloudMetadataDirectory);
@@ -78,13 +103,6 @@ namespace Omnipotent.Services.KliveCloud
             await LoadShareLinks();
             await MigrateLegacyAccessAsync();
             LoadShareStats(Path.Combine(metadataPath, "share_link_stats.json"));
-
-            routes = new KliveCloudRoutes(this);
-            routes.CreateRoutes();
-
-            int broken = ShareLinks.Count(link => DiagnoseShareLink(link, DateTime.Now) != ShareLinkProblem.None);
-            ServiceLog($"KliveCloud service started with {CloudItems.Count} items loaded and {ShareLinks.Count} share link(s)"
-                + (broken > 0 ? $", {broken} of which can't open (see the KliveCloud page's Links view)." : "."));
         }
 
         private void LoadShareStats(string path)
