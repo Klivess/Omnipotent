@@ -3,10 +3,10 @@
     [string]$Version = "2.1.3"
 )
 $ErrorActionPreference = "Stop"
-$repo = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$repo = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 $out = Join-Path $repo $Output
 New-Item -ItemType Directory -Force $out | Out-Null
-$project = Join-Path $repo "KliveLink.Portable\KliveLink.Portable.csproj"
+$project = Join-Path $repo "KliveLink\KliveLink.Portable\KliveLink.Portable.csproj"
 $rids = @("linux-x64", "linux-arm64", "linux-musl-x64", "linux-musl-arm64", "osx-x64", "osx-arm64", "win-x64", "win-arm64")
 $results = @()
 

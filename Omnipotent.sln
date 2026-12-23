@@ -9,9 +9,9 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "OmnipotentProcessMonitor", 
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Omnipotent.Tests", "Omnipotent.Tests\Omnipotent.Tests.csproj", "{0FFFA012-B0F4-4D4F-B27B-207F101348B2}"
 EndProject
-Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "KliveLink", "KliveLink\KliveLink.csproj", "{4AB769B0-B713-4C5B-820D-2B625E150768}"
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "KliveLink", "KliveLink\KliveLink\KliveLink.csproj", "{4AB769B0-B713-4C5B-820D-2B625E150768}"
 EndProject
-Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "KliveLink.Contracts", "KliveLink.Contracts\KliveLink.Contracts.csproj", "{6895C7AD-3EF5-421B-9655-F59B810D5871}"
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "KliveLink.Contracts", "KliveLink\KliveLink.Contracts\KliveLink.Contracts.csproj", "{6895C7AD-3EF5-421B-9655-F59B810D5871}"
 EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution

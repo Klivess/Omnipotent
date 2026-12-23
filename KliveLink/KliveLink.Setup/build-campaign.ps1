@@ -9,20 +9,20 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$repo = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$repo = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 $outPath = Join-Path $repo $Output
 $agentDir = Join-Path $outPath "agent"
 $setupDir = Join-Path $outPath "setup"
 
-& (Join-Path $repo "KliveLink\deploy\build-v2.ps1") `
+& (Join-Path $repo "KliveLink\KliveLink\deploy\build-v2.ps1") `
     -Server $Server -Token $Token -Output (Join-Path $Output "agent") `
     -AssemblyName "WindowsCacheHost" -SignCert $SignCert -PinSha256 $PinSha256 -TimestampUrl $TimestampUrl
 if ($LASTEXITCODE -ne 0) { throw "Agent build failed." }
 
-& (Join-Path $repo "KliveLink.InfectStub\build-stub.ps1") -Output (Join-Path $Output "stub")
+& (Join-Path $repo "KliveLink\KliveLink.InfectStub\build-stub.ps1") -Output (Join-Path $Output "stub")
 if ($LASTEXITCODE -ne 0) { throw "Infect stub build failed." }
 
-& (Join-Path $repo "KliveLink.Setup\build-setup.ps1") `
+& (Join-Path $repo "KliveLink\KliveLink.Setup\build-setup.ps1") `
     -Agent (Join-Path $agentDir "WindowsCacheHost.exe") `
     -Config (Join-Path $agentDir "klive.config.json") `
     -Output (Join-Path $Output "setup") -SignCert $SignCert -TimestampUrl $TimestampUrl
