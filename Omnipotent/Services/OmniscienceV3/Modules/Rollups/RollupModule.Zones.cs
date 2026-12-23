@@ -171,14 +171,13 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Rollups
             {
                 ct.ThrowIfCancellationRequested();
                 List<(string Month, int Msgs, int Days, int[] Slots)> rows;
-                Dictionary<string, (string? Zone, int? Offset, double Confidence, string Method, string? Alternatives)> previous;
+                Dictionary<string, string?> previous;
                 using (var c = Context.Stores.Intel.OpenRead())
                 {
                     rows = c.Query(null, "SELECT month, msgs, days, slots FROM rollup_slots WHERE person_id=$p ORDER BY month",
                         r => (r.GetString(0), r.GetInt32(1), r.GetInt32(2), JsonSerializer.Deserialize<int[]>(r.GetString(3))!), ("$p", person));
-                    previous = c.Query(null, "SELECT month, zone, offset_minutes, confidence, method, alternatives FROM rollup_zones WHERE person_id=$p",
-                            r => (Month: r.GetString(0), Row: (r.GetStringOrNull(1), (int?)r.GetInt64OrNull(2), r.GetDouble(3), r.GetString(4), r.GetStringOrNull(5))), ("$p", person))
-                        .ToDictionary(x => x.Month, x => x.Row);
+                    previous = c.Query(null, "SELECT month, zone FROM rollup_zones WHERE person_id=$p", r => (r.GetString(0), r.GetStringOrNull(1)), ("$p", person))
+                        .ToDictionary(x => x.Item1, x => x.Item2);
                 }
                 IReadOnlyList<ZoneMonth> assigned;
                 if (MinorGuard.IsRestricted(Context.Policy.BandOf(person, now)))
@@ -192,12 +191,8 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Rollups
                     }).ToList();
                     assigned = ZoneInference.Assign(readings, StatedZone(person), klives);
                 }
-                var changed = assigned.Where(a => !previous.TryGetValue(a.Month, out var old) || old.Zone != a.Zone).Select(a => a.Month).ToList();
-                // Only the months that read differently are written: most people's zones are the same as yesterday's, and the
-                // same row again changes nothing. The numbers come back from SQLite as they went in (REAL is a double).
-                var differs = assigned.Select(a => (a.Month, Row: (a.Zone, Offset: a.OffsetMinutes, a.Confidence, a.Method, Alternatives: (string?)JsonSerializer.Serialize(a.Alternatives))))
-                    .Where(a => !previous.TryGetValue(a.Month, out var old) || old != a.Row).ToList();
-                if (differs.Count > 0) await Context.Stores.Intel.WriteAsync((c, tx) =>
+                var changed = assigned.Where(a => !previous.TryGetValue(a.Month, out var old) || old != a.Zone).Select(a => a.Month).ToList();
+                await Context.Stores.Intel.WriteAsync((c, tx) =>
                 {
                     // computed_at_ms moves only when the month's zone changes: the Explore mirror rewrites a person's messages
                     // for every month stamped after its cursor, and a daily stamp on every month had it rewriting everyone, every day.
@@ -207,8 +202,8 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Rollups
                             method=excluded.method, alternatives=excluded.alternatives,
                             computed_at_ms=CASE WHEN rollup_zones.zone IS excluded.zone THEN rollup_zones.computed_at_ms ELSE excluded.computed_at_ms END
                         """, "$p", "$m", "$z", "$o", "$c", "$me", "$a", "$t");
-                    foreach (var (month, row) in differs)
-                        put.Run(person, month, row.Zone, row.Offset, row.Confidence, row.Method, row.Alternatives, now);
+                    foreach (var a in assigned)
+                        put.Run(person, a.Month, a.Zone, a.OffsetMinutes, a.Confidence, a.Method, JsonSerializer.Serialize(a.Alternatives), now);
                 }, ct).ConfigureAwait(false);
                 months += assigned.Count;
                 if (changed.Count > 0)
