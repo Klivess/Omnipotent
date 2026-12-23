@@ -120,6 +120,74 @@ namespace Omnipotent.Tests.Demiurge
             await handler.WaitAsync(TimeSpan.FromSeconds(5));
         }
 
+        /// <summary>What the route makes of its since= parameter, on a log of five events.</summary>
+        [Theory]
+        [InlineData("latest", 5L, new long[] { 6 })]
+        [InlineData(null, null, new long[] { 1, 2, 3, 4, 5, 6 })]
+        [InlineData("", null, new long[] { 1, 2, 3, 4, 5, 6 })]
+        [InlineData("0", null, new long[] { 1, 2, 3, 4, 5, 6 })]
+        [InlineData("3", null, new long[] { 4, 5, 6 })]
+        [InlineData("99", null, new long[] { 6 })]
+        [InlineData("garbage", null, new long[] { 1, 2, 3, 4, 5, 6 })]
+        [InlineData("LATEST", null, new long[] { 1, 2, 3, 4, 5, 6 })]
+        public async Task TheRoute_ReadsSince(string? since, long? cursor, long[] events)
+        {
+            string pid = NewStewardId();
+            var log = new StewardEventLogStore(_ => { });
+            Append(log, pid, 5);
+            var broadcaster = new StewardEventBroadcaster(log, _ => { });
+            var socket = new FakeSocket();
+            var handler = broadcaster.HandleRequestAsync(socket, pid, since, log);
+            // Whatever it replays or tells is queued by now or will be; the live event after it ends the list.
+            await Until(() => socket.Cursor == cursor && socket.Events.Count >= events.Length - 1);
+            Append(log, pid, 1);
+            await Until(() => socket.Events.Contains(6L));
+            Assert.Equal(events, socket.Events);
+            Assert.Equal(cursor, socket.Cursor);
+            socket.Close();
+            await handler.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+
+        [Theory]
+        [InlineData(null)]
+        [InlineData("*")]
+        public async Task Latest_OnTheFleetSocket_ChangesNothing(string? stewardID)
+        {
+            string pid = NewStewardId();
+            var log = new StewardEventLogStore(_ => { });
+            Append(log, pid, 2);
+            var broadcaster = new StewardEventBroadcaster(log, _ => { });
+            var socket = new FakeSocket();
+            var handler = broadcaster.HandleRequestAsync(socket, stewardID, "latest", log);
+            Append(log, pid, 1);
+            await Until(() => socket.Messages.Count >= 1);
+            var only = Assert.Single(socket.Messages);
+            Assert.Equal("steward-event", (string?)only["kind"]);
+            Assert.Equal(pid, (string?)only["stewardID"]);
+            socket.Close();
+            await handler.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+
+        [Fact]
+        public async Task Latest_WhileSeveralThreadsAppend_SendsEveryEventAfterTheCursor()
+        {
+            string pid = NewStewardId();
+            var log = new StewardEventLogStore(_ => { });
+            Append(log, pid, 20);
+            var broadcaster = new StewardEventBroadcaster(log, _ => { });
+            var socket = new FakeSocket();
+            const int threads = 4, each = 50;
+            var writers = Enumerable.Range(0, threads).Select(_ => Task.Run(() => Append(log, pid, each))).ToArray();
+            await Until(() => log.GetLastSequence(pid) > 30); // in the middle of it
+            var handler = broadcaster.HandleRequestAsync(socket, pid, "latest", log);
+            await Task.WhenAll(writers);
+            const long last = 20 + threads * each;
+            Assert.Equal(last, log.GetLastSequence(pid));
+            await Until(() => socket.Cursor is { } told && Enumerable.Range(1, (int)last).Where(s => s > told).All(s => socket.Events.Contains(s)));
+            socket.Close();
+            await handler.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+
         [Fact]
         public async Task AnOldClient_StillGetsTheOldestEvents_AndNoCursor()
         {

@@ -4671,11 +4671,8 @@ namespace Omnipotent.Services.Demiurge
                             return;
                         }
                         string? stewardID = query["stewardID"] ?? query["projectID"];
-                        long since = long.TryParse(query["since"], out var s) ? s : 0;
                         using var access = WatchWebSocketAccess(context, query, socket, DemiurgePerms.EventsStream, "event stream");
-                        await EventBroadcaster.HandleAsync(socket, stewardID, since,
-                            (pid, sinceExclusive) => EventLog.ReadSince(pid, sinceExclusive),
-                            query["since"] == StewardEventBroadcaster.SinceLatest ? EventLog.GetLastSequence : null);
+                        await EventBroadcaster.HandleRequestAsync(socket, stewardID, query["since"], EventLog);
                     },
                     DemiurgePerms.EventsStream);
                 ServiceLog("Demiurge: event-stream route registered (/demiurge/events/stream).");

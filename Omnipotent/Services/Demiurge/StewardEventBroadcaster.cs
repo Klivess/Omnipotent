@@ -133,12 +133,24 @@ namespace Omnipotent.Services.Demiurge
         }
 
         /// <summary>
+        /// Serves /demiurge/events/stream for its <c>since</c> as it came: "latest", or a sequence to replay from.
+        /// Anything else, or none, is 0: from the start.
+        /// </summary>
+        internal Task HandleRequestAsync(WebSocket socket, string? stewardID, string? since, StewardEventLogStore eventLog) =>
+            HandleAsync(socket, stewardID, long.TryParse(since, out long sequence) ? sequence : 0,
+                (pid, sinceExclusive) => eventLog.ReadSince(pid, sinceExclusive),
+                since == SinceLatest ? eventLog.GetLastSequence : null);
+
+        /// <summary>
         /// Handles one WebSocket connection to /demiurge/events/stream. For a per-Steward subscriber
         /// it first replays events after <paramref name="since"/> (so a reconnect resumes without a
         /// gap), then streams live. Returns when the socket closes.
         /// With <paramref name="newest"/> (since=latest) nothing is replayed: the client is told the newest
-        /// sequence in the log, {"kind":"cursor","sequence":N}, and gets every event after it. It reconnects
-        /// with since= the highest sequence it was told or sent.
+        /// sequence in the log, {"kind":"cursor","sequence":N}, and gets every event after it. A live event can
+        /// arrive before that message, so it keeps the highest sequence it was told or sent and reconnects with that as since=.
+        /// The client must compare the cursor with the newest event it had already loaded: when the cursor is higher,
+        /// the events between were logged after that load and before this connection. They are never sent here, so it
+        /// fetches them (GET, or a reconnect with since= the newest it loaded).
         /// </summary>
         public async Task HandleAsync(WebSocket socket, string? stewardID, long since,
             Func<string, long, IEnumerable<StewardEvent>> replay, Func<string, long>? newest = null)
