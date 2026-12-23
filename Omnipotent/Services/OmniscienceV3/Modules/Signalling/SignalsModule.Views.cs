@@ -313,7 +313,7 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Signalling
                 if (intel.Scalar<long>(null, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='rollup_pair_day'") > 0)
                 {
                     string from = Zones.LocalDate(now - 183 * 86_400_000L, Context.Settings.KlivesZone).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
-                    foreach (var p in RollupReader.Pairs(intel, self, from)) result[p.Partner] = p.Interactions;
+                    result = RollupReader.Interactions(intel, self, from);
                 }
             }
             lock (this)
@@ -371,6 +371,13 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Signalling
                     Math.Round(p.Strength, 3), Math.Round(p.Rank, 3));
             }).ToList();
             return new InboxPageDto(items, open, now);
+        }
+
+        /// <summary>How many items are open: <see cref="InboxPageDto.Open"/> without ranking and describing them.</summary>
+        public long OpenInboxCount()
+        {
+            using var c = Context.Stores.Intel.OpenRead();
+            return c.Scalar<long>(null, "SELECT COUNT(*) FROM sig_inbox WHERE state='open'");
         }
 
         /// <summary>

@@ -90,6 +90,19 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.Rollups
                 .OrderByDescending(p => p.Interactions).ThenBy(p => p.Partner, StringComparer.Ordinal).ToList();
         }
 
+        /// <summary>How much a person and each partner interacted since a day, both directions together: the
+        /// <see cref="PairTotals.Interactions"/> of <see cref="Pairs"/>, without reading latencies and labels.</summary>
+        public static Dictionary<string, int> Interactions(SqliteConnection intel, string person, string fromDay)
+        {
+            var result = new Dictionary<string, int>(StringComparer.Ordinal);
+            foreach (var (self, other) in new[] { ("person_id", "partner_id"), ("partner_id", "person_id") })
+                foreach (var (partner, n) in intel.Query(null,
+                             $"SELECT {other}, SUM(replies + mentions + dm_msgs + reactions) FROM rollup_pair_day WHERE {self}=$p AND day >= $a GROUP BY {other}",
+                             r => (r.GetString(0), r.GetInt32(1)), ("$p", person), ("$a", fromDay)))
+                    result[partner] = result.GetValueOrDefault(partner) + n;
+            return result;
+        }
+
         public static List<ScopeDayRow> ScopeDays(SqliteConnection intel, string scope, string key, string? fromDay = null, string? toDay = null) =>
             intel.Query(null, """
                 SELECT day, msgs, authored, deleted, people, persons, labels, platforms, first_ms, last_ms, labelset, klives FROM rollup_scope_day

@@ -563,6 +563,7 @@ namespace Omnipotent.Tests.OmniscienceV3.WsC
             await h.ScanAsync();
             var open = h.Inbox();
             Assert.Equal(2, open.Count);
+            Assert.Equal((2L, 2L), (h.Signals.OpenInboxCount(), h.Signals.Inbox("open", 1).Open));
             var ana = open.Single(i => i.ConversationId == DmAna);
             var ben = open.Single(i => i.ConversationId == DmBen);
             Assert.Equal(("unanswered", "dm", first, true), (ana.Kind, ana.Reason, ana.MessageId, ana.Live));
@@ -586,6 +587,7 @@ namespace Omnipotent.Tests.OmniscienceV3.WsC
             await h.ScanAsync();
             Assert.DoesNotContain(h.Inbox(), i => i.ConversationId == DmAna);
             Assert.Equal("dismissed", h.IntelText("SELECT state FROM sig_inbox WHERE item_id=$i", ("$i", item)));
+            Assert.Equal(1L, h.Signals.OpenInboxCount());
             h.Clock.Advance(Minute);
             string third = await h.PostAsync(DmAna, Ana, "did you get them?");
             await h.ScanAsync();

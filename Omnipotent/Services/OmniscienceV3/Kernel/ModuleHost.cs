@@ -89,6 +89,7 @@ namespace Omnipotent.Services.OmniscienceV3.Kernel
         private readonly CancellationTokenSource stopping = new();
         private LaneWorkers? workers;
         private Task? loop;
+        private Task? indexing;
         private long lastMaintenanceMs;
         private long lastAgingMs;
         private long lastPruneMs;
@@ -236,8 +237,30 @@ namespace Omnipotent.Services.OmniscienceV3.Kernel
                 workers.Start();
             }
             if (options.StartLoop)
+            {
                 loop = Task.Factory.StartNew(RunLoopAsync, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default).Unwrap();
+                indexing = Task.Run(BuildIndexesAsync);
+            }
             log($"[OmniscienceV3] kernel online with {ordered.Count} module(s).");
+        }
+
+        /// <summary>How long after the start the indexes of <see cref="BackgroundIndexes"/> are looked at: the first minutes
+        /// have enough reads and writes of their own.</summary>
+        internal static TimeSpan IndexesAfter { get; set; } = TimeSpan.FromMinutes(2);
+
+        /// <summary>Builds the indexes that are not worth holding a start up for (the kernel loop's start does this by itself).</summary>
+        public Task EnsureIndexesAsync(CancellationToken ct = default) => BackgroundIndexes.EnsureAsync(stores, log, logError, ct);
+
+        private async Task BuildIndexesAsync()
+        {
+            var token = stopping.Token;
+            try
+            {
+                await Task.Delay(IndexesAfter, token).ConfigureAwait(false);
+                await EnsureIndexesAsync(token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { return; }
+            catch (Exception ex) { logError("[OmniscienceV3] the indexes could not be looked at; they are at the next start.", ex); }
         }
 
         /// <summary>Wakes the kernel loop now (ingest calls this after committing a batch).</summary>
@@ -657,6 +680,8 @@ namespace Omnipotent.Services.OmniscienceV3.Kernel
                 catch (Exception ex) { logError("[OmniscienceV3] kernel loop ended with an error during shutdown.", ex); }
             }
             if (workers != null) await workers.DisposeAsync().ConfigureAwait(false);
+            // Never faulted. An index being built is finished first: a write that has begun is not cut off.
+            if (indexing != null) await indexing.ConfigureAwait(false);
             // Modules that hold something of their own (a listener, a loop, a connection) let go of it once no job
             // can use it any more, in reverse start order.
             foreach (var module in ordered.AsEnumerable().Reverse())

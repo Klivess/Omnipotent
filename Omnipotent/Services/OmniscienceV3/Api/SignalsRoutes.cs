@@ -152,7 +152,7 @@ namespace Omnipotent.Services.OmniscienceV3.Api
                 var body = ApiBody.Read<InboxResolveRequest>(req);
                 var signals = Signals;
                 int changed = await GuardAsync(() => signals.ResolveInboxAsync(body.ItemIds, body.Action, body.UntilMs, ApiBody.Actor(req), host.Stopping)).ConfigureAwait(false);
-                await ApiResponses.OkAsync(req, new InboxResolveResultDto(changed, signals.Inbox("open", 1).Open)).ConfigureAwait(false);
+                await ApiResponses.OkAsync(req, new InboxResolveResultDto(changed, signals.OpenInboxCount())).ConfigureAwait(false);
             }, ct).ConfigureAwait(false);
         }
 
