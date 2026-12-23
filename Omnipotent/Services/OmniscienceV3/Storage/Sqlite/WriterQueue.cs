@@ -55,7 +55,7 @@ namespace Omnipotent.Services.OmniscienceV3.Storage.Sqlite
         private readonly Channel<IWriteOp> channel = Channel.CreateUnbounded<IWriteOp>(new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
         private readonly SqliteConnection conn;
         private readonly int maxBatch;
-        private readonly Action<string, TimeSpan, long>? onSlow;
+        private readonly Action<string, TimeSpan, long, int>? onSlow;
         private readonly Task loop;
         private long pending;
         private long committedBatches;
@@ -68,9 +68,9 @@ namespace Omnipotent.Services.OmniscienceV3.Storage.Sqlite
         /// </summary>
         internal static TimeSpan SlowOperation { get; set; } = TimeSpan.FromSeconds(5);
 
-        /// <param name="onSlow">Told (who asked, how long it took, how many writes were waiting) when one write took
+        /// <param name="onSlow">Told (who asked, how long it took, how many writes were waiting, how many pages it fetched from the file) when one write took
         /// <see cref="SlowOperation"/> or longer.</param>
-        public WriterQueue(SqliteConnection openWriteConnection, int maxBatch = 256, Action<string, TimeSpan, long>? onSlow = null)
+        public WriterQueue(SqliteConnection openWriteConnection, int maxBatch = 256, Action<string, TimeSpan, long, int>? onSlow = null)
         {
             conn = openWriteConnection;
             this.maxBatch = Math.Max(1, maxBatch);
@@ -118,6 +118,7 @@ namespace Omnipotent.Services.OmniscienceV3.Storage.Sqlite
                         if (op.Token.IsCancellationRequested) { op.Cancel(); continue; }
                         conn.Exec(tx, "SAVEPOINT op");
                         long began = Stopwatch.GetTimestamp();
+                        int readBefore = onSlow == null ? 0 : PagesRead();
                         try
                         {
                             op.Execute(conn, tx);
@@ -132,7 +133,7 @@ namespace Omnipotent.Services.OmniscienceV3.Storage.Sqlite
                         }
                         var took = Stopwatch.GetElapsedTime(began);
                         // Waiting behind it: the rest of this batch, and whatever was queued while it ran.
-                        if (onSlow != null && took >= SlowOperation) ReportSlow(op.Origin, took, Interlocked.Read(ref pending) - 1 - i);
+                        if (onSlow != null && took >= SlowOperation) ReportSlow(op.Origin, took, Interlocked.Read(ref pending) - 1 - i, PagesRead() - readBefore);
                     }
                     tx.Commit();
                     foreach (var op in succeeded) op.Complete();
@@ -156,12 +157,21 @@ namespace Omnipotent.Services.OmniscienceV3.Storage.Sqlite
             }
         }
 
+        /// <summary>Pages this connection had to fetch from its file so far. Many of them during a slow write mean that it
+        /// waited for the disk; few mean that it was held up by something else.</summary>
+        private int PagesRead()
+        {
+            const int cacheMiss = 8; // SQLITE_DBSTATUS_CACHE_MISS
+            if (conn.Handle is not { } handle) return 0;
+            return SQLitePCL.raw.sqlite3_db_status(handle, cacheMiss, out int missed, out _, 0) == SQLitePCL.raw.SQLITE_OK ? missed : 0;
+        }
+
         /// <summary>Tells whoever listens about a slow write. Nothing the listener does may stop the writer.</summary>
-        private void ReportSlow(string origin, TimeSpan took, long waiting)
+        private void ReportSlow(string origin, TimeSpan took, long waiting, int pagesRead)
         {
             try
             {
-                onSlow!(origin, took, Math.Max(0, waiting));
+                onSlow!(origin, took, Math.Max(0, waiting), Math.Max(0, pagesRead));
             }
             catch (Exception)
             {

@@ -356,6 +356,10 @@ VALUES('{DeductionModule}', '{HandlesDirtyKind}', 'all', 0, CAST(strftime('%s','
 CREATE INDEX ix_kn_assertions_superseded ON assertions(subject_kind, subject_id, superseded_at_ms) WHERE superseded_at_ms IS NOT NULL;
 CREATE INDEX ix_kn_assertions_retracted ON assertions(subject_kind, subject_id, retracted_at_ms) WHERE retracted_at_ms IS NOT NULL;
 """),
+            // Every extraction closes the runs its person left open, and read all of that person's runs to find them.
+            new Migration(DeductionModule, 6, "extraction runs still open, by person", """
+CREATE INDEX ix_kn_runs_running ON kn_extraction_runs(person_id) WHERE outcome='running';
+"""),
         };
 
         /// <summary>The dirty kind that asks for a person's views to be built again from the facts as they are stored

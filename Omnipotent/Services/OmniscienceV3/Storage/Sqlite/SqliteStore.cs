@@ -62,8 +62,8 @@ namespace Omnipotent.Services.OmniscienceV3.Storage.Sqlite
                 " PRAGMA cache_size=-65536; PRAGMA mmap_size=268435456; PRAGMA wal_autocheckpoint=2000;" +
                 " PRAGMA journal_size_limit=134217728;");
             writerConnection = conn;
-            writer = new WriterQueue(conn, onSlow: (origin, took, waiting) => SlowWriteLog?.Invoke(
-                $"[OmniscienceV3] {Name}.db: one write ({origin}) held the writer for {took.TotalSeconds:0} s; {waiting} other write(s) waited behind it."));
+            writer = new WriterQueue(conn, onSlow: (origin, took, waiting, pagesRead) => SlowWriteLog?.Invoke(
+                $"[OmniscienceV3] {Name}.db: one write ({origin}) held the writer for {took.TotalSeconds:0} s; {waiting} other write(s) waited behind it; it read {pagesRead:N0} page(s) from the file."));
             await ApplyMigrationsAsync(migrations, ct).ConfigureAwait(false);
         }
 

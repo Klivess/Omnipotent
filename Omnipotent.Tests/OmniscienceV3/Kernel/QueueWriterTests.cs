@@ -243,6 +243,26 @@ namespace Omnipotent.Tests.OmniscienceV3.Kernel
             string line = Assert.Single(lines);
             Assert.Contains("intel.db: one write (QueueWriterTests.AWriteThatHoldsAWriterForLong_IsSaid_WithWhoAskedForIt_AndAnOrdinaryOneIsNot) held the writer for", line);
             Assert.Contains("other write(s) waited behind it", line);
+            Assert.Contains("it read 0 page(s) from the file", line); // it slept: held up, but not by the disk
+        }
+
+        [Fact]
+        public async Task TheRunsAPersonLeftOpen_AreFoundWithoutReadingTheirFinishedOnes()
+        {
+            await stores.Intel.ApplyMigrationsAsync(Omnipotent.Services.OmniscienceV3.Knowledge.Store.KnowledgeSchema.Deduction);
+            await stores.Intel.WriteAsync((c, tx) =>
+            {
+                foreach (var (run, person, outcome) in new[] { ("a", "p", "ok"), ("b", "p", "running"), ("mine", "p", "running"), ("c", "q", "running") })
+                    c.Exec(tx, "INSERT INTO kn_extraction_runs(run_id, person_id, prompt_version, outcome, started_at_ms) VALUES($r,$p,'v',$o,1)", ("$r", run), ("$p", person), ("$o", outcome));
+            });
+            const string close = "UPDATE kn_extraction_runs SET outcome='interrupted', finished_at_ms=$n WHERE person_id=$p AND outcome='running' AND run_id<>$r";
+            using (var c = stores.Intel.OpenRead())
+                Assert.Contains(c.Query(null, "EXPLAIN QUERY PLAN " + close.Replace("UPDATE kn_extraction_runs SET outcome='interrupted', finished_at_ms=$n", "SELECT rowid FROM kn_extraction_runs"),
+                    r => r.GetString(3), ("$p", "p"), ("$r", "mine")), p => p.Contains("ix_kn_runs_running"));
+            await stores.Intel.WriteAsync((c, tx) => c.Exec(tx, close, ("$n", 5L), ("$p", "p"), ("$r", "mine")));
+            using var read = stores.Intel.OpenRead();
+            Assert.Equal(new[] { "a:ok", "b:interrupted", "c:running", "mine:running" },
+                read.Query(null, "SELECT run_id || ':' || outcome FROM kn_extraction_runs ORDER BY run_id", r => r.GetString(0)));
         }
     }
 
