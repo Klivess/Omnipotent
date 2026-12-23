@@ -554,7 +554,7 @@ ends, a thinking note says it is finished (client delegations have no completion
 | Prompt context | Memory and knowledge are fetched as soon as Klives pauses (`PrepareTalkTurnContextAsync`), before GPT-Live delegates. |
 | Prefill | Unchanged: one append-only tool session per spoken conversation (`TalkEpoch`), warmed when talk opens and when he starts speaking after a while, rebuilt when its compatibility key changes, it goes idle past the prefix lifetime, exceeds `KliveAgent_TalkSessionMaxTokens`, or a tool exchange is unfinished. |
 | Model slot | Unchanged: one AIRouter slot held back from background work while talking (`KliveAgent_TalkReserveSlot`). |
-| Reasoning | Unchanged: spoken turns pinned to `KliveAgent_TalkThinking` (default low) on `KliveAgent_TalkModel`. |
+| Reasoning | Unchanged: spoken turns pinned to `KliveAgent_TalkThinking` (default low), on the model KliveLLM routes the KliveAgent talk lane to. |
 
 **Session settings.** Voice `KliveAgent_LiveVoice` (a built-in such as `marin`, or a custom voice id; fixed per
 session, so a new voice is a new call). Standby after `KliveAgent_LiveIdleSeconds` of silence (default 20;

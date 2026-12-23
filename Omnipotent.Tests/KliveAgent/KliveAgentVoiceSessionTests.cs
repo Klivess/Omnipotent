@@ -247,7 +247,7 @@ public sealed class KliveAgentVoiceSessionTests
     {
         var llm = new LlmService(new HttpClient(new NeverCalled()));
         string sid = "kliveagent-talk-test-" + Guid.NewGuid().ToString("N");
-        string key = KliveAgentBrain.TalkCompatibilityKey(KliveAgentComputerTarget.None, true, null);
+        string key = KliveAgentBrain.TalkCompatibilityKey(KliveAgentComputerTarget.None, true);
         var epoch = new TalkEpoch(key, new List<HFWrapper.HFTool>());
 
         Assert.False(KliveAgentBrain.CanContinueTalk(llm, sid, epoch, key, 48_000)); // no session yet
@@ -257,7 +257,7 @@ public sealed class KliveAgentVoiceSessionTests
         Assert.True(KliveAgentBrain.CanContinueTalk(llm, sid, epoch, key, 48_000)); // a seed awaiting its question
         Assert.False(KliveAgentBrain.CanContinueTalk(llm, sid, null, key, 48_000));
         Assert.False(KliveAgentBrain.CanContinueTalk(llm, sid, epoch,
-            KliveAgentBrain.TalkCompatibilityKey(KliveAgentComputerTarget.Container, true, null), 48_000));
+            KliveAgentBrain.TalkCompatibilityKey(KliveAgentComputerTarget.Container, true), 48_000));
 
         llm.AppendToolResult(sid, "call-without-a-request", "execute_csharp", "orphan");
         Assert.False(KliveAgentBrain.CanContinueTalk(llm, sid, epoch, key, 48_000)); // broken tool exchange
@@ -282,7 +282,7 @@ public sealed class KliveAgentVoiceSessionTests
     internal static KliveAgentTalkSettings Settings(int progressSeconds = 0) => new(
         Enabled: true, LiveModel: "gpt-live-test-9", LiveVoice: "marin", IdleSeconds: 20, AckDelayMs: 450,
         ExtraInstructions: "", HistoryMessages: 20, ProgressSeconds: progressSeconds, ActivePerMinuteUsd: 0.05,
-        StandbyPerMinuteUsd: 0.02, Thinking: "low", Model: "", Vocabulary: TalkText.DefaultVocabulary, Pronunciations: "",
+        StandbyPerMinuteUsd: 0.02, Thinking: "low", Vocabulary: TalkText.DefaultVocabulary, Pronunciations: "",
         ReserveSlot: true, ReserveIdleMinutes: 3, SessionMaxTokens: 48_000);
 
     private sealed class Harness : IAsyncDisposable

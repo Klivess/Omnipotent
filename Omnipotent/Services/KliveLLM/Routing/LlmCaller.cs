@@ -116,9 +116,9 @@ namespace Omnipotent.Services.KliveLLM
         public static readonly IReadOnlyList<LlmLaneDescriptor> Lanes = new List<LlmLaneDescriptor>
         {
             new("KliveAgent", "chat", "Chat", "Conversations with KliveAgent, including its tool and computer-use loop.",
-                AIRouterWorkClass.Interactive, ModelSource: "KliveAgent_FastModel and KliveAgent_ReasoningModel", ModelSourceLink: "/administration/omnisettings"),
-            new("KliveAgent", "talk", "Talk mode", "The agent behind a spoken conversation: one pinned model on an append-only session.",
-                AIRouterWorkClass.Interactive, NeedsToolCalling: true, ModelSource: "KliveAgent_TalkModel", ModelSourceLink: "/administration/omnisettings"),
+                AIRouterWorkClass.Interactive),
+            new("KliveAgent", "talk", "Talk mode", "The agent behind a spoken conversation, on an append-only session.",
+                AIRouterWorkClass.Interactive, NeedsToolCalling: true),
             new("KliveAgent", "voice", "Voice", "GPT-Live, the voice Klives talks to: OpenAI sessions billed by the minute.",
                 AIRouterWorkClass.Interactive, FixedRouter: LlmRouterIds.OpenAI, ModelSource: "KliveAgent_LiveModel", ModelSourceLink: "/administration/omnisettings"),
             new("KliveAgent", "speech", "Speech", "AIRouter speech to text and text to speech (no longer used by talk mode).",
