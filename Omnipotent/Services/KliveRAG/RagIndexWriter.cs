@@ -62,117 +62,160 @@ namespace Omnipotent.Services.KliveRAG
             };
         }
 
+        /// <summary>How many documents <see cref="UpsertManyAsync"/> commits at once.</summary>
+        internal const int DocumentsPerCommit = 64;
+
         /// <summary>Upserts one document. Returns true if anything changed (doc was new or content differed).
         /// Unchanged content still takes the new expiry, so a page fetched again lives as long as its cache row.</summary>
-        public async Task<bool> UpsertAsync(RagDocument doc, CancellationToken ct = default)
+        public async Task<bool> UpsertAsync(RagDocument doc, CancellationToken ct = default) => await UpsertTogetherAsync(new[] { doc }, ct) > 0;
+
+        /// <summary>Upserts documents in order, <see cref="DocumentsPerCommit"/> to a commit, and returns how many changed.
+        /// Everything is committed when it returns. When one fails, those before it are kept, as they are one by one.</summary>
+        public async Task<int> UpsertManyAsync(IReadOnlyList<RagDocument> docs, CancellationToken ct = default)
         {
-            if (string.IsNullOrEmpty(doc.DocId) || string.IsNullOrEmpty(doc.Content)) return false;
-            doc = Masked(doc);
-            var chunks = RagChunker.Chunk(doc);
-            if (chunks.Count == 0) return false;
-
-            await db.WriteLock.WaitAsync(ct);
-            try
+            int changed = 0;
+            foreach (var together in docs.Chunk(DocumentsPerCommit))
             {
-                using var conn = db.Open();
-
-                // Skip if the document content is byte-identical to what's stored.
-                using (var check = conn.CreateCommand())
+                try { changed += await UpsertTogetherAsync(together, ct); }
+                catch (Exception ex) when (together.Length > 1 && ex is not OperationCanceledException)
                 {
-                    check.CommandText = "SELECT content_hash FROM rag_documents WHERE doc_id=$id";
-                    check.Parameters.AddWithValue("$id", doc.DocId);
-                    var existing = check.ExecuteScalar() as string;
-                    if (existing == doc.ContentHash)
-                    {
-                        using var renew = conn.CreateCommand();
-                        renew.CommandText = "UPDATE rag_documents SET expires_at=$e WHERE doc_id=$id AND expires_at IS NOT $e";
-                        renew.Parameters.AddWithValue("$id", doc.DocId);
-                        renew.Parameters.AddWithValue("$e", (object?)doc.ExpiresAtUnixMs ?? DBNull.Value);
-                        renew.ExecuteNonQuery();
-                        return false;
-                    }
+                    foreach (var doc in together) changed += await UpsertTogetherAsync(new[] { doc }, ct);
                 }
+            }
+            return changed;
+        }
 
-                long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-                using var tx = conn.BeginTransaction();
-
-                using (var up = conn.CreateCommand())
+        /// <summary>Upserts documents in one commit. Those already stored as they are cost one read each: they are neither
+        /// chunked nor written, and do not wait for the write lock.</summary>
+        private async Task<int> UpsertTogetherAsync(RagDocument[] docs, CancellationToken ct)
+        {
+            var work = new List<(RagDocument Doc, List<RagChunk> Chunks)>();
+            var planned = new HashSet<string>(StringComparer.Ordinal);
+            using (var conn = db.Open())
+            {
+                foreach (var given in docs)
                 {
-                    up.Transaction = tx;
-                    up.CommandText = @"
+                    if (string.IsNullOrEmpty(given.DocId) || string.IsNullOrEmpty(given.Content)) continue;
+                    ct.ThrowIfCancellationRequested();
+                    var doc = Masked(given); // first: the stored hash is that of the masked text
+                    // An earlier document of this commit may be about to replace what is stored under the same id.
+                    if (!planned.Contains(doc.DocId) && IsStored(conn, doc)) continue;
+                    var chunks = RagChunker.Chunk(doc);
+                    if (chunks.Count == 0) continue;
+                    work.Add((doc, chunks));
+                    planned.Add(doc.DocId);
+                }
+            }
+            if (work.Count == 0) return 0;
+
+            bool added = false;
+            int changed = await WriteAsync((conn, tx) =>
+            {
+                int written = 0;
+                foreach (var (doc, chunks) in work)
+                    if (Write(conn, tx, doc, chunks, ref added)) written++;
+                return written;
+            }, ct);
+            if (added) ChunksAdded?.Invoke();
+            return changed;
+        }
+
+        /// <summary>Whether the document is stored with this content and this expiry, so there is nothing to write.</summary>
+        private static bool IsStored(SqliteConnection conn, RagDocument doc)
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT 1 FROM rag_documents WHERE doc_id=$id AND content_hash=$h AND expires_at IS $e";
+            cmd.Parameters.AddWithValue("$id", doc.DocId);
+            cmd.Parameters.AddWithValue("$h", doc.ContentHash);
+            cmd.Parameters.AddWithValue("$e", (object?)doc.ExpiresAtUnixMs ?? DBNull.Value);
+            return cmd.ExecuteScalar() != null;
+        }
+
+        /// <summary>Writes one document inside the caller's commit. Returns whether its content was new or different.</summary>
+        private static bool Write(SqliteConnection conn, SqliteTransaction tx, RagDocument doc, List<RagChunk> chunks, ref bool added)
+        {
+            // Skip if the document content is byte-identical to what's stored.
+            using (var check = conn.CreateCommand())
+            {
+                check.Transaction = tx;
+                check.CommandText = "SELECT content_hash FROM rag_documents WHERE doc_id=$id";
+                check.Parameters.AddWithValue("$id", doc.DocId);
+                var existing = check.ExecuteScalar() as string;
+                if (existing == doc.ContentHash)
+                {
+                    using var renew = conn.CreateCommand();
+                    renew.Transaction = tx;
+                    renew.CommandText = "UPDATE rag_documents SET expires_at=$e WHERE doc_id=$id AND expires_at IS NOT $e";
+                    renew.Parameters.AddWithValue("$id", doc.DocId);
+                    renew.Parameters.AddWithValue("$e", (object?)doc.ExpiresAtUnixMs ?? DBNull.Value);
+                    renew.ExecuteNonQuery();
+                    return false;
+                }
+            }
+
+            long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+
+            using (var up = conn.CreateCommand())
+            {
+                up.Transaction = tx;
+                up.CommandText = @"
 INSERT INTO rag_documents(doc_id, source, title, uri, content, content_hash, created_at, indexed_at, expires_at, meta_json)
 VALUES($id,$src,$title,$uri,$content,$hash,$created,$indexed,$expires,$meta)
 ON CONFLICT(doc_id) DO UPDATE SET
     source=$src, title=$title, uri=$uri, content=$content, content_hash=$hash,
     created_at=$created, indexed_at=$indexed, expires_at=$expires, meta_json=$meta";
-                    up.Parameters.AddWithValue("$id", doc.DocId);
-                    up.Parameters.AddWithValue("$src", doc.Source);
-                    up.Parameters.AddWithValue("$title", (object?)doc.Title ?? DBNull.Value);
-                    up.Parameters.AddWithValue("$uri", (object?)doc.Uri ?? DBNull.Value);
-                    up.Parameters.AddWithValue("$content", doc.Content);
-                    up.Parameters.AddWithValue("$hash", doc.ContentHash);
-                    up.Parameters.AddWithValue("$created", doc.CreatedAtUnixMs);
-                    up.Parameters.AddWithValue("$indexed", now);
-                    up.Parameters.AddWithValue("$expires", (object?)doc.ExpiresAtUnixMs ?? DBNull.Value);
-                    up.Parameters.AddWithValue("$meta", (object?)doc.MetaJson ?? DBNull.Value);
-                    up.ExecuteNonQuery();
-                }
+                up.Parameters.AddWithValue("$id", doc.DocId);
+                up.Parameters.AddWithValue("$src", doc.Source);
+                up.Parameters.AddWithValue("$title", (object?)doc.Title ?? DBNull.Value);
+                up.Parameters.AddWithValue("$uri", (object?)doc.Uri ?? DBNull.Value);
+                up.Parameters.AddWithValue("$content", doc.Content);
+                up.Parameters.AddWithValue("$hash", doc.ContentHash);
+                up.Parameters.AddWithValue("$created", doc.CreatedAtUnixMs);
+                up.Parameters.AddWithValue("$indexed", now);
+                up.Parameters.AddWithValue("$expires", (object?)doc.ExpiresAtUnixMs ?? DBNull.Value);
+                up.Parameters.AddWithValue("$meta", (object?)doc.MetaJson ?? DBNull.Value);
+                up.ExecuteNonQuery();
+            }
 
-                // Existing chunk hashes keyed by chunk_id, so we can diff and only touch what changed.
-                var existingHashes = new Dictionary<string, string>(StringComparer.Ordinal);
-                using (var ex = conn.CreateCommand())
-                {
-                    ex.Transaction = tx;
-                    ex.CommandText = "SELECT chunk_id, content_hash FROM rag_chunks WHERE doc_id=$id";
-                    ex.Parameters.AddWithValue("$id", doc.DocId);
-                    using var r = ex.ExecuteReader();
-                    while (r.Read()) existingHashes[r.GetString(0)] = r.GetString(1);
-                }
+            // Existing chunk hashes keyed by chunk_id, so we can diff and only touch what changed.
+            var existingHashes = new Dictionary<string, string>(StringComparer.Ordinal);
+            using (var ex = conn.CreateCommand())
+            {
+                ex.Transaction = tx;
+                ex.CommandText = "SELECT chunk_id, content_hash FROM rag_chunks WHERE doc_id=$id";
+                ex.Parameters.AddWithValue("$id", doc.DocId);
+                using var r = ex.ExecuteReader();
+                while (r.Read()) existingHashes[r.GetString(0)] = r.GetString(1);
+            }
 
-                var newIds = new HashSet<string>(chunks.Select(c => c.ChunkId), StringComparer.Ordinal);
+            var newHashes = chunks.ToDictionary(c => c.ChunkId, c => c.ContentHash, StringComparer.Ordinal);
 
-                // Delete chunks that no longer exist (and any whose text changed — re-inserted below).
-                foreach (var kv in existingHashes)
-                {
-                    bool stillPresent = newIds.Contains(kv.Key);
-                    bool changed = stillPresent && chunks.First(c => c.ChunkId == kv.Key).ContentHash != kv.Value;
-                    if (!stillPresent || changed)
-                    {
-                        using var del = conn.CreateCommand();
-                        del.Transaction = tx;
-                        del.CommandText = "DELETE FROM rag_chunks WHERE chunk_id=$cid";
-                        del.Parameters.AddWithValue("$cid", kv.Key);
-                        del.ExecuteNonQuery();
-                    }
-                }
+            // Delete chunks that no longer exist (and any whose text changed — re-inserted below).
+            foreach (var kv in existingHashes)
+                if (!newHashes.TryGetValue(kv.Key, out var newHash) || newHash != kv.Value)
+                    Exec(conn, tx, "DELETE FROM rag_chunks WHERE chunk_id=$cid", ("$cid", kv.Key));
 
-                // Insert new or changed chunks (embedded_at NULL → picked up by the embed queue).
-                bool added = false;
-                foreach (var c in chunks)
-                {
-                    if (existingHashes.TryGetValue(c.ChunkId, out var h) && h == c.ContentHash) continue;
-                    using var ins = conn.CreateCommand();
-                    ins.Transaction = tx;
-                    ins.CommandText = @"
+            // Insert new or changed chunks (embedded_at NULL → picked up by the embed queue).
+            foreach (var c in chunks)
+            {
+                if (existingHashes.TryGetValue(c.ChunkId, out var h) && h == c.ContentHash) continue;
+                using var ins = conn.CreateCommand();
+                ins.Transaction = tx;
+                ins.CommandText = @"
 INSERT INTO rag_chunks(chunk_id, doc_id, seq, source, created_at, text, content_hash, token_estimate, embedded_at)
 VALUES($cid,$did,$seq,$src,$created,$text,$hash,$tok,NULL)";
-                    ins.Parameters.AddWithValue("$cid", c.ChunkId);
-                    ins.Parameters.AddWithValue("$did", c.DocId);
-                    ins.Parameters.AddWithValue("$seq", c.Seq);
-                    ins.Parameters.AddWithValue("$src", c.Source);
-                    ins.Parameters.AddWithValue("$created", c.CreatedAtUnixMs);
-                    ins.Parameters.AddWithValue("$text", c.Text);
-                    ins.Parameters.AddWithValue("$hash", c.ContentHash);
-                    ins.Parameters.AddWithValue("$tok", c.TokenEstimate);
-                    ins.ExecuteNonQuery();
-                    added = true;
-                }
-
-                tx.Commit();
-                if (added) ChunksAdded?.Invoke();
-                return true;
+                ins.Parameters.AddWithValue("$cid", c.ChunkId);
+                ins.Parameters.AddWithValue("$did", c.DocId);
+                ins.Parameters.AddWithValue("$seq", c.Seq);
+                ins.Parameters.AddWithValue("$src", c.Source);
+                ins.Parameters.AddWithValue("$created", c.CreatedAtUnixMs);
+                ins.Parameters.AddWithValue("$text", c.Text);
+                ins.Parameters.AddWithValue("$hash", c.ContentHash);
+                ins.Parameters.AddWithValue("$tok", c.TokenEstimate);
+                ins.ExecuteNonQuery();
+                added = true;
             }
-            finally { db.WriteLock.Release(); }
+            return true;
         }
 
         /// <summary>Removes a document and all its chunks/embeddings (tombstone for deleted sources).</summary>
