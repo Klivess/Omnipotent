@@ -46,8 +46,6 @@ public static class Registry
         () => new CloudUploadBatchBenchmark(),
         () => new MediaSweepEnqueueBenchmark(),
         () => new HistoryPageBenchmark(),
-        () => new DailyProjectionBenchmark(),
-        () => new ZonesUnchangedBenchmark(),
         () => new TripwireMinutePassBenchmark(),
         () => new KliveRAGWebSearchBenchmark(),
         () => new KliveRAGReindexBenchmark(false),

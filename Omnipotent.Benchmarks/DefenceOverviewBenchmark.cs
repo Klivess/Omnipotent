@@ -35,11 +35,16 @@ public sealed class DefenceOverviewBenchmark : IBenchmark
                 WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 1999)
                 INSERT INTO auth_events (utc_ts, ip, type) SELECT {Now - 30 * 86400} + i * 1296, '198.51.100.1', CASE WHEN i % 2 = 0 THEN 'UnauthRoute' ELSE 'LoginSuccess' END FROM n;
                 """;
+            cmd.CommandTimeout = 0;
             await cmd.ExecuteNonQueryAsync();
         });
         tracker = new IpThreatTracker(store);
         await tracker.LoadAsync();
     }
+
+    private static readonly System.Reflection.MethodInfo Build = typeof(OmniDefenceRoutes)
+        .GetMethods(System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)
+        .Single(m => m.Name == "BuildOverviewJsonAsync" && m.GetParameters()[0].ParameterType == typeof(OmniDefenceStore));
 
     public async Task RunAsync(int iteration)
     {
@@ -48,7 +53,9 @@ public sealed class DefenceOverviewBenchmark : IBenchmark
         for (int i = 0; i < NewRows; i++)
             rows.Add(new RequestRow { UtcTimestamp = now - i % 15, Ip = "198.51.100.1", Method = "GET", Route = "/service/route-" + i % 40, StatusCode = i % 9 == 0 ? 404 : 200, MatchedRoute = true, RequestOrigin = "DirectApi" });
         await store.InsertRequestsAsync(rows);
-        body = await OmniDefenceRoutes.BuildOverviewJsonAsync(store, tracker, _ => { }, 0, () => 0, now);
+        // By reflection, so that this runs on a build from before the running counts as well.
+        object?[] args = [store, tracker, (Action<string>)(_ => { }), 0L, (Func<int>)(() => 0), (long?)now, true];
+        body = await (Task<string>)Build.Invoke(null, args[..Build.GetParameters().Length])!;
     }
 
     public Task<string> OutputDigestAsync()
