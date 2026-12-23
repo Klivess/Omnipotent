@@ -591,9 +591,10 @@ namespace Omnipotent.Services.Demiurge
                 // bounded, compatible transcript. A rotation uses the full seed from durable stores.
                 string sessionId = $"demiurge-commander-{stewardID}";
                 var briefSections = new List<ToolSessionBriefSection>();
+                start?.MarkStage("model and its limits", ignoreBelowMs: 100);
                 await parent.WakeCycle.BuildWakeSeed(steward, triggerDescription,
                     settings.RecentEventsConsidered, settings.RecentEventsBudget,
-                    settings.ChronologicalRecentEvents, flatFeeProvider, briefSections);
+                    settings.ChronologicalRecentEvents, flatFeeProvider, briefSections, start);
                 var promptStart = llm.StartOrContinueBriefedToolSession(sessionId,
                     StewardCommanderAgent.BuildSystemPrompt(steward, visionEnabled), StewardPromptContinuity.FitReferences(briefSections),
                     StewardPromptContinuity.CompatibilityKey(await llm.GetBriefProviderKeyAsync(llmCaller),

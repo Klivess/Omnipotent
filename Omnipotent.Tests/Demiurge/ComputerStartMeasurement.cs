@@ -53,5 +53,107 @@ namespace Omnipotent.Tests.Demiurge
                 Directory.Delete(dir, true);
             }
         }
+
+        /// <summary>
+        /// Breaks this machine's own Docker twice and watches the real recovery put it right: an engine that
+        /// hangs for a minute must be left alone, and one whose programs were ended must come back with its
+        /// computers. Opt-in: set DEMIURGE_BREAK_DOCKER=1, and only where nothing else uses Docker or WSL.
+        /// </summary>
+        [Fact]
+        public async Task BreakDockerAndWatchItComeBack()
+        {
+            if (Environment.GetEnvironmentVariable("DEMIURGE_BREAK_DOCKER") != "1") return;
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            void Say(string text) => output.WriteLine($"{clock.Elapsed.TotalSeconds,6:0.0}s {text}");
+            string dir = Path.Combine(Path.GetTempPath(), "break-docker", Guid.NewGuid().ToString("N"));
+            var registry = new ContainerRegistry(Say, Path.Combine(dir, "registry.json"));
+            var orchestrator = new ContainerOrchestrator(registry, Say, _ => StewardSettings.Defaults.DesktopImage, StewardContainerConfig.ResolveDockerUri());
+            var host = new CarefulHost(new WindowsDockerHost(Say));
+            var manager = new ContainerDesktopManager(registry, orchestrator, host);
+            var steward = new Steward { StewardID = "break-" + Guid.NewGuid().ToString("N")[..8], Name = "Break" };
+            using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(12));
+            async Task<TimeSpan> Ready(string agent)
+            {
+                var from = clock.Elapsed;
+                var readiness = await manager.EnsureDesktopReadyAsync(steward, agent, StewardSettings.Defaults.DesktopImage, limit.Token);
+                Assert.True(readiness.Ok, readiness.Summary);
+                return clock.Elapsed - from;
+            }
+            static Task<(int ExitCode, string Output)> InDocker(string script) => ContainerDependencyBootstrapper.RunProcessAsync("wsl.exe",
+                new[] { "-d", "docker-desktop", "-u", "root", "-e", "sh", "-c", script }, TimeSpan.FromSeconds(30), CancellationToken.None);
+            try
+            {
+                Assert.Null(await manager.TryBootstrapAsync(StewardSettings.Defaults.DesktopImage, limit.Token));
+                await Ready("a0"); await Ready("a1");
+                string computer = registry.ForSteward(steward.StewardID).Single(r => r.AgentID == "a0").ContainerID;
+
+                Say("── the engine hangs ──");
+                Say("frozen: " + (await InDocker("kill -STOP $(pidof dockerd); pidof dockerd")).Output.Trim());
+                try
+                {
+                    for (int i = 0; i < 4; i++)
+                    {
+                        await manager.SuperviseOnceAsync();
+                        await Task.Delay(TimeSpan.FromSeconds(15), limit.Token);
+                        Say($"{manager.Recovery.State}: {manager.Recovery.Doing}");
+                    }
+                    Assert.Equal("watching", manager.Recovery.State);
+                    Say($"a0 is ready for its agent meanwhile, in {(await Ready("a0")).TotalSeconds:0.00} s");
+                }
+                finally { await InDocker("kill -CONT $(pidof dockerd)"); }
+                for (int i = 0; i < 60 && manager.Recovery.State != "up"; i++) await Task.Delay(500, limit.Token);
+                Say($"{manager.Recovery.State}: {manager.Recovery.Doing}");
+                Assert.Equal("up", manager.Recovery.State);
+                Assert.Equal(0, host.Stops);
+                Assert.Empty(manager.Recovery.Attempts);
+
+                Say("── Docker's programs are ended ──");
+                await host.Real.StopDockerAsync(CancellationToken.None);
+                await manager.SuperviseOnceAsync();
+                while (manager.Recovery.State != "up") { await Task.Delay(2000, limit.Token); Say($"{manager.Recovery.State}: {manager.Recovery.Doing}"); }
+                await Task.Delay(TimeSpan.FromSeconds(3), limit.Token);
+                foreach (var record in registry.ForSteward(steward.StewardID)) Say($"{record.AgentID}: asleep={record.Suspended} missing={record.Lost}");
+                Say($"a0 is ready again, in {(await Ready("a0")).TotalSeconds:0.00} s");
+                Assert.Equal(computer, registry.ForSteward(steward.StewardID).Single(r => r.AgentID == "a0").ContainerID);
+                Assert.True(manager.Recovery.Attempts[0].Worked);
+            }
+            finally
+            {
+                manager.StopSupervision();
+                foreach (var record in registry.ForSteward(steward.StewardID).ToList())
+                    try { await orchestrator.StopContainerAsync(record.ContainerID, CancellationToken.None); }
+                    catch (Exception ex) { Say($"Could not remove a computer: {ex.Message}"); }
+                Directory.Delete(dir, true);
+            }
+        }
+
+        /// <summary>The real machine, without the changes to its settings that recovery makes on the server.</summary>
+        private sealed class CarefulHost(WindowsDockerHost real) : IDockerHost
+        {
+            public WindowsDockerHost Real => real;
+            public int Stops;
+            private string? state;
+            public DateTime UtcNow => real.UtcNow;
+            public DateTime BootedUtc => real.BootedUtc;
+            public Task DelayAsync(TimeSpan time, CancellationToken ct) => real.DelayAsync(time, ct);
+            public string? FindDockerDesktop() => real.FindDockerDesktop();
+            public Task<string?> InstallDockerAsync(CancellationToken ct) => Task.FromResult<string?>("not in a test");
+            public DockerProcesses GetDockerProcesses() => real.GetDockerProcesses();
+            public Task StartDockerAsync(string exe, CancellationToken ct) => real.StartDockerAsync(exe, ct);
+            public Task StopDockerAsync(CancellationToken ct) { Stops++; return real.StopDockerAsync(ct); }
+            public Task<WslState> GetWslAsync(CancellationToken ct) => real.GetWslAsync(ct);
+            public Task<bool> DistroAnswersAsync(string distro, CancellationToken ct) => real.DistroAnswersAsync(distro, ct);
+            public Task TerminateDistroAsync(string distro, CancellationToken ct) => real.TerminateDistroAsync(distro, ct);
+            public Task<bool> ShutDownWslAsync(CancellationToken ct) => real.ShutDownWslAsync(ct);
+            public Task<string> RestartWslServiceAsync(CancellationToken ct) => Task.FromResult("left alone in a test");
+            public Task<string> RestartVirtualMachineServiceAsync(CancellationToken ct) => Task.FromResult("left alone in a test");
+            public Task<string?> RepairWslPackageAsync(string wslStatus, CancellationToken ct) => Task.FromResult<string?>(null);
+            public string? CapMemory() => null;
+            public double? FreeMemoryGB() => real.FreeMemoryGB();
+            public Task<bool> ReleaseDockerMemoryAsync(CancellationToken ct) => real.ReleaseDockerMemoryAsync(ct);
+            public Task<DockerHostFacts> GetFactsAsync(string dockerExe, WslState wsl, CancellationToken ct) => real.GetFactsAsync(dockerExe, wsl, ct);
+            public string? ReadState() => state;
+            public void WriteState(string json) => state = json;
+        }
     }
 }

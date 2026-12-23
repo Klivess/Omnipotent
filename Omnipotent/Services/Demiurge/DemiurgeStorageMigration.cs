@@ -215,7 +215,7 @@ namespace Omnipotent.Services.Demiurge
         /// <summary>Removes every Demiurge desktop container (current and pre-rename labels).</summary>
         private static async Task<int> RemoveDemiurgeContainersAsync(CancellationToken ct)
         {
-            using var docker = new DockerClientConfiguration(new Uri(StewardContainerConfig.ResolveDockerUri())).CreateClient();
+            using var docker = DockerEngineConnection.CreateClient(StewardContainerConfig.ResolveDockerUri());
             var owned = await ContainerOrchestrator.WithDeadlineAsync(
                 token => ContainerOrchestrator.ListOwnedAsync(docker, token), DockerBudget, "listing desktop containers", ct);
             int removed = 0;

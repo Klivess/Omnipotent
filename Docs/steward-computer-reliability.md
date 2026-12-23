@@ -1,3 +1,70 @@
+# Agent computers: Docker that goes down comes back — 23 December 2026
+
+## What was failing
+
+- **A busy Docker was taken for a dead one.** Docker.DotNet gives a named pipe 100 ms to accept a connection. The
+  engine takes connections one at a time, so with five calls at once to a live but busy pipe, four failed after about
+  112 ms with "The operation has timed out.", the same words as on the Computers page. Recovery then ended Docker
+  with every computer in it.
+- **Recovery repeated one repair.** It restarted Docker Desktop, waited 4 minutes and began again after a cooldown. A
+  WSL that hangs survives that. Another distro that was running also kept WSL from ever being shut down.
+- **Starts were asked one thing after the other.** Screen first, then the control program, each waited out in full.
+  In the container, VNC and the control program waited for XFCE.
+- **An outdated image held up every computer** for as long as its rebuild took, after each update that touched it.
+- Records did not follow Docker: a computer that stopped by itself stayed "awake" and failed every action, and one
+  whose start was given up on ran on with nobody counting it.
+
+## What it does now
+
+- **Waits before it acts** (`ContainerDependencyBootstrapper.ActAfter`). An engine that takes connections but answers
+  late gets 5 minutes, one that fails 90 seconds, one with no pipe 45 seconds; 15 minutes while any computer still
+  answers, and never less than Docker's own start-up time. Docker that is not running at all is started at once. One odd
+  look or one silent round of the computers does not shorten this, and Docker is looked at once more right before it is
+  ended: an engine that answers by then is left alone.
+- **Each failed repair is followed by a stronger one:** start Docker Desktop; restart it; restart it and WSL; restart
+  it, WSL and the WSL and virtual machine services. Pauses between them: 1, 2, 5, 15, 30, then 60 minutes. Another
+  distro is spared while it answers, until the last step; WSL that is late with its list of distros is asked again once
+  Docker is ended. Going down again within 20 minutes of a repair goes
+  straight to a stronger one.
+- **It goes on by itself.** The repair belongs to the service, not to the agent whose tool met the problem. It is kept in
+  `%ProgramData%\Omnipotent\DockerRecovery\state.json`, so a restart of Omnipotent goes on where it was and a restart of
+  Windows begins again.
+- **It asks a person once per outage**, by Discord, when everything was tried and only a Windows restart is left; and says
+  when it is back after that. A message that did not arrive is sent again after the next try. It never restarts Windows, never unregisters a distro and never resets Docker.
+- **Agents go on working while Docker is away** as long as their own computer answers: only creating and waking need Docker.
+- **After an outage the computers are asleep** and wake when they are used. Docker starts none by itself (restart policy
+  "no"): both "unless-stopped" and "on-failure" start all of them at once after a hard stop of the engine.
+- **Records are matched with Docker every minute**, at once after an outage, and before the next use of a computer that does
+  not answer.
+- **One look decides whether a computer is ready** (`WatchUntilReadyAsync`): control program and VNC side by side, the first
+  usable picture counts. It gives up when nothing changes, not after a fixed time, so a slow start is not started over.
+- **The image is rebuilt in the background** at low priority; a computer made or woken meanwhile gets this build's scripts
+  before it starts. A missing image that cannot be built is tried again every 20 minutes, not every minute, or at once
+  when an agent needs it. A build that an outage cut off is tried again when Docker is back.
+- **Memory is given back:** when Windows is short of it, Docker's Linux machine drops the files it only keeps read
+  (4.6 GB to 1.5 GB in ten seconds on the PC below).
+- `GET /demiurge/computers/health` answers from what is known and has `recovery` (state, since when, what it is doing, next
+  try, likely cause, last 8 tries). `POST /demiurge/computers/recover` is the page's "Try now".
+- A wake goes on without a part of its brief that takes longer than 20 seconds (log search, knowledge, KliveAgent's
+  summary, its computer's state), and each part is timed by name.
+
+## Checked on 23 December 2026 (Klives' PC, not the server)
+
+`ComputerStartMeasurement.BreakDockerAndWatchItComeBack` breaks the real Docker of the machine it runs on. Set
+`DEMIURGE_BREAK_DOCKER=1`, and only where nothing else uses Docker or WSL.
+
+| | Result |
+| --- | --- |
+| Engine frozen for 100 seconds, two computers running | left alone; both kept running; one ready for its agent in 0.14 s meanwhile |
+| Docker's programs ended, two computers running | Docker back in 9 to 12 s; both computers asleep, the same one ready for its agent again 1.2 s after it was asked for |
+| Computer with a tenth of a processor: control program answers | after 6 s (33 s before) |
+| Computer with a fifth of a processor: control program answers | after 3 s (17 s before) |
+
+VNC itself still takes 30 seconds with a fifth of a processor and more than 70 with a tenth. The control program's own
+picture is used until it is there.
+
+Restarting the WSL and virtual machine services needs administrator rights and was only tested against a stand-in.
+
 # Steward computer control plane — 15 October 2026 (klive-computerd)
 
 ## What was failing

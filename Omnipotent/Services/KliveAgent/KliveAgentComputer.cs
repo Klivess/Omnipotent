@@ -285,7 +285,7 @@ public sealed class KliveAgentComputer
         {
             // Terminal and structured browser control keep working through a framebuffer outage;
             // they only need Docker and the image.
-            string? bootstrap = await desktops.TryBootstrapAsync(settings.DesktopImage, ct);
+            string? bootstrap = await desktops.PrepareAsync(OwnerSteward, AgentID, settings.DesktopImage, ct);
             if (bootstrap != null && start != null && !ct.IsCancellationRequested)
             {
                 start.Case = "not started";

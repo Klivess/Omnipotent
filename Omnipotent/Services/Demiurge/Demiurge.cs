@@ -149,11 +149,12 @@ namespace Omnipotent.Services.Demiurge
             routeApi = api;
         }
 
-        /// <summary>Best-effort Discord note to Klives; never throws.</summary>
-        private async Task NotifyKlivesAsync(string text)
+        /// <summary>Best-effort Discord note to Klives; never throws. False when it was not sent.</summary>
+        private async Task<bool> NotifyKlivesAsync(string text)
         {
-            try { await ExecuteServiceMethod<KliveBot_Discord.KliveBotDiscord>("SendMessageToKlives", text); }
-            catch (Exception ex) { _ = ServiceLogError(ex, "Demiurge: could not send a Discord note to Klives"); }
+            // The bot reports its own failure by returning no message.
+            try { return await ExecuteServiceMethod<KliveBot_Discord.KliveBotDiscord>("SendMessageToKlives", text) != null; }
+            catch (Exception ex) { _ = ServiceLogError(ex, "Demiurge: could not send a Discord note to Klives"); return false; }
         }
 
         protected override async void ServiceMain()
@@ -233,7 +234,7 @@ namespace Omnipotent.Services.Demiurge
             RuntimeState = new StewardRuntimeStateStore(msg => ServiceLog(msg));
             Retrieval = new StewardRetrievalIndex(EventLog);
             EventLog.EventAppended += Retrieval.Ingest;
-            WakeCycle = new StewardWakeCycle(EventLog, Digests, Retrieval);
+            WakeCycle = new StewardWakeCycle(EventLog, Digests, Retrieval) { Log = msg => ServiceLog(msg) };
             WakeCycle.DescribeFiles = pid => Files.DescribeForPrompt(pid);
             WakeCycle.DescribeRuntimeState = pid =>
             {
@@ -3083,7 +3084,7 @@ namespace Omnipotent.Services.Demiurge
             if (start != null) start.Groundwork = true; // the tool starts the computer, if it has to be started
             if (framebufferIndependent)
             {
-                string? bootstrap = await Desktops.TryBootstrapAsync(
+                string? bootstrap = await Desktops.PrepareAsync(steward, actingAgentID,
                     Settings.Get(steward.StewardID).DesktopImage, ct);
                 if (bootstrap != null && start != null && !ct.IsCancellationRequested)
                 {
@@ -3148,19 +3149,14 @@ namespace Omnipotent.Services.Demiurge
             catch (Exception ex)
             {
                 // Mirror the computer-tool path: an opaque desktop failure is usually Docker being
-                // down — kick off self-healing and hand back an actionable message.
-                string? daemon = await Desktops!.ProbeDaemonAsync(ct);
+                // down — make sure its repair is under way and say where that stands.
+                string? daemon = await Desktops!.LookAtDockerAsync(ct);
                 if (daemon != null)
                 {
                     RuntimeState.RecordDependencyHealth(steward.StewardID, DesktopDependencyKey(actingAgentID),
                         false, "DockerDaemonUnavailable", daemon);
-                    _ = Task.Run(async () =>
-                    {
-                        try { await Desktops.TryBootstrapAsync(settings.DesktopImage); }
-                        catch (Exception bex) { _ = ServiceLogError(bex, "Demiurge: desktop self-heal (preflight) failed"); }
-                    });
                     return new CommanderToolResult(
-                        $"ensure_desktop_ready can't run: {daemon} Auto-setup has been kicked off (installing/starting Docker if possible — can take several minutes). Retry in ~5 minutes.") { Succeeded = false };
+                        $"ensure_desktop_ready can't run: {daemon} It is brought back without your help; try again after that time.") { Succeeded = false };
                 }
                 RuntimeState.RecordDependencyHealth(steward.StewardID, DesktopDependencyKey(actingAgentID),
                     false, ex.GetType().Name, ex.Message);
@@ -3428,26 +3424,14 @@ namespace Omnipotent.Services.Demiurge
                 }
                 catch { }
                 // The most common cause of a desktop-tool failure is that Docker isn't running —
-                // which otherwise surfaces as an opaque "The operation has timed out." Diagnose it,
-                // kick off dependency self-healing in the background (single-flight; installs/starts
-                // Docker and builds the image), and hand the agent an actionable message.
-                string? daemon = await Desktops!.ProbeDaemonAsync(ct);
+                // which otherwise surfaces as an opaque "The operation has timed out." Look, make sure its
+                // repair is under way, and tell the agent where that stands.
+                string? daemon = await Desktops!.LookAtDockerAsync(ct);
                 if (daemon != null)
                 {
-                    _ = Task.Run(async () =>
-                    {
-                        try
-                        {
-                            string? problem = await Desktops.TryBootstrapAsync(Settings.Get(steward.StewardID).DesktopImage);
-                            ServiceLog(problem == null
-                                ? "Demiurge: desktop layer self-healed — Docker up and image present."
-                                : $"Demiurge: desktop self-heal incomplete — {problem}");
-                        }
-                        catch (Exception bex) { _ = ServiceLogError(bex, "Demiurge: desktop self-heal failed"); }
-                    });
                     return new CommanderToolResult(
-                        $"{toolName} can't run: {daemon} Auto-setup has been kicked off (installing/starting Docker if possible — can take several minutes). " +
-                        "Continue only non-browser preparation/diagnostics and retry a computer_* tool in ~5 minutes. Do not replace the website task with hidden scripts.")
+                        $"{toolName} can't run: {daemon} It is brought back without your help. " +
+                        "Continue only non-browser preparation/diagnostics and retry a computer_* tool after that time. Do not replace the website task with hidden scripts.")
                     { Succeeded = false };
                 }
                 return new CommanderToolResult($"{toolName} failed: {ex.Message}") { Succeeded = false };
@@ -4353,6 +4337,7 @@ namespace Omnipotent.Services.Demiurge
                     }),
                 });
             };
+            manager.HostNotice = NotifyKlivesAsync;
             Desktops = manager;
 
             // Screen-diff hooks need the desktop subsystem; hand it to the adapter manager and
@@ -4377,26 +4362,27 @@ namespace Omnipotent.Services.Demiurge
                 }
                 catch (Exception ex) { _ = ServiceLogError(ex, "Demiurge: desktop idle setting unavailable; using the default"); }
 
-                // Self-heal the desktop layer at startup: if the Docker daemon is unreachable the
-                // bootstrapper installs/starts Docker Desktop itself (winget → launch → wait) and
-                // auto-builds the desktop image when missing — instead of leaving computer_* tools
-                // to fail with opaque timeouts until a human intervenes.
+                // Start or repair Docker right away, instead of leaving computer_* tools to fail with
+                // opaque timeouts until a human intervenes. This waits a bounded time; the repair goes
+                // on by itself after that.
+                string? problem = null;
                 try
                 {
-                    string? problem = await manager.TryBootstrapAsync(StewardSettings.Defaults.DesktopImage);
-                    if (problem != null)
-                        ServiceLog($"Demiurge: DESKTOP CONTAINERS NOT READY — {problem}");
-                    else
-                        ServiceLog("Demiurge: desktop layer ready (Docker daemon up, desktop image present).");
+                    problem = await manager.EnsureDockerAsync();
+                    ServiceLog(problem == null ? "Demiurge: Docker answers; agent computers can be used."
+                        : $"Demiurge: agent computers are not available yet — {problem}");
                 }
                 catch (Exception ex) { _ = ServiceLogError(ex, "Demiurge: desktop bootstrap failed"); }
 
                 if (manager.SupervisionStopped) return; // the service restarted meanwhile; its new manager does this
-                try { await manager.ReconcileAsync(); }
-                catch (Exception ex) { _ = ServiceLogError(ex, "Demiurge: container reconcile failed"); }
+                if (problem == null)
+                {
+                    try { await manager.ReconcileAsync(); }
+                    catch (Exception ex) { _ = ServiceLogError(ex, "Demiurge: container reconcile failed"); }
+                }
 
-                // From here on recovery and idle release are continuous, not left to the next
-                // agent that happens to trip over a dead daemon.
+                // From here on recovery, reattaching, the image and idle release are continuous, not left
+                // to the next agent that happens to trip over a dead daemon.
                 manager.StartSupervision();
             });
             // NOTE: the screen-stream WS route is registered in RegisterWebSocketRoutesAsync (at init,
