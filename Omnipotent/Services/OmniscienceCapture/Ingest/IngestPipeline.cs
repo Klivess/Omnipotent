@@ -39,72 +39,117 @@ namespace Omnipotent.Services.OmniscienceCapture.Ingest
         {
             if (string.IsNullOrEmpty(msg.PlatformMessageId)) return;
 
-            string compositeId = msg.Platform + ":" + msg.PlatformMessageId;
-            DateTime now = DateTime.UtcNow;
+            foreach (var stored in await StoreAsync(new[] { msg }, ct)) await FinishAsync(stored);
+        }
 
+        /// <summary>
+        /// <see cref="IngestAsync"/> for a page of history, in the order given, with one transaction for as many messages
+        /// as possible. A transaction ends at a message with files: they are downloaded before the next one is stored, so
+        /// a process that stops never leaves more than one stored message without its files. When a transaction fails,
+        /// its messages are stored one at a time: those before the one at fault are kept, and its error is thrown.
+        /// </summary>
+        public async Task IngestPageAsync(IReadOnlyList<HarvestedMessage> page, CancellationToken ct)
+        {
+            for (int from = 0, to; from < page.Count; from = to)
+            {
+                to = from + 1;
+                while (to < page.Count && page[to - 1].Attachments.Count == 0) to++;
+                var together = page.Skip(from).Take(to - from).ToList();
+                List<HarvestedMessage> stored;
+                try { stored = await StoreAsync(together, ct); }
+                catch (Exception) when (together.Count > 1 && !ct.IsCancellationRequested)
+                {
+                    foreach (var msg in together) await IngestAsync(msg, ct);
+                    continue;
+                }
+                foreach (var msg in stored) await FinishAsync(msg);
+            }
+        }
+
+        /// <summary>Stores the messages in one transaction, all or none, and returns those that were not stored already.</summary>
+        private async Task<List<HarvestedMessage>> StoreAsync(IReadOnlyList<HarvestedMessage> messages, CancellationToken ct)
+        {
+            DateTime now = DateTime.UtcNow;
+            var stored = new List<HarvestedMessage>();
             await db.WriteLock.WaitAsync(ct);
             try
             {
                 using var conn = db.Open();
                 using var tx = conn.BeginTransaction();
-
-                // Skip if already stored.
-                if (RowExists(conn, tx, "messages", "message_id", compositeId)) { tx.Rollback(); return; }
-
-                // 1. Author identity (auto-creates Person on first sight).
-                string authorIdentityId = UpsertIdentity(conn, tx, msg.Author, now);
-
-                // 2. Other participants (just identity rows; ignore failures silently).
-                foreach (var p in msg.Participants)
-                {
-                    if (string.IsNullOrEmpty(p.PlatformUserId)) continue;
-                    UpsertIdentity(conn, tx, p, now);
-                }
-
-                // 3. Conversation row.
-                string conversationId = UpsertConversation(conn, tx, msg, now);
-
-                // 4. Participant link.
-                using (var cmd = conn.CreateCommand())
-                {
-                    cmd.Transaction = tx;
-                    cmd.CommandText = "INSERT OR IGNORE INTO conversation_participants(conversation_id, identity_id) VALUES($c,$i)";
-                    cmd.Parameters.AddWithValue("$c", conversationId);
-                    cmd.Parameters.AddWithValue("$i", authorIdentityId);
-                    cmd.ExecuteNonQuery();
-                }
-
-                // 5. Insert message.
-                long sentAt = new DateTimeOffset(msg.SentAt).ToUnixTimeMilliseconds();
-                long capturedAt = new DateTimeOffset(now).ToUnixTimeMilliseconds();
-                using (var cmd = conn.CreateCommand())
-                {
-                    cmd.Transaction = tx;
-                    cmd.CommandText = @"INSERT INTO messages
-                        (message_id, platform, platform_message_id, conversation_id, author_identity_id,
-                         sent_at, edited_at, content, reply_to_message_id, language, raw_json, captured_at)
-                        VALUES($id,$p,$pmid,$c,$a,$sent,$edit,$content,$reply,$lang,$raw,$cap)";
-                    cmd.Parameters.AddWithValue("$id", compositeId);
-                    cmd.Parameters.AddWithValue("$p", msg.Platform);
-                    cmd.Parameters.AddWithValue("$pmid", msg.PlatformMessageId);
-                    cmd.Parameters.AddWithValue("$c", conversationId);
-                    cmd.Parameters.AddWithValue("$a", authorIdentityId);
-                    cmd.Parameters.AddWithValue("$sent", sentAt);
-                    cmd.Parameters.AddWithValue("$edit", msg.EditedAt.HasValue ? new DateTimeOffset(msg.EditedAt.Value).ToUnixTimeMilliseconds() : (object)DBNull.Value);
-                    cmd.Parameters.AddWithValue("$content", (object?)msg.Content ?? DBNull.Value);
-                    cmd.Parameters.AddWithValue("$reply", msg.ReplyToPlatformMessageId == null ? (object)DBNull.Value : (msg.Platform + ":" + msg.ReplyToPlatformMessageId));
-                    cmd.Parameters.AddWithValue("$lang", DBNull.Value); // filled by analytics module later
-                    cmd.Parameters.AddWithValue("$raw", (object?)msg.RawJson ?? DBNull.Value);
-                    cmd.Parameters.AddWithValue("$cap", capturedAt);
-                    cmd.ExecuteNonQuery();
-                }
-
-                tx.Commit();
+                var seen = new Dictionary<(string, string), (HarvestedIdentity Ident, string Id)>();
+                foreach (var msg in messages)
+                    if (StoreMessage(conn, tx, msg, now, seen)) stored.Add(msg);
+                if (stored.Count > 0) tx.Commit();
             }
             finally
             {
                 db.WriteLock.Release();
             }
+            return stored;
+        }
+
+        private bool StoreMessage(SqliteConnection conn, SqliteTransaction tx, HarvestedMessage msg, DateTime now,
+            Dictionary<(string, string), (HarvestedIdentity Ident, string Id)> seen)
+        {
+            if (string.IsNullOrEmpty(msg.PlatformMessageId)) return false;
+            string compositeId = msg.Platform + ":" + msg.PlatformMessageId;
+
+            // Skip if already stored.
+            if (RowExists(conn, tx, "messages", "message_id", compositeId)) return false;
+
+            // 1. Author identity (auto-creates Person on first sight).
+            string authorIdentityId = UpsertIdentity(conn, tx, msg.Author, now, seen);
+
+            // 2. Other participants (just identity rows; ignore failures silently).
+            foreach (var p in msg.Participants)
+            {
+                if (string.IsNullOrEmpty(p.PlatformUserId)) continue;
+                UpsertIdentity(conn, tx, p, now, seen);
+            }
+
+            // 3. Conversation row.
+            string conversationId = UpsertConversation(conn, tx, msg, now);
+
+            // 4. Participant link.
+            using (var cmd = conn.CreateCommand())
+            {
+                cmd.Transaction = tx;
+                cmd.CommandText = "INSERT OR IGNORE INTO conversation_participants(conversation_id, identity_id) VALUES($c,$i)";
+                cmd.Parameters.AddWithValue("$c", conversationId);
+                cmd.Parameters.AddWithValue("$i", authorIdentityId);
+                cmd.ExecuteNonQuery();
+            }
+
+            // 5. Insert message.
+            long sentAt = new DateTimeOffset(msg.SentAt).ToUnixTimeMilliseconds();
+            long capturedAt = new DateTimeOffset(now).ToUnixTimeMilliseconds();
+            using (var cmd = conn.CreateCommand())
+            {
+                cmd.Transaction = tx;
+                cmd.CommandText = @"INSERT INTO messages
+                    (message_id, platform, platform_message_id, conversation_id, author_identity_id,
+                     sent_at, edited_at, content, reply_to_message_id, language, raw_json, captured_at)
+                    VALUES($id,$p,$pmid,$c,$a,$sent,$edit,$content,$reply,$lang,$raw,$cap)";
+                cmd.Parameters.AddWithValue("$id", compositeId);
+                cmd.Parameters.AddWithValue("$p", msg.Platform);
+                cmd.Parameters.AddWithValue("$pmid", msg.PlatformMessageId);
+                cmd.Parameters.AddWithValue("$c", conversationId);
+                cmd.Parameters.AddWithValue("$a", authorIdentityId);
+                cmd.Parameters.AddWithValue("$sent", sentAt);
+                cmd.Parameters.AddWithValue("$edit", msg.EditedAt.HasValue ? new DateTimeOffset(msg.EditedAt.Value).ToUnixTimeMilliseconds() : (object)DBNull.Value);
+                cmd.Parameters.AddWithValue("$content", (object?)msg.Content ?? DBNull.Value);
+                cmd.Parameters.AddWithValue("$reply", msg.ReplyToPlatformMessageId == null ? (object)DBNull.Value : (msg.Platform + ":" + msg.ReplyToPlatformMessageId));
+                cmd.Parameters.AddWithValue("$lang", DBNull.Value); // filled by analytics module later
+                cmd.Parameters.AddWithValue("$raw", (object?)msg.RawJson ?? DBNull.Value);
+                cmd.Parameters.AddWithValue("$cap", capturedAt);
+                cmd.ExecuteNonQuery();
+            }
+            return true;
+        }
+
+        private async Task FinishAsync(HarvestedMessage msg)
+        {
+            string compositeId = msg.Platform + ":" + msg.PlatformMessageId;
 
             // 6. Attachments (downloaded outside the write lock; their DB rows are written under it). Not cancelled:
             // the message is stored, so it is never ingested again and a file skipped now would be lost.
@@ -116,6 +161,21 @@ namespace Omnipotent.Services.OmniscienceCapture.Ingest
 
             try { OnMessagePersisted?.Invoke(msg); } catch { }
         }
+
+        // Once per transaction for as long as the same details arrive: writing them again would change nothing.
+        private string UpsertIdentity(SqliteConnection conn, SqliteTransaction tx, HarvestedIdentity ident, DateTime now,
+            Dictionary<(string, string), (HarvestedIdentity Ident, string Id)> seen)
+        {
+            var key = (ident.Platform, ident.PlatformUserId);
+            if (seen.TryGetValue(key, out var last) && SameDetails(last.Ident, ident)) return last.Id;
+            string id = UpsertIdentity(conn, tx, ident, now);
+            seen[key] = (ident, id);
+            return id;
+        }
+
+        private static bool SameDetails(HarvestedIdentity a, HarvestedIdentity b) =>
+            ReferenceEquals(a, b) || (a.Username == b.Username && a.DisplayName == b.DisplayName && a.Bio == b.Bio
+                && (a.AltNames ?? new()).SequenceEqual(b.AltNames ?? new()));
 
         // ── Identity / person upsert ──
         // Returns identity_id for (platform, platform_user_id), creating the row and a backing Person if absent.

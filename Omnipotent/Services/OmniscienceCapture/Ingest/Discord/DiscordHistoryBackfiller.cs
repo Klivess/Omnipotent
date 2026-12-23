@@ -4,6 +4,7 @@ using Omnipotent.Services.OmniscienceCapture.Domain;
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.ExceptionServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Data.Sqlite;
@@ -240,20 +241,27 @@ namespace Omnipotent.Services.OmniscienceCapture.Ingest.Discord
             var ordered = page.OfType<JObject>()
                 .Where(m => !string.IsNullOrEmpty(m.Value<string>("id")))
                 .OrderBy(m => m.Value<string>("id")!, Comparer<string>.Create(CompareSnowflakes));
-            foreach (var m in ordered)
+            var messages = new List<HarvestedMessage>(page.Count);
+            ExceptionDispatchInfo? unreadable = null;
+            try
             {
-                var hm = DiscordNormaliser.MessageFromJson(m, c.GuildId, c.GuildName, convKind, title);
-
                 // Group DM recipients are part of the channel object: stamp them as participants
                 // so social graph captures them even from messages that never mention them.
-                if (convKind != "guild_channel" && c.Channel["recipients"] is JArray recArr)
+                var recipients = convKind != "guild_channel" && c.Channel["recipients"] is JArray recArr
+                    ? recArr.OfType<JObject>().Select(r => DiscordNormaliser.IdentityFromJson(r)).ToList()
+                    : new List<HarvestedIdentity>();
+                foreach (var m in ordered)
                 {
-                    foreach (var r in recArr.OfType<JObject>())
-                        hm.Participants.Add(DiscordNormaliser.IdentityFromJson(r));
+                    var hm = DiscordNormaliser.MessageFromJson(m, c.GuildId, c.GuildName, convKind, title);
+                    hm.Participants.AddRange(recipients);
+                    messages.Add(hm);
                 }
-
-                await pipeline.IngestAsync(hm, ct);
             }
+            catch (Exception ex) { unreadable = ExceptionDispatchInfo.Capture(ex); }
+
+            // What came before a message that cannot be read is stored all the same.
+            await pipeline.IngestPageAsync(messages, ct);
+            unreadable?.Throw();
         }
 
         private static string? NewestId(JArray page) =>
