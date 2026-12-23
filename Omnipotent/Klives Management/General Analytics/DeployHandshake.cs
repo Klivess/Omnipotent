@@ -70,6 +70,23 @@ namespace Omnipotent.Klives_Management.General_Analytics
         internal static OmniService[] ServicesToStop(IEnumerable<OmniService> services, OmniService owner) =>
             services.Where(s => s != null && !ReferenceEquals(s, owner) && s is not KliveGames).ToArray();
 
+        /// <summary>
+        /// Stops the services, then closes the model ledger. The script ends this process with taskkill /F,
+        /// which skips the ProcessExit handler that closes the ledger in any other stop, so calls still running
+        /// were in no row and no budget. Closing takes at most ten seconds more, which together with
+        /// <see cref="ServiceStopTimeout"/> stays within the 120 the script waits.
+        /// </summary>
+        internal static async Task<List<string>> StopForDeployAsync(OmniService[] services)
+        {
+            // The model ledger and the request log also record what the other services do while stopping.
+            var unfinished = await GracefulShutdown.StopAllAsync(services, ServiceStopTimeout, last: s => s is KliveLLM or OmniDefence);
+            foreach (var llm in services.OfType<KliveLLM>())
+            {
+                try { await llm.CloseLedgerAsync(); } catch { }
+            }
+            return unfinished;
+        }
+
         public static string? StateDirectory()
         {
             try
@@ -154,10 +171,7 @@ namespace Omnipotent.Klives_Management.General_Analytics
                         string commit = string.Empty;
                         try { commit = File.ReadAllText(requestPath).Trim(); File.Delete(requestPath); } catch { }
                         await owner.ServiceLog($"Deploy{(commit.Length > 0 ? " of " + commit : "")} asked for a clean stop: stopping the services so their pending writes are saved.");
-                        // The model ledger and the request log also record what the other services do while stopping.
-                        var unfinished = await GracefulShutdown.StopAllAsync(
-                            ServicesToStop(owner.GetActiveServices().ToArray(), owner), ServiceStopTimeout,
-                            last: s => s is KliveLLM or OmniDefence);
+                        var unfinished = await StopForDeployAsync(ServicesToStop(owner.GetActiveServices().ToArray(), owner));
                         string summary = unfinished.Count == 0
                             ? "all stopped"
                             : "still stopping: " + string.Join(", ", unfinished);

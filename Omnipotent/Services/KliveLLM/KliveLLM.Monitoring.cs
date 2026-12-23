@@ -146,6 +146,16 @@ public partial class KliveLLM
         }
     }
 
+    /// <summary>For the end of the process only, once the other services have stopped: books the calls still running
+    /// and writes everything outstanding. A restart of this service alone keeps its ledger (see
+    /// <see cref="StartLedger"/>), so this is not a quit handler. ProcessExit may close it again: nothing is booked twice.</summary>
+    internal async Task CloseLedgerAsync()
+    {
+        // The probes and the history import would go on feeding a closed ledger.
+        try { monitorStop?.Cancel(); } catch { }
+        if (Ledger is { } ledger) await ledger.DisposeAsync();
+    }
+
     /// <summary>Reads the last days' calls back into <see cref="PrefixSurvival"/>, so a restart does not forget how long
     /// each router keeps a prefix. Off the request path, and bounded: at most 12,000 calls of two weeks.</summary>
     internal void SeedPrefixSurvival(LlmTelemetryDb db)
