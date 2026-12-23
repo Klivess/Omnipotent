@@ -203,6 +203,7 @@ namespace Omnipotent.Data_Handling
             public static string DemiurgeObservablesDirectory => $"{DemiurgeDirectory}/Observables";
             public static string DemiurgeCouncilsDirectory => $"{DemiurgeDirectory}/Councils";
             public static string DemiurgeGrandPlansDirectory => $"{DemiurgeDirectory}/GrandPlans";
+            public static string DemiurgeStoriesDirectory => $"{DemiurgeDirectory}/Stories";
             public static string DemiurgeMemoryDirectory => $"{DemiurgeDirectory}/Memory";
 
             //KAPI Reachability Monitor

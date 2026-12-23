@@ -1370,6 +1370,17 @@ namespace Omnipotent.Services.Demiurge
                 catch (Exception ex) { await Err(req, ex); }
             }, HttpMethod.Get, DemiurgePerms.DetailsRead);
 
+            // ── Story: achieved, happening now, strategy, and the dated road ahead ──
+            await parent.RegisterHttpRouteAsync("/demiurge/story", async req =>
+            {
+                try
+                {
+                    if (!RequireSteward(req, out var steward)) return;
+                    await req.ReturnResponse(Json(parent.Story.Get(steward!)));
+                }
+                catch (Exception ex) { await Err(req, ex); }
+            }, HttpMethod.Get, DemiurgePerms.DetailsRead);
+
             // ── Grand Plan (the approved strategic north star + version history) ──
             await parent.RegisterHttpRouteAsync("/demiurge/grandplan", async req =>
             {

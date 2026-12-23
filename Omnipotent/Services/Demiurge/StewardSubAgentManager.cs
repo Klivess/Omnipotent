@@ -238,6 +238,12 @@ namespace Omnipotent.Services.Demiurge
             lock (LockFor(stewardID)) return LoadLocked(stewardID).Where(a => !a.Retired).Select(Copy).ToList();
         }
 
+        /// <summary>Every agent this Steward ever had, for naming who did past work.</summary>
+        public List<StewardAgentRecord> ListAll(string stewardID)
+        {
+            lock (LockFor(stewardID)) return LoadLocked(stewardID).Select(Copy).ToList();
+        }
+
         public bool UpdateWorkState(string stewardID, string agentID, StewardAgentWorkStatus status,
             string? lastReport = null, IEnumerable<string>? deliverablePaths = null)
         {

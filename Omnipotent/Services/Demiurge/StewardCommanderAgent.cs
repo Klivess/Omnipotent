@@ -265,6 +265,24 @@ Token budget: ${steward.TokenBudgetUsd:0.##}. Real-money budget: ${steward.Money
                         rationale = Str("Why this is the most meaningful goal result, 1–300 characters."),
                     }, "name", "direction", "rationale")),
 
+                Tool("update_story", "Commander only: the words Klives reads first when he opens this Steward. Write for someone who has not followed the work: plain names, no internal references, no tool or agent names. Update the summary when the situation really changes, not every wake.",
+                    Obj(new {
+                        summary = Str("One or two plain sentences: where things stand and what comes next, up to 280 characters. E.g. 'The shop is open and selling about nine items a day. It is filling the shelves before paying for ads.'"),
+                        strategy = Arr(Obj(new {
+                            title = Str("The move, e.g. 'Fill the shop first'. Up to 80 characters."),
+                            why = Str("Why this is the bet, up to 240 characters."),
+                        }, "title", "why"), "The 1–4 moves you are betting on, in order. Replaces the previous list."),
+                        resultTarget = Num("The value your primary result has to reach, e.g. 50 for 50 listings. Choose the primary result first."),
+                    }, Array.Empty<string>())),
+
+                Tool("showcase_result", "Show Klives a finished result: something that now exists and that he could look at (a page, design, video, document, release, sale). Its picture is kept for good. Use it once per real result, never for activity or plans. The same title replaces the earlier entry.",
+                    Obj(new {
+                        title = Str("What it is, in plain words, up to 80 characters."),
+                        detail = Str("Optional: why it matters, up to 240 characters."),
+                        path = Str("Optional Steward file: an image (png, jpg, webp, gif) becomes the picture; any other file is linked."),
+                        useScreen = new { type = "boolean", description = "Use your latest desktop screenshot as the picture. Only when the screen shows the result itself and no passwords, keys or personal details." },
+                    }, "title")),
+
                 Tool("update_steward", "Rename this Steward and/or revise its description (its stated goal — your north star, shown to Klives and used to seed every wake). Provide 'name', 'description', or both; omit either to leave it unchanged. Use it to keep the Steward's identity accurate as its scope sharpens. A name change also renames the Discord channel; a goal change reshapes your context, so make it deliberate — it shows on Klives' timeline.",
                     Obj(new
                     {

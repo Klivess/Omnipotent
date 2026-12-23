@@ -16,7 +16,7 @@ namespace Omnipotent.Services.Demiurge
     /// whose raw bytes are still kept; one record per line, a later line for the same artifact wins) +
     /// &lt;stewardID&gt;.degraded.jsonl (records retention has degraded to their description). A Save
     /// appends one line instead of rewriting the whole index, and the live index only ever holds the
-    /// last 48h. A pre-2026-12 &lt;stewardID&gt;.index.json is migrated on first load and kept as .bak.
+    /// last 48h plus the pictures kept as results. A pre-2026-12 &lt;stewardID&gt;.index.json is migrated on first load and kept as .bak.
     /// </summary>
     public class StewardArtifactStore
     {
@@ -47,6 +47,8 @@ namespace Omnipotent.Services.Demiurge
             public DateTime CapturedAt { get; set; } = DateTime.UtcNow;
             /// <summary>True once the raw binary has been deleted by retention; only the description remains.</summary>
             public bool Degraded { get; set; }
+            /// <summary>Shown to Klives as a result: retention never deletes its bytes.</summary>
+            public bool Kept { get; set; }
             public ArtifactLifecycleState State { get; set; } = ArtifactLifecycleState.Captured;
             public long SizeBytes { get; set; }
             public string Sha256 { get; set; } = "";
@@ -179,6 +181,57 @@ namespace Omnipotent.Services.Demiurge
                     ?? FindDegradedLocked(stewardID, artifactID);
         }
 
+        public const int MaxKeptPerSteward = 1000;
+
+        /// <summary>Exempts one binary from retention for good. False when its bytes are already gone.</summary>
+        public bool Keep(string stewardID, string artifactID)
+        {
+            if (string.IsNullOrWhiteSpace(artifactID)) return false;
+            lock (LockFor(stewardID))
+            {
+                var index = LoadLocked(stewardID);
+                int at = index.Records.FindIndex(a => a.ArtifactID == artifactID);
+                if (at < 0 || !File.Exists(BlobPath(index.Records[at]))) return false;
+                if (index.Records[at].Kept) return true;
+                // Full: the oldest kept picture goes back to normal retention.
+                if (index.Records.Count(a => a.Kept) >= MaxKeptPerSteward)
+                {
+                    int oldest = index.Records.FindIndex(a => a.Kept);
+                    var released = index.Records[oldest].Copy();
+                    released.Kept = false;
+                    AppendLocked(stewardID, index, released);
+                    index.Records[oldest] = released;
+                }
+                var record = index.Records[at].Copy();
+                record.Kept = true;
+                AppendLocked(stewardID, index, record);
+                index.Records[at] = record;
+                return true;
+            }
+        }
+
+        /// <summary>Whether this is a picture that can still be loaded.</summary>
+        public bool HasBytes(string stewardID, string artifactID)
+        {
+            lock (LockFor(stewardID))
+            {
+                var record = LoadLocked(stewardID).Records.FirstOrDefault(a => a.ArtifactID == artifactID);
+                return record != null && IsImage(record) && File.Exists(BlobPath(record));
+            }
+        }
+
+        /// <summary>The newest desktop screenshot still held (files carry a name), optionally one agent's and no older than a time.</summary>
+        public ArtifactRecord? LatestScreenshot(string stewardID, string? agentID = null, DateTime? notBefore = null)
+        {
+            lock (LockFor(stewardID))
+                return LoadLocked(stewardID).Records.AsEnumerable().Reverse()
+                    .FirstOrDefault(a => IsImage(a) && string.IsNullOrEmpty(a.FileName) && a.State != ArtifactLifecycleState.Rejected
+                        && (agentID == null || string.Equals(a.AgentID, agentID, StringComparison.OrdinalIgnoreCase))
+                        && (notBefore == null || a.CapturedAt >= notBefore) && File.Exists(BlobPath(a)))?.Copy();
+        }
+
+        private static bool IsImage(ArtifactRecord a) => a.ContentType.StartsWith("image/", StringComparison.OrdinalIgnoreCase);
+
         /// <summary>Raw bytes, or null if unknown / already degraded past 48h.</summary>
         public byte[]? GetBytes(string stewardID, string artifactID)
         {
@@ -204,7 +257,7 @@ namespace Omnipotent.Services.Demiurge
         }
 
         /// <summary>
-        /// Retention sweep: deletes raw binaries older than 48h and moves their records, marked Degraded,
+        /// Retention sweep: deletes raw binaries older than 48h, except kept ones, and moves their records, marked Degraded,
         /// to the degraded file. The capture-time description stays — the timeline's drill-down degrades
         /// gracefully instead of 404ing (§11's accepted trade-off: no video ground truth past 48h). A blob
         /// that cannot be deleted now (served, or held by AV) keeps its live record for the next sweep.
@@ -232,7 +285,7 @@ namespace Omnipotent.Services.Demiurge
                         continue;
                     }
                     var expired = new List<ArtifactRecord>();
-                    foreach (var a in index.Records.Where(a => DateTime.UtcNow - a.CapturedAt > RawRetention))
+                    foreach (var a in index.Records.Where(a => !a.Kept && DateTime.UtcNow - a.CapturedAt > RawRetention))
                     {
                         try
                         {

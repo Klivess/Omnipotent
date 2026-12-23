@@ -1531,6 +1531,21 @@ CREATE INDEX IF NOT EXISTS idx_upload_items_session ON upload_items(session_id,p
         return connection;
     }
 
+    /// <summary>The files marked important, newest first, without loading every other entry.</summary>
+    public List<StewardFileEntry> ListImportantFiles(string stewardID, int limit = 100)
+    {
+        ValidateStewardID(stewardID);
+        using var connection = OpenConnection();
+        using var command = connection.CreateCommand();
+        command.CommandText = SelectEntrySql + " WHERE steward_id=$steward AND important=1 ORDER BY created_utc DESC";
+        command.Parameters.AddWithValue("$steward", stewardID);
+        using var reader = command.ExecuteReader();
+        var entries = new List<StewardFileEntry>();
+        while (entries.Count < limit && reader.Read())
+            if (ReadEntry(reader) is { Kind: StewardFileKind.File } entry) entries.Add(entry);
+        return entries;
+    }
+
     private List<StewardFileEntry> LoadEntries(string stewardID)
     {
         using var connection = OpenConnection();

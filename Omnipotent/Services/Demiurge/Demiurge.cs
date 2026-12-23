@@ -124,6 +124,9 @@ namespace Omnipotent.Services.Demiurge
         public StewardCostSimulatorService CostSimulator { get; private set; } = null!;
         public StewardCostSimulatorMaterializer CostSimulatorSnapshots { get; private set; } = null!;
         public StewardListMaterializer ListSnapshots { get; private set; } = null!;
+        public StewardStoryStore Stories { get; private set; } = null!;
+        /// <summary>What each Steward has done, is doing and plans, joined for the command center.</summary>
+        public StewardStoryService Story { get; private set; } = null!;
         public StewardOverviewService Overview { get; private set; } = null!;
         public StewardOverviewMaterializer OverviewSnapshots { get; private set; } = null!;
         /// <summary>Versioned Grand Plan — the strategic north star Klives approves before work begins.</summary>
@@ -409,9 +412,15 @@ namespace Omnipotent.Services.Demiurge
                 KeepParsedEnabled = await SwitchIsOnAsync("Demiurge_ObservablesKeepParsedEnabled"),
             };
             Playbooks = new StewardSitePlaybookStore();
+            Stories = new StewardStoryStore(msg => ServiceLog(msg));
+            Story = new StewardStoryService(this);
+            EventLog.EventAppended += Story.OnEvent;
             // Live observable values render into every wake seed, so agents always see the
             // dashboard exactly as Klives does.
-            WakeCycle.DescribeObservables = pid => Observables.DescribeAll(pid);
+            // The story leads: this block is cut to a budget, and a long dashboard must not push it out.
+            WakeCycle.DescribeObservables = pid =>
+                (Store.GetSteward(pid) is { } steward ? StewardStoryService.DescribeForPrompt(Stories.Get(pid), steward) + "\n" : "")
+                + Observables.DescribeAll(pid);
             // Shared account registry (global across all Stewards + KliveAgent): surface known
             // accounts at every wake so agents reuse them instead of creating duplicates.
             WakeCycle.DescribeAccounts = pid => GetAccountRegistry()?.DescribeForPrompt("steward:" + pid, DemiurgeContextBudget.AccountsBudget) ?? "";
@@ -2597,6 +2606,8 @@ namespace Omnipotent.Services.Demiurge
                 Artifacts = Artifacts,
                 Files = Files,
                 Observables = Observables,
+                Stories = Stories,
+                StoryChanged = id => Story?.Forget(id),
                 RuntimeState = RuntimeState,
                 ApprovalDedupe = Settings.Get(steward.StewardID).ApprovalDedupe,
                 PlanApprovalRequired = Settings.Get(steward.StewardID).PlanApprovalRequired,

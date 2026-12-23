@@ -77,11 +77,13 @@ public static class StewardToolFacade
             }),
 
         ("observable",
-            "Maintain the Observables dashboard — the live named values shown to Klives at the top of this Steward's page. Every change is timestamped into a bounded history so he sees trends.",
+            "Maintain the Observables dashboard — the live named values shown to Klives at the top of this Steward's page. Every change is timestamped into a bounded history so he sees trends. op:story keeps the plain summary and strategy he reads first; op:showcase shows him a finished result with its picture.",
             new[]
             {
                 ("list", "list_observables"),
                 ("select_result", "select_primary_result"),
+                ("story", "update_story"),
+                ("showcase", "showcase_result"),
                 ("*", "update_observable"),
             }),
 
