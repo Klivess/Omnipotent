@@ -149,15 +149,16 @@ namespace Omnipotent.Services.OmniBlox.Assets
 
         private static InvalidOperationException NotOpen() => new("The asset library is not open.");
 
-        // The studio overview reads these counts on every poll: three full scans of the assets table
-        // under the library lock, which harvests and labelling hold too. They are kept until a write
-        // that can move them (statsVersion, bumped under the lock), and while a harvest holds the lock
-        // the last copy is shown rather than waited for.
+        // The studio overview reads these counts on every poll. They are kept until a write that can move
+        // them (statsVersion, bumped after the commit). They were counted under the library lock until Dec 2026,
+        // so the harvester's writes waited for every count; now one reader counts at a time on a read
+        // connection (countGate), and while it does the others are shown the last copy.
+        private readonly object countGate = new();
         private sealed record StatsSnapshot(long Version, LibraryStats Stats);
         private volatile StatsSnapshot? statsCache;
         private long statsVersion;
 
-        // How long a reader of the counts waits for the lock. Before there were cached counts the first reader
+        // How long a reader of the counts waits for another's count. Before there were cached counts the first reader
         // after a start waited without limit: the studio overview's first poll queued behind a cold scan or an
         // Assets page load for 4 to 19 minutes (11 Nov 2026), and every later poll piled up behind it.
         internal static readonly TimeSpan StatsWaitCached = TimeSpan.FromMilliseconds(100);
@@ -335,6 +336,9 @@ CREATE VIRTUAL TABLE IF NOT EXISTS assets_fts USING fts5(asset_id UNINDEXED, nam
                 ("ix_assets_recency", $"CREATE INDEX ix_assets_recency ON assets({RecencyExpr})"),
                 ("ix_assets_status_recency", $"CREATE INDEX ix_assets_status_recency ON assets(status, {RecencyExpr})"),
                 ("ix_assets_counts", "CREATE INDEX ix_assets_counts ON assets(status, placeable, category)"),
+                // Holds only the rows the download step takes. SQLite uses it only for a query with the same condition, word
+                // for word; its columns are the condition's, or the planner prefers an index on status alone and looks up every row.
+                ("ix_assets_downloadable", $"CREATE INDEX ix_assets_downloadable ON assets(status, attempts, triangles, script_count) WHERE {DownloadableWhere}"),
             };
             var missing = wanted.Where(w => !HasIndex(conn, w.Name)).ToList();
             if (missing.Count == 0) return;
@@ -475,8 +479,10 @@ ON CONFLICT(asset_id) DO UPDATE SET up_votes = excluded.up_votes, down_votes = e
         public List<AssetRecord> NextForDownload(int limit) => Read(conn =>
         {
             using var cmd = conn.CreateCommand();
+            // The index is named because rows that rank the same come out in its order, and SQLite would now pick
+            // ix_assets_downloadable, which holds them in another.
             cmd.CommandText = $@"
-SELECT * FROM assets
+SELECT * FROM assets INDEXED BY ix_assets_counts
 WHERE {DownloadableWhere}
 ORDER BY priority DESC,
   (CASE WHEN has_scripts = 0 THEN 2 ELSE 0 END) + creator_verified + (CASE WHEN up_percent >= 80 AND up_votes >= 5 THEN 1 ELSE 0 END) DESC,
@@ -789,31 +795,47 @@ FROM assets_fts JOIN assets a ON a.asset_id = assets_fts.asset_id WHERE assets_f
             bool taken = false;
             try
             {
-                Monitor.TryEnter(sync, cached != null ? StatsWaitCached : StatsWaitCold, ref taken);
-                // Another reader or a harvest holds the library: show the last counts, or say they are coming.
-                if (!taken) return cached?.Stats ?? new LibraryStats { Counting = true };
-                // Writers bump the version under this lock, so it matches exactly what is read here.
-                var fresh = new StatsSnapshot(Interlocked.Read(ref statsVersion), ComputeStatsLocked());
-                statsCache = fresh;
-                return fresh.Stats;
+                Monitor.TryEnter(countGate, cached != null ? StatsWaitCached : StatsWaitCold, ref taken);
+                // Another reader is counting: show the last counts, or say they are coming.
+                if (!taken) return statsCache?.Stats ?? new LibraryStats { Counting = true };
+                cached = statsCache; // the count waited for may be all that was needed
+                if (cached != null && cached.Version == Interlocked.Read(ref statsVersion)) return cached.Stats;
+                return Count().Stats;
             }
             finally
             {
-                if (taken) Monitor.Exit(sync);
+                if (taken) Monitor.Exit(countGate);
             }
         }
 
-        private LibraryStats ComputeStatsLocked()
+        /// <summary>
+        /// Counts on a connection of its own and keeps the result; call it holding countGate. The version is read before
+        /// the count starts: writers bump it after their commit, so the counts hold at least every write up to it, and
+        /// one that lands meanwhile leaves them behind the version, to be counted again by the next reader.
+        /// </summary>
+        private StatsSnapshot Count()
+        {
+            long version = Interlocked.Read(ref statsVersion);
+            var fresh = new StatsSnapshot(version, Read(ComputeStats));
+            statsCache = fresh;
+            return fresh;
+        }
+
+        private static LibraryStats ComputeStats(SqliteConnection conn)
         {
             var stats = new LibraryStats();
-            using (var cmd = Db.CreateCommand())
+            // One read transaction, so every figure is of the same moment. Deferred: this connection cannot write.
+            using var tx = conn.BeginTransaction(deferred: true);
+            using (var cmd = conn.CreateCommand())
             {
+                cmd.Transaction = tx;
                 cmd.CommandText = "SELECT status, COUNT(*) FROM assets GROUP BY status";
                 using var r = cmd.ExecuteReader();
                 while (r.Read()) stats.ByStatus[r.GetString(0)] = r.GetInt64(1);
             }
-            using (var cmd = Db.CreateCommand())
+            using (var cmd = conn.CreateCommand())
             {
+                cmd.Transaction = tx;
                 cmd.CommandText = "SELECT COUNT(*), SUM(placeable) FROM assets";
                 using var r = cmd.ExecuteReader();
                 if (r.Read())
@@ -822,19 +844,22 @@ FROM assets_fts JOIN assets a ON a.asset_id = assets_fts.asset_id WHERE assets_f
                     stats.Placeable = r.IsDBNull(1) ? 0 : r.GetInt64(1);
                 }
             }
-            using (var cmd = Db.CreateCommand())
+            using (var cmd = conn.CreateCommand())
             {
+                cmd.Transaction = tx;
                 cmd.CommandText = "SELECT category, COUNT(*) FROM assets WHERE status = 'labeled' AND category <> '' GROUP BY category ORDER BY COUNT(*) DESC LIMIT 12";
                 using var r = cmd.ExecuteReader();
                 while (r.Read()) stats.TopCategories.Add(new CategoryCount(r.GetString(0), r.GetInt64(1)));
             }
-            using (var cmd = Db.CreateCommand())
+            using (var cmd = conn.CreateCommand())
             {
+                cmd.Transaction = tx;
                 cmd.CommandText = $"SELECT COUNT(*) FROM assets WHERE {DownloadableWhere}";
                 stats.Downloadable = Convert.ToInt64(cmd.ExecuteScalar() ?? 0L, CultureInfo.InvariantCulture);
             }
-            using (var cmd = Db.CreateCommand())
+            using (var cmd = conn.CreateCommand())
             {
+                cmd.Transaction = tx;
                 cmd.CommandText = $"SELECT MAX({RecencyExpr}) FROM assets";
                 stats.NewestUtc = ParseIso(cmd.ExecuteScalar() as string);
             }
@@ -845,10 +870,9 @@ FROM assets_fts JOIN assets a ON a.asset_id = assets_fts.asset_id WHERE assets_f
         public void WarmStats()
         {
             if (statsCache != null) return;
-            lock (sync)
+            lock (countGate)
             {
-                if (statsCache != null) return;
-                statsCache = new StatsSnapshot(Interlocked.Read(ref statsVersion), ComputeStatsLocked());
+                if (statsCache == null) Count();
             }
         }
 
@@ -874,6 +898,7 @@ FROM assets_fts JOIN assets a ON a.asset_id = assets_fts.asset_id WHERE assets_f
                     "SELECT status, COUNT(*) FROM assets GROUP BY status",
                     "SELECT COUNT(*), SUM(placeable) FROM assets",
                     "SELECT category, COUNT(*) FROM assets WHERE status = 'labeled' AND category <> '' GROUP BY category ORDER BY COUNT(*) DESC LIMIT 12",
+                    $"SELECT COUNT(*) FROM assets WHERE {DownloadableWhere}",
                     $"SELECT MAX({RecencyExpr}) FROM assets",
                 })
                 {
@@ -897,6 +922,12 @@ FROM assets_fts JOIN assets a ON a.asset_id = assets_fts.asset_id WHERE assets_f
         internal void HoldLockFor(Action work)
         {
             lock (sync) work();
+        }
+
+        /// <summary>Runs <paramref name="work"/> as if it were a count in progress (tests stand in for a slow one).</summary>
+        internal void HoldCountsFor(Action work)
+        {
+            lock (countGate) work();
         }
 
         // ─────────────── helpers ───────────────

@@ -188,6 +188,7 @@ VALUES ($id, $name, $desc, $status, $attempts, $placeable, $tri, $scripts, $hasS
             output.WriteLine(plans);
             foreach (string line in plans.Split('\n').Where(l => l.Contains("assets")))
                 Assert.Contains("INDEX", line);
+            Assert.Contains("COVERING INDEX ix_assets_downloadable", plans);
             var stats = fixture.Library.Stats();
             Assert.False(stats.Counting);
             Assert.Equal(LiveSizedLibrary.Total, stats.Total);
@@ -197,9 +198,9 @@ VALUES ($id, $name, $desc, $status, $attempts, $placeable, $tri, $scripts, $hasS
         }
 
         [Fact]
-        public void ACountsReader_NeverWaitsLongOnABusyLibrary()
+        public void ACountsReader_NeverWaitsLongOnAnothersCount()
         {
-            // A fresh library has no cached counts: its first reader used to wait as long as the lock was held.
+            // A fresh library has no cached counts: its first reader used to wait as long as the count took.
             using var dir = new TempDir();
             var library = new AssetLibrary(dir.Path);
             try
@@ -207,7 +208,7 @@ VALUES ($id, $name, $desc, $status, $attempts, $placeable, $tri, $scripts, $hasS
                 library.Open();
                 using var holding = new ManualResetEventSlim();
                 using var release = new ManualResetEventSlim();
-                var holder = Task.Run(() => library.HoldLockFor(() => { holding.Set(); release.Wait(TimeSpan.FromSeconds(30)); }));
+                var holder = Task.Run(() => library.HoldCountsFor(() => { holding.Set(); release.Wait(TimeSpan.FromSeconds(30)); }));
                 Assert.True(holding.Wait(TimeSpan.FromSeconds(10)));
 
                 var timer = Stopwatch.StartNew();
@@ -218,8 +219,135 @@ VALUES ($id, $name, $desc, $status, $attempts, $placeable, $tri, $scripts, $hasS
 
                 Assert.True(stats.Counting);
                 Assert.True(timer.Elapsed < AssetLibrary.StatsWaitCold + TimeSpan.FromSeconds(3), $"waited {timer.Elapsed}");
-                // Once the lock is free the real counts come back.
+                // Once that count is over the real ones come back.
                 Assert.False(library.Stats().Counting);
+            }
+            finally { library.Dispose(); TestSqlitePools.ClearUnder(dir.Path); }
+        }
+
+        private static CreatorStoreAsset Found(long id, long triangles = 900) => new() { AssetId = id, Name = "crate " + id, AssetTypeId = 10, Triangles = triangles };
+
+        [Fact]
+        public void TheCounts_DoNotNeedTheLibraryLock_AndShowEveryWriteAtOnce()
+        {
+            using var dir = new TempDir();
+            var library = new AssetLibrary(dir.Path);
+            try
+            {
+                Assert.Throws<InvalidOperationException>(() => library.Stats());
+                library.Open();
+                Assert.Equal(0, library.Stats().Total);
+                for (int i = 1; i <= 10; i++)
+                {
+                    library.UpsertDiscovered(new[] { Found(i) }, "crate", 0, DateTime.UtcNow);
+                    Assert.Equal(((long)i, 1L), (library.Stats().Total, library.Stats().Downloadable));
+                    library.SaveThumbnail(i, new byte[] { 137, 80, 78, 71 });
+                    Assert.Equal(1, library.Stats().ByStatus[AssetStatus.Previewed]);
+                    library.MarkRejected(i, "a test");
+                    Assert.Equal(i, library.Stats().ByStatus[AssetStatus.Rejected]);
+                    Assert.Equal(0, library.Stats().Downloadable);
+                }
+                library.SaveLabel(1, new AssetLabel { What = "a crate", Category = "prop", Style = "low-poly", Quality = 7 }, DateTime.UtcNow, AssetLabeler.ScaleVersion);
+                Assert.Equal(new CategoryCount("prop", 1), Assert.Single(library.Stats().TopCategories));
+
+                // A stale copy, and something long holding the library: the counts are still made.
+                library.UpsertDiscovered(new[] { Found(11) }, "crate", 0, DateTime.UtcNow);
+                using var holding = new ManualResetEventSlim();
+                using var release = new ManualResetEventSlim();
+                var holder = Task.Run(() => library.HoldLockFor(() => { holding.Set(); release.Wait(TimeSpan.FromSeconds(60)); }));
+                Assert.True(holding.Wait(TimeSpan.FromSeconds(10)));
+                try
+                {
+                    var read = Task.Run(() => library.Stats());
+                    Assert.True(read.Wait(TimeSpan.FromSeconds(30)), "the counts waited for the library's lock");
+                    Assert.Equal(11, read.Result.Total);
+                }
+                finally
+                {
+                    release.Set();
+                    holder.Wait(TimeSpan.FromSeconds(10));
+                }
+            }
+            finally { library.Dispose(); TestSqlitePools.ClearUnder(dir.Path); }
+
+            // After a restart they are counted from the file.
+            using var again = new AssetLibrary(dir.Path);
+            again.Open();
+            again.WarmStats();
+            Assert.Equal((11L, 1L), (again.Stats().Total, again.Stats().Downloadable));
+        }
+
+        [Fact]
+        public void AWrite_DoesNotWaitForACount_AndTheLastCountsAreShownMeanwhile()
+        {
+            using var dir = new TempDir();
+            var library = new AssetLibrary(dir.Path);
+            try
+            {
+                library.Open();
+                library.UpsertDiscovered(new[] { Found(1) }, "crate", 0, DateTime.UtcNow);
+                Assert.Equal(1, library.Stats().Total);
+                library.HoldCountsFor(() =>
+                {
+                    var others = Task.Run(() =>
+                    {
+                        library.UpsertDiscovered(new[] { Found(2) }, "crate", 0, DateTime.UtcNow);
+                        return library.Stats();
+                    });
+                    Assert.True(others.Wait(TimeSpan.FromSeconds(30)), "a write or a reader waited for the count");
+                    Assert.Equal(1, others.Result.Total);
+                });
+                Assert.Equal(2, library.Stats().Total);
+            }
+            finally { library.Dispose(); TestSqlitePools.ClearUnder(dir.Path); }
+        }
+
+        [Fact]
+        public void CountsMadeWhileModelsAreWritten_AgreeWithThemselves_AndEndUpRight()
+        {
+            using var dir = new TempDir();
+            var library = new AssetLibrary(dir.Path);
+            try
+            {
+                library.Open();
+                const int models = 200;
+                var writer = Task.Run(() =>
+                {
+                    for (int i = 1; i <= models; i++)
+                    {
+                        library.UpsertDiscovered(new[] { Found(i) }, "crate", 0, DateTime.UtcNow);
+                        if (i % 2 == 0) library.MarkRejected(i, "a test");
+                    }
+                });
+                var readers = Enumerable.Range(0, 3).Select(_ => Task.Run(() =>
+                {
+                    while (!writer.IsCompleted)
+                    {
+                        var stats = library.Stats();
+                        if (stats.Counting) continue;
+                        Assert.Equal(stats.Total, stats.ByStatus.Values.Sum());
+                        Assert.Equal(stats.ByStatus.GetValueOrDefault(AssetStatus.Discovered), stats.Downloadable);
+                    }
+                })).ToArray();
+                Assert.True(Task.WaitAll(readers.Append(writer).ToArray(), TimeSpan.FromSeconds(60)));
+                var final = library.Stats();
+                Assert.Equal(((long)models, models / 2L), (final.Total, final.Downloadable));
+            }
+            finally { library.Dispose(); TestSqlitePools.ClearUnder(dir.Path); }
+        }
+
+        [Fact]
+        public void ModelsThatRankTheSame_ComeForDownloadInTheOrderTheyDidBefore()
+        {
+            using var dir = new TempDir();
+            var library = new AssetLibrary(dir.Path);
+            try
+            {
+                library.Open();
+                // By asset id, whatever their triangles and tries (which ix_assets_downloadable sorts by).
+                library.UpsertDiscovered(new[] { Found(1, 900), Found(2, 100), Found(3, 500), Found(4, 200) }, "crate", 0, DateTime.UtcNow);
+                library.MarkFailed(1, "x");
+                Assert.Equal(new long[] { 1, 2, 3, 4 }, library.NextForDownload(10).Select(r => r.AssetId));
             }
             finally { library.Dispose(); TestSqlitePools.ClearUnder(dir.Path); }
         }
