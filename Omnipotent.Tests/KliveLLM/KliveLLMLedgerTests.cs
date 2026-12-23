@@ -221,6 +221,76 @@ namespace Omnipotent.Tests.KliveLLM
         }
 
         [Fact]
+        public void KeptText_IsTrimmedOldestFirst_OnlyOnceTheTextsPassTheCap()
+        {
+            string path = Path.Combine(dir, "content-cap.db");
+            var store = new LlmContentStore(path);
+            long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            var random = new Random(5);
+            for (int i = 1; i <= 1_200; i++)
+            {
+                // Newer ids are older calls, so the order of the ids does not stand in for the order of the times.
+                var record = Call(now - i * 1_000);
+                record.Id = i;
+                var bytes = new byte[100 + random.Next(3_000)];
+                random.NextBytes(bytes);
+                record.CapturedRequest = Convert.ToHexString(bytes);
+                store.Write(record);
+            }
+            List<(long Id, long Bytes)> Kept()
+            {
+                using var conn = new SqliteConnection("Data Source=" + path);
+                conn.Open();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = "SELECT id, stored_bytes FROM content ORDER BY ts;";
+                using var reader = cmd.ExecuteReader();
+                var rows = new List<(long, long)>();
+                while (reader.Read()) rows.Add((reader.GetInt64(0), reader.GetInt64(1)));
+                return rows;
+            }
+            void PruneTo(long cap)
+            {
+                // What the cap means: 500 of the oldest at a time until the sizes add up to no more than it.
+                var expected = Kept();
+                while (expected.Sum(r => r.Bytes) > cap && expected.Count > 0) expected = expected.Skip(500).ToList();
+                store.MaxTotalBytes = cap;
+                store.Prune();
+                Assert.Equal(expected, Kept());
+            }
+            long all = Kept().Sum(r => r.Bytes);
+            PruneTo(long.MaxValue);
+            PruneTo(all); // the file is larger than its texts: over the cap by its pages, not by what is kept
+            Assert.Equal(1_200, Kept().Count);
+            PruneTo(all - 1);
+            Assert.Equal(700, Kept().Count);
+            PruneTo(Kept().Sum(r => r.Bytes)); // pages freed by the last round are not counted as texts
+            Assert.Equal(700, Kept().Count);
+            PruneTo(1);
+            Assert.Empty(Kept());
+            PruneTo(0);
+        }
+
+        [Fact]
+        public void KeptText_IsNotAddedUp_WhileTheFileIsUnderTheCap()
+        {
+            string path = Path.Combine(dir, "content-nosum.db");
+            var store = new LlmContentStore(path);
+            var record = Call(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+            record.Id = 1;
+            record.CapturedRequest = "kept";
+            store.Write(record);
+            using var conn = new SqliteConnection("Data Source=" + path);
+            conn.Open();
+            using var cmd = conn.CreateCommand();
+            // A size no file this small can hold: adding the sizes up would pass the cap and drop the row.
+            cmd.CommandText = "UPDATE content SET stored_bytes = 1000000000000;";
+            Assert.Equal(1, cmd.ExecuteNonQuery());
+            store.Prune();
+            cmd.CommandText = "SELECT COUNT(*) FROM content;";
+            Assert.Equal(1L, cmd.ExecuteScalar());
+        }
+
+        [Fact]
         public void DemiurgeJournalTurns_ImportAsCommanderAndWorkerCalls()
         {
             var turn = new StewardTokenUsageRecord

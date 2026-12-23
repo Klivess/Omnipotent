@@ -98,17 +98,29 @@ CREATE INDEX IF NOT EXISTS ix_content_ts ON content(ts);";
                     cmd.Parameters.AddWithValue("$cut", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - Math.Clamp(RetentionDays, 1, 14) * 86_400_000L);
                     cmd.ExecuteNonQuery();
                 }
+                // The texts lie in the file's pages in use, so while those come to no more than the cap, neither do the texts.
+                // Adding the sizes up reads the whole store: they are kept in each row behind its texts.
+                using (var pages = conn.CreateCommand())
+                {
+                    pages.CommandText = "SELECT (p.page_count - f.freelist_count) * s.page_size FROM pragma_page_count p, pragma_freelist_count f, pragma_page_size s;";
+                    if (Convert.ToInt64(pages.ExecuteScalar()) <= MaxTotalBytes) return;
+                }
                 // Over the total cap: drop the oldest until under it.
                 long total;
                 using (var sum = conn.CreateCommand()) { sum.CommandText = "SELECT COALESCE(SUM(stored_bytes), 0) FROM content;"; total = Convert.ToInt64(sum.ExecuteScalar()); }
                 if (total <= MaxTotalBytes) return;
                 using var trim = conn.CreateCommand();
-                trim.CommandText = "DELETE FROM content WHERE id IN (SELECT id FROM content ORDER BY ts LIMIT 500);";
-                while (total > MaxTotalBytes && trim.ExecuteNonQuery() > 0)
+                trim.CommandText = "DELETE FROM content WHERE id IN (SELECT id FROM content ORDER BY ts LIMIT 500) RETURNING stored_bytes;";
+                bool removed = true;
+                while (total > MaxTotalBytes && removed)
                 {
-                    using var again = conn.CreateCommand();
-                    again.CommandText = "SELECT COALESCE(SUM(stored_bytes), 0) FROM content;";
-                    total = Convert.ToInt64(again.ExecuteScalar());
+                    removed = false;
+                    using var gone = trim.ExecuteReader();
+                    while (gone.Read())
+                    {
+                        removed = true;
+                        total -= gone.GetInt64(0);
+                    }
                 }
             }
         }
