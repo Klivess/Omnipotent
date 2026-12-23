@@ -1,4 +1,5 @@
 using FFMpegCore;
+using FFMpegCore.Exceptions;
 using Newtonsoft.Json;
 using Omnipotent.Data_Handling;
 using Omnipotent.Profiles;
@@ -1973,27 +1974,132 @@ namespace Omnipotent.Services.KliveCloud
 
             if (IsCached()) return await FromDisk();
 
-            using (Omnipotent.Services.KliveAPI.Telemetry.RequestTrace.AmbientSpan("preview-queue")) await previewGenerationSlots.WaitAsync();
-            try
+            if (PreviewVersion(memoryKey, sourcePath) is not string version) return new PreviewResult(null, PreviewSource.Missing);
+            if (await IsKnownUnreadable(version)) return new PreviewResult(null, PreviewSource.None);
+
+            // The first caller makes it and everyone else asking meanwhile waits for the same one. It takes
+            // no caller's cancellation, so one of them going away changes nothing for the others.
+            var mine = new Lazy<Task<PreviewResult>>(Make);
+            var shared = previewsBeingMade.GetOrAdd(version, mine);
+            if (ReferenceEquals(shared, mine)) return await mine.Value;
+            using (Omnipotent.Services.KliveAPI.Telemetry.RequestTrace.AmbientSpan("preview-queue")) return await shared.Value;
+
+            async Task<PreviewResult> Make()
             {
-                // Whoever held the slot before may have just made this one.
-                if (IsCached()) return await FromDisk();
-                byte[]? made;
-                using (Omnipotent.Services.KliveAPI.Telemetry.RequestTrace.AmbientSpan("preview-make"))
+                try
                 {
-                    made = IsImage(item) ? await GenerateImageThumbnail(sourcePath, cachePath, maxWidth, maxHeight)
-                        : IsVideo(item) ? await GenerateVideoThumbnail(sourcePath, cachePath, maxWidth, maxHeight)
-                        : null;
+                    await Task.Yield(); // those who join never wait on the thread that starts it
+                    using (Omnipotent.Services.KliveAPI.Telemetry.RequestTrace.AmbientSpan("preview-queue")) await previewGenerationSlots.WaitAsync();
+                    try
+                    {
+                        // One that finished between this caller's look and its turn may have just made (or failed) this.
+                        if (IsCached()) return await FromDisk();
+                        if (await IsKnownUnreadable(version)) return new PreviewResult(null, PreviewSource.None);
+                        byte[]? made;
+                        bool unreadable;
+                        using (Omnipotent.Services.KliveAPI.Telemetry.RequestTrace.AmbientSpan("preview-make"))
+                        {
+                            (made, unreadable) = IsImage(item) ? await GenerateImageThumbnail(sourcePath, cachePath, maxWidth, maxHeight)
+                                : await GenerateVideoThumbnail(sourcePath, cachePath, maxWidth, maxHeight);
+                        }
+                        if (made != null)
+                        {
+                            thumbnailMemory.Put(memoryKey, item.FileSizeBytes, made);
+                            return new PreviewResult(made, PreviewSource.Made);
+                        }
+                        // A file moved or deleted while it was queued or being made is missing, not a failure.
+                        if (!File.Exists(sourcePath)) return new PreviewResult(null, PreviewSource.Missing);
+                        if (unreadable && PreviewVersion(memoryKey, sourcePath) == version) RememberUnreadable(version);
+                        return new PreviewResult(null, PreviewSource.None);
+                    }
+                    finally
+                    {
+                        previewGenerationSlots.Release();
+                    }
                 }
-                if (made != null) thumbnailMemory.Put(memoryKey, item.FileSizeBytes, made);
-                // A file moved or deleted while it was queued or being made is missing, not a failure.
-                if (made == null) return new PreviewResult(null, File.Exists(sourcePath) ? PreviewSource.None : PreviewSource.Missing);
-                return new PreviewResult(made, PreviewSource.Made);
+                finally
+                {
+                    previewsBeingMade.TryRemove(version, out _);
+                }
             }
-            finally
+        }
+
+        /// <summary>Thumbnails being made now, by <see cref="PreviewVersion"/>.</summary>
+        private readonly ConcurrentDictionary<string, Lazy<Task<PreviewResult>>> previewsBeingMade = new(StringComparer.Ordinal);
+
+        /// <summary>
+        /// Files ffmpeg said it can't read, by <see cref="PreviewVersion"/>, and when to try again
+        /// (<see cref="Environment.TickCount64"/>). Each view of one used to start ffmpeg again. Only the
+        /// file itself decides this, and the key has its modified time and length, so a changed file is
+        /// tried at once. The setting KliveCloudRememberUnreadablePreviews (on) turns it off.
+        /// </summary>
+        private readonly ConcurrentDictionary<string, long> unreadablePreviews = new(StringComparer.Ordinal);
+        internal TimeSpan UnreadablePreviewLife = TimeSpan.FromMinutes(5);
+        private const int UnreadablePreviewLimit = 2000;
+
+        /// <summary>Test seam: stands in for the ffmpeg run of an image (source, output, width, height).</summary>
+        internal Func<string, string, int, int, Task>? ThumbnailForTests;
+
+        /// <summary>One item, size and state of its file on disk; null when the file isn't there.</summary>
+        private static string? PreviewVersion(string memoryKey, string sourcePath)
+        {
+            var file = new FileInfo(sourcePath);
+            return file.Exists ? $"{memoryKey}|{file.LastWriteTimeUtc.Ticks}|{file.Length}|{sourcePath}" : null;
+        }
+
+        private async Task<bool> IsKnownUnreadable(string version)
+        {
+            if (!unreadablePreviews.TryGetValue(version, out long retryAt)) return false;
+            if (Environment.TickCount64 >= retryAt)
             {
-                previewGenerationSlots.Release();
+                unreadablePreviews.TryRemove(version, out _);
+                return false;
             }
+            try { return await GetBoolOmniSetting("KliveCloudRememberUnreadablePreviews", defaultValue: true); }
+            catch { return true; }
+        }
+
+        private void RememberUnreadable(string version)
+        {
+            if (unreadablePreviews.Count >= UnreadablePreviewLimit)
+            {
+                foreach (var entry in unreadablePreviews)
+                {
+                    if (Environment.TickCount64 >= entry.Value) unreadablePreviews.TryRemove(entry.Key, out _);
+                }
+                if (unreadablePreviews.Count >= UnreadablePreviewLimit) unreadablePreviews.Clear();
+            }
+            unreadablePreviews[version] = Environment.TickCount64 + (long)UnreadablePreviewLife.TotalMilliseconds;
+        }
+
+        /// <summary>What ffmpeg and ffprobe say when the file itself is the problem.</summary>
+        private static readonly string[] UnreadableSigns =
+        {
+            "Invalid data found when processing input", "moov atom not found", "does not contain any stream", "no decoder found for",
+        };
+
+        /// <summary>What they say when something around it is, which may have passed by the next view.</summary>
+        private static readonly string[] PassingSigns =
+        {
+            "No space left on device", "Permission denied", "Input/output error", "Cannot allocate memory",
+            "Resource temporarily unavailable", "Device or resource busy", "Too many open files", "No such file or directory",
+        };
+
+        /// <summary>
+        /// Whether a failed run proves the file can't be read. Anything not recognised (ffmpeg missing or
+        /// stopped, a full disk, a locked file) counts as passing.
+        /// </summary>
+        internal static bool SaysUnreadable(Exception ex)
+        {
+            string? said = ex switch
+            {
+                FFMpegException ffmpeg => ffmpeg.Message + "\n" + ffmpeg.FFMpegErrorOutput,
+                FFProbeProcessException ffprobe => ffprobe.Message + "\n" + string.Join("\n", ffprobe.ProcessErrors ?? Array.Empty<string>()),
+                _ => null,
+            };
+            return said != null
+                && UnreadableSigns.Any(sign => said.Contains(sign, StringComparison.OrdinalIgnoreCase))
+                && !PassingSigns.Any(sign => said.Contains(sign, StringComparison.OrdinalIgnoreCase));
         }
 
         /// <summary>A byte-bounded least-recently-used store of thumbnails.</summary>
@@ -2065,12 +2171,14 @@ namespace Omnipotent.Services.KliveCloud
             }
         }
 
-        private async Task<byte[]> GenerateImageThumbnail(string sourcePath, string cachePath, int maxWidth, int maxHeight)
+        /// <summary>The thumbnail, or null and whether the file itself is why (see <see cref="SaysUnreadable"/>).</summary>
+        private async Task<(byte[]? Made, bool Unreadable)> GenerateImageThumbnail(string sourcePath, string cachePath, int maxWidth, int maxHeight)
         {
             string unfinished = UnfinishedPath(cachePath);
             try
             {
-                await FFMpegArguments
+                if (ThumbnailForTests != null) await ThumbnailForTests(sourcePath, unfinished, maxWidth, maxHeight);
+                else await FFMpegArguments
                     .FromFileInput(sourcePath, true, options => options.WithCustomArgument(MediaInputArguments(sourcePath, image: true)))
                     .OutputToFile(unfinished, true, options => options
                         .WithCustomArgument($"-vf \"scale='min({maxWidth},iw)':min'({maxHeight},ih)':force_original_aspect_ratio=decrease\"")
@@ -2082,22 +2190,26 @@ namespace Omnipotent.Services.KliveCloud
                 {
                     byte[] made = await File.ReadAllBytesAsync(unfinished);
                     Promote(unfinished, cachePath);
-                    return made;
+                    return (made, false);
                 }
             }
             catch (Exception ex)
             {
                 // Gone while ffmpeg worked on it (moved or deleted): the caller says so, nothing failed.
-                if (File.Exists(sourcePath)) ServiceLogError(ex, $"Failed to generate image thumbnail for {sourcePath}");
+                if (File.Exists(sourcePath))
+                {
+                    ServiceLogError(ex, $"Failed to generate image thumbnail for {sourcePath}");
+                    return (null, SaysUnreadable(ex));
+                }
             }
             finally
             {
                 try { if (File.Exists(unfinished)) File.Delete(unfinished); } catch { }
             }
-            return null;
+            return (null, false);
         }
 
-        private async Task<byte[]> GenerateVideoThumbnail(string sourcePath, string cachePath, int maxWidth, int maxHeight)
+        private async Task<(byte[]? Made, bool Unreadable)> GenerateVideoThumbnail(string sourcePath, string cachePath, int maxWidth, int maxHeight)
         {
             string unfinished = UnfinishedPath(cachePath);
             try
@@ -2122,18 +2234,22 @@ namespace Omnipotent.Services.KliveCloud
                 {
                     byte[] made = await File.ReadAllBytesAsync(unfinished);
                     Promote(unfinished, cachePath);
-                    return made;
+                    return (made, false);
                 }
             }
             catch (Exception ex)
             {
-                if (File.Exists(sourcePath)) ServiceLogError(ex, $"Failed to generate video thumbnail for {sourcePath}");
+                if (File.Exists(sourcePath))
+                {
+                    ServiceLogError(ex, $"Failed to generate video thumbnail for {sourcePath}");
+                    return (null, SaysUnreadable(ex));
+                }
             }
             finally
             {
                 try { if (File.Exists(unfinished)) File.Delete(unfinished); } catch { }
             }
-            return null;
+            return (null, false);
         }
     }
 }
