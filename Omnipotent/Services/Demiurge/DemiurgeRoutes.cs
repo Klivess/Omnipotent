@@ -1448,6 +1448,17 @@ namespace Omnipotent.Services.Demiurge
                 catch (Exception ex) { await Err(req, ex); }
             }, HttpMethod.Get, DemiurgePerms.OverviewView);
 
+            // "Try now": bring Docker back without waiting for the next planned try.
+            await parent.RegisterHttpRouteAsync("/demiurge/computers/recover", async req =>
+            {
+                try
+                {
+                    if (parent.Desktops == null) { await req.ReturnResponse("Agent computers are switched off on this server.", code: HttpStatusCode.NotFound); return; }
+                    await req.ReturnResponse(Json(new { ok = true, outcome = await parent.Desktops.RecoverHostAsync() }));
+                }
+                catch (Exception ex) { await Err(req, ex); }
+            }, HttpMethod.Post, DemiurgePerms.LifecycleManage);
+
             // ── Site playbooks (global, shared by every Steward) ──
             await parent.RegisterHttpRouteAsync("/demiurge/playbooks", async req =>
             {

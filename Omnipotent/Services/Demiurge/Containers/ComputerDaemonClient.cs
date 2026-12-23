@@ -280,6 +280,8 @@ namespace Omnipotent.Services.Demiurge.Containers
                 var health = await response.Content.ReadFromJsonAsync<ComputerDaemonHealth>(Json, timeout.Token);
                 if (health == null) return null;
                 HealthCache[Endpoint] = (DateTime.UtcNow, health);
+                // A desktop asked too early while it was starting must not be avoided once it answers.
+                Unusable.TryRemove(Endpoint + "|health", out _);
                 return health;
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }

@@ -1,9 +1,13 @@
 #!/bin/bash
-# Entrypoint for a complete Projects desktop: Xvfb -> XFCE session -> VNC.
+# Entrypoint for a complete desktop: Xvfb -> control program and VNC -> XFCE beside them.
+#
+# The screen and the control program come first. They used to wait for XFCE, up to ten seconds of
+# polling for it, and on a host that could spare this computer a tenth of a processor the screen was
+# not up after 70 seconds. An agent can see, click and run commands before the panel has been drawn.
 #
 # x11vnc is the critical foreground process. XFCE components are supervised separately so a
-# panel or desktop crash cannot tear down the display, and a VNC failure still lets Docker's
-# restart policy recover the container. The VNC port is bound to the Docker host's loopback
+# panel or desktop crash cannot tear down the display. When VNC ends the computer stops, and it
+# is started again on its next use. The VNC port is bound to the Docker host's loopback
 # interface by ContainerOrchestrator, and needs the desktop's own password (see the end).
 set -uo pipefail
 
@@ -43,16 +47,6 @@ xset -dpms >/dev/null 2>&1 || true
 xset s off >/dev/null 2>&1 || true
 xset s noblank >/dev/null 2>&1 || true
 
-# Seed XFCE's packaged defaults once. This supplies the normal applications menu, taskbar,
-# desktop settings, keyboard shortcuts, and file-manager integration without overwriting any
-# customisations the agent makes later in the container.
-if [ ! -e "$HOME/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-panel.xml" ]; then
-    mkdir -p "$HOME/.config/xfce4"
-    cp -a /etc/xdg/xfce4/. "$HOME/.config/xfce4/" 2>/dev/null || true
-fi
-# Never restore process IDs from an XFCE session saved before a container restart.
-rm -rf "$HOME/.cache/sessions"/* 2>/dev/null || true
-
 # Docker exec processes do not inherit PID 1's environment. Persist the display and session-bus
 # values so computer_terminal and application-launch tools join this same visible desktop.
 if DBUS_ENV="$(dbus-launch --sh-syntax 2>/dev/null)"; then
@@ -83,23 +77,6 @@ start_xfce_component() {
     fi
 }
 
-start_xfce_session
-
-# A first-run or damaged XFCE configuration can omit a component. Give the session a chance to
-# create the normal shell, then explicitly fill only missing pieces. These are desktop-shell
-# processes, never Chromium, so browser ownership remains with the single-flight browser launcher.
-for i in $(seq 1 100); do
-    if pgrep -x xfwm4 >/dev/null 2>&1 &&
-       pgrep -x xfdesktop >/dev/null 2>&1 &&
-       pgrep -x xfce4-panel >/dev/null 2>&1; then
-        break
-    fi
-    sleep 0.1
-done
-start_xfce_component xfwm4 xfwm4 --compositor=off
-start_xfce_component xfdesktop xfdesktop
-start_xfce_component xfce4-panel xfce4-panel
-
 # The browser helper's front door. Supervised exactly like the shell components because the harness
 # drives every structured browser action through it: if this is down the desktop falls back to
 # `docker exec`, which is slower and — when the host is busy — the thing that used to hang for
@@ -112,10 +89,37 @@ start_browser_service() {
 
 start_browser_service
 
-# Keep the ordinary desktop usable if an individual shell component exits. Readiness checks all
-# three components, so a persistently broken shell is reported and rebuilt instead of being
-# mistaken for a healthy black framebuffer.
+# Bring up the desktop shell, then keep it usable if an individual component exits. Readiness checks
+# the components, so a persistently broken shell is reported and rebuilt instead of being mistaken
+# for a healthy black framebuffer.
 (
+    # Seed XFCE's packaged defaults once. This supplies the normal applications menu, taskbar,
+    # desktop settings, keyboard shortcuts, and file-manager integration without overwriting any
+    # customisations the agent makes later in the container.
+    if [ ! -e "$HOME/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-panel.xml" ]; then
+        mkdir -p "$HOME/.config/xfce4"
+        cp -a /etc/xdg/xfce4/. "$HOME/.config/xfce4/" 2>/dev/null || true
+    fi
+    # Never restore process IDs from an XFCE session saved before a container restart.
+    rm -rf "$HOME/.cache/sessions"/* 2>/dev/null || true
+
+    start_xfce_session
+
+    # A first-run or damaged XFCE configuration can omit a component. Give the session a chance to
+    # create the normal shell, then explicitly fill only missing pieces. These are desktop-shell
+    # processes, never Chromium, so browser ownership remains with the single-flight browser launcher.
+    for i in $(seq 1 40); do
+        if pgrep -x xfwm4 >/dev/null 2>&1 &&
+           pgrep -x xfdesktop >/dev/null 2>&1 &&
+           pgrep -x xfce4-panel >/dev/null 2>&1; then
+            break
+        fi
+        sleep 0.5
+    done
+    start_xfce_component xfwm4 xfwm4 --compositor=off
+    start_xfce_component xfdesktop xfdesktop
+    start_xfce_component xfce4-panel xfce4-panel
+
     while kill -0 "$XVFB_PID" 2>/dev/null; do
         start_xfce_session
         start_xfce_component xfwm4 xfwm4 --compositor=off

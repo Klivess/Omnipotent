@@ -38,6 +38,9 @@ namespace Omnipotent.Services.Demiurge.Containers
         /// rather than silently keeping tools the newer image would have provided. Empty on legacy
         /// records created before this field existed — treated as stale so they're recreated once.</summary>
         public string ImageContextHash { get; set; } = "";
+        /// <summary>Which build's start script and helpers this computer has. Another build's are written
+        /// into it before its next start.</summary>
+        public string ScriptsHash { get; set; } = "";
     }
 
     /// <summary>

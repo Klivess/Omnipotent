@@ -566,7 +566,9 @@ namespace Omnipotent.Services.Demiurge
                 // Preserve a bounded transcript between wakes; refresh changed state at its tail.
                 string sessionId = $"demiurge-agent-{stewardID}-{agent.AgentID}";
                 var briefSections = new List<ToolSessionBriefSection>();
+                start?.MarkStage("model and its limits", ignoreBelowMs: 100);
                 await BuildWakeSeed(steward, agent, trigger, briefSections);
+                start?.MarkStage("reading its brief");
                 var promptStart = llm.StartOrContinueBriefedToolSession(sessionId,
                     BuildSystemPrompt(steward, agent, visionEnabled, hostCodeAllowed), StewardPromptContinuity.FitReferences(briefSections),
                     StewardPromptContinuity.CompatibilityKey(await llm.GetBriefProviderKeyAsync(llmCaller),
@@ -1448,8 +1450,8 @@ THE STEWARD'S GOAL (context, not your whole job): {steward.Goal}";
             }
 
             string kliveContext = "";
-            try { kliveContext = parent.WakeCycle.DescribeKliveAgentContextAsync == null
-                ? "" : await parent.WakeCycle.DescribeKliveAgentContextAsync(steward.StewardID); } catch { }
+            if (parent.WakeCycle.DescribeKliveAgentContextAsync is { } describeKliveAgent)
+                kliveContext = await parent.WakeCycle.ReadOptionalAsync($"{steward.StewardID}/{agent.AgentID}", "KliveAgent summary", () => describeKliveAgent(steward.StewardID)) ?? "";
             if (!string.IsNullOrWhiteSpace(kliveContext))
             {
                 sb.BeginSection("kliveagent","── KLIVEAGENT LIVE BRIDGE (same services/capabilities/shortcuts available to this worker) ──");
@@ -1462,7 +1464,8 @@ THE STEWARD'S GOAL (context, not your whole job): {steward.Goal}";
                 try
                 {
                     string kq = $"{agent.Role} {DemiurgeContextBudget.TruncateToTokens(trigger, 200)}";
-                    var kHits = await parent.WakeCycle.KnowledgeSearchAsync(kq, steward.StewardID);
+                    var kHits = await parent.WakeCycle.ReadOptionalAsync($"{steward.StewardID}/{agent.AgentID}", "knowledge search",
+                        () => parent.WakeCycle.KnowledgeSearchAsync(kq, steward.StewardID));
                     // Drop any hit carrying leaked coding-agent scaffolding before it reaches the model.
                     if (kHits != null)
                         kHits = kHits.Where(h => !DemiurgeContextBudget.LooksLikeHarnessLeak(h.Text)).ToList();
@@ -1512,8 +1515,9 @@ THE STEWARD'S GOAL (context, not your whole job): {steward.Goal}";
             // The worker's own desktop as it stands, so it resumes on the page it left. Volatile, so it
             // sits next to the trigger at the end of the seed.
             string computer = "";
-            try { computer = parent.WakeCycle.DescribeComputerAsync == null
-                ? "" : await parent.WakeCycle.DescribeComputerAsync(steward.StewardID, agent.AgentID); } catch { }
+            if (parent.WakeCycle.DescribeComputerAsync is { } describeComputer)
+                computer = await parent.WakeCycle.ReadOptionalAsync($"{steward.StewardID}/{agent.AgentID}", "computer's state",
+                    () => describeComputer(steward.StewardID, agent.AgentID)) ?? "";
             if (!string.IsNullOrWhiteSpace(computer))
             {
                 sb.BeginSection("computer","── YOUR COMPUTER (live state of your own desktop — resume from it) ──");

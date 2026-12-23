@@ -73,7 +73,7 @@ namespace Omnipotent.Services.KliveRAG.Web
                 try
                 {
                     using var pingCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                    pingCts.CancelAfter(TimeSpan.FromSeconds(4));
+                    pingCts.CancelAfter(TimeSpan.FromSeconds(10));
                     await docker.System.PingAsync(pingCts.Token);
                 }
                 catch { return (false, DaemonHint()); }
@@ -110,7 +110,7 @@ namespace Omnipotent.Services.KliveRAG.Web
                 var docker = GetClient();
                 if (docker == null) return;
                 using var pingCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                pingCts.CancelAfter(TimeSpan.FromSeconds(4));
+                pingCts.CancelAfter(TimeSpan.FromSeconds(10));
                 try { await docker.System.PingAsync(pingCts.Token); } catch { return; } // Docker down — stay lazy
 
                 string? id = await FindExistingAsync(docker, ct);
@@ -123,8 +123,8 @@ namespace Omnipotent.Services.KliveRAG.Web
 
         private DockerClient? GetClient()
         {
-            if (client != null) return client;
-            try { client = new DockerClientConfiguration(new Uri(dockerUri)).CreateClient(); return client; }
+            if (!DockerEngineConnection.IsListening(dockerUri)) return null;
+            try { return client ??= DockerEngineConnection.CreateClient(dockerUri); }
             catch { return null; }
         }
 

@@ -9,9 +9,10 @@ namespace Omnipotent.Services.Demiurge.Containers
     /// <summary>
     /// Docker lifecycle for the desktop-container fleet (§4). Talks to the local Docker daemon
     /// via Docker.DotNet (named pipe on Windows, unix socket if the host ever moves to Linux).
-    /// Containers are created with restart=unless-stopped and are deliberately NOT stopped when
-    /// Omnipotent restarts — <see cref="ReconcileAsync"/> reattaches to them on boot instead,
-    /// which is what keeps logins and open tabs alive across redeploys.
+    /// Containers are deliberately NOT stopped when Omnipotent restarts — <see cref="ReconcileAsync"/>
+    /// reattaches to them on boot instead, which is what keeps logins and open tabs alive across
+    /// redeploys. When Docker itself restarts they stay asleep until someone uses them: every computer
+    /// starting at once is what kept a freshly started engine from answering.
     ///
     /// VNC ports are bound to 127.0.0.1 only: the RFB connection carries no auth (security type
     /// None), so network isolation IS the auth boundary — nothing off-box can reach a desktop.
@@ -116,8 +117,8 @@ namespace Omnipotent.Services.Demiurge.Containers
         /// <summary>How many in-container commands went through the daemon vs. fell back to docker exec.</summary>
         public (long Daemon, long DockerExec) ExecRouteCounts => (Interlocked.Read(ref daemonExecs), Interlocked.Read(ref dockerExecFallbacks));
 
-        internal ContainerOrchestrator(ContainerRegistry registry, DockerClient client)
-            : this(registry, _ => { }, _ => "test-desktop", "http://localhost")
+        internal ContainerOrchestrator(ContainerRegistry registry, DockerClient client, string dockerUri = "http://localhost")
+            : this(registry, _ => { }, _ => "test-desktop", dockerUri)
         {
             this.client = client;
             clientInjected = true;
@@ -134,21 +135,24 @@ namespace Omnipotent.Services.Demiurge.Containers
 
         private async Task<DockerClient> GetClientAsync(CancellationToken ct = default)
         {
+            if (clientInjected) return client!;
+            DockerEngineConnection.ThrowIfAbsent(dockerUri);
             if (client != null) return client;
             await clientGate.WaitAsync(ct);
             try
             {
-                if (client != null) return client;
-                // Left on the library default on purpose. A blanket short timeout here looks like the
-                // obvious fix and is not: StopContainerAsync legitimately waits WaitBeforeKillSeconds
-                // (15s) before the daemon SIGKILLs, and capping every call near that turns an ordinary
-                // teardown into a failure on a busy host. The calls that actually hung are bounded
-                // individually by WithDeadlineAsync instead, where the right budget is known.
-                client = new DockerClientConfiguration(new Uri(dockerUri)).CreateClient();
-                return client;
+                // One generous limit per call, on purpose. Creating or starting a computer has taken 81
+                // seconds on the server, and a stop legitimately waits 15 before Docker ends it by force.
+                // The calls that must be answered sooner have their own limit through WithDeadlineAsync.
+                return client ??= DockerEngineConnection.CreateClient(dockerUri, SlowestCall);
             }
             finally { clientGate.Release(); }
         }
+
+        /// <summary>The longest single call: creating, starting or stopping a computer on a loaded host.</summary>
+        private static readonly TimeSpan SlowestCall = TimeSpan.FromMinutes(5);
+        /// <summary>Listing or looking up containers. Slow only when the engine is in trouble.</summary>
+        private static readonly TimeSpan LookupBudget = TimeSpan.FromSeconds(60);
 
         /// <summary>
         /// Runs <paramref name="operation"/> against a wall-clock budget we enforce ourselves, and
@@ -195,13 +199,12 @@ namespace Omnipotent.Services.Demiurge.Containers
                 $"the Docker daemon did not complete {what} within {budget.TotalSeconds:0.#}s");
         }
 
-        /// <summary>
-        /// Probes the Docker daemon with a short timeout. Returns null when it answers, or a
-        /// human-readable reason when it doesn't (daemon not running, wrong endpoint, etc.). This
-        /// turns the opaque "The operation has timed out." (a named-pipe connect timeout when no
-        /// daemon is listening) into an actionable diagnosis for the agent and the logs.
-        /// </summary>
-        public async Task<string?> ProbeDaemonAsync(CancellationToken ct = default)
+        /// <summary>How long one look at the engine waits. Longer than a healthy engine ever needs, so that
+        /// a loaded one is seen as slow rather than as gone.</summary>
+        internal static readonly TimeSpan ProbeBudget = TimeSpan.FromSeconds(10);
+
+        /// <summary>One look at the Docker engine: whether it answers and, if not, in which way.</summary>
+        public async Task<DockerEngineProbe> ProbeEngineAsync(CancellationToken ct = default)
         {
             try
             {
@@ -210,19 +213,31 @@ namespace Omnipotent.Services.Demiurge.Containers
                     var docker = await GetClientAsync(token);
                     await docker.System.PingAsync(token);
                     return true;
-                }, TimeSpan.FromSeconds(4), "daemon health probe", ct);
-                return null;
-            }
-            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
-            {
-                return $"the Docker daemon at {dockerUri} did not respond within 4s — it is not running (or is unreachable at that endpoint).";
+                }, ProbeBudget, "a health check", ct);
+                NoteAnswered();
+                return DockerEngineProbe.Up;
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch (Exception ex)
             {
-                return $"the Docker daemon at {dockerUri} is unreachable: {ex.Message}";
+                Interlocked.Exchange(ref answeredTicks, 0);
+                var state = DockerEngineConnection.Classify(ex);
+                return new DockerEngineProbe(state, state switch
+                {
+                    DockerEngineState.Absent => $"the Docker daemon at {dockerUri} is not running.",
+                    DockerEngineState.Busy => $"the Docker daemon at {dockerUri} did not answer within {ProbeBudget.TotalSeconds:0}s.",
+                    _ => $"the Docker daemon at {dockerUri} is unreachable: {ex.Message}",
+                });
             }
         }
+
+        /// <summary><see cref="ProbeEngineAsync"/> as text: null when it answers, else why it does not.</summary>
+        public async Task<string?> ProbeDaemonAsync(CancellationToken ct = default) => (await ProbeEngineAsync(ct)).Problem;
+
+        private long answeredTicks;
+        private void NoteAnswered() => Interlocked.Exchange(ref answeredTicks, DateTime.UtcNow.Ticks);
+        /// <summary>When the engine last answered a check; the minimum value when the last check failed.</summary>
+        internal DateTime AnsweredUtc => new(Interlocked.Read(ref answeredTicks), DateTimeKind.Utc);
 
         /// <summary>The Docker endpoint this orchestrator targets (for diagnostics).</summary>
         public string DockerUri => dockerUri;
@@ -833,13 +848,75 @@ namespace Omnipotent.Services.Demiurge.Containers
                 string contextHash = ComputeContextHash(contextDir);
                 if (!forceRebuild && ContainerLabels.TryGet(existing?.Labels, ContextHashLabel, out var builtHash) && builtHash == contextHash)
                     return null; // image is current
+                if (existing != null && !forceRebuild)
+                {
+                    // An update of Omnipotent that touched the image used to hold up every computer for
+                    // the minutes the rebuild takes. The previous image works, and a computer made from it
+                    // gets this build's scripts before it starts.
+                    RebuildInBackground(imageTag, contextDir, dockerfileName, contextHash);
+                    return null;
+                }
 
                 log(existing == null
                     ? $"Desktop image '{imageTag}' not found — building it now (first build takes several minutes)…"
                     : forceRebuild
                         ? $"Desktop image '{imageTag}' failed its live capability probe — rebuilding from the verified shipped context…"
                         : $"Desktop image '{imageTag}' is stale (build context changed) — rebuilding…");
-                var docker = await GetClientAsync();
+                return await BuildImageAsync(imageTag, contextDir, dockerfileName, contextHash, background: false, ct);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception ex)
+            {
+                return $"desktop image build failed: {ex.Message}";
+            }
+        }
+
+        private readonly ConcurrentDictionary<string, Task> backgroundBuilds = new(StringComparer.OrdinalIgnoreCase);
+        // What a background build that failed was building, and when it may be tried again.
+        private readonly ConcurrentDictionary<string, (string Hash, DateTime NotBefore)> failedBuilds = new(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>Replaces an out-of-date image while computers go on using it. One at a time per image.</summary>
+        private void RebuildInBackground(string imageTag, string contextDir, string dockerfileName, string contextHash)
+        {
+            if (failedBuilds.TryGetValue(imageTag, out var failed) && failed.Hash == contextHash && DateTime.UtcNow < failed.NotBefore) return;
+            var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            if (!backgroundBuilds.TryAdd(imageTag, ready.Task)) return;
+            _ = Task.Run(async () =>
+            {
+                string? problem;
+                try
+                {
+                    log($"Desktop image '{imageTag}' is from an earlier build; the new one is built in the background and computers go on with this one.");
+                    using var limit = new CancellationTokenSource(BackgroundBuildTimeout);
+                    problem = await BuildImageAsync(imageTag, contextDir, dockerfileName, contextHash, background: true, limit.Token);
+                }
+                catch (Exception ex) { problem = ex.Message; }
+                if (problem == null) failedBuilds.TryRemove(imageTag, out _);
+                else
+                {
+                    failedBuilds[imageTag] = (contextHash, DateTime.UtcNow.AddHours(1));
+                    log($"The new desktop image could not be built, so computers keep the previous one; it is tried again within the hour. {problem}");
+                }
+                backgroundBuilds.TryRemove(imageTag, out _);
+                ready.TrySetResult();
+            });
+        }
+
+        /// <summary>Lets a background build that failed be tried again without waiting out its hour.</summary>
+        internal void ForgetFailedBuilds() => failedBuilds.Clear();
+
+        /// <summary>The rebuild now under way for this image, or a completed task. For tests.</summary>
+        internal Task BackgroundBuildOf(string imageTag) => backgroundBuilds.TryGetValue(imageTag, out var build) ? build : Task.CompletedTask;
+
+        private static readonly TimeSpan BackgroundBuildTimeout = TimeSpan.FromHours(2);
+
+        private async Task<string?> BuildImageAsync(string imageTag, string contextDir, string dockerfileName, string contextHash,
+            bool background, CancellationToken ct)
+        {
+            // Its own client: one build is a single call that takes many minutes.
+            var docker = clientInjected ? client! : DockerEngineConnection.CreateClient(dockerUri, BackgroundBuildTimeout);
+            try
+            {
                 using var context = CreateTarContext(contextDir);
                 string? buildError = null;
                 await docker.Images.BuildImageFromDockerfileAsync(
@@ -848,6 +925,8 @@ namespace Omnipotent.Services.Demiurge.Containers
                         Dockerfile = dockerfileName,
                         Tags = new List<string> { imageTag },
                         Labels = new Dictionary<string, string> { [ContextHashLabel] = contextHash },
+                        // Yields to running computers; it has the processor to itself when they are quiet.
+                        CPUShares = background ? 128 : null,
                     },
                     context,
                     null, null,
@@ -859,15 +938,12 @@ namespace Omnipotent.Services.Demiurge.Containers
                     ct);
 
                 if (buildError != null) return $"docker build failed: {buildError}";
-                if (!await ImageExistsAsync(imageTag, ct)) return "docker build finished but the image is still missing.";
+                // The previous image keeps the tag when a build fails, so finding the tag proves nothing.
+                if (await GetImageContextHashAsync(imageTag, ct) != contextHash) return buildError ?? "docker build finished but the new image is missing.";
                 log($"Desktop image '{imageTag}' built successfully.");
                 return null;
             }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-            catch (Exception ex)
-            {
-                return $"desktop image build failed: {ex.Message}";
-            }
+            finally { if (!clientInjected) docker.Dispose(); }
         }
 
         /// <summary>Container environment, including the per-desktop browser fingerprint persona. The
@@ -984,7 +1060,7 @@ namespace Omnipotent.Services.Demiurge.Containers
             if (stale.Count == 0) return tokenDelivered ? "delivered the computer-daemon token" : null;
 
             await WriteContainerFilesAsync(containerID, HelperDirectory,
-                stale.Select(name => (name, ReadContextFile(Path.Combine(contextDir, name)))), ExecutableFile, "helper refresh", ct);
+                stale.Select(name => (name, ReadContextFile(Path.Combine(contextDir, name)), ExecutableFile)), "helper refresh", ct);
 
             if (stale.Contains("browser-service.py"))
             {
@@ -1019,13 +1095,61 @@ namespace Omnipotent.Services.Demiurge.Containers
         /// (no exec). A desktop whose entrypoint predates the password ignores it and serves VNC without one.</summary>
         public async Task DeliverComputerTokenAsync(string containerID, CancellationToken ct = default)
         {
-            static byte[] Line(string text) => System.Text.Encoding.UTF8.GetBytes(text + "\n");
-            await WriteContainerFilesAsync(containerID, ComputerDaemonToken.ContainerTokenDirectory, new[]
-            {
-                (ComputerDaemonToken.ContainerTokenFileName, Line(ComputerDaemonToken.For(containerID))),
-                (ComputerDaemonToken.VncPasswordFileName, Line(ComputerDaemonToken.VncPasswordFor(containerID))),
-            }, ReadableFile, "computer credential delivery", ct);
+            await WriteContainerFilesAsync(containerID, ComputerDaemonToken.ContainerTokenDirectory,
+                CredentialFiles(containerID).Select(f => (f.Path[(f.Path.LastIndexOf('/') + 1)..], f.Content, f.Mode)),
+                "computer credential delivery", ct);
             Daemon(containerID).Forget();
+        }
+
+        /// <summary>Where this build's copies of the scripts inside a computer are. Null delivers none
+        /// before a start, and a computer keeps the ones it has.</summary>
+        internal string? ScriptsDirectory { get; set; }
+
+        private sealed record DesktopScripts(string Hash, string ContextHash, IReadOnlyList<(string Path, byte[] Content, UnixFileMode Mode)> Files);
+        private DesktopScripts? scripts;
+
+        /// <summary>The start script and the helpers of this build. They are part of the image too, but an
+        /// existing computer never changes image, and a new one may come from the previous image.</summary>
+        private DesktopScripts? CurrentScripts()
+        {
+            if (scripts != null || ScriptsDirectory == null) return scripts;
+            try
+            {
+                var files = LiveHelperFiles.Prepend(EntrypointFile)
+                    .Select(name => (Path: HelperDirectory + "/" + name, Content: ReadContextFile(Path.Combine(ScriptsDirectory, name)), Mode: ExecutableFile))
+                    .ToList();
+                using var all = new MemoryStream();
+                foreach (var file in files)
+                {
+                    all.Write(System.Text.Encoding.UTF8.GetBytes(file.Path + "\0"));
+                    all.Write(file.Content);
+                }
+                return scripts = new DesktopScripts(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(all.ToArray())).ToLowerInvariant(),
+                    ComputeContextHash(ScriptsDirectory), files);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                log($"The scripts for computers could not be read from {ScriptsDirectory}: {ex.Message}");
+                return null;
+            }
+        }
+
+        /// <summary>Writes this build's scripts and the computer's credentials into a stopped one, in a single
+        /// request: each one has taken 13 seconds on a loaded host. Returns the hash of the scripts it now has.</summary>
+        private async Task<string?> DeliverScriptsAsync(string containerID, DesktopScripts current, CancellationToken ct)
+        {
+            await WriteContainerFilesAsync(containerID, "/", current.Files.Concat(CredentialFiles(containerID))
+                .Select(f => (f.Path.TrimStart('/'), f.Content, f.Mode)), "delivery of the computer's scripts", ct);
+            Daemon(containerID).Forget();
+            return current.Hash;
+        }
+
+        private static IEnumerable<(string Path, byte[] Content, UnixFileMode Mode)> CredentialFiles(string containerID)
+        {
+            static byte[] Line(string text) => System.Text.Encoding.UTF8.GetBytes(text + "\n");
+            string directory = ComputerDaemonToken.ContainerTokenDirectory.TrimEnd('/');
+            yield return ($"{directory}/{ComputerDaemonToken.ContainerTokenFileName}", Line(ComputerDaemonToken.For(containerID)), ReadableFile);
+            yield return ($"{directory}/{ComputerDaemonToken.VncPasswordFileName}", Line(ComputerDaemonToken.VncPasswordFor(containerID)), ReadableFile);
         }
 
         private const string HelperDirectory = "/usr/local/bin";
@@ -1033,13 +1157,13 @@ namespace Omnipotent.Services.Demiurge.Containers
         private const UnixFileMode ExecutableFile = ReadableFile | UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute;
 
         /// <summary>Writes root-owned files into a container, running or not, through the Docker archive API.</summary>
-        private async Task WriteContainerFilesAsync(string containerID, string directory, IEnumerable<(string Name, byte[] Content)> files,
-            UnixFileMode mode, string what, CancellationToken ct)
+        private async Task WriteContainerFilesAsync(string containerID, string directory,
+            IEnumerable<(string Name, byte[] Content, UnixFileMode Mode)> files, string what, CancellationToken ct)
         {
             using var archive = new MemoryStream();
             using (var writer = new System.Formats.Tar.TarWriter(archive, System.Formats.Tar.TarEntryFormat.Pax, leaveOpen: true))
             {
-                foreach (var (name, content) in files)
+                foreach (var (name, content, mode) in files)
                     writer.WriteEntry(new System.Formats.Tar.PaxTarEntry(System.Formats.Tar.TarEntryType.RegularFile, name)
                     {
                         DataStream = new MemoryStream(content), Mode = mode, Uid = 0, Gid = 0,
@@ -1052,7 +1176,7 @@ namespace Omnipotent.Services.Demiurge.Containers
                 await docker.Containers.ExtractArchiveToContainerAsync(containerID,
                     new ContainerPathStatParameters { Path = directory, AllowOverwriteDirWithFile = false }, archive, token);
                 return true;
-            }, TimeSpan.FromSeconds(30), $"{what} in container {ShortID(containerID)}", ct);
+            }, TimeSpan.FromSeconds(90), $"{what} in container {ShortID(containerID)}", ct);
         }
 
         /// <summary>A command through docker exec only — for the few calls that must not go through the
@@ -1083,7 +1207,7 @@ namespace Omnipotent.Services.Demiurge.Containers
 
         /// <summary>SHA-256 over the context's file names + normalised contents (order-stable), so
         /// the staleness check sees exactly what the build would see.</summary>
-        private static string ComputeContextHash(string contextDir)
+        internal static string ComputeContextHash(string contextDir)
         {
             using var sha = System.Security.Cryptography.SHA256.Create();
             using var ms = new MemoryStream();
@@ -1174,6 +1298,12 @@ namespace Omnipotent.Services.Demiurge.Containers
             catch (Exception ex) { log($"Could not move desktop {containerID[..Math.Min(12, containerID.Length)]} onto '{DesktopNetworkName}': {ex.Message}"); }
         }
 
+        /// <summary>Docker starts no computer by itself. "unless-stopped" and "on-failure" alike start every one
+        /// at once when the engine comes back from a hard stop (seen on 2026-12-23), which kept a freshly
+        /// started engine busy for minutes, long enough to be taken for dead. A computer that stopped is asleep:
+        /// it wakes when it is used, one by one and within the memory there is.</summary>
+        private static RestartPolicy DesktopRestartPolicy => new() { Name = RestartPolicyKind.No };
+
         /// <summary>Limits, network, loopback ports and mounts of a desktop, the same for a new one and
         /// for one rebuilt from its saved filesystem. Creates the host folders it mounts.</summary>
         private static HostConfig BuildDesktopHostConfig(string stewardID, string? agentID)
@@ -1219,7 +1349,7 @@ namespace Omnipotent.Services.Demiurge.Containers
                     $"{profileHostDir}:{ContainerProfilePath(profileSegment)}",
                 },
                 Tmpfs = new Dictionary<string, string> { [ContainerManagedDirectory] = "size=1m,mode=0755" },
-                RestartPolicy = new RestartPolicy { Name = RestartPolicyKind.UnlessStopped },
+                RestartPolicy = DesktopRestartPolicy,
                 ShmSize = 256 * 1024 * 1024, // browsers crash with the 64MB default /dev/shm
             };
         }
@@ -1234,7 +1364,7 @@ namespace Omnipotent.Services.Demiurge.Containers
         {
             int resolvedWidth = width ?? StewardContainerConfig.ResolveDesktopWidth();
             int resolvedHeight = height ?? StewardContainerConfig.ResolveDesktopHeight();
-            var docker = await GetClientAsync();
+            var docker = await GetClientAsync(ct);
             string image = imageForSteward(stewardID);
             // Stamp the container with the image's build-context hash so a later image rebuild
             // (new baked tools) makes this container detectably stale and recreatable.
@@ -1268,12 +1398,16 @@ namespace Omnipotent.Services.Demiurge.Containers
 
             DesktopContainerRecord record;
             bool credentialsDelivered = false;
+            string scriptsHash = "";
             try
             {
                 // Before the first start: x11vnc asks for the password only if it is there when it starts.
                 try
                 {
-                    await DeliverComputerTokenAsync(create.ID, ct);
+                    var current = CurrentScripts();
+                    if (current == null || current.ContextHash == imageContextHash) await DeliverComputerTokenAsync(create.ID, ct);
+                    else await DeliverScriptsAsync(create.ID, current, ct); // the image is from an earlier build
+                    scriptsHash = current?.Hash ?? "";
                     credentialsDelivered = true;
                 }
                 catch (Exception ex) when (!ct.IsCancellationRequested)
@@ -1315,14 +1449,15 @@ namespace Omnipotent.Services.Demiurge.Containers
                     Width = resolvedWidth,
                     Height = resolvedHeight,
                     ImageContextHash = imageContextHash,
+                    ScriptsHash = scriptsHash,
                 };
                 registry.Add(record);
             }
             catch
             {
                 // The container was created (and possibly started) but never made it into the
-                // registry — with restart=unless-stopped it would otherwise run and hold ~2 GB
-                // forever, invisible to the registry-driven reap. Tear it down before rethrowing.
+                // registry — it would otherwise run and hold ~2 GB forever, invisible to the
+                // registry-driven reap. Tear it down before rethrowing.
                 // Uses CancellationToken.None so a cancelled create still cleans up after itself.
                 try { await docker.Containers.RemoveContainerAsync(create.ID, new ContainerRemoveParameters { Force = true }, CancellationToken.None); }
                 catch (Exception cleanupEx) { log($"Failed to remove container {create.ID[..12]} after a failed create: {cleanupEx.Message}"); }
@@ -1366,6 +1501,10 @@ namespace Omnipotent.Services.Demiurge.Containers
             }
         }
 
+        /// <summary>How long waking a computer may take before the caller is told it did not work. Starting one
+        /// has taken 81 seconds on the loaded server; giving up at 45 left it running with nobody knowing.</summary>
+        internal static readonly TimeSpan ResumeBudget = TimeSpan.FromMinutes(4);
+
         public async Task ResumeContainerAsync(DesktopContainerRecord record, CancellationToken ct = default)
         {
             await WithDeadlineAsync(async token =>
@@ -1375,21 +1514,113 @@ namespace Omnipotent.Services.Demiurge.Containers
                 if (!inspect.State.Running)
                 {
                     await TryMoveToDesktopNetworkAsync(docker, record.ContainerID, token);
+                    await AlignLimitsAsync(docker, record.ContainerID, inspect, token);
+                    if (CurrentScripts() is { } current && current.Hash != record.ScriptsHash)
+                    {
+                        try { record.ScriptsHash = await DeliverScriptsAsync(record.ContainerID, current, token) ?? ""; }
+                        catch (Exception ex) when (!token.IsCancellationRequested)
+                        {
+                            log($"Computer {ShortID(record.ContainerID)} starts with the scripts it has; this build's could not be delivered: {ex.Message}");
+                        }
+                        StewardTimingRun.Mark("updating its scripts", ignoreBelowMs: 100);
+                    }
                     await docker.Containers.StartContainerAsync(record.ContainerID, new ContainerStartParameters(), token);
                 }
                 StewardTimingRun.Mark("start container");
-                record.VncHostPort = await WaitForHostPortAsync(docker, record.ContainerID, token)
-                    ?? throw new InvalidOperationException("Resumed desktop has no VNC port.");
+                await ReadPortsAsync(docker, record, token);
                 StewardTimingRun.Mark("network ports");
-                inspect = await docker.Containers.InspectContainerAsync(record.ContainerID, token);
-                record.BrowserServiceHostPort = ResolvePublishedPort(inspect, BrowserServiceContainerPort) ?? 0;
-                record.Suspended = false;
-                record.Lost = false;
                 record.LastUsedAt = DateTime.UtcNow;
                 registry.Update(record);
                 return true;
-            }, TimeSpan.FromSeconds(45), "desktop resume", ct);
+            }, ResumeBudget, "waking the computer", ct);
         }
+
+        /// <summary>Takes a running container's current ports into its record, which makes it awake.</summary>
+        private async Task ReadPortsAsync(DockerClient docker, DesktopContainerRecord record, CancellationToken ct)
+        {
+            int port = await WaitForHostPortAsync(docker, record.ContainerID, ct)
+                ?? throw new InvalidOperationException($"The computer has no screen port (container state: {await DescribeStateAsync(docker, record.ContainerID, ct)}).");
+            var inspect = await docker.Containers.InspectContainerAsync(record.ContainerID, ct);
+            record.VncHostPort = port;
+            record.BrowserServiceHostPort = ResolvePublishedPort(inspect, BrowserServiceContainerPort) ?? 0;
+            record.Suspended = false;
+            record.Lost = false;
+        }
+
+        private static bool IsStopped(string? state) => state is "exited" or "dead" or "created";
+
+        /// <summary>
+        /// Corrects records that no longer say what Docker does, from one listing. A start given up on may
+        /// still have finished, which left a computer running that nothing counted or ever put to sleep; one
+        /// that stopped by itself stayed "awake" and failed every action; and one missing during an outage
+        /// stayed missing after it came back. <paramref name="busy"/> records are being started or stopped
+        /// right now and are left alone. Returns what changed.
+        /// </summary>
+        internal async Task<List<(DesktopContainerRecord Record, string Change)>> MatchRecordsAsync(
+            Func<DesktopContainerRecord, bool> busy, CancellationToken ct = default)
+        {
+            DateTime asked = DateTime.UtcNow;
+            var live = (await ListRunningAsync(ct)).ToDictionary(c => c.ID, StringComparer.Ordinal);
+            NoteAnswered();
+            var changes = new List<(DesktopContainerRecord, string)>();
+            foreach (var record in registry.All())
+            {
+                if (busy(record)) continue;
+                try
+                {
+                    string? listed = live.TryGetValue(record.ContainerID, out var container) ? container.State : null;
+                    bool stopped = IsStopped(listed), wasLost = record.Lost;
+                    if (listed == null ? wasLost || record.CreatedAt > asked.AddMinutes(-1)
+                        : stopped ? record.Suspended && !wasLost
+                        : listed != "running" || !record.Suspended && !wasLost) continue;
+                    // Found again, unless its owner was given another one meanwhile.
+                    if (listed != null && wasLost && HasOtherComputer(record)) continue;
+                    // The listing is older than a start or stop that finished since; only what still holds counts.
+                    if (await StateNowAsync(record.ContainerID, ct) != listed || busy(record)) continue;
+
+                    if (listed == null)
+                    {
+                        record.Lost = true;
+                        changes.Add((record, "unavailable"));
+                        log($"Computer {ShortID(record.ContainerID)} is gone from Docker and is marked missing.");
+                    }
+                    else if (stopped)
+                    {
+                        record.Suspended = true;
+                        record.Lost = false;
+                        changes.Add((record, "suspended"));
+                        log($"Computer {ShortID(record.ContainerID)} {(wasLost ? "was found again and is" : "had stopped by itself and is now")} asleep; it wakes on its next use.");
+                    }
+                    else
+                    {
+                        await WithDeadlineAsync(async token =>
+                        {
+                            await ReadPortsAsync(await GetClientAsync(token), record, token);
+                            return true;
+                        }, LookupBudget, "reading a computer's ports", ct);
+                        record.LastUsedAt = DateTime.UtcNow; // from here it goes to sleep again like any other
+                        changes.Add((record, wasLost ? "restored" : "resumed"));
+                        log($"Computer {ShortID(record.ContainerID)} runs although it was recorded as {(wasLost ? "missing" : "asleep")}; its record is corrected.");
+                    }
+                    registry.Update(record);
+                }
+                catch (Exception ex) when (!ct.IsCancellationRequested)
+                {
+                    log($"The record of computer {ShortID(record.ContainerID)} could not be corrected: {ex.Message}");
+                }
+            }
+            return changes;
+        }
+
+        /// <summary>A container's state as Docker names it, or null when there is no such container.</summary>
+        private Task<string?> StateNowAsync(string containerID, CancellationToken ct) => WithDeadlineAsync(async token =>
+        {
+            try { return (await (await GetClientAsync(token)).Containers.InspectContainerAsync(containerID, token)).State?.Status; }
+            catch (DockerContainerNotFoundException) { return null; }
+        }, LookupBudget, "a container's state", ct);
+
+        private bool HasOtherComputer(DesktopContainerRecord record) => registry.All().Any(r => !r.Lost
+            && r.ContainerID != record.ContainerID && r.StewardID == record.StewardID && r.AgentID == record.AgentID);
 
         // ── moving an existing desktop onto its own mounts ───────────────────────────────────────
 
@@ -1428,8 +1659,8 @@ namespace Omnipotent.Services.Demiurge.Containers
             await DeleteKeptImageAsync(image); // left by an attempt that was given up on
             await WithDeadlineAsync(async token =>
             {
-                // Its own client: the shared one gives up on any call after the library's 100 seconds.
-                var docker = clientInjected ? client! : new DockerClientConfiguration(new Uri(dockerUri), defaultTimeout: SaveDesktopBudget).CreateClient();
+                // Its own client: the shared one gives up on any call after SlowestCall.
+                var docker = clientInjected ? client! : DockerEngineConnection.CreateClient(dockerUri, SaveDesktopBudget);
                 try
                 {
                     await docker.Images.CommitContainerChangesAsync(new CommitContainerChangesParameters
@@ -1483,8 +1714,8 @@ namespace Omnipotent.Services.Demiurge.Containers
                 await DeliverComputerTokenAsync(replacementID, ct);
                 string entrypoint = Path.Combine(contextDir, EntrypointFile);
                 if (File.Exists(entrypoint))
-                    await WriteContainerFilesAsync(replacementID, HelperDirectory, new[] { (EntrypointFile, ReadContextFile(entrypoint)) },
-                        ExecutableFile, "entrypoint refresh", ct);
+                    await WriteContainerFilesAsync(replacementID, HelperDirectory, new[] { (EntrypointFile, ReadContextFile(entrypoint), ExecutableFile) },
+                        "entrypoint refresh", ct);
 
                 await WithDeadlineAsync(async token =>
                 {
@@ -1585,6 +1816,19 @@ namespace Omnipotent.Services.Demiurge.Containers
                     foreach (string tag in image.RepoTags ?? new List<string>())
                         if (tag.StartsWith(KeptImageRepository + ":", StringComparison.Ordinal) && !used.Contains(tag) && image.Created < cutoff)
                             await DeleteKeptImageAsync(tag);
+                // The image a rebuild replaced keeps its gigabytes without a name, once no computer uses it.
+                var inUse = containers.Select(c => c.ImageID).ToHashSet(StringComparer.Ordinal);
+                foreach (var image in await docker.Images.ListImagesAsync(new ImagesListParameters(), ct))
+                {
+                    if (image.RepoTags != null && image.RepoTags.Any(tag => tag != "<none>:<none>")) continue;
+                    if (!ContainerLabels.TryGet(image.Labels, ContextHashLabel, out _) || inUse.Contains(image.ID) || image.Created >= cutoff) continue;
+                    try
+                    {
+                        await docker.Images.DeleteImageAsync(image.ID, new ImageDeleteParameters(), ct);
+                        log("Removed a replaced desktop image that no computer uses.");
+                    }
+                    catch (DockerApiException ex) { log($"A replaced desktop image was not removed: {ex.Message}"); }
+                }
             }
             catch (Exception ex) when (!ct.IsCancellationRequested) { log($"Saved desktop images could not be checked: {ex.Message}"); }
         }
@@ -1634,7 +1878,7 @@ namespace Omnipotent.Services.Demiurge.Containers
         /// <summary>
         /// Safety-net reap of desktop containers Docker still runs but the registry has no record
         /// for — orphans left by a create that failed after start, a registry reset/corruption, or
-        /// any other drift. Because our containers carry restart=unless-stopped, an untracked one
+        /// any other drift. Containers from before 23 Dec 2026 carry restart=unless-stopped, so an untracked one
         /// would otherwise run (holding ~2 GB) forever, invisible to the registry-driven reap.
         /// Only containers older than <paramref name="minAge"/> are removed, so a container that is
         /// mid-provision (started, not yet in the registry) is never killed out from under itself.
@@ -1672,8 +1916,8 @@ namespace Omnipotent.Services.Demiurge.Containers
         /// <summary>All live Docker containers carrying our owner label (current or pre-rename value).</summary>
         public async Task<IList<ContainerListResponse>> ListRunningAsync(CancellationToken ct = default)
         {
-            var docker = await GetClientAsync();
-            return await ListOwnedAsync(docker, ct);
+            return await WithDeadlineAsync(async token => await ListOwnedAsync(await GetClientAsync(token), token),
+                LookupBudget, "the list of computers", ct);
         }
 
         /// <summary>Docker filters on one label value at a time, so filter on the key and keep both
@@ -1696,9 +1940,9 @@ namespace Omnipotent.Services.Demiurge.Containers
         /// carrying our ownership labels are adopted when their registry entry is missing;
         /// registry records whose container is gone are marked Lost (never silently dropped — the
         /// Commander should learn its desktop died). Running containers are re-inspected so a
-        /// changed ephemeral port is picked up; stopped-but-present containers are restarted.
+        /// changed ephemeral port is picked up; stopped-but-present containers are recorded asleep.
         /// </summary>
-        public async Task ReconcileAsync(CancellationToken ct = default)
+        public async Task ReconcileAsync(CancellationToken ct = default, Func<DesktopContainerRecord, bool>? busy = null)
         {
             IList<ContainerListResponse> live;
             try { live = await ListRunningAsync(ct); }
@@ -1793,7 +2037,7 @@ namespace Omnipotent.Services.Demiurge.Containers
             {
                 if (!liveByID.TryGetValue(record.ContainerID, out var summary))
                 {
-                    if (!record.Lost)
+                    if (!record.Lost && await StillHoldsAsync(record, state => state == null))
                     {
                         record.Lost = true;
                         registry.Update(record);
@@ -1802,18 +2046,23 @@ namespace Omnipotent.Services.Demiurge.Containers
                     continue;
                 }
 
-                if (record.Suspended) continue;
-                if (!string.Equals(summary.State, "running", StringComparison.OrdinalIgnoreCase))
+                if (record.Suspended && !record.Lost) continue;
+                if (IsStopped(summary.State))
                 {
-                    await TryMoveToDesktopNetworkAsync(docker, record.ContainerID, ct);
-                    try { await docker.Containers.StartContainerAsync(record.ContainerID, new ContainerStartParameters(), ct); }
-                    catch (Exception ex) { log($"Reconcile: failed to restart {record.ContainerID[..12]}: {ex.Message}"); continue; }
+                    // It stopped with Docker or with Windows. It wakes on its next use; starting all of them
+                    // here would load a host that has only just come back, past the memory it has.
+                    if (record.Lost && HasOtherComputer(record) || !await StillHoldsAsync(record, IsStopped)) continue;
+                    record.Suspended = true;
+                    record.Lost = false;
+                    registry.Update(record);
+                    log($"Reconcile: {record.ContainerID[..12]} is stopped and stays asleep until it is used.");
+                    continue;
                 }
 
                 try
                 {
                     var inspect = await docker.Containers.InspectContainerAsync(record.ContainerID, ct);
-                    await AlignMemoryLimitsAsync(docker, record.ContainerID, inspect, ct);
+                    await AlignLimitsAsync(docker, record.ContainerID, inspect, ct);
                     int? port = ResolveHostPort(inspect);
                     // Docker reassigns ephemeral published ports on restart, so both must be
                     // re-read together — a stale browser-service port silently sends every action
@@ -1849,21 +2098,34 @@ namespace Omnipotent.Services.Demiurge.Containers
                 }
             }
             log($"Container reconcile complete: {registry.All().Count(r => !r.Lost)} live desktop(s).");
+
+            // The listing is older than a start that finished since; a computer in use must not be recorded asleep or gone.
+            async Task<bool> StillHoldsAsync(DesktopContainerRecord record, Func<string?, bool> what)
+            {
+                if (busy?.Invoke(record) == true) return false;
+                try { return what(await StateNowAsync(record.ContainerID, ct)) && busy?.Invoke(record) != true; }
+                catch (Exception ex) when (!ct.IsCancellationRequested)
+                {
+                    log($"Reconcile: {ShortID(record.ContainerID)} could not be looked at again ({ex.Message}); its record stays as it is.");
+                    return false;
+                }
+            }
         }
 
         /// <summary>
-        /// Brings a desktop created under an older policy (2 GB, no reservation) onto the current
-        /// ceilings, so admission's arithmetic holds for the whole fleet and not just new machines.
+        /// Brings a desktop created under an older policy (2 GB, no reservation, started with Docker) onto
+        /// the current one, so admission's arithmetic holds for the whole fleet and not just new machines.
         /// Best-effort: the kernel may refuse to lower a ceiling below current use, in which case
         /// the desktop keeps its old limit until it is next stopped.
         /// </summary>
-        private async Task AlignMemoryLimitsAsync(DockerClient docker, string containerID,
+        private async Task AlignLimitsAsync(DockerClient docker, string containerID,
             ContainerInspectResponse inspect, CancellationToken ct)
         {
             var host = inspect.HostConfig;
             if (host == null) return;
             long swap = DesktopCapacityPolicy.DesktopMemoryLimitBytes + DesktopCapacityPolicy.DesktopSwapAllowanceBytes;
-            if (host.Memory == DesktopCapacityPolicy.DesktopMemoryLimitBytes
+            if ((host.RestartPolicy == null || host.RestartPolicy.Name is RestartPolicyKind.No or RestartPolicyKind.Undefined)
+                && host.Memory == DesktopCapacityPolicy.DesktopMemoryLimitBytes
                 && host.MemoryReservation == DesktopCapacityPolicy.DesktopMemoryReservationBytes
                 && host.MemorySwap == swap)
                 return;
@@ -1875,10 +2137,11 @@ namespace Omnipotent.Services.Demiurge.Containers
                     MemoryReservation = DesktopCapacityPolicy.DesktopMemoryReservationBytes,
                     MemorySwap = swap,
                     PidsLimit = DesktopCapacityPolicy.DesktopPidsLimit,
+                    RestartPolicy = DesktopRestartPolicy,
                 }, ct);
-                log($"Desktop {containerID[..Math.Min(12, containerID.Length)]} moved onto the current memory ceilings.");
+                log($"Desktop {containerID[..Math.Min(12, containerID.Length)]} moved onto the current memory ceilings and restart policy.");
             }
-            catch (Exception ex)
+            catch (Exception ex) when (!ct.IsCancellationRequested)
             {
                 log($"Desktop {containerID[..Math.Min(12, containerID.Length)]} kept its previous memory ceiling ({ex.Message}).");
             }
@@ -1891,8 +2154,8 @@ namespace Omnipotent.Services.Demiurge.Containers
         /// </summary>
         private static async Task<int?> WaitForHostPortAsync(DockerClient docker, string containerID, CancellationToken ct)
         {
-            const int maxAttempts = 20;   // 20 * 250ms = up to ~5s
-            for (int attempt = 0; attempt < maxAttempts; attempt++)
+            var waited = System.Diagnostics.Stopwatch.StartNew();
+            while (waited.Elapsed < TimeSpan.FromSeconds(40))
             {
                 var inspect = await docker.Containers.InspectContainerAsync(containerID, ct);
                 int? port = ResolveHostPort(inspect);
@@ -1902,10 +2165,28 @@ namespace Omnipotent.Services.Demiurge.Containers
                 if (inspect.State is { Running: false, Restarting: false })
                     return null;
 
-                await Task.Delay(250, ct);
+                await Task.Delay(waited.Elapsed < TimeSpan.FromSeconds(5) ? 250 : 1000, ct);
             }
             return null;
         }
+
+        /// <summary>How a container that no longer runs ended ("exited, exit 1"), or null when it runs or
+        /// Docker cannot say.</summary>
+        internal async Task<string?> StoppedStateAsync(string containerID, CancellationToken ct)
+        {
+            try
+            {
+                return await WithDeadlineAsync(async token =>
+                {
+                    var docker = await GetClientAsync(token);
+                    var state = (await docker.Containers.InspectContainerAsync(containerID, token)).State;
+                    return state == null || state.Running || state.Restarting ? null : await DescribeStateAsync(docker, containerID, token);
+                }, TimeSpan.FromSeconds(10), "a container's state", ct);
+            }
+            catch (Exception) when (!ct.IsCancellationRequested) { return null; }
+        }
+
+        internal string ImageFor(string stewardID) => imageForSteward(stewardID);
 
         /// <summary>Best-effort container status string for diagnostics; never throws.</summary>
         private static async Task<string> DescribeStateAsync(DockerClient docker, string containerID, CancellationToken ct)
