@@ -15,7 +15,7 @@ saving durable memories. Until 22 Nov 2026 those scripts were C#, compiled by Ro
 "Scripts are JavaScript" below for why that changed.
 
 Personality: sarcastic, witty, fiercely loyal to Klives; punchy answers, no walls of text.
-Access: gated to Klives (API routes require `KMPermissions.Klives`; Discord is owner-only).
+Access: API routes each name a `kliveagent.*` permission; Discord is owner-only.
 
 The key consequence: KliveAgent's "tools" are **arbitrary runtime scripts**, not only a fixed set of
 JSON-schema functions. That is a deliberately *more* powerful action surface — one composite
@@ -35,7 +35,7 @@ build context (system prompt + tools + history)
         │                          │
         ▼                          │
  model emits actions               │ append observations
- (KliveAgent: C# script blocks)    │
+ (KliveAgent: tools and scripts)   │
         │                          │
         ▼                          │
  harness executes them ────────────┘
@@ -83,9 +83,9 @@ budget. Persistent memory (`KliveAgentMemory`) gives cross-conversation recall v
 
 | Aspect | KliveAgent | Canonical coding agent |
 |---|---|---|
-| Action surface | Arbitrary runtime C# (Roslyn) over the live service graph | Fixed JSON-schema tools (read/edit/shell) |
+| Action surface | Native tools, and arbitrary runtime JavaScript (Jint) over the live service graph | Fixed JSON-schema tools (read/edit/shell) |
 | Purpose | Operate & orchestrate Omnipotent services | Edit files, run build/test, modify code |
-| Tool invocation | Model emits `{{{ C# }}}`; harness regex-parses & compiles | Provider returns structured `tool_calls` |
+| Tool invocation | Structured `tool_calls`; local models and prose replies use `{{{ }}}` blocks the harness parses | Provider returns structured `tool_calls` |
 | Loop | Think→Script→Observe; no fixed iteration cap, bounded by a per-run token/time budget + no-op/stall breakers | ReAct loop, usually bounded |
 | Memory of its own actions | Persisted + replayed into later turns; shared memory pool deduped on save, recency-ranked | Native via tool/assistant/tool-result messages |
 | Streaming | Token streaming implemented (SSE from the provider, surfaced to the UI) | Streamed |
