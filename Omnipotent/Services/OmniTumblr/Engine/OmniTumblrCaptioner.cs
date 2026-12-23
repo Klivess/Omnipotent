@@ -11,6 +11,21 @@ namespace Omnipotent.Services.OmniTumblr.Engine
     {
         public string Text { get; set; } = "";
         public string? Model { get; set; }
+        /// <summary>The reply reached the output ceiling, so its text is incomplete, or empty when thinking used all of it.</summary>
+        public bool CutOff { get; set; }
+    }
+
+    /// <summary>
+    /// What one call may spend. A model's thinking counts toward its output ceiling, so a ceiling sized for the
+    /// JSON alone can be used up before any JSON is written.
+    /// </summary>
+    public readonly record struct ReplyBudget(int MaxTokens, string Thinking)
+    {
+        public static readonly ReplyBudget Caption = new(4000, "low");
+        public static readonly ReplyBudget Screening = new(2000, "low");
+
+        /// <summary>For asking again after a cut-off: the same call would most likely be cut off again.</summary>
+        public ReplyBudget AfterCutOff() => new(MaxTokens * 2, "off");
     }
 
     /// <summary>The language model used for captions. Implemented over KliveLLM; tests use fakes.</summary>
@@ -18,7 +33,7 @@ namespace Omnipotent.Services.OmniTumblr.Engine
     {
         Task<bool> IsAvailableAsync(CancellationToken ct);
         Task<bool> SupportsImagesAsync(string? model, CancellationToken ct);
-        Task<CaptionModelReply> CompleteAsync(string systemPrompt, string userPrompt, IReadOnlyList<byte[]> jpegImages, string? model, int maxTokens, CancellationToken ct);
+        Task<CaptionModelReply> CompleteAsync(string systemPrompt, string userPrompt, IReadOnlyList<byte[]> jpegImages, string? model, ReplyBudget budget, CancellationToken ct);
     }
 
     /// <summary>
@@ -41,7 +56,7 @@ namespace Omnipotent.Services.OmniTumblr.Engine
             catch { return false; }
         }
 
-        public async Task<CaptionModelReply> CompleteAsync(string systemPrompt, string userPrompt, IReadOnlyList<byte[]> jpegImages, string? model, int maxTokens, CancellationToken ct)
+        public async Task<CaptionModelReply> CompleteAsync(string systemPrompt, string userPrompt, IReadOnlyList<byte[]> jpegImages, string? model, ReplyBudget budget, CancellationToken ct)
         {
             var llm = resolve() ?? throw new InvalidOperationException("KliveLLM is not running, so AI captions are unavailable.");
             string sessionId = "omnitumblr-caption-" + Guid.NewGuid().ToString("N");
@@ -54,12 +69,14 @@ namespace Omnipotent.Services.OmniTumblr.Engine
                 else
                     llm.AppendUserMessageToToolSession(sessionId, userPrompt);
 
-                var response = await llm.QueryToolSessionAsync(sessionId, null!, maxTokensOverride: maxTokens,
-                    modelOverride: string.IsNullOrWhiteSpace(model) ? null : model, cancellationToken: ct, thinkingOverride: "low",
-                    workClass: Omnipotent.Services.KliveLLM.AIRouterWorkClass.OneShot);
+                var response = await llm.QueryToolSessionAsync(sessionId, null!, maxTokensOverride: budget.MaxTokens,
+                    modelOverride: string.IsNullOrWhiteSpace(model) ? null : model, cancellationToken: ct, thinkingOverride: budget.Thinking,
+                    workClass: Omnipotent.Services.KliveLLM.AIRouterWorkClass.OneShot,
+                    // Without this AIRouter is never sent the level, and the model thinks at its own default.
+                    honourThinkingOnAIRouter: true);
                 if (!response.Success)
                     throw new InvalidOperationException(string.IsNullOrWhiteSpace(response.ErrorMessage) ? "The language model call failed." : response.ErrorMessage);
-                return new CaptionModelReply { Text = response.Response ?? "", Model = response.Model };
+                return new CaptionModelReply { Text = response.Response ?? "", Model = response.Model, CutOff = response.FinishReason == "length" };
             }
             finally
             {
@@ -126,14 +143,24 @@ namespace Omnipotent.Services.OmniTumblr.Engine
             Exception? last = null;
             CaptionResult? withoutTags = null;
             bool useSource = true;
+            var budget = ReplyBudget.Caption;
+            bool cutOffBefore = false;
 
             for (int attempt = 1; attempt <= 3; attempt++)
             {
                 ct.ThrowIfCancellationRequested();
                 try
                 {
-                    var reply = await model.CompleteAsync(system, user, vision ? request.Frames : Array.Empty<byte[]>(), settings.Model, 1100, ct);
-                    var parsed = ParseReply(reply.Text, settings, request.TagCount);
+                    var reply = await model.CompleteAsync(system, user, vision ? request.Frames : Array.Empty<byte[]>(), settings.Model, budget, ct);
+                    var parsed = ParseReply(reply.Text, settings, request.TagCount, reply.CutOff);
+                    if (reply.CutOff && parsed == null)
+                    {
+                        last = new FormatException($"The model's reply was cut off at {budget.MaxTokens} tokens, before a usable caption.");
+                        if (cutOffBefore) break;
+                        cutOffBefore = true;
+                        budget = budget.AfterCutOff();
+                        continue;
+                    }
                     if (parsed != null && UnaskedLink(parsed.Caption, request) is string link)
                     {
                         // Usually the source's own caption talking the model into its advert: ask again without it.
@@ -152,6 +179,12 @@ namespace Omnipotent.Services.OmniTumblr.Engine
                         // found only through its tags then goes out with none of its own. Ask once more.
                         if (request.TagCount == 0 || parsed.Tags.Count > 0 || withoutTags != null) return parsed;
                         withoutTags = parsed;
+                        if (reply.CutOff)
+                        {
+                            if (cutOffBefore) return parsed;
+                            cutOffBefore = true;
+                            budget = budget.AfterCutOff();
+                        }
                         user += "\n\nYour previous reply had no tags. Reply again with ONLY the JSON object, including \"tags\".";
                         continue;
                     }
@@ -172,6 +205,8 @@ namespace Omnipotent.Services.OmniTumblr.Engine
                 catch (Exception ex)
                 {
                     last = ex;
+                    // Some models refuse to have their thinking switched off.
+                    if (budget.Thinking == "off") budget = budget with { Thinking = "low" };
                     if (attempt < 3) await Task.Delay(TimeSpan.FromSeconds(2 * attempt), ct);
                 }
             }
@@ -302,12 +337,12 @@ namespace Omnipotent.Services.OmniTumblr.Engine
 
         /// <summary>Extracts {caption, tags, alt_text} from a model reply; null when nothing usable came back.</summary>
         /// <param name="maxTags">How many tags to keep; null keeps the blog's MaxSuggestedTags.</param>
-        internal static CaptionResult? ParseReply(string? raw, AiCaptionSettings settings, int? maxTags = null)
+        /// <param name="cutOff">The reply hit the output ceiling: text that is not the JSON asked for is then a fragment, not a caption.</param>
+        internal static CaptionResult? ParseReply(string? raw, AiCaptionSettings settings, int? maxTags = null, bool cutOff = false)
         {
             if (string.IsNullOrWhiteSpace(raw)) return null;
             string text = raw.Trim();
-            // Thinking models sometimes leak a reasoning block first.
-            text = Regex.Replace(text, "<think>.*?</think>", "", RegexOptions.Singleline | RegexOptions.IgnoreCase).Trim();
+            text = StripThinking(text);
             text = Regex.Replace(text, "^```(?:json)?\\s*|\\s*```$", "", RegexOptions.Multiline).Trim();
 
             JObject? obj = null;
@@ -332,7 +367,7 @@ namespace Omnipotent.Services.OmniTumblr.Engine
             {
                 // A bare caption is acceptable if it is caption-sized and not an apology or explanation.
                 var m = Regex.Match(text, "\"caption\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"");
-                caption = m.Success ? Regex.Unescape(m.Groups[1].Value) : text.Length <= Math.Max(40, settings.MaxLength * 2) && !text.Contains('{') ? text : null;
+                caption = m.Success ? Regex.Unescape(m.Groups[1].Value) : !cutOff && text.Length <= Math.Max(40, settings.MaxLength * 2) && !text.Contains('{') ? text : null;
                 // Broken JSON is usually a reply cut off part-way: keep the tags that arrived whole.
                 var list = Regex.Match(text, "\"tags\"\\s*:\\s*\\[([^\\]]*)");
                 if (m.Success && list.Success)
@@ -351,6 +386,13 @@ namespace Omnipotent.Services.OmniTumblr.Engine
                 AltText = string.IsNullOrWhiteSpace(alt) ? null : Clip(alt.Trim(), 400),
             };
         }
+
+        /// <summary>
+        /// Thinking models sometimes leak a reasoning block first. One that never closes was cut off part-way, and
+        /// runs to the end: a draft inside it is not the answer.
+        /// </summary>
+        internal static string StripThinking(string text) =>
+            Regex.Replace(text, "<think>.*?(?:</think>|\\z)", "", RegexOptions.Singleline | RegexOptions.IgnoreCase).Trim();
 
         private static bool LooksLikeRefusal(string caption)
         {
