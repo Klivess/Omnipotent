@@ -13,6 +13,7 @@ using System.Net.Http;
 using System.Reflection;
 using System.Text;
 using System.Threading;
+using System.Threading.Channels;
 using System.Threading.Tasks;
 using static Omnipotent.Logging.OmniLogging;
 using Omnipotent.Profiles.Permissions;
@@ -43,6 +44,10 @@ namespace Omnipotent.Logging
 
         public ConcurrentQueue<LoggedMessage> messagesToLog = new();
         public ConcurrentQueue<LoggedMessage> overallMessages = new();
+        // One token at most. It is written after the message is queued, and the loop empties the queue after
+        // taking it, so a token already waiting covers every message queued before it is taken.
+        private readonly Channel<bool> messageQueued = Channel.CreateBounded<bool>(
+            new BoundedChannelOptions(1) { FullMode = BoundedChannelFullMode.DropWrite });
 
         // Bounded retention for the in-memory log buffer. It previously grew without
         // limit for the whole process lifetime, so /api/logs serialized an ever-growing
@@ -396,6 +401,13 @@ Data:
             while (overallMessages.Count > MaxRetainedLogs && overallMessages.TryDequeue(out _)) { }
         }
 
+        /// <summary>The only way in to the queue: a message put there directly would wait for the next one to wake the loop.</summary>
+        private void QueueMessage(LoggedMessage message)
+        {
+            messagesToLog.Enqueue(message);
+            messageQueued.Writer.TryWrite(true);
+        }
+
         private async Task BeginLogLoop()
         {
             while (true)
@@ -433,7 +445,7 @@ Data:
                 }
                 else
                 {
-                    await Task.Delay(10);
+                    await messageQueued.Reader.ReadAsync();
                 }
             }
         }
@@ -474,7 +486,7 @@ Data:
             }
             log.TimeOfLog = DateTime.Now;
             log.appearInConsole = appearInConsole;
-            messagesToLog.Enqueue(log);
+            QueueMessage(log);
             return log;
         }
 
@@ -495,7 +507,7 @@ Data:
             }
             log.TimeOfLog = DateTime.Now;
             log.appearInConsole = appearInConsole;
-            messagesToLog.Enqueue(log);
+            QueueMessage(log);
             return log;
         }
 
@@ -504,7 +516,7 @@ Data:
             loggedmessage.oldMessage = loggedmessage.message;
             loggedmessage.message = newMessage;
             loggedmessage.type = LogType.Update;
-            messagesToLog.Enqueue(loggedmessage);
+            QueueMessage(loggedmessage);
         }
 
         public LoggedMessage LogError(string serviceName, string error, bool appearInConsole = true)
@@ -524,7 +536,7 @@ Data:
             }
             log.TimeOfLog = DateTime.Now;
             log.appearInConsole = appearInConsole;
-            messagesToLog.Enqueue(log);
+            QueueMessage(log);
             return log;
         }
 
