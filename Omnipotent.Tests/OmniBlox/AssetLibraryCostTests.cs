@@ -225,6 +225,61 @@ VALUES ($id, $name, $desc, $status, $attempts, $placeable, $tri, $scripts, $hasS
         }
 
         [Fact]
+        public void LookupsAndLists_NeverWaitForWhateverHoldsTheLibrary()
+        {
+            // 23 Dec 2026: playtests hung on "Sending the newest build…" and worlds never drew. A compile looks up every
+            // model it places, and each lookup stood in line for the library's one lock behind scans of the whole table.
+            var library = fixture.Library;
+            long id = library.Recent(AssetStatus.Labeled, 1).Single().AssetId;
+            using var holding = new ManualResetEventSlim();
+            using var release = new ManualResetEventSlim();
+            var holder = Task.Run(() => library.HoldLockFor(() => { holding.Set(); release.Wait(TimeSpan.FromSeconds(60)); }));
+            Assert.True(holding.Wait(TimeSpan.FromSeconds(10)));
+            try
+            {
+                var reads = Task.Run(() =>
+                {
+                    Assert.Equal(id, library.Get(id)!.AssetId);
+                    Assert.Equal(5, library.Recent(null, 5).Count);
+                    Assert.NotEmpty(library.Search(new AssetSearchQuery { Text = "", PlaceableOnly = true, Limit = 3 }));
+                    library.Coverage("tree");
+                    library.NextForDownload(4);
+                    library.NextForLabel(4);
+                    library.NextForRelabel(4, AssetLabeler.ScaleVersion);
+                    library.NeedingThumbnails(4);
+                    library.ReferenceCandidates(4);
+                    Assert.Equal(LiveSizedLibrary.Labeled, library.Labeled().Count);
+                });
+                Assert.True(reads.Wait(TimeSpan.FromSeconds(45)), "a read waited for the library's lock");
+            }
+            finally
+            {
+                release.Set();
+                holder.Wait(TimeSpan.FromSeconds(10));
+            }
+        }
+
+        [Fact]
+        public void AReadSeesWhatWasJustWritten_AndAClosedLibrarySaysSo()
+        {
+            using var dir = new TempDir();
+            var library = new AssetLibrary(dir.Path);
+            Assert.Throws<InvalidOperationException>(() => library.Get(1));
+            library.Open();
+            for (int i = 1; i <= 20; i++)
+            {
+                library.UpsertDiscovered(new[] { new CreatorStoreAsset { AssetId = i, Name = "crate " + i, AssetTypeId = 10, Triangles = 900 } }, "crate", 0, DateTime.UtcNow);
+                Assert.Equal("crate " + i, library.Get(i)!.Name);
+                library.MarkRejected(i, "a test");
+                Assert.Equal(AssetStatus.Rejected, library.Get(i)!.Status);
+            }
+            library.Dispose();
+            Assert.Throws<InvalidOperationException>(() => library.Get(1));
+            // Nothing of it keeps the file open.
+            File.Delete(Path.Combine(dir.Path, "library.db"));
+        }
+
+        [Fact]
         public void PreviewedModelsItWillNeverDownload_DoNotStopDiscovery()
         {
             // Live 13 Nov: 4,740 previewed, none downloadable, so discovery had waited since 4 Nov with nothing else to do.

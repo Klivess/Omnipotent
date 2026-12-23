@@ -97,6 +97,8 @@ namespace Omnipotent.Services.OmniBlox
                 ("/omniblox/games/test", TestGame, post, OmniBloxPerms.StudioAct),
                 ("/omniblox/games/maintain", MaintainGame, post, OmniBloxPerms.StudioAct),
                 ("/omniblox/games/playtest", PlaytestGame, post, OmniBloxPerms.StudioAct),
+                ("/omniblox/games/playtest/progress", PlaytestProgressOf, get, OmniBloxPerms.StudioRead),
+                ("/omniblox/games/playtest/cancel", PlaytestCancel, post, OmniBloxPerms.StudioAct),
                 ("/omniblox/games/playtest/follow", PlaytestFollow, post, OmniBloxPerms.StudioAct),
                 ("/omniblox/games/approve", ApproveLaunch, post, OmniBloxPerms.StudioManage),
                 ("/omniblox/games/reject", RejectLaunch, post, OmniBloxPerms.StudioManage),
@@ -306,9 +308,18 @@ namespace Omnipotent.Services.OmniBlox
             // Revalidated on every view: an unchanged world costs a 304 and no compile.
             await req.ReturnValidatedBinaryResponse(WeakETag(key), () => worldCache.GetAsync(key, () =>
             {
+                var timer = System.Diagnostics.Stopwatch.StartNew();
                 var result = Ctx.Compile(game.GameId, placeFile: false);
-                if (result.Parts.Count == 0 && result.Terrain == null) throw NotFound("The world is empty.");
-                try { return Ctx.RenderCompiled(game.GameId, result, view, width, height, labels: labels, caption: false, marketing: marketing); }
+                var compiled = timer.Elapsed;
+                if (result.Parts.Count == 0 && result.Terrain == null)
+                    throw NotFound(result.Ok ? "The world is empty." : "The world does not build right now: " + result.Errors[0]);
+                try
+                {
+                    byte[] picture = Ctx.RenderCompiled(game.GameId, result, view, width, height, labels: labels, caption: false, marketing: marketing);
+                    if (timer.Elapsed.TotalSeconds > 15)
+                        Ctx.Log($"[OmniBlox] the {view} picture of {game.DisplayTitle} took {timer.Elapsed.TotalSeconds:0.0} s ({compiled.TotalSeconds:0.0} s of it building the world, {result.Parts.Count} parts)");
+                    return picture;
+                }
                 catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or FormatException) { throw Bad(ex.Message); }
             }), "image/png", RevalidateCaching);
         }
@@ -631,14 +642,24 @@ namespace Omnipotent.Services.OmniBlox
             await Respond(req, new { ok = true });
         }
 
-        /// <summary>Publishes a playtest build to the game's private experience and answers with the link that joins it.</summary>
+        /// <summary>
+        /// {gameId, build?, fresh?, track?}: publishes a playtest build to the game's private experience. With track it
+        /// starts in the background and answers at once with its progress (or that of the one already running, joined);
+        /// without, it answers when Roblox has the build, with the link that joins it.
+        /// </summary>
         private async Task PlaytestGame(UserRequest req)
         {
             var body = Body(req);
             string id = Required(body, "gameId");
-            RequireGame(id);
+            var game = RequireGame(id);
             string build = (string?)body["build"] is { Length: > 0 } b ? b.Trim() : "latest";
             bool fresh = (bool?)body["fresh"] ?? false;
+            if ((bool?)body["track"] ?? false)
+            {
+                var (job, joined) = Ctx.Playtests.Start(id, build, fresh);
+                await Respond(req, new { ok = true, joined, job = JobView(job, game.DisplayTitle) });
+                return;
+            }
             PlaytestPublishResult result;
             try
             {
@@ -650,14 +671,37 @@ namespace Omnipotent.Services.OmniBlox
             }
             catch (Roblox.RobloxApiException ex)
             {
-                throw new RouteException(HttpStatusCode.BadGateway, "Roblox did not take the build: " + ex.Message);
+                throw new RouteException(HttpStatusCode.BadGateway, Playtests.Explain(ex));
             }
             catch (Exception ex) when (ex is HttpRequestException or TimeoutException or TaskCanceledException)
             {
-                throw new RouteException(HttpStatusCode.GatewayTimeout, "Could not reach Roblox: " + ex.Message);
+                throw new RouteException(HttpStatusCode.GatewayTimeout, Playtests.Explain(ex));
             }
+            await Respond(req, ResultView(result));
+        }
+
+        /// <summary>?id=: the game's newest playtest job, running or ended; null when none has run since the server started.</summary>
+        private Task PlaytestProgressOf(UserRequest req)
+        {
+            var game = RequireGame(RequiredQuery(req, "id"));
+            return Respond(req, new { job = Ctx.Playtests.Job(game.GameId) is { } job ? JobView(job, game.DisplayTitle) : null });
+        }
+
+        /// <summary>{gameId}: stops the game's running playtest before Roblox has it (cancelled false when it is too late or none runs).</summary>
+        private async Task PlaytestCancel(UserRequest req)
+        {
+            string id = Required(Body(req), "gameId");
+            var game = RequireGame(id);
+            var job = Ctx.Playtests.Job(id);
+            bool cancelled = job?.Cancel() ?? false;
+            await Respond(req, new { ok = true, cancelled, job = job == null ? null : JobView(job, game.DisplayTitle) });
+        }
+
+        /// <summary>A playtest that reached Roblox: the reply of the untracked route, and "result" on a finished job.</summary>
+        internal static object ResultView(PlaytestPublishResult result)
+        {
             var p = result.Publish;
-            await Respond(req, new
+            return new
             {
                 ok = true,
                 build = p.Build,
@@ -670,7 +714,42 @@ namespace Omnipotent.Services.OmniBlox
                 ownExperience = p.OwnExperience,
                 serversRestarted = p.ServersRestarted,
                 warnings = result.Warnings,
-            });
+            };
+        }
+
+        internal static object JobView(PlaytestJob job, string title)
+        {
+            var p = job.Progress();
+            return new
+            {
+                id = p.JobId,
+                gameId = p.GameId,
+                title,
+                asked = p.Asked,
+                fresh = p.Fresh,
+                state = p.State,
+                stage = p.Stage,
+                detail = p.Detail,
+                percent = p.Percent,
+                build = p.Build,
+                objects = p.Objects == null ? null : new { done = p.Objects.Done, total = p.Objects.Total },
+                upload = p.Upload == null ? null : new
+                {
+                    sent = p.Upload.Sent,
+                    total = p.Upload.Total,
+                    attempt = p.Upload.Attempt,
+                    maxAttempts = p.Upload.MaxAttempts,
+                    bytesPerSecond = p.Upload.BytesPerSecond,
+                    problem = p.Upload.Problem,
+                },
+                canCancel = p.CanCancel,
+                elapsedMs = p.ElapsedMs,
+                stageMs = p.StageMs,
+                idleMs = p.IdleMs,
+                stages = p.Stages.Select(s => new { stage = s.Stage, ms = s.Ms }),
+                error = p.Error,
+                result = job.Result == null ? null : ResultView(job.Result),
+            };
         }
 
         private async Task PlaytestFollow(UserRequest req)

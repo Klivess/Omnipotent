@@ -13,6 +13,9 @@ namespace Omnipotent.Tests.OmniBlox
         public string Path { get; }
         public void Dispose()
         {
+            // A pooled SQLite connection keeps its file open, and then nothing here could be deleted: every run left
+            // its folders behind (7,361 of them, over 4 GB, by 23 Dec 2026).
+            try { TestSqlitePools.ClearUnder(Path); } catch { }
             try { Directory.Delete(Path, true); } catch { }
         }
     }

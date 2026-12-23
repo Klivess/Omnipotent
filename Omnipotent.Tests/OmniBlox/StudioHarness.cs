@@ -449,7 +449,13 @@ namespace Omnipotent.Tests.OmniBlox
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
             string url = request.RequestUri!.ToString();
-            string body = request.Content == null ? "" : request.Content is ByteArrayContent b && request.Content.Headers.ContentType?.MediaType == "application/xml" ? "<place>" : await request.Content.ReadAsStringAsync(ct);
+            string body = "";
+            if (request.Content?.Headers.ContentType?.MediaType == "application/xml")
+            {
+                await request.Content.CopyToAsync(Stream.Null, ct); // taken, as a connection would, so its progress is heard
+                body = "<place>";
+            }
+            else if (request.Content != null) body = await request.Content.ReadAsStringAsync(ct);
             lock (Requests) Requests.Add((request.Method.Method, url, body.Length > 4000 ? body[..4000] : body));
             if (OnRequest is { } onRequest) await onRequest(request.Method.Method, url, body);
             var uri = request.RequestUri;

@@ -78,6 +78,48 @@ namespace Omnipotent.Services.OmniBlox.Roblox
     }
 
     /// <summary>
+    /// How far an upload has got: which try this is, how much of the file the connection has taken, and why the try
+    /// before it failed (null on the first).
+    /// </summary>
+    public sealed record UploadStep(int Attempt, int MaxAttempts, long Sent, long Total, string? Problem);
+
+    /// <summary>A file sent as a request's whole body, reporting as it goes.</summary>
+    public sealed record RobloxUpload(byte[] Bytes, string ContentType, Action<UploadStep>? Progress);
+
+    /// <summary>A request body written in small pieces, so that how much has gone is known while it is going.</summary>
+    internal sealed class UploadContent : HttpContent
+    {
+        private const int Piece = 64 * 1024;
+        private readonly byte[] bytes;
+        private readonly Action<long> moved;
+
+        public UploadContent(byte[] bytes, string contentType, Action<long> moved)
+        {
+            this.bytes = bytes;
+            this.moved = moved;
+            Headers.ContentType = new MediaTypeHeaderValue(contentType);
+        }
+
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context) => SerializeToStreamAsync(stream, context, CancellationToken.None);
+
+        protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context, CancellationToken ct)
+        {
+            for (int at = 0; at < bytes.Length; at += Piece)
+            {
+                int size = Math.Min(Piece, bytes.Length - at);
+                await stream.WriteAsync(bytes.AsMemory(at, size), ct);
+                moved(at + size);
+            }
+        }
+
+        protected override bool TryComputeLength(out long length)
+        {
+            length = bytes.Length;
+            return true;
+        }
+    }
+
+    /// <summary>
     /// Shared transport for every Roblox call: per-endpoint-family rate buckets (kept well under the
     /// published limits, since one key serves the whole studio), retries with exponential backoff on
     /// 429 / 5xx / transport errors, and Retry-After when Roblox sends it.
@@ -99,6 +141,15 @@ namespace Omnipotent.Services.OmniBlox.Roblox
             this.delay = delay ?? Task.Delay;
         }
 
+        /// <summary>How long one try of a call may take, and how long Roblox may take to answer once it has a whole upload.</summary>
+        public TimeSpan AnswerWithin { get; init; } = TimeSpan.FromSeconds(100);
+
+        /// <summary>
+        /// How long an upload may go without a byte moving. The whole upload used to share the 100 seconds: a dressed
+        /// place is over 20 MB, so on a busy connection every try was cut off part-way and started again from nothing.
+        /// </summary>
+        public TimeSpan UploadStall { get; init; } = TimeSpan.FromSeconds(60);
+
         public static HttpClient CreateDefaultClient()
         {
             var handler = new SocketsHttpHandler
@@ -109,7 +160,7 @@ namespace Omnipotent.Services.OmniBlox.Roblox
                 // (RobloxSessionClient), never on public or Open Cloud requests.
                 UseCookies = false,
             };
-            var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(100) };
+            var client = new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan }; // SendAsync limits every try itself
             client.DefaultRequestHeaders.UserAgent.ParseAdd(UserAgent);
             return client;
         }
@@ -138,22 +189,43 @@ namespace Omnipotent.Services.OmniBlox.Roblox
             ["cdn"] = 600,
         };
 
-        public async Task<RobloxResponse> SendAsync(string bucket, Func<HttpRequestMessage> build, CancellationToken ct, int maxAttempts = 4)
+        /// <param name="upload">The body, when it is a file whose progress matters; it replaces whatever body <paramref name="build"/> sets.</param>
+        public async Task<RobloxResponse> SendAsync(string bucket, Func<HttpRequestMessage> build, CancellationToken ct, int maxAttempts = 4, RobloxUpload? upload = null)
         {
             Exception? lastError = null;
+            string? problem = null;
+            long total = upload?.Bytes.Length ?? 0;
             for (int attempt = 1; attempt <= maxAttempts; attempt++)
             {
                 await AcquireAsync(bucket, ct);
                 HttpResponseMessage? response = null;
+                long sent = 0;
+                using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                limit.CancelAfter(upload == null ? AnswerWithin : UploadStall);
                 try
                 {
                     using var request = build();
-                    response = await http.SendAsync(request, HttpCompletionOption.ResponseContentRead, ct);
-                    byte[] bytes = await response.Content.ReadAsByteArrayAsync(ct);
+                    if (upload != null)
+                    {
+                        int number = attempt;
+                        string? before = problem;
+                        upload.Progress?.Invoke(new UploadStep(number, maxAttempts, 0, total, before));
+                        request.Content = new UploadContent(upload.Bytes, upload.ContentType, now =>
+                        {
+                            Volatile.Write(ref sent, now);
+                            // Every piece that moves buys more time; the last one starts the wait for Roblox's answer.
+                            try { limit.CancelAfter(now < total ? UploadStall : AnswerWithin); }
+                            catch (ObjectDisposedException) { return; } // Roblox answered before it had the whole file
+                            upload.Progress?.Invoke(new UploadStep(number, maxAttempts, now, total, before));
+                        });
+                    }
+                    response = await http.SendAsync(request, HttpCompletionOption.ResponseContentRead, limit.Token);
+                    byte[] bytes = await response.Content.ReadAsByteArrayAsync(limit.Token);
                     string body = LooksTextual(response.Content.Headers.ContentType) ? System.Text.Encoding.UTF8.GetString(bytes) : "";
                     var result = new RobloxResponse(response.StatusCode, body, bytes, response.Headers, response.Content.Headers);
                     if (IsRetryable(response.StatusCode) && attempt < maxAttempts)
                     {
+                        problem = $"Roblox answered {(int)response.StatusCode} {response.StatusCode}";
                         await delay(Backoff(attempt, response.Headers.RetryAfter), ct);
                         continue;
                     }
@@ -162,11 +234,17 @@ namespace Omnipotent.Services.OmniBlox.Roblox
                 catch (HttpRequestException ex) when (attempt < maxAttempts)
                 {
                     lastError = ex;
+                    problem = ex.Message;
                     await delay(Backoff(attempt, null), ct);
                 }
-                catch (TaskCanceledException ex) when (!ct.IsCancellationRequested && attempt < maxAttempts)
+                catch (OperationCanceledException ex) when (!ct.IsCancellationRequested) // out of time, not our caller
                 {
-                    lastError = ex; // the client timeout, not our caller
+                    problem = upload != null && Volatile.Read(ref sent) < total
+                        ? $"the upload stopped after {Megabytes(Volatile.Read(ref sent))} of {Megabytes(total)} MB and did not move again for {UploadStall.TotalSeconds:0} seconds"
+                        : $"Roblox did not answer within {AnswerWithin.TotalSeconds:0} seconds";
+                    // The type callers have always caught for a call that ran out of time.
+                    lastError = new TaskCanceledException(problem, ex);
+                    if (attempt == maxAttempts) throw lastError;
                     await delay(Backoff(attempt, null), ct);
                 }
                 finally
@@ -176,6 +254,8 @@ namespace Omnipotent.Services.OmniBlox.Roblox
             }
             throw lastError ?? new HttpRequestException("Roblox request failed.");
         }
+
+        private static string Megabytes(long bytes) => (bytes / 1048576.0).ToString("0.0", System.Globalization.CultureInfo.InvariantCulture);
 
         private static bool IsRetryable(HttpStatusCode status) =>
             status == HttpStatusCode.TooManyRequests || (int)status >= 500;

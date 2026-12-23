@@ -5,6 +5,7 @@ using Omnipotent.Services.OmniBlox.Core;
 using Omnipotent.Services.OmniBlox.Pipeline;
 using Omnipotent.Services.OmniBlox.Pipeline.Tools;
 using Omnipotent.Services.OmniBlox.Rbx;
+using Omnipotent.Services.OmniBlox.Roblox;
 
 namespace Omnipotent.Tests.OmniBlox
 {
@@ -258,6 +259,236 @@ namespace Omnipotent.Tests.OmniBlox
             h.Now = h.Now.AddDays(4);
             Assert.DoesNotContain("The owner playtested", Briefing.Build(h.Game(id), h.Ctx));
             Assert.False(h.Ctx.Playtests.IsPlaying(h.Game(id)));
+        }
+
+        // ─────────────── jobs: the click starts it, the page watches it ───────────────
+
+        /// <summary>Holds Roblox's answer to the next place upload until released (and hears when it has the file).</summary>
+        private static (Task Arrived, TaskCompletionSource Release) HoldUpload(StudioHarness h)
+        {
+            var arrived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            h.Roblox.OnRequest = async (_, url, _) =>
+            {
+                if (!url.Contains("/versions?versionType=Published")) return;
+                arrived.TrySetResult();
+                await release.Task;
+            };
+            return (arrived.Task, release);
+        }
+
+        private static readonly TimeSpan Soon = TimeSpan.FromSeconds(30);
+
+        [Fact]
+        public async Task APlaytestJob_SaysHowFarItIs_AndASecondClickJoinsIt()
+        {
+            var (h, id) = await BuiltGameAsync();
+            using var _ = h;
+            Assert.Null(h.Ctx.Playtests.Job(id));
+            var (arrived, release) = HoldUpload(h);
+
+            var (job, joined) = h.Ctx.Playtests.Start(id, "latest", fresh: false);
+            Assert.False(joined);
+            await arrived.WaitAsync(Soon);
+
+            // Roblox has the whole file and has not answered yet.
+            var at = job.Progress();
+            Assert.Equal("running", at.State);
+            Assert.Equal("process", at.Stage);
+            Assert.Equal("r1", at.Build);
+            Assert.Equal(at.Objects!.Total, at.Objects.Done);
+            Assert.True(at.Objects.Total > 0);
+            Assert.True(at.Upload!.Total > 10_000);
+            Assert.Equal(at.Upload.Total, at.Upload.Sent);
+            Assert.Equal(1, at.Upload.Attempt);
+            Assert.InRange(at.Percent, 90, 95);
+            Assert.True(at.CanCancel);
+
+            // Another click, another tab: the same one, not a second upload.
+            var (same, again) = h.Ctx.Playtests.Start(id, "r1", fresh: true);
+            Assert.True(again);
+            Assert.Same(job, same);
+            Assert.Same(job, h.Ctx.Playtests.Job(id));
+
+            release.SetResult();
+            await job.Work.WaitAsync(Soon);
+            var done = job.Progress();
+            Assert.Equal("done", done.State);
+            Assert.Equal(100, done.Percent);
+            Assert.False(done.CanCancel);
+            Assert.Equal(new[] { "build", "experience", "upload", "process", "restart" }, done.Stages.Select(s => s.Stage));
+            Assert.Equal("https://www.roblox.com/games/start?placeId=2002", job.Result!.JoinUrl);
+            Assert.True(h.Game(id).Playtest.SaveSlot <= 1); // the joined click's "fresh" started nothing over
+            Assert.Single(h.Roblox.Requests, r => r.Url.Contains("versionType=Published"));
+
+            var view = JObject.Parse(OmniBloxViews.Serialize(OmniBloxRoutes.JobView(job, "Lava Forest Obby")));
+            Assert.Equal("done", (string?)view["state"]);
+            Assert.Equal("Lava Forest Obby", (string?)view["title"]);
+            Assert.Equal(job.Result.JoinUrl, (string?)view["result"]!["joinUrl"]);
+            Assert.Equal("r1", (string?)view["result"]!["build"]);
+
+            // Playing again starts a new job, which finds the build already there.
+            h.Roblox.OnRequest = null;
+            var (next, _) = h.Ctx.Playtests.Start(id, "latest", fresh: false);
+            Assert.NotSame(job, next);
+            await next.Work.WaitAsync(Soon);
+            Assert.True(next.Result!.Reused);
+            Assert.Equal(100, next.Progress().Percent);
+        }
+
+        [Fact]
+        public async Task ACancelledPlaytest_StopsWhereItIs_AndTheNextOneStillWorks()
+        {
+            var (h, id) = await BuiltGameAsync();
+            using var _ = h;
+            var (arrived, release) = HoldUpload(h);
+            var (job, _) = h.Ctx.Playtests.Start(id, "latest", fresh: false);
+            await arrived.WaitAsync(Soon);
+
+            Assert.True(job.Cancel());
+            Assert.False(job.Progress().CanCancel);
+            release.SetCanceled();
+            await job.Work.WaitAsync(Soon);
+            Assert.Equal("cancelled", job.Progress().State);
+            Assert.Null(job.Result);
+            Assert.Null(h.Game(id).Playtest.LastPublish);
+            Assert.False(job.Cancel()); // it has ended
+
+            h.Roblox.OnRequest = null;
+            var (next, joined) = h.Ctx.Playtests.Start(id, "latest", fresh: false);
+            Assert.False(joined);
+            await next.Work.WaitAsync(Soon);
+            Assert.Equal("done", next.Progress().State);
+        }
+
+        [Fact]
+        public async Task AFailedPlaytest_SaysWhy()
+        {
+            var (h, id) = await BuiltGameAsync();
+            using var _ = h;
+            h.Roblox.RefusePlaceUploads = true;
+            var (job, _) = h.Ctx.Playtests.Start(id, "latest", fresh: false);
+            await job.Work.WaitAsync(Soon);
+            var failed = job.Progress();
+            Assert.Equal("failed", failed.State);
+            Assert.Contains("Roblox did not take the build", failed.Error);
+            Assert.Contains("unauthorized", failed.Error, StringComparison.OrdinalIgnoreCase);
+
+            var (missing, _) = h.Ctx.Playtests.Start(id, "r9", fresh: false);
+            await missing.Work.WaitAsync(Soon);
+            Assert.Contains("There is no r9", missing.Progress().Error);
+            Assert.Equal("build", missing.Progress().Stage);
+        }
+
+        [Fact]
+        public async Task APlaytestBehindAnother_SaysWhatItWaitsFor()
+        {
+            var (h, id) = await BuiltGameAsync();
+            using var _ = h;
+            h.Ctx.Settings.PlaytestSlot = new ExperienceSlot { UniverseId = 3003, PlaceId = 4004 };
+            var (arrived, release) = HoldUpload(h);
+            var (job, _) = h.Ctx.Playtests.Start(id, "latest", fresh: false);
+            await arrived.WaitAsync(Soon);
+
+            // The untracked route (and Follow) shares the way into Roblox; so would another game's job.
+            var second = new PlaytestJob(id, "latest", fresh: false);
+            var publishing = Task.Run(() => h.Ctx.Playtests.PublishAsync(id, "latest", false, false, CancellationToken.None, second));
+            var until = DateTime.UtcNow + Soon;
+            while (second.Progress().Stage != "experience" && DateTime.UtcNow < until) await Task.Delay(20);
+            Assert.Equal("experience", second.Progress().Stage);
+            Assert.Contains("Waiting for the playtest before this one", second.Progress().Detail);
+
+            release.SetResult();
+            Assert.True((await publishing.WaitAsync(Soon)).Reused);
+            await job.Work.WaitAsync(Soon);
+            Assert.Null(second.Progress().Detail);
+        }
+
+        // ─────────────── uploads ───────────────
+
+        /// <summary>A connection that takes an upload at its own pace: <paramref name="pace"/> runs after every piece.</summary>
+        private sealed class SlowConnection(Func<long, CancellationToken, Task> pace) : HttpMessageHandler
+        {
+            public int Tries;
+
+            private sealed class Paced(Func<long, CancellationToken, Task> pace) : Stream
+            {
+                private long taken;
+                public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken ct = default) => await pace(taken += buffer.Length, ct);
+                public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken ct) => WriteAsync(buffer.AsMemory(offset, count), ct).AsTask();
+                public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+                public override void Flush() { }
+                public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+                public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+                public override void SetLength(long value) => throw new NotSupportedException();
+                public override bool CanRead => false;
+                public override bool CanSeek => false;
+                public override bool CanWrite => true;
+                public override long Length => taken;
+                public override long Position { get => taken; set => throw new NotSupportedException(); }
+            }
+
+            protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+            {
+                Tries++;
+                await request.Content!.CopyToAsync(new Paced(pace), ct);
+                return new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = new StringContent("{\"versionNumber\":5}", System.Text.Encoding.UTF8, "application/json") };
+            }
+        }
+
+        private static RobloxCloudClient CloudOver(SlowConnection connection, TimeSpan stall, TimeSpan answer) =>
+            new(new RobloxHttp(new HttpClient(connection), () => DateTime.UtcNow, (_, _) => Task.CompletedTask) { UploadStall = stall, AnswerWithin = answer }, () => "k", (_, _) => Task.CompletedTask);
+
+        private const int Pieces = 10;
+        private static readonly byte[] Place = new byte[Pieces * 64 * 1024];
+
+        [Fact]
+        public async Task ASlowUpload_IsNotCutOffWhileItMoves()
+        {
+            // Ten pieces of 100 ms each against a 600 ms limit: it takes longer than the limit, and never stops for as long.
+            var connection = new SlowConnection((_, ct) => Task.Delay(100, ct));
+            var steps = new List<UploadStep>();
+            var published = await CloudOver(connection, TimeSpan.FromMilliseconds(600), TimeSpan.FromMilliseconds(600))
+                .PublishPlaceAsync(1, 2, Place, isXml: true, publish: true, CancellationToken.None, steps.Add);
+            Assert.Equal(5, published.VersionNumber);
+            Assert.Equal(1, connection.Tries);
+            Assert.Equal(Enumerable.Range(0, Pieces + 1).Select(i => i * 64L * 1024), steps.Select(s => s.Sent));
+            Assert.All(steps, s => Assert.Equal((1, Place.Length), (s.Attempt, (int)s.Total)));
+        }
+
+        [Fact]
+        public async Task AnUploadThatStops_IsTriedAgain_ThenSaysSo()
+        {
+            var connection = new SlowConnection((taken, ct) => taken > 3 * 64 * 1024 ? Task.Delay(Timeout.Infinite, ct) : Task.CompletedTask);
+            var steps = new List<UploadStep>();
+            var ex = await Assert.ThrowsAsync<TaskCanceledException>(() => CloudOver(connection, TimeSpan.FromMilliseconds(150), Soon)
+                .PublishPlaceAsync(1, 2, Place, isXml: true, publish: true, CancellationToken.None, steps.Add));
+            Assert.Contains("the upload stopped after 0.2 of 0.6 MB", ex.Message);
+            Assert.Equal(4, connection.Tries);
+            Assert.Null(steps.First(s => s.Attempt == 1).Problem);
+            Assert.Contains("the upload stopped", steps.First(s => s.Attempt == 2).Problem);
+            Assert.StartsWith("Could not reach Roblox: the upload stopped", Playtests.Explain(ex));
+
+            // The caller's own cancellation is not a failure to be tried again.
+            using var cancel = new CancellationTokenSource(TimeSpan.FromMilliseconds(50));
+            var asked = new SlowConnection((_, ct) => Task.Delay(Timeout.Infinite, ct));
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => CloudOver(asked, Soon, Soon).PublishPlaceAsync(1, 2, Place, true, true, cancel.Token));
+            Assert.Equal(1, asked.Tries);
+        }
+
+        [Fact]
+        public async Task TheWorldCatalog_IsRebuiltBehindItsReaders()
+        {
+            using var h = new StudioHarness();
+            TestModels.Seed(h.Ctx.Library);
+            h.Ctx.CatalogRefreshAfter = TimeSpan.FromMinutes(10);
+            var first = h.Ctx.Catalog();
+            h.Ctx.Library.MarkRejected(TestModels.Oak, "a test");
+            Assert.Same(first, h.Ctx.Catalog()); // changed, but too soon to rebuild
+            h.Now += TimeSpan.FromMinutes(11);
+            Assert.Same(first, h.Ctx.Catalog()); // the old one answers while the new one is built
+            await h.Ctx.CatalogRefresh.WaitAsync(Soon);
+            Assert.NotSame(first, h.Ctx.Catalog());
         }
 
         [Fact]
