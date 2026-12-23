@@ -112,7 +112,7 @@ namespace Omnipotent.Klives_Management.General_Analytics
                     // --- Process-level stats ---
                     try
                     {
-                        var proc = Process.GetCurrentProcess();
+                        using var proc = Process.GetCurrentProcess();
                         stats.ProcessMemoryMB = proc.WorkingSet64 / (1024.0 * 1024.0);
                         stats.ProcessThreadCount = proc.Threads.Count;
                         stats.GCTotalMemoryMB = GC.GetTotalMemory(false) / (1024.0 * 1024.0);
