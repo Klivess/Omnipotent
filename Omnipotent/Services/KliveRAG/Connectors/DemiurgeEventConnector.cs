@@ -91,12 +91,13 @@ namespace Omnipotent.Services.KliveRAG.Connectors
             {
                 var batch = demiurge.EventLog.ReadSince(pid, watermark, BackfillPage);
                 if (batch.Count == 0) break;
+                var docs = new List<RagDocument>();
                 foreach (var evt in batch)
                 {
-                    if (IndexedTypes.Contains(evt.Type))
-                        await UpsertEventAsync(evt, stewardName, ct);
+                    if (IndexedTypes.Contains(evt.Type) && EventDocument(evt, stewardName) is { } doc) docs.Add(doc);
                     watermark = Math.Max(watermark, evt.Sequence);
                 }
+                await Writer.UpsertManyAsync(docs, ct); // all committed before the cursor moves past them
                 // Never backwards: the live push may have moved it on meanwhile.
                 var gate = CursorLock(pid);
                 await gate.WaitAsync(ct);
@@ -156,12 +157,16 @@ namespace Omnipotent.Services.KliveRAG.Connectors
             });
         }
 
-        private Task UpsertEventAsync(StewardEvent evt, string? stewardName, CancellationToken ct)
+        private Task UpsertEventAsync(StewardEvent evt, string? stewardName, CancellationToken ct) =>
+            EventDocument(evt, stewardName) is { } doc ? Writer.UpsertAsync(doc, ct) : Task.CompletedTask;
+
+        /// <summary>The document of one event; null when it says too little to index.</summary>
+        private static RagDocument? EventDocument(StewardEvent evt, string? stewardName)
         {
             string text = ComposeText(evt);
-            if (text.Length < MinTextChars) return Task.CompletedTask;
+            if (text.Length < MinTextChars) return null;
 
-            var doc = new RagDocument
+            return new RagDocument
             {
                 DocId = $"projevt:{evt.StewardID}:{evt.Sequence}",
                 Source = RagSource.DemiurgeEvents,
@@ -173,7 +178,6 @@ namespace Omnipotent.Services.KliveRAG.Connectors
                 SingleChunk = true,
                 MetaJson = $"{{\"stewardId\":\"{evt.StewardID}\",\"type\":\"{evt.Type}\"}}",
             };
-            return Writer.UpsertAsync(doc, ct);
         }
 
         private async Task RefreshDigestDocAsync(Demiurge.Demiurge demiurge, string pid, CancellationToken ct)

@@ -91,6 +91,7 @@ namespace Omnipotent.Services.KliveRAG
             secretGuard = guard;
             Writer = new RagIndexWriter(Db, MaskSecrets);
             Embed = new RagEmbedQueue(Db, Http, msg => _ = ServiceLog(msg));
+            Writer.ChunksAdded += Embed.Wake;
             var embedding = embedGate = new RagEmbedGate();
             Retriever = new HybridRetriever(Db, Embed, embedding);
 
@@ -204,7 +205,10 @@ namespace Omnipotent.Services.KliveRAG
         /// <summary>How many chunks <see cref="RagEmbedQueue.EmbedNextBatchAsync"/> embeds when more are waiting.</summary>
         private const int FullEmbedBatch = 128;
 
-        /// <summary>Embeds pending chunks until this run ends: fast while catching up, slow while idle. The queue's own
+        /// <summary>The pause before every batch, and the longest an idle loop waits for a chunk to arrive.</summary>
+        private static readonly TimeSpan EmbedPause = TimeSpan.FromSeconds(2), EmbedIdleWait = TimeSpan.FromMinutes(5);
+
+        /// <summary>Embeds pending chunks until this run ends, and once caught up waits for the next to arrive. The queue's own
         /// loop ends only when the queue is disposed, which would release the model under a batch in progress.</summary>
         private async Task EmbedLoopAsync(RagEmbedQueue queue, RagEmbedGate gate, CancellationToken run)
         {
@@ -214,9 +218,17 @@ namespace Omnipotent.Services.KliveRAG
                 while (!run.IsCancellationRequested)
                 {
                     int embedded = 0;
+                    bool failed = false;
                     try { embedded = await gate.RunAsync(() => queue.EmbedNextBatchAsync(run)); }
-                    catch (Exception ex) when (!run.IsCancellationRequested) { _ = ServiceLog($"[KliveRAG] embed batch failed: {ex.Message}"); }
-                    await Task.Delay(embedded >= FullEmbedBatch ? TimeSpan.FromSeconds(2) : TimeSpan.FromMinutes(5), run);
+                    catch (Exception ex) when (!run.IsCancellationRequested)
+                    {
+                        failed = true;
+                        _ = ServiceLog($"[KliveRAG] embed batch failed: {ex.Message}");
+                    }
+                    // After a failure arrivals are not listened to, or a model that is down would be asked for every one.
+                    if (failed) await Task.Delay(EmbedIdleWait, run);
+                    else if (embedded < FullEmbedBatch) await queue.WaitForChunksAsync(EmbedIdleWait, run);
+                    await Task.Delay(EmbedPause, run);
                 }
             }
             catch (OperationCanceledException) { /* the service stopped */ }
@@ -435,13 +447,14 @@ namespace Omnipotent.Services.KliveRAG
             int n = 1;
             fetchTop = Math.Clamp(fetchTop, 0, 3);
             bool freshOnly = !string.IsNullOrWhiteSpace(timeRange);
+            var pages = await webIngest.IngestManyAsync(resp.Results.Take(fetchTop).Select(r => r.Url).ToList(), freshOnly, cts.Token);
             foreach (var r in resp.Results)
             {
                 sb.AppendLine($"{n}. {r.Title}\n   {r.Url}");
                 if (!string.IsNullOrWhiteSpace(r.Content)) sb.AppendLine($"   {Clip(r.Content, 240)}");
                 if (n <= fetchTop)
                 {
-                    var ing = await webIngest.IngestAsync(r.Url, freshOnly, cts.Token);
+                    var ing = pages[n - 1];
                     if (ing.Ok) sb.AppendLine($"   → indexed as doc:{ing.DocId} (read_knowledge_doc for full text)");
                 }
                 n++;
