@@ -19,7 +19,14 @@ namespace Omnipotent.Services.Demiurge
     public class StewardSubAgentRunner
     {
         private readonly Demiurge parent;
-        private sealed record ActiveWake(string WakeID, long LeaseGeneration, CancellationTokenSource Cancellation);
+        private sealed record ActiveWake(string WakeID, long LeaseGeneration, CancellationTokenSource Cancellation)
+        {
+            // Both are read and written under the agent's wake gate only.
+            /// <summary>The outcome is settled: the stimulus queue's messages can no longer be steered into it.</summary>
+            public bool Ended { get; set; }
+            /// <summary>Messages the stimulus queue steered in. It offers them again if this wake does not complete.</summary>
+            public List<string> SteeredByQueue { get; } = new();
+        }
         private readonly ConcurrentDictionary<string, ActiveWake> activeWakes = new(StringComparer.Ordinal); // key: stewardID/agentID
         private readonly ConcurrentDictionary<string, object> wakeGates;
 
@@ -103,11 +110,14 @@ namespace Omnipotent.Services.Demiurge
                 if (fromStimulusQueue && stimulusReceipts.Take(key, trigger, current?.WakeID) is { } receipt) return receipt;
                 if (current != null)
                 {
-                    if (!queueIfBusy) return null;
+                    if (!queueIfBusy || fromStimulusQueue && current.Ended) return null;
                     var q = steerQueue.GetOrAdd(key, _ => new ConcurrentQueue<string>());
-                    if (q.Contains(trigger)) return current.WakeID;
-                    if (q.Count >= MaxPendingTriggers) return null;
-                    q.Enqueue(trigger);
+                    if (!q.Any(text => StewardCommanderRunner.SameStimulus(text, trigger)))
+                    {
+                        if (q.Count >= MaxPendingTriggers) return null;
+                        q.Enqueue(trigger);
+                    }
+                    if (fromStimulusQueue) current.SteeredByQueue.Add(trigger);
                     return current.WakeID;
                 }
 
@@ -184,7 +194,7 @@ namespace Omnipotent.Services.Demiurge
                     // A trigger retained during admission is now in the initial seed. Do not
                     // deliver it again as fresh mid-wake steering and invite repeated actions.
                     if (steerQueue.TryGetValue(key, out var queued))
-                        steerQueue[key] = new ConcurrentQueue<string>(queued.Where(text => !string.Equals(text, trigger, StringComparison.Ordinal)));
+                        steerQueue[key] = new ConcurrentQueue<string>(queued.Where(text => !StewardCommanderRunner.SameStimulus(text, trigger)));
                 }
             }
             if (started == null)
@@ -1180,7 +1190,20 @@ namespace Omnipotent.Services.Demiurge
                             finalReport ?? outcomeText);
                 }
                 catch (Exception ex) { _ = parent.ServiceLogError(ex, $"Demiurge: could not record the work state of {stewardID}/{agent.AgentID}"); }
-                stimulusReceipts.Ended(wakeID, outcome == StewardEventTypes.WakeCompleted);
+                string wakeKey = Key(stewardID, agent.AgentID);
+                lock (WakeGate(wakeKey))
+                {
+                    stimulusReceipts.Ended(wakeID, outcome == StewardEventTypes.WakeCompleted);
+                    if (activeWakes.TryGetValue(wakeKey, out var ending) && ending.WakeID == wakeID)
+                    {
+                        ending.Ended = true;
+                        // The queue is about to offer these again; an unread copy here would be a second delivery.
+                        if (outcome != StewardEventTypes.WakeCompleted && ending.SteeredByQueue.Count > 0
+                            && steerQueue.TryGetValue(wakeKey, out var unread))
+                            steerQueue[wakeKey] = new ConcurrentQueue<string>(unread.Where(text =>
+                                !ending.SteeredByQueue.Any(offered => StewardCommanderRunner.SameStimulus(text, offered))));
+                    }
+                }
                 parent.StimulusQueue.AcknowledgeWake(wakeID, outcome == StewardEventTypes.WakeCompleted);
                 // Feeds the heartbeat's backoff. Counted over all wakes, not just heartbeat ones: an
                 // agent that keeps waking and achieving nothing should be nudged less often no matter
@@ -1190,10 +1213,9 @@ namespace Omnipotent.Services.Demiurge
                 // worker mid-flight, so counting those against the streak doubled the quiet period on
                 // each pause/resume cycle — three pauses and a healthy worker would not be nudged for
                 // hours after the Steward was resumed.
-                string streakKey = Key(stewardID, agent.AgentID);
-                if (productiveActions > 0) unproductiveWakes.TryRemove(streakKey, out _);
+                if (productiveActions > 0) unproductiveWakes.TryRemove(wakeKey, out _);
                 else if (outcome != StewardEventTypes.WakeCancelled && !Superseded())
-                    unproductiveWakes.AddOrUpdate(streakKey, 1, (_, n) => n + 1);
+                    unproductiveWakes.AddOrUpdate(wakeKey, 1, (_, n) => n + 1);
             }
             // Stopped halfway by a restart: the assignment goes on, and FinishWake leaves the lease that says so.
             if (Superseded() && outcome != StewardEventTypes.WakeCompleted) return Retired;
