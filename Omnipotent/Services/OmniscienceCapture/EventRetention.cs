@@ -22,26 +22,69 @@ namespace Omnipotent.Services.OmniscienceCapture
             this.db = db;
         }
 
-        /// <summary>Prunes five minutes after the start and then daily, until cancelled.</summary>
+        /// <summary>Prunes daily until cancelled, first five minutes after the start unless the last run was within the day.</summary>
         public async Task RunAsync(CancellationToken ct)
         {
             await Task.Delay(TimeSpan.FromMinutes(5), ct);
             while (true)
             {
-                try { await PruneEventsAsync(ct); }
+                var wait = Every;
+                try { wait = await PruneEventsAsync(ct); }
                 catch (Exception ex) when (!ct.IsCancellationRequested) { _ = service.ServiceLogError(ex, "[OmniscienceCapture] Pruning old events failed"); }
-                await Task.Delay(TimeSpan.FromHours(24), ct);
+                await Task.Delay(wait, ct);
             }
         }
 
         // ── Retention: presence/typing are high-volume; aggregates persist in modules ──
-        private async Task PruneEventsAsync(CancellationToken ct)
+        /// <summary>Prunes if it is time to, and returns how long to wait until the next run.</summary>
+        private async Task<TimeSpan> PruneEventsAsync(CancellationToken ct)
         {
             int retentionDays = Math.Clamp(await service.IntSettingAsync("OmniscienceEventRetentionDays", 365), 30, 3650);
             // message_deletes is the deleted-message archive: 0 keeps it for good.
             int deletedDays = await service.IntSettingAsync("OmniscienceDeletedMessageRetentionDays", 0);
+            var left = UntilDue(db, retentionDays, deletedDays);
+            if (left > TimeSpan.Zero) return left;
             foreach (var (table, days, n) in await PruneEventsAsync(db, retentionDays, deletedDays, ct))
                 if (n > 0) _ = service.ServiceLog($"[OmniscienceCapture] Pruned {n} rows from {table} (retention {days}d).");
+            await NoteFinishedAsync(db, retentionDays, deletedDays, ct);
+            return Every;
+        }
+
+        private static readonly TimeSpan Every = TimeSpan.FromHours(24);
+
+        /// <summary>The row of omniscience_meta that says when a run last finished and with which settings. Only
+        /// <see cref="NoteFinishedAsync"/> writes it, after a run that went through every table.</summary>
+        private const string FinishedKey = "event_retention.finished";
+
+        private static string Settings(int retentionDays, int deletedMessageDays) => $"{retentionDays}/{deletedMessageDays}";
+
+        /// <summary>How long until the events are due to be pruned: zero when no run with these settings finished within the
+        /// day (or it says it finished in the future: the clock was set back).</summary>
+        internal static TimeSpan UntilDue(OmniscienceDb db, int retentionDays, int deletedMessageDays)
+        {
+            using var conn = db.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT value FROM omniscience_meta WHERE key=$k";
+            cmd.Parameters.AddWithValue("$k", FinishedKey);
+            var parts = (cmd.ExecuteScalar() as string)?.Split(' ');
+            if (parts is not { Length: 2 } || parts[1] != Settings(retentionDays, deletedMessageDays) || !long.TryParse(parts[0], out long finishedMs)) return TimeSpan.Zero;
+            long ago = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - finishedMs;
+            return ago >= 0 && ago < (long)Every.TotalMilliseconds ? Every - TimeSpan.FromMilliseconds(ago) : TimeSpan.Zero;
+        }
+
+        internal static async Task NoteFinishedAsync(OmniscienceDb db, int retentionDays, int deletedMessageDays, CancellationToken ct)
+        {
+            await db.WriteLock.WaitAsync(ct);
+            try
+            {
+                using var conn = db.Open();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = "INSERT INTO omniscience_meta(key, value) VALUES($k,$v) ON CONFLICT(key) DO UPDATE SET value=excluded.value";
+                cmd.Parameters.AddWithValue("$k", FinishedKey);
+                cmd.Parameters.AddWithValue("$v", $"{DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()} {Settings(retentionDays, deletedMessageDays)}");
+                cmd.ExecuteNonQuery();
+            }
+            finally { db.WriteLock.Release(); }
         }
 
         internal static async Task<List<(string Table, int Days, int Removed)>> PruneEventsAsync(OmniscienceDb db, int retentionDays, int deletedMessageDays, CancellationToken ct)

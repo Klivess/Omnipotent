@@ -82,6 +82,42 @@ public sealed class ModelFileAndRetentionTests : IDisposable
         Assert.Equal(0, await EventRetention.PruneTableAsync(db, "typing_events", "started_at", 500, 10, CancellationToken.None));
     }
 
+    [Fact]
+    public async Task Prune_IsDueAgainADayAfterItFinished_OrAtOnceWhenASettingChanged()
+    {
+        Assert.Equal(TimeSpan.Zero, EventRetention.UntilDue(db, 365, 0)); // never run
+        await EventRetention.NoteFinishedAsync(db, 365, 0, CancellationToken.None);
+        // Read from the file, as after a restart.
+        var reopened = new OmniscienceDb(db.DbPath);
+        reopened.Migrate();
+        Assert.InRange(EventRetention.UntilDue(reopened, 365, 0), TimeSpan.FromHours(23.9), TimeSpan.FromHours(24));
+        Assert.Equal(TimeSpan.Zero, EventRetention.UntilDue(reopened, 30, 0));
+        Assert.Equal(TimeSpan.Zero, EventRetention.UntilDue(reopened, 365, 30));
+
+        void FinishedAgo(TimeSpan ago) => Exec($"UPDATE omniscience_meta SET value='{DateTimeOffset.UtcNow.Subtract(ago).ToUnixTimeMilliseconds()} 365/0' WHERE key='event_retention.finished'");
+        FinishedAgo(TimeSpan.FromHours(20));
+        Assert.InRange(EventRetention.UntilDue(db, 365, 0), TimeSpan.FromHours(3.9), TimeSpan.FromHours(4));
+        FinishedAgo(TimeSpan.FromHours(24));
+        Assert.Equal(TimeSpan.Zero, EventRetention.UntilDue(db, 365, 0));
+        FinishedAgo(TimeSpan.FromHours(-1)); // the clock was set back
+        Assert.Equal(TimeSpan.Zero, EventRetention.UntilDue(db, 365, 0));
+        Exec("UPDATE omniscience_meta SET value='nonsense' WHERE key='event_retention.finished'");
+        Assert.Equal(TimeSpan.Zero, EventRetention.UntilDue(db, 365, 0));
+    }
+
+    [Fact]
+    public async Task APruneThatWasCutOff_IsStillDue()
+    {
+        Exec("INSERT INTO presence_events(platform_user_id,captured_at) VALUES('u',10);");
+        using var stopped = new CancellationTokenSource();
+        stopped.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => EventRetention.PruneEventsAsync(db, 365, 0, stopped.Token));
+        Assert.Equal(TimeSpan.Zero, EventRetention.UntilDue(db, 365, 0));
+        await EventRetention.PruneEventsAsync(db, 365, 0, CancellationToken.None);
+        Assert.Equal(TimeSpan.Zero, EventRetention.UntilDue(db, 365, 0)); // only the loop notes a finished run
+        Assert.Equal(0, Number("SELECT COUNT(*) FROM presence_events"));
+    }
+
     // ── helpers ──
 
     private sealed class Serves(string body) : HttpMessageHandler
