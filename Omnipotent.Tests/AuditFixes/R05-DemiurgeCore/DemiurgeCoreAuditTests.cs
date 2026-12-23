@@ -115,7 +115,7 @@ namespace Omnipotent.Tests.AuditFixes.R05_DemiurgeCore
             Assert.True(SpinWait.SpinUntil(() => cts.IsCancellationRequested, TimeSpan.FromSeconds(5)));
             // The wake sees that it was replaced and says the assignment goes on.
             var execute = typeof(StewardSubAgentRunner).GetMethod("ExecuteWakeAsync", Private)!;
-            bool goesOn = await (Task<bool>)execute.Invoke(old, new object[] { steward, agent, "running", generation, "t", cts })!;
+            bool goesOn = await (Task<bool>)execute.Invoke(old, new object[] { steward, agent, "running", generation, "t", cts, null })!;
             Assert.True(goesOn);
             Assert.Contains(svc.EventLog.ReadTail(steward.StewardID, 20), e => e.WakeID == "running"
                 && e.Type == StewardEventTypes.WakeCancelled && e.PayloadJson!.Contains("wake-superseded"));
